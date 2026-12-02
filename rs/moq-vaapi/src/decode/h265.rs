@@ -17,10 +17,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
+use kodecs_h265::{Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 
 use super::{create_buffer, run, Format, Handle, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
-use crate::codec::h265::parser::{Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::{
@@ -42,7 +42,7 @@ pub(super) struct Decoder {
 	parser: Parser,
 	dpb: Dpb<Handle>,
 	/// The SPS of the last picture begun, whose limits drive bumping (C.5.2).
-	sps: Option<Rc<Sps>>,
+	sps: Option<Arc<Sps>>,
 	/// PrevTid0Pic of 8.3.1, which the next picture's order count derives from.
 	prev_tid0_pic: Option<PictureData>,
 	first_picture_in_bitstream: bool,
@@ -65,7 +65,7 @@ pub(super) struct Decoder {
 struct CurrentPicture {
 	pic: PictureData,
 	/// The SPS the picture was begun with.
-	sps: Rc<Sps>,
+	sps: Arc<Sps>,
 	/// The reference picture set derived for it (8.3.2).
 	rps: RefPicSet,
 	/// The DPB's reference pictures, in the order the picture parameters list
@@ -181,32 +181,22 @@ impl Decoder {
 		// unit is indistinguishable from a complete one and simply stops us.
 		while let Ok(nalu) = Nalu::next(&mut cursor) {
 			nalus += 1;
+			// A base-layer decoder discards the NAL units of every other layer
+			// (Annex A), whose parameter set ids would collide with its own.
+			if nalu.header.nuh_layer_id > 0 {
+				continue;
+			}
 			match nalu.header.type_ {
-				NaluType::VpsNut => {
+				NaluType::Vps => {
 					self.parser.parse_vps(&nalu).map_err(|e| anyhow!("parse VPS: {e}"))?;
 				}
-				NaluType::SpsNut => {
+				NaluType::Sps => {
 					self.parser.parse_sps(&nalu).map_err(|e| anyhow!("parse SPS: {e}"))?;
 				}
-				NaluType::PpsNut => {
+				NaluType::Pps => {
 					self.parser.parse_pps(&nalu).map_err(|e| anyhow!("parse PPS: {e}"))?;
 				}
-				NaluType::TrailN
-				| NaluType::TrailR
-				| NaluType::TsaN
-				| NaluType::TsaR
-				| NaluType::StsaN
-				| NaluType::StsaR
-				| NaluType::RadlN
-				| NaluType::RadlR
-				| NaluType::RaslN
-				| NaluType::RaslR
-				| NaluType::BlaWLp
-				| NaluType::BlaWRadl
-				| NaluType::BlaNLp
-				| NaluType::IdrWRadl
-				| NaluType::IdrNLp
-				| NaluType::CraNut => {
+				kind if kind.is_slice() => {
 					let mut slice = self
 						.parser
 						.parse_slice_header(nalu)
@@ -239,7 +229,7 @@ impl Decoder {
 						self.decode_slice(picture, &slice)?;
 					}
 				}
-				NaluType::EosNut => {
+				NaluType::Eos => {
 					if let Some(picture) = current.take() {
 						self.finish_picture(picture)?;
 					}
@@ -248,7 +238,7 @@ impl Decoder {
 					self.drain();
 					self.first_picture_after_eos = true;
 				}
-				NaluType::EobNut => {
+				NaluType::Eob => {
 					if let Some(picture) = current.take() {
 						self.finish_picture(picture)?;
 					}
@@ -286,10 +276,10 @@ impl Decoder {
 
 	/// Applies `sps`, rebuilding the VA config, context, and surface pool if it
 	/// changes anything they depend on.
-	fn apply_sps(&mut self, sps: &Rc<Sps>) -> anyhow::Result<()> {
+	fn apply_sps(&mut self, sps: &Arc<Sps>) -> anyhow::Result<()> {
 		let format = format(sps)?;
 		self.dpb.set_max_num_pics(format.max_dpb_frames);
-		self.sps = Some(Rc::clone(sps));
+		self.sps = Some(Arc::clone(sps));
 
 		if self.sequence.as_ref().map(|sequence| &sequence.format) == Some(&format) {
 			return Ok(());
@@ -310,12 +300,12 @@ impl Decoder {
 	/// Returns `None` for a RASL picture whose IRAP picture started the stream
 	/// over, which may refer to pictures that were never decoded (8.1.3).
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<Option<CurrentPicture>> {
-		let pps = Rc::clone(
+		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
 		);
-		let sps = Rc::clone(&pps.sps);
+		let sps = Arc::clone(&pps.sps);
 		self.apply_sps(&sps)?;
 
 		let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
@@ -495,7 +485,7 @@ impl Decoder {
 	fn decode_slice(&mut self, current: &mut CurrentPicture, slice: &Slice) -> anyhow::Result<()> {
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
-		let pps = Rc::clone(
+		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
@@ -563,12 +553,12 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// through the compatibility flags, which is how a stream marks itself
 	// decodable by a Main decoder.
 	let ptl = &sps.profile_tier_level;
-	let main =
-		matches!(ptl.general_profile_idc, 1..=3) || ptl.general_profile_compatibility_flag[1..=3].contains(&true);
+	let general = &ptl.general;
+	let main = matches!(general.profile_idc, 1..=3) || general.profile_compatibility_flag[1..=3].contains(&true);
 	if !main {
 		bail!(
 			"only Main profile H.265 is supported, got general_profile_idc {}",
-			ptl.general_profile_idc
+			general.profile_idc
 		);
 	}
 	if sps.chroma_format_idc != 1 {
@@ -600,7 +590,7 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	} else {
 		(0, 0)
 	};
-	let coded = (u32::from(sps.width()), u32::from(sps.height()));
+	let coded = (sps.width(), sps.height());
 	let width = crop_right
 		.checked_mul(2)
 		.and_then(|crop| coded.0.checked_sub(crop))
@@ -705,7 +695,8 @@ fn build_pic_param(
 		0,
 	);
 
-	let rap_pic_flag = (NaluType::BlaWLp..=NaluType::CraNut).contains(&pic.nalu_type);
+	// RapPicFlag: BLA_W_LP through CRA_NUT, the IRAP pictures less the reserved types.
+	let rap_pic_flag = (16..=21).contains(&pic.nalu_type.value());
 	let slice_parsing_fields = HevcSliceParsingFields::new(
 		u32::from(pps.lists_modification_present_flag),
 		u32::from(sps.long_term_ref_pics_present_flag),
@@ -775,16 +766,10 @@ fn va_current_picture(pic: &PictureData, surface_id: crate::VASurfaceID) -> Pict
 
 /// The scaling lists a picture is dequantized with, or `None` for the flat
 /// default the driver assumes without an IQ matrix (7.3.2.2.1, 7.3.2.3.1).
-fn scaling_lists<'a>(sps: &'a Sps, pps: &'a Pps) -> Option<&'a ScalingLists> {
-	if !sps.scaling_list_enabled_flag {
-		None
-	} else if pps.scaling_list_data_present_flag || !sps.scaling_list_data_present_flag {
-		// The PPS's lists, or the defaults the parser fills in when neither
-		// parameter set sends any.
-		Some(&pps.scaling_list)
-	} else {
-		Some(&sps.scaling_list)
-	}
+/// kodecs-h265 fills a PPS's lists in from its SPS's, and an SPS's from the
+/// defaults, when they send none.
+fn scaling_lists<'a>(sps: &Sps, pps: &'a Pps) -> Option<&'a ScalingLists> {
+	sps.scaling_list_enabled_flag.then_some(&pps.scaling_list)
 }
 
 /// 6.5.3: the up-right diagonal scan of a `ROWS` by `ROWS` block, as raster
@@ -888,9 +873,9 @@ fn build_slice_param(
 	// 7-56: VA takes the derived chroma offsets, not the deltas the slice codes.
 	let pwt = &hdr.pred_weight_table;
 	let half_range = sps.wp_offset_half_range_c as i32;
-	let chroma_offset = |delta_weight: i8, delta_offset: i16| {
+	let chroma_offset = |delta_weight: i8, delta_offset: i32| {
 		let weight = (1 << pwt.chroma_log2_weight_denom) + i32::from(delta_weight);
-		let offset = half_range + i32::from(delta_offset) - ((half_range * weight) >> pwt.chroma_log2_weight_denom);
+		let offset = half_range + delta_offset - ((half_range * weight) >> pwt.chroma_log2_weight_denom);
 		offset.clamp(-half_range, half_range - 1) as i8
 	};
 	let b = hdr.type_.is_b();
@@ -905,14 +890,20 @@ fn build_slice_param(
 			}
 		}
 	}
+	// An 8-bit picture's luma offsets lie in -128..=127 (7.4.7.3), which `format` ensures.
+	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| offsets.map(|offset| offset as i8);
 	let (delta_luma_weight_l1, luma_offset_l1, delta_chroma_weight_l1) = if b {
-		(pwt.delta_luma_weight_l1, pwt.luma_offset_l1, pwt.delta_chroma_weight_l1)
+		(
+			pwt.delta_luma_weight_l1,
+			luma_offset(pwt.luma_offset_l1),
+			pwt.delta_chroma_weight_l1,
+		)
 	} else {
 		Default::default()
 	};
 
 	Ok(SliceParameterBufferHEVC::new(
-		u32::try_from(slice.nalu.size).context("slice NAL unit too large")?,
+		u32::try_from(slice.nalu.as_ref().len()).context("slice NAL unit too large")?,
 		0,
 		VA_SLICE_DATA_FLAG_ALL,
 		hdr.header_bit_size / 8,
@@ -930,7 +921,7 @@ fn build_slice_param(
 		pwt.luma_log2_weight_denom,
 		pwt.delta_chroma_log2_weight_denom,
 		pwt.delta_luma_weight_l0,
-		pwt.luma_offset_l0,
+		luma_offset(pwt.luma_offset_l0),
 		pwt.delta_chroma_weight_l0,
 		chroma_offset_l0,
 		delta_luma_weight_l1,
@@ -957,7 +948,7 @@ mod tests {
 			pic_height_in_luma_samples: 64,
 			..Default::default()
 		};
-		sps.profile_tier_level.general_profile_idc = 1;
+		sps.profile_tier_level.general.profile_idc = 1;
 		sps
 	}
 
@@ -1013,16 +1004,8 @@ mod tests {
 				pic_order_cnt_lsb: lsb,
 				..Default::default()
 			},
-			nalu: Nalu {
-				header: crate::codec::h265::parser::NaluHeader {
-					type_: NaluType::TrailR,
-					nuh_layer_id: 0,
-					nuh_temporal_id_plus1: 1,
-				},
-				data: std::borrow::Cow::Borrowed(&[]),
-				size: 0,
-				offset: 0,
-			},
+			// TRAIL_R in the base layer at TemporalId 0.
+			nalu: Nalu::new(&[0x02, 0x01]).unwrap(),
 		};
 		let mut prev = PictureData::default();
 		prev.pic_order_cnt_msb = prev_msb;

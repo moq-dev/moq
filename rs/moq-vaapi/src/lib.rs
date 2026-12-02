@@ -38,10 +38,9 @@ mod pool;
 mod surface;
 mod usage_hint;
 
-// Vendored from discord/cros-codecs (BSD-3-Clause): the H.264 DPB, the H.265
-// bitstream layer, and thin VA-API encode and decode drivers. kodecs-h264 parses
-// and writes the H.264 syntax.
-mod bitstream_utils;
+// Vendored from discord/cros-codecs (BSD-3-Clause): the H.264 and H.265 DPBs, and
+// thin VA-API encode and decode drivers. kodecs-h264 parses and writes the H.264
+// syntax, and kodecs-h265 parses the H.265 syntax.
 mod codec;
 pub mod decode;
 pub mod encode;

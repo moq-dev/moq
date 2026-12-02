@@ -21,6 +21,7 @@ anyhow = { workspace = true }
 bitflags = { workspace = true }
 # The H.264 syntax the decoder parses and the encoder writes.
 kodecs-h264 = { workspace = true }
+kodecs-h265 = { workspace = true }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = { workspace = true }
 thiserror = { workspace = true }

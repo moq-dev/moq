@@ -41,6 +41,3 @@ Agent decisions (2026-11-29, /quest-plan):
 Public API: `moq-vaapi` is replaced by `kodecs-vaapi`, with the same API under the
 new crate name. Wire: none.
 
-## Required
-
-- [k265](/quest/m2/kodecs/k265.md) - replaces kaapi's H.265 parser

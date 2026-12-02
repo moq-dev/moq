@@ -1,14 +1,11 @@
 //! POC is a timestamp only when the stream declares a proportional clock.
 //!
-//! kodecs-h264 owns AVC syntax; `codec::h265::Sps` owns HEVC SPS/VUI syntax. The
-//! private HEVC reader stops at the first independent slice's POC prefix.
-//! Only owned POC state survives between calls.
+//! kodecs-h264 owns AVC syntax and kodecs-h265 HEVC syntax. Only owned POC state
+//! survives between calls.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use kodecs_h264::BitReader;
 use moq_net::Timestamp;
 
 use super::Unit;
@@ -35,8 +32,8 @@ pub(crate) struct Clock {
 	anchor: Option<Anchor>,
 	avc_ctx: Option<Arc<kodecs_h264::Parser>>,
 	avc_update: Option<Option<Arc<kodecs_h264::Parser>>>,
-	hevc_ctx: Option<Arc<HevcContext>>,
-	hevc_update: Option<Option<Arc<HevcContext>>>,
+	hevc_ctx: Option<Arc<kodecs_h265::Parser>>,
+	hevc_update: Option<Option<Arc<kodecs_h265::Parser>>>,
 }
 
 impl Clock {
@@ -191,30 +188,23 @@ impl Clock {
 				Vec::new()
 			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
-				let kind = (bytes[0] >> 1) & 63;
-				match kind {
+				let nal = kodecs_h265::Nalu::new(&bytes).map_err(|err| err.to_string())?;
+				let header = nal.header;
+				match header.type_ {
 					// Pictures are timed by their base layer, whose slices only reference its own sets.
-					33 | 34 if !crate::codec::h265::is_base_layer(&bytes) => {}
-					33 => {
-						let sps = crate::codec::h265::Sps::parse(&bytes).map_err(|err| err.to_string())?;
-						Arc::make_mut(&mut ctx)
-							.sets
-							.insert(u32::from(sps.head.id), Arc::new(sps));
+					kodecs_h265::NaluType::Sps | kodecs_h265::NaluType::Pps if header.nuh_layer_id > 0 => {}
+					kodecs_h265::NaluType::Sps => {
+						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
 					}
-					34 => {
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC PPS")?;
-						let pps = HevcPps::parse(&rbsp)?;
-						Arc::make_mut(&mut ctx).pictures.insert(pps.id, pps);
+					kodecs_h265::NaluType::Pps => {
+						Arc::make_mut(&mut ctx).parse_pps(&nal).map_err(|err| err.to_string())?;
 					}
-					0..=31 => {
-						let second = *bytes.get(1).ok_or("short HEVC NAL header")?;
-						if bytes[0] & 1 != 0 || second & 0xf8 != 0 {
+					kind if kind.is_vcl() => {
+						if header.nuh_layer_id > 0 {
 							return Err("multilayer HEVC timing is unsupported".to_owned());
 						}
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC slice")?;
-						let (lsb, width, rate) = hevc_prefix(&rbsp, kind, &ctx.pictures, &ctx.sets)?;
-						let idr = matches!(kind, 19 | 20);
-						let reset = idr || matches!(kind, 16..=18) || (kind == 21 && self.hevc.is_none());
+						let (lsb, width, rate) = hevc_picture(Arc::make_mut(&mut ctx), nal)?;
+						let reset = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.hevc.is_none());
 						let max = 1i64 << width;
 						let prev = self.hevc.unwrap_or_default();
 						let msb = if reset {
@@ -228,7 +218,9 @@ impl Clock {
 						}
 						.ok_or("HEVC POC overflow")?;
 						let poc = msb.checked_add(lsb).ok_or("HEVC POC overflow")?;
-						if second & 7 == 1 && !matches!(kind, 0 | 2 | 4 | 6..=9) {
+						// 8.3.1: prevTid0Pic is the last TemporalId 0 picture that is no RASL, RADL, or
+						// sub-layer non-reference picture.
+						if header.nuh_temporal_id() == 0 && !kind.is_rasl() && !kind.is_radl() && !kind.is_slnr() {
 							self.hevc = Some(HevcPoc { msb, lsb });
 						}
 						self.hevc_update = Some(Some(ctx));
@@ -251,78 +243,25 @@ impl Clock {
 	}
 }
 
-#[derive(Clone)]
-struct HevcPps {
-	id: u32,
-	sps: u32,
-	output: bool,
-	extra: u8,
-}
-
-impl HevcPps {
-	fn parse(rbsp: &[u8]) -> Result<Self, String> {
-		let parsed = (|| {
-			let mut r = BitReader::new(rbsp);
-			let id = r.read_ue::<u32>()?;
-			let sps = r.read_ue::<u32>()?;
-			// Absent on the first slice.
-			r.skip_bits(1)?;
-			let output = r.read_bit()?;
-			let extra = r.read_bits::<u8>(3)?;
-			Ok::<_, kodecs_h264::Error>(Self { id, sps, output, extra })
-		})();
-		let pps = parsed.map_err(|err| err.to_string())?;
-		if pps.id > 63 || pps.sps > 15 {
-			return Err("invalid HEVC parameter-set id".to_owned());
-		}
-		Ok(pps)
-	}
-}
-
-fn hevc_prefix(
-	rbsp: &[u8],
-	kind: u8,
-	pictures: &BTreeMap<u32, HevcPps>,
-	sets: &BTreeMap<u32, Arc<crate::codec::h265::Sps>>,
-) -> Result<(i64, u32, Option<Rate>), String> {
-	let mut r = BitReader::new(rbsp);
-	let err = |err: kodecs_h264::Error| err.to_string();
-	if !r.read_bit().map_err(err)? {
+/// The POC LSB, its width, and any proportional clock of the picture whose first slice segment
+/// `nal` is. A slice brings the PPS it names up to date with a changed SPS.
+fn hevc_picture(ctx: &mut kodecs_h265::Parser, nal: kodecs_h265::Nalu) -> Result<(i64, u32, Option<Rate>), String> {
+	let hdr = ctx.parse_slice_header(nal).map_err(|err| err.to_string())?.header;
+	// Only an access unit's first slice segment times it; a later or dependent one carries
+	// no POC of its own.
+	if !hdr.first_slice_segment_in_pic_flag {
 		return Err("missing first independent HEVC slice".to_owned());
 	}
-	if (16..=23).contains(&kind) {
-		r.skip_bits(1).map_err(err)?;
-	}
-	let id = r.read_ue::<u32>().map_err(err)?;
-	let pps = pictures.get(&id).ok_or("missing HEVC PPS")?;
-	let sps = sets.get(&pps.sps).ok_or("missing HEVC SPS")?;
-	let tail = sps.tail.as_ref().ok_or("HEVC SPS refused after its head")?;
-	// The first independent slice has no segment address or inherited header.
-	// Stop as soon as its POC is available, before reference lists and slice data.
-	r.skip_bits(pps.extra.into()).map_err(err)?;
-	let slice_type = r.read_ue::<u32>().map_err(err)?;
-	if slice_type > 2 {
-		return Err("invalid HEVC slice type".to_owned());
-	}
-	if pps.output {
-		r.skip_bits(1).map_err(err)?;
-	}
-	if sps.head.separate_colour_plane_flag {
-		r.skip_bits(2).map_err(err)?;
-	}
-	let width = u32::from(tail.log2_max_pic_order_cnt_lsb);
-	let lsb = if matches!(kind, 19 | 20) {
-		0
-	} else {
-		i64::from(r.read_bits::<u32>(width).map_err(err)?)
-	};
-	let rate = tail.vui.timing.as_ref().and_then(|timing| {
-		Some(Rate {
-			numerator: u64::from(timing.num_units_in_tick) * timing.ticks_poc_diff_one?,
-			denominator: timing.time_scale,
-		})
-	});
-	Ok((lsb, width, rate))
+	let pps = ctx.get_pps(hdr.pic_parameter_set_id).ok_or("missing HEVC PPS")?;
+	let sps = &pps.sps;
+	let vui = &sps.vui_parameters;
+	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)
+		.then(|| Rate {
+			numerator: u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
+			denominator: vui.time_scale,
+		});
+	let width = u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4;
+	Ok((i64::from(hdr.pic_order_cnt_lsb), width, rate))
 }
 
 fn nals(data: &[u8]) -> Result<Vec<Bytes>, String> {
@@ -587,76 +526,38 @@ mod tests {
 			"a missing clock never repeats an earlier PTS"
 		);
 	}
-	fn bits(input: &str) -> Vec<u8> {
-		input
-			.as_bytes()
-			.chunks(8)
-			.map(|chunk| {
-				chunk
-					.iter()
-					.enumerate()
-					.fold(0, |byte, (n, &bit)| byte | u8::from(bit == b'1') << (7 - n))
-			})
-			.collect()
-	}
 
 	#[test]
-	fn hevc_poc_prefix_consumes_only_declared_fields_and_refuses_truncation() {
-		for irap in [false, true] {
-			for output in [false, true] {
-				for separate in [false, true] {
-					for extra in [0, 7] {
-						let mut sps = crate::codec::h265::Sps::parse(crate::codec::h265::fixtures::SPS).unwrap();
-						sps.head.separate_colour_plane_flag = separate;
-						sps.tail.as_mut().unwrap().log2_max_pic_order_cnt_lsb = 16;
-						let sets = BTreeMap::from([(0, Arc::new(sps))]);
-						let pictures = BTreeMap::from([(
-							0,
-							HevcPps {
-								id: 0,
-								sps: 0,
-								output,
-								extra,
-							},
-						)]);
-						let head = format!(
-							"1{}1{}011{}{}",
-							if irap { "0" } else { "" },
-							"0".repeat(extra as usize),
-							if output { "1" } else { "" },
-							if separate { "10" } else { "" }
-						);
-						let data = bits(&format!("{head}1010101010101010"));
-						assert_eq!(
-							hevc_prefix(&data, if irap { 21 } else { 1 }, &pictures, &sets)
-								.unwrap()
-								.0,
-							0xaaaa
-						);
-						for len in 0..data.len() {
-							assert!(hevc_prefix(&data[..len], if irap { 21 } else { 1 }, &pictures, &sets).is_err());
-						}
-						// IDR still consumes the IRAP/output/colour-plane fields,
-						// but has no POC LSB in the slice header.
-						if irap {
-							assert_eq!(hevc_prefix(&bits(&head), 19, &pictures, &sets).unwrap().0, 0);
-						}
-					}
-				}
-			}
-		}
-	}
+	fn hevc_times_only_a_first_slice_segment() {
+		// An x265 200x130 IDR in two slices: its parameter sets and each slice's header and first bytes.
+		const VPS: &str = "40010c01ffff01600000030090000003000003003c959009";
+		const SPS: &str = "42010101600000030090000003000003003ca01920227c996564b932bc05a020000003002000000303cc0192cdc003d08000f42440";
+		const PPS: &str = "4401c173d109";
+		const FIRST: &str = "2801af08215d24c2e22387bd390c";
+		const SECOND: &str = "2801273c20c545a614f2e3ccfffb5b87";
+		let hex = |s: &str| -> Vec<u8> {
+			(0..s.len())
+				.step_by(2)
+				.map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+				.collect()
+		};
+		let mut ctx = kodecs_h265::Parser::default();
+		ctx.parse_vps(&kodecs_h265::Nalu::new(&hex(VPS)).unwrap()).unwrap();
+		ctx.parse_sps(&kodecs_h265::Nalu::new(&hex(SPS)).unwrap()).unwrap();
+		ctx.parse_pps(&kodecs_h265::Nalu::new(&hex(PPS)).unwrap()).unwrap();
 
-	#[test]
-	fn hevc_missing_parameter_sets_dependent_slices_and_unbounded_ue_are_refused() {
-		let pictures = BTreeMap::new();
-		let sets = BTreeMap::new();
-		for input in [vec![], vec![0; 64], bits("0"), bits("11")] {
-			assert!(hevc_prefix(&input, 1, &pictures, &sets).is_err());
-		}
-		for input in [vec![], vec![0; 64], bits("00000010000001")] {
-			assert!(HevcPps::parse(&input).is_err());
-		}
+		let first = hex(FIRST);
+		assert_eq!(
+			hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&first).unwrap())
+				.unwrap()
+				.0,
+			0
+		);
+
+		// The second slice parses, but carries a POC only by inheritance from the first.
+		let second = hex(SECOND);
+		assert!(ctx.parse_slice_header(kodecs_h265::Nalu::new(&second).unwrap()).is_ok());
+		assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second).unwrap()).is_err());
 	}
 }
 
@@ -699,10 +600,4 @@ impl From<&kodecs_h264::Sps> for AvcSps {
 			offset_for_ref_frame: sps.offset_for_ref_frame[..cycle].to_vec(),
 		}
 	}
-}
-
-#[derive(Clone, Default)]
-struct HevcContext {
-	sets: BTreeMap<u32, Arc<crate::codec::h265::Sps>>,
-	pictures: BTreeMap<u32, HevcPps>,
 }
