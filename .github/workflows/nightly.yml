@@ -513,10 +513,11 @@ jobs:
           # The runner user is not in the video group.
           sudo chmod a+rw /dev/video*
       # Inside the job's timeout, so a recipe that overruns fails the job, where the
-      # failure-based triage sees it, instead of cancelling it.
+      # failure-based triage sees it, instead of cancelling it. `test steady` samples for
+      # about 31 minutes before its build, so it gets longer.
       - name: Test
         id: test
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.recipe == 'test steady' && 80 || 55 }}
         run: nix develop --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: ci

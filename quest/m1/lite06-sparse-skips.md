@@ -23,6 +23,13 @@ frame an IDR, so each group holds one TS object and every boundary warns. GOP-si
 groups, and the passthrough's one-second fallback groups, hold many objects
 and already pass the check over lite-06.
 
+Decided 2026-11-30 (maintainer, `/quest-run`): ✅ keep this quest (rejected:
+drop it), and re-scope it once
+[moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954), which dropped
+lite-05/06 timestamps and has landed, and
+[lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md), still pending,
+land.
+
 Options, to settle before building:
 
 - Drop this goal: only all-intra sources make one-picture groups, and lite-07,
@@ -37,3 +44,4 @@ Options, to settle before building:
 
 - [Relay soak](/quest/m4/relay-soak.md) - reuses the same growth judge for churn
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes lite-07 the default
+- [Refuse lite-05/06 anchors](/quest/m2/lite06-refuse-anchors.md) - may shrink the lite-06 work left here

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One steady broadcast through the passthrough chain, judged for memory growth after warm-up.
+# One steady broadcast through the passthrough chain, judged for memory growth after warm-up, over
+# lite-07 and then lite-06 unless `--version` picks one.
 #
 #   ffmpeg (live, every frame a keyframe) | moq import ts --passthrough -> moq-relay
 #       -> moq export ts --passthrough > /dev/null
@@ -9,12 +10,17 @@
 set -euo pipefail
 
 # Without `--version`, one run over each version: lite-07, then lite-06, which clients still
-# negotiate by default. The second run's build finds the first's output.
+# negotiate by default. The second run's build finds the first's output. A usage error (2) or a
+# signal (128 and up) stops the loop, so neither repeats nor starts the next run.
 if [[ " $* " != *" --version "* ]]; then
     status=0
     for version in moq-lite-07-wip moq-lite-06; do
         echo "── $version ──"
-        "${BASH_SOURCE[0]}" "$@" --version "$version" || status=1
+        "${BASH_SOURCE[0]}" "$@" --version "$version" || {
+            code=$?
+            ((code == 2 || code >= 128)) && exit $code
+            status=1
+        }
     done
     exit $status
 fi

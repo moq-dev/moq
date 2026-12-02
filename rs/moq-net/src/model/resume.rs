@@ -1832,16 +1832,17 @@ impl Subscriber {
 	}
 
 	/// Poll for keys the serving copy gave up that no copy may still deliver; see
-	/// [`track::Subscriber::poll_drop`]. `record` is the logical reader's: a run it already
-	/// handed out or passed is told there instead (see [`Reader::next_drop`]).
+	/// [`track::Subscriber::poll_drop`]. `record` is the logical reader's, read in key order
+	/// when `key_order` (see [`Reader::next_drop`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_drop(
 		&mut self,
 		record: &mut Record,
+		key_order: bool,
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().poll_drop(record, probe, waiter)
+		self.reader().poll_drop(record, key_order, probe, waiter)
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
@@ -1887,25 +1888,6 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn rescan_drops(&mut self) {
 		self.reader().rescan_drops()
-	}
-}
-
-/// Tell `record` the parts of `run`, keys it already handed out or passed, that it has not
-/// reported, when `hole` gave them up as superseded under no budget, so the run coalesces with
-/// the reports around it.
-///
-/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between a
-/// sparse track's groups: left untold, they keep a run per group in `reported` for as long as
-/// the reader lives. No wider budget reverses such a verdict, so the only thing told away is
-/// an ordered read's gap for a group that still lands there after the read passed it. A run
-/// the reader's own budget judged stale stays untold, so a group landing in it late is still
-/// reported as a gap.
-fn tell_passed(record: &mut Record, run: std::ops::Range<u64>, hole: &track::Hole) {
-	if !matches!(hole, track::Hole::Old { max_age: None, .. }) {
-		return;
-	}
-	for gap in record.untold(run).iter() {
-		record.tell(gap.clone(), Report::Final);
 	}
 }
 
@@ -3945,11 +3927,12 @@ impl Reader {
 	fn poll_drop(
 		&mut self,
 		record: &mut Record,
+		key_order: bool,
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.collect_drops(probe, waiter);
-		self.next_drop(record, waiter)
+		self.next_drop(record, key_order, waiter)
 	}
 
 	/// Queue what the serving copy gave up since the last look, judging its live edge first
@@ -4073,13 +4056,15 @@ impl Reader {
 	}
 
 	/// The next queued run that `record` has not delivered and no other copy may still
-	/// deliver.
-	///
-	/// A drop of keys the reader already handed out or passed, as an ordered read passes
-	/// everything below it, goes unreported. One superseded under no budget is also told in
-	/// `record` (see [`tell_passed`]).
+	/// deliver. A drop of keys the reader already handed out or passed goes unreported (see
+	/// [`Self::pass_drop`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn next_drop(&mut self, record: &mut Record, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
+	fn next_drop(
+		&mut self,
+		record: &mut Record,
+		key_order: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		// A delivered run goes once a scan reaches it, never in a pass over the whole queue:
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
@@ -4087,8 +4072,7 @@ impl Reader {
 			&& !matches!(hole, track::Hole::Skip)
 			&& record.delivered.covers(run.clone())
 		{
-			self.remove_drop(run.clone());
-			tell_passed(record, run, &hole);
+			self.pass_drop(record, key_order, run, &hole);
 		}
 		let delivered = &record.delivered;
 		// The common case: nothing to report on one route, and the serving copy's own poll
@@ -4125,8 +4109,7 @@ impl Reader {
 			Some((open, err.clone()))
 		});
 		for (run, hole) in passed {
-			self.remove_drop(run.clone());
-			tell_passed(record, run, &hole);
+			self.pass_drop(record, key_order, run, &hole);
 		}
 		let Some((open, err)) = next else {
 			return Poll::Pending;
@@ -4256,6 +4239,28 @@ impl Reader {
 	fn remove_drop(&mut self, run: std::ops::Range<u64>) {
 		self.received.remove(run.clone());
 		self.drops.remove(run);
+	}
+
+	/// Drop `run`, which `record` already handed out or passed, unreported. A key-order
+	/// reader also tells it in `record` when `hole` gave it up as superseded under no budget,
+	/// so it coalesces with the reports around it.
+	///
+	/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between
+	/// a sparse track's groups: left untold, they keep a run per group in `reported` for as
+	/// long as an ordered read lives. No wider budget reverses such a verdict, so all that is
+	/// told away is the gap for a group that still lands there after the read passed it,
+	/// which only a new upstream subscription can bring. A run the reader's own budget judged
+	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
+	/// reader's record is a publisher's wire record, which only what its wire was told may
+	/// enter.
+	fn pass_drop(&mut self, record: &mut Record, key_order: bool, run: std::ops::Range<u64>, hole: &track::Hole) {
+		self.remove_drop(run.clone());
+		if !key_order || !matches!(hole, track::Hole::Old { max_age: None, .. }) {
+			return;
+		}
+		while let Some(gap) = record.first_untold(run.clone()) {
+			record.tell(gap, Report::Final);
+		}
 	}
 
 	/// The serving copy's subscription, once it answered; `None` once the track ended
@@ -19283,7 +19288,8 @@ mod test {
 	/// live track's groups into the logical `reported` map even after `delivered.forget_below(key)`
 	/// passes them, so neither the logical record nor the copy's record grows. The keys come
 	/// declared skipped (lite-07) or given up as superseded, as a lite-05/06 upstream names them
-	/// with no SUBSCRIBE_SKIP, either before or after the group above them lands.
+	/// with no SUBSCRIBE_SKIP: after the group above them lands, or before it, which a read in
+	/// between returns as a gap.
 	#[test]
 	#[cfg(feature = "async")]
 	fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported() {
@@ -19324,6 +19330,14 @@ mod test {
 				let below = key - SPACING + 1..key;
 				if let (Between::DroppedBefore, true) = (between, n > 0) {
 					source.give_up(below.clone(), track::Hole::superseded());
+					let mut read = Vec::new();
+					while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+						read.push(match item {
+							track::Item::Gap { range, .. } => range,
+							track::Item::Group(group) => panic!("{between:?}: group {}", group.start),
+						});
+					}
+					assert_eq!(read, std::slice::from_ref(&below), "{between:?}");
 				}
 				let mut group = source.create_empty(group::Info { start: key }).unwrap();
 				group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
