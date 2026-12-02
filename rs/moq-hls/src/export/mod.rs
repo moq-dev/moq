@@ -4851,6 +4851,11 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		assert!(new.segment(&id(old.tag(), 0)).await.unwrap().is_some());
+		#[cfg(feature = "server")]
+		assert!(
+			new.poll_indexed(&kio::Waiter::noop(), &id(old.tag(), 0)).is_ready(),
+			"a predecessor's listed segment waited for the index"
+		);
 
 		// The predecessor lists the segment it was waiting on, then the replacement its own.
 		records.gop(3);
