@@ -17,6 +17,16 @@ by its stream id `m=` mode:
 
 Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg dependency.
 
+`kodecs-srt` takes [`kio`](https://crates.io/crates/kio)'s `Instant`, so both
+must resolve to one `kio`. From crates.io they do. A workspace that takes
+`moq-srt` by git or path needs this repository's `kio` patch in its own root
+`Cargo.toml`, since Cargo ignores a dependency's patches:
+
+```toml
+[patch.crates-io]
+kio = { git = "https://github.com/moq-dev/moq" } # or { path = "<moq>/rs/kio" }
+```
+
 ## Library
 
 Drive `Server` / `Request` against your own origin, mirroring `moq-tokio`'s

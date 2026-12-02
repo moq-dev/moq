@@ -204,6 +204,14 @@ impl Task {
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
+		// The connection is over, so let go of the network and the handle's sends before the
+		// last payload waits for the handle to take it or drop.
+		drop(self.packets);
+		drop(self.outgoing);
+		drop(self.report);
+		if let Some(data) = held {
+			let _ = self.released.send(data).await;
+		}
 	}
 }
 
@@ -451,9 +459,10 @@ impl ListenerTask {
 	/// and every connection it opened are gone.
 	fn idle(&self) -> bool {
 		self.requests.is_closed()
-			&& self.responses.is_empty()
-			// Only the task's own sender remains, so no `Incoming` is still out there.
+			// Only the task's own sender remains, so no `Incoming` is still out there to answer,
+			// and checking the queue after that sees every answer they sent.
 			&& self.responses_tx.strong_count() == 1
+			&& self.responses.is_empty()
 			&& self.open.values().all(|packets| packets.is_closed())
 	}
 }
@@ -565,6 +574,56 @@ mod tests {
 		.await
 		.expect("sending stalled behind unread payloads");
 		flooding.abort();
+	}
+
+	/// A handle that reads only after its peer has closed still gets every payload, including
+	/// the one waiting for room in its full queue when the connection ended.
+	#[tokio::test]
+	async fn a_full_handle_gets_every_payload_after_the_peer_closes() {
+		clock::host_time(); // real SRT sockets
+		// One more than the handle's queue holds, so the last waits for room.
+		const MESSAGES: usize = DATA_QUEUE + 1;
+		let options = crate::server::options(Duration::from_millis(50));
+
+		let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+			.await
+			.unwrap();
+		let caller = tokio::spawn(call(listener.local_addr(), "close".parse().unwrap(), options));
+		let mut receiver = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut sender = caller.await.unwrap().unwrap();
+
+		let mut statistics = receiver.statistics();
+		for i in 0..MESSAGES {
+			sender
+				.send(Instant::now(), Bytes::from(vec![i as u8; 188]))
+				.await
+				.unwrap();
+		}
+		// Close only once everything arrived, so the receiving side holds it all.
+		clock::timeout(Duration::from_secs(10), async {
+			while statistics.borrow_and_update().rx_unique_data < MESSAGES as u64 {
+				statistics.changed().await.expect("the connection ended early");
+			}
+		})
+		.await
+		.expect("the payloads never arrived");
+		drop(sender);
+		// The receiving connection ends, dropping its statistics, before anything is read.
+		clock::timeout(Duration::from_secs(10), async {
+			while statistics.changed().await.is_ok() {}
+		})
+		.await
+		.expect("the connection never ended");
+
+		let mut received = Vec::new();
+		while let Some((_, payload)) = clock::timeout(Duration::from_secs(3), receiver.recv())
+			.await
+			.expect("the handle never closed")
+		{
+			received.push(payload[0]);
+		}
+		let expected: Vec<u8> = (0..MESSAGES).map(|i| i as u8).collect();
+		assert_eq!(received, expected);
 	}
 
 	/// A connection's last report counts everything it did, however long its statistics

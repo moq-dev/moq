@@ -259,7 +259,8 @@ x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 
 # One kio, so the ambient clock kodecs-rtmp's sessions read (from crates.io's kio) is the one
-# the gateway and its simulated tests drive.
+# the gateway and its simulated tests drive, and kodecs-srt's `Instant` is moq-srt's. A
+# workspace taking these crates by git or path needs the same patch (rs/moq-srt/README.md).
 [patch.crates-io]
 kio = { path = "rs/kio" }
 # NEVER LANDS: kodecs-srt before its first publish (moq-dev/kodecs branch kodecs-srt).
