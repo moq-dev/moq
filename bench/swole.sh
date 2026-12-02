@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# `swole bench [BASE] [-- CARGO ARGS]` under the host's benchmark lock. Without Cargo
-# arguments it times every bench target in the workspace with the features each requires,
-# since Cargo's defaults leave out members outside `default-members` (moq-gst) and every
-# target behind `required-features` (most of moq-net's).
+# `swole bench [BASE] [OPTIONS] [-- CARGO ARGS]` under the host's benchmark lock. Without
+# Cargo arguments it times every bench target, on both sides with a base (bench/targets.py).
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -18,13 +16,13 @@ for arg in "$@"; do
     fi
 done
 
-metadata=$(cd "$root" && cargo metadata --locked --format-version 1 --no-deps)
-# By name rather than `--benches`, which also builds every library's unit tests.
-mapfile -t benches < <(jq -r '[.packages[].targets[] | select(any(.kind[]; . == "bench")) | .name]
-    | unique[] | ("--bench", .)' <<<"$metadata")
-features=$(jq -r '[.packages[] as $package | $package.targets[]
-    | select(any(.kind[]; . == "bench"))
-    | (.["required-features"] // [])[] | "\($package.name)/\(.)"] | unique | join(",")' <<<"$metadata")
+# swole takes the base as its first argument, before any option.
+base=()
+if [[ $# -gt 0 && $1 != -* ]]; then
+    base=("$1")
+fi
+# Captured first, so a failure stops the run instead of leaving the selection empty.
+selected=$(python3 "$root/bench/targets.py" ${base[@]+"${base[@]}"})
+mapfile -t selection <<<"$selected"
 [[ $cargo == true ]] || args+=(--)
-args+=(--workspace "${benches[@]}" --features "$features")
-exec "$root/bench/lock.sh" nix run --inputs-from "$root" swole -- bench "${args[@]}"
+exec "$root/bench/lock.sh" nix run --inputs-from "$root" swole -- bench "${args[@]}" "${selection[@]}"

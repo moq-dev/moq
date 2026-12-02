@@ -98,6 +98,7 @@ test:
     slot; run python3 bench/profile.test.py & pids+=($!)
     slot; run python3 bench/fanout.test.py & pids+=($!)
     slot; run python3 bench/lock.test.py & pids+=($!)
+    slot; run python3 bench/targets.test.py & pids+=($!)
     slot; run python3 bench/local.test.py & pids+=($!)
     slot; run python3 sh/gh/gst-formula.test.py & pids+=($!)
     slot; run python3 sh/changed.test.py & pids+=($!)

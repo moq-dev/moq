@@ -192,14 +192,19 @@ fn block_on<F: Future>(future: F) -> F::Output {
 static TEMPORARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// The fixture's layout, bumped whenever [`generate`] writes different files, so revisions
-/// sharing a `VERIFY_FIXTURE` with different layouts each read their own.
+/// sharing a `VERIFY_FIXTURE` with different layouts each read their own: layout 1 at the path
+/// itself, as revisions before the constant read it, and a later one beside it.
 const LAYOUT: u32 = 1;
 
 /// The generated keys and tokens, built on first use.
 fn fixture() -> &'static Path {
 	static ROOT: LazyLock<PathBuf> = LazyLock::new(|| match std::env::var_os("VERIFY_FIXTURE") {
 		Some(root) => {
-			let root = PathBuf::from(root).join(format!("layout-{LAYOUT}"));
+			let mut root = root;
+			if LAYOUT > 1 {
+				root.push(format!("-layout-{LAYOUT}"));
+			}
+			let root = PathBuf::from(root);
 			if !root.join("ready").exists() {
 				// Concurrent benchmark processes each generate their own and the first rename
 				// wins, so none reads a half-written fixture.

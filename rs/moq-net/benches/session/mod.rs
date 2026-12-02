@@ -32,8 +32,9 @@
 //! Delivery uses expiry-only pools: history expires between rounds outside timing,
 //! so byte pressure cannot shed unread frames during a batch.
 //! `SESSION_EXPIRY_ONLY=1` advances the cache clock by a second instead of the 30s
-//! expiry window, retaining 30 rounds for profiling. It reports groups written and
-//! charged cache bytes every 10s during long runs, between rounds.
+//! expiry window, retaining 30 rounds for profiling. Every 10s of a long run it appends groups
+//! written and charged cache bytes, between rounds, to `moq-session-cache-<pid>.log` in the
+//! temporary directory, which outlasts the run: swole discards a passing run's stderr.
 //!
 //! `session_join_*` times a new viewer connecting, resolving a broadcast, and
 //! receiving its latest group, swept over what the relays already announce.
@@ -745,8 +746,8 @@ pub(crate) struct Room<B: Backend> {
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
 	cache_now: moq_net::clock::Instant,
-	/// Under `SESSION_EXPIRY_ONLY`, when the room was built and when it next reports its cache.
-	report: Option<(Instant, Duration)>,
+	/// Under `SESSION_EXPIRY_ONLY`, the cache report.
+	report: Option<Report>,
 }
 
 impl<B: Backend> Room<B> {
@@ -818,7 +819,7 @@ impl<B: Backend> Room<B> {
 				.collect(),
 			next: vec![0; shape.total()],
 			cache_now: moq_net::clock::Instant::now(),
-			report: std::env::var_os("SESSION_EXPIRY_ONLY").map(|_| (Instant::now(), Duration::from_secs(10))),
+			report: std::env::var_os("SESSION_EXPIRY_ONLY").map(|_| Report::open()),
 		};
 		room.writing.resize_with(room.watched.len(), || None);
 		room.reading.resize_with(shape.viewers * shape.watch, || None);
@@ -896,16 +897,12 @@ impl<B: Backend> Room<B> {
 			pool.poll(self.cache_now, &kio::Waiter::noop());
 		}
 		// Between rounds, so the report stays out of every measurement.
-		if let Some((began, next)) = self.report
-			&& began.elapsed() >= next
+		let charged = || self.pools().map(cache::Pool::used).sum::<u64>();
+		if let Some(report) = &self.report
+			&& report.due()
 		{
-			eprintln!(
-				"cache sample: elapsed={:.1}s groups={} charged={}",
-				began.elapsed().as_secs_f64(),
-				self.groups,
-				self.pools().map(cache::Pool::used).sum::<u64>()
-			);
-			self.report = Some((began, next + Duration::from_secs(10)));
+			let line = format!("groups={} charged={}", self.groups, charged());
+			self.report.as_mut().expect("checked above").write(&line);
 		}
 	}
 
@@ -1191,6 +1188,43 @@ fn cases(shapes: impl IntoIterator<Item = Shape>, filter: bool) -> Vec<Case> {
 				.map(move |&shape| Case { version, shape })
 		})
 		.collect()
+}
+
+/// Groups written and cache bytes charged, appended every 10s to a file that outlasts the run.
+pub(crate) struct Report {
+	file: std::fs::File,
+	began: Instant,
+	next: Duration,
+}
+
+impl Report {
+	const EVERY: Duration = Duration::from_secs(10);
+
+	fn open() -> Self {
+		let path = std::env::temp_dir().join(format!("moq-session-cache-{}.log", std::process::id()));
+		let file = std::fs::OpenOptions::new()
+			.create(true)
+			.append(true)
+			.open(&path)
+			.unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+		eprintln!("session: cache samples go to {}", path.display());
+		Self {
+			file,
+			began: Instant::now(),
+			next: Self::EVERY,
+		}
+	}
+
+	fn due(&self) -> bool {
+		self.began.elapsed() >= self.next
+	}
+
+	fn write(&mut self, sample: &str) {
+		use std::io::Write;
+		let elapsed = self.began.elapsed().as_secs_f64();
+		writeln!(self.file, "elapsed={elapsed:.1}s {sample}").expect("write the cache sample");
+		self.next += Self::EVERY;
+	}
 }
 
 /// A delivery room on its own current-thread runtime.
