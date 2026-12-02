@@ -690,46 +690,6 @@ rec {
           "rustc-dep-of-std" = [ "core" ];
         };
       };
-      "aes" = rec {
-        crateName = "aes";
-        version = "0.8.4";
-        edition = "2021";
-        sha256 = "1853796anlwp4kqim0s6wm1srl4ib621nm0cl2h3c8klsjkgfsdi";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
-            name = "cipher";
-            packageId = "cipher";
-          }
-          {
-            name = "cpufeatures";
-            packageId = "cpufeatures 0.2.17";
-            target =
-              { target, features }:
-              (
-                ("aarch64" == target."arch" or null)
-                || ("x86_64" == target."arch" or null)
-                || ("x86" == target."arch" or null)
-              );
-          }
-        ];
-        devDependencies = [
-          {
-            name = "cipher";
-            packageId = "cipher";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "zeroize" = [ "dep:zeroize" ];
-        };
-      };
       "ahash" = rec {
         crateName = "ahash";
         version = "0.8.12";
@@ -4908,37 +4868,6 @@ rec {
           ];
         };
       };
-      "cipher" = rec {
-        crateName = "cipher";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "1b9x9agg67xq5nq879z66ni4l08m6m3hqcshk37d4is4ysd3ngvp";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "crypto-common";
-            packageId = "crypto-common 0.1.7";
-          }
-          {
-            name = "inout";
-            packageId = "inout";
-          }
-        ];
-        features = {
-          "blobby" = [ "dep:blobby" ];
-          "block-padding" = [ "inout/block-padding" ];
-          "dev" = [ "blobby" ];
-          "rand_core" = [ "crypto-common/rand_core" ];
-          "std" = [
-            "alloc"
-            "crypto-common/std"
-            "inout/std"
-          ];
-          "zeroize" = [ "dep:zeroize" ];
-        };
-      };
       "clang-sys" = rec {
         crateName = "clang-sys";
         version = "1.9.1";
@@ -5903,7 +5832,7 @@ rec {
           "regex" = [ "dep:regex" ];
         };
       };
-      "convert_case 0.10.0" = rec {
+      "convert_case" = rec {
         crateName = "convert_case";
         version = "0.10.0";
         edition = "2021";
@@ -5918,19 +5847,6 @@ rec {
           }
         ];
 
-      };
-      "convert_case 0.4.0" = rec {
-        crateName = "convert_case";
-        version = "0.4.0";
-        edition = "2018";
-        sha256 = "03jaf1wrsyqzcaah9jf8l1iznvdw5mlsca2qghhzr9w27sddaib2";
-        authors = [
-          "David Purdum <purdum41@gmail.com>"
-        ];
-        features = {
-          "rand" = [ "dep:rand" ];
-          "random" = [ "rand" ];
-        };
       };
       "cookie-factory" = rec {
         crateName = "cookie-factory";
@@ -7204,37 +7120,6 @@ rec {
           "zeroize" = [ "hybrid-array/zeroize" ];
         };
       };
-      "ctr" = rec {
-        crateName = "ctr";
-        version = "0.9.2";
-        edition = "2021";
-        sha256 = "0d88b73waamgpfjdml78icxz45d95q7vi2aqa604b0visqdfws83";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "cipher";
-            packageId = "cipher";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "cipher";
-            packageId = "cipher";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "alloc" = [ "cipher/alloc" ];
-          "block-padding" = [ "cipher/block-padding" ];
-          "std" = [
-            "cipher/std"
-            "alloc"
-          ];
-          "zeroize" = [ "cipher/zeroize" ];
-        };
-      };
       "ctutils" = rec {
         crateName = "ctutils";
         version = "0.4.7";
@@ -7962,116 +7847,7 @@ rec {
         ];
 
       };
-      "derive_more 0.99.20" = rec {
-        crateName = "derive_more";
-        version = "0.99.20";
-        edition = "2018";
-        sha256 = "0zvz94kbc5d4r817wni1l7xk8f289nhf73vqk677p5rxlij4pnvf";
-        procMacro = true;
-        authors = [
-          "Jelte Fennema <github-tech@jeltef.nl>"
-        ];
-        dependencies = [
-          {
-            name = "convert_case";
-            packageId = "convert_case 0.4.0";
-            optional = true;
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "rustc_version";
-            packageId = "rustc_version";
-            optional = true;
-          }
-        ];
-        features = {
-          "convert_case" = [ "dep:convert_case" ];
-          "default" = [
-            "add_assign"
-            "add"
-            "as_mut"
-            "as_ref"
-            "constructor"
-            "deref"
-            "deref_mut"
-            "display"
-            "error"
-            "from"
-            "from_str"
-            "index"
-            "index_mut"
-            "into"
-            "into_iterator"
-            "iterator"
-            "mul_assign"
-            "mul"
-            "not"
-            "sum"
-            "try_into"
-            "is_variant"
-            "unwrap"
-          ];
-          "display" = [ "syn/extra-traits" ];
-          "error" = [ "syn/extra-traits" ];
-          "from" = [ "syn/extra-traits" ];
-          "generate-parsing-rs" = [ "peg" ];
-          "into" = [ "syn/extra-traits" ];
-          "is_variant" = [ "convert_case" ];
-          "mul" = [ "syn/extra-traits" ];
-          "mul_assign" = [ "syn/extra-traits" ];
-          "not" = [ "syn/extra-traits" ];
-          "peg" = [ "dep:peg" ];
-          "rustc_version" = [ "dep:rustc_version" ];
-          "testing-helpers" = [ "rustc_version" ];
-          "try_into" = [ "syn/extra-traits" ];
-          "unwrap" = [
-            "convert_case"
-            "rustc_version"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "add"
-          "add_assign"
-          "as_mut"
-          "as_ref"
-          "constructor"
-          "convert_case"
-          "default"
-          "deref"
-          "deref_mut"
-          "display"
-          "error"
-          "from"
-          "from_str"
-          "index"
-          "index_mut"
-          "into"
-          "into_iterator"
-          "is_variant"
-          "iterator"
-          "mul"
-          "mul_assign"
-          "not"
-          "rustc_version"
-          "sum"
-          "try_into"
-          "unwrap"
-        ];
-      };
-      "derive_more 2.1.1" = rec {
+      "derive_more" = rec {
         crateName = "derive_more";
         version = "2.1.1";
         edition = "2021";
@@ -8145,11 +7921,15 @@ rec {
           "unwrap" = [ "derive_more-impl/unwrap" ];
         };
         resolvedDefaultFeatures = [
+          "add"
           "debug"
           "default"
+          "deref"
           "display"
           "error"
           "from"
+          "into"
+          "mul"
           "std"
         ];
       };
@@ -8166,7 +7946,7 @@ rec {
         dependencies = [
           {
             name = "convert_case";
-            packageId = "convert_case 0.10.0";
+            packageId = "convert_case";
             optional = true;
           }
           {
@@ -8277,11 +8057,15 @@ rec {
           "unwrap" = [ "dep:convert_case" ];
         };
         resolvedDefaultFeatures = [
+          "add"
           "debug"
           "default"
+          "deref"
           "display"
           "error"
           "from"
+          "into"
+          "mul"
         ];
       };
       "digest 0.10.7" = rec {
@@ -8301,12 +8085,6 @@ rec {
           {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
-          }
-          {
-            name = "subtle";
-            packageId = "subtle";
-            optional = true;
-            usesDefaultFeatures = false;
           }
         ];
         features = {
@@ -8330,9 +8108,7 @@ rec {
           "block-buffer"
           "core-api"
           "default"
-          "mac"
           "std"
-          "subtle"
         ];
       };
       "digest 0.11.3" = rec {
@@ -12500,7 +12276,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
               "from"
               "display"
@@ -12858,33 +12634,7 @@ rec {
         ];
 
       };
-      "hmac 0.12.1" = rec {
-        crateName = "hmac";
-        version = "0.12.1";
-        edition = "2018";
-        sha256 = "0pmbr069sfg76z7wsssfk5ddcqd9ncp79fyz6zcm6yn115yc6jbc";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "mac" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "std" = [ "digest/std" ];
-        };
-      };
-      "hmac 0.13.0" = rec {
+      "hmac" = rec {
         crateName = "hmac";
         version = "0.13.0";
         edition = "2024";
@@ -14691,25 +14441,6 @@ rec {
         features = {
         };
       };
-      "inout" = rec {
-        crateName = "inout";
-        version = "0.1.4";
-        edition = "2021";
-        sha256 = "008xfl1jn9rxsq19phnhbimccf4p64880jmnpg59wqi07kk117w7";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "generic-array";
-            packageId = "generic-array";
-          }
-        ];
-        features = {
-          "block-padding" = [ "dep:block-padding" ];
-          "std" = [ "block-padding/std" ];
-        };
-      };
       "io-uring" = rec {
         crateName = "io-uring";
         version = "0.7.16";
@@ -16266,6 +15997,75 @@ rec {
         ];
         features = {
         };
+      };
+      "kodecs-srt" = rec {
+        crateName = "kodecs-srt";
+        version = "0.1.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/moq-dev/kodecs";
+          rev = "43cff49af1e74ecc98684f4c6a414fe12bf0c002";
+          sha256 = "0rfgbbglbd9zw7jbjn6b269bayfk94j83snrlml3r9bd9gf9x0dq";
+        };
+        libName = "kodecs_srt";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "array-init";
+            packageId = "array-init";
+          }
+          {
+            name = "arraydeque";
+            packageId = "arraydeque";
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "derive_more";
+            packageId = "derive_more";
+            features = [
+              "add"
+              "deref"
+              "display"
+              "into"
+              "mul"
+            ];
+          }
+          {
+            name = "keyed_priority_queue";
+            packageId = "keyed_priority_queue";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
+            name = "log";
+            packageId = "log";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "streaming-stats";
+            packageId = "streaming-stats";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
@@ -21502,6 +21302,15 @@ rec {
             packageId = "hang";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-srt";
+            packageId = "kodecs-srt";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21511,8 +21320,8 @@ rec {
             packageId = "moq-net";
           }
           {
-            name = "srt-tokio";
-            packageId = "srt-tokio";
+            name = "rand";
+            packageId = "rand 0.10.4";
           }
           {
             name = "thiserror";
@@ -21533,15 +21342,6 @@ rec {
             name = "hang";
             packageId = "hang";
             features = [ "async" ];
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "runtime" ];
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
           }
           {
             name = "tracing-subscriber";
@@ -23084,7 +22884,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "from" ];
           }
           {
@@ -37797,40 +37597,6 @@ rec {
         features = {
         };
       };
-      "pbkdf2" = rec {
-        crateName = "pbkdf2";
-        version = "0.12.2";
-        edition = "2021";
-        sha256 = "1wms79jh4flpy1zi8xdp4h8ccxv4d85adc6zjagknvppc5vnmvgq";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "mac" ];
-          }
-        ];
-        features = {
-          "default" = [ "hmac" ];
-          "hmac" = [ "dep:hmac" ];
-          "parallel" = [
-            "rayon"
-            "std"
-          ];
-          "password-hash" = [ "dep:password-hash" ];
-          "rayon" = [ "dep:rayon" ];
-          "sha1" = [ "dep:sha1" ];
-          "sha2" = [ "dep:sha2" ];
-          "simple" = [
-            "hmac"
-            "password-hash"
-            "sha2"
-          ];
-          "std" = [ "password-hash/std" ];
-        };
-      };
       "pem" = rec {
         crateName = "pem";
         version = "4.0.0";
@@ -41925,7 +41691,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
               "debug"
               "display"
@@ -43850,7 +43616,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "http";
@@ -44254,7 +44020,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "jiff";
@@ -44296,7 +44062,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "jiff";
@@ -45767,55 +45533,6 @@ rec {
           "parsed-types"
         ];
       };
-      "sha-1" = rec {
-        crateName = "sha-1";
-        version = "0.10.1";
-        edition = "2018";
-        sha256 = "1700fs5aiiailpd5h0ax4sgs2ngys0mqf3p4j0ry6j2p2zd8l1gm";
-        libName = "sha1";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
-            name = "cpufeatures";
-            packageId = "cpufeatures 0.2.17";
-            target =
-              { target, features }:
-              (
-                ("aarch64" == target."arch" or null)
-                || ("x86" == target."arch" or null)
-                || ("x86_64" == target."arch" or null)
-              );
-          }
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "asm" = [ "sha1-asm" ];
-          "default" = [ "std" ];
-          "oid" = [ "digest/oid" ];
-          "sha1-asm" = [ "dep:sha1-asm" ];
-          "std" = [ "digest/std" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
-      };
       "sha1" = rec {
         crateName = "sha1";
         version = "0.11.0";
@@ -46613,7 +46330,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "debug" ];
           }
           {
@@ -46644,7 +46361,7 @@ rec {
         dependencies = [
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "debug" ];
           }
           {
@@ -46870,180 +46587,6 @@ rec {
           "alloc"
           "pem"
         ];
-      };
-      "srt-protocol" = rec {
-        crateName = "srt-protocol";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "0ipj40fdbhhl956zw3hfzpbasdzhl7bdwin2kxg3ad2xrn2hly92";
-        libName = "srt_protocol";
-        authors = [
-          "Russell Greene <russellgreene8@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "aes";
-            packageId = "aes";
-          }
-          {
-            name = "array-init";
-            packageId = "array-init";
-          }
-          {
-            name = "arraydeque";
-            packageId = "arraydeque";
-          }
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "cipher";
-            packageId = "cipher";
-          }
-          {
-            name = "ctr";
-            packageId = "ctr";
-          }
-          {
-            name = "derive_more";
-            packageId = "derive_more 0.99.20";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-          }
-          {
-            name = "hmac";
-            packageId = "hmac 0.12.1";
-          }
-          {
-            name = "keyed_priority_queue";
-            packageId = "keyed_priority_queue";
-          }
-          {
-            name = "log";
-            packageId = "log";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "pbkdf2";
-            packageId = "pbkdf2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "regex";
-            packageId = "regex";
-          }
-          {
-            name = "sha-1";
-            packageId = "sha-1";
-          }
-          {
-            name = "streaming-stats";
-            packageId = "streaming-stats";
-          }
-          {
-            name = "take-until";
-            packageId = "take-until";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 1.0.69";
-          }
-          {
-            name = "url";
-            packageId = "url";
-          }
-        ];
-        features = {
-          "log_disable" = [ "log/max_level_off" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "srt-tokio" = rec {
-        crateName = "srt-tokio";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "1lvk6d1q00aqgx81nbdmygz2q9nx8qc2kqsl16q74mmcmy8cnm8a";
-        libName = "srt_tokio";
-        authors = [
-          "Russell Greene <russellgreene8@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
-            usesDefaultFeatures = false;
-            features = [
-              "std"
-              "async-await"
-            ];
-          }
-          {
-            name = "log";
-            packageId = "log";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "socket2";
-            packageId = "socket2 0.5.10";
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "net"
-              "time"
-              "test-util"
-              "macros"
-              "io-util"
-              "io-std"
-              "sync"
-            ];
-          }
-          {
-            name = "tokio-stream";
-            packageId = "tokio-stream";
-            features = [ "sync" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt-multi-thread" ];
-          }
-        ];
-        features = {
-          "ac-ffmpeg" = [ "dep:ac-ffmpeg" ];
-          "log_disable" = [ "log/max_level_off" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
       };
       "stable_deref_trait" = rec {
         crateName = "stable_deref_trait";
@@ -48053,17 +47596,6 @@ rec {
         sha256 = "05r4mwvlsclx1ayj65hpzjv3dn4wpi8j4xm695vydccf9k7r683v";
         authors = [
           "Oliver Giersch"
-        ];
-
-      };
-      "take-until" = rec {
-        crateName = "take-until";
-        version = "0.2.0";
-        edition = "2021";
-        sha256 = "1fqbg8pk6yl03k9pr411h6fvj8ygknx42w3bwv0khyx6vyh6znwb";
-        libName = "take_until";
-        authors = [
-          "Hannes De Valkeneer <hannes@de-valkeneer.be>"
         ];
 
       };
@@ -49133,75 +48665,6 @@ rec {
           "zlib" = [ "rustls/zlib" ];
         };
         resolvedDefaultFeatures = [ "tls12" ];
-      };
-      "tokio-stream" = rec {
-        crateName = "tokio-stream";
-        version = "0.1.19";
-        edition = "2021";
-        sha256 = "02s2ag7j40z8kx3yjy2g28l1wangawp3f1wlnwk7r99b105nzl53";
-        libName = "tokio_stream";
-        authors = [
-          "Tokio Contributors <team@tokio.rs>"
-        ];
-        dependencies = [
-          {
-            name = "futures-core";
-            packageId = "futures-core";
-          }
-          {
-            name = "pin-project-lite";
-            packageId = "pin-project-lite";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "sync" ];
-          }
-          {
-            name = "tokio-util";
-            packageId = "tokio-util";
-            optional = true;
-          }
-        ];
-        devDependencies = [
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "full"
-              "test-util"
-            ];
-          }
-        ];
-        features = {
-          "default" = [ "time" ];
-          "fs" = [ "tokio/fs" ];
-          "full" = [
-            "time"
-            "net"
-            "io-util"
-            "fs"
-            "rt"
-            "sync"
-            "signal"
-          ];
-          "io-util" = [ "tokio/io-util" ];
-          "net" = [ "tokio/net" ];
-          "rt" = [ "tokio/rt" ];
-          "signal" = [ "tokio/signal" ];
-          "sync" = [
-            "tokio/sync"
-            "tokio-util"
-          ];
-          "time" = [ "tokio/time" ];
-          "tokio-util" = [ "dep:tokio-util" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "sync"
-          "time"
-          "tokio-util"
-        ];
       };
       "tokio-tungstenite" = rec {
         crateName = "tokio-tungstenite";
@@ -58931,22 +58394,23 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "digest";
             packageId = "digest 0.10.7";
             rename = "digest-93f6ce9d446188ac";
-            features = [
-              "mac"
-              "std"
-            ];
+            features = [ "std" ];
           }
           {
             name = "digest";
@@ -59996,12 +59460,6 @@ rec {
             ];
           }
           {
-            name = "typenum";
-            packageId = "typenum";
-            usesDefaultFeatures = false;
-            features = [ "const-generics" ];
-          }
-          {
             name = "url";
             packageId = "url";
             features = [ "serde" ];
@@ -60398,32 +59856,37 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "derive_more-impl";
             packageId = "derive_more-impl";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "digest";
             packageId = "digest 0.10.7";
             rename = "digest-93f6ce9d446188ac";
-            features = [
-              "mac"
-              "std"
-            ];
+            features = [ "std" ];
           }
           {
             name = "digest";
@@ -61478,12 +60941,6 @@ rec {
               "env-filter"
               "local-time"
             ];
-          }
-          {
-            name = "typenum";
-            packageId = "typenum";
-            usesDefaultFeatures = false;
-            features = [ "const-generics" ];
           }
           {
             name = "url";

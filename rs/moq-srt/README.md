@@ -15,7 +15,7 @@ by its stream id `m=` mode:
   stream it to the caller, so `vlc srt://...` and `ffmpeg -i srt://...` can play
   any broadcast the origin carries (H.264/H.265 video, AAC/AC-3/MP2 audio).
 
-Pure Rust: SRT is provided by `srt-tokio`, with no libsrt or ffmpeg dependency.
+Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg dependency.
 
 ## Library
 

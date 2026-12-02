@@ -20,9 +20,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use srt_tokio::SrtSocket;
-
-use crate::server::{configure, serve_publish, serve_subscribe, settled, track};
+use crate::server::{options, serve_publish, serve_subscribe, settled, track};
+use crate::srt::Connection;
 use crate::{Config, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
@@ -57,8 +56,8 @@ impl Client {
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let mut socket = self.call(Mode::Publish).await?;
-		let tracking = track(&mut socket, export.wire.clone());
+		let socket = self.call(Mode::Publish).await?;
+		let tracking = track(&socket, export.wire.clone());
 		let options = crate::ts::Options {
 			latency: self.latency,
 			follow: export.follow,
@@ -84,8 +83,8 @@ impl Client {
 			program,
 			wire,
 		} = import;
-		let mut socket = self.call(Mode::Request).await?;
-		let tracking = track(&mut socket, wire);
+		let socket = self.call(Mode::Request).await?;
+		let tracking = track(&socket, wire);
 		settled(
 			tracking,
 			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
@@ -93,14 +92,18 @@ impl Client {
 		.await
 	}
 
-	async fn call(&self, mode: Mode) -> Result<SrtSocket> {
+	async fn call(&self, mode: Mode) -> Result<Connection> {
 		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
-		let socket = SrtSocket::builder()
-			.latency(self.latency)
-			.set(configure)
-			.call(self.addr, Some(&stream_id))
-			.await?;
-		tracing::info!(addr = %self.addr, resource = %self.resource, mode = mode.as_str(), "SRT caller connected");
+		let socket = crate::srt::call(self.addr, stream_id, options(self.latency)).await?;
+		let settings = socket.settings();
+		tracing::info!(
+			addr = %self.addr,
+			resource = %self.resource,
+			mode = mode.as_str(),
+			send_latency = ?settings.send_tsbpd_latency,
+			recv_latency = ?settings.recv_tsbpd_latency,
+			"SRT caller connected",
+		);
 		Ok(socket)
 	}
 }
@@ -142,14 +145,15 @@ mod tests {
 	use std::net::SocketAddr;
 	use std::time::Duration;
 
-	use srt_protocol::protocol::pending_connection::ConnectionReject;
-	use srt_tokio::access::RejectReason;
+	use kodecs_srt::access::{RejectReason, ServerRejectReason};
+	use kodecs_srt::protocol::pending_connection::ConnectionReject;
 
 	use super::*;
 	use crate::server::{Reject, Request, Server};
 
 	/// An SRT server on an ephemeral loopback port.
 	async fn loopback() -> (Server, SocketAddr) {
+		kio::clock::host_time(); // real SRT sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
 			.await
 			.unwrap();
@@ -256,7 +260,7 @@ mod tests {
 	/// only hands the verdict to the listener, so dropping the [`Server`] before the
 	/// caller's handshake completes stops the listener that still owes it the
 	/// rejection packet, and the caller times out instead.
-	async fn rejected(mode: Mode, reason: Reject, code: i32) {
+	async fn rejected(mode: Mode, reason: Reject, expected: ServerRejectReason) {
 		let (mut server, addr) = loopback().await;
 		let client = Client::new(addr, "cam0", Config::default()).unwrap();
 
@@ -281,17 +285,17 @@ mod tests {
 		assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
 		assert_eq!(
 			err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()),
-			Some(&ConnectionReject::Rejected(RejectReason::CoreUnrecognized(code)))
+			Some(&ConnectionReject::Rejected(RejectReason::Server(expected)))
 		);
 	}
 
 	#[tokio::test]
 	async fn publish_rejection_carries_unauthorized_code() {
-		rejected(Mode::Publish, Reject::Unauthorized, 1401).await;
+		rejected(Mode::Publish, Reject::Unauthorized, ServerRejectReason::Unauthorized).await;
 	}
 
 	#[tokio::test]
 	async fn play_rejection_carries_unavailable_code() {
-		rejected(Mode::Request, Reject::Unavailable, 1503).await;
+		rejected(Mode::Request, Reject::Unavailable, ServerRejectReason::Down).await;
 	}
 }

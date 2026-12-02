@@ -227,9 +227,8 @@ impl Subscriber {
 	/// that far behind the source, a frame arriving later is dropped, and a stalled group is
 	/// skipped once it falls that far behind the newest content. We reuse the locally configured SRT receive latency for
 	/// it, the same budget an SRT hop gives a packet. It's the configured value,
-	/// not the handshake result (srt-tokio doesn't expose the negotiated latency),
-	/// so a peer that requests a higher receive latency gets a larger actual
-	/// buffer than this delay.
+	/// not the one the handshake negotiated, so a peer that requests a higher
+	/// receive latency gets a larger actual buffer than this delay.
 	///
 	/// Returns `Ok(None)` if the broadcast can never be served (path outside the
 	/// consumer's scope, or the origin closed). Otherwise waits for the broadcast

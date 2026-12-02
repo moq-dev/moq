@@ -31,14 +31,15 @@
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
 //!
-//! Pure Rust: SRT is provided by `srt-tokio`, with no libsrt or ffmpeg
-//! dependency.
+//! Pure Rust: SRT is provided by the sans-io `kodecs-srt`, driven on tokio here, with no
+//! libsrt or ffmpeg dependency.
 
 #![warn(missing_docs)]
 
 mod dial;
 mod error;
 mod server;
+mod srt;
 mod ts;
 
 pub use dial::Client;
