@@ -105,7 +105,7 @@ impl crypto::Session for TlsSession {
 		}
 	}
 
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		let Tls::Live {
 			inner,
 			got_handshake_data,
@@ -117,7 +117,12 @@ impl crypto::Session for TlsSession {
 				"TLS message after the handshake".into(),
 			));
 		};
-		inner.read_hs(buf).map_err(|e| {
+		let space = match space {
+			crate::SpaceId::Initial => rustls::quic::Space::Initial,
+			crate::SpaceId::Handshake => rustls::quic::Space::Handshake,
+			crate::SpaceId::Data => rustls::quic::Space::ApplicationData,
+		};
+		inner.read_hs_in_space(buf, space).map_err(|e| {
 			if let Some(alert) = inner.alert() {
 				TransportError {
 					code: TransportErrorCode::crypto(alert.into()),
@@ -487,6 +492,8 @@ fn rustls_version(version: crate::Version) -> Version {
 mod tests {
 	use super::*;
 
+	// Feeds each flight whole, whatever its spaces, which `read_hs_in_space` would refuse.
+	#[allow(deprecated, reason = "the test loop doesn't track packet number spaces")]
 	fn handshake(
 		client: Arc<rustls::ClientConfig>,
 		server: Arc<rustls::ServerConfig>,
@@ -569,6 +576,54 @@ mod tests {
 		assert_eq!(
 			handshake(wrapped_client.inner, wrapped_server.inner),
 			(rustls::HandshakeKind::Resumed, false, false)
+		);
+	}
+
+	/// A ClientHello split across packet number spaces is refused with a TLS alert (RFC 9001
+	/// section 4.1.3), while the same split within one space is read.
+	#[test]
+	fn handshake_message_split_across_spaces_is_refused() {
+		let identity = (|| -> std::result::Result<_, rcgen::Error> {
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
+			params.serial_number = Some(1u64.into());
+			let cert = params.self_signed(&signing_key)?;
+			Ok(rcgen::CertifiedKey { cert, signing_key })
+		})()
+		.unwrap();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(identity.cert.der().clone()).unwrap();
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let client = Arc::new(QuicClientConfig::new(Arc::new(client)));
+		let server = QuicServerConfig::inner(
+			vec![identity.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		let server = Arc::new(QuicServerConfig::new(Arc::new(server)));
+		let params = TransportParameters::default();
+
+		let mut hello = Vec::new();
+		let mut session =
+			crypto::ClientConfig::start_session(client, crate::Version::V1, "localhost", &params).unwrap();
+		session.write_handshake(&mut hello);
+		let (head, tail) = hello.split_at(hello.len() / 2);
+
+		let start = || crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
+		let mut same = start();
+		assert!(!same.read_handshake(crate::SpaceId::Initial, head).unwrap());
+		assert!(same.read_handshake(crate::SpaceId::Initial, tail).unwrap());
+
+		let mut split = start();
+		assert!(!split.read_handshake(crate::SpaceId::Initial, head).unwrap());
+		let err = split.read_handshake(crate::SpaceId::Handshake, tail).unwrap_err();
+		assert_eq!(
+			err.code,
+			TransportErrorCode::crypto(rustls::AlertDescription::UnexpectedMessage.into())
 		);
 	}
 

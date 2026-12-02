@@ -72,8 +72,8 @@ impl crypto::Session for LimitedSession {
 	fn is_handshaking(&self) -> bool {
 		self.0.is_handshaking()
 	}
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-		self.0.read_handshake(buf)
+	fn read_handshake(&mut self, space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+		self.0.read_handshake(space, buf)
 	}
 	fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
 		self.0.transport_parameters()

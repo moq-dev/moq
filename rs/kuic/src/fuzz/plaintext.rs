@@ -134,7 +134,7 @@ impl crypto::Session for Session {
 		self.received < MESSAGES
 	}
 
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, _space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		if self.received == MESSAGES {
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"plaintext handshake data after the handshake",

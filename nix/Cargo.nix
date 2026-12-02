@@ -43420,9 +43420,9 @@ rec {
       };
       "rustls" = rec {
         crateName = "rustls";
-        version = "0.23.46";
+        version = "0.23.47";
         edition = "2021";
-        sha256 = "1pwg7i8drr70374amj96952cils9mpwyijd5rx1mqdp9q3c3pqa8";
+        sha256 = "1378yrq40ldv0ch95xj8zcdjvnbsyipb4l2czmrxi4qdq53ygh2a";
         dependencies = [
           {
             name = "once_cell";

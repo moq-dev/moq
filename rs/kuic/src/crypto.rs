@@ -62,7 +62,10 @@ pub(crate) trait Session: Send + Sync + 'static {
 	/// handshake data is available. Future calls will always return false.
 	///
 	/// On success, returns `true` iff `self.handshake_data()` has been populated.
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+	///
+	/// `space` is the packet number space the data arrived in: a handshake message must not span
+	/// two (RFC 9001 section 4.1.3).
+	fn read_handshake(&mut self, space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
 	/// The peer's QUIC transport parameters
 	///
