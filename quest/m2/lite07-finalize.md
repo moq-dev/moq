@@ -303,6 +303,12 @@ Decided 2026-11-30 (maintainer, `/quest-plan` on group aborts and per-group erro
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
 
+Decided 2026-12-02 (maintainer, /quest-run): ✅ the two remaining lite-07 proof families ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) keep gating the freeze, and only a counterexample that needs a lite-07 wire change blocks it (implementation fixes go to m3), since this area changed the wire on 2026-12-02 ([moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307)'s history-floor start) and [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) may need another; #10346 is settled before the freeze. The release reviews that need no frozen wire (api-review, feature-review, feature-flags) start now instead of after m2 (rejected: keeping every release review behind m2; moving the proofs to m4 and freezing without them).
+
+## Waiting
+
+- moq-dev/moq: [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) (a lite-07 reader that widens its max receives recovered groups outside the new budget) is settled before the freeze: either the issue is closed by a fix that landed, or this Plan records whether its fix needs a lite-07 wire change (if it does, its m2 fix quest is added to this quest's Required before this item clears; if not, the fix is an m3 quest and the Plan says so). Check the issue's closing PR or that record, since a duplicate closure alone does not settle it.
+
 ## Required
 
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants/README.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
