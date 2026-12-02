@@ -1014,7 +1014,7 @@ new series. A matching fingerprint reproduces CI's counts only when the
 bench executables' directory is as long as CI's: some counts follow that
 path's length, which still lands on the heap
 ([kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121)). To
-reproduce a nightly count, set `CARGO_TARGET_DIR` to a directory of 32
+reproduce a nightly count, set `CARGO_TARGET_DIR` to an absolute path of 32
 characters, as long as `/home/runner/work/moq/moq/target`. On x86-64 Linux:
 
 ```bash
@@ -1031,9 +1031,9 @@ names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
-has, so a package or target only one side has reads as added or removed. Not
-every count repeats yet (`quest/m3/repeatable-instruction-counts.md`), so recount
-a change it reports with `--jobs 1`, as CI counts, before trusting it. It keeps the worktree and its build for
+has, so a package or target only one side has reads as added or removed. Both
+sides' executables share one path, so a change it reports repeats at any
+`--jobs`, though its counts match a nightly's only as above. It keeps the worktree and its build for
 the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
 
