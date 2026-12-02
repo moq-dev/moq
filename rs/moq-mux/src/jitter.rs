@@ -1339,6 +1339,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.deadline(&clock, decode)
 	}
 
+	/// Project a deadline without admitting the frame or steering the clock.
+	pub(crate) fn projected(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let track = self.tracks.get(key)?;
+		if self.acquire.is_some() || track.restart != restart {
+			return None;
+		}
+		self.at(track.generation, decode)
+	}
+
 	/// When a frame decoding at `decode` goes out on `clock`, if any instant holds it.
 	fn deadline(&self, clock: &Clock, decode: Decode) -> Option<Instant> {
 		// Signed, since a frame can decode before the one that anchored the clock.

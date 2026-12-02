@@ -769,11 +769,13 @@ impl ExportSource {
 				Bound::Unbounded => track,
 				floor => track.with_range((floor, Bound::Unbounded)),
 			};
+			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
 			// The subscription states no min once its range starts at a time, so the consumer
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay));
+				.skipping_at(self.skip.unwrap_or(self.delay))
+				.with_opaque_groups(opaque);
 			let consumer = match live {
 				true => consumer.live(),
 				false => consumer,

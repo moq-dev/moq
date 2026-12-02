@@ -25,7 +25,7 @@ export { UnsupportedVersion, VERSION } from "./version.ts";
 export const PassthroughTrackSchema = z.looseObject({
 	track: z.string(),
 	randomAccess: z._default(z.boolean(), false),
-	pcrPid: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	pcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
 });
 
 /** A Hang MPEG-TS passthrough track and its pacing PID. */

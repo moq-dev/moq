@@ -30,6 +30,7 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// run until that time plus the delay on the jitter buffer's clock, which follows the
 /// source's, then spreads its packets evenly up to the next object's time, seven at a time
 /// (a UDP datagram's worth), so the output keeps the source's rate whatever the arrival jitter.
+/// If a second PCR has not arrived by a run's deadline, it goes out on the clock recovered so far.
 /// An object whose successor is not yet buffered when it comes due, follows a loss, or is more
 /// than ISO 13818-1's 100 ms PCR interval ahead, goes out whole, as does every object under no
 /// delay.
@@ -60,12 +61,9 @@ pub struct Release {
 	/// When the track was subscribed. Nothing it delivers reached the release before then,
 	/// however long the cache held it.
 	subscribed: Instant,
-	finished: bool,
+	feed: Feed,
 	/// Where the track read before its identity went stopped, for that identity's return.
 	resume: Option<Resume>,
-	/// The publisher left with this error; it is reported once what the jitter buffer holds
-	/// has gone out on its clock.
-	failed: Option<crate::Error>,
 	/// An object has gone out.
 	released: bool,
 	/// Timeline restarts and gaps counted by tracks read before the current one, whose own
@@ -83,7 +81,20 @@ pub struct Release {
 	/// The object going out, a run at a time.
 	spread: Option<Spread>,
 	timer: Option<Pin<Box<Sleep>>>,
+	estimate_timer: Option<Pin<Box<Sleep>>>,
 	replay: bool,
+}
+
+enum Feed {
+	Reading,
+	Ended,
+	/// Report the error after every timed run of the departing publisher has gone out.
+	Left(crate::Error),
+	/// Drain data already read on the old clock before admitting the new track.
+	Switching {
+		resume_clock: bool,
+		clean: bool,
+	},
 }
 
 /// The identity and reader of the track chosen from the catalog.
@@ -201,9 +212,8 @@ impl Release {
 			track: None,
 			clock: Clock::default(),
 			subscribed: kio::clock::now(),
-			finished: false,
+			feed: Feed::Reading,
 			resume: None,
-			failed: None,
 			released: false,
 			restarts: 0,
 			gaps: 0,
@@ -213,6 +223,7 @@ impl Release {
 			skipped: 0,
 			spread: None,
 			timer: None,
+			estimate_timer: None,
 			replay: false,
 		};
 		Ok(release)
@@ -274,73 +285,30 @@ impl Release {
 	/// ends.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
-		while let Some(catalog) = self.catalog.as_mut() {
-			match catalog.poll_next(waiter) {
-				Poll::Ready(Ok(Some(snapshot))) => {
-					self.cataloged = true;
-					let target = Self::target(self.format, &snapshot.value, catalog.mpeg2ts(), self.source.path())?;
-					self.update_catalog(target, &snapshot.value)?;
+		loop {
+			if !matches!(self.feed, Feed::Switching { .. }) {
+				while let Some(catalog) = self.catalog.as_mut() {
+					match catalog.poll_next(waiter) {
+						Poll::Ready(Ok(Some(snapshot))) => {
+							self.cataloged = true;
+							let target =
+								Self::target(self.format, &snapshot.value, catalog.mpeg2ts(), self.source.path())?;
+							self.update_catalog(target, &snapshot.value)?;
+						}
+						Poll::Ready(Ok(None)) => self.catalog = None,
+						Poll::Ready(Err(err)) => self.leave(err)?,
+						Poll::Pending => break,
+					}
 				}
-				Poll::Ready(Ok(None)) => self.catalog = None,
-				Poll::Ready(Err(err)) => self.leave(err)?,
-				Poll::Pending => break,
 			}
-		}
-
-		while let Some(track) = self.track.as_mut() {
-			if self.jitter.full(&(), waiter) {
-				let _ = track.source.poll_received(waiter);
-				break;
-			}
-			let mut ready = self.clock.next(self.delay.is_zero())?;
-			if ready.is_none() && self.finished {
-				self.clock.finish()?;
-				ready = self.clock.next(self.delay.is_zero())?;
-			}
-			if let Some(Timed {
-				frame,
-				arrived,
-				restart,
-				after_loss,
-			}) = ready
+			self.fill(waiter)?;
+			if let Feed::Switching { resume_clock, .. } = self.feed
+				&& self.clock.is_empty()
 			{
-				// Judge lateness by when the object landed, including time spent waiting for a PCR.
-				let lost = std::mem::take(&mut self.lost);
-				let arrival = Arrival {
-					arrived: arrived.max(self.subscribed),
-					read: kio::clock::now(),
-					decode: frame.timestamp.try_into()?,
-					restart: self.restarts + restart,
-					sync: frame.keyframe || self.released,
-					leading: false,
-					bytes: frame.payload.len(),
-					item: Held {
-						frame,
-						after_loss: after_loss || lost,
-					},
-				};
-				if self.jitter.push((), arrival)? == Push::Late {
-					self.lost = true;
-					tracing::warn!(track = %track.name, dropped = self.jitter.dropped(), "object missed its deadline; dropped");
-				}
+				self.switch_clock(resume_clock)?;
 				continue;
 			}
-			if self.finished {
-				break;
-			}
-			match track.source.poll_event(waiter) {
-				Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => {
-					let skipped = track.source.skips();
-					let after_loss = skipped != self.skipped;
-					self.skipped = skipped;
-					self.clock.push(frame, arrived, after_loss)?;
-				}
-				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
-				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
-				Poll::Ready(Ok(None)) => self.finished = true,
-				Poll::Ready(Err(err)) => self.leave(err)?,
-				Poll::Pending => break,
-			}
+			break;
 		}
 
 		if self.spread.is_none()
@@ -372,29 +340,106 @@ impl Release {
 					}
 					return Poll::Ready(Ok(Some(run)));
 				}
-				let wake = spread.due(spread.sent);
-				let timer = self
-					.timer
-					.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(wake)));
-				if timer.deadline() != wake {
-					timer.as_mut().reset(wake);
-				}
-				if waiter.poll_future(timer.as_mut()).is_pending() {
-					return Poll::Pending;
-				}
+				std::task::ready!(poll_deadline(&mut self.timer, spread.due(spread.sent), waiter));
 			}
 		}
 		let ended = match &self.track {
-			Some(_) => self.finished && self.clock.is_empty(),
+			Some(_) => !matches!(self.feed, Feed::Reading) && self.clock.is_empty(),
 			None => self.catalog.is_none(),
 		};
 		if !(ended && self.jitter.is_empty()) {
 			return Poll::Pending;
 		}
-		match self.failed.take() {
-			Some(err) => Poll::Ready(Err(err)),
-			None => Poll::Ready(Ok(None)),
+		match std::mem::replace(&mut self.feed, Feed::Ended) {
+			Feed::Left(err) => Poll::Ready(Err(err)),
+			_ => Poll::Ready(Ok(None)),
 		}
+	}
+
+	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		while let Some(track) = self.track.as_mut() {
+			if self.jitter.full(&(), waiter) {
+				if matches!(self.feed, Feed::Reading) {
+					let _ = track.source.poll_received(waiter);
+				}
+				break;
+			}
+			let mut ready = self.clock.next(self.delay.is_zero())?;
+			if ready.is_none() && !matches!(self.feed, Feed::Reading) {
+				let clean = matches!(self.feed, Feed::Ended | Feed::Switching { clean: true, .. });
+				if !clean && self.clock.discard_unclocked() {
+					self.gaps += 1;
+				}
+				self.clock.finish()?;
+				ready = self.clock.next(self.delay.is_zero())?;
+			}
+			if let Some(Timed {
+				frame,
+				arrived,
+				read,
+				restart,
+				after_loss,
+			}) = ready
+			{
+				// Judge lateness by when the object landed, including time spent waiting for a PCR.
+				let lost = std::mem::take(&mut self.lost);
+				let arrival = Arrival {
+					arrived: arrived.max(self.subscribed),
+					read,
+					decode: frame.timestamp.try_into()?,
+					restart: self.restarts + restart,
+					sync: frame.keyframe || self.released,
+					leading: false,
+					bytes: frame.payload.len(),
+					item: Held {
+						frame,
+						after_loss: after_loss || lost,
+					},
+				};
+				if self.jitter.push((), arrival)? == Push::Late {
+					self.lost = true;
+					tracing::warn!(track = %track.name, dropped = self.jitter.dropped(), "object missed its deadline; dropped");
+				}
+				continue;
+			}
+			if !matches!(self.feed, Feed::Reading) {
+				break;
+			}
+			match track.source.poll_event(waiter) {
+				Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => {
+					let skipped = track.source.skips();
+					let after_loss = skipped != self.skipped;
+					self.skipped = skipped;
+					self.clock.push(frame, arrived, after_loss)?;
+				}
+				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
+				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
+				Poll::Ready(Ok(None)) => self.feed = Feed::Ended,
+				Poll::Ready(Err(err)) => self.leave(err)?,
+				Poll::Pending => {
+					if !self.extrapolate(waiter)? {
+						break;
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+
+	fn extrapolate(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
+		let Some((timestamp, read, restart)) = self.clock.estimate()? else {
+			self.estimate_timer = None;
+			return Ok(false);
+		};
+		let deadline = self
+			.jitter
+			.projected(&(), self.restarts + restart, timestamp.try_into()?)
+			.unwrap_or_else(|| read.saturating_add(self.delay));
+		if poll_deadline(&mut self.estimate_timer, deadline, waiter).is_pending() {
+			return Ok(false);
+		}
+		self.clock.extrapolate(timestamp);
+		Ok(true)
 	}
 
 	/// The catalog or track failed with `err`. Only a publisher that left is survivable: reading
@@ -406,8 +451,7 @@ impl Release {
 			return Err(err);
 		}
 		self.catalog = None;
-		self.finished = true;
-		self.failed = Some(err);
+		self.feed = Feed::Left(err);
 		Ok(())
 	}
 
@@ -498,6 +542,34 @@ impl Release {
 		}
 		Ok(())
 	}
+
+	fn switch_clock(&mut self, resume_clock: bool) -> crate::Result<()> {
+		if let Some(track) = self.track.take() {
+			self.gaps += track.source.skips();
+		}
+		self.skipped = 0;
+		self.estimate_timer = None;
+		if resume_clock {
+			self.clock.loss()?;
+		} else {
+			self.lost = true;
+			self.restarts += self.clock.restarts + 1;
+			self.clock = Clock::default();
+		}
+		self.feed = Feed::Reading;
+		Ok(())
+	}
+}
+
+fn poll_deadline(timer: &mut Option<Pin<Box<Sleep>>>, wake: Instant, waiter: &kio::Waiter) -> Poll<()> {
+	if wake <= kio::clock::now() {
+		return Poll::Ready(());
+	}
+	let timer = timer.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(wake)));
+	if timer.deadline() != wake {
+		timer.as_mut().reset(wake);
+	}
+	waiter.poll_future(timer.as_mut())
 }
 
 struct Target {
@@ -527,17 +599,18 @@ impl super::follower::sealed::Followed for Release {
 	}
 
 	fn departed(&self) -> Option<&crate::Error> {
-		self.failed.as_ref()
+		match &self.feed {
+			Feed::Left(err) => Some(err),
+			_ => None,
+		}
 	}
 
 	fn depart(&mut self, err: crate::Error) -> crate::Result<()> {
 		self.leave(err)
 	}
 
-	/// Drop the track being read and read the passthrough track `catalog` names next. What the
-	/// jitter buffer holds still goes out on its clock. The same identity returning carries on
-	/// past the group it was reading; another opens a new timeline, whose clock owes the old
-	/// one nothing.
+	/// Stop reading the old track and drain all received runs on its clock. The same identity
+	/// returning resumes at the cursor, while another starts a new clock at its live edge.
 	fn followed(
 		&mut self,
 		broadcast: &moq_net::broadcast::Consumer,
@@ -545,30 +618,31 @@ impl super::follower::sealed::Followed for Release {
 		_follow: Duration,
 	) -> crate::Result<()> {
 		let same = self.identity.is_some() && broadcast.info().identity == self.identity;
-		let track = self.track.take();
-		if let Some(track) = &track {
-			self.gaps += track.source.skips();
-		}
-		// The next track's counts start over, and its first object follows whatever the switch lost.
-		self.skipped = 0;
-		self.lost = true;
 		if same {
 			self.source.pin(broadcast);
-			// A track never read has no cursor, but an earlier one still might.
-			if let Some(track) = &track {
-				self.resume = Some(track.source.resume());
-			}
 		} else {
 			self.source = self.source.switched(broadcast);
 			self.identity = broadcast.info().identity.clone();
 			self.resume = None;
-			self.restarts += self.clock.restarts + 1;
-			self.clock = Clock::default();
 		}
+		let resume_clock = same
+			&& !matches!(
+				self.feed,
+				Feed::Switching {
+					resume_clock: false,
+					..
+				}
+			);
+		if let Some(track) = self.track.as_mut() {
+			if resume_clock {
+				self.resume = Some(track.source.resume());
+			}
+			track.source.stop();
+		}
+		let clean = matches!(self.feed, Feed::Ended | Feed::Switching { clean: true, .. });
+		self.feed = Feed::Switching { resume_clock, clean };
 		self.catalog = Some(catalog);
 		self.cataloged = false;
-		self.finished = false;
-		self.failed = None;
 		Ok(())
 	}
 

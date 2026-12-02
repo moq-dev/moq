@@ -33,7 +33,7 @@ pub(super) struct Clock {
 	// The samples straddle the pending runs, except at a loss, a restart, or EOF.
 	samples: VecDeque<Sample>,
 	last: Option<(u16, u64, Sample)>,
-	last_decoded: u64,
+	last_micros: Option<u64>,
 	pending: VecDeque<(u64, Timed)>,
 	ready: VecDeque<Timed>,
 	pending_bytes: u64,
@@ -44,6 +44,7 @@ pub(super) struct Clock {
 pub(super) struct Timed {
 	pub frame: Frame,
 	pub arrived: Instant,
+	pub read: Instant,
 	pub restart: u64,
 	pub after_loss: bool,
 }
@@ -51,6 +52,7 @@ pub(super) struct Timed {
 struct Input {
 	frame: Frame,
 	arrived: Instant,
+	read: Instant,
 	from: usize,
 	cursor: usize,
 	after_loss: bool,
@@ -102,6 +104,7 @@ impl Clock {
 		self.input.push_back(Input {
 			frame,
 			arrived,
+			read: kio::clock::now(),
 			from: 0,
 			cursor: 0,
 			after_loss: after_loss || probe_loss,
@@ -181,6 +184,39 @@ impl Clock {
 		self.drain(false, false)
 	}
 
+	/// Discard packets that cannot be paced after a publisher leaves before the first PCR.
+	pub(super) fn discard_unclocked(&mut self) -> bool {
+		if self.last.is_some() || self.is_empty() {
+			return false;
+		}
+		self.input.clear();
+		self.pending.clear();
+		self.pending_bytes = 0;
+		self.probed = self.offset;
+		self.probe_bytes = 0;
+		true
+	}
+
+	/// The opening packet run's provisional time if the next sample has yet to arrive.
+	pub(super) fn estimate(&self) -> crate::Result<Option<(moq_net::Timestamp, Instant, u64)>> {
+		// A sample from before missing packets says nothing about their successor's rate.
+		if self.samples.is_empty() {
+			return Ok(None);
+		}
+		let Some((at, item)) = self.pending.front() else {
+			return Ok(None);
+		};
+		let Some(timestamp) = self.timestamp(*at)? else {
+			return Ok(None);
+		};
+		Ok(Some((timestamp, item.read, item.restart)))
+	}
+
+	/// Commit the next run's extrapolated time once its deadline leaves no time for another PCR.
+	pub(super) fn extrapolate(&mut self, timestamp: moq_net::Timestamp) {
+		self.make_ready(timestamp);
+	}
+
 	fn enqueue(&mut self, input: &mut Input, end: u64) -> crate::Result<()> {
 		if input.from == input.cursor {
 			return Ok(());
@@ -207,6 +243,7 @@ impl Clock {
 			Timed {
 				frame,
 				arrived: input.arrived,
+				read: input.read,
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
 			},
@@ -231,7 +268,7 @@ impl Clock {
 					} else {
 						locate(at, &self.samples)
 					}
-					.max(self.last_decoded)
+					.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO)
 				} else {
 					last.ticks + step
 				};
@@ -243,6 +280,23 @@ impl Clock {
 			}
 		}
 
+		// A subscriber can start just before wrap, with its first sample just after zero.
+		// Choose the next era while no timestamp has been committed, so the opening
+		// bytes retain their spacing rather than all extrapolating to zero.
+		if self.last_micros.is_none()
+			&& let [first] = self.samples.make_contiguous()
+			&& let Some((opening, _)) = self.pending.front()
+			&& *opening < first.at - PCR_OFFSET
+		{
+			let back =
+				(u128::from(first.at - opening) * u128::from(ticks - first.ticks)).div_ceil(u128::from(at - first.at));
+			let eras = back
+				.saturating_sub(u128::from(first.ticks))
+				.div_ceil(u128::from(PCR_WRAP));
+			let lift = eras as u64 * PCR_WRAP;
+			first.ticks += lift;
+			ticks += lift;
+		}
 		let sample = Sample { at, ticks };
 		self.last = Some((pid, raw, sample));
 		self.samples.push_back(sample);
@@ -261,18 +315,31 @@ impl Clock {
 			if interpolating && !immediate && (self.samples.len() < 2 || *at > last.at - PCR_OFFSET) {
 				break;
 			}
-			let (at, mut item) = self.pending.pop_front().unwrap();
-			let ticks = if self.samples.is_empty() {
-				last.ticks
-			} else {
-				locate(at, &self.samples)
-			};
-			self.last_decoded = self.last_decoded.max(ticks);
-			item.frame.timestamp = moq_net::Timestamp::from_micros(self.last_decoded / TICKS_PER_MICRO)?;
-			self.pending_bytes -= item.frame.payload.len() as u64;
-			self.ready.push_back(item);
+			let timestamp = self.timestamp(*at)?.expect("the clock has a PCR sample");
+			self.make_ready(timestamp);
 		}
 		Ok(())
+	}
+
+	fn timestamp(&self, at: u64) -> crate::Result<Option<moq_net::Timestamp>> {
+		let Some((_, _, last)) = self.last else {
+			return Ok(None);
+		};
+		let ticks = if self.samples.is_empty() {
+			last.ticks
+		} else {
+			locate(at, &self.samples)
+		};
+		let micros = self.last_micros.unwrap_or_default().max(ticks / TICKS_PER_MICRO);
+		Ok(Some(moq_net::Timestamp::from_micros(micros)?))
+	}
+
+	fn make_ready(&mut self, timestamp: moq_net::Timestamp) {
+		let (_, mut item) = self.pending.pop_front().expect("the run is pending");
+		self.last_micros = Some(timestamp.value());
+		item.frame.timestamp = timestamp;
+		self.pending_bytes -= item.frame.payload.len() as u64;
+		self.ready.push_back(item);
 	}
 
 	fn tables(&mut self, pid: u16, packet: &[u8; TsPacket::SIZE]) {

@@ -94,7 +94,7 @@ These land with the next breaking release.
   to the legacy `webtransport` format, so upgrade such clients before relays.
 
 - **Data-track breaks are an object with no bytes** (#5815). A hang data
-  track (TS private PES, sections, passthrough, text) marks a discontinuity with a
+  track (TS private PES, sections, text) marks a discontinuity with a
   group of one empty object instead of a skipped group. Older consumers fail
   to decode it, so upgrade exporters and players before publishers.
 

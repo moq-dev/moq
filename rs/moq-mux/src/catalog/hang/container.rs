@@ -56,6 +56,10 @@ impl Wire {
 		Self(Format::Mpeg2ts)
 	}
 
+	pub(crate) fn is_mpeg2ts(&self) -> bool {
+		matches!(self.0, Format::Mpeg2ts)
+	}
+
 	/// Configure a wire format for an explicitly named media role.
 	pub fn new(container: &hang::catalog::Container, kind: Kind) -> crate::Result<Self> {
 		match container {
@@ -197,7 +201,7 @@ impl Container for Wire {
 				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(mpeg2ts::ts::TsPacket::SIZE) {
 					return Err(crate::Error::InvalidTsObject);
 				}
-				// The media reader requires a time. Untimed group keys are opaque, and
+				// An untimed track uses the ordered reader without timestamp-based skips.
 				// Release replaces this placeholder before presenting any bytes.
 				let timestamp = if frame.timestamp.scale().is_some() {
 					frame.timestamp

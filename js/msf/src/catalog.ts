@@ -34,7 +34,7 @@ const trackShape = {
 	/** MPEG-2 TS program number, or the reference program of a multiplex. */
 	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
 	/** PID carrying the reference program clock. */
-	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
 	/** Whether every group's first object contains a random access point. */
 	mpeg2tsRandomAccess: z.optional(z.boolean()),
 	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */

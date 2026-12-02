@@ -370,7 +370,7 @@ async fn untimed_msfts_uses_pcr_inside_objects() {
 		))
 		.unwrap();
 	let track = broadcast
-		.create_track("program-1", moq_net::track::Info::default())
+		.create_track("program-1", moq_net::track::Info::default().with_max_age(RECORDING))
 		.unwrap();
 	let mut mux = fixture::Mux::default();
 	for i in 0..12 {
@@ -383,24 +383,202 @@ async fn untimed_msfts_uses_pcr_inside_objects() {
 		mux.fill(0x1fff, 7);
 	}
 	let expected = mux.bytes();
-	let mut group = Lazy::new(&track);
-	for object in expected.chunks(188 * 19) {
-		group
-			.write_frame(Timestamp::unscaled(1 << 61), Bytes::copy_from_slice(object))
-			.unwrap();
-	}
-	let _group = group.finish().unwrap();
-	let _track = track.finish().unwrap();
-
 	let source = crate::source::announced(&broadcast.consume()).await;
-	let release = Release::new(source, CatalogFormat::Msf, RECORDING)
+	let mut release = Release::new(source, CatalogFormat::Msf, RECORDING)
 		.await
 		.unwrap()
 		.with_replay();
-	let (released, release) = drain(release).await;
-	assert_eq!(payloads(&released), expected);
+	let mut older = Lazy::new(&track);
+	let mut newer = Lazy::new(&track);
+	let first = Timestamp::unscaled(1 << 61);
+	let second = Timestamp::unscaled((1 << 61) + 1);
+	let (head, tail) = expected.split_at(188 * 57);
+	for object in head[..188 * 38].chunks(188 * 19) {
+		older.write_frame(first, Bytes::copy_from_slice(object)).unwrap();
+	}
+	let publisher = async {
+		// Give the ordered reader data in the next group while the first is still open.
+		kio::clock::sleep(Duration::from_millis(1)).await;
+		for object in tail.chunks(188 * 19) {
+			newer.write_frame(second, Bytes::copy_from_slice(object)).unwrap();
+		}
+		let _newer = newer.finish().unwrap();
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		older
+			.write_frame(first, Bytes::copy_from_slice(&head[188 * 38..]))
+			.unwrap();
+		let _older = older.finish().unwrap();
+		track.finish().unwrap()
+	};
+	let read = async {
+		let mut frames = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
+			frames.push((Instant::now(), frame));
+		}
+		frames
+	};
+	let (_finished, released) = tokio::join!(publisher, read);
+	let actual = payloads(&released);
+	assert!(
+		actual == expected,
+		"released {} of {} packets, first difference at packet {:?}, {} late and {} gaps",
+		actual.len() / 188,
+		expected.len() / 188,
+		actual.chunks(188).zip(expected.chunks(188)).position(|(a, b)| a != b),
+		release.dropped(),
+		release.stats().gaps,
+	);
 	assert_eq!(release.dropped(), 0);
 	assert!(released.last().unwrap().0.duration_since(released[0].0) >= Duration::from_millis(440));
+}
+
+/// One packet per object, with a run after the last PCR.
+fn clock_run(start_ms: u64, tail_pid: u16) -> Vec<Object> {
+	let mut mux = fixture::Mux::default();
+	mux.packet(0x100, fixture::Flags::pcr(start_ms * fixture::MS))
+		.packet(0x100, fixture::Flags::pcr((start_ms + 40) * fixture::MS))
+		.fill(tail_pid, 1);
+	mux.out
+		.chunks(188)
+		.enumerate()
+		.map(|(i, payload)| {
+			let micros = (start_ms + 40 * i as u64) * 1000;
+			Object {
+				group: start_ms * 1000,
+				micros,
+				transport: moq_net::Timestamp::from_micros(micros).unwrap(),
+				pcr_pid: Some(0x100),
+				payload: Bytes::copy_from_slice(payload),
+			}
+		})
+		.collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_pcr_stall_releases_the_received_tail() {
+	let objects = clock_run(100, 0x1fff);
+	let skipped = skips(&objects);
+	let published = publish(
+		moq_net::broadcast::Info::new().produce(),
+		(),
+		objects.clone(),
+		skipped,
+		&[],
+		|i, _| Duration::from_millis(40 * i as u64),
+		Ending::Silent,
+	);
+	let source = crate::source::announced(&published.consumer).await;
+	let delay = Duration::from_millis(300);
+	let mut release = Release::new(source, CatalogFormat::Hang, delay)
+		.await
+		.unwrap()
+		.with_replay();
+	let first = release.next().await.unwrap().unwrap();
+	assert_eq!(first.payload, objects[0].payload);
+	let first_due = Instant::now();
+	for (i, object) in objects.iter().enumerate().skip(1) {
+		let frame = kio::clock::timeout(Duration::from_millis(41), release.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.payload, object.payload);
+		assert_eq!(Instant::now() - first_due, Duration::from_millis(40 * i as u64));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stitch_drains_runs_that_are_still_waiting_on_a_pcr() {
+	let origin = crate::source::produce_origin();
+	let head = clock_run(100, 0x1fff);
+	let tail = clock_run(40, 0x180);
+	let at = |i, _: &Object| Duration::from_millis(40 * i as u64);
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let _first = republish_route(&origin, route(), head.clone(), at, Ending::Silent);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+		.await
+		.unwrap()
+		.with_replay();
+	let mut follower = super::Follower::new(release).unwrap().with_stitch(true);
+	let restart = async {
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		republish_route(&origin, route(), tail.clone(), at, Ending::Finish)
+	};
+	let read = async {
+		let mut frames = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, follower.next()).await.unwrap().unwrap() {
+			frames.push((Instant::now(), frame));
+		}
+		frames
+	};
+	let (_second, released) = tokio::join!(restart, read);
+	assert_paced(&released, &[&head, &tail]);
+	assert_eq!(follower.export().stats().gaps, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_packets_keep_their_spacing_across_pcr_wrap() {
+	let mut mux = fixture::Mux::default();
+	mux.fill(0x1fff, 1)
+		.packet(0x100, fixture::Flags::pcr(0))
+		.packet(0x100, fixture::Flags::pcr(40 * fixture::MS));
+	let mut clock = super::release_clock::Clock::default();
+	clock.declare(Some(0x100), None).unwrap();
+	for payload in mux.out.chunks(188) {
+		let frame = Frame {
+			timestamp: moq_net::Timestamp::ZERO,
+			payload: Bytes::copy_from_slice(payload),
+			decode: None,
+			duration: None,
+			keyframe: false,
+		};
+		clock.push(frame, Instant::now(), false).unwrap();
+	}
+	let before = clock.next(false).unwrap().unwrap().frame.timestamp;
+	let after = clock.next(false).unwrap().unwrap().frame.timestamp;
+	let spacing = after.checked_sub(before).unwrap().as_micros().unwrap();
+	assert_eq!(spacing, 40_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_departure_before_the_first_pcr_preserves_the_retryable_error() {
+	let mut mux = fixture::Mux::default();
+	mux.fill(0x1fff, 1);
+	let objects = vec![Object {
+		group: 0,
+		micros: 0,
+		transport: moq_net::Timestamp::ZERO,
+		pcr_pid: Some(0x100),
+		payload: mux.bytes().into(),
+	}];
+	for ending in [Ending::Silent, Ending::Finish] {
+		let clean = matches!(ending, Ending::Finish);
+		let published = publish(
+			moq_net::broadcast::Info::new().produce(),
+			(),
+			objects.clone(),
+			vec![],
+			&[],
+			|_, _| Duration::ZERO,
+			ending,
+		);
+		let source = crate::source::announced(&published.consumer).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, Duration::ZERO).await.unwrap();
+		if !clean {
+			assert!(
+				kio::clock::timeout(Duration::from_millis(1), release.next())
+					.await
+					.is_err()
+			);
+			super::follower::sealed::Followed::depart(&mut release, moq_net::Error::Unroutable.into()).unwrap();
+		}
+		let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
+			panic!("expected the track to end with an error");
+		};
+		assert_eq!(super::follower::left(&err), !clean, "{err:?}");
+		assert_eq!(release.stats().gaps, u64::from(!clean));
+	}
 }
 
 /// Each object goes out across its PCR interval, a UDP datagram's worth at a time, not in one

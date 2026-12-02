@@ -232,8 +232,8 @@ type Passthrough = {
 One broadcast carries at most one multiplex.
 `randomAccess` MUST be written by publishers (consumers default absent to `false`).
 `muxRate` ({{field-mux-rate}}) gives the track's multiplex rate.
-`pcrPid` overrides the PID used to pace the multiplex. When absent, use the `PCR_PID` of the first PAT program's PMT.
-A publisher MUST NOT also list the `passthrough` track as a rendition, in `tracks`, or in `si`, and consumers MUST refuse a catalog that does.
+`pcrPid` overrides the PID used to pace the multiplex. When present it is in the range 1 to 8190. When absent, use the `PCR_PID` of the first PAT program's PMT.
+A publisher MUST NOT also list the `passthrough` track as a Hang rendition, in `mpegts.tracks`, or in `mpegts.si`. Consumers MUST refuse a Hang catalog that does. See {{passthrough-msfts}} for listing the track in an MSF catalog.
 
 ## Objects {#passthrough-objects}
 Each object is a nonempty run of whole 188-byte packets in input order. The first byte is the first packet's sync byte.
@@ -369,7 +369,6 @@ A DVB broadcast with decoded video/audio, a verbatim SCTE-35 stream (`0x86`), an
 - `verbatim` carries sections only, breaking -00: `framing` is required and `"section"` its only value, and `streamId` is gone. A consumer refuses a -00 catalog with `"pes"` framing or a `verbatim` record without `framing`. A publisher carries an undecoded PES stream as `pesPacket`, and refuses one it cannot carry unaltered.
 - MPEG-1/2 video and LATM AAC are named among `pesPacket` streams, and the DSM-CC types 0x0A to 0x0D among section-framed `verbatim` ones. A rebuilt PAT lists the network entry when the NIT is carried.
 - MPEG-1/2 video `pesPacket` frames group from one sequence header to the next, rather than one PES per group.
-- A flagged PCR jump on a `passthrough` track follows hang's discontinuity marker rather than a skipped group sequence.
 - A `passthrough` track unwraps PCRs from its history, clamps extrapolated object times at a forward discontinuity, splices a PCR step back or an unflagged one over 10 seconds forward rather than ending, and cuts a fallback group after one second. `randomAccess` covers every published group; `muxRate` follows the measured source rate.
 - A `tracks` entry is never changed in place: a stream the PMT revises continues under a new name, and one it drops leaves the section. `programDescriptors` follows the PMT; `program`'s `transportStreamId` and `programNumber` do not change.
 - A consumer rebuilding a stream follows the catalog's revisions at the next PMT `version_number`, and carries a stream only while a PMT lists it.
