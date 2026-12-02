@@ -33,7 +33,10 @@ fn datagrams(c: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallT
 		b.iter(|| {
 			us += step;
 			producer
-				.write(Datagram::new(Timestamp::from_micros(us).unwrap(), black_box(opus.clone())))
+				.write(Datagram::new(
+					Timestamp::from_micros(us).unwrap(),
+					black_box(opus.clone()),
+				))
 				.unwrap()
 		});
 	});
@@ -56,7 +59,10 @@ fn bench_protect(c: &mut Criterion) {
 		b.iter(|| {
 			ms += 1;
 			let group = producer
-				.append_group(Frame::new(Timestamp::from_millis(ms).unwrap(), black_box(grouped.clone())))
+				.append_group(Frame::new(
+					Timestamp::from_millis(ms).unwrap(),
+					black_box(grouped.clone()),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		});

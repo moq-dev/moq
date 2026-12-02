@@ -72,7 +72,11 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 		.await
 		.unwrap()
 		.unwrap();
-	let announced = remote.info().identity.clone().expect("a resolved route has an identity");
+	let announced = remote
+		.info()
+		.identity
+		.clone()
+		.expect("a resolved route has an identity");
 	let instance = if version.to_string().starts_with("moq-lite-07") {
 		assert_eq!(&announced, generation.instance(), "lite-07 carries the instance");
 		announced

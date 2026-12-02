@@ -211,6 +211,7 @@ export class Consumer {
 	}
 
 	/** Stop reading this group, releasing its demand. Idempotent. */
+	// fallow-ignore-next-line unused-class-member
 	close(): void {
 		this.#inner.close();
 	}

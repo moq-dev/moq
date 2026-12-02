@@ -43,10 +43,9 @@ CARLA demo ([#8011](https://github.com/moq-dev/moq/pull/8011),
 `moq-bench` ([#5597](https://github.com/moq-dev/moq/pull/5597)), and the private
 `@moq/e2ee` ([#6920](https://github.com/moq-dev/moq/pull/6920)).
 
-moq-e2ee published 0.0.25 but is `publish = false` until its finished format
-lands ([e2ee-format](/quest/m3/e2ee-format.md)), so the cut publishes no
-moq-e2ee and writes no section for it; its next release says how to move from
-0.0.25.
+moq-e2ee stays on its own experimental 0.0.x line, so the cut writes no
+section for it: [its guide](/rs/moq-e2ee/MIGRATE.md) says how to move from
+crates.io's 0.0.26 to the finished `moq-e2ee-01` format.
 
 The maintainer decided this pass's open questions on 2026-12-01; each file's `## Decisions` and the audit quest's Plan record them. No
 code block here was compiled; the cut's compile check covers them.

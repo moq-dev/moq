@@ -2,7 +2,19 @@
 import { expect, test } from "bun:test";
 import { Identity } from "@moq/net";
 import { Credential } from "./credential.ts";
-import { type Domain, decode, encode, keyIndex, keyInfo, keyPrefix, nameKeyInfo, nameMacInfo, nonce, pad, pathInfo } from "./derive.ts";
+import {
+	type Domain,
+	decode,
+	encode,
+	keyIndex,
+	keyInfo,
+	keyPrefix,
+	nameKeyInfo,
+	nameMacInfo,
+	nonce,
+	pad,
+	pathInfo,
+} from "./derive.ts";
 import { Failure } from "./failure.ts";
 import { openNonce, sealNonce } from "./key.ts";
 import * as Limits from "./limits.ts";
@@ -267,7 +279,12 @@ test("negative vectors", async () => {
 			}
 			case "protect":
 				got = code(() =>
-					sealNonce(group(row.group), row.frame as number, row.plaintext_len as number, row.payload_limit as number),
+					sealNonce(
+						group(row.group),
+						row.frame as number,
+						row.plaintext_len as number,
+						row.payload_limit as number,
+					),
 				);
 				break;
 			default:

@@ -19379,11 +19379,6 @@ rec {
             packageId = "thiserror 2.0.21";
           }
           {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v7" ];
-          }
-          {
             name = "zeroize";
             packageId = "zeroize";
             features = [ "derive" ];

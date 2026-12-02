@@ -22,7 +22,6 @@ normative:
   RFC4648:
   RFC5116:
   RFC5869:
-  RFC9562:
 
 informative:
   sframe: RFC9605
@@ -33,10 +32,10 @@ informative:
 
 --- abstract
 
-This document specifies `moq-e2ee-01-wip`, a versioned profile for end-to-end encryption of MoQ application payloads.
+This document specifies `moq-e2ee-01`, a versioned profile for end-to-end encryption of MoQ application payloads.
 Authorized publishers and subscribers share a 32-byte broadcast secret out of band.
-Each publisher instance mints an epoch and announces it as the route's Identity for an opaque broadcast path.
-HKDF-SHA-256 derives per-track AES-128-GCM keys from the secret and epoch, with separate domains for grouped frames and datagrams.
+Each publisher instance announces its Identity on the route for an opaque broadcast path.
+HKDF-SHA-256 derives an AES-128-GCM key per group, and per run of datagrams, from the secret, the semantic broadcast name, and that Identity, with separate domains for grouped frames and datagrams.
 Physical track names deterministically encrypt semantic names under AES-128-GCM with an HMAC-derived nonce, so publishers can recover requested names without pre-declaring them.
 Media frames and datagrams carry only ciphertext plus a 16-byte tag, with no on-wire header.
 
@@ -56,7 +55,7 @@ MoQ relays forward named tracks of groups and frames ({{moql}}, {{moqt}}) withou
 This profile encrypts those payloads and hides semantic broadcast and track names from relays, caches, and control planes.
 It reuses AES-128-GCM and the 96-bit group/frame nonce shape of {{secure}} where models overlap, and defines the {{moql}} and datagram bindings.
 
-Key distribution, sender signing, payload padding, and mid-epoch key rotation are out of scope.
+Key distribution, sender signing, payload padding, and compression are out of scope.
 
 ## Relationship to Secure Objects {#related}
 Like {{secure}} (and its ancestor SFrame {{sframe}}), this profile uses AES-128-GCM, HKDF-SHA-256, a 96-bit `u64(group) || u32(frame)` nonce shape, and single-use object identities.
@@ -64,15 +63,16 @@ It differs where the transport models diverge:
 
 - One 32-byte broadcast secret authorizes all tracks; per-track keys are derived rather than provisioned.
 - `kid` is part of the out-of-band credential; no per-frame header or immutable property carries it.
-- Each publisher instance mints an epoch announced on the broadcast route ({{epoch}}), so restarts derive fresh keys without rotating `kid`.
-- The nonce is the raw identity counter (no salt XOR), because every key is already unique per `(credential, epoch, semantic_name, domain)`.
+- Keys bind the semantic broadcast name and the publisher instance announced on its route ({{instance}}), so restarts derive fresh keys without rotating `kid`.
+- Each group, and each run of datagram timestamps, has its own key ({{derive}}), so no key runs out.
+- The nonce is the raw identity counter (no salt XOR), because every key is already unique per `(credential, broadcast, instance, semantic_name, domain, index)`.
 - Payloads are raw `ciphertext || tag` with empty AAD, no inner length prefix, and no encrypted properties.
 - Grouped frames use positional frame index (or contiguous MOQT Object ID) as `frame`; datagrams use a separate key domain (`0x01`) with `frame = 0`.
 
 
 # Profile Version
-This document defines profile `moq-e2ee-01-wip` while in progress (`moq-e2ee-01` once finalized).
-The profile is named out of band alongside the credential; an implementation MUST refuse any other profile and MUST NOT fall back to plaintext or another profile based on any catalog, announcement, or peer signal.
+This document defines profile `moq-e2ee-01`.
+The credential names its profile ({{credential}}); an implementation MUST refuse any other profile (`profile`) and MUST NOT fall back to plaintext or another profile based on any catalog, announcement, or peer signal.
 
 
 # Credential {#credential}
@@ -80,38 +80,41 @@ The application supplies an immutable credential over its own authenticated chan
 
 ~~~
 Credential {
+  profile,
   context (b),
   kid (u64),
   secret (32),
 }
 ~~~
 
+- **profile**: The profile the credential follows, `moq-e2ee-01` for this document.
 - **context**: Opaque application bytes naming the broadcast end to end (at most 65,535 bytes). Identical at both ends; distinct from the wire broadcast path, which relays may remount.
 - **kid**: Integer in `0..=2^53-1` selecting among retained credentials. Rotating the secret creates a new `kid`.
 - **secret**: Exactly 32 bytes from a CSPRNG (never a password or guessable input).
 
-Implementations MUST refuse credentials with invalid `kid` or `context` length (`identity`) or a secret not 32 bytes long (`invalid_secret`).
+Implementations MUST refuse credentials with invalid `kid` or `context` length (`identity`) or a secret not 32 bytes long (`invalid_secret`, which an implementation whose secret type holds exactly 32 bytes never reports).
 MoQ announcements, catalogs, paths, and relay authorization MUST NOT carry or authenticate the secret.
 Implementations MUST let applications retain multiple credentials and select among them explicitly; they MUST NOT infer `kid` from the transport.
 
 
-# Epoch and Broadcast Path {#epoch}
-A **generation** is one credential under one epoch.
+# Instance and Broadcast Path {#instance}
+A **generation** is one credential bound to one semantic broadcast name and one publisher instance.
 Every derivation and nonce is scoped to a generation.
 
-**epoch**:
-Lowercase hyphenated canonical text of a UUIDv7 with the RFC variant ({{RFC9562}}), minted internally by the producing core.
-Non-canonical text or other UUID versions/variants MUST be refused (`identity`).
-Each publisher instance MUST mint a unique epoch; two instances (including restarts, `fork` without `exec`, or restored VM/process snapshots) MUST NOT share an epoch, or they will reuse nonces under identical keys.
-Binding a discovered epoch MUST yield a consume-only generation, and clones of a producing generation MUST share permanent track claims so reopening a track cannot reset its nonce counters.
+**instance**:
+The {{moql}} Identity the publisher announces on its route: 1 to 256 bytes of UTF-8 text, minted at random by the producer or the application's own stable identifier.
+An Identity a session minted for a wire that carries none names no publisher and MUST be refused for a generation (`identity`).
+An instance promises what {{moql}} requires of one Identity: its group starts and datagram timestamps never go back, across restarts too.
+A publisher that cannot keep that promise (including a `fork` without `exec`, or a restored VM or process snapshot) MUST take a fresh random instance, or it will reuse nonces under identical keys.
+Within a generation, every producer of a semantic name shares that name's allocated group starts, and separately its datagram timestamps, so reopening a track resumes above every identity used before.
 
-A protected broadcast is published at `<opaque>`, the 22-character base64url segment derived from the credential and semantic broadcast name ({{derive}}), without the epoch so all instances share one path.
-Each instance announces its epoch text as the route's {{moql}} Identity, which relays rank like any other Identity rather than newest first; on a wire that cannot carry the route's Identity, where a relay mints one of its own, the application delivers the epoch over its own authenticated channel.
+A protected broadcast is published at `<opaque>`, the 22-character base64url segment derived from the credential and semantic broadcast name ({{derive}}), without the instance so all instances share one path.
+Each publisher announces its instance as the route's {{moql}} Identity, which relays rank like any other Identity; on a wire that cannot carry the route's Identity, the application delivers the instance over its own authenticated channel.
 The path carries no protection marker; a plaintext consumer simply fails to find a plaintext catalog.
 
-Epoch and path are neither secret nor authenticated.
-A relay presenting a wrong epoch causes authentication failure, and withholding a newer instance denies service, but neither can cause nonce reuse because only the publisher chooses its encrypting epoch.
-Group starts and datagram timestamps restart freely across instances.
+Instance and path are neither secret nor authenticated.
+A relay presenting another instance, including another broadcast's under the same credential, causes authentication failure, because the subscriber binds the semantic broadcast name it asked for.
+Withholding a newer instance denies service, but cannot cause nonce reuse, because only the publisher chooses its encrypting instance.
 
 
 # Key Derivation {#derive}
@@ -121,7 +124,7 @@ HKDF info inputs use fixed canonical encodings (not varints):
 - `bytes(x)`: `u16(len(x)) || x`, with `len(x) <= 65535`.
 - Quoted ASCII labels: raw UTF-8 bytes without length prefixes.
 
-All keys and names use HKDF-SHA-256 {{RFC5869}} with `salt = "moq-e2ee-01-wip"`:
+All keys and names use HKDF-SHA-256 {{RFC5869}} with the profile as the salt, `salt = "moq-e2ee-01"`:
 
 ~~~
 prk = HKDF-Extract(salt, secret)
@@ -129,7 +132,7 @@ prk = HKDF-Extract(salt, secret)
 
 ## Opaque Broadcast Path
 ~~~
-path_info = "moq-e2ee-01-wip path"
+path_info = "moq-e2ee-01 path"
             || bytes(context)
             || u64(kid)
             || bytes(semantic_broadcast)
@@ -142,14 +145,16 @@ The opaque path segment is the unpadded base64url encoding ({{RFC4648, Section 5
 Physical track names deterministically encrypt the UTF-8 `semantic_name` using HMAC-SHA-256 and AES-128-GCM (empty AAD, ciphertext followed by 16-byte tag per {{RFC5116}}):
 
 ~~~
-scope    = bytes(context) || bytes(epoch) || u64(kid)
-name_mac = HKDF-Expand(prk, "moq-e2ee-01-wip name-mac" || scope, 32)
-name_key = HKDF-Expand(prk, "moq-e2ee-01-wip name-key" || scope, 16)
+scope    = bytes(context) || bytes(broadcast) || bytes(instance)
+           || u64(kid)
+name_mac = HKDF-Expand(prk, "moq-e2ee-01 name-mac" || scope, 32)
+name_key = HKDF-Expand(prk, "moq-e2ee-01 name-key" || scope, 16)
 padded   = semantic_name || 0x80 || 0x00 ... 0x00
 nonce    = HMAC-SHA-256(name_mac, padded)[0..12]
 physical = nonce || AES-128-GCM(name_key, nonce, padded)
 ~~~
 
+`broadcast` is the semantic broadcast name, the same string the path derives from.
 `padded` appends `0x80` and the minimum zero bytes needed to reach a multiple of 16 bytes.
 The physical track name is the unpadded base64url encoding of `physical` (at least 59 characters; applications must keep semantic names short enough that the encoded physical name fits transport message limits).
 
@@ -159,23 +164,23 @@ Any malformed encoding (`identity`) or verification failure (`authentication`) M
 
 ## Payload AEAD Keys
 ~~~
-key_info = "moq-e2ee-01-wip key"
-           || bytes(context)
-           || bytes(epoch)
-           || u64(kid)
+key_info = "moq-e2ee-01 key"
+           || scope
            || bytes(semantic_name)
            || domain
+           || u64(index)
 key      = HKDF-Expand(prk, key_info, 16)
 ~~~
 
 `domain` is `0x00` for grouped frames and `0x01` for datagrams, keeping stream and datagram tracks that share a semantic name in disjoint key spaces.
+`index` is the group's start for a grouped frame, and `timestamp >> 16` for a datagram, so one key protects one group or a run of at most `2^16` datagram timestamps.
 
 
 # Object Identity {#identity}
 A protected object is identified by `(generation, physical_name, domain, group, frame)`.
 
 - **Grouped frames** (`domain = 0x00`): `group` is the group start (moq-lite-07 Group Start, earlier moq-lite Group Sequence, or MOQT Group ID); `frame` is the zero-based write-order frame index within the group. On {{moqt}} without {{moq-timestamp}} Object IDs, `frame` is the explicit Object ID, never its arrival ordinal: publishers supporting both transports MUST assign contiguous Object IDs from `0` so each matches its {{moql}} write-order index, relays MUST NOT renumber protected objects, and an Object ID above `2^32-1` MUST be refused as `identity` before encryption or decryption. When {{moq-timestamp}} encodes timestamps in Object IDs, `frame` remains the zero-based write-order index, so relays bridging {{moql}} and {{moqt}} preserve nonces without re-encrypting. Such an Object ID encodes time rather than frame count, so a partial mid-group {{moqt}} delivery does not reveal its starting index: a consumer of a protected {{moq-timestamp}} track MUST receive each group from its first object (`frame = 0`) unless the transport supplies the starting frame index (as {{moql}} `Frame Start` does), and relays MUST NOT drop or reorder frames inside a protected group.
-- **Datagrams** (`domain = 0x01`): `group` is the datagram's timestamp value, its only key (moq-lite-07 `Timestamp`, or MOQT `OBJECT_DATAGRAM` Group ID at Object ID `0`, which carries the same value); `frame = 0`. This profile targets moq-lite-07 and later and MOQT datagram-only tracks: moq-lite-05/06 convert a datagram's timestamp between timescales and carry a separate Group Sequence, so protected datagrams are not delivered over them.
+- **Datagrams** (`domain = 0x01`): `group` is the datagram's timestamp value, its only key (moq-lite-07 `Timestamp`, moq-lite-05/06 Group Sequence, or MOQT `OBJECT_DATAGRAM` Group ID at Object ID `0`, each carrying the same value); `frame = 0`.
 
 The 96-bit AES-128-GCM nonce is:
 
@@ -191,7 +196,7 @@ All immutable end-to-end fields are bound via HKDF info or the nonce; mutable ro
 Let `Nt = 16`.
 Each MoQ frame or datagram payload carries `ciphertext || tag` directly, with no inner header.
 
-Within a generation, a publisher MUST assign strictly increasing group starts per semantic name, strictly increasing datagram timestamps, and write-order frame indices; encrypting an already-used identity MUST be refused (`reuse`).
+Within a generation, a publisher MUST assign strictly increasing group starts and, separately, strictly increasing datagram timestamps per semantic name ({{instance}}), and write-order frame indices; encrypting an already-used identity MUST be refused (`reuse`).
 Relays forward ciphertext unchanged.
 
 ## Plaintext Ceiling
@@ -204,15 +209,14 @@ A publisher MUST refuse plaintext whose protected payload exceeds the transport 
 ## Catalogs
 Catalogs (e.g., {{hang}} `catalog.json` or MSF `catalog`) are ordinary tracks published under their derived physical names.
 Decrypted catalogs retain semantic track names untouched; subscribers derive physical names locally, so catalog extensions need no E2EE awareness.
-If compressed, plaintext MUST be compressed before encryption and inflated after decryption.
 
 
 # Bounds {#bounds}
 Implementations MUST reject non-integer or out-of-range inputs before encoding or AEAD:
 
-- `group` and `kid`: `0..=2^53-1` (`Number.MAX_SAFE_INTEGER`); else `identity`.
+- `group`, `index`, and `kid`: `0..=2^53-1` (`Number.MAX_SAFE_INTEGER`); else `identity`.
 - `frame`: `0..=2^32-1`; else `identity`.
-- Payload key usage: at most `2^24` AEAD invocations ({{aeadlimits}}) and at most `2^36` plaintext bytes (`2^32` 16-byte blocks), counting failed opens on the receiver; exceeding either is `exhausted`. These caps apply to payload keys, not `name_key`.
+- `instance`: 1 to 256 bytes; else `identity`.
 
 
 # Failure Behavior {#failure}
@@ -220,35 +224,35 @@ E2EE is an explicit per-broadcast mode with no plaintext fallback.
 Typed failures:
 
 - `invalid_secret`: secret is not 32 bytes.
-- `identity`: out-of-bounds integer, `bytes` exceeding 65,535, non-canonical UUIDv7 epoch, malformed base64url/length physical name, or invalid `domain`.
-- `exhausted`: next operation exceeds `2^24` invocations or `2^36` plaintext bytes for that key.
-- `reuse`: encrypting an identity already used by this instance.
+- `profile`: the credential names another profile.
+- `identity`: out-of-bounds integer or instance, session-minted instance, `bytes` exceeding 65,535, malformed base64url/length physical name, or invalid `domain`.
+- `reuse`: encrypting an identity already used in this generation.
 - `oversize`: protected payload exceeds transport ceiling, or ciphertext is shorter than `16` bytes or exceeds that ceiling.
-- `authentication`: AEAD open fails (including any relocation across context, epoch, kid, track, domain, group, or frame).
-- `duplicate`: datagram timestamp already opened within the receiver's retained window (operational, not cryptographic).
+- `authentication`: AEAD open fails (including any relocation across context, broadcast, instance, kid, track, domain, group, or frame).
 
 Failure propagation:
 
-- On a grouped track, `authentication` MUST terminate the track with `authentication`.
-- On a datagram track, `identity`, `oversize`, or `authentication` MUST drop that datagram with that code while the track continues; `exhausted` fails the read.
-- Receivers SHOULD suppress duplicate datagram timestamps within a bounded window (the 1024 greatest distinct opened timestamps is RECOMMENDED, counted in datagrams since timestamps are sparse at any scale).
+- On a grouped track, a frame that fails to open (`identity`, `oversize`, or `authentication`) MUST terminate the track with that code.
+- On a datagram track, a datagram that fails to open MUST be dropped while the track continues.
+- Receivers SHOULD drop datagram timestamps already opened within a bounded window (the 1024 greatest distinct opened timestamps is RECOMMENDED, counted in datagrams since timestamps are sparse at any scale).
 - Late joiners MAY start at any group; gaps are normal and never errors.
 
 
 # Test Vectors {#vectors}
-Authoritative known-answer and negative vectors live in `moq-e2ee-01-wip.json` alongside this draft (hex octet strings; non-finite frames as `"NaN"`, `"Infinity"`, `"-Infinity"`; group identity tests as decimal strings).
+Authoritative known-answer and negative vectors live in `moq-e2ee-01.json` alongside this draft (hex octet strings; non-finite frames as `"NaN"`, `"Infinity"`, `"-Infinity"`; group identity tests as decimal strings).
 Shared vectors cover grouped tracks on both transports and datagrams on {{moql}}.
-Every conforming implementation MUST pass all primitive vectors and independently test stateful lifecycle rules (`reuse`, `exhausted`, `duplicate`, failure propagation, monotonic allocation, and epoch isolation).
+Every conforming implementation MUST pass all primitive vectors and independently test stateful lifecycle rules (`reuse`, duplicate suppression, failure propagation, monotonic allocation, and broadcast and instance isolation).
 
 
 # Security Considerations
 Relays, caches, recorders, and control planes are untrusted for content; endpoints holding the broadcast secret are mutually trusted (sender authentication among secret holders is out of scope).
 
-Metadata visible to relays includes the opaque broadcast path, epoch, physical track names (and semantic name lengths rounded up to 16 bytes), group/frame structure, timestamps, payload sizes, and traffic patterns.
+Metadata visible to relays includes the opaque broadcast path, instance, physical track names (and semantic name lengths rounded up to 16 bytes), group/frame structure, timestamps, payload sizes, and traffic patterns.
 An unserved physical name reveals only that the track does not exist; relays cannot forge valid physical names or force publishers to retain state.
 The opaque broadcast path hides the semantic name only if the application does not expose that name elsewhere in plaintext.
 
-Nonce uniqueness is enforced by publisher-minted per-instance epochs, monotonic identity allocation, separate stream/datagram key domains, and per-key invocation/byte limits, requiring no persistent state across restarts.
+Nonce uniqueness rests on the instance's promise that its group starts and datagram timestamps never go back ({{instance}}), monotonic identity allocation, and separate stream/datagram key domains; a fresh random instance needs no persistent state across restarts.
+Each key protects one group or at most `2^16` datagrams; a publisher that holds one group open indefinitely shares that group's key across all of its frames, so it SHOULD start new groups well within the AES-GCM limits of {{aeadlimits}}.
 Because timestamps are excluded from AAD, relays can shift or reorder authentic objects within receiver tolerance.
 Because group termination is not authenticated, a relay can truncate a group after any frame; applications MUST NOT rely on group completeness.
 
@@ -265,14 +269,16 @@ This document requests no registrations.
 ## moq-e2ee-01
 {:numbered="false"}
 
-- Assigned `moq-e2ee-01-wip` as this draft's profile until finalized as `moq-e2ee-01`; every label and the salt follow it.
-- Require internally minted producing epochs and consume-only bindings for discovered epochs.
-- Require canonical UUIDv7 epochs, carried as the route's Identity rather than in the path, leaving HKDF UUID inputs unchanged. Relays no longer rank the newest epoch first.
+- Profile `moq-e2ee-01`; every label and the salt follow it. The credential names its profile, and any other is refused (`profile`).
+- Identify a publisher by the {{moql}} Identity it announces on the route, minted at random or the application's own stable one, in place of an epoch; a session-minted Identity is refused.
+- Bind the semantic broadcast name into every physical name and key.
+- Derive a key per group, and per run of `2^16` datagram timestamps; drop the per-key invocation and byte limits and `exhausted`.
 - Keep semantic track names in the decrypted catalog; subscribers derive physical names from them.
 - Forbid applications from relying on group completeness, which is unauthenticated.
 - Derive physical track names by AES-128-GCM encryption of the padded semantic name under an HMAC-SHA-256 nonce, so a publisher recovers any requested name, and bind AEAD keys to the semantic name.
-- Drop a datagram that fails to open with its own `identity`, `oversize`, or `authentication` code; an `exhausted` open still fails the read.
+- End a grouped track with the code of the frame that failed to open; drop a datagram that fails to open.
 - A datagram belongs to a datagram track keyed by its own timestamps, independent of a stream track of the same name; the datagram domain keeps the two apart.
+- Remove the compression rule: an application compresses its own plaintext.
 
 ## moq-e2ee-00
 {:numbered="false"}

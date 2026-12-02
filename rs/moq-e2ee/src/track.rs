@@ -61,7 +61,10 @@ impl Producer {
 		let (key, created) = self.claim.allocate(start, || {
 			let key = self.keys.key(start)?;
 			let payload = key.seal(start, 0, &frame.payload, MAX_GROUPED_PAYLOAD)?;
-			Ok((key, self.inner.append_group(moq_net::frame::Frame::new(timestamp, payload))))
+			Ok((
+				key,
+				self.inner.append_group(moq_net::frame::Frame::new(timestamp, payload)),
+			))
 		})?;
 		Ok(group::Producer::new(created?, self.inner.info().clone(), key))
 	}
@@ -180,7 +183,10 @@ impl Consumer {
 
 	/// Open a live subscription, resolving to a decrypting [`Subscriber`] once the track is
 	/// found; see [`moq_net::track::Consumer::subscribe`].
-	pub fn subscribe(&self, subscription: impl Into<Option<moq_net::track::Subscription>>) -> kio::Pending<Subscribing> {
+	pub fn subscribe(
+		&self,
+		subscription: impl Into<Option<moq_net::track::Subscription>>,
+	) -> kio::Pending<Subscribing> {
 		kio::Pending::new(Subscribing {
 			inner: self.inner.subscribe(subscription),
 			generation: self.generation.clone(),

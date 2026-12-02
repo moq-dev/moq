@@ -7,7 +7,7 @@
  *
  * @module
  */
-import { type Datagram as NetDatagram, Identity, type Track as NetTrack } from "@moq/net";
+import { Identity, type Datagram as NetDatagram, type Track as NetTrack } from "@moq/net";
 import type { Credential } from "./credential.ts";
 import * as Datagram from "./datagram.ts";
 import { DATAGRAM, type Domain, GROUP, type Name, scope } from "./derive.ts";
@@ -138,11 +138,6 @@ export class Producer {
 	 */
 	open(name: string): Promise<string> {
 		return this.#consumer.open(name);
-	}
-
-	/** The consuming view of this generation. @internal */
-	get consumer(): Consumer {
-		return this.#consumer;
 	}
 
 	/**

@@ -66,7 +66,9 @@ export class Producer {
 		// starts at its first frame: a scale-less track's frame names the key it starts.
 		const timestamp = NetTrack.rescale(this.#writer.track, frame.timestamp);
 		const start = BigInt(timestamp.value);
-		const iv = this.#claim.allocate(start, () => sealNonce(start, 0, frame.payload.byteLength, MAX_GROUPED_PAYLOAD));
+		const iv = this.#claim.allocate(start, () =>
+			sealNonce(start, 0, frame.payload.byteLength, MAX_GROUPED_PAYLOAD),
+		);
 		const key = this.#keys.key(start);
 		const plaintext = frame.payload.slice();
 		// Frame 0 is encrypted and the net group appended with it in call order.

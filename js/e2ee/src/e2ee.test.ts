@@ -1,8 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import {
 	Broadcast,
-	Datagram as NetDatagram,
 	Identity,
+	Datagram as NetDatagram,
 	Errors as NetError,
 	Group as NetGroup,
 	Track as NetTrack,
@@ -91,10 +91,20 @@ async function pair(semantic: string, timed = true): Promise<Pair> {
 }
 
 // Ciphertext sealed under `generation`'s key for the object at `id`, as its producer would.
-async function seal(generation: Generation.Consumer, semantic: string, domain: Domain, id: bigint, frame: number, plaintext: string) {
+async function seal(
+	generation: Generation.Consumer,
+	semantic: string,
+	domain: Domain,
+	id: bigint,
+	frame: number,
+	plaintext: string,
+) {
 	const limit = domain === GROUP ? MAX_GROUPED_PAYLOAD : MAX_DATAGRAM_PAYLOAD;
 	const bytes = text(plaintext);
-	return generation.keys(semantic, domain).key(id).encrypt(sealNonce(id, frame, bytes.byteLength, limit), bytes);
+	return generation
+		.keys(semantic, domain)
+		.key(id)
+		.encrypt(sealNonce(id, frame, bytes.byteLength, limit), bytes);
 }
 
 // Ciphertext written straight to the net track, as a relay or attacker would.
@@ -278,7 +288,9 @@ test("datagram timestamps must rise and group keys are independent", async () =>
 
 test("oversize payloads are refused before an identity is spent", async () => {
 	const p = await pair("audio");
-	expect(await failure(p.dg.producer.write({ timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1) }))).toBe("oversize");
+	expect(
+		await failure(p.dg.producer.write({ timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1) })),
+	).toBe("oversize");
 	await p.dg.producer.write({ timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PLAINTEXT) });
 
 	const huge = new Uint8Array(MAX_GROUPED_PLAINTEXT + 1);
@@ -319,7 +331,10 @@ test("another broadcast under the same credential is refused", async () => {
 	const lobby = cred.produce("lobby.hang");
 	const net = new Broadcast.Producer();
 	const video = defined(
-		await new Protected.Producer(net, lobby).createTrack("video", { timescale: Time.Timescale.MILLI, maxAge: null }),
+		await new Protected.Producer(net, lobby).createTrack("video", {
+			timescale: Time.Timescale.MILLI,
+			maxAge: null,
+		}),
 	);
 	(await video.appendGroup({ timestamp: ms(1), payload: text("lobby") })).finish();
 
@@ -328,8 +343,12 @@ test("another broadcast under the same credential is refused", async () => {
 	expect(await swapped.name("video")).not.toBe(await lobby.name("video"));
 
 	// Renaming the lobby's track to the name the subscriber asks for still does not open.
-	const renamed = defined(net.createTrack(await swapped.name("video"), { timescale: Time.Timescale.MILLI, maxAge: null }));
-	renamed.appendGroup({ timestamp: ms(1), payload: await seal(consume(lobby), "video", GROUP, 1n, 0, "lobby") }).finish();
+	const renamed = defined(
+		net.createTrack(await swapped.name("video"), { timescale: Time.Timescale.MILLI, maxAge: null }),
+	);
+	renamed
+		.appendGroup({ timestamp: ms(1), payload: await seal(consume(lobby), "video", GROUP, 1n, 0, "lobby") })
+		.finish();
 	const reader = (await new Protected.Consumer(net.consume(), swapped).track("video")).subscribe({ ranges: [{}] });
 	expect(await failure((await recvGroup(reader)).readFrame())).toBe("authentication");
 	reader.close();
@@ -485,9 +504,13 @@ test("refusals before AEAD derive nothing", async () => {
 	expect(thrown(() => openNonce(0n, 2 ** 32, 32, MAX_GROUPED_PAYLOAD))).toBe("identity");
 	// Identity is checked before size, as in every core.
 	expect(thrown(() => sealNonce(2n ** 53n, 0, MAX_GROUPED_PAYLOAD, MAX_GROUPED_PAYLOAD))).toBe("identity");
-	expect(thrown(() => consume(credential().produce("meeting.hang")).keys("video", GROUP).key(2n ** 53n))).toBe(
-		"identity",
-	);
+	expect(
+		thrown(() =>
+			consume(credential().produce("meeting.hang"))
+				.keys("video", GROUP)
+				.key(2n ** 53n),
+		),
+	).toBe("identity");
 });
 
 test("a grouped failure ends the track with its code", async () => {
@@ -705,7 +728,10 @@ test("releasing an unfinished producer cancels queued writes and held groups", a
 test("finish then release drains pending writes before the end", async () => {
 	const p = await pair("video");
 	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("a") });
-	const writes = [group.writeFrame({ timestamp: ms(2), payload: text("b") }), group.writeFrame({ timestamp: ms(3), payload: text("c") })];
+	const writes = [
+		group.writeFrame({ timestamp: ms(2), payload: text("b") }),
+		group.writeFrame({ timestamp: ms(3), payload: text("c") }),
+	];
 	group.finish();
 	p.producer.finish();
 	p.producer.close();
@@ -719,9 +745,9 @@ test("finish then release drains pending writes before the end", async () => {
 	expect(await p.consumer.recvGroup()).toBeUndefined();
 	expect(await group.closed).toBeNull();
 	expect(await p.producer.closed).toBeNull();
-	expect(await failure(group.writeFrame({ timestamp: ms(4), payload: text("d") })).catch((err: Error) => err.message)).toBe(
-		"group is closed",
-	);
+	expect(
+		await failure(group.writeFrame({ timestamp: ms(4), payload: text("d") })).catch((err: Error) => err.message),
+	).toBe("group is closed");
 });
 
 test("a declared track end leaves existing groups writable and abortable", async () => {
@@ -904,7 +930,9 @@ test("a refused timestamp does not burn the frame", async () => {
 	const p = await pair("video");
 	await p.net.info();
 	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
-	await expect(group.writeFrame({ timestamp: Time.Timestamp.unscaled(group.start), payload: text("untimed") })).rejects.toThrow("timestamp");
+	await expect(
+		group.writeFrame({ timestamp: Time.Timestamp.unscaled(group.start), payload: text("untimed") }),
+	).rejects.toThrow("timestamp");
 	await group.writeFrame({ timestamp: ms(1), payload: text("next") });
 	group.finish();
 	const received = await recvGroup(p.consumer);
@@ -1079,7 +1107,12 @@ test("a nonextractable HKDF key derives the same names as its bytes", async () =
 
 test("secrets stay out of serialization", async () => {
 	const secret = SECRET.slice();
-	const cred = new Credential({ profile: "moq-e2ee-01", context: encoder.encode("example.com/meeting-123"), kid: 7, secret });
+	const cred = new Credential({
+		profile: "moq-e2ee-01",
+		context: encoder.encode("example.com/meeting-123"),
+		kid: 7,
+		secret,
+	});
 	const generation = cred.produce("meeting.hang");
 	const net = netTrack(await generation.name("video"));
 	const producer = await generation.produce(net, "video");

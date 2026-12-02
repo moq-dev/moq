@@ -155,7 +155,9 @@ for (const [name, protocol, routed] of [
 		broadcastRoute.announce();
 
 		const remote = await active(subscriber, path);
-		const consumer = await new Protected.Consumer(remote, bind(cred, remote, generation, routed)).datagrams("audio");
+		const consumer = await new Protected.Consumer(remote, bind(cred, remote, generation, routed)).datagrams(
+			"audio",
+		);
 		// Once the request is answered the peer routes datagrams to it, so the first write cannot
 		// arrive before the track is registered.
 		await consumer.info();

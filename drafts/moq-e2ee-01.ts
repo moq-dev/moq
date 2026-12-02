@@ -663,7 +663,15 @@ async function generate() {
 	const negative: NegativeVector[] = [];
 	for (const [id, generation, semantic, domain, group, frame, payload] of [
 		["tag-failure", base, "video", DOMAIN_GROUP, 42, 0, hex(flipped)],
-		["relocation-context", { ...base, context: utf8("other-broadcast") }, "video", DOMAIN_GROUP, 42, 0, good.payload],
+		[
+			"relocation-context",
+			{ ...base, context: utf8("other-broadcast") },
+			"video",
+			DOMAIN_GROUP,
+			42,
+			0,
+			good.payload,
+		],
 		["relocation-broadcast", gen(INSTANCE, OTHER_BROADCAST), "video", DOMAIN_GROUP, 42, 0, good.payload],
 		["relocation-instance", gen(OTHER_INSTANCE), "video", DOMAIN_GROUP, 42, 0, good.payload],
 		["relocation-kid", { ...base, kid: 8n }, "video", DOMAIN_GROUP, 42, 0, good.payload],

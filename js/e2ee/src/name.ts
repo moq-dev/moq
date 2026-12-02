@@ -12,10 +12,7 @@ export class NameKeys {
 	constructor(credential: Credential, scope: Uint8Array) {
 		const hmac = { name: "HMAC", hash: "SHA-256" };
 		this.#mac = importKey(expand(credential, nameMacInfo(scope), NAME_MAC_LEN), hmac, ["sign"]);
-		this.#seal = importKey(expand(credential, nameKeyInfo(scope), KEY_LEN), "AES-GCM", [
-			"encrypt",
-			"decrypt",
-		]);
+		this.#seal = importKey(expand(credential, nameKeyInfo(scope), KEY_LEN), "AES-GCM", ["encrypt", "decrypt"]);
 		// Every seal and open awaits these and reports the failure itself.
 		this.#mac.catch(() => {});
 		this.#seal.catch(() => {});

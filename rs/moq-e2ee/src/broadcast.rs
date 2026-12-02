@@ -341,7 +341,11 @@ impl Consumer {
 	pub fn track(&self, semantic: &str) -> Result<track::Consumer> {
 		let name = self.generation.name(semantic)?;
 		let track = self.inner.track(name.as_str())?;
-		Ok(track::Consumer::new(track, self.generation.clone(), semantic.to_string()))
+		Ok(track::Consumer::new(
+			track,
+			self.generation.clone(),
+			semantic.to_string(),
+		))
 	}
 
 	/// Read the datagram track for `semantic` under its physical name, live from now.

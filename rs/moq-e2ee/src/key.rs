@@ -103,7 +103,13 @@ impl Keys {
 
 	/// Open `payload` at `(id, 0)` with the key for `id`, reusing `cached` when it covers `id`
 	/// and keeping a fresh key only once it opens something, so forgeries cannot evict it.
-	pub(crate) fn open_in(&self, cached: &mut Option<Key>, id: u64, payload: &[u8], payload_limit: usize) -> Result<Bytes> {
+	pub(crate) fn open_in(
+		&self,
+		cached: &mut Option<Key>,
+		id: u64,
+		payload: &[u8],
+		payload_limit: usize,
+	) -> Result<Bytes> {
 		check_u53(id)?;
 		if let Some(key) = cached.as_ref().filter(|key| key.index == self.domain.index(id)) {
 			return key.open(id, 0, payload, payload_limit);

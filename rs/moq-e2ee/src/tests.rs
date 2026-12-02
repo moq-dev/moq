@@ -146,7 +146,7 @@ fn constants_match_vectors() {
 	assert_eq!(c["name_nonce_len"], NAME_NONCE_LEN);
 	assert_eq!(c["name_block"], NAME_BLOCK);
 	assert_eq!(c["max_instance"], MAX_INSTANCE);
-	assert!(format!("{}", "a".repeat(MAX_INSTANCE)).parse::<moq_net::Identity>().is_ok());
+	assert!("a".repeat(MAX_INSTANCE).parse::<moq_net::Identity>().is_ok());
 	assert_eq!(c["max_u53"], MAX_U53);
 	assert_eq!(c["max_u32"], u32::MAX);
 	assert_eq!(c["max_grouped_payload"], MAX_GROUPED_PAYLOAD);
@@ -202,8 +202,16 @@ fn derivation_vectors() {
 		let group = row["group"].as_u64().unwrap();
 		assert_eq!(domain.index(group), row["index"].as_u64().unwrap(), "{id}");
 		let keys = generation.keys(&semantic, domain).unwrap();
-		assert_eq!(hex::encode(keys.info(domain.index(group)).unwrap()), row["key_info"], "{id}");
-		assert_eq!(hex::encode(key_bytes(&generation, &semantic, domain, group)), row["key"], "{id}");
+		assert_eq!(
+			hex::encode(keys.info(domain.index(group)).unwrap()),
+			row["key_info"],
+			"{id}"
+		);
+		assert_eq!(
+			hex::encode(key_bytes(&generation, &semantic, domain, group)),
+			row["key"],
+			"{id}"
+		);
 	}
 }
 
@@ -235,7 +243,11 @@ fn payload_row(row: &Value) {
 	let domain = domain_from(row);
 	let group = row["group"].as_u64().unwrap();
 	assert_eq!(domain.index(group), row["index"].as_u64().unwrap(), "{id}");
-	assert_eq!(hex::encode(key_bytes(&generation, semantic, domain, group)), row["key"], "{id}");
+	assert_eq!(
+		hex::encode(key_bytes(&generation, semantic, domain, group)),
+		row["key"],
+		"{id}"
+	);
 	let key = key(&generation, semantic, domain, group);
 	let frame = row["frame"].as_u64().unwrap();
 	assert_eq!(hex::encode(nonce(group, frame).unwrap()), row["nonce"], "{id}");
@@ -617,10 +629,7 @@ fn oversize_datagram_keeps_the_timestamp() {
 	let mut pair = datagram_pair("audio");
 	let big = vec![0u8; MAX_DATAGRAM_PLAINTEXT + 1];
 	assert_eq!(
-		pair.producer
-			.write(Datagram::new(ms(1), big))
-			.unwrap_err()
-			.to_string(),
+		pair.producer.write(Datagram::new(ms(1), big)).unwrap_err().to_string(),
 		"oversize"
 	);
 	let max = vec![0u8; MAX_DATAGRAM_PLAINTEXT];
@@ -639,9 +648,7 @@ fn scale_less_datagrams_write_at_their_unscaled_key() {
 		)
 		.unwrap();
 	let mut producer = generation.produce_datagrams(net.clone(), "events").unwrap();
-	let mut consumer = consume(&generation)
-		.consume_datagrams(net.consume(), "events")
-		.unwrap();
+	let mut consumer = consume(&generation).consume_datagrams(net.consume(), "events").unwrap();
 	let unscaled = moq_net::Timestamp::unscaled;
 	producer.write(Datagram::new(unscaled(5), &b"five"[..])).unwrap();
 	let err = producer.write(Datagram::new(ms(7), &b"x"[..])).unwrap_err();
@@ -732,13 +739,14 @@ fn reproduced_track_resumes_above_its_marks() {
 	drop(producer);
 
 	// A clone of the generation reopening the name, on any output, resumes above its marks.
-	let again = generation
-		.clone()
-		.produce(net_track(name.as_str()), "video")
-		.unwrap();
+	let again = generation.clone().produce(net_track(name.as_str()), "video").unwrap();
 	for start in [0, 4] {
 		assert_eq!(
-			again.append_group(frame(start, b"")).map(|_| ()).unwrap_err().to_string(),
+			again
+				.append_group(frame(start, b""))
+				.map(|_| ())
+				.unwrap_err()
+				.to_string(),
 			"reuse"
 		);
 	}
@@ -766,10 +774,7 @@ fn reproduced_track_resumes_above_its_marks() {
 	drop(first);
 	let mut second = datagrams();
 	assert_eq!(
-		second
-			.write(Datagram::new(ms(0), &b"x"[..]))
-			.unwrap_err()
-			.to_string(),
+		second.write(Datagram::new(ms(0), &b"x"[..])).unwrap_err().to_string(),
 		"reuse"
 	);
 	second.write(Datagram::new(ms(1), &b"x"[..])).unwrap();
@@ -818,11 +823,7 @@ fn a_plain_named_track_is_protected_alone() {
 		.consume(net.subscribe(subscribe_all()), "control")
 		.unwrap();
 	assert_eq!(subscriber.physical(), "control");
-	producer
-		.append_group(frame(1, b"command"))
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.append_group(frame(1, b"command")).unwrap().finish().unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut subscriber)).payload, &b"command"[..]);
 
 	// The key binds the semantic name both ends pass, not the wire name.
@@ -839,9 +840,7 @@ fn a_plain_named_track_is_protected_alone() {
 	// A datagram track the same way.
 	let net = datagram_track("pings");
 	let mut producer = generation.produce_datagrams(net.clone(), "pings").unwrap();
-	let mut reader = consume(&generation)
-		.consume_datagrams(net.consume(), "pings")
-		.unwrap();
+	let mut reader = consume(&generation).consume_datagrams(net.consume(), "pings").unwrap();
 	producer.write(Datagram::new(ms(3), &b"ping"[..])).unwrap();
 	assert_eq!(&recv_datagram(&mut reader).payload[..], b"ping");
 }
@@ -923,11 +922,7 @@ fn another_broadcast_under_the_same_credential_is_refused() {
 		.create_track("video", timed().with_max_age(None))
 		.unwrap()
 		.expect("a free name");
-	video
-		.append_group(frame(1, b"lobby"))
-		.unwrap()
-		.finish()
-		.unwrap();
+	video.append_group(frame(1, b"lobby")).unwrap().finish().unwrap();
 
 	// The meeting's subscriber binds the instance the relay presents: the lobby's.
 	let swapped = credential.consume("meeting.hang", lobby.instance().clone()).unwrap();
@@ -943,7 +938,9 @@ fn another_broadcast_under_the_same_credential_is_refused() {
 	));
 
 	// Renaming the lobby's track to the name the subscriber asks for still does not open.
-	let renamed = net.create_track(swapped.name("video").unwrap().as_str(), timed().with_max_age(None)).unwrap();
+	let renamed = net
+		.create_track(swapped.name("video").unwrap().as_str(), timed().with_max_age(None))
+		.unwrap();
 	renamed
 		.append_group(NetFrame::new(
 			ms(1),
@@ -1043,10 +1040,7 @@ fn broadcast_claims_span_outputs() {
 		.unwrap()
 		.expect("a free name");
 	assert_eq!(
-		voice
-			.write(Datagram::new(ms(1), &b"opus"[..]))
-			.unwrap_err()
-			.to_string(),
+		voice.write(Datagram::new(ms(1), &b"opus"[..])).unwrap_err().to_string(),
 		"reuse"
 	);
 	voice.write(Datagram::new(ms(2), &b"opus"[..])).unwrap();
@@ -1652,10 +1646,7 @@ fn failed_group_write_does_not_burn_nonce() {
 	let mut group = pair.producer.append_group(frame(1, b"zero")).unwrap();
 	assert!(group.write_frame(Frame::new(huge, &b"bad"[..])).is_err());
 	assert_eq!(
-		group
-			.write_frame(Frame::new(ms(1), big))
-			.unwrap_err()
-			.to_string(),
+		group.write_frame(Frame::new(ms(1), big)).unwrap_err().to_string(),
 		"oversize"
 	);
 	assert_eq!(group.next_frame(), 1, "refusals spend no frame index");

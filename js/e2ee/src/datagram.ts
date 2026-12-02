@@ -161,6 +161,7 @@ export class Consumer {
 	}
 
 	/** Change this consumer's priority, higher first. */
+	// fallow-ignore-next-line unused-class-member
 	setPriority(priority: number): void {
 		this.#inner.setPriority(priority);
 	}

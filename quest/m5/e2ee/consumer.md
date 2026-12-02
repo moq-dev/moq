@@ -17,16 +17,16 @@ because every reader already takes the traits. Kept in m2 (decided
 
 What remains here:
 
-- Resolve the opaque path, take the epoch from its route (or from the
-  application on a wire without route epochs), and bind it with
-  `credential.consume(epoch)` in one call each player shares, in Rust and JS
-  with matching names.
+- Resolve the opaque path, take the identity from its route (or the
+  instance from the application on a wire whose session mints one), and
+  bind it with `credential.consume(semantic, instance)` in one call each
+  player shares, in Rust and JS with matching names.
 - Keep that generation while the route keeps the same Instance, across
   re-announcements, so keys are not derived again on every announce. The
   AEAD budget that used to make this a security rule is gone with
-  [one key per group](/quest/m3/e2ee-format.md) (decided 2026-11-16).
+  one key per group ([#10184](https://github.com/moq-dev/moq/pull/10184), decided 2026-11-16).
 - `credential.consume` takes the semantic broadcast name with the Instance
-  (decided 2026-11-16, the same quest), so the shared call cannot bind one
+  (decided 2026-11-16, landed in the same PR), so the shared call cannot bind one
   broadcast's keys to another's route.
 - Decrypt the protected catalog before the existing selection.
 - Rust and JS only (decided 2026-10-20, maintainer): the e2ee publisher has
