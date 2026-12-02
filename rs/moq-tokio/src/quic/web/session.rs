@@ -343,15 +343,6 @@ impl Session {
 			.saturating_sub(self.datagram_header_len())
 	}
 
-	/// Returns the available buffer space for sending datagrams.
-	///
-	/// This value is adjusted to account for the WebTransport session header.
-	pub fn datagram_send_buffer_space(&self) -> usize {
-		self.conn
-			.datagram_send_buffer_space()
-			.saturating_sub(self.datagram_header_len())
-	}
-
 	/// Close the session with an error code and reason.
 	///
 	/// When there is a session ID (WebTransport over HTTP/3), every stream either side sends on,

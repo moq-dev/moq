@@ -159,10 +159,7 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	limits.send_window = limits.send_window.or(NonZeroU64::new(SEND_WINDOW.into()));
 	transport.datagram.receive_buffer = Some(DATAGRAM_WINDOW);
 	transport.datagram.send_buffer = DATAGRAM_WINDOW;
-	// kuic probes by default; the 1200-byte floor reaches every path.
-	if !config.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = config.mtu_discovery;
 	transport.congestion = config.congestion.clone();
 	// A value that cannot go on the wire is an error: clamping it would ignore what was set.
 	transport.validate()?;
