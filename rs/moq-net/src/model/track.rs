@@ -729,10 +729,10 @@ pub(crate) enum SourceStart {
 		/// one may still be produced.
 		first: Option<u64>,
 	},
-	/// At this key, wherever delivery starts: the first below the first group held, from where
-	/// a reader is told of its misses, that a direct read reports (a drop, or a key nothing
-	/// accounts for), which the source names. Only on a track whose feed declared no start,
-	/// which would owe nothing below it.
+	/// At this key, wherever delivery starts: below the first group held, the time of a time
+	/// start reaching back past every group, from which a reader is told of its misses, or else
+	/// the first key a direct read reports (a drop, or a key nothing accounts for). Only on a
+	/// track whose feed declared no start, which would owe nothing below it.
 	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
@@ -1854,13 +1854,17 @@ impl TrackState {
 			(Some(next), end) => end.map_or(next, |end| end.min(next)),
 			(None, _) => return SourceStart::At { floor, first },
 		};
-		// What a reader from `reach` is told below that group: the drops recorded there, and the
-		// keys nothing accounts for. Never below `reach`: a time start reaching back past every
-		// group answered below its time would name a group as containing it that a reader then
-		// waits on, though none does.
+		// What a reader from `reach` is told below that group. A time start reaching back past
+		// every group is told of every key from its time, whatever the source recorded there:
+		// answered below its time, it would name a group as containing the time that a reader
+		// then waits on, though none does. Otherwise, the drops recorded there and the keys
+		// nothing accounts for.
 		let from = reach.max(floor);
 		if from >= until || self.start != FeedStart::Unknown {
 			return SourceStart::At { floor, first };
+		}
+		if from > floor {
+			return SourceStart::Named(from);
 		}
 		let dropped = (self.drops.overlapping(&(from..until)))
 			.find(|(_, hole)| **hole != Hole::Skip)

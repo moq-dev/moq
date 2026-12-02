@@ -11156,41 +11156,65 @@ mod serve_group_test {
 
 	/// A time range ending before the first group held, or a relay's probe of one time, starts
 	/// at its time, never below it: a start at or before the time names the group containing it.
+	/// So it does whether nothing accounts for the keys below that group or the producer
+	/// skipped them, and whether the SUBSCRIBE carried the range or an update added it.
 	#[kio::test]
 	async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
 		use crate::track::Range;
 
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
-		write_group(&mut track, 10, 10);
-		write_group(&mut track, 11, 11);
-		let ranges = track::Subscription::default()
-			.with_ranges([
-				Range {
-					start: crate::track::Start::Time(5),
-					end: Some(8),
-					..Default::default()
-				},
-				Range {
-					start: crate::track::Start::Time(5),
-					end: Some(5),
-					..Default::default()
-				},
-			])
-			.with_max(Duration::from_secs(3600))
-			.ranges;
-		let subscriber = track.subscribe(track::Subscription::default().with_ranges(ranges.clone()));
-		let _finished = track.finish().unwrap();
-		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
-		asked(&mut run, &ranges);
-		let _ = futures::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
-		assert_eq!(
-			starts(&responses(&mut writer, &log).await),
-			[(0, Some(5)), (1, Some(5))]
-		);
+		let time = |end| lite::Range {
+			start: Some(lite::Anchor::Time(5)),
+			end: Some(lite::Anchor::Time(end)),
+			..lite::Range::OPEN
+		};
+		for skipped in [false, true] {
+			let mut track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed(),
+			);
+			for key in [10, 11] {
+				match skipped {
+					true => {
+						let frame = Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+						track.append_group(frame).unwrap().finish().unwrap();
+					}
+					false => write_group(&mut track, key, key),
+				}
+			}
+			let ranges = track::Subscription::default()
+				.with_ranges([
+					Range {
+						start: crate::track::Start::Time(5),
+						end: Some(8),
+						..Default::default()
+					},
+					Range {
+						start: crate::track::Start::Time(5),
+						end: Some(5),
+						..Default::default()
+					},
+				])
+				.with_max(Duration::from_secs(3600))
+				.ranges;
+			let subscriber = track.subscribe(track::Subscription::default().with_ranges(ranges.clone()));
+			let _finished = track.finish().unwrap();
+			let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+			asked(&mut run, &ranges);
+			let _ = futures::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
+			assert_eq!(
+				starts(&responses(&mut writer, &log).await),
+				[(0, Some(5)), (1, Some(5))],
+				"carried, skipped {skipped}"
+			);
+			let live = [(0, time(8)), (1, time(5))];
+			run.update(lite07_add(&run, &live, 2, &[time(8), time(5)]));
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			let added: Vec<_> = (starts(&responses(&mut writer, &log).await).into_iter())
+				.filter(|(id, _)| *id >= 2)
+				.collect();
+			assert_eq!(added, [(2, Some(5)), (3, Some(5))], "added, skipped {skipped}");
+		}
 	}
 
 	/// Every response a run loop's subscribe stream carried, once flushed.
