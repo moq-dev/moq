@@ -1,6 +1,5 @@
 import type { Credential } from "./credential.ts";
 import { decode, encode, type Name, nameKeyInfo, nameMacInfo, pad, unpad } from "./derive.ts";
-import type * as Epoch from "./epoch.ts";
 import { Failure } from "./failure.ts";
 import { KEY_LEN, NAME_MAC_LEN, NAME_NONCE_LEN, TAG_LEN } from "./limits.ts";
 import { expand } from "./secret.ts";
@@ -10,11 +9,10 @@ export class NameKeys {
 	#mac: Promise<CryptoKey>;
 	#seal: Promise<CryptoKey>;
 
-	constructor(credential: Credential, epoch: Epoch.Valid) {
-		const { context, kid } = credential;
+	constructor(credential: Credential, scope: Uint8Array) {
 		const hmac = { name: "HMAC", hash: "SHA-256" };
-		this.#mac = importKey(expand(credential, nameMacInfo(context, epoch, kid), NAME_MAC_LEN), hmac, ["sign"]);
-		this.#seal = importKey(expand(credential, nameKeyInfo(context, epoch, kid), KEY_LEN), "AES-GCM", [
+		this.#mac = importKey(expand(credential, nameMacInfo(scope), NAME_MAC_LEN), hmac, ["sign"]);
+		this.#seal = importKey(expand(credential, nameKeyInfo(scope), KEY_LEN), "AES-GCM", [
 			"encrypt",
 			"decrypt",
 		]);

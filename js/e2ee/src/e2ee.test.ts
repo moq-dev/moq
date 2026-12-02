@@ -2,30 +2,32 @@ import { expect, spyOn, test } from "bun:test";
 import {
 	Broadcast,
 	Datagram as NetDatagram,
+	Identity,
 	Errors as NetError,
 	Group as NetGroup,
 	Track as NetTrack,
 	StreamCode,
 	Time,
 } from "@moq/net";
+// Only a session mints an identity; @moq/net's own module builds one for the refusal test.
+import { mint } from "../../net/src/mint.ts";
 import * as Protected from "./broadcast.ts";
 import { Credential } from "./credential.ts";
 import type * as Datagram from "./datagram.ts";
 import { defined } from "./defined.test-util.ts";
-import { DATAGRAM, GROUP } from "./derive.ts";
+import { DATAGRAM, type Domain, GROUP } from "./derive.ts";
 import { Failure } from "./failure.ts";
 import type * as Generation from "./generation.ts";
 import * as Group from "./group.ts";
 import * as E2EE from "./index.ts";
-import { TrackKey, trackKey } from "./key.ts";
+import { Key, openNonce, sealNonce } from "./key.ts";
 import {
+	DATAGRAM_KEY_SHIFT,
 	DATAGRAM_WINDOW,
 	MAX_DATAGRAM_PAYLOAD,
 	MAX_DATAGRAM_PLAINTEXT,
 	MAX_GROUPED_PAYLOAD,
 	MAX_GROUPED_PLAINTEXT,
-	MAX_INVOCATIONS,
-	MAX_PLAINTEXT_BYTES,
 } from "./limits.ts";
 import { Pump } from "./pump.ts";
 import { Terminal } from "./terminal.ts";
@@ -33,10 +35,20 @@ import type * as Track from "./track.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const SECRET = encoder.encode("moq-e2ee-01-wip test secret!!!!!");
+const SECRET = encoder.encode("moq-e2ee-01 test secret!!!!!!!!!");
 
 function credential(): Credential {
-	return new Credential({ context: encoder.encode("example.com/meeting-123"), kid: 7, secret: SECRET });
+	return new Credential({
+		profile: "moq-e2ee-01",
+		context: encoder.encode("example.com/meeting-123"),
+		kid: 7,
+		secret: SECRET,
+	});
+}
+
+// The consuming view of a producing generation, as a subscriber binds it.
+function consume(generation: Generation.Producer): Generation.Consumer {
+	return generation.credential.consume(generation.broadcast, generation.instance);
 }
 
 const ms = (value: number) => Time.Timestamp.fromMillis(value);
@@ -60,14 +72,14 @@ interface Pair {
 	net: NetTrack.Producer;
 	dg: { net: NetDatagram.Producer; producer: Datagram.Producer; consumer: Datagram.Consumer };
 	producer: Track.Producer;
-	consumer: Track.Consumer;
+	consumer: Track.Subscriber;
 }
 
 async function pair(semantic: string, timed = true): Promise<Pair> {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = netTrack(await generation.name(semantic));
 	const producer = await generation.produce(net, semantic);
-	const consuming = generation.credential.consume(generation.epoch);
+	const consuming = consume(generation);
 	const consumer = consuming.consume(subscribe(net), semantic);
 	const raw = new NetDatagram.Producer(net.name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 	const dg = {
@@ -78,12 +90,16 @@ async function pair(semantic: string, timed = true): Promise<Pair> {
 	return { semantic, generation, consuming, net, producer, consumer, dg };
 }
 
-// Ciphertext written straight to the net track, as a relay or attacker would.
-async function sealed(pair: Pair, domain: 0 | 1, group: bigint, frame: number, plaintext: string, forge = false) {
-	const key = trackKey(pair.consuming.credential, pair.consuming.epoch, pair.semantic, domain);
+// Ciphertext sealed under `generation`'s key for the object at `id`, as its producer would.
+async function seal(generation: Generation.Consumer, semantic: string, domain: Domain, id: bigint, frame: number, plaintext: string) {
 	const limit = domain === GROUP ? MAX_GROUPED_PAYLOAD : MAX_DATAGRAM_PAYLOAD;
 	const bytes = text(plaintext);
-	const payload = await key.encrypt(key.admitSeal(group, frame, bytes.byteLength, limit), bytes);
+	return generation.keys(semantic, domain).key(id).encrypt(sealNonce(id, frame, bytes.byteLength, limit), bytes);
+}
+
+// Ciphertext written straight to the net track, as a relay or attacker would.
+async function sealed(pair: Pair, domain: Domain, group: bigint, frame: number, plaintext: string, forge = false) {
+	const payload = await seal(pair.consuming, pair.semantic, domain, group, frame, plaintext);
 	if (forge) payload[0] ^= 1;
 	return payload;
 }
@@ -110,7 +126,7 @@ function thrown(fn: () => unknown): string {
 
 // Hold the first open until released, counting every open that starts.
 function holdFirstOpen() {
-	const decrypt = TrackKey.prototype.decrypt;
+	const decrypt = Key.prototype.decrypt;
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
@@ -124,11 +140,11 @@ function holdFirstOpen() {
 		opening,
 		release,
 		restore: () => {
-			TrackKey.prototype.decrypt = decrypt;
+			Key.prototype.decrypt = decrypt;
 			release();
 		},
 	};
-	TrackKey.prototype.decrypt = async function (this: TrackKey, ...args: Parameters<TrackKey["decrypt"]>) {
+	Key.prototype.decrypt = async function (this: Key, ...args: Parameters<Key["decrypt"]>) {
 		if (hold.calls++ === 0) {
 			entered();
 			await gate;
@@ -138,42 +154,41 @@ function holdFirstOpen() {
 	return hold;
 }
 
-// Resolves once `count` opens are admitted. Awaiting it lets the admitting read run on
+// Resolves once `count` reads have queued on a pump. Awaiting it lets the queuing read run on
 // synchronously to its next suspension: the pump, or the open itself.
-function admitted(count: number) {
-	const admitOpen = TrackKey.prototype.admitOpen;
+function queued(count: number) {
+	const run = Pump.prototype.run;
 	let calls = 0;
 	let resolve!: () => void;
 	const done = new Promise<void>((r) => {
 		resolve = r;
 	});
-	TrackKey.prototype.admitOpen = function (this: TrackKey, ...args: Parameters<TrackKey["admitOpen"]>) {
-		const iv = admitOpen.apply(this, args);
+	Pump.prototype.run = function <T>(this: Pump, task: () => Promise<T> | T): Promise<T> {
+		const result = run.call(this, task) as Promise<T>;
 		if (++calls === count) resolve();
-		return iv;
+		return result;
 	};
 	return {
 		done,
 		restore: () => {
-			TrackKey.prototype.admitOpen = admitOpen;
+			Pump.prototype.run = run;
 		},
 	};
 }
 
 async function readText(group: Group.Consumer): Promise<string | undefined> {
 	const frame = await group.readFrame();
-	return frame && decoder.decode(frame.plaintext);
+	return frame && decoder.decode(frame.payload);
 }
 
-async function recvGroup(consumer: Track.Consumer): Promise<Group.Consumer> {
+async function recvGroup(consumer: Track.Subscriber): Promise<Group.Consumer> {
 	const group = await consumer.recvGroup();
 	if (!group) throw new Error("expected a group");
 	return group;
 }
 
-function datagramText(event: Datagram.Event | undefined): string {
-	if (event?.kind !== "datagram") throw new Error(`expected a datagram, got ${JSON.stringify(event)}`);
-	return decoder.decode(event.datagram.plaintext);
+function datagramText(datagram: Datagram.Datagram | undefined): string {
+	return decoder.decode(defined(datagram).payload);
 }
 
 test("path is opaque", async () => {
@@ -184,15 +199,15 @@ test("path is opaque", async () => {
 
 test("grouped roundtrip", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("frame-zero") });
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("frame-zero") });
 	expect(group.start).toBe(1n);
-	await group.writeFrame(ms(2), text("frame-one"));
+	await group.writeFrame({ timestamp: ms(2), payload: text("frame-one") });
 	group.finish();
 
 	const received = await recvGroup(p.consumer);
 	expect(received.start).toBe(1n);
 	const first = await received.readFrame();
-	expect(decoder.decode(first?.plaintext)).toBe("frame-zero");
+	expect(decoder.decode(first?.payload)).toBe("frame-zero");
 	expect(first?.timestamp?.as(Time.Timescale.MILLI)).toBe(1);
 	expect(await readText(received)).toBe("frame-one");
 	expect(await received.readFrame()).toBeUndefined();
@@ -200,25 +215,60 @@ test("grouped roundtrip", async () => {
 
 test("datagram roundtrip", async () => {
 	const p = await pair("audio");
-	await p.dg.producer.write(ms(5), text("opus"));
-	const event = await p.dg.consumer.recv();
-	expect(event?.kind).toBe("datagram");
-	if (event?.kind !== "datagram") return;
-	expect(event.datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(5);
-	expect(decoder.decode(event.datagram.plaintext)).toBe("opus");
+	await p.dg.producer.write({ timestamp: ms(5), payload: text("opus") });
+	const datagram = defined(await p.dg.consumer.recv());
+	expect(datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(5);
+	expect(decoder.decode(datagram.payload)).toBe("opus");
+});
+
+// Each group seals under a key of its own, so a group's ciphertext does not open as another's.
+test("each group has its own key", async () => {
+	const generation = consume(credential().produce("meeting.hang"));
+	const keys = generation.keys("video", GROUP);
+	expect(await keys.bytes(1n)).not.toEqual(await keys.bytes(2n));
+	const bytes = await seal(generation, "video", GROUP, 1n, 0, "same");
+	const iv = openNonce(1n, 0, bytes.byteLength, MAX_GROUPED_PAYLOAD);
+	expect(await failure(keys.key(2n).decrypt(iv, bytes))).toBe("authentication");
+});
+
+// One run of 2^16 datagram timestamps shares a key, and the next run takes another.
+test("datagram runs share a key", async () => {
+	const keys = consume(credential().produce("meeting.hang")).keys("audio", DATAGRAM);
+	const run = 1n << BigInt(DATAGRAM_KEY_SHIFT);
+	expect(keys.key(0n).index).toBe(keys.key(run - 1n).index);
+	expect(keys.key(run).index).toBe(1n);
+	expect(await keys.bytes(0n)).not.toEqual(await keys.bytes(1n));
+	// A cached key covers its run and no other.
+	const first = keys.key(5n);
+	expect(keys.keyIn(first, run - 1n)).toBe(first);
+	expect(keys.keyIn(first, run)).not.toBe(first);
+});
+
+// A reader crossing into the next run of timestamps derives that run's key, and one reordered
+// back into an earlier run still opens.
+test("datagrams cross runs", async () => {
+	const p = await pair("audio");
+	const run = 2 ** DATAGRAM_KEY_SHIFT;
+	for (const at of [1, run - 1, run, 3 * run + 7]) {
+		await p.dg.producer.write({ timestamp: ms(at), payload: text("x") });
+		expect((await p.dg.consumer.recv())?.timestamp.as(Time.Timescale.MILLI)).toBe(at);
+	}
+	p.dg.net.write({ timestamp: ms(run + 1), payload: await sealed(p, DATAGRAM, BigInt(run + 1), 0, "late") });
+	expect(datagramText(await p.dg.consumer.recv())).toBe("late");
+	expect(p.dg.consumer.rejected).toBe(0);
 });
 
 test("datagram timestamps must rise and group keys are independent", async () => {
 	const p = await pair("video");
 	const subscriber = p.dg.net.consume();
-	expect((await p.producer.appendGroup({ timestamp: ms(0), plaintext: text("x") })).start).toBe(0n);
-	expect((await p.producer.appendGroup({ timestamp: ms(5), plaintext: text("x") })).start).toBe(5n);
-	await p.dg.producer.write(ms(1), text("x"));
-	expect((await p.producer.appendGroup({ timestamp: ms(6), plaintext: text("x") })).start).toBe(6n);
-	expect(await failure(p.producer.appendGroup({ timestamp: ms(6), plaintext: text("x") }))).toBe("reuse");
-	expect(await failure(p.producer.appendGroup({ timestamp: ms(3), plaintext: text("x") }))).toBe("reuse");
-	expect(await failure(p.dg.producer.write(ms(1), text("x")))).toBe("reuse");
-	expect(await failure(p.dg.producer.write(ms(0), text("x")))).toBe("reuse");
+	expect((await p.producer.appendGroup({ timestamp: ms(0), payload: text("x") })).start).toBe(0n);
+	expect((await p.producer.appendGroup({ timestamp: ms(5), payload: text("x") })).start).toBe(5n);
+	await p.dg.producer.write({ timestamp: ms(1), payload: text("x") });
+	expect((await p.producer.appendGroup({ timestamp: ms(6), payload: text("x") })).start).toBe(6n);
+	expect(await failure(p.producer.appendGroup({ timestamp: ms(6), payload: text("x") }))).toBe("reuse");
+	expect(await failure(p.producer.appendGroup({ timestamp: ms(3), payload: text("x") }))).toBe("reuse");
+	expect(await failure(p.dg.producer.write({ timestamp: ms(1), payload: text("x") }))).toBe("reuse");
+	expect(await failure(p.dg.producer.write({ timestamp: ms(0), payload: text("x") }))).toBe("reuse");
 
 	// Only the one admitted datagram reached the net track: a later sentinel is next.
 	expect((await subscriber.recv())?.timestamp.value).toBe(1);
@@ -228,35 +278,86 @@ test("datagram timestamps must rise and group keys are independent", async () =>
 
 test("oversize payloads are refused before an identity is spent", async () => {
 	const p = await pair("audio");
-	expect(await failure(p.dg.producer.write(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1)))).toBe("oversize");
-	await p.dg.producer.write(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT));
+	expect(await failure(p.dg.producer.write({ timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1) }))).toBe("oversize");
+	await p.dg.producer.write({ timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PLAINTEXT) });
 
 	const huge = new Uint8Array(MAX_GROUPED_PLAINTEXT + 1);
-	expect(await failure(p.producer.appendGroup({ timestamp: ms(1), plaintext: huge }))).toBe("oversize");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
-	expect(await failure(group.writeFrame(ms(1), huge))).toBe("oversize");
+	expect(await failure(p.producer.appendGroup({ timestamp: ms(1), payload: huge }))).toBe("oversize");
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
+	expect(await failure(group.writeFrame({ timestamp: ms(1), payload: huge }))).toBe("oversize");
 	group.finish();
 	expect(await readText(await recvGroup(p.consumer))).toBe("ok");
 });
 
 test("a broadcast speaks semantic names and puts physical names on the wire", async () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = new Broadcast.Producer();
 	const producer = new Protected.Producer(net, generation);
 	const video = defined(await producer.createTrack("video", { timescale: Time.Timescale.MILLI }));
-	expect(video.name).toBe(await generation.name("video"));
+	const physical = await generation.name("video");
+	expect(video.name).toBe("video");
+	expect(video.physical).toBe(physical);
 
-	const consumer = await new Protected.Consumer(
-		net.consume(),
-		generation.credential.consume(generation.epoch),
-	).subscribe("video", { ranges: [{}] });
-	const group = await video.appendGroup({ timestamp: ms(1), plaintext: text("frame") });
+	const track = await new Protected.Consumer(net.consume(), consume(generation)).track("video");
+	expect(track.name).toBe("video");
+	expect(track.physical).toBe(physical);
+	const consumer = track.subscribe({ ranges: [{}] });
+	expect(consumer.name).toBe("video");
+	const group = await video.appendGroup({ timestamp: ms(1), payload: text("frame") });
 	group.finish();
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
 	consumer.close();
 	video.finish();
 	video.close();
 	net.close();
+});
+
+// A relay answering a request for one broadcast with another broadcast's instance and tracks
+// under the same credential is refused: both the names and the keys bind the broadcast.
+test("another broadcast under the same credential is refused", async () => {
+	const cred = credential();
+	const lobby = cred.produce("lobby.hang");
+	const net = new Broadcast.Producer();
+	const video = defined(
+		await new Protected.Producer(net, lobby).createTrack("video", { timescale: Time.Timescale.MILLI, maxAge: null }),
+	);
+	(await video.appendGroup({ timestamp: ms(1), payload: text("lobby") })).finish();
+
+	// The meeting's subscriber binds the instance the relay presents: the lobby's.
+	const swapped = cred.consume("meeting.hang", lobby.instance);
+	expect(await swapped.name("video")).not.toBe(await lobby.name("video"));
+
+	// Renaming the lobby's track to the name the subscriber asks for still does not open.
+	const renamed = defined(net.createTrack(await swapped.name("video"), { timescale: Time.Timescale.MILLI, maxAge: null }));
+	renamed.appendGroup({ timestamp: ms(1), payload: await seal(consume(lobby), "video", GROUP, 1n, 0, "lobby") }).finish();
+	const reader = (await new Protected.Consumer(net.consume(), swapped).track("video")).subscribe({ ranges: [{}] });
+	expect(await failure((await recvGroup(reader)).readFrame())).toBe("authentication");
+	reader.close();
+	net.close();
+});
+
+// An application protects a single track it already holds, under a name both ends agree on,
+// without the broadcast wrapper choosing the track's wire name.
+test("a plain-named track is protected alone", async () => {
+	const generation = credential().produce("meeting.hang");
+	const net = netTrack("control");
+	const producer = await generation.produce(net, "control");
+	expect(producer.physical).toBe("control");
+	const subscriber = consume(generation).consume(subscribe(net), "control");
+	expect(subscriber.physical).toBe("control");
+	(await producer.appendGroup({ timestamp: ms(1), payload: text("command") })).finish();
+	expect(await readText(await recvGroup(subscriber))).toBe("command");
+
+	// The key binds the semantic name both ends pass, not the wire name.
+	const other = consume(generation).consume(subscribe(net), "status");
+	expect(await failure((await recvGroup(other)).readFrame())).toBe("authentication");
+
+	// A datagram track the same way.
+	const raw = new NetDatagram.Producer("pings", { timescale: Time.Timescale.MILLI });
+	const pings = await generation.produceDatagrams(raw, "pings");
+	const reader = consume(generation).consumeDatagrams(raw.consume(), "pings");
+	await pings.write({ timestamp: ms(3), payload: text("ping") });
+	expect(datagramText(await reader.recv())).toBe("ping");
 });
 
 // A broadcast as a session hands it out: no producer, so it ends once no handle holds it.
@@ -268,9 +369,9 @@ class SessionBroadcast extends Broadcast.Consumer {
 }
 
 test("closing a protected consumer releases its broadcast handle", () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = new SessionBroadcast();
-	const consumer = new Protected.Consumer(net, generation.credential.consume(generation.epoch));
+	const consumer = new Protected.Consumer(net, consume(generation));
 	expect(consumer.closed.peek()).toBeUndefined();
 	consumer.close();
 	consumer.close();
@@ -278,9 +379,9 @@ test("closing a protected consumer releases its broadcast handle", () => {
 });
 
 test("closing a protected consumer leaves a produced broadcast to its producer", () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = new Broadcast.Producer();
-	const consumer = new Protected.Consumer(net.consume(), generation.credential.consume(generation.epoch));
+	const consumer = new Protected.Consumer(net.consume(), consume(generation));
 	consumer.close();
 	expect(net.closed.peek()).toBeUndefined();
 	net.close();
@@ -288,46 +389,56 @@ test("closing a protected consumer leaves a produced broadcast to its producer",
 });
 
 test("closing a protected producer ends its broadcast", () => {
-	const producer = new Protected.Producer(new Broadcast.Producer(), credential().produce());
+	const producer = new Protected.Producer(new Broadcast.Producer(), credential().produce("meeting.hang"));
 	expect(producer.closed.peek()).toBeUndefined();
 	producer.close();
 	producer.close();
 	expect(producer.closed.peek()).toBeNull();
 });
 
-test("a broadcast refuses a name its generation already claimed elsewhere", async () => {
-	const generation = credential().produce();
-	await new Protected.Producer(new Broadcast.Producer(), generation).createTrack("video");
-
-	expect(await failure(new Protected.Producer(new Broadcast.Producer(), generation).createTrack("video"))).toBe(
-		"reuse",
-	);
-	// A refused net track is closed with the failure, so its subscribers see why.
-	const refused = netTrack(await generation.name("video"));
-	expect(await failure(generation.produce(refused, "video"))).toBe("reuse");
-	expect(refused.closed.peek()).toBeInstanceOf(Failure);
-});
-
-test("a track is produced once per generation", async () => {
-	const generation = credential().produce();
+test("a re-created track resumes above its marks", async () => {
+	const generation = credential().produce("meeting.hang");
 	const name = await generation.name("video");
-	const net = netTrack(name);
-	expect((await generation.produce(net, "video")).name).toBe(name);
-	expect(await failure(generation.produce(net, "video"))).toBe("reuse");
-	expect(await failure(generation.produce(netTrack(name), "video"))).toBe("reuse");
+	const first = await generation.produce(netTrack(name), "video");
+	await first.appendGroup({ timestamp: ms(4), payload: text("") });
+	first.close();
 
-	// A new epoch is a new publisher instance.
-	const fresh = generation.credential.produce();
-	await fresh.produce(netTrack(await fresh.name("video")), "video");
+	// Reopening the name, on any output, resumes above every start written before.
+	const again = defined(
+		await new Protected.Producer(new Broadcast.Producer(), generation).createTrack("video", {
+			timescale: Time.Timescale.MILLI,
+		}),
+	);
+	for (const start of [0, 4]) {
+		expect(await failure(again.appendGroup({ timestamp: ms(start), payload: text("") }))).toBe("reuse");
+	}
+	expect((await again.appendGroup({ timestamp: ms(5), payload: text("") })).start).toBe(5n);
+	// Two live producers of the name share one start namespace.
+	const other = await generation.produce(netTrack(name), "video");
+	expect(await failure(other.appendGroup({ timestamp: ms(5), payload: text("") }))).toBe("reuse");
+	expect((await other.appendGroup({ timestamp: ms(6), payload: text("") })).start).toBe(6n);
+	expect(await failure(again.appendGroup({ timestamp: ms(6), payload: text("") }))).toBe("reuse");
+
+	// A datagram track of the name has timestamps of its own, and resumes above them too.
+	const datagrams = async () =>
+		generation.produceDatagrams(new NetDatagram.Producer(name, { timescale: Time.Timescale.MILLI }), "video");
+	await (await datagrams()).write({ timestamp: ms(0), payload: text("x") });
+	const second = await datagrams();
+	expect(await failure(second.write({ timestamp: ms(0), payload: text("x") }))).toBe("reuse");
+	await second.write({ timestamp: ms(1), payload: text("x") });
+
+	// A new instance is a new publisher.
+	const fresh = generation.credential.produce("meeting.hang");
+	const track = await fresh.produce(netTrack(await fresh.name("video")), "video");
+	expect((await track.appendGroup({ timestamp: ms(0), payload: text("") })).start).toBe(0n);
 
 	// Consuming never claims.
-	const consuming = generation.credential.consume(generation.epoch);
-	consuming.consume(subscribe(net), "video");
-	consuming.consume(subscribe(net), "video");
+	consume(generation).consume(subscribe(netTrack(name)), "video");
+	expect(generation.claims).toBe(2);
 });
 
 test("a lone surrogate is refused rather than aliasing U+FFFD", async () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	expect(await failure(generation.name("\ud800"))).toBe("identity");
 	expect(await failure(generation.credential.path("\ud800"))).toBe("identity");
 	const producer = new Protected.Producer(new Broadcast.Producer(), generation);
@@ -340,28 +451,28 @@ test("a lone surrogate is refused rather than aliasing U+FFFD", async () => {
 });
 
 test("recovering a name claims nothing", async () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const name = await generation.name("video");
 	expect(await generation.open(name)).toBe("video");
 	// Opening a name neither claims it nor derives its payload keys.
-	await generation.produce(netTrack(name), "video");
-	// The same semantic name under another epoch of the same credential does not open.
-	const other = await credential().produce().name("video");
+	expect(generation.claims).toBe(0);
+	// The same semantic name under another instance of the same credential does not open.
+	const other = await credential().produce("meeting.hang").name("video");
 	expect(await failure(generation.open(other))).toBe("authentication");
 });
 
-test("a new epoch authenticates while the old one does not", async () => {
+test("a new instance authenticates while the old one does not", async () => {
 	const cred = credential();
-	const old = cred.consume(cred.produce().epoch);
-	const fresh = cred.produce();
+	const old = consume(cred.produce("meeting.hang"));
+	const fresh = cred.produce("meeting.hang");
 	expect(await old.name("video")).not.toBe(await fresh.name("video"));
 
 	const net = netTrack(await fresh.name("video"));
 	const producer = await fresh.produce(net, "video");
-	const group = await producer.appendGroup({ timestamp: ms(1), plaintext: text("fresh") });
+	const group = await producer.appendGroup({ timestamp: ms(1), payload: text("fresh") });
 	group.finish();
 
-	const consumer = cred.consume(fresh.epoch).consume(subscribe(net), "video");
+	const consumer = consume(fresh).consume(subscribe(net), "video");
 	expect(await readText(await recvGroup(consumer))).toBe("fresh");
 
 	// The old generation derives a different key for the same semantic name.
@@ -369,58 +480,37 @@ test("a new epoch authenticates while the old one does not", async () => {
 	expect(await failure((await recvGroup(stale)).readFrame())).toBe("authentication");
 });
 
-test("invocation exhaustion", async () => {
-	const generation = credential().produce();
-	const key = trackKey(generation.credential, generation.epoch, "video", GROUP);
-	key.invocations = MAX_INVOCATIONS - 1;
-	key.admitSeal(0n, 0, 4, MAX_GROUPED_PAYLOAD);
-	expect(thrown(() => key.admitSeal(0n, 1, 4, MAX_GROUPED_PAYLOAD))).toBe("exhausted");
-	expect(key.invocations).toBe(MAX_INVOCATIONS);
+test("refusals before AEAD derive nothing", async () => {
+	expect(thrown(() => openNonce(0n, 0, 3, MAX_GROUPED_PAYLOAD))).toBe("oversize");
+	expect(thrown(() => openNonce(0n, 2 ** 32, 32, MAX_GROUPED_PAYLOAD))).toBe("identity");
+	// Identity is checked before size, as in every core.
+	expect(thrown(() => sealNonce(2n ** 53n, 0, MAX_GROUPED_PAYLOAD, MAX_GROUPED_PAYLOAD))).toBe("identity");
+	expect(thrown(() => consume(credential().produce("meeting.hang")).keys("video", GROUP).key(2n ** 53n))).toBe(
+		"identity",
+	);
 });
 
-test("plaintext byte exhaustion", async () => {
-	const generation = credential().produce();
-	const key = trackKey(generation.credential, generation.epoch, "video", GROUP);
-	key.plaintextBytes = MAX_PLAINTEXT_BYTES - 3;
-	key.admitSeal(0n, 0, 2, MAX_GROUPED_PAYLOAD);
-	expect(thrown(() => key.admitSeal(0n, 1, 4, MAX_GROUPED_PAYLOAD))).toBe("exhausted");
-});
+test("a grouped failure ends the track with its code", async () => {
+	for (const [tamper, expected] of [
+		[true, "authentication"],
+		// Shorter than the tag: no group-level matching decides whether it ends the track.
+		[false, "oversize"],
+	] as const) {
+		const p = await pair("video");
+		const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
+		group.finish();
 
-test("failed opens spend the key", async () => {
-	const generation = credential().produce();
-	const key = trackKey(generation.credential, generation.epoch, "video", GROUP);
-	const plaintext = text("ok");
-	const good = await key.encrypt(key.admitSeal(0n, 0, plaintext.byteLength, MAX_GROUPED_PAYLOAD), plaintext);
-	const forged = good.slice();
-	forged[0] ^= 1;
+		// A bad second group, written straight to the net track.
+		const payload = await sealed(p, GROUP, 2n, 0, "ok", tamper);
+		p.net.appendGroup({ timestamp: ms(2), payload: tamper ? payload : payload.subarray(0, 15) }).finish();
 
-	key.invocations = MAX_INVOCATIONS - 1;
-	const iv = key.admitOpen(0n, 0, forged.byteLength, MAX_GROUPED_PAYLOAD);
-	expect(await failure(key.decrypt(iv, forged))).toBe("authentication");
-	expect(key.invocations).toBe(MAX_INVOCATIONS);
-	expect(thrown(() => key.admitOpen(0n, 0, good.byteLength, MAX_GROUPED_PAYLOAD))).toBe("exhausted");
-
-	// Refusals before AEAD spend nothing.
-	const fresh = new TrackKey(Promise.reject(new Error("never derived")));
-	expect(thrown(() => fresh.admitOpen(0n, 0, 3, MAX_GROUPED_PAYLOAD))).toBe("oversize");
-	expect(thrown(() => fresh.admitOpen(0n, 2 ** 32, good.byteLength, MAX_GROUPED_PAYLOAD))).toBe("identity");
-	expect(fresh.invocations).toBe(0);
-});
-
-test("grouped authentication failure ends the track", async () => {
-	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
-	group.finish();
-
-	// A forged second group, written straight to the net track.
-	p.net.appendGroup({ timestamp: ms(2), payload: await sealed(p, GROUP, 2n, 0, "ok", true) }).finish();
-
-	expect(await readText(await recvGroup(p.consumer))).toBe("ok");
-	const forged = await recvGroup(p.consumer);
-	expect(await failure(forged.readFrame())).toBe("authentication");
-	expect(await failure(p.consumer.recvGroup())).toBe("authentication");
-	await p.dg.producer.write(ms(3), text("independent"));
-	expect(datagramText(await p.dg.consumer.recv())).toBe("independent");
+		expect(await readText(await recvGroup(p.consumer))).toBe("ok");
+		const forged = await recvGroup(p.consumer);
+		expect(await failure(forged.readFrame())).toBe(expected);
+		expect(await failure(p.consumer.recvGroup())).toBe(expected);
+		await p.dg.producer.write({ timestamp: ms(3), payload: text("independent") });
+		expect(datagramText(await p.dg.consumer.recv())).toBe("independent");
+	}
 });
 
 test("grouped failure wakes pending reads and releases demand", async () => {
@@ -446,7 +536,7 @@ test("grouped failure wakes pending reads and releases demand", async () => {
 	expect(await failure(forged.readFrame())).toBe("authentication");
 	expect(await failure(frame)).toBe("authentication");
 	expect(await failure(nextGroup)).toBe("authentication");
-	await p.dg.producer.write(ms(3), text("independent"));
+	await p.dg.producer.write({ timestamp: ms(3), payload: text("independent") });
 	expect(datagramText(await datagram)).toBe("independent");
 
 	expect(demand.wanted.peek()).toBe(false);
@@ -462,37 +552,33 @@ test("a grouped failure leaves the independent datagram track readable", async (
 	const forged = await recvGroup(p.consumer);
 
 	const hold = holdFirstOpen();
-	const admit = admitted(2);
 	try {
 		const read = forged.readFrame();
 		await hold.opening;
-		// The datagram passes its terminal check, then queues behind the forged open.
-		const datagram = p.dg.consumer.recv();
-		await admit.done;
+		// The datagram track opens on its own while the forged grouped open is still held.
+		expect(datagramText(await p.dg.consumer.recv())).toBe("late");
 		hold.release();
 		expect(await failure(read)).toBe("authentication");
-		expect(datagramText(await datagram)).toBe("late");
 	} finally {
 		hold.restore();
-		admit.restore();
 	}
 });
 
 test("opens across a track's groups run one at a time", async () => {
 	const p = await pair("video");
-	await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("a") });
-	await p.producer.appendGroup({ timestamp: ms(2), plaintext: text("b") });
+	await p.producer.appendGroup({ timestamp: ms(1), payload: text("a") });
+	await p.producer.appendGroup({ timestamp: ms(2), payload: text("b") });
 	const a = await recvGroup(p.consumer);
 	const b = await recvGroup(p.consumer);
 
 	const hold = holdFirstOpen();
-	const admit = admitted(2);
+	const admit = queued(2);
 	try {
 		const readA = readText(a);
 		await hold.opening;
 		const readB = readText(b);
 		await admit.done;
-		// B is admitted but waits for A's open instead of starting its own.
+		// B is queued but waits for A's open instead of starting its own.
 		expect(hold.calls).toBe(1);
 		hold.release();
 		expect(await Promise.all([readA, readB])).toEqual(["a", "b"]);
@@ -506,7 +592,7 @@ test("opens across a track's groups run one at a time", async () => {
 test("closing the track consumer releases demand while a group is held", async () => {
 	const p = await pair("video");
 	const demand = p.net.demand();
-	const open = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
+	const open = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
 
 	const group = await recvGroup(p.consumer);
 	p.consumer.close();
@@ -515,14 +601,14 @@ test("closing the track consumer releases demand while a group is held", async (
 
 	// The held group is not failed by the unsubscribe: it ends after what it holds, as in @moq/net.
 	expect(await readText(group)).toBe("ok");
-	await open.writeFrame(ms(2), text("next"));
+	await open.writeFrame({ timestamp: ms(2), payload: text("next") });
 	expect(await group.readFrame()).toBeUndefined();
 });
 
-test("a bad datagram stays an event and keeps demand", async () => {
+test("a bad datagram is dropped, counted, and keeps demand", async () => {
 	const p = await pair("audio");
 	const demand = p.net.demand();
-	const open = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
+	const open = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
 	p.dg.net.write({ timestamp: ms(1), payload: await sealed(p, DATAGRAM, 1n, 0, "nope", true) });
 
 	const good = await recvGroup(p.consumer);
@@ -530,64 +616,50 @@ test("a bad datagram stays an event and keeps demand", async () => {
 	// The parked grouped read survives the bad datagram: it later resolves with a newer frame.
 	const frame = good.readFrame();
 
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", timestamp: 1n });
-	expect(demand.wanted.peek()).toBe(true);
-
-	await p.dg.producer.write(ms(2), text("next"));
+	await p.dg.producer.write({ timestamp: ms(2), payload: text("next") });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("next");
+	expect(p.dg.consumer.rejected).toBe(1);
 	expect(demand.wanted.peek()).toBe(true);
 
-	await open.writeFrame(ms(4), text("still"));
-	expect(decoder.decode((await frame)?.plaintext)).toBe("still");
+	await open.writeFrame({ timestamp: ms(4), payload: text("still") });
+	expect(decoder.decode((await frame)?.payload)).toBe("still");
 });
 
 test("a forged datagram does not burn the identity", async () => {
 	const p = await pair("audio");
-	await p.dg.producer.write(ms(0), text("one"));
+	await p.dg.producer.write({ timestamp: ms(0), payload: text("one") });
 	p.dg.net.write({ timestamp: ms(1), payload: await sealed(p, DATAGRAM, 1n, 0, "two", true) });
-	await p.dg.producer.write(ms(1), text("two"));
+	await p.dg.producer.write({ timestamp: ms(1), payload: text("two") });
 
 	expect(datagramText(await p.dg.consumer.recv())).toBe("one");
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", timestamp: 1n });
-	const event = await p.dg.consumer.recv();
-	expect(datagramText(event)).toBe("two");
+	expect(datagramText(await p.dg.consumer.recv())).toBe("two");
+	expect(p.dg.consumer.rejected).toBe(1);
 });
 
-test("a datagram no publisher could seal is dropped with its code", async () => {
+// A forged datagram in another run derives that run's key but keeps the reader's cached one.
+test("forged runs do not evict the key", async () => {
+	const p = await pair("audio");
+	const run = 2 ** DATAGRAM_KEY_SHIFT;
+	await p.dg.producer.write({ timestamp: ms(1), payload: text("one") });
+	p.dg.net.write({ timestamp: ms(5 * run), payload: new Uint8Array(32) });
+	await p.dg.producer.write({ timestamp: ms(2), payload: text("two") });
+	expect(datagramText(await p.dg.consumer.recv())).toBe("one");
+	expect(datagramText(await p.dg.consumer.recv())).toBe("two");
+	expect(p.dg.consumer.rejected).toBe(1);
+});
+
+test("a datagram no publisher could seal is dropped and counted", async () => {
 	const p = await pair("audio", false);
 	const key = (value: bigint) => Time.Timestamp.unscaled(value);
 	const sealedAt = await sealed(p, DATAGRAM, 0n, 0, "x");
 	p.dg.net.write({ timestamp: key(1n), payload: new Uint8Array(MAX_DATAGRAM_PAYLOAD + 1) });
 	p.dg.net.write({ timestamp: key(2n), payload: sealedAt.subarray(0, 3) });
-	await p.dg.producer.write(key(2n ** 53n - 1n), text("last"));
+	await p.dg.producer.write({ timestamp: key(2n ** 53n - 1n), payload: text("last") });
 	// A key past 2^53-1 has no unscaled timestamp in JavaScript, so it never reaches a seal.
 	expect(() => key(2n ** 53n)).toThrow(RangeError);
 
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 1n });
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 2n });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("last");
-});
-
-test("resubscribing shares a key's budget", async () => {
-	const p = await pair("audio");
-	const admitOpen = TrackKey.prototype.admitOpen;
-	const opened: TrackKey[] = [];
-	TrackKey.prototype.admitOpen = function (this: TrackKey, ...args: Parameters<TrackKey["admitOpen"]>) {
-		opened.push(this);
-		return admitOpen.apply(this, args);
-	};
-	try {
-		await p.dg.producer.write(ms(1), text("one"));
-		expect(datagramText(await p.dg.consumer.recv())).toBe("one");
-		p.consumer.close();
-		opened[0].invocations = MAX_INVOCATIONS;
-
-		const again = p.consuming.consumeDatagrams(p.dg.net.consume(), p.semantic);
-		await p.dg.producer.write(ms(2), text("two"));
-		expect(await failure(again.recv())).toBe("exhausted");
-	} finally {
-		TrackKey.prototype.admitOpen = admitOpen;
-	}
+	expect(p.dg.consumer.rejected).toBe(2);
 });
 
 test("duplicate datagrams are suppressed inside a bounded window", async () => {
@@ -595,16 +667,18 @@ test("duplicate datagrams are suppressed inside a bounded window", async () => {
 	const replay = await sealed(p, DATAGRAM, 0n, 0, "once");
 	p.dg.net.write({ timestamp: ms(0), payload: replay });
 	p.dg.net.write({ timestamp: ms(0), payload: replay });
+	p.dg.net.write({ timestamp: ms(1), payload: await sealed(p, DATAGRAM, 1n, 0, "x") });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("once");
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "duplicate", timestamp: 0n });
+	expect(datagramText(await p.dg.consumer.recv())).toBe("x");
+	expect(p.dg.consumer.rejected).toBe(1);
 
 	// Once the window slides past it, the same ciphertext opens again.
-	for (let sequence = 1n; sequence <= BigInt(DATAGRAM_WINDOW); sequence++) {
+	for (let sequence = 2n; sequence <= BigInt(DATAGRAM_WINDOW); sequence++) {
 		p.dg.net.write({
 			timestamp: ms(Number(sequence)),
 			payload: await sealed(p, DATAGRAM, sequence, 0, "x"),
 		});
-		expect((await p.dg.consumer.recv())?.kind).toBe("datagram");
+		expect(datagramText(await p.dg.consumer.recv())).toBe("x");
 	}
 	p.dg.net.write({ timestamp: ms(0), payload: replay });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("once");
@@ -612,11 +686,11 @@ test("duplicate datagrams are suppressed inside a bounded window", async () => {
 
 test("releasing an unfinished producer cancels queued writes and held groups", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("first") });
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
 	const received = await recvGroup(p.consumer);
 	expect(await readText(received)).toBe("first");
 	const tail = received.readFrame().catch((error) => error);
-	const datagram = group.writeFrame(ms(2), text("queued"));
+	const datagram = group.writeFrame({ timestamp: ms(2), payload: text("queued") });
 	const pending = Promise.allSettled([datagram]);
 	p.producer.close();
 	const [result] = await pending;
@@ -625,13 +699,13 @@ test("releasing an unfinished producer cancels queued writes and held groups", a
 	expect(cancelled).toBeInstanceOf(NetError.Stream);
 	expect(cancelled).toMatchObject({ code: StreamCode.Cancel });
 	expect(await tail).toBe(cancelled);
-	await expect(group.writeFrame(ms(3), text("late"))).rejects.toBe(cancelled);
+	await expect(group.writeFrame({ timestamp: ms(3), payload: text("late") })).rejects.toBe(cancelled);
 });
 
 test("finish then release drains pending writes before the end", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("a") });
-	const writes = [group.writeFrame(ms(2), text("b")), group.writeFrame(ms(3), text("c"))];
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("a") });
+	const writes = [group.writeFrame({ timestamp: ms(2), payload: text("b") }), group.writeFrame({ timestamp: ms(3), payload: text("c") })];
 	group.finish();
 	p.producer.finish();
 	p.producer.close();
@@ -645,21 +719,21 @@ test("finish then release drains pending writes before the end", async () => {
 	expect(await p.consumer.recvGroup()).toBeUndefined();
 	expect(await group.closed).toBeNull();
 	expect(await p.producer.closed).toBeNull();
-	expect(await failure(group.writeFrame(ms(4), text("d"))).catch((err: Error) => err.message)).toBe(
+	expect(await failure(group.writeFrame({ timestamp: ms(4), payload: text("d") })).catch((err: Error) => err.message)).toBe(
 		"group is closed",
 	);
 });
 
 test("a declared track end leaves existing groups writable and abortable", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("first") });
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
 	const received = await recvGroup(p.consumer);
 	expect(await readText(received)).toBe("first");
 	p.producer.finish();
-	await group.writeFrame(ms(2), text("last"));
+	await group.writeFrame({ timestamp: ms(2), payload: text("last") });
 	expect(await readText(received)).toBe("last");
 	expect(p.producer.closed.peek()).toBeUndefined();
-	await expect(p.producer.appendGroup({ timestamp: ms(3), plaintext: text("x") })).rejects.toThrow("track is closed");
+	await expect(p.producer.appendGroup({ timestamp: ms(3), payload: text("x") })).rejects.toThrow("track is closed");
 	const aborted = new Error("unfinished group");
 	p.producer.abort(aborted);
 	expect(await p.producer.closed).toBe(aborted);
@@ -669,8 +743,8 @@ test("a declared track end leaves existing groups writable and abortable", async
 
 test("abort after declaring an end stops an in-flight seal and its queued writes", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("first") });
-	const encrypt = TrackKey.prototype.encrypt;
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
+	const encrypt = Key.prototype.encrypt;
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
@@ -680,16 +754,16 @@ test("abort after declaring an end stops an in-flight seal and its queued writes
 		entered = resolve;
 	});
 	let seals = 0;
-	TrackKey.prototype.encrypt = async function (this: TrackKey, ...args: Parameters<TrackKey["encrypt"]>) {
+	Key.prototype.encrypt = async function (this: Key, ...args: Parameters<Key["encrypt"]>) {
 		seals++;
 		entered();
 		await gate;
 		return encrypt.apply(this, args);
 	};
 	try {
-		const frame = group.writeFrame(ms(2), text("in flight"));
+		const frame = group.writeFrame({ timestamp: ms(2), payload: text("in flight") });
 		await sealing;
-		const datagram = group.writeFrame(ms(3), text("queued"));
+		const datagram = group.writeFrame({ timestamp: ms(3), payload: text("queued") });
 		const pending = Promise.allSettled([frame, datagram]);
 		p.producer.finish();
 		expect(p.producer.closed.peek()).toBeUndefined();
@@ -704,7 +778,7 @@ test("abort after declaring an end stops an in-flight seal and its queued writes
 		expect(await group.closed).toBe(aborted);
 		expect(await p.producer.closed).toBe(aborted);
 	} finally {
-		TrackKey.prototype.encrypt = encrypt;
+		Key.prototype.encrypt = encrypt;
 		release();
 	}
 });
@@ -714,11 +788,11 @@ test("the pump keeps frame ordinals in submit order", async () => {
 	const writes: Promise<void>[] = [];
 	const datagrams: Promise<void>[] = [];
 	const groups = await Promise.all(
-		[0, 1].map((i) => p.producer.appendGroup({ timestamp: ms(i), plaintext: text(`frame-${i}`) })),
+		[0, 1].map((i) => p.producer.appendGroup({ timestamp: ms(i), payload: text(`frame-${i}`) })),
 	);
 	for (let i = 2; i < 200; i++) {
-		writes.push(groups[i % 2].writeFrame(ms(i), text(`frame-${i}`)));
-		if (i % 50 === 2) datagrams.push(p.dg.producer.write(ms(i), text(`datagram-${i}`)));
+		writes.push(groups[i % 2].writeFrame({ timestamp: ms(i), payload: text(`frame-${i}`) }));
+		if (i % 50 === 2) datagrams.push(p.dg.producer.write({ timestamp: ms(i), payload: text(`datagram-${i}`) }));
 	}
 	for (const group of groups) group.finish();
 	await Promise.all(writes);
@@ -734,13 +808,13 @@ test("the pump keeps frame ordinals in submit order", async () => {
 
 test("concurrent reads open in transport order", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(0), plaintext: text("frame-0") });
-	for (let i = 1; i < 50; i++) void group.writeFrame(ms(i), text(`frame-${i}`));
+	const group = await p.producer.appendGroup({ timestamp: ms(0), payload: text("frame-0") });
+	for (let i = 1; i < 50; i++) void group.writeFrame({ timestamp: ms(i), payload: text(`frame-${i}`) });
 	group.finish();
 	const received = await recvGroup(p.consumer);
 	const reads = Array.from({ length: 51 }, () => received.readFrame());
 	const frames = await Promise.all(reads);
-	expect(frames.slice(0, 50).map((frame) => decoder.decode(frame?.plaintext))).toEqual(
+	expect(frames.slice(0, 50).map((frame) => decoder.decode(frame?.payload))).toEqual(
 		Array.from({ length: 50 }, (_, i) => `frame-${i}`),
 	);
 	expect(frames[50]).toBeUndefined();
@@ -748,19 +822,19 @@ test("concurrent reads open in transport order", async () => {
 
 test("aborting a group rejects its pending writes", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
-	const first = group.writeFrame(ms(1), text("a"));
-	const second = group.writeFrame(ms(2), text("b"));
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("zero") });
+	const first = group.writeFrame({ timestamp: ms(1), payload: text("a") });
+	const second = group.writeFrame({ timestamp: ms(2), payload: text("b") });
 	group.abort();
 	const settled = await Promise.allSettled([first, second]);
 	expect(settled.map((result) => result.status)).toEqual(["rejected", "rejected"]);
 	const abort = (settled[0] as PromiseRejectedResult).reason;
 	expect(abort).toBeInstanceOf(Error);
 	expect((settled[1] as PromiseRejectedResult).reason).toBe(abort);
-	await expect(group.writeFrame(ms(3), text("c"))).rejects.toBe(abort);
+	await expect(group.writeFrame({ timestamp: ms(3), payload: text("c") })).rejects.toBe(abort);
 
 	// Other groups on the track carry on.
-	const next = await p.producer.appendGroup({ timestamp: ms(4), plaintext: text("next") });
+	const next = await p.producer.appendGroup({ timestamp: ms(4), payload: text("next") });
 	next.finish();
 	const received = await recvGroup(p.consumer);
 	expect(received.start).toBe(1n);
@@ -772,10 +846,10 @@ test("aborting a group rejects its pending writes", async () => {
 
 test("aborting a track rejects pending writes on it and its groups", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
-	const frame = group.writeFrame(ms(1), text("a"));
-	const datagram = group.writeFrame(ms(2), text("queued"));
-	const opening = p.producer.appendGroup({ timestamp: ms(3), plaintext: text("queued") });
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("zero") });
+	const frame = group.writeFrame({ timestamp: ms(1), payload: text("a") });
+	const datagram = group.writeFrame({ timestamp: ms(2), payload: text("queued") });
+	const opening = p.producer.appendGroup({ timestamp: ms(3), payload: text("queued") });
 	const abort = new Error("cancelled");
 	p.producer.abort(abort);
 	expect(await Promise.allSettled([frame, datagram, opening])).toEqual([
@@ -783,36 +857,36 @@ test("aborting a track rejects pending writes on it and its groups", async () =>
 		{ status: "rejected", reason: abort },
 		{ status: "rejected", reason: abort },
 	]);
-	await expect(p.producer.appendGroup({ timestamp: ms(4), plaintext: text("x") })).rejects.toBe(abort);
+	await expect(p.producer.appendGroup({ timestamp: ms(4), payload: text("x") })).rejects.toBe(abort);
 	expect(p.net.closed.peek()).toBe(abort);
 });
 
 test("an abort stops queued datagrams before they seal", async () => {
 	const p = await pair("audio");
-	const encrypt = TrackKey.prototype.encrypt;
+	const encrypt = Key.prototype.encrypt;
 	let seals = 0;
-	TrackKey.prototype.encrypt = function (this: TrackKey, ...args: Parameters<TrackKey["encrypt"]>) {
+	Key.prototype.encrypt = function (this: Key, ...args: Parameters<Key["encrypt"]>) {
 		seals++;
 		return encrypt.apply(this, args);
 	};
 	try {
 		const abort = new Error("abort");
-		const write = p.dg.producer.write(ms(1), text("x"));
+		const write = p.dg.producer.write({ timestamp: ms(1), payload: text("x") });
 		p.dg.producer.abort(abort);
 		await expect(write).rejects.toBe(abort);
 		expect(seals).toBe(0);
 	} finally {
-		TrackKey.prototype.encrypt = encrypt;
+		Key.prototype.encrypt = encrypt;
 	}
 });
 
 test("a finished group and a released declared track keep their promised drain", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
-	const frame = group.writeFrame(ms(1), text("frame"));
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("zero") });
+	const frame = group.writeFrame({ timestamp: ms(1), payload: text("frame") });
 	group.finish();
 	group.abort();
-	const datagram = p.dg.producer.write(ms(2), text("datagram"));
+	const datagram = p.dg.producer.write({ timestamp: ms(2), payload: text("datagram") });
 	p.producer.finish();
 	p.producer.close();
 	p.producer.abort(new Error("late"));
@@ -829,9 +903,9 @@ test("a finished group and a released declared track keep their promised drain",
 test("a refused timestamp does not burn the frame", async () => {
 	const p = await pair("video");
 	await p.net.info();
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
-	await expect(group.writeFrame(Time.Timestamp.unscaled(group.start), text("untimed"))).rejects.toThrow("timestamp");
-	await group.writeFrame(ms(1), text("next"));
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("ok") });
+	await expect(group.writeFrame({ timestamp: Time.Timestamp.unscaled(group.start), payload: text("untimed") })).rejects.toThrow("timestamp");
+	await group.writeFrame({ timestamp: ms(1), payload: text("next") });
 	group.finish();
 	const received = await recvGroup(p.consumer);
 	expect(await readText(received)).toBe("ok");
@@ -839,48 +913,47 @@ test("a refused timestamp does not burn the frame", async () => {
 });
 
 test("produce waits for an unaccepted track's timescale", async () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = new NetTrack.Producer(await generation.name("audio"));
-	const consumer = generation.credential.consume(generation.epoch).consume(subscribe(net), "audio");
+	const consumer = consume(generation).consume(subscribe(net), "audio");
 	const producing = generation.produce(net, "audio");
 	net.accept({ timescale: Time.Timescale.MILLI });
 	const producer = await producing;
 
-	// The timescale is known from the start, so mismatches spend neither a sequence nor a frame.
+	// The timescale is known from the start, so mismatches spend neither a start nor a frame.
 	await expect(
-		producer.appendGroup({ timestamp: Time.Timestamp.unscaled(1n), plaintext: text("untimed") }),
+		producer.appendGroup({ timestamp: Time.Timestamp.unscaled(1n), payload: text("untimed") }),
 	).rejects.toThrow("timestamp");
-	const group = await producer.appendGroup({ timestamp: ms(1), plaintext: text("frame") });
+	const group = await producer.appendGroup({ timestamp: ms(1), payload: text("frame") });
 	expect(group.start).toBe(1n);
 	group.finish();
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
 
-	// A track closed before it is accepted never produces, and leaves its name unclaimed.
-	const video = await generation.name("video");
-	const closed = new NetTrack.Producer(video);
+	// A track closed before it is accepted never produces.
+	const closed = new NetTrack.Producer(await generation.name("video"));
 	const refused = generation.produce(closed, "video");
 	closed.abort(new Error("gone"));
 	await expect(refused).rejects.toThrow("gone");
-	await generation.produce(netTrack(video), "video");
-	expect(await failure(generation.produce(netTrack(video), "video"))).toBe("reuse");
 });
 
 test("a timestamp out of range at the track's timescale spends nothing", async () => {
-	const generation = credential().produce();
+	const generation = credential().produce("meeting.hang");
 	const net = defined(
 		new Broadcast.Producer().createTrack(await generation.name("video"), {
 			timescale: Time.Timescale.NANO,
 		}),
 	);
-	const consumer = generation.credential.consume(generation.epoch).consume(subscribe(net), "video");
+	const consumer = consume(generation).consume(subscribe(net), "video");
 	const producer = await generation.produce(net, "video");
 	const huge = new Time.Timestamp(Number.MAX_SAFE_INTEGER, Time.Timescale.MILLI);
 
-	await expect(producer.appendGroup({ timestamp: huge, plaintext: text("x") })).rejects.toBeInstanceOf(
+	await expect(producer.appendGroup({ timestamp: huge, payload: text("x") })).rejects.toBeInstanceOf(
 		NetError.TimestampMismatch,
 	);
-	const group = await producer.appendGroup({ timestamp: ms(1), plaintext: text("frame") });
-	await expect(group.writeFrame(huge, text("x"))).rejects.toBeInstanceOf(NetError.TimestampMismatch);
+	const group = await producer.appendGroup({ timestamp: ms(1), payload: text("frame") });
+	await expect(group.writeFrame({ timestamp: huge, payload: text("x") })).rejects.toBeInstanceOf(
+		NetError.TimestampMismatch,
+	);
 	group.finish();
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
 });
@@ -894,7 +967,7 @@ test("a grouped failure skips opens queued behind it", async () => {
 	const held = await recvGroup(p.consumer);
 
 	const hold = holdFirstOpen();
-	const admit = admitted(2);
+	const admit = queued(2);
 	try {
 		const reads = [forged.readFrame(), held.readFrame()];
 		await admit.done;
@@ -909,15 +982,15 @@ test("a grouped failure skips opens queued behind it", async () => {
 
 test("a failed net write after encryption aborts the group", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(0), plaintext: text("first") });
+	const group = await p.producer.appendGroup({ timestamp: ms(0), payload: text("first") });
 	const failure = new Error("net write failed");
 	const write = spyOn(NetGroup.Producer.prototype, "writeFrame").mockImplementation(() => {
 		throw failure;
 	});
 	try {
 		// Encryption spent the identity, so a failed net write must end this group.
-		await expect(group.writeFrame(ms(1), text("over"))).rejects.toThrow(failure);
-		await expect(group.writeFrame(ms(2), text("after"))).rejects.toThrow(failure);
+		await expect(group.writeFrame({ timestamp: ms(1), payload: text("over") })).rejects.toThrow(failure);
+		await expect(group.writeFrame({ timestamp: ms(2), payload: text("after") })).rejects.toThrow(failure);
 	} finally {
 		write.mockRestore();
 	}
@@ -925,72 +998,92 @@ test("a failed net write after encryption aborts the group", async () => {
 
 test("a group read past the first frame opens at its transport index", async () => {
 	const p = await pair("video");
-	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
-	await group.writeFrame(ms(2), text("one"));
+	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("zero") });
+	await group.writeFrame({ timestamp: ms(2), payload: text("one") });
 	group.finish();
 
 	// Skip frame 0 on the net cursor before wrapping, as a resumed subscription would.
 	const net = await subscribe(p.net).recvGroup();
 	if (!net) throw new Error("expected a net group");
 	expect(net.tryReadFrame()).toBeDefined();
-	const key = trackKey(p.consuming.credential, p.consuming.epoch, p.semantic, GROUP);
-	const wrapped = Group.Consumer.make(net, { pump: new Pump(), key, terminal: new Terminal(subscribe(p.net)) });
+	const keys = p.consuming.keys(p.semantic, GROUP);
+	const wrapped = Group.Consumer.make(net, { pump: new Pump(), keys, terminal: new Terminal(subscribe(p.net)) });
 	expect(await readText(wrapped)).toBe("one");
 });
 
-test("credentials mint fresh epochs and consumers bind them", async () => {
+test("credentials take fresh or stable instances and consumers bind them", async () => {
 	const cred = credential();
-	const first = cred.produce();
-	const second = cred.produce();
-	expect(first.epoch).not.toBe(second.epoch);
+	const first = cred.produce("meeting.hang");
+	const second = cred.produce("meeting.hang");
+	expect(first.instance).not.toBe(second.instance);
 	expect(await first.name("video")).not.toBe(await second.name("video"));
-	const bound = cred.consume(first.epoch);
-	expect(bound.epoch).toBe(first.epoch);
+	const bound = consume(first);
+	expect(bound.instance).toBe(first.instance);
+	expect(bound.broadcast).toBe("meeting.hang");
 	expect(await bound.name("video")).toBe(await first.name("video"));
 	expect(bound.credential.kid).toBe(cred.kid);
-	expect(thrown(() => cred.consume("not-an-epoch" as typeof first.epoch))).toBe("identity");
+
+	// A stable instance derives the same names and keys every time.
+	const stable = Identity.parse("device-7");
+	const again = [cred.produce("meeting.hang", stable), cred.produce("meeting.hang", stable)];
+	expect(again[0].instance).toBe(stable);
+	expect(await again[0].name("video")).toBe(await again[1].name("video"));
+	expect(await consume(again[0]).keys("video", GROUP).bytes(9n)).toEqual(
+		await consume(again[1]).keys("video", GROUP).bytes(9n),
+	);
+
+	// A session-minted identity names the announcement, not the publisher.
+	expect(thrown(() => cred.consume("meeting.hang", mint("4f1c9a2e")))).toBe("identity");
+	expect(thrown(() => cred.consume("meeting.hang", "" as Identity.Named))).toBe("identity");
 });
 
-test("the package surface cannot mint a producer for a chosen epoch", () => {
+test("the package surface builds generations only through a credential", () => {
 	expect(Object.keys(E2EE)).not.toContain("Generation");
 	const cred = credential();
-	const chosen = cred.produce().epoch;
-	// The classes stay reachable through an instance, so neither may accept a producing epoch.
-	const producer = cred.produce().constructor as new (...args: unknown[]) => Generation.Producer;
-	expect(new producer(cred, chosen).epoch).not.toBe(chosen);
+	const producer = cred.produce("meeting.hang").constructor as unknown as Record<string, unknown>;
 	expect(Object.getOwnPropertyNames(producer)).not.toContain("make");
-	const consumer = cred.consume(chosen).constructor as new (...args: unknown[]) => Generation.Consumer;
+	const consumer = consume(cred.produce("meeting.hang")).constructor as unknown as Record<string, unknown>;
 	expect(Object.getOwnPropertyNames(consumer)).not.toContain("make");
-	expect(thrown(() => new consumer(cred, "not-an-epoch"))).toBe("identity");
 });
 
 test("credential bounds", async () => {
-	expect(thrown(() => new Credential({ context: new Uint8Array(), kid: 0, secret: new Uint8Array(31) }))).toBe(
-		"invalid_secret",
-	);
-	expect(thrown(() => new Credential({ context: new Uint8Array(), kid: -1, secret: SECRET }))).toBe("identity");
-	expect(thrown(() => new Credential({ context: new Uint8Array(), kid: 0.5, secret: SECRET }))).toBe("identity");
-	expect(thrown(() => new Credential({ context: new Uint8Array(65536), kid: 0, secret: SECRET }))).toBe("identity");
+	const config = { profile: "moq-e2ee-01" as const, context: new Uint8Array(), kid: 0, secret: SECRET };
+	expect(thrown(() => new Credential({ ...config, secret: new Uint8Array(31) }))).toBe("invalid_secret");
+	expect(thrown(() => new Credential({ ...config, kid: -1 }))).toBe("identity");
+	expect(thrown(() => new Credential({ ...config, kid: 0.5 }))).toBe("identity");
+	expect(thrown(() => new Credential({ ...config, context: new Uint8Array(65536) }))).toBe("identity");
+	// A credential names the profile it follows; another is another format.
+	expect(new Credential(config).profile).toBe("moq-e2ee-01");
+	for (const profile of ["moq-e2ee-00", "moq-e2ee-01-wip", "MOQ-E2EE-01"]) {
+		expect(thrown(() => new Credential({ ...config, profile: profile as "moq-e2ee-01" }))).toBe("profile");
+	}
 
 	const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]);
-	expect(thrown(() => new Credential({ context: new Uint8Array(), kid: 0, secret: aes }))).toBe("invalid_secret");
+	expect(thrown(() => new Credential({ ...config, secret: aes }))).toBe("invalid_secret");
 });
 
 test("a nonextractable HKDF key derives the same names as its bytes", async () => {
 	const key = await crypto.subtle.importKey("raw", SECRET, "HKDF", false, ["deriveBits"]);
-	const fromKey = new Credential({ context: encoder.encode("example.com/meeting-123"), kid: 7, secret: key });
+	const fromKey = new Credential({
+		profile: "moq-e2ee-01",
+		context: encoder.encode("example.com/meeting-123"),
+		kid: 7,
+		secret: key,
+	});
 	expect(await fromKey.path("meeting.hang")).toBe(await credential().path("meeting.hang"));
-	const generation = fromKey.produce();
-	expect(await generation.name("video")).toBe(await credential().consume(generation.epoch).name("video"));
+	const generation = fromKey.produce("meeting.hang");
+	expect(await generation.name("video")).toBe(
+		await credential().consume("meeting.hang", generation.instance).name("video"),
+	);
 });
 
 test("secrets stay out of serialization", async () => {
 	const secret = SECRET.slice();
-	const cred = new Credential({ context: encoder.encode("example.com/meeting-123"), kid: 7, secret });
-	const generation = cred.produce();
+	const cred = new Credential({ profile: "moq-e2ee-01", context: encoder.encode("example.com/meeting-123"), kid: 7, secret });
+	const generation = cred.produce("meeting.hang");
 	const net = netTrack(await generation.name("video"));
 	const producer = await generation.produce(net, "video");
-	const marker = "moq-e2ee-01-wip test secret";
+	const marker = "moq-e2ee-01 test secret";
 	for (const value of [cred, generation, producer]) {
 		expect(JSON.stringify(value) ?? "").not.toContain(marker);
 		expect(Bun.inspect(value)).not.toContain(marker);

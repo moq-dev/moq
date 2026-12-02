@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * moq-e2ee-01-wip primitives and known-answer vectors.
+ * moq-e2ee-01 primitives and known-answer vectors.
  *
- * `bun drafts/moq-e2ee-01-wip.ts` verifies drafts/moq-e2ee-01-wip.json against this
- * file. `bun drafts/moq-e2ee-01-wip.ts --write` regenerates the JSON.
+ * `bun drafts/moq-e2ee-01.ts` verifies drafts/moq-e2ee-01.json against this
+ * file. `bun drafts/moq-e2ee-01.ts --write` regenerates the JSON.
  *
  * This is the language-neutral contract, not the TypeScript E2EE core: it does
  * not wrap tracks, groups, or datagrams.
@@ -13,14 +13,16 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PROFILE = "moq-e2ee-01-wip";
-export const SALT = utf8("moq-e2ee-01-wip");
-export const PATH_LABEL = utf8("moq-e2ee-01-wip path");
-export const NAME_MAC_LABEL = utf8("moq-e2ee-01-wip name-mac");
-export const NAME_KEY_LABEL = utf8("moq-e2ee-01-wip name-key");
-export const KEY_LABEL = utf8("moq-e2ee-01-wip key");
+export const PROFILE = "moq-e2ee-01";
+export const SALT = utf8("moq-e2ee-01");
+export const PATH_LABEL = utf8("moq-e2ee-01 path");
+export const NAME_MAC_LABEL = utf8("moq-e2ee-01 name-mac");
+export const NAME_KEY_LABEL = utf8("moq-e2ee-01 name-key");
+export const KEY_LABEL = utf8("moq-e2ee-01 key");
 export const DOMAIN_GROUP = 0x00;
 export const DOMAIN_DATAGRAM = 0x01;
+// A datagram's key index is its timestamp's high bits: one key covers a run of 2^16 timestamps.
+export const DATAGRAM_KEY_SHIFT = 16;
 export const TAG_LEN = 16;
 export const KEY_LEN = 16;
 export const PATH_LEN = 16;
@@ -28,10 +30,10 @@ export const NAME_MAC_LEN = 32;
 export const NAME_NONCE_LEN = 12;
 export const NAME_BLOCK = 16;
 export const HASH_LEN = 32;
+// The moq-lite Identity bound, in UTF-8 bytes.
+export const MAX_INSTANCE = 256;
 export const MAX_U53 = Number.MAX_SAFE_INTEGER;
 export const MAX_U32 = 2 ** 32 - 1;
-export const MAX_INVOCATIONS = 2 ** 24;
-export const MAX_PLAINTEXT_BYTES = 2 ** 36;
 export const MAX_GROUPED_PAYLOAD = 32 * 1024 * 1024;
 export const MAX_GROUPED_PLAINTEXT = MAX_GROUPED_PAYLOAD - TAG_LEN;
 export const MAX_DATAGRAM_BODY = 1200;
@@ -48,8 +50,8 @@ export type Credential = {
 	secret: Uint8Array<ArrayBuffer>;
 };
 
-/** One credential under one publisher-minted epoch: the scope of every derivation. */
-export type Generation = Credential & { epoch: Uint8Array<ArrayBuffer> };
+/** One credential bound to one semantic broadcast name and one publisher instance: the scope of every name and key. */
+export type Generation = Credential & { broadcast: Uint8Array<ArrayBuffer>; instance: Uint8Array<ArrayBuffer> };
 
 export class ProfileError extends Error {
 	readonly code: string;
@@ -121,6 +123,10 @@ export function base64url(bytes: Uint8Array<ArrayBuffer>): string {
 		.replaceAll("=", "");
 }
 
+export function checkProfile(profile: string): void {
+	if (profile !== PROFILE) throw new ProfileError("profile", `unknown profile ${profile}`);
+}
+
 export function checkCredential(credential: Credential): void {
 	if (credential.secret.length !== 32) throw new ProfileError("invalid_secret");
 	if (credential.context.length > 0xffff) throw new ProfileError("identity", "context exceeds 65535 bytes");
@@ -129,13 +135,9 @@ export function checkCredential(credential: Credential): void {
 
 export function checkGeneration(generation: Generation): void {
 	checkCredential(generation);
-	// Check bytes, not decoded length: TextDecoder strips a leading BOM.
-	const epoch = new TextDecoder().decode(generation.epoch);
-	if (
-		generation.epoch.length !== 36 ||
-		!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(epoch)
-	) {
-		throw new ProfileError("identity", "epoch is not canonical UUIDv7 text");
+	if (generation.broadcast.length > 0xffff) throw new ProfileError("identity", "broadcast exceeds 65535 bytes");
+	if (generation.instance.length === 0 || generation.instance.length > MAX_INSTANCE) {
+		throw new ProfileError("identity", "instance is not 1 to 256 bytes");
 	}
 }
 
@@ -198,6 +200,12 @@ export function nonce(group: bigint, frame: number): Uint8Array<ArrayBuffer> {
 	return concat(encodeU64(group), encodeU32(frame));
 }
 
+/** The key index of the object at `group`: a group's start, or a datagram timestamp's high bits. */
+export function keyIndex(domain: Domain, group: bigint): bigint {
+	checkU53(group, "group");
+	return domain === DOMAIN_DATAGRAM ? group >> BigInt(DATAGRAM_KEY_SHIFT) : group;
+}
+
 async function hmacSha256(
 	key: Uint8Array<ArrayBuffer>,
 	data: Uint8Array<ArrayBuffer>,
@@ -227,9 +235,14 @@ async function hkdfExpand(
 	return out.slice(0, length);
 }
 
-/** `bytes(context) || bytes(epoch) || u64(kid)`, bound by every epoch-scoped derivation. */
+/** `bytes(context) || bytes(broadcast) || bytes(instance) || u64(kid)`, bound by every generation-scoped derivation. */
 export function scope(generation: Generation): Uint8Array<ArrayBuffer> {
-	return concat(encodeBytes(generation.context), encodeBytes(generation.epoch), encodeU64(generation.kid));
+	return concat(
+		encodeBytes(generation.context),
+		encodeBytes(generation.broadcast),
+		encodeBytes(generation.instance),
+		encodeU64(generation.kid),
+	);
 }
 
 export function nameMacInfo(generation: Generation): Uint8Array<ArrayBuffer> {
@@ -240,21 +253,24 @@ export function nameKeyInfo(generation: Generation): Uint8Array<ArrayBuffer> {
 	return concat(NAME_KEY_LABEL, scope(generation));
 }
 
-/** Canonical path bytes for a credential and semantic name, excluding the epoch. */
-export function pathInfo(credential: Credential, semanticName: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
-	return concat(PATH_LABEL, encodeBytes(credential.context), encodeU64(credential.kid), encodeBytes(semanticName));
+/** Canonical path bytes for a credential and semantic broadcast name, excluding the instance. */
+export function pathInfo(credential: Credential, broadcast: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+	return concat(PATH_LABEL, encodeBytes(credential.context), encodeU64(credential.kid), encodeBytes(broadcast));
 }
 
 export function keyInfo(
 	generation: Generation,
 	semanticName: Uint8Array<ArrayBuffer>,
 	domain: Domain,
+	index: bigint,
 ): Uint8Array<ArrayBuffer> {
-	return concat(KEY_LABEL, scope(generation), encodeBytes(semanticName), new Uint8Array([domain]));
+	checkU53(index, "key index");
+	return concat(KEY_LABEL, scope(generation), encodeBytes(semanticName), new Uint8Array([domain]), encodeU64(index));
 }
 
 export type NameKeys = {
 	prk: Uint8Array<ArrayBuffer>;
+	scope: Uint8Array<ArrayBuffer>;
 	macInfo: Uint8Array<ArrayBuffer>;
 	keyInfo: Uint8Array<ArrayBuffer>;
 	mac: Uint8Array<ArrayBuffer>;
@@ -268,6 +284,7 @@ export async function deriveNameKeys(generation: Generation, prk?: Uint8Array<Ar
 	const keyInfo = nameKeyInfo(generation);
 	return {
 		prk: extracted,
+		scope: scope(generation),
 		macInfo,
 		keyInfo,
 		mac: await hkdfExpand(extracted, macInfo, NAME_MAC_LEN),
@@ -341,10 +358,10 @@ export async function openName(generation: Generation, physicalName: string): Pr
 	return semantic;
 }
 
-/** Derive the opaque broadcast prefix for a semantic name, independent of epoch. */
+/** Derive the opaque broadcast path for a semantic broadcast name, independent of instance. */
 export async function derivePath(
 	credential: Credential,
-	semanticName: Uint8Array<ArrayBuffer>,
+	broadcast: Uint8Array<ArrayBuffer>,
 	prk?: Uint8Array<ArrayBuffer>,
 ): Promise<{
 	prk: Uint8Array<ArrayBuffer>;
@@ -354,25 +371,33 @@ export async function derivePath(
 }> {
 	checkCredential(credential);
 	const extracted = prk ?? (await extract(credential));
-	const info = pathInfo(credential, semanticName);
+	const info = pathInfo(credential, broadcast);
 	const material = await hkdfExpand(extracted, info, PATH_LEN);
 	return { prk: extracted, info, material, opaque: base64url(material) };
 }
 
+/** The payload key that protects the object at `group` (a group start or datagram timestamp). */
 export async function deriveKey(
-	credential: Generation,
+	generation: Generation,
 	semanticName: Uint8Array<ArrayBuffer>,
 	domain: Domain,
+	group: bigint,
 	prk?: Uint8Array<ArrayBuffer>,
-): Promise<{ prk: Uint8Array<ArrayBuffer>; info: Uint8Array<ArrayBuffer>; key: Uint8Array<ArrayBuffer> }> {
-	checkGeneration(credential);
+): Promise<{
+	prk: Uint8Array<ArrayBuffer>;
+	index: bigint;
+	info: Uint8Array<ArrayBuffer>;
+	key: Uint8Array<ArrayBuffer>;
+}> {
+	checkGeneration(generation);
 	if (domain !== DOMAIN_GROUP && domain !== DOMAIN_DATAGRAM) {
 		throw new ProfileError("identity", `unknown domain ${domain}`);
 	}
-	const extracted = prk ?? (await extract(credential));
-	const info = keyInfo(credential, semanticName, domain);
+	const extracted = prk ?? (await extract(generation));
+	const index = keyIndex(domain, group);
+	const info = keyInfo(generation, semanticName, domain, index);
 	const key = await hkdfExpand(extracted, info, KEY_LEN);
-	return { prk: extracted, info, key };
+	return { prk: extracted, index, info, key };
 }
 
 export async function protect(
@@ -415,22 +440,33 @@ export async function unprotect(
 	}
 }
 
-const EPOCH = "0199b7f4-3c2a-7d1e-9f0b-2b6c1a9d8e7f";
-const OTHER_EPOCH = "0199b7f4-9e10-7f42-8a3c-5d7e2b1c0f9a";
+const BROADCAST = "meeting.hang";
+const OTHER_BROADCAST = "lobby.hang";
+// Shaped like a minted moq-lite Identity: 128 random bits as hex.
+const INSTANCE = "4f1c9a2e7b3d5c8e0a6f2d1b9e7c3a5f";
+const OTHER_INSTANCE = "b7e2d4f6a8c0e1d3f5a7b9c1d3e5f7a9";
+const RUN = 1n << BigInt(DATAGRAM_KEY_SHIFT);
 
-function gen(epoch = EPOCH, secret = utf8("moq-e2ee-01-wip test secret!!!!!")): Generation {
+function gen(
+	instance = INSTANCE,
+	broadcast = BROADCAST,
+	secret = utf8("moq-e2ee-01 test secret!!!!!!!!!"),
+): Generation {
 	return {
 		context: utf8("example.com/meeting-123"),
-		epoch: utf8(epoch),
+		broadcast: utf8(broadcast),
+		instance: utf8(instance),
 		kid: 7n,
 		secret,
 	};
 }
 
 function generationJson(generation: Generation) {
+	const text = (bytes: Uint8Array<ArrayBuffer>) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 	return {
 		context: hex(generation.context),
-		epoch: new TextDecoder("utf-8", { ignoreBOM: true }).decode(generation.epoch),
+		broadcast: text(generation.broadcast),
+		instance: text(generation.instance),
 		kid: Number(generation.kid),
 		secret: hex(generation.secret),
 	};
@@ -444,13 +480,13 @@ function credentialJson(credential: Credential) {
 	};
 }
 
-async function pathVector(id: string, credential: Credential, semanticName: string) {
-	const path = await derivePath(credential, utf8(semanticName));
+async function pathVector(id: string, credential: Credential, broadcast: string) {
+	const path = await derivePath(credential, utf8(broadcast));
 	return {
 		id,
 		...credentialJson(credential),
-		semantic_name: semanticName,
-		semantic_name_bytes: hex(utf8(semanticName)),
+		broadcast,
+		broadcast_bytes: hex(utf8(broadcast)),
 		prk: hex(path.prk),
 		path_info: hex(path.info),
 		path_material: hex(path.material),
@@ -458,17 +494,26 @@ async function pathVector(id: string, credential: Credential, semanticName: stri
 	};
 }
 
-async function derivationVector(id: string, generation: Generation, semanticName: string, domain: Domain) {
+async function derivationVector(
+	id: string,
+	generation: Generation,
+	semanticName: string,
+	domain: Domain,
+	group: bigint,
+) {
 	const semantic = utf8(semanticName);
 	const named = await deriveName(generation, semantic);
-	const keyed = await deriveKey(generation, semantic, domain, named.prk);
+	const keyed = await deriveKey(generation, semantic, domain, group, named.prk);
 	return {
 		id,
 		...generationJson(generation),
 		semantic_name: semanticName,
 		semantic_name_bytes: hex(semantic),
 		domain,
+		group: Number(group),
+		index: Number(keyed.index),
 		prk: hex(named.prk),
+		scope: hex(named.scope),
 		name_mac_info: hex(named.macInfo),
 		name_mac: hex(named.mac),
 		name_key_info: hex(named.keyInfo),
@@ -483,9 +528,11 @@ async function derivationVector(id: string, generation: Generation, semanticName
 
 async function namingVector(id: string, generation: Generation, semantic: Uint8Array<ArrayBuffer>) {
 	const named = await deriveName(generation, semantic);
+	const json = generationJson(generation);
 	return {
 		id,
-		epoch: generationJson(generation).epoch,
+		broadcast: json.broadcast,
+		instance: json.instance,
 		semantic_name: new TextDecoder().decode(semantic),
 		semantic_name_bytes: hex(semantic),
 		padded: hex(named.padded),
@@ -504,7 +551,7 @@ async function payloadVector(
 	payloadLimit: number,
 ) {
 	const named = await deriveName(generation, utf8(semanticName));
-	const keyed = await deriveKey(generation, utf8(semanticName), domain, named.prk);
+	const keyed = await deriveKey(generation, utf8(semanticName), domain, group, named.prk);
 	const iv = nonce(group, frame);
 	const payload = await protect(keyed.key, group, frame, plaintext, payloadLimit);
 	return {
@@ -515,6 +562,7 @@ async function payloadVector(
 		domain,
 		group: Number(group),
 		frame,
+		index: Number(keyed.index),
 		nonce: hex(iv),
 		plaintext: hex(plaintext),
 		payload: hex(payload),
@@ -531,19 +579,24 @@ function sized(length: number): Uint8Array<ArrayBuffer> {
 async function generate() {
 	const base = gen();
 	const video = await deriveName(base, utf8("video"));
-	const paths = [await pathVector("broadcast-meeting-hang", base, "meeting.hang")];
+	const paths = [
+		await pathVector("broadcast-meeting-hang", base, BROADCAST),
+		await pathVector("broadcast-lobby-hang", base, OTHER_BROADCAST),
+	];
 
 	const derivation = [
-		await derivationVector("group-video", base, "video", DOMAIN_GROUP),
-		await derivationVector("datagram-audio", base, "audio", DOMAIN_DATAGRAM),
-		await derivationVector("catalog-json", base, "catalog.json", DOMAIN_GROUP),
-		await derivationVector("other-epoch", gen(OTHER_EPOCH), "video", DOMAIN_GROUP),
+		await derivationVector("group-video", base, "video", DOMAIN_GROUP, 42n),
+		await derivationVector("datagram-audio", base, "audio", DOMAIN_DATAGRAM, RUN + 99n),
+		await derivationVector("catalog-json", base, "catalog.json", DOMAIN_GROUP, 0n),
+		await derivationVector("other-instance", gen(OTHER_INSTANCE), "video", DOMAIN_GROUP, 42n),
+		await derivationVector("other-broadcast", gen(INSTANCE, OTHER_BROADCAST), "video", DOMAIN_GROUP, 42n),
 	];
 
 	const naming = [
 		...derivation.map((row) => ({
 			id: row.id,
-			epoch: row.epoch,
+			broadcast: row.broadcast,
+			instance: row.instance,
 			semantic_name: row.semantic_name,
 			semantic_name_bytes: row.semantic_name_bytes,
 			padded: row.padded,
@@ -560,12 +613,13 @@ async function generate() {
 	const groups = [
 		await payloadVector("group-0", base, "video", DOMAIN_GROUP, 42n, 0, utf8("frame-zero"), MAX_GROUPED_PAYLOAD),
 		await payloadVector("group-1", base, "video", DOMAIN_GROUP, 42n, 1, utf8("frame-one"), MAX_GROUPED_PAYLOAD),
+		// Each group has a key of its own.
 		await payloadVector("group-next", base, "video", DOMAIN_GROUP, 43n, 0, utf8("next-group"), MAX_GROUPED_PAYLOAD),
 		await payloadVector("empty", base, "video", DOMAIN_GROUP, 1n, 0, new Uint8Array(), MAX_GROUPED_PAYLOAD),
-		// A restarted publisher mints a new epoch and reuses the transport identity safely.
+		// Another instance reuses the transport identity safely.
 		await payloadVector(
-			"restart-new-epoch",
-			gen(OTHER_EPOCH),
+			"other-instance",
+			gen(OTHER_INSTANCE),
 			"video",
 			DOMAIN_GROUP,
 			42n,
@@ -577,25 +631,51 @@ async function generate() {
 
 	const datagrams = [
 		await payloadVector("datagram-0", base, "audio", DOMAIN_DATAGRAM, 99n, 0, utf8("opus"), MAX_DATAGRAM_PAYLOAD),
+		// The same run of timestamps shares a key.
+		await payloadVector(
+			"datagram-same-run",
+			base,
+			"audio",
+			DOMAIN_DATAGRAM,
+			RUN - 1n,
+			0,
+			utf8("opus-last"),
+			MAX_DATAGRAM_PAYLOAD,
+		),
+		await payloadVector(
+			"datagram-next-run",
+			base,
+			"audio",
+			DOMAIN_DATAGRAM,
+			RUN + 99n,
+			0,
+			utf8("opus-next"),
+			MAX_DATAGRAM_PAYLOAD,
+		),
 	];
 
-	const videoKey = await deriveKey(base, utf8("video"), DOMAIN_GROUP, video.prk);
+	const videoKey = await deriveKey(base, utf8("video"), DOMAIN_GROUP, 0n, video.prk);
 	const good = groups[0];
 	const flipped = unhex(String(good.payload));
 	flipped[0] ^= 0x01;
+	const datagram = datagrams[0];
 
 	const negative: NegativeVector[] = [];
-	for (const [id, generation, semantic, domain, group, frame] of [
-		["tag-failure", base, "video", DOMAIN_GROUP, 42, 0],
-		["relocation-context", { ...base, context: utf8("other-broadcast") }, "video", DOMAIN_GROUP, 42, 0],
-		["relocation-epoch", gen(OTHER_EPOCH), "video", DOMAIN_GROUP, 42, 0],
-		["relocation-kid", { ...base, kid: 8n }, "video", DOMAIN_GROUP, 42, 0],
-		["relocation-track", base, "audio", DOMAIN_GROUP, 42, 0],
-		["relocation-domain", base, "video", DOMAIN_DATAGRAM, 42, 0],
-		["relocation-group", base, "video", DOMAIN_GROUP, 43, 0],
-		["relocation-frame", base, "video", DOMAIN_GROUP, 42, 1],
+	for (const [id, generation, semantic, domain, group, frame, payload] of [
+		["tag-failure", base, "video", DOMAIN_GROUP, 42, 0, hex(flipped)],
+		["relocation-context", { ...base, context: utf8("other-broadcast") }, "video", DOMAIN_GROUP, 42, 0, good.payload],
+		["relocation-broadcast", gen(INSTANCE, OTHER_BROADCAST), "video", DOMAIN_GROUP, 42, 0, good.payload],
+		["relocation-instance", gen(OTHER_INSTANCE), "video", DOMAIN_GROUP, 42, 0, good.payload],
+		["relocation-kid", { ...base, kid: 8n }, "video", DOMAIN_GROUP, 42, 0, good.payload],
+		["relocation-track", base, "audio", DOMAIN_GROUP, 42, 0, good.payload],
+		["relocation-domain", base, "video", DOMAIN_DATAGRAM, 42, 0, good.payload],
+		["relocation-group", base, "video", DOMAIN_GROUP, 43, 0, good.payload],
+		["relocation-frame", base, "video", DOMAIN_GROUP, 42, 1, good.payload],
+		// Another timestamp in the same run shares the key, but not the nonce.
+		["relocation-datagram", base, "audio", DOMAIN_DATAGRAM, 100, 0, datagram.payload],
+		["relocation-datagram-run", base, "audio", DOMAIN_DATAGRAM, Number(RUN + 99n), 0, datagram.payload],
 	] as const) {
-		const keyed = await deriveKey(generation, utf8(semantic), domain);
+		const keyed = await deriveKey(generation, utf8(semantic), domain, BigInt(group));
 		negative.push({
 			id,
 			operation: "open",
@@ -606,8 +686,8 @@ async function generate() {
 			group,
 			frame,
 			key: hex(keyed.key),
-			payload: id === "tag-failure" ? hex(flipped) : good.payload,
-			payload_limit: MAX_GROUPED_PAYLOAD,
+			payload,
+			payload_limit: domain === DOMAIN_DATAGRAM ? MAX_DATAGRAM_PAYLOAD : MAX_GROUPED_PAYLOAD,
 		});
 	}
 	for (const [id, group, frame] of [
@@ -625,11 +705,17 @@ async function generate() {
 	for (const [id, generation, error] of [
 		["invalid-secret", { ...base, secret: new Uint8Array(16) }, "invalid_secret"],
 		["kid-exhausted", { ...base, kid: BigInt(MAX_U53) + 1n }, "identity"],
-		["epoch-empty", { ...base, epoch: new Uint8Array() }, "identity"],
-		["epoch-slash", { ...base, epoch: utf8("2026/09") }, "identity"],
-		["epoch-bom", { ...base, epoch: utf8(`﻿${EPOCH}`) }, "identity"],
+		["instance-empty", { ...base, instance: new Uint8Array() }, "identity"],
+		["instance-too-long", { ...base, instance: utf8("a".repeat(MAX_INSTANCE + 1)) }, "identity"],
 	] as const) {
 		negative.push({ id, operation: "generation", error, generation: generationJson(generation) });
+	}
+	for (const [id, profile] of [
+		["profile-00", "moq-e2ee-00"],
+		["profile-wip", "moq-e2ee-01-wip"],
+		["profile-case", "MOQ-E2EE-01"],
+	] as const) {
+		negative.push({ id, operation: "profile", error: "profile", profile });
 	}
 
 	// Physical names a relay could request: malformed ones fail to parse, the rest fail to open.
@@ -653,7 +739,12 @@ async function generate() {
 		["physical-name-no-block", base64url(new Uint8Array(NAME_NONCE_LEN + TAG_LEN)), "identity"],
 		["physical-name-unaligned", base64url(new Uint8Array(NAME_NONCE_LEN + NAME_BLOCK + 1 + TAG_LEN)), "identity"],
 		["name-forged", base64url(forged), "authentication"],
-		["name-other-epoch", (await deriveName(gen(OTHER_EPOCH), utf8("video"))).physicalName, "authentication"],
+		["name-other-instance", (await deriveName(gen(OTHER_INSTANCE), utf8("video"))).physicalName, "authentication"],
+		[
+			"name-other-broadcast",
+			(await deriveName(gen(INSTANCE, OTHER_BROADCAST), utf8("video"))).physicalName,
+			"authentication",
+		],
 		// Sealed under the name key but not its HMAC nonce: a second physical name for "video".
 		["name-nonce-mismatch", await sealName(video, video.padded, otherNonce), "authentication"],
 		["name-padding-overlong", await sealName(video, overlong), "authentication"],
@@ -662,7 +753,7 @@ async function generate() {
 	] as const) {
 		negative.push({ id, operation: "name", error, generation: generationJson(base), physical_name: physicalName });
 	}
-	for (const field of ["context", "epoch", "semantic_name"] as const) {
+	for (const field of ["context", "broadcast", "semantic_name"] as const) {
 		negative.push({
 			id: `${field.replaceAll("_", "-")}-too-long`,
 			operation: "bytes",
@@ -685,7 +776,7 @@ async function generate() {
 		id: "datagram-oversize",
 		operation: "protect",
 		error: "oversize",
-		key: datagrams[0].key,
+		key: datagram.key,
 		group: 99,
 		frame: 0,
 		plaintext_len: MAX_DATAGRAM_PLAINTEXT + 1,
@@ -715,16 +806,16 @@ async function generate() {
 			key_label: hex(KEY_LABEL),
 			domain_group: DOMAIN_GROUP,
 			domain_datagram: DOMAIN_DATAGRAM,
+			datagram_key_shift: DATAGRAM_KEY_SHIFT,
 			tag_len: TAG_LEN,
 			key_len: KEY_LEN,
 			path_len: PATH_LEN,
 			name_mac_len: NAME_MAC_LEN,
 			name_nonce_len: NAME_NONCE_LEN,
 			name_block: NAME_BLOCK,
+			max_instance: MAX_INSTANCE,
 			max_u53: MAX_U53,
 			max_u32: MAX_U32,
-			max_invocations: MAX_INVOCATIONS,
-			max_plaintext_bytes: MAX_PLAINTEXT_BYTES,
 			max_grouped_payload: MAX_GROUPED_PAYLOAD,
 			max_grouped_plaintext: MAX_GROUPED_PLAINTEXT,
 			max_datagram_body: MAX_DATAGRAM_BODY,
@@ -765,13 +856,15 @@ type NegativeVector = { id: string; error: string } & (
 	| { operation: "name"; generation: ReturnType<typeof generationJson>; physical_name: string }
 	| { operation: "identity"; group: string; frame: number | "NaN" | "Infinity" | "-Infinity" }
 	| { operation: "generation"; generation: ReturnType<typeof generationJson> }
-	| { operation: "bytes"; field: "context" | "epoch" | "semantic_name"; length: number }
+	| { operation: "profile"; profile: string }
+	| { operation: "bytes"; field: "context" | "broadcast" | "semantic_name"; length: number }
 );
 
 function parseGeneration(row: ReturnType<typeof generationJson>): Generation {
 	return {
 		context: unhex(row.context),
-		epoch: utf8(row.epoch),
+		broadcast: utf8(row.broadcast),
+		instance: utf8(row.instance),
 		kid: BigInt(row.kid),
 		secret: unhex(row.secret),
 	};
@@ -790,7 +883,8 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 			kid: BigInt(row.kid),
 			secret: unhex(row.secret),
 		};
-		const path = await derivePath(credential, utf8(row.semantic_name));
+		const path = await derivePath(credential, utf8(row.broadcast));
+		assertEqual("broadcast bytes", hex(utf8(row.broadcast)), row.broadcast_bytes);
 		assertEqual("path prk", hex(path.prk), row.prk);
 		assertEqual("path info", hex(path.info), row.path_info);
 		assertEqual("path material", hex(path.material), row.path_material);
@@ -800,9 +894,11 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 	for (const row of doc.derivation) {
 		const generation = parseGeneration(row);
 		const semantic = unhex(row.semantic_name_bytes);
+		const domain = Number(row.domain) as Domain;
 		const named = await deriveName(generation, semantic);
-		const keyed = await deriveKey(generation, semantic, Number(row.domain) as Domain, named.prk);
+		const keyed = await deriveKey(generation, semantic, domain, BigInt(row.group), named.prk);
 		assertEqual("prk", hex(named.prk), row.prk);
+		assertEqual("scope", hex(named.scope), row.scope);
 		assertEqual("name_mac_info", hex(named.macInfo), row.name_mac_info);
 		assertEqual("name_mac", hex(named.mac), row.name_mac);
 		assertEqual("name_key_info", hex(named.keyInfo), row.name_key_info);
@@ -810,12 +906,17 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 		assertEqual("padded", hex(named.padded), row.padded);
 		assertEqual("name_nonce", hex(named.nonce), row.name_nonce);
 		assertEqual("physical_name", named.physicalName, row.physical_name);
+		assertEqual("index", String(keyed.index), String(row.index));
 		assertEqual("key_info", hex(keyed.info), row.key_info);
 		assertEqual("key", hex(keyed.key), row.key);
 	}
 
 	for (const row of doc.naming) {
-		const generation = { ...parseGeneration(doc.generation), epoch: utf8(row.epoch) };
+		const generation = {
+			...parseGeneration(doc.generation),
+			broadcast: utf8(row.broadcast),
+			instance: utf8(row.instance),
+		};
 		const named = await deriveName(generation, unhex(row.semantic_name_bytes));
 		assertEqual(`${row.id} padded`, hex(named.padded), row.padded);
 		assertEqual(`${row.id} naming`, named.physicalName, row.physical_name);
@@ -825,12 +926,13 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 	for (const row of [...doc.groups, ...doc.datagrams]) {
 		const generation = parseGeneration(row);
 		const semantic = utf8(String(row.semantic_name));
-		const named = await deriveName(generation, semantic);
-		const keyed = await deriveKey(generation, semantic, Number(row.domain) as Domain, named.prk);
-		assertEqual(`${row.id} name`, named.physicalName, row.physical_name);
-		assertEqual(`${row.id} key`, hex(keyed.key), row.key);
-		assertEqual(`${row.id} nonce`, hex(nonce(BigInt(row.group), row.frame)), row.nonce);
 		const group = BigInt(row.group);
+		const named = await deriveName(generation, semantic);
+		const keyed = await deriveKey(generation, semantic, Number(row.domain) as Domain, group, named.prk);
+		assertEqual(`${row.id} name`, named.physicalName, row.physical_name);
+		assertEqual(`${row.id} index`, String(keyed.index), String(row.index));
+		assertEqual(`${row.id} key`, hex(keyed.key), row.key);
+		assertEqual(`${row.id} nonce`, hex(nonce(group, row.frame)), row.nonce);
 		const frame = Number(row.frame);
 		const limit = Number(row.payload_limit);
 		const sealed = await protect(keyed.key, group, frame, unhex(String(row.plaintext)), limit);
@@ -839,15 +941,20 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 		assertEqual(`${row.id} round-trip`, hex(opened), String(row.plaintext));
 	}
 
-	// The same transport identity under two epochs is two ciphertexts, and neither opens the other.
+	// The same transport identity under two instances is two ciphertexts, and neither opens the other.
 	const first = doc.groups.find((row) => row.id === "group-0");
-	const restarted = doc.groups.find((row) => row.id === "restart-new-epoch");
-	if (!first || !restarted) throw new Error("missing epoch vectors");
-	if (first.key === restarted.key) throw new Error("epoch did not change the key");
+	const restarted = doc.groups.find((row) => row.id === "other-instance");
+	const next = doc.groups.find((row) => row.id === "group-next");
+	if (!first || !restarted || !next) throw new Error("missing group vectors");
+	if (first.key === restarted.key) throw new Error("instance did not change the key");
+	if (first.key === next.key) throw new Error("group did not change the key");
 	await expectError("authentication", () =>
 		unprotect(unhex(String(first.key)), 42n, 0, unhex(String(restarted.payload)), MAX_GROUPED_PAYLOAD),
 	);
 
+	const [zero, sameRun, nextRun] = doc.datagrams;
+	if (zero.key !== sameRun.key) throw new Error("one run of datagrams did not share a key");
+	if (zero.key === nextRun.key) throw new Error("the next run of datagrams kept the key");
 	for (const row of doc.datagrams) {
 		assertEqual("datagram payload budget", String(row.payload_limit), String(MAX_DATAGRAM_PAYLOAD));
 		const key = unhex(String(row.key));
@@ -861,7 +968,12 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 		await expectError(row.error, async () => {
 			switch (row.operation) {
 				case "open": {
-					const keyed = await deriveKey(parseGeneration(row.generation), utf8(row.semantic_name), row.domain);
+					const keyed = await deriveKey(
+						parseGeneration(row.generation),
+						utf8(row.semantic_name),
+						row.domain,
+						BigInt(row.group),
+					);
 					assertEqual(`${row.id} key`, hex(keyed.key), row.key);
 					await unprotect(keyed.key, BigInt(row.group), row.frame, unhex(row.payload), row.payload_limit);
 					break;
@@ -883,6 +995,9 @@ async function verify(doc: Awaited<ReturnType<typeof generate>>): Promise<void> 
 					break;
 				case "generation":
 					checkGeneration(parseGeneration(row.generation));
+					break;
+				case "profile":
+					checkProfile(row.profile);
 					break;
 				case "bytes": {
 					const oversized = new Uint8Array(row.length).fill(0x61);
@@ -918,20 +1033,18 @@ async function expectError(code: string, fn: () => unknown | Promise<unknown>): 
 async function main(): Promise<void> {
 	const write = process.argv.includes("--write");
 	const generated = await generate();
-	const jsonPath = pathFor("moq-e2ee-01-wip.json");
+	const jsonPath = pathFor("moq-e2ee-01.json");
 	if (write) {
 		mkdirSync(dirname(jsonPath), { recursive: true });
-		// Escape the BOM vector so it stays visible in the file.
-		const json = JSON.stringify(generated, null, "\t").replaceAll("\ufeff", "\\ufeff");
-		writeFileSync(jsonPath, `${json}\n`);
+		writeFileSync(jsonPath, `${JSON.stringify(generated, null, "\t")}\n`);
 	}
 	const onDisk = JSON.parse(readFileSync(jsonPath, "utf8")) as Awaited<ReturnType<typeof generate>>;
 	await verify(onDisk);
 	if (JSON.stringify(onDisk) !== JSON.stringify(generated)) {
-		throw new Error("drafts/moq-e2ee-01-wip.json is stale; run bun drafts/moq-e2ee-01-wip.ts --write");
+		throw new Error("drafts/moq-e2ee-01.json is stale; run bun drafts/moq-e2ee-01.ts --write");
 	}
 	console.log(
-		`moq-e2ee-01-wip: ${onDisk.paths.length} path, ${onDisk.derivation.length} derivation, ${onDisk.groups.length} group, ${onDisk.datagrams.length} datagram, ${onDisk.negative.length} negative vectors`,
+		`moq-e2ee-01: ${onDisk.paths.length} path, ${onDisk.derivation.length} derivation, ${onDisk.groups.length} group, ${onDisk.datagrams.length} datagram, ${onDisk.negative.length} negative vectors`,
 	);
 }
 

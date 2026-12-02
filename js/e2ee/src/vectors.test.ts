@@ -1,17 +1,17 @@
-// Every vector in drafts/moq-e2ee-01-wip.json, run against the internal primitives.
+// Every vector in drafts/moq-e2ee-01.json, run against the internal primitives.
 import { expect, test } from "bun:test";
+import { Identity } from "@moq/net";
 import { Credential } from "./credential.ts";
-import { type Domain, decode, encode, nameKeyInfo, nameMacInfo, nonce, pad, pathInfo } from "./derive.ts";
-import * as Epoch from "./epoch.ts";
+import { type Domain, decode, encode, keyIndex, keyInfo, keyPrefix, nameKeyInfo, nameMacInfo, nonce, pad, pathInfo } from "./derive.ts";
 import { Failure } from "./failure.ts";
-import { keyBytes, TrackKey, trackKey } from "./key.ts";
+import { openNonce, sealNonce } from "./key.ts";
 import * as Limits from "./limits.ts";
-import { NameKeys } from "./name.ts";
+import { parse as parseProfile } from "./profile.ts";
 import { expand } from "./secret.ts";
 
 type Row = Record<string, unknown>;
 
-const vectors = (await Bun.file(new URL("../../../drafts/moq-e2ee-01-wip.json", import.meta.url)).json()) as {
+const vectors = (await Bun.file(new URL("../../../drafts/moq-e2ee-01.json", import.meta.url)).json()) as {
 	profile: string;
 	constants: Row;
 	generation: Row;
@@ -57,21 +57,25 @@ async function rejection(promise: Promise<unknown>): Promise<string> {
 }
 
 function credentialFrom(row: Row): Credential {
-	return new Credential({ context: unhex(row.context), kid: row.kid as number, secret: unhex(row.secret) });
+	return new Credential({
+		profile: "moq-e2ee-01",
+		context: unhex(row.context),
+		kid: row.kid as number,
+		secret: unhex(row.secret),
+	});
 }
 
-// Epoch text the net layer refuses is `identity` at the profile boundary.
-function epochFrom(row: Row): Epoch.Valid {
+// Instance text the net layer refuses is `identity` at the profile boundary.
+function instanceFrom(row: Row): Identity.Named {
 	try {
-		return Epoch.parse(String(row.epoch));
+		return Identity.parse(String(row.instance));
 	} catch {
 		throw new Failure("identity");
 	}
 }
 
 function generationFrom(row: Row) {
-	const credential = credentialFrom(row);
-	return credential.consume(epochFrom(row));
+	return credentialFrom(row).consume(String(row.broadcast), instanceFrom(row));
 }
 
 // Group inputs are decimal strings or numbers; frame inputs are numbers or non-finite names.
@@ -85,24 +89,27 @@ function identity(value: unknown): number {
 
 test("constants match the vectors", () => {
 	const c = vectors.constants;
-	expect(vectors.profile).toBe(Limits.PROFILE);
-	expect(c.salt).toBe(hex(encoder.encode(Limits.PROFILE)));
+	const credential = credentialFrom(vectors.generation);
+	expect(vectors.profile).toBe(credential.profile);
+	expect(c.salt).toBe(hex(encoder.encode(credential.profile)));
 	expect(c.path_label).toBe(hex(encoder.encode(Limits.PATH_LABEL)));
 	expect(c.name_mac_label).toBe(hex(encoder.encode(Limits.NAME_MAC_LABEL)));
 	expect(c.name_key_label).toBe(hex(encoder.encode(Limits.NAME_KEY_LABEL)));
 	expect(c.key_label).toBe(hex(encoder.encode(Limits.KEY_LABEL)));
 	expect(c.domain_group).toBe(0);
 	expect(c.domain_datagram).toBe(1);
+	expect(c.datagram_key_shift).toBe(Limits.DATAGRAM_KEY_SHIFT);
 	expect(c.tag_len).toBe(Limits.TAG_LEN);
 	expect(c.key_len).toBe(Limits.KEY_LEN);
 	expect(c.path_len).toBe(Limits.PATH_LEN);
 	expect(c.name_mac_len).toBe(Limits.NAME_MAC_LEN);
 	expect(c.name_nonce_len).toBe(Limits.NAME_NONCE_LEN);
 	expect(c.name_block).toBe(Limits.NAME_BLOCK);
+	// moq-net bounds an identity to 256 UTF-8 bytes.
+	expect(Identity.parse("a".repeat(c.max_instance as number))).toBeDefined();
+	expect(() => Identity.parse("a".repeat((c.max_instance as number) + 1))).toThrow();
 	expect(c.max_u53).toBe(Limits.MAX_U53);
 	expect(c.max_u32).toBe(Limits.MAX_U32);
-	expect(c.max_invocations).toBe(Limits.MAX_INVOCATIONS);
-	expect(c.max_plaintext_bytes).toBe(Limits.MAX_PLAINTEXT_BYTES);
 	expect(c.max_grouped_payload).toBe(Limits.MAX_GROUPED_PAYLOAD);
 	expect(c.max_grouped_plaintext).toBe(Limits.MAX_GROUPED_PLAINTEXT);
 	expect(c.max_datagram_body).toBe(Limits.MAX_DATAGRAM_BODY);
@@ -114,10 +121,10 @@ test("constants match the vectors", () => {
 test("path vectors", async () => {
 	for (const row of vectors.paths) {
 		const credential = credentialFrom(row);
-		const semantic = String(row.semantic_name);
-		expect(hex(encoder.encode(semantic))).toBe(String(row.semantic_name_bytes));
-		expect(hex(pathInfo(credential.context, credential.kid, semantic))).toBe(String(row.path_info));
-		const path = await credential.path(semantic);
+		const broadcast = String(row.broadcast);
+		expect(hex(encoder.encode(broadcast))).toBe(String(row.broadcast_bytes));
+		expect(hex(pathInfo(credential.context, credential.kid, broadcast))).toBe(String(row.path_info));
+		const path = await credential.path(broadcast);
 		expect(path).toBe(String(row.opaque) as typeof path);
 		expect(encode(unhex(row.path_material))).toBe(String(row.opaque));
 	}
@@ -126,21 +133,25 @@ test("path vectors", async () => {
 test("derivation vectors", async () => {
 	for (const row of vectors.derivation) {
 		const generation = generationFrom(row);
-		const { credential, epoch } = generation;
+		const { credential } = generation;
 		const semantic = String(row.semantic_name);
 		expect(hex(encoder.encode(semantic))).toBe(String(row.semantic_name_bytes));
-		const macInfo = nameMacInfo(credential.context, epoch, credential.kid);
+		expect(hex(generation.scope)).toBe(String(row.scope));
+		const macInfo = nameMacInfo(generation.scope);
 		expect(hex(macInfo)).toBe(String(row.name_mac_info));
 		expect(hex(await expand(credential, macInfo, Limits.NAME_MAC_LEN))).toBe(String(row.name_mac));
-		const keyInfo = nameKeyInfo(credential.context, epoch, credential.kid);
-		expect(hex(keyInfo)).toBe(String(row.name_key_info));
-		expect(hex(await expand(credential, keyInfo))).toBe(String(row.name_key));
+		const nameInfo = nameKeyInfo(generation.scope);
+		expect(hex(nameInfo)).toBe(String(row.name_key_info));
+		expect(hex(await expand(credential, nameInfo))).toBe(String(row.name_key));
 		expect(hex(pad(semantic))).toBe(String(row.padded));
 		const name = await generation.name(semantic);
 		expect(name).toBe(String(row.physical_name) as typeof name);
 		expect(hex(decode(name).subarray(0, Limits.NAME_NONCE_LEN))).toBe(String(row.name_nonce));
-		const key = await keyBytes(credential, epoch, semantic, row.domain as Domain);
-		expect(hex(key)).toBe(String(row.key));
+		const domain = row.domain as Domain;
+		const index = keyIndex(domain, group(row.group));
+		expect(index).toBe(group(row.index));
+		expect(hex(keyInfo(keyPrefix(generation.scope, semantic, domain), index))).toBe(String(row.key_info));
+		expect(hex(await generation.keys(semantic, domain).bytes(index))).toBe(String(row.key));
 	}
 });
 
@@ -150,11 +161,11 @@ test("naming vectors", async () => {
 		const semantic = String(row.semantic_name);
 		expect(hex(encoder.encode(semantic))).toBe(String(row.semantic_name_bytes));
 		expect(hex(pad(semantic))).toBe(String(row.padded));
-		const epoch = epochFrom(row);
-		const name = await credential.consume(epoch).name(semantic);
+		const generation = credential.produce(String(row.broadcast), instanceFrom(row));
+		const name = await generation.name(semantic);
 		expect(name).toBe(String(row.physical_name) as typeof name);
-		// A producing generation under this epoch recovers the semantic name from the physical one alone.
-		expect(await new NameKeys(credential, epoch).open(String(row.physical_name))).toBe(semantic);
+		// The producer recovers the semantic name from the physical one alone.
+		expect(await generation.open(String(row.physical_name))).toBe(semantic);
 	}
 });
 
@@ -164,17 +175,19 @@ async function payloadRow(row: Row) {
 	const name = await generation.name(semantic);
 	expect(name).toBe(String(row.physical_name) as typeof name);
 	const domain = row.domain as Domain;
-	expect(hex(await keyBytes(generation.credential, generation.epoch, semantic, domain))).toBe(String(row.key));
-	const sequence = group(row.group);
+	const id = group(row.group);
+	const keys = generation.keys(semantic, domain);
+	expect(keyIndex(domain, id)).toBe(group(row.index));
+	expect(hex(await keys.bytes(keyIndex(domain, id)))).toBe(String(row.key));
 	const frame = row.frame as number;
-	expect(hex(nonce(sequence, frame))).toBe(String(row.nonce));
+	expect(hex(nonce(id, frame))).toBe(String(row.nonce));
 
 	const plaintext = unhex(row.plaintext);
 	const limit = row.payload_limit as number;
-	const key = trackKey(generation.credential, generation.epoch, semantic, domain);
-	const payload = await key.encrypt(key.admitSeal(sequence, frame, plaintext.byteLength, limit), plaintext);
+	const key = keys.key(id);
+	const payload = await key.encrypt(sealNonce(id, frame, plaintext.byteLength, limit), plaintext);
 	expect(hex(payload)).toBe(String(row.payload));
-	const opened = await key.decrypt(key.admitOpen(sequence, frame, payload.byteLength, limit), payload);
+	const opened = await key.decrypt(openNonce(id, frame, payload.byteLength, limit), payload);
 	expect(hex(opened)).toBe(String(row.plaintext));
 }
 
@@ -192,6 +205,7 @@ test("datagram vectors", async () => {
 test("negative vectors", async () => {
 	const generation = vectors.generation;
 	const credential = credentialFrom(generation);
+	const instance = instanceFrom(generation);
 	for (const row of vectors.negative) {
 		let got: string;
 		switch (row.operation) {
@@ -199,17 +213,16 @@ test("negative vectors", async () => {
 				const source = generationFrom(row.generation as Row);
 				const semantic = String(row.semantic_name);
 				const domain = row.domain as Domain;
-				expect(hex(await keyBytes(source.credential, source.epoch, semantic, domain))).toBe(String(row.key));
-				const key = trackKey(source.credential, source.epoch, semantic, domain);
+				const id = group(row.group);
+				const keys = source.keys(semantic, domain);
+				expect(hex(await keys.bytes(keyIndex(domain, id)))).toBe(String(row.key));
 				const payload = unhex(row.payload);
-				const sequence = group(row.group);
 				const frame = row.frame as number;
 				got = await rejection(
 					(async () =>
-						key.decrypt(
-							key.admitOpen(sequence, frame, payload.byteLength, row.payload_limit as number),
-							payload,
-						))(),
+						keys
+							.key(id)
+							.decrypt(openNonce(id, frame, payload.byteLength, row.payload_limit as number), payload))(),
 				);
 				break;
 			}
@@ -219,12 +232,12 @@ test("negative vectors", async () => {
 			case "generation":
 				got = code(() => generationFrom(row.generation as Row));
 				break;
-			case "name": {
-				const source = row.generation as Row;
-				const names = new NameKeys(credentialFrom(source), epochFrom(source));
-				got = await rejection(names.open(String(row.physical_name)));
+			case "profile":
+				got = code(() => parseProfile(String(row.profile)));
 				break;
-			}
+			case "name":
+				got = await rejection(generationFrom(row.generation as Row).open(String(row.physical_name)));
+				break;
 			case "bytes": {
 				const data = "a".repeat(row.length as number);
 				switch (row.field) {
@@ -232,33 +245,31 @@ test("negative vectors", async () => {
 						got = code(
 							() =>
 								new Credential({
+									profile: "moq-e2ee-01",
 									context: encoder.encode(data),
 									kid: 7,
 									secret: unhex(generation.secret),
 								}),
 						);
 						break;
-					case "epoch":
-						got = code(() => credential.consume(data as Epoch.Valid));
+					case "broadcast":
+						got = code(() => credential.produce(data, instance));
+						expect(code(() => credential.consume(data, instance))).toBe(got);
+						expect(await rejection(credential.path(data))).toBe(got);
 						break;
 					case "semantic_name":
-						got = await rejection(credential.produce().name(data));
-						expect(await rejection(credential.path(data))).toBe(got);
+						got = await rejection(credential.produce("meeting.hang", instance).name(data));
 						break;
 					default:
 						throw new Error(`unknown bytes field ${row.field}`);
 				}
 				break;
 			}
-			case "protect": {
-				const key = new TrackKey(Promise.reject(new Error("never derived")));
-				const length = row.plaintext_len as number;
+			case "protect":
 				got = code(() =>
-					key.admitSeal(group(row.group), row.frame as number, length, row.payload_limit as number),
+					sealNonce(group(row.group), row.frame as number, row.plaintext_len as number, row.payload_limit as number),
 				);
-				expect(key.invocations).toBe(0);
 				break;
-			}
 			default:
 				throw new Error(`unknown operation ${row.operation}`);
 		}

@@ -8,16 +8,18 @@
 use std::task::{Poll, ready};
 
 use crate::error::{Error, Result};
-use crate::generation::Domain;
-use crate::key::Claim;
+use crate::key::{Domain, Keys};
 use crate::{Name, datagram, generation, track};
 
 /// The publishing side of a protected broadcast.
 ///
-/// Wraps the `moq-net` broadcast at [`Credential::path`](crate::Credential::path). Announce that
-/// broadcast with [`generation().epoch()`](generation::Producer::epoch)'s
-/// [`identity`](crate::Epoch::identity) on its route once the tracks a subscriber needs first
-/// exist.
+/// Wraps the `moq-net` broadcast at [`Credential::path`](crate::Credential::path) of the
+/// generation's [`broadcast`](generation::Producer::broadcast) name. Announce its route with the
+/// generation's [`instance`](generation::Producer::instance) as its identity
+/// ([`RouteOptions::with_identity`](moq_net::origin::RouteOptions::with_identity)) once the
+/// tracks a subscriber needs first exist. This wrapper cannot see the route: one announced under
+/// another identity leads subscribers to derive names the broadcast does not hold and keys that
+/// do not open, so they find no track or fail authentication.
 #[derive(Clone)]
 pub struct Producer {
 	inner: moq_net::broadcast::Producer,
@@ -70,12 +72,7 @@ impl Producer {
 			return Ok(None);
 		};
 		match self.generation.claim(semantic, Domain::Group) {
-			Ok(claim) => Ok(Some(track::Request::new(
-				request,
-				self.generation.clone(),
-				claim,
-				semantic.to_string(),
-			))),
+			Ok((keys, _)) => Ok(Some(track::Request::new(request, self.generation.clone(), keys))),
 			Err(err) => {
 				request.reject(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
@@ -119,7 +116,7 @@ impl Producer {
 ///
 /// Yields each requested track under its semantic name, as
 /// [`moq_net::broadcast::Requests`] does for a plaintext broadcast. A requested name that this
-/// generation did not issue, such as one a relay forged or another epoch's, is answered as
+/// generation did not issue, such as one a relay forged or another instance's, is answered as
 /// `moq_net::Error::Stream(StreamError::NotFound)` after at most one open, and keeps no state. A name it did issue
 /// is claimed only when the handler accepts its request.
 #[derive(Clone)]
@@ -144,9 +141,9 @@ impl Requests {
 		loop {
 			let request = ready!(self.inner.poll_requested_track(waiter))?;
 			match open(&self.generation, request.name(), Domain::Group) {
-				Ok((claim, semantic)) => {
+				Ok(keys) => {
 					let generation = self.generation.clone();
-					return Poll::Ready(Ok(track::Request::new(request, generation, claim, semantic)));
+					return Poll::Ready(Ok(track::Request::new(request, generation, keys)));
 				}
 				Err(_) => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 			}
@@ -192,13 +189,13 @@ impl Requests {
 	}
 }
 
-/// Open a requested physical name to its semantic name and `domain` key, claiming nothing: the
+/// Open a requested physical name to its semantic name's `domain` keys, claiming nothing: the
 /// request claims the name only once the handler accepts it.
-fn open(generation: &generation::Producer, name: &str, domain: Domain) -> Result<(Claim, String)> {
+fn open(generation: &generation::Producer, name: &str, domain: Domain) -> Result<Keys> {
 	// Syntax first, so a name that cannot be one costs no open.
 	let name: Name = name.parse()?;
 	let semantic = generation.open(&name)?;
-	Ok((generation.peek(&semantic, domain)?, semantic))
+	generation.keys(&semantic, domain)
 }
 
 /// Handles on-demand datagram tracks for a protected broadcast, as [`Requests`] does stream
@@ -223,9 +220,9 @@ impl DatagramRequests {
 		loop {
 			let request = ready!(self.inner.poll_requested(waiter))?;
 			match open(&self.generation, request.name(), Domain::Datagram) {
-				Ok((claim, semantic)) => {
+				Ok(keys) => {
 					let generation = self.generation.clone();
-					return Poll::Ready(Ok(datagram::Request::new(request, generation, claim, semantic)));
+					return Poll::Ready(Ok(datagram::Request::new(request, generation, keys)));
 				}
 				Err(_) => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 			}
@@ -315,8 +312,8 @@ impl Lister {
 
 /// The subscribing side of a protected broadcast.
 ///
-/// Wraps the `moq-net` broadcast found at [`Credential::path`](crate::Credential::path), bound to
-/// the epoch on its route.
+/// Wraps the `moq-net` broadcast found at [`Credential::path`](crate::Credential::path), read under
+/// a generation bound to its semantic name and the identity of its route.
 #[derive(Clone)]
 pub struct Consumer {
 	inner: moq_net::broadcast::Consumer,
@@ -334,24 +331,17 @@ impl Consumer {
 		&self.generation
 	}
 
-	/// Subscribe to the track for `semantic` under its physical name.
+	/// A lazy handle to the track for `semantic` under its physical name, as
+	/// [`moq_net::broadcast::Consumer::track`] is.
 	///
 	/// # Errors
 	///
 	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, or a net error if the broadcast
 	/// has ended or serves no such track, as for any missing track.
-	pub fn subscribe(
-		&self,
-		semantic: &str,
-		subscription: impl Into<Option<moq_net::track::Subscription>>,
-	) -> Result<kio::Pending<track::Subscribing>> {
+	pub fn track(&self, semantic: &str) -> Result<track::Consumer> {
 		let name = self.generation.name(semantic)?;
-		let track = self.inner.track(name.as_str()).map_err(Error::Net)?;
-		Ok(kio::Pending::new(track::Subscribing::new(
-			track.subscribe(subscription),
-			self.generation.clone(),
-			semantic.to_string(),
-		)))
+		let track = self.inner.track(name.as_str())?;
+		Ok(track::Consumer::new(track, self.generation.clone(), semantic.to_string()))
 	}
 
 	/// Read the datagram track for `semantic` under its physical name, live from now.

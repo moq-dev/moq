@@ -1,56 +1,30 @@
-//! Producing generations mint an epoch; consuming generations bind a discovered one.
+//! One credential bound to one broadcast and one publisher instance: the scope of every name and
+//! key. Producing generations claim what they encrypt; consuming generations only read.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::Epoch;
 use crate::credential::{Credential, append_bytes};
-use crate::error::Result;
-use crate::key::{Claim, TrackKey};
-use crate::limits::{KEY_LABEL, NAME_KEY_LABEL, NAME_MAC_LABEL};
+use crate::error::{Error, Result};
+use crate::key::{Claim, Domain, Keys};
+use crate::limits::{NAME_KEY_LABEL, NAME_MAC_LABEL};
 use crate::name::{self, Name};
 use crate::{datagram, track};
 use rind::{aead, hmac};
 
-/// Grouped-frame versus datagram key domain.
-///
-/// A stream track and a datagram track of one semantic name share a physical name but allocate
-/// group starts and datagram timestamps independently, so the domain alone keeps a group's frame 0
-/// and the datagram at the same number from sharing a key and nonce.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Domain {
-	Group = 0x00,
-	Datagram = 0x01,
-}
-
 struct Inner {
 	credential: Credential,
-	epoch: Epoch,
+	broadcast: String,
+	instance: moq_net::Identity,
+	// `bytes(context) || bytes(broadcast) || bytes(instance) || u64(kid)`.
+	scope: Vec<u8>,
 	names: name::Keys,
-	// One map per domain, keyed by semantic name. Never evicted: re-deriving a key would reset its
-	// budget and, for a producer, its sequences. Bounded by the semantic names the application
-	// produces, serves, or subscribes to, for as long as it holds the generation.
-	groups: Mutex<HashMap<String, Claim>>,
-	datagrams: Mutex<HashMap<String, Claim>>,
 }
 
-impl Inner {
-	fn claims(&self, domain: Domain) -> &Mutex<HashMap<String, Claim>> {
-		match domain {
-			Domain::Group => &self.groups,
-			Domain::Datagram => &self.datagrams,
-		}
-	}
-}
-
-/// A consume-only generation bound to a discovered epoch.
+/// A consume-only generation: one broadcast's tracks as one publisher instance protects them.
 ///
-/// Every subscription through it and its clones shares each key's AEAD budget, so
-/// resubscribing cannot reset it. The budget lives as long as the generation; binding
-/// the epoch again with [`Credential::consume`] starts another.
-///
-/// A discovered epoch cannot produce tracks:
+/// A consuming generation cannot produce tracks:
 ///
 /// ```compile_fail
 /// fn encrypt(generation: moq_e2ee::generation::Consumer, broadcast: moq_net::broadcast::Producer) {
@@ -64,24 +38,30 @@ impl fmt::Debug for Consumer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Consumer")
 			.field("credential", &self.0.credential)
-			.field("epoch", &self.0.epoch)
+			.field("broadcast", &self.0.broadcast)
+			.field("instance", &self.0.instance)
 			.finish()
 	}
 }
 
 impl Consumer {
-	pub(crate) fn new(credential: Credential, epoch: Epoch) -> Self {
+	pub(crate) fn new(credential: Credential, broadcast: &str, instance: moq_net::Identity) -> Result<Self> {
+		// A session mints an identity for a wire that carries none, so it names no publisher.
+		if instance.is_minted() {
+			return Err(Error::Identity);
+		}
+		let scope = scope(&credential, broadcast, &instance)?;
 		let names = name::Keys::new(
-			credential.derive(&name_mac_info(&credential, &epoch), &hmac::HMAC_SHA256),
-			credential.derive(&name_key_info(&credential, &epoch), &aead::AES_128_GCM),
+			credential.derive(&name_mac_info(&scope), &hmac::HMAC_SHA256),
+			credential.derive(&name_key_info(&scope), &aead::AES_128_GCM),
 		);
-		Self(Arc::new(Inner {
+		Ok(Self(Arc::new(Inner {
 			credential,
-			epoch,
+			broadcast: broadcast.to_string(),
+			instance,
+			scope,
 			names,
-			groups: Mutex::default(),
-			datagrams: Mutex::default(),
-		}))
+		})))
 	}
 
 	/// The credential this generation derives from.
@@ -89,109 +69,123 @@ impl Consumer {
 		&self.0.credential
 	}
 
-	/// The epoch this generation is scoped to.
-	pub fn epoch(&self) -> &Epoch {
-		&self.0.epoch
+	/// The semantic broadcast name this generation is bound to.
+	pub fn broadcast(&self) -> &str {
+		&self.0.broadcast
+	}
+
+	/// The publisher instance this generation is bound to.
+	pub fn instance(&self) -> &moq_net::Identity {
+		&self.0.instance
 	}
 
 	/// The opaque physical track name for a semantic track name.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes.
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
 	pub fn name(&self, semantic: &str) -> Result<Name> {
 		self.0.names.seal(semantic)
 	}
 
-	/// Decrypt a net subscription to the physical name of `semantic`, whose keys it binds.
+	/// Decrypt a net subscription whose groups were protected under the semantic name
+	/// `semantic`, whatever the track is named on the wire.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes.
-	pub(crate) fn consume(&self, track: moq_net::track::Subscriber, semantic: &str) -> Result<track::Consumer> {
-		Ok(track::Consumer::new(track, self.keys(semantic, Domain::Group)?.key))
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
+	pub fn consume(&self, track: moq_net::track::Subscriber, semantic: &str) -> Result<track::Subscriber> {
+		Ok(track::Subscriber::new(track, self.keys(semantic, Domain::Group)?))
 	}
 
-	/// Decrypt a net datagram track named by the physical name of `semantic`, whose datagram key it binds.
+	/// Decrypt a net datagram track protected under the semantic name `semantic`, whatever the
+	/// track is named on the wire.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes.
-	pub(crate) fn consume_datagrams(
-		&self,
-		track: moq_net::datagram::Consumer,
-		semantic: &str,
-	) -> Result<datagram::Consumer> {
-		Ok(datagram::Consumer::new(
-			track,
-			self.keys(semantic, Domain::Datagram)?.key,
-		))
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
+	pub fn consume_datagrams(&self, track: moq_net::datagram::Consumer, semantic: &str) -> Result<datagram::Consumer> {
+		Ok(datagram::Consumer::new(track, self.keys(semantic, Domain::Datagram)?))
 	}
 
-	/// The `domain` key for `semantic`, shared with every earlier subscription to or claim of it.
-	pub(crate) fn keys(&self, semantic: &str, domain: Domain) -> Result<Claim> {
-		let mut claims = self.0.claims(domain).lock().expect("generation keys");
-		if let Some(claim) = claims.get(semantic) {
-			return Ok(claim.clone());
+	/// The `domain` keys for `semantic`.
+	pub(crate) fn keys(&self, semantic: &str, domain: Domain) -> Result<Keys> {
+		Keys::new(self.0.credential.clone(), &self.0.scope, semantic, domain)
+	}
+
+	pub(crate) fn names(&self) -> &name::Keys {
+		&self.0.names
+	}
+
+	#[cfg(test)]
+	pub(crate) fn scope(&self) -> &[u8] {
+		&self.0.scope
+	}
+}
+
+/// `"moq-e2ee-01 name-mac" || scope`.
+pub(crate) fn name_mac_info(scope: &[u8]) -> Vec<u8> {
+	[NAME_MAC_LABEL, scope].concat()
+}
+
+/// `"moq-e2ee-01 name-key" || scope`.
+pub(crate) fn name_key_info(scope: &[u8]) -> Vec<u8> {
+	[NAME_KEY_LABEL, scope].concat()
+}
+
+/// The fields every generation-scoped derivation binds:
+/// `bytes(context) || bytes(broadcast) || bytes(instance) || u64(kid)`.
+fn scope(credential: &Credential, broadcast: &str, instance: &moq_net::Identity) -> Result<Vec<u8>> {
+	let mut scope = Vec::with_capacity(2 + credential.context().len() + 2 + broadcast.len() + 2 + 256 + 8);
+	append_bytes(&mut scope, credential.context())?;
+	append_bytes(&mut scope, broadcast.as_bytes())?;
+	// An identity is at most 256 bytes.
+	append_bytes(&mut scope, instance.as_str().as_bytes())?;
+	scope.extend_from_slice(&credential.kid().to_be_bytes());
+	Ok(scope)
+}
+
+/// Each semantic name's next unallocated id per domain, never released.
+#[derive(Default)]
+struct Claims {
+	groups: Mutex<HashMap<String, Claim>>,
+	datagrams: Mutex<HashMap<String, Claim>>,
+}
+
+impl Claims {
+	fn domain(&self, domain: Domain) -> &Mutex<HashMap<String, Claim>> {
+		match domain {
+			Domain::Group => &self.groups,
+			Domain::Datagram => &self.datagrams,
 		}
-		let derived = Claim::new(self.key(semantic, domain)?);
-		Ok(claims.entry(semantic.to_string()).or_insert(derived).clone())
-	}
-
-	pub(crate) fn key(&self, semantic: &str, domain: Domain) -> Result<TrackKey> {
-		let info = self.key_info(semantic, domain)?;
-		Ok(TrackKey::new(self.0.credential.derive(&info, &aead::AES_128_GCM)))
-	}
-
-	pub(crate) fn key_info(&self, semantic: &str, domain: Domain) -> Result<Vec<u8>> {
-		let mut info = Vec::with_capacity(KEY_LABEL.len() + 64 + semantic.len() + 1);
-		info.extend_from_slice(KEY_LABEL);
-		scope(&mut info, &self.0.credential, &self.0.epoch);
-		append_bytes(&mut info, semantic.as_bytes())?;
-		info.push(domain as u8);
-		Ok(info)
 	}
 }
 
-/// `"moq-e2ee-01-wip name-mac" || scope`.
-pub(crate) fn name_mac_info(credential: &Credential, epoch: &Epoch) -> Vec<u8> {
-	let mut info = NAME_MAC_LABEL.to_vec();
-	scope(&mut info, credential, epoch);
-	info
-}
-
-/// `"moq-e2ee-01-wip name-key" || scope`.
-pub(crate) fn name_key_info(credential: &Credential, epoch: &Epoch) -> Vec<u8> {
-	let mut info = NAME_KEY_LABEL.to_vec();
-	scope(&mut info, credential, epoch);
-	info
-}
-
-/// The fields every epoch-scoped derivation binds: `bytes(context) || bytes(epoch) || u64(kid)`.
-fn scope(info: &mut Vec<u8>, credential: &Credential, epoch: &Epoch) {
-	// The credential bounds its context and an epoch is 36 bytes of UUID text.
-	append_bytes(info, credential.context()).expect("bounded context");
-	append_bytes(info, epoch.as_str().as_bytes()).expect("bounded epoch");
-	info.extend_from_slice(&credential.kid().to_be_bytes());
-}
-
-/// A publisher-minted generation whose clones share permanent track claims.
+/// A producing generation whose clones share permanent track claims.
 ///
-/// A claim holds a semantic name's key for stream or datagram tracks and that kind's high-water
-/// mark (a group start or a datagram timestamp), so a track created, reserved, or served again
-/// under the name resumes above every one its kind allocated before, on any broadcast of the
+/// A claim holds a semantic name's high-water mark in one domain (a group start or a datagram
+/// timestamp), so a track created, reserved, served again, or wrapped again under the name
+/// resumes above every id its kind allocated before, on any broadcast of the generation. Claims
+/// grow with the semantic names the application produces, for as long as it holds the
 /// generation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Producer {
-	// Its keys are the claims: never released, since reopening a track would restart its nonce counters.
 	consumer: Consumer,
+	claims: Arc<Claims>,
+}
+
+impl fmt::Debug for Producer {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Producer").field("consumer", &self.consumer).finish()
+	}
 }
 
 impl Producer {
-	pub(crate) fn new(credential: Credential, epoch: Epoch) -> Self {
-		Self {
-			consumer: Consumer::new(credential, epoch),
-		}
+	pub(crate) fn new(credential: Credential, broadcast: &str, instance: moq_net::Identity) -> Result<Self> {
+		Ok(Self {
+			consumer: Consumer::new(credential, broadcast, instance)?,
+			claims: Arc::default(),
+		})
 	}
 
 	/// The credential this generation derives from.
@@ -199,17 +193,26 @@ impl Producer {
 		self.consumer.credential()
 	}
 
-	/// The epoch minted for this publisher instance.
-	pub fn epoch(&self) -> &Epoch {
-		self.consumer.epoch()
+	/// The semantic broadcast name this generation is bound to.
+	pub fn broadcast(&self) -> &str {
+		self.consumer.broadcast()
 	}
 
-	/// Derive the opaque physical track name, refusing semantic names longer than 65535 bytes.
+	/// The instance this generation encrypts under: announce it as the route's identity.
+	pub fn instance(&self) -> &moq_net::Identity {
+		self.consumer.instance()
+	}
+
+	/// The opaque physical track name for a semantic track name.
+	///
+	/// # Errors
+	///
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
 	pub fn name(&self, semantic: &str) -> Result<Name> {
 		self.consumer.name(semantic)
 	}
 
-	/// The consuming half, which shares this generation's claims and key accounting.
+	/// The consuming half, which reads what this generation protects.
 	pub(crate) fn consumer(&self) -> &Consumer {
 		&self.consumer
 	}
@@ -218,19 +221,20 @@ impl Producer {
 	///
 	/// # Errors
 	///
-	/// [`Error::Authentication`](crate::Error::Authentication) if this generation did not issue `name`.
+	/// [`Error::Authentication`] if this generation did not issue `name`.
 	pub(crate) fn open(&self, name: &Name) -> Result<String> {
-		self.consumer.0.names.open(name)
+		self.consumer.names().open(name)
 	}
 
-	/// Protect a net track named by the physical name of `semantic`, claiming it for this generation.
+	/// Protect a net track under the semantic name `semantic`, whatever the track is named on
+	/// the wire, claiming the name for this generation.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes, and then `track` is aborted.
-	pub(crate) fn produce(&self, track: moq_net::track::Producer, semantic: &str) -> Result<track::Producer> {
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is aborted.
+	pub fn produce(&self, track: moq_net::track::Producer, semantic: &str) -> Result<track::Producer> {
 		match self.claim(semantic, Domain::Group) {
-			Ok(claim) => Ok(track::Producer::new(track, claim)),
+			Ok((keys, claim)) => Ok(track::Producer::new(track, keys, claim)),
 			// Its subscribers should see the refusal, not the track vanish.
 			Err(err) => {
 				let _ = track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
@@ -239,19 +243,15 @@ impl Producer {
 		}
 	}
 
-	/// Protect a net datagram track named by the physical name of `semantic`, claiming it for
-	/// this generation.
+	/// Protect a net datagram track under the semantic name `semantic`, whatever the track is
+	/// named on the wire, claiming the name's datagrams for this generation.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes, and then `track` is aborted.
-	pub(crate) fn produce_datagrams(
-		&self,
-		track: moq_net::datagram::Producer,
-		semantic: &str,
-	) -> Result<datagram::Producer> {
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is aborted.
+	pub fn produce_datagrams(&self, track: moq_net::datagram::Producer, semantic: &str) -> Result<datagram::Producer> {
 		match self.claim(semantic, Domain::Datagram) {
-			Ok(claim) => Ok(datagram::Producer::new(track, claim)),
+			Ok((keys, claim)) => Ok(datagram::Producer::new(track, keys, claim)),
 			Err(err) => {
 				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
@@ -259,50 +259,44 @@ impl Producer {
 		}
 	}
 
-	/// Claim a semantic name in `domain`, and so its physical name, for good, returning its key
-	/// and sequences. Claiming it again resumes the earlier claim.
+	/// Claim `semantic` in `domain` for good, returning its keys and high-water mark. Claiming it
+	/// again resumes the earlier claim.
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes.
-	pub(crate) fn claim(&self, semantic: &str, domain: Domain) -> Result<Claim> {
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
+	pub(crate) fn claim(&self, semantic: &str, domain: Domain) -> Result<(Keys, Claim)> {
+		let keys = self.consumer.keys(semantic, domain)?;
+		let claim = self.mark(&keys);
+		Ok((keys, claim))
+	}
+
+	/// The claim of the name `keys` derive from, made now if it has none.
+	pub(crate) fn mark(&self, keys: &Keys) -> Claim {
+		self.claims
+			.domain(keys.domain())
+			.lock()
+			.expect("generation claims")
+			.entry(keys.semantic().to_string())
+			.or_default()
+			.clone()
+	}
+
+	/// The `domain` keys for `semantic` without claiming it.
+	///
+	/// # Errors
+	///
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes.
+	pub(crate) fn keys(&self, semantic: &str, domain: Domain) -> Result<Keys> {
 		self.consumer.keys(semantic, domain)
 	}
 
-	/// The `domain` key for `semantic` without claiming it: its claim's if it has one, otherwise
-	/// a fresh one that holds nothing until [`Self::adopt`].
-	///
-	/// # Errors
-	///
-	/// [`Error::Identity`](crate::Error::Identity) if `semantic` exceeds 65535 bytes.
-	pub(crate) fn peek(&self, semantic: &str, domain: Domain) -> Result<Claim> {
-		if let Some(claim) = self
-			.consumer
-			.0
-			.claims(domain)
-			.lock()
-			.expect("generation keys")
-			.get(semantic)
-		{
-			return Ok(claim.clone());
-		}
-		Ok(Claim::new(self.consumer.key(semantic, domain)?))
-	}
-
-	/// Claim `semantic` in `domain` with a key from [`Self::peek`], resuming any claim made
-	/// since instead.
-	pub(crate) fn adopt(&self, semantic: &str, domain: Domain, claim: Claim) -> Claim {
-		let mut claims = self.consumer.0.claims(domain).lock().expect("generation keys");
-		claims.entry(semantic.to_string()).or_insert(claim).clone()
-	}
-
-	/// How many semantic names this generation holds keys for, across both domains.
+	/// How many semantic names this generation holds claims for, across both domains.
 	#[cfg(test)]
 	pub(crate) fn claims(&self) -> usize {
-		let inner = &self.consumer.0;
 		[Domain::Group, Domain::Datagram]
 			.into_iter()
-			.map(|domain| inner.claims(domain).lock().expect("generation keys").len())
+			.map(|domain| self.claims.domain(domain).lock().expect("generation claims").len())
 			.sum()
 	}
 }

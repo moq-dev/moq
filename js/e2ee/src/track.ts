@@ -1,43 +1,49 @@
 /**
- * Grouped-frame writers and readers for one physical track.
+ * Grouped-frame writers and readers for one protected track.
  *
  * @module
  */
 import { type Group as NetGroup, Track as NetTrack } from "@moq/net";
-import { checkGroup } from "./derive.ts";
-import { Failure } from "./failure.ts";
+import type { Consumer as Generation } from "./generation-internal.ts";
 import * as Group from "./group.ts";
 import type { Reader, Writer } from "./internal.ts";
-import type { TrackKey } from "./key.ts";
-import { MAX_GROUPED_PAYLOAD, TAG_LEN } from "./limits.ts";
+import { type Claim, type Keys, sealNonce } from "./key.ts";
+import { MAX_GROUPED_PAYLOAD } from "./limits.ts";
 import { Pump } from "./pump.ts";
 import { Terminal } from "./terminal.ts";
 
 /**
- * Exclusive producer for one physical track.
+ * Exclusive producer for one protected track.
  *
- * Owns the grouped-frame key and group start namespace. Starts are allocated monotonically;
- * reuse and exhaustion are refused before encryption. Every write
- * on the track and its groups runs through one serial pump, so net writes land in call order.
+ * Group starts must rise across every producer of the semantic name under the generation, so a
+ * re-created track resumes above every start written before; a start already allocated is
+ * refused before encryption. Every group seals under a key of its own. Every write on the track
+ * and its groups runs through one serial pump, so net writes land in call order.
  */
 export class Producer {
-	/** The physical track name. */
+	/** The semantic track name. */
 	readonly name: string;
+	/** The track's name on the wire. */
+	readonly physical: string;
 
 	#inner: NetTrack.Producer;
 	#writer: Writer;
-	#next = 0n;
+	#keys: Keys;
+	#claim: Claim;
 	#finished = false;
 
-	private constructor(inner: NetTrack.Producer, info: NetTrack.Info, key: TrackKey) {
+	private constructor(inner: NetTrack.Producer, info: NetTrack.Info, keys: Keys, claim: Claim) {
 		this.#inner = inner;
-		this.name = inner.name;
-		this.#writer = { pump: new Pump(), key, track: info, closed: false };
+		this.name = keys.semantic;
+		this.physical = inner.name;
+		this.#writer = { pump: new Pump(), track: info, closed: false };
+		this.#keys = keys;
+		this.#claim = claim;
 	}
 
 	/** @internal */
-	static make(inner: NetTrack.Producer, info: NetTrack.Info, key: TrackKey): Producer {
-		return new Producer(inner, info, key);
+	static make(inner: NetTrack.Producer, info: NetTrack.Info, keys: Keys, claim: Claim): Producer {
+		return new Producer(inner, info, keys, claim);
 	}
 
 	/** The track's final outcome, once its declared end is reached or it aborts. */
@@ -49,32 +55,27 @@ export class Producer {
 	 * Start a group with its first frame, after every group this track holds, as
 	 * {@link NetTrack.Producer.appendGroup} does: the group starts at the frame's timestamp, which
 	 * a timed track converts into its timescale, rounding down. The start must be above every start
-	 * this track allocated.
+	 * this name's tracks allocated under the generation.
 	 *
 	 * Rejects with {@link Failure} `reuse` if its start was already allocated, `identity` if it
-	 * exceeds `2^53-1`, `oversize` or `exhausted` as for {@link Group.Producer.writeFrame}, or a
-	 * net error.
+	 * exceeds `2^53-1`, `oversize` as for {@link Group.Producer.writeFrame}, or a net error.
 	 */
 	async appendGroup(frame: Group.Frame): Promise<Group.Producer> {
-		// The group's start is allocated now, so later calls queue behind it, then frame 0 is
-		// encrypted and the net group appended with it in call order.
 		this.#writable();
-		if (frame.plaintext.byteLength + TAG_LEN > MAX_GROUPED_PAYLOAD) throw new Failure("oversize");
-		// Converted before allocating, so a refused start allocates nothing. The group starts at its
-		// first frame: a scale-less track's frame names the key it starts.
+		// Converted and checked before allocating, so a refused start allocates nothing. The group
+		// starts at its first frame: a scale-less track's frame names the key it starts.
 		const timestamp = NetTrack.rescale(this.#writer.track, frame.timestamp);
-		const key = BigInt(timestamp.value);
-		this.#reserve(key);
-		this.#next = key + 1n;
-		const plaintext = frame.plaintext.slice();
+		const start = BigInt(timestamp.value);
+		const iv = this.#claim.allocate(start, () => sealNonce(start, 0, frame.payload.byteLength, MAX_GROUPED_PAYLOAD));
+		const key = this.#keys.key(start);
+		const plaintext = frame.payload.slice();
+		// Frame 0 is encrypted and the net group appended with it in call order.
 		return this.#writer.pump.run(async () => {
 			if (this.#writer.aborted) throw this.#writer.aborted;
-			const iv = this.#writer.key.admitSeal(key, 0, plaintext.byteLength, MAX_GROUPED_PAYLOAD);
-			const payload = await this.#writer.key.encrypt(iv, plaintext);
+			const payload = await key.encrypt(iv, plaintext);
 			if (this.#writer.aborted) throw this.#writer.aborted;
-			const sealed = { payload, timestamp };
-			const inner = this.#inner.appendGroup(sealed);
-			return Group.Producer.make(inner, this.#writer);
+			const inner = this.#inner.appendGroup({ payload, timestamp });
+			return Group.Producer.make(inner, this.#writer, key);
 		});
 	}
 
@@ -113,42 +114,71 @@ export class Producer {
 	#writable(): void {
 		if (this.#finished || this.#writer.closed) throw this.#writer.aborted ?? new Error("track is closed");
 	}
+}
 
-	// Refuse a start this track already allocated or cannot represent.
-	#reserve(start: bigint): void {
-		checkGroup(start);
-		if (start < this.#next) throw new Failure("reuse");
+/**
+ * A protected track a subscriber can subscribe to, under its semantic name, as `@moq/net`'s
+ * track consumer is.
+ */
+export class Consumer {
+	/** The semantic track name. */
+	readonly name: string;
+	/** The track's name on the wire. */
+	readonly physical: string;
+
+	#inner: NetTrack.Consumer;
+	#generation: Generation;
+
+	private constructor(inner: NetTrack.Consumer, generation: Generation, semantic: string) {
+		this.#inner = inner;
+		this.#generation = generation;
+		this.name = semantic;
+		this.physical = inner.name;
+	}
+
+	/** @internal */
+	static make(inner: NetTrack.Consumer, generation: Generation, semantic: string): Consumer {
+		return new Consumer(inner, generation, semantic);
+	}
+
+	/** Subscribe, decrypting each group under its own key. */
+	subscribe(subscription?: NetTrack.Subscription): Subscriber {
+		return this.#generation.consume(this.#inner.subscribe(subscription), this.name);
 	}
 }
 
 /**
- * Subscriber for one physical track.
+ * A decrypting subscription to one protected track.
  *
- * Grouped authentication failure ends the track and rejects pending reads with {@link Failure}
- * `authentication`.
+ * A grouped frame that fails to open ends the track and rejects pending reads with that
+ * {@link Failure}.
  */
-export class Consumer {
-	/** The physical track name. */
+export class Subscriber {
+	/** The semantic track name. */
 	readonly name: string;
+	/** The track's name on the wire. */
+	readonly physical: string;
 
 	#inner: NetTrack.Subscriber;
 	#reader: Reader;
-	private constructor(inner: NetTrack.Subscriber, key: TrackKey) {
+
+	private constructor(inner: NetTrack.Subscriber, keys: Keys) {
 		this.#inner = inner;
-		this.name = inner.name;
-		this.#reader = { pump: new Pump(), key, terminal: new Terminal(inner) };
+		this.name = keys.semantic;
+		this.physical = inner.name;
+		this.#reader = { pump: new Pump(), keys, terminal: new Terminal(inner) };
 	}
 
 	/** @internal */
-	static make(inner: NetTrack.Subscriber, key: TrackKey): Consumer {
-		return new Consumer(inner, key);
+	static make(inner: NetTrack.Subscriber, keys: Keys): Subscriber {
+		return new Subscriber(inner, keys);
 	}
 
 	/**
 	 * Receive the next protected group in arrival order, or `undefined` once the track ends. Groups
 	 * already held come in the subscription's Group Order, newest first unless it asks ascending.
 	 *
-	 * Rejects with {@link Failure} `authentication` once a grouped frame has failed to open, or a net error.
+	 * Rejects with the {@link Failure} a grouped frame failed to open with, or a net error.
 	 */
 	async recvGroup(): Promise<Group.Consumer | undefined> {
 		this.#reader.terminal.check();
