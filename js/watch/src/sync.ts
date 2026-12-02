@@ -127,11 +127,13 @@ export type SyncOutput = {
 
 	/**
 	 * The max delay the media subscriptions ask upstream for: exactly `maxDelay` alone, and in step
-	 * with a group a coarse bound over it, which rises at once to the next of a few geometric steps
-	 * and falls only once `maxDelay` is a full step below. Every member's delay follows each move of
-	 * the group's playhead, so asking for it exactly would send every member's subscription an update
-	 * for any member's change. Never below `maxDelay`, so upstream drops nothing still playable; its
-	 * cost is that a missing group may be waited for up to one step longer.
+	 * with a group a coarse bound over it: the next of geometric steps from 100 ms, each half again
+	 * the last, which it rises to at once and leaves downward only once `maxDelay` is back under the
+	 * step below the one under it. So it sits between `maxDelay` and 2.25 times it, and at least
+	 * 100 ms. Every member's delay follows each move of the group's playhead, so asking for it
+	 * exactly would send every member's subscription an update for any member's change. Never below
+	 * `maxDelay`, so upstream drops nothing still playable; its cost is that a missing video group
+	 * may be waited for as long as the bound rather than the delay.
 	 *
 	 * @internal Read by the decoders' subscriptions.
 	 */
@@ -804,11 +806,7 @@ export class Sync {
 		const step = this.#step;
 		// Rise at once past the current step; fall only once a whole step below the one under it.
 		if (step === undefined || ms > budgetStep(step) || ms <= budgetStep(step - 2)) this.#step = budgetLevel(ms);
-		out.budget.set(
-			Duration.millis(budgetStep(this.#step ?? 0))
-				.min(DELAY_MAX)
-				.max(max),
-		);
+		out.budget.set(Duration.millis(budgetStep(this.#step ?? 0)).max(max));
 	}
 
 	// The deepest track's target. See doc/concept/audio-jitter.md for how a target is measured.

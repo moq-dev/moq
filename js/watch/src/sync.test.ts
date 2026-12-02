@@ -1375,6 +1375,29 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, group, alone]) sync.close();
 	});
 
+	it("keeps the upstream bound coarse past 10s, under a cap that allows it", async () => {
+		const group = new Sync({ cap: Duration.secs(30) });
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// B's path takes 12s more: A holds about 12s.
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(17000));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(12020));
+		let updates = 0;
+		const dispose = a.sync.out.budget.subscribe(() => updates++);
+		for (let i = 1; i <= 5; i++) {
+			b.video.received(Duration.millis(1000 + 40 * i), at(17000 + 40 * i - 2 * i));
+			await flush();
+		}
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(12010));
+		expect(updates).toBe(0);
+		expect(a.sync.out.budget.peek().ge(a.sync.out.maxDelay.peek())).toBe(true);
+		dispose();
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();
@@ -1742,8 +1765,14 @@ describe("group", () => {
 	});
 
 	// Arrivals at a steady path delay from `from` for `ms`, every 40ms: a whole window, so the member settles.
-	const steady = (track: { received(timestamp: Duration, arrival: ReturnType<typeof at>): boolean }, ref: number, from: number, ms: number) => {
-		for (let arrival = from; arrival <= from + ms; arrival += 40) track.received(Duration.millis(arrival - ref), at(arrival));
+	const steady = (
+		track: { received(timestamp: Duration, arrival: ReturnType<typeof at>): boolean },
+		ref: number,
+		from: number,
+		ms: number,
+	) => {
+		for (let arrival = from; arrival <= from + ms; arrival += 40)
+			track.received(Duration.millis(arrival - ref), at(arrival));
 	};
 
 	it("lets a newcomer place the playhead only once its arrivals settle, so its backlog moves no one", async () => {
