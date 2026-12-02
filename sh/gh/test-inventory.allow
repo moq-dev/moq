@@ -29,6 +29,7 @@ ignore moq-video::decode::decoder::tests::mediafoundation_resized_texture_reenco
 ignore moq-video::encode::encoder::tests::mediafoundation_camera_texture /quest/m5/video-hardware.md
 ignore moq-video::encode::encoder::tests::mediafoundation_cpu_rgba /quest/m5/video-hardware.md
 ignore moq-video::encode::encoder::tests::wgc_nv12_encodes_with_matching_color_on_gpu_and_software /quest/m5/video-hardware.md
+ignore moq-video::frame::d3d11::tests::a_resize_along_one_axis_keeps_the_picture /quest/m5/video-hardware.md
 ignore moq-video::frame::d3d11::tests::wgc_conversion_crops_odd_edges_and_preserves_color /quest/m5/video-hardware.md
 ignore moq-video::frame::d3d11::tests::wgc_conversion_workload /quest/m5/video-hardware.md
 ignore moq-video::frame::tests::d3d11_resize_defaults_to_the_gpu /quest/m5/video-hardware.md
