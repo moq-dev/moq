@@ -162,6 +162,16 @@ const VECTORS: &[Vector] = &[
 		backends: HE,
 		description: None,
 	},
+	// The same packets with SBR and PS signaled backward-compatibly, after the mono LC core.
+	Vector {
+		name: "aac-he-v2-compatible",
+		container: Container::Cmaf(include_bytes!("test_data/aac-he-v2.mp4")),
+		reference: include_bytes!("test_data/aac-he-v2.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE,
+		description: Some(&[0x13, 0x08, 0x56, 0xE5, 0x9D, 0x48, 0x80]),
+	},
 	Vector {
 		name: "aac-he-v2-adts",
 		container: Container::Ts(include_bytes!("test_data/aac-he-v2.ts")),

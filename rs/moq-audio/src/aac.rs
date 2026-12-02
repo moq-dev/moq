@@ -118,26 +118,48 @@ pub(crate) fn config(
 	Ok((description, parsed))
 }
 
-/// The AAC-LC core's AudioSpecificConfig, for a `description` that leads with
-/// SBR or PS (explicit hierarchical signaling); `None` for any other.
+/// The two-byte AudioSpecificConfig of a `description`'s AAC-LC core, with any
+/// SBR or PS signaling dropped, explicit (leading object type 5 or 29) or
+/// backward-compatible (a sync extension after the core).
 ///
 /// SBR and PS data rides in band either way, so a decoder that finds it there
-/// needs only the core. `None` too for a core rate past the frequency table,
-/// which two bytes can't carry.
+/// needs only the core. `None` for any other core object type, a core rate past
+/// the frequency table, which two bytes can't carry, or a program config element
+/// in place of a channel configuration.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn core(description: &[u8]) -> Option<[u8; 2]> {
-	let bits = u16::from_be_bytes([*description.first()?, *description.get(1)?]);
-	if !matches!(bits >> 11, 5 | 29) {
+	// Every field read sits within the first eight bytes.
+	let mut word = [0u8; 8];
+	let len = description.len().min(word.len());
+	word[..len].copy_from_slice(&description[..len]);
+	let word = u64::from_be_bytes(word);
+	let available = len as u32 * 8;
+	let field =
+		|at: u32, width: u32| (at + width <= available).then(|| (word >> (64 - at - width)) & ((1 << width) - 1));
+
+	let leading = field(0, 5)?;
+	let index = field(5, 4)?;
+	let channels = field(9, 4)?;
+	if index == 0xF || channels == 0 {
 		return None;
 	}
-	// The core's samplingFrequencyIndex and channelConfiguration follow the object
-	// type; the extension's rate and the core's object type come after them.
-	let index = (bits >> 7) & 0xF;
-	let channels = (bits >> 3) & 0xF;
-	if index == 0xF {
-		return None;
+	match leading {
+		// The extension's rate, then the core's object type.
+		5 | 29 => {
+			let at = match field(13, 4)? {
+				0xF => 41,
+				_ => 17,
+			};
+			if field(at, 5)? != u64::from(PROFILE_LC) {
+				return None;
+			}
+		}
+		// Already the core, up to its frameLengthFlag, unless dependsOnCoreCoder
+		// says a core delay follows.
+		2 if field(14, 1)? == 0 => return Some([description[0], description[1]]),
+		_ => return None,
 	}
-	Some((u16::from(PROFILE_LC) << 11 | index << 7 | channels << 3).to_be_bytes())
+	Some(((u64::from(PROFILE_LC) << 11 | index << 7 | channels << 3) as u16).to_be_bytes())
 }
 
 /// Whether the packets carry ADTS headers: legacy and LOC packets without a
@@ -271,13 +293,21 @@ mod tests {
 	}
 
 	#[test]
-	fn core_strips_explicit_sbr_and_ps() {
+	fn core_strips_sbr_and_ps() {
 		// HE-AAC v1, 24 kHz stereo core extended to 48 kHz: AAC-LC at 24 kHz stereo.
 		assert_eq!(core(&[0x2B, 0x11, 0x88, 0x00]), Some([0x13, 0x10]));
 		// HE-AAC v2, the same rates over a mono core.
 		assert_eq!(core(&[0xEB, 0x09, 0x88]), Some([0x13, 0x08]));
-		// Already LC, backward-compatible SBR included: nothing to strip.
-		assert_eq!(core(&[0x12, 0x10, 0x56, 0xE5, 0x98]), None);
+		// Backward-compatible SBR after a 22.05 kHz stereo core.
+		assert_eq!(core(&[0x12, 0x10, 0x56, 0xE5, 0x98]), Some([0x12, 0x10]));
+		// Backward-compatible SBR and PS after a 24 kHz mono core.
+		assert_eq!(core(&[0x13, 0x08, 0x56, 0xE5, 0x9D, 0x48, 0x80]), Some([0x13, 0x08]));
+		// An explicit extension over a core that isn't LC (AAC Main).
+		assert_eq!(core(&[0x2B, 0x11, 0x84, 0x00]), None);
+		// A program config element in place of a channel configuration.
+		assert_eq!(core(&[0x13, 0x00, 0x00, 0x00]), None);
+		// A core that depends on a core coder.
+		assert_eq!(core(&[0x13, 0x12]), None);
 		// An explicit 24-bit core rate doesn't fit the two-byte form.
 		assert_eq!(core(&[0x2F, 0x80, 0x00, 0x00, 0x00, 0x00]), None);
 		assert_eq!(core(&[0x2B]), None);

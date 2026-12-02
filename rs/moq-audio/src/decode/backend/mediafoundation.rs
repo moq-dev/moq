@@ -137,7 +137,7 @@ impl MediaFoundation {
 			))
 		})?;
 		let buffer = unsafe { MFCreateMemoryBuffer(len) }.map_err(|err| mf("MFCreateMemoryBuffer", err))?;
-		Locked::new(&buffer)?.data_mut(packet.len())?.copy_from_slice(packet);
+		Locked::new(&buffer)?.write(packet)?;
 		let sample = unsafe { MFCreateSample() }.map_err(|err| mf("MFCreateSample", err))?;
 		unsafe {
 			buffer
@@ -184,15 +184,17 @@ impl MediaFoundation {
 		let sample = ManuallyDrop::into_inner(unsafe { std::ptr::read(&data[0].pSample) });
 		let _events = ManuallyDrop::into_inner(unsafe { std::ptr::read(&data[0].pEvents) });
 
+		// Output failures are fatal: the MFT keeps whatever input it accepted, so no
+		// later output could be matched to its packet.
 		match result {
 			Ok(()) => {}
 			Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
 			// The rate and layout are fixed at open, and a consumer has already
 			// sized its output for them.
 			Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-				return Err(Error::Decode("the stream changed its rate or layout mid-track".into()));
+				return Err(Error::Codec("the stream changed its rate or layout mid-track".into()));
 			}
-			Err(err) => return Err(Error::Decode(format!("Media Foundation ProcessOutput: {err}"))),
+			Err(err) => return Err(mf("ProcessOutput", err)),
 		}
 
 		if let Some(sample) = sample {
@@ -319,9 +321,10 @@ impl Input {
 			AudioCodec::AAC(codec) => {
 				let (description, config) = aac::config(catalog, codec.profile)?;
 				// The decoder refuses a config that leads with PS, but finds SBR and PS in
-				// band from the LC core's, as it does for every ADTS stream. Its input
-				// type then describes the core: the rate and layout it decodes to are
-				// the output type's.
+				// band from the LC core's, as it does for every ADTS stream. It gets the
+				// core alone however the extension is signaled, so its input type always
+				// agrees with the config: the rate and layout it decodes to are the
+				// output type's.
 				let (description, input) = match aac::core(&description) {
 					Some(core) => {
 						let parsed = moq_mux::codec::aac::Config::parse(&mut core.as_slice())
@@ -597,19 +600,23 @@ impl<'a> Locked<'a> {
 		unsafe { std::slice::from_raw_parts(self.data, self.current.min(self.max)) }
 	}
 
-	fn data_mut(&mut self, len: usize) -> Result<&mut [u8], Error> {
-		if len > self.max {
+	/// Copy `bytes` to the start of the mapped buffer, whose spare capacity may be
+	/// uninitialized, so it is never viewed as a slice.
+	fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+		if bytes.len() > self.max {
 			return Err(Error::Codec(format!(
-				"Media Foundation buffer holds {} bytes, not {len}",
-				self.max
+				"Media Foundation buffer holds {} bytes, not {}",
+				self.max,
+				bytes.len()
 			)));
 		}
-		if len == 0 {
-			return Ok(&mut []);
+		if bytes.is_empty() {
+			return Ok(());
 		}
-		// SAFETY: as `data`, `len` is within the mapped bytes, and `&mut self`
-		// excludes any other view of them.
-		Ok(unsafe { std::slice::from_raw_parts_mut(self.data, len) })
+		// SAFETY: the lock maps `max` writable bytes at `data`, `bytes` fits in them,
+		// and `&mut self` excludes any other view of them.
+		unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data, bytes.len()) };
+		Ok(())
 	}
 }
 

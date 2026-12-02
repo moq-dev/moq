@@ -212,7 +212,9 @@ pub struct Consumer {
 	/// each with when it arrived, and how many of them are gaps or ends.
 	pending: VecDeque<(Encoded, kio::clock::Instant)>,
 	breaks: usize,
-	/// When the latest packet decoded arrived.
+	/// When the latest packet taken off the gate arrived.
+	popped: Option<kio::clock::Instant>,
+	/// When the packet behind the latest placed output arrived.
 	arrived: Option<kio::clock::Instant>,
 	/// The track ended, or failed with this error, behind whatever is pending.
 	ended: Option<Option<Error>>,
@@ -229,6 +231,13 @@ pub struct Consumer {
 	steps: VecDeque<Step>,
 }
 
+/// What [`Consumer::next`] hands [`Consumer::read`].
+enum Next {
+	Read(Encoded),
+	/// Flush the decoder: nothing has arrived to follow the output it holds ahead of a break.
+	Flush,
+}
+
 /// A packet the decoder was handed and has not readied output for.
 #[derive(Clone)]
 struct Held {
@@ -240,6 +249,8 @@ struct Held {
 	/// Whether it was checked against the timeline yet, which waits for every
 	/// earlier packet's output.
 	begun: bool,
+	/// When it arrived, or for a concealed loss the packet that exposed it.
+	arrived: Option<kio::clock::Instant>,
 }
 
 /// What the decoder's output still has to be placed against, in stream order.
@@ -380,6 +391,7 @@ impl Consumer {
 			origin: now(),
 			pending: VecDeque::new(),
 			breaks: 0,
+			popped: None,
 			arrived: None,
 			ended: None,
 			gate: None,
@@ -502,7 +514,15 @@ impl Consumer {
 			}
 
 			match self.next().await? {
-				Some(Encoded::Frame { group, frame, .. }) => {
+				Some(Next::Flush) => {
+					// Nothing follows the held output yet, and the break behind it is due now.
+					self.decoder.flush()?;
+					self.advance()?;
+					if !self.steps.is_empty() {
+						return Err(self.contract());
+					}
+				}
+				Some(Next::Read(Encoded::Frame { group, frame, .. })) => {
 					let first = !std::mem::replace(&mut self.started, true);
 					// A group with nothing below it, which its publisher declares by skipping
 					// every start before it, is the track's first, and a group delivers from its
@@ -517,17 +537,18 @@ impl Consumer {
 							group: Some(group),
 							track_start,
 							begun: false,
+							arrived: self.popped,
 						},
 					)?;
 				}
-				Some(Encoded::Gap {
+				Some(Next::Read(Encoded::Gap {
 					timestamp, duration, ..
-				}) => {
+				})) => {
 					self.started = true;
 					self.steps.push_back(Step::Gap { timestamp, duration });
 					self.advance()?;
 				}
-				Some(Encoded::End { group, end, .. }) => {
+				Some(Next::Read(Encoded::End { group, end, .. })) => {
 					self.steps.push_back(Step::End { group, end });
 					self.advance()?;
 				}
@@ -741,6 +762,7 @@ impl Consumer {
 				group: None,
 				track_start: false,
 				begun: true,
+				arrived: self.popped,
 			};
 			self.steps.push_back(Step::Packet(held));
 			if let Err(err) = self.decoder.decode(&[]) {
@@ -757,6 +779,7 @@ impl Consumer {
 	/// Place one packet's decoded output, `trimmed` frames of codec delay already
 	/// cut off its front, and queue the frames it makes.
 	fn place(&mut self, decoded: super::Decoded, trimmed: usize, packet: &Held) -> Result<(), Error> {
+		self.arrived = packet.arrived.or(self.arrived);
 		let timestamp = packet.timestamp;
 		let rate = self.decoder.sample_rate();
 		let epoch = *self.epoch.get_or_insert(timestamp);
@@ -881,8 +904,9 @@ impl Consumer {
 	}
 
 	/// The next packet or boundary the gate admits, reading and observing every packet
-	/// that arrives meanwhile, or `None` once the track ends.
-	async fn next(&mut self) -> Result<Option<Encoded>, Error> {
+	/// that arrives meanwhile, or `None` once the track ends. [`Next::Flush`] instead
+	/// when nothing has arrived to follow output the decoder holds ahead of a break.
+	async fn next(&mut self) -> Result<Option<Next>, Error> {
 		loop {
 			// The subscription states the playout delay as its min, where a join starts; the
 			// container gives a missing group up by the max delay alone. Checked before every poll,
@@ -897,17 +921,24 @@ impl Consumer {
 			let deadline = match self.pending.front() {
 				Some((Encoded::Frame { frame, .. }, arrived)) => {
 					match self.admit(Duration::try_from(frame.timestamp)?, *arrived) {
-						None => return Ok(self.pop()),
+						None => return Ok(self.pop().map(Next::Read)),
 						due => due,
 					}
 				}
-				Some(_) => return Ok(self.pop()),
+				Some(_) => return Ok(self.pop().map(Next::Read)),
 				None => match self.ended.as_mut() {
 					Some(failed) => return failed.take().map_or(Ok(None), Err),
 					None => None,
 				},
 			};
 
+			// A pipelining decoder holds the last packet before a declared end or a loss
+			// until the next packet, which a paused publisher may not send for minutes.
+			// Once nothing more is ready, the held output and the break go out now.
+			let flush = self.pending.is_empty()
+				&& self.ended.is_none()
+				&& !self.steps.is_empty()
+				&& (self.declared.is_some() || self.steps.iter().any(|step| !matches!(step, Step::Packet(_))));
 			let gate = self.gate.as_ref().filter(|gate| !gate.is_closed());
 			let mut sleep = std::pin::pin!(deadline.map(kio::clock::sleep_until));
 			let track = &mut self.track;
@@ -915,6 +946,9 @@ impl Consumer {
 			let read = kio::wait(|waiter| {
 				if !ended && let Poll::Ready(read) = track.poll_read(waiter) {
 					return Poll::Ready(Some(read));
+				}
+				if flush {
+					return Poll::Ready(None);
 				}
 				if let Some(gate) = gate
 					&& gate
@@ -982,6 +1016,7 @@ impl Consumer {
 				}
 				Some(Ok(None)) => self.ended = Some(None),
 				Some(Err(err)) => self.ended = Some(Some(err.into())),
+				None if flush => return Ok(Some(Next::Flush)),
 				None => {}
 			}
 			if self.ended.is_some() {
@@ -994,7 +1029,7 @@ impl Consumer {
 	fn pop(&mut self) -> Option<Encoded> {
 		let (read, arrived) = self.pending.pop_front()?;
 		match read {
-			Encoded::Frame { .. } => self.arrived = Some(arrived),
+			Encoded::Frame { .. } => self.popped = Some(arrived),
 			_ => self.breaks -= 1,
 		}
 		Some(read)
@@ -2240,6 +2275,60 @@ mod tests {
 			.collect();
 		holding_matches(|| pcm_gaps(44_100, 48_000, 882, &stamps)).await;
 		holding_matches(|| pcm_gaps(48_000, 48_000, 960, &stamps)).await;
+	}
+
+	/// A codec that holds output (Media Foundation) hands over a paused publisher's last
+	/// packet and its end at once, not once the publisher resumes.
+	#[tokio::test(start_paused = true)]
+	async fn held_output_flushes_at_a_declared_end() {
+		super::super::backend::lag::set(Some(true));
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(10)),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
+		for index in 0..2 {
+			producer
+				.write(moq_mux::container::Frame {
+					timestamp: Timestamp::from_micros(index * 20_000).unwrap(),
+					decode: None,
+					duration: None,
+					payload: vec![0u8; 960 * size_of::<f32>()].into(),
+					keyframe: true,
+				})
+				.unwrap();
+		}
+		// The publisher pauses and sends nothing more, leaving the track open.
+		producer.discontinuity().unwrap();
+
+		let mut stamps = Vec::new();
+		loop {
+			let read = kio::clock::timeout(Duration::from_secs(60), consumer.read())
+				.await
+				.unwrap_or_else(|_| panic!("held output stalled after {stamps:?}"))
+				.unwrap()
+				.unwrap();
+			match read {
+				Read::Frame(frame) => stamps.push(frame.timestamp.as_micros().unwrap()),
+				Read::End { .. } => break,
+				read => panic!("unexpected {read:?}"),
+			}
+		}
+		super::super::backend::lag::set(None);
+		assert_eq!(stamps, [0, 20_000]);
 	}
 
 	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.
