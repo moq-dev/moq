@@ -125,6 +125,18 @@ export type SyncOutput = {
 	maxDelay: Getter<Duration>;
 
 	/**
+	 * The max delay the media subscriptions ask upstream for: exactly `maxDelay` alone, and in step
+	 * with a group a coarse bound over it, which rises at once to the next of a few geometric steps
+	 * and falls only once `maxDelay` is a full step below. Every member's delay follows each move of
+	 * the group's playhead, so asking for it exactly would send every member's subscription an update
+	 * for any member's change. Never below `maxDelay`, so upstream drops nothing still playable; its
+	 * cost is that a missing group may be waited for up to one step longer.
+	 *
+	 * @internal Read by the decoders' subscriptions.
+	 */
+	budget: Getter<Duration>;
+
+	/**
 	 * Whether this is linked to a shared {@link SyncInput.sync} yet plays alone: it has no `clock`, the group
 	 * refused it, or the group's timeline sits outside the delay it can hold within the cap. It
 	 * rejoins on its own once it fits again. False when not grouped.
@@ -189,6 +201,7 @@ export class Clock {
 		timestamp: new Signal<Duration | undefined>(undefined),
 		buffered: new Signal<boolean>(false),
 		maxDelay: new Signal<Duration>(Duration.ZERO),
+		budget: new Signal<Duration>(Duration.ZERO),
 		outOfSync: new Signal<boolean>(false),
 		error: new Signal<Error | undefined>(undefined),
 	};
@@ -466,10 +479,14 @@ export class Clock {
 				resolve();
 			};
 			if (ms !== undefined) void sleep(Duration.millis(ms), { signal: timer.signal }).then(wake, () => {});
+			// In step with a group, the frame is due at the lock alone: the delay and reference that move
+			// with every move of the group's playhead don't change when it is, so they don't wake it. A
+			// reference cleared is a new timeline, which the epoch wakes it for.
+			const paced =
+				this.lock.peek() === undefined ? [this.out.delay.changed(wake), this.out.reference.changed(wake)] : [];
 			const disposes = [
+				...paced,
 				this.in.delay.changed(wake),
-				this.out.delay.changed(wake),
-				this.out.reference.changed(wake),
 				this.lock.changed(wake),
 				this.epoch.changed(wake),
 				this.closed.changed(wake),
@@ -596,6 +613,18 @@ function playhead(spans: { lo: number; hi: number; joined: boolean }[]): number 
 	return best?.at;
 }
 
+// The steps a group member's `budget` moves in: 100 ms, then each half again, so a swing of seconds
+// crosses only a few of them.
+const BUDGET_BASE = 100;
+const BUDGET_RATIO = 1.5;
+const budgetStep = (level: number): number => Math.ceil(BUDGET_BASE * BUDGET_RATIO ** Math.max(0, level));
+// The lowest step at or above `ms`.
+const budgetLevel = (ms: number): number => {
+	let level = 0;
+	while (budgetStep(level) < ms) level++;
+	return level;
+};
+
 /** The playback clock: decides when each frame plays so audio and video stay together at the configured delay. */
 export class Sync {
 	/** The wired inputs, read-only. */
@@ -651,6 +680,7 @@ export class Sync {
 		this.#signals.run(this.#runPlayhead.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
 		this.#signals.run(this.#runMaxDelay.bind(this));
+		this.#signals.run(this.#runBudget.bind(this));
 		this.#signals.run(this.#runStartup.bind(this));
 		this.#signals.run(this.#runGrouped.bind(this));
 	}
@@ -726,6 +756,29 @@ export class Sync {
 
 		out.buffered.set(!lookahead.isZero());
 		out.maxDelay.set(delay.add(lookahead));
+	}
+
+	// The step `budget` sits at while in step with a group, kept between runs for its hysteresis.
+	#step: number | undefined;
+
+	// Derive `budget` from `maxDelay`: exact alone, in coarse steps while a group's playhead holds it.
+	#runBudget(effect: Effect): void {
+		const out = this.#clock.out;
+		const max = effect.get(out.maxDelay);
+		if (effect.get(this.#clock.lock) === undefined) {
+			this.#step = undefined;
+			out.budget.set(max);
+			return;
+		}
+		const ms = max.asMillis();
+		const step = this.#step;
+		// Rise at once past the current step; fall only once a whole step below the one under it.
+		if (step === undefined || ms > budgetStep(step) || ms <= budgetStep(step - 2)) this.#step = budgetLevel(ms);
+		out.budget.set(
+			Duration.millis(budgetStep(this.#step ?? 0))
+				.min(DELAY_MAX)
+				.max(max),
+		);
 	}
 
 	// The deepest track's target. See doc/concept/audio-jitter.md for how a target is measured.

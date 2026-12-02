@@ -614,6 +614,8 @@ class Rendition {
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
 	// Its subscription and its consumer take the same delay.
 	#delay: Getter<Container.Delay>;
+	// What the subscription asks upstream: the delay, under the sync's coarse budget.
+	#wire: Getter<Container.Delay>;
 	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
@@ -672,6 +674,7 @@ class Rendition {
 		this.tally = props.tally;
 		this.key = props.key;
 		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#wire = new Derived([this.sync.out.delay, this.sync.out.budget], (min, max) => ({ min, max }));
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
@@ -724,7 +727,7 @@ class Rendition {
 			broadcast: this.broadcast,
 			track: this.name,
 			priority: this.#priority,
-			delay: this.#delay,
+			delay: this.#wire,
 		});
 		if (!sub) return;
 

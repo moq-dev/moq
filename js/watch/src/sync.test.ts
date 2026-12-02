@@ -1332,6 +1332,47 @@ describe("group", () => {
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
+	it("asks upstream for a bound that moves in coarse steps, not with every move of the playhead", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5300));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		const bound = a.sync.out.budget.peek();
+		// Never below what A holds: upstream drops nothing A can still play.
+		expect(bound.ge(a.sync.out.maxDelay.peek())).toBe(true);
+
+		// B, which places the playhead, catches up a few ms at a time: A's delay follows each step, the
+		// bound it asks upstream doesn't.
+		let updates = 0;
+		const dispose = a.sync.out.budget.subscribe(() => updates++);
+		for (let i = 1; i <= 10; i++) {
+			b.video.received(Duration.millis(1000 + 40 * i), at(5300 + 40 * i - 3 * i));
+			await flush();
+		}
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(290));
+		expect(updates).toBe(0);
+
+		// A rise past the bound raises it at once.
+		b.video.reset();
+		b.video.received(Duration.millis(2000), at(7300));
+		await flush();
+		expect(a.sync.out.budget.peek().ge(a.sync.out.maxDelay.peek())).toBe(true);
+		expect(updates).toBe(1);
+		dispose();
+
+		// Alone, the bound is exactly the max delay, as before groups.
+		const alone = new Sync();
+		alone.track({ target: new Signal<Duration | undefined>(Duration.millis(37)) });
+		await flush();
+		expect(alone.out.budget.peek()).toEqual(alone.out.maxDelay.peek());
+
+		for (const sync of [a.sync, b.sync, group, alone]) sync.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();

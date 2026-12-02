@@ -389,16 +389,20 @@ export class Decoder {
 		const held = ring ? ring.held(delay) : delay;
 		this.#delay.set({ min: delay, max });
 		this.#subscribeMinDelay.set(delay.add(warmup));
-		this.#subscribeMaxDelay.set(max.add(warmup));
+		// Upstream gets the sync's coarse budget in place of the max delay, with the same reach past it.
+		const lookahead = budget.maxDelay.saturatingSub(delay);
+		const wire = maxDelay({ delay: budget.wire.saturatingSub(lookahead), maxDelay: budget.wire });
+		this.#subscribeMaxDelay.set(wire.add(warmup));
 		this.#readMaxDelay.set(holeWait(held, bound(budget)).add(warmup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
-	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration } {
+	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration; wire: Duration } {
 		return {
 			delay: effect.get(this.sync.out.delay),
 			maxDelay: effect.get(this.sync.out.maxDelay),
 			stretch: effect.get(this.sync.in.stretch),
+			wire: effect.get(this.sync.out.budget),
 		};
 	}
 

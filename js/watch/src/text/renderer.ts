@@ -321,7 +321,7 @@ export class Renderer {
 				broadcast: active,
 				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
-				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
+				delay: new Derived([this.sync.out.delay, this.sync.out.budget], (min, max) => ({ min, max })),
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
