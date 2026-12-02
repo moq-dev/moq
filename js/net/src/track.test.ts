@@ -7057,9 +7057,9 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 			} else if (op >= 6) {
 				pick.subscriber.close();
 				held.splice(held.indexOf(pick), 1);
+				// The close signal removes this subscriber from both aggregates.
+				await pick.subscriber.closed;
 			}
-			// A close leaves the aggregates once its signal fires.
-			await yieldNow();
 			for (const { subscriber, keys } of held)
 				expect(subscriber.subscription.peek()?.ranges).toEqual([...keys.values()]);
 			const all = held.map(({ subscriber }) => subscriber.subscription.peek());
