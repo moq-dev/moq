@@ -36,17 +36,29 @@ globalThis.HTMLElement = class {
 	querySelector() {
 		return null;
 	}
+	querySelectorAll() {
+		return [];
+	}
 	getBoundingClientRect() {
 		return { width: 0, height: 0 };
 	}
 	get ownerDocument() {
 		return document;
 	}
-	// A shadow root holds what is appended to it and the sheets it adopts.
+	// A shadow root holds what is appended to it and the sheets it adopts; listeners are recorded.
 	shadowRoot: { children: unknown[]; adoptedStyleSheets: unknown[] } | null = null;
+	listeners = new Map<string, (event: unknown) => void>();
+	addEventListener(type: string, listener: (event: unknown) => void) {
+		this.listeners.set(type, listener);
+	}
 	attachShadow() {
 		const children: unknown[] = [];
-		this.shadowRoot = { children, adoptedStyleSheets: [], append: (node: unknown) => children.push(node) } as never;
+		this.shadowRoot = {
+			children,
+			adoptedStyleSheets: [],
+			append: (node: unknown) => children.push(node),
+			addEventListener: () => {},
+		} as never;
 		return this.shadowRoot;
 	}
 	// The document, unless a test puts the element in a shadow root.
@@ -278,6 +290,39 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		expect(watch.getAttribute("out-of-sync")).toBeNull();
 	} finally {
 		globalThis.reportError = report;
+		watch.signals.close();
+		group.sync.close();
+	}
+});
+
+test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders after it connected", async () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		sync: { close(): void };
+		listeners: Map<string, (event: unknown) => void>;
+	};
+	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
+		parentElement: unknown;
+		assignedSlot?: unknown;
+		sync: { in: { sync: { peek(): unknown } } };
+		connectedCallback(): void;
+		signals: { close(): void };
+	};
+	const group = new MoqSync();
+	const watch = new MoqWatch();
+	try {
+		// Its component hasn't rendered yet: no slot, no group above it.
+		watch.parentElement = { parentElement: null, getRootNode: () => document };
+		watch.connectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+
+		// The component renders `<moq-sync><slot>`: the slot's assignment changes, and the group hears it.
+		watch.assignedSlot = { parentElement: group, getRootNode: () => document };
+		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [watch] } });
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+	} finally {
 		watch.signals.close();
 		group.sync.close();
 	}

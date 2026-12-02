@@ -474,6 +474,15 @@ export default class MoqWatch extends HTMLElement {
 		}
 	}
 
+	/**
+	 * Look for the enclosing `<moq-sync>` again, as when a component renders the slot this element is
+	 * assigned to only after it connected.
+	 * @internal
+	 */
+	relink(): void {
+		if (this.#connected) this.#shared.set(enclosingSync(this)?.sync);
+	}
+
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
 		// Stop everything but don't actually cleanup just in case we get added back to the DOM.
@@ -855,6 +864,19 @@ export class MoqSync extends HTMLElement {
 		// page sets on `<moq-sync>` beats, whatever its specificity or cascade layer.
 		const shadow = this.attachShadow({ mode: "open" });
 		shadow.append(document.createElement("slot"));
+		// A slot whose assignment changes inside this group, its own or a component's rendered within
+		// it, as a component rendering after its children connected: the `<moq-watch>` it now holds
+		// look for their group again.
+		const relink = (event: Event) => {
+			const slot = event.target as HTMLSlotElement | null;
+			for (const element of slot?.assignedElements?.({ flatten: true }) ?? []) {
+				for (const watch of [element, ...element.querySelectorAll("moq-watch")]) {
+					if (watch instanceof MoqWatch) watch.relink();
+				}
+			}
+		};
+		this.addEventListener("slotchange", relink);
+		shadow.addEventListener("slotchange", relink);
 		const view = this.ownerDocument.defaultView as (Window & typeof globalThis) | null;
 		if (!view) return;
 		let sheet = syncStyles.get(this.ownerDocument);
