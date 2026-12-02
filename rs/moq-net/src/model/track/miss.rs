@@ -2616,6 +2616,7 @@ mod tests {
 		let coverage = |cap: u64| Some((Cover::new(std::iter::once(0..=cap - 1)), Some(cap)));
 		let drift = |cap: u64| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: coverage(cap),
@@ -2671,6 +2672,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = |groups: ops::RangeInclusive<u64>| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((Cover::new(std::iter::once(groups)), Some(5))),
@@ -2726,6 +2728,7 @@ mod tests {
 		let groups = Cover::new(std::iter::once(0..=4));
 		let drift = |budget: Budget| Drift {
 			budget,
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((groups.clone(), Some(5))),
@@ -2791,6 +2794,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -2935,6 +2939,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3018,6 +3023,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3136,6 +3142,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3248,6 +3255,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3462,6 +3470,7 @@ mod tests {
 				let state = track.state.read();
 				let drift = Drift {
 					budget: budget.clone(),
+					naming: None,
 					bound: None,
 					edge: state.drift_edge(&servable),
 					coverage: None,
@@ -3579,6 +3588,7 @@ mod tests {
 					let state = track.state.read();
 					let drift = Drift {
 						budget: Budget::uniform(budget),
+						naming: None,
 						bound: None,
 						edge: state.drift_edge(&Servable::ALL),
 						coverage: None,
