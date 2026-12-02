@@ -160,7 +160,10 @@ pub struct Stats {
 	/// read's age and narrowed by the later's. The session's own counters, such as
 	/// [`Self::datagrams_unrouted`], are read live. A transport that reads its byte counts lazily,
 	/// such as qmux (at most every 250 ms, and only once they moved), can hold those counts
-	/// older than this age says.
+	/// older than this age says, so a rate over such counts can be off by about that much of
+	/// the span. The age is measured on the ambient clock ([`crate::time::Instant::now`]), while
+	/// the driver stamps samples on the runtime's clock: a runtime whose clock is not the ambient
+	/// one, such as a test driving time from zero, reports an age that is not meaningful.
 	pub age: Option<Duration>,
 
 	/// Total datagrams received for a subscription with no datagram track: one this session
@@ -874,10 +877,15 @@ impl Supervisor {
 		// Nothing samples once this returns, but `stats()` keeps serving
 		// this cell, so leave it holding the session's final counters
 		// rather than whichever sample the last demand happened to catch.
+		//
+		// Read the transport before taking the lock: its `metrics()` is arbitrary code, and
+		// one that reads `Session::stats()` would deadlock on this cell.
+		let sample = snapshot(&self.session);
+		let sampled = self.runtime.now();
 		{
 			let mut stats = self.stats.lock();
-			stats.sample = snapshot(&self.session);
-			stats.sampled = self.runtime.now();
+			stats.sample = sample;
+			stats.sampled = sampled;
 		}
 		self.wire.take();
 		let drain = match std::mem::replace(&mut self.drain, Drain::Idle) {

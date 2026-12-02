@@ -9,7 +9,7 @@ use crate::support;
 use std::{
 	sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -144,6 +144,39 @@ async fn stats_report_the_age_of_their_sample() {
 		assert!(
 			second >= first + Duration::from_secs(2),
 			"{version}: a sample nobody refreshed ages with the clock: {first:?} then {second:?}"
+		);
+	}
+}
+
+/// A transport whose metrics read the session's stats must not deadlock the session's end: the
+/// final sample is taken before the stats cell is locked.
+#[kio::test]
+async fn ending_reads_the_transport_outside_the_stats_lock() {
+	for version in VERSIONS {
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.stats = STATS;
+		let pair = connect_mock(options).await;
+		let session = pair.server.clone();
+		let armed = Arc::new(AtomicBool::new(false));
+		let reads = Arc::new(AtomicUsize::new(0));
+		pair.server_transport.on_stats({
+			let (armed, reads) = (armed.clone(), reads.clone());
+			move || {
+				if armed.load(Ordering::Relaxed) {
+					let _ = session.stats();
+					reads.fetch_add(1, Ordering::Relaxed);
+				}
+			}
+		});
+
+		armed.store(true, Ordering::Relaxed);
+		pair.client.abort(moq_net::Error::Cancel);
+		kio::clock::timeout(Duration::from_secs(10), pair.server.closed())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the session's end deadlocked on the stats cell"));
+		assert!(
+			reads.load(Ordering::Relaxed) > 0,
+			"{version}: the end read the transport's metrics"
 		);
 	}
 }
