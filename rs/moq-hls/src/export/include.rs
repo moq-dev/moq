@@ -18,9 +18,20 @@ pub(super) struct Producer {
 	context: Context,
 }
 
+/// Where includes resolve, and which identities they accept.
+pub(crate) struct Sources {
+	/// The origin every include resolves through.
+	pub origin: moq_net::origin::Consumer,
+	/// Refuse an include whose identity its session minted, as a fleet behind one name does.
+	pub named: bool,
+}
+
 #[derive(Clone)]
 struct Context {
 	origin: moq_net::origin::Consumer,
+	/// Refuse a minted include identity before watching its catalog (see
+	/// [`Sources::named`]).
+	named: bool,
 	window: Duration,
 	spawner: driver::Spawner,
 	/// The root catalog's `sync`. An include is part of the root broadcast, so its
@@ -67,11 +78,12 @@ impl Drop for Identity {
 }
 
 impl Producer {
-	pub fn new(origin: moq_net::origin::Consumer, window: Duration, spawner: driver::Spawner) -> Self {
+	pub fn new(sources: Sources, window: Duration, spawner: driver::Spawner) -> Self {
 		Self {
 			state: kio::Producer::default(),
 			context: Context {
-				origin,
+				origin: sources.origin,
+				named: sources.named,
 				window,
 				spawner,
 				root: kio::Producer::default(),
@@ -245,6 +257,13 @@ impl kio::Task for FollowIdentities {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			let next = match ready!(self.identities.poll_next(waiter)) {
+				// Another edge would list a session-minted identity under other URLs.
+				Ok(Some(broadcast))
+					if self.context.named && broadcast.info().identity.as_ref().is_none_or(|id| id.is_minted()) =>
+				{
+					tracing::debug!("include refused: its identity is minted, not named");
+					Current::Offline
+				}
 				Ok(Some(broadcast)) => {
 					let id = broadcast
 						.info()
@@ -312,7 +331,14 @@ mod tests {
 			Include::new(moq_net::path::Relative::new("./child").unwrap()),
 		);
 		let (spawner, _driver) = driver::Spawner::new();
-		let include = Producer::new(origin.consume(), Duration::from_secs(16), spawner);
+		let include = Producer::new(
+			Sources {
+				origin: origin.consume(),
+				named: false,
+			},
+			Duration::from_secs(16),
+			spawner,
+		);
 		include.clear();
 		// A watcher already past its catalog await syncs after the clear.
 		include.sync(&source, &catalog);
@@ -349,7 +375,14 @@ mod tests {
 			Include::new(moq_net::path::Relative::new("./child").unwrap()),
 		);
 		let (spawner, driver) = driver::Spawner::new();
-		let include = Producer::new(origin.consume(), Duration::from_secs(16), spawner);
+		let include = Producer::new(
+			Sources {
+				origin: origin.consume(),
+				named: false,
+			},
+			Duration::from_secs(16),
+			spawner,
+		);
 		include.sync(&source, &catalog);
 		let at = super::super::Include {
 			id: "child".into(),

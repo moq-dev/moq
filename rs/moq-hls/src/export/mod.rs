@@ -35,7 +35,7 @@
 mod archive_tests;
 mod driver;
 mod grid;
-mod include;
+pub(crate) mod include;
 pub mod master;
 mod mpd;
 mod playlist;
@@ -140,6 +140,8 @@ pub struct Broadcaster {
 	include: Option<include::Producer>,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
+	/// Held while this handle or a clone of it lives, for whoever handed it out.
+	_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What the last [`Broadcaster`] clone releases.
@@ -171,11 +173,7 @@ impl Broadcaster {
 	}
 
 	/// [`new`](Self::new), reading includes from `origin` when given.
-	pub(crate) fn start(
-		source: moq_mux::Source,
-		config: Config,
-		origin: Option<moq_net::origin::Consumer>,
-	) -> (Self, Driver) {
+	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
 		let broadcast = source.broadcast();
 		// An identity names the stream on every edge, so each serves it under the same URLs.
 		let token = broadcast
@@ -184,7 +182,7 @@ impl Broadcaster {
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let (spawner, mut driver) = driver::Spawner::new();
-		let include = origin.map(|origin| include::Producer::new(origin, config.window, spawner.clone()));
+		let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
 		let renditions = renditions::Producer::new(config.window, spawner);
 		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
@@ -203,6 +201,7 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
+			_lease: None,
 		};
 		(broadcaster, driver)
 	}
@@ -213,6 +212,13 @@ impl Broadcaster {
 		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
+	}
+
+	/// This handle, holding `lease` until it and every clone of it drop.
+	#[cfg(feature = "server")]
+	pub(crate) fn leased(mut self, lease: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+		self._lease = Some(lease);
+		self
 	}
 
 	/// Return true if this is a clone of the same broadcaster.
@@ -1250,6 +1256,71 @@ mod tests {
 		}
 		// The unchanged audio rendition, the current video one, and at most the one it replaced.
 		assert!(renditions.targets() <= 3, "{} targets", renditions.targets());
+	}
+
+	/// A set the catalog empties takes back what it last listed once it closes, as a publisher
+	/// dropping its tracks before its broadcast does, while one that lists again forgets it.
+	#[tokio::test]
+	async fn an_emptied_set_closes_on_what_it_last_listed() {
+		let origin = produce_origin();
+		let _broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let upstream = empty_upstream(&origin, "live").await;
+		let listed = |renditions: &renditions::Producer| -> Vec<String> {
+			let snapshot = renditions.snapshot();
+			snapshot.iter().map(|rendition| rendition.name.clone()).collect()
+		};
+		let both = catalog_with_both();
+		let mut video = both.clone();
+		video.audio.renditions.clear();
+		let mut audio = both.clone();
+		audio.video.renditions.clear();
+		let none = joined();
+		let set = |catalogs: &[&moq_mux::catalog::hang::Catalog]| {
+			let renditions = renditions::Producer::spawned(Config::default().window);
+			for catalog in catalogs {
+				renditions.sync(&upstream, catalog);
+			}
+			renditions
+		};
+
+		let emptied = set(&[&both]);
+		let mut cursor = emptied.subscribe();
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Added(_))
+			));
+		}
+		emptied.sync(&upstream, &none);
+		assert!(emptied.is_empty());
+		emptied.close();
+		assert_eq!(listed(&emptied), ["video0", "audio0"]);
+		assert!(emptied.get(Kind::Audio, "audio0").is_some());
+		// A recording polled only now still sees both go, and the tail brings none back.
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Removed { .. })
+			));
+		}
+		assert!(matches!(cursor.next().await, Err(crate::Error::IncompleteRecording)));
+
+		// Only the update that emptied the set counts: the audio went while video was listed.
+		let dwindled = set(&[&both, &video, &none]);
+		dwindled.close();
+		assert_eq!(listed(&dwindled), ["video0"]);
+
+		let relisted = set(&[&both, &none, &audio]);
+		relisted.close();
+		assert_eq!(listed(&relisted), ["audio0"]);
+
+		let cleared = set(&[&both, &none]);
+		cleared.clear();
+		cleared.close();
+		assert!(cleared.is_empty());
 	}
 
 	// The whole fetch-on-demand path in process: a broadcast publishes media through the
@@ -2304,6 +2375,58 @@ mod tests {
 			.unwrap()
 			.expect("segment fetched on demand");
 		assert!(bytes() > indexed, "the fetched segment counts");
+
+		drop((media, catalog, broadcast));
+	}
+
+	/// A request for a segment another request is still fetching, under either of its names,
+	/// shares that fetch: a metered source counts them once, while a later request fetches again.
+	#[tokio::test(start_paused = true)]
+	async fn concurrent_requests_share_one_segment_fetch() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let (catalog, media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
+
+		let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+		let consumer = origin.consume().with_stats(
+			registry
+				.tier(moq_net::stats::Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer"))),
+		);
+		let bytes = || -> u64 {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.map(|(_, _, traffic)| traffic.bytes)
+				.sum()
+		};
+		let resolved = consumer.request("live", None).await.expect("the broadcast resolves");
+		let broadcaster = Broadcaster::spawned(moq_mux::Source::new(consumer, resolved), Config::default());
+		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
+		until_listed(&rendition, 2).await;
+		let id = |at| segments::Id {
+			generation: None,
+			tag: rendition.tag().to_string(),
+			at,
+		};
+		let (by_number, by_time) = (id(segments::At::Sequence(1)), id(segments::At::Pts(2_000)));
+
+		let before = bytes();
+		let alone = rendition.segment(&by_number).await.unwrap().expect("segment 1");
+		let once = bytes() - before;
+		assert!(once > 0, "a fetch counts");
+
+		let before = bytes();
+		let pending = rendition.start_segment(&by_number).unwrap().expect("listed");
+		let shared = rendition.segment(&by_time).await.unwrap().expect("segment 1");
+		assert_eq!(shared, alone);
+		assert_eq!(pending.await.unwrap().expect("segment 1"), alone);
+		assert_eq!(bytes() - before, once, "two overlapping requests fetched twice");
 
 		drop((media, catalog, broadcast));
 	}
@@ -4750,6 +4873,11 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		assert!(new.segment(&id(old.tag(), 0)).await.unwrap().is_some());
+		#[cfg(feature = "server")]
+		assert!(
+			new.poll_indexed(&kio::Waiter::noop(), &id(old.tag(), 0)).is_ready(),
+			"a predecessor's listed segment waited for the index"
+		);
 
 		// The predecessor lists the segment it was waiting on, then the replacement its own.
 		records.gop(3);

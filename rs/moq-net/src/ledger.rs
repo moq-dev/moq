@@ -185,6 +185,19 @@ impl Ledger {
 		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
 	}
 
+	/// [`Self::account`] `groups`, of which only the keys from `began` on may mark where the
+	/// feed began ([`Self::lowest`]): those under it are keys under the feed's start that its
+	/// publisher accounted for, which a feed declaring no start must not take for its beginning.
+	pub fn account_under(&mut self, groups: Range<u64>, began: u64, now: Instant) {
+		let lowest = self.lowest;
+		self.account(groups.clone(), now);
+		let began = began.max(groups.start);
+		self.lowest = match began < groups.end {
+			true => Some(lowest.map_or(began, |lowest| lowest.min(began))),
+			false => lowest,
+		};
+	}
+
 	/// Account a live arrival, refreshing a cached incarnation even if its key was
 	/// accounted before. Its gap ages stay unchanged, but readers must revisit a refusal.
 	pub fn arrive(&mut self, key: u64, now: Instant) {

@@ -8,10 +8,10 @@ Existing plaintext commands remain the default; an explicit application credenti
 
 ## Plan
 
-`moq-e2ee` is unpublished (decided 2026-11-16, maintainer) until
-[the finished format](/quest/m3/e2ee-format.md) publishes it, which the
-epic requires, so the published CLI can depend on it by the time this
-starts.
+`moq-e2ee` publishes again with its finished format
+([#10184](https://github.com/moq-dev/moq/pull/10184)), through the trusted
+publisher [its follow-up](/quest/m3/e2ee-format.md) adds, so the published
+CLI can depend on it.
 
 - Hand the [trait-generic CLI paths](/quest/m5/net-wrap/cli.md) an encrypted broadcast for publication and playback. Keep codec, capture, playback, and synchronization logic outside the crypto layer.
 - Accept the credential through a dedicated file descriptor, otherwise-unused stdin, or a permission-checked file (`0600` on Unix), never a command argument or environment variable. Redact errors and tracing, zeroize owned secret bytes, and document shell-safe invocation.
