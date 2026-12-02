@@ -52,7 +52,11 @@ Scope:
      (`SUBSCRIBE_SKIP`) in object version 3 with `2..=CURRENT` decoding rather
      than adding TLV/extension machinery to v2, following strict
      expand-before-contract rollout: ship v3 decoding in an earlier release
-     while writers still emit v2, and flip writers to emit v3 only in a later
+     while writers still emit v2, require every reader serving a shared archive
+     prefix to upgrade to a v3-capable release before enabling v3 writes on
+     that prefix (and document in `doc/setup/upgrade.md` and
+     `rs/moq-archive/MIGRATE.md` to use a fresh prefix for deployments that
+     must keep v2-only readers), and flip writers to emit v3 only in a later
      release (or hold v3 writes for the next breaking release) so deployed
      `0.22.0` readers never fail with `Error::Version(3)`. When v3 writes are
      enabled and a declared skip arrives after the flush timer has already
@@ -127,5 +131,7 @@ Public API: additive VOD/range playlist API in `moq-hls`; additive `moq-net`
 and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
 write) and a declared-skip item from `track::Ordered`. Stored format: introduces
 `moq-archive` object version 3 for `SUBSCRIBE_SKIP` ranges (`2..=CURRENT`
-decoding must ship before writers emit v3, or v3 writing waits for the next
-breaking release). Wire: none beyond metadata subscriptions.
+decoding must ship and all readers of a shared prefix must upgrade before
+enabling v3 writes there, using a fresh prefix if v2-only readers remain, or v3
+writing waits for the next breaking release). Wire: none beyond metadata
+subscriptions.
