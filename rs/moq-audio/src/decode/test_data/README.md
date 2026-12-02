@@ -2,10 +2,14 @@
 
 These short encoded inputs and little-endian interleaved `f32` references exercise
 AAC-LC mono/stereo at 44.1/48 kHz, Opus pre-skip, real speech, stepped frequencies,
-and family-one 5.1 channel order. Tests compare every sample and the exact sample
-count against FFmpeg's independent native AAC/Opus decoders. Tests need no FFmpeg
-installation or network. Every compiled backend participates; currently those are
-Symphonia AAC and the Rust libopus port, with no platform-specific backend.
+and family-one 5.1 channel order, plus what only a platform decoder opens: HE-AAC
+v1 and v2 signaled explicitly, backward-compatibly, and only in band, and AAC-LC
+5.1 with a distinct tone per speaker. Tests compare every sample and the exact
+sample count against FFmpeg's independent native AAC/Opus decoders. Tests need no
+FFmpeg installation or network. Every compiled backend participates: Symphonia
+AAC and the Rust libopus port everywhere, and Media Foundation on Windows. Each
+vector names the backends that decode it, and every other compiled candidate for
+its codec must refuse it.
 
 ## Recording and license
 
@@ -25,12 +29,18 @@ waveform reference.
 
 ## Reproduction
 
-Generated with FFmpeg 9.0.2 from the repository's Nix dev shell:
+Generated with FFmpeg 9.0.2 from the repository's Nix dev shell, plus the
+Fraunhofer FDK encoder's `aac-enc` example and GPAC's `MP4Box` for HE-AAC, which
+FFmpeg can't encode:
 
 ```sh
 curl --fail --location https://upload.wikimedia.org/wikipedia/commons/b/bb/Neil_Armstrong_small_step.wav --output .tmp/apollo11.wav
-nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py .tmp/apollo11.wav
+fdk=$(nix build --no-link --print-out-paths --impure --expr   '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem}.fdk_aac.override { exampleSupport = true; }')
+gpac=$(nix build --no-link --print-out-paths nixpkgs#gpac)
+PATH=$fdk/bin:$gpac/bin:$PATH nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py .tmp/apollo11.wav
 ```
+
+Regenerating reproduces the earlier vectors byte for byte.
 
 The script checks the source hash and contains every encode/decode argument.
 Its input-side `-c:a aac` / `-c:a opus` selects FFmpeg's native decoders explicitly.
@@ -58,6 +68,15 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | AAC (speech and stereo tones, both rates) | 4.933e-8 | 5.868e-7 | 2^-24 | 2^-20 |
 | Opus mono speech | 1.404e-8 | 8.941e-8 | 2^-26 | 2^-23 |
 | Opus 5.1 tones | 9.072e-5 | 2.348e-3 | 2^-13 | 2^-8 |
+| Media Foundation AAC-LC (speech, tones, 5.1) | 1.336e-3 | 1.086e-2 | 2^-9 | 2^-6 |
+| Media Foundation HE-AAC v1 and v2 | 2.687e-6 | 3.464e-5 | 2^-18 | 2^-14 |
+
+Media Foundation rows were measured on Windows 11 (x86-64). Its AAC-LC output
+matches the reference to about 2e-6 in steady frames and departs by up to 1% of
+full scale in the frames around a transient (the stereo tones' frequency step,
+speech onsets), where FFmpeg and Symphonia, independent decoders, agree to 1e-7.
+Its HE-AAC output matches closely throughout. Media Foundation's first output
+arrives with the second packet; every packet still yields one output.
 
 AAC perceptual noise substitution (PNS) synthesizes noise with a pseudo-random
 state. Symphonia's fresh decoder and FFmpeg start with the same seed, but

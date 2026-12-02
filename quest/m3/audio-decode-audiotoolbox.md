@@ -35,6 +35,7 @@ alongside the `objc2-core-audio-types` the crate already carries.
 - Docs: the `decode` row in `doc/lib/rs/moq-audio.md` ("AAC-LC (mono or
   stereo)") names what macOS and iOS also decode.
 
-## Related
-
-- [Media Foundation decode](/quest/m3/audio-decode-mediafoundation.md) - the same shape on Windows
+Media Foundation decode (`rs/moq-audio/src/decode/backend/mediafoundation.rs`)
+is the same shape on Windows: its AAC decoder holds a packet's output until the
+next packet, which `decode::Consumer` places, and its conformance vectors
+(HE-AAC v1/v2, 5.1) are the ones this backend joins.
