@@ -110,8 +110,11 @@ final class ConnectOptions {
   );
 }
 
-/// QUIC transport tuning for [ConnectOptions.quic]; the WebSocket fallback
-/// ignores it. Null fields keep the library or backend default.
+/// QUIC transport tuning for [ConnectOptions.quic]. The WebSocket fallback
+/// also takes [maxStreams], [idleTimeout], [idleTimeoutUnlimited], and
+/// [pingInterval], with a 30s idle timeout when [idleTimeout] is null and
+/// [idleTimeoutUnlimited] is false. Null fields keep the library or backend
+/// default.
 final class QuicConfig {
   /// Cap on the concurrent QUIC streams the peer may open toward this
   /// connection. MoQ opens one stream per group, so a subscriber to many
