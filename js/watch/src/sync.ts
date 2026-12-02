@@ -226,15 +226,16 @@ export class Clock {
 		};
 	}
 
-	// Fold an arrival into a reference: keep it while the frame adds lookahead within `maxDelay`, and
-	// lower it (skip ahead) only as far as that budget requires.
+	// Fold an arrival into a reference: keep it while the frame sits at most the lookahead ahead, and
+	// lower it (skip ahead) only as far as that requires. The delay cancels out of that budget, so
+	// the fold reads none: a delay written mid-turn can't skew it.
 	fold(current: number | undefined, ref: number): number {
 		if (current === undefined || ref >= current) return current ?? ref;
-		const delay = this.out.delay.peek().asMillis();
-		const sleep = current - ref + delay;
-		const cap = this.out.maxDelay.peek().asMillis();
-		if (sleep <= cap) return current;
-		return ref + cap - delay;
+		// "instant" holds nothing, so a configured lookahead doesn't apply. Peeked from the inputs, as
+		// `wait()` does, since the derived outputs lag a same-turn change until effects flush.
+		const lookahead = this.in.delay.peek() === "instant" ? 0 : this.in.lookahead.peek().asMillis();
+		if (current - ref <= lookahead) return current;
+		return ref + lookahead;
 	}
 
 	// Move a track's anchor later once a whole window of its arrivals trailed it by more than half the

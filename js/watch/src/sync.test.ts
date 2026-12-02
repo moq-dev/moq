@@ -1610,6 +1610,28 @@ describe("group", () => {
 		dispose();
 		for (const s of [sync, group]) s.close();
 	});
+
+	it("folds a joining member's first frames onto its earliest arrival, all in one turn", async () => {
+		const group = new Sync();
+		// A places the playhead at 3020 on the group's timeline; B follows it at 4500 in its own.
+		const a = member(group, 1000);
+		const b = member(group, 1480);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+
+		// B's first frame (reference 4000), then one 10ms earlier (3990), before any effect flushes.
+		b.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1010), at(5000));
+		// The reference is the earliest arrival: never before anything received.
+		expect(b.sync.out.reference.peek()).toBe(3990);
+		await flush();
+		expect(b.sync.out.reference.peek()).toBe(3990);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(510));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const { sync } of [a, b, { sync: group }]) sync.close();
+	});
 });
 
 describe("clock corpus", () => {
