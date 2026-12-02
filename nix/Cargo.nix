@@ -20474,10 +20474,6 @@ rec {
             packageId = "rind-rustls";
           }
           {
-            name = "swole";
-            packageId = "swole";
-          }
-          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
