@@ -86,17 +86,14 @@ always writes create-only, so it needs conditional create. The recorder learns
 what a prefix holds by listing it, so a store that refuses a missing key's GET
 instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
-window and grace; the newest object of each track stays. Pruning runs only while
-the recorder runs: once a recording completes or its recorder stops, objects not
-yet due stay until something else deletes them, such as a store lifecycle rule.
+window and grace. Each track keeps its newest media object and any group-end
+record that follows it. Pruning runs while the recorder runs. Once it stops,
+objects stay until something else deletes them, such as a store lifecycle rule.
 
-The store format is versioned, and a reader accepts only its own version: a
-prefix written in another one is refused with the version it found. Version 1
-shipped first; the current format is version 2, which cannot read version 1
-recordings. The [moq-archive rustdoc](https://docs.rs/moq-archive) specifies the format for
-the published version. This page follows the
-[layout documented in current source](https://github.com/moq-dev/moq/blob/main/rs/moq-archive/src/lib.rs#L8),
-which can differ from an installed package; use the reference matching your version.
+Version 2 recordings preserve a group's declared end, including when it arrives
+during a pause after the last frame has been stored. Use an older reader for a
+version 1 recording. See the [moq-archive rustdoc](https://docs.rs/moq-archive)
+for the storage format supported by your installed version.
 
 ## Serve from a host
 

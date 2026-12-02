@@ -35,7 +35,8 @@
 //! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
 //! `.`. A reader refuses a segment that is not in this canonical form.
 //!
-//! An object is a table followed by every payload in order, each table field a QUIC varint:
+//! An object is a table followed by every payload in order. Table fields are QUIC varints
+//! except for the 64-bit big-endian end:
 //!
 //! ```text
 //! Object {
@@ -49,7 +50,7 @@
 //! Entry {
 //!   Group Start (i),      // absolute for the first entry, then current - previous - 1
 //!   End Present (i),      // 0 or 1
-//!   [End (i)],            // absolute exclusive presentation end, in the track's units
+//!   [End (64)],           // absolute exclusive presentation end, in the track's units
 //!   Frame Count (i),      // 0 only in an end-only object
 //!   Frame (..) ...,
 //! }

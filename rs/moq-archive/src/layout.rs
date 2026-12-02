@@ -228,7 +228,7 @@ impl Object {
 			write(&mut table, delta)?;
 			write(&mut table, u64::from(entry.end.is_some()))?;
 			if let Some(end) = entry.end {
-				write(&mut table, end)?;
+				table.put_u64(end);
 			}
 			write(&mut table, entry.frames.len() as u64)?;
 			for frame in &entry.frames {
@@ -272,7 +272,7 @@ impl Object {
 			prev = Some(sequence);
 			let end = match read(&mut buf)? {
 				0 => None,
-				1 => Some(read(&mut buf)?),
+				1 => Some(buf.try_get_u64().map_err(|_| Error::Table)?),
 				_ => return Err(Error::Table),
 			};
 			let frames = read_count(&mut buf, per_frame)?;
@@ -508,17 +508,17 @@ mod tests {
 		};
 		for timed in [false, true] {
 			let bytes = object.encode(timed).unwrap();
-			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 12, 0]);
+			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
 			assert_eq!(Object::decode(bytes, timed).unwrap(), object);
 		}
 		assert_eq!(object.start().unwrap(), Start { group: 7, frame: 3 });
 		assert_eq!(object.next().unwrap(), Position::group(8));
-		object.entries[0].end = Some(ID_MAX + 1);
+		object.entries[0].end = Some(u64::MAX);
 		assert_eq!(Object::decode(object.encode(true).unwrap(), true).unwrap(), object);
 		object.entries[0].end = Some(6);
 		assert!(object.encode(true).is_err());
 		assert!(Object::decode(&[2, 3, 1, 7, 2, 12, 0][..], true).is_err());
-		assert!(Object::decode(&[2, 0, 1, 7, 1, 12, 0][..], true).is_err());
+		assert!(Object::decode(&[2, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0][..], true).is_err());
 	}
 
 	#[test]

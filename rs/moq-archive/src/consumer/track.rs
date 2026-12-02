@@ -28,18 +28,31 @@ pub(super) struct Live {
 
 /// How far a live feed got.
 #[derive(Default)]
-pub(super) struct Reach {
-	/// One past the newest sequence fed, once the feed declared where it starts; fills serve
-	/// everything before that start.
-	next: Option<u64>,
-	/// Whether it ended, so it feeds nothing more.
-	over: bool,
+pub(super) enum Reach {
+	#[default]
+	Waiting,
+	Open(u64),
+	Closed(u64),
+	Ended,
 }
 
 impl Reach {
-	/// Whether it fed `sequence` or past it.
-	fn fed(&self, sequence: u64) -> bool {
-		self.next.is_some_and(|next| next > sequence)
+	/// One past the newest group fed, once it starts.
+	fn next(&self) -> Option<u64> {
+		match *self {
+			Self::Open(sequence) | Self::Closed(sequence) => Some(sequence + 1),
+			Self::Waiting | Self::Ended => None,
+		}
+	}
+
+	/// Whether the feed can write nothing more for this group.
+	fn settled(&self, sequence: u64) -> bool {
+		match *self {
+			Self::Waiting => false,
+			Self::Open(open) => sequence < open,
+			Self::Closed(last) => sequence <= last,
+			Self::Ended => true,
+		}
 	}
 }
 
@@ -81,7 +94,7 @@ impl Live {
 	}
 
 	pub fn is_started(&self) -> bool {
-		self.reach.read().next.is_some()
+		self.reach.read().next().is_some()
 	}
 
 	/// Watch how far it gets.
@@ -91,7 +104,7 @@ impl Live {
 
 	/// Feed `objects`' entries from sequence `from` on, in order.
 	pub fn push(&mut self, objects: &[Arc<Object>], from: u64) -> Result<()> {
-		let mut next = self.reach.read().next;
+		let mut next = self.reach.read().next();
 		for object in objects {
 			for (index, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
@@ -113,8 +126,13 @@ impl Live {
 				next = Some(entry.sequence + 1);
 			}
 		}
-		if let Ok(mut reach) = self.reach.write() {
-			reach.next = next;
+		if let Some(next) = next
+			&& let Ok(mut reach) = self.reach.write()
+		{
+			*reach = match &self.open {
+				Some(open) => Reach::Open(open.sequence),
+				None => Reach::Closed(next - 1),
+			};
 		}
 		Ok(())
 	}
@@ -217,7 +235,7 @@ impl Live {
 				// An empty group stores no object, so the replay declares it never produces what
 				// the archive holds nothing for up to the end, and the end settles over it.
 				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next.unwrap_or(0);
+				let from = self.reach.read().next().unwrap_or(0);
 				self.requests.skip_groups(from..fin);
 			}
 			End::Error(code) => {
@@ -227,7 +245,7 @@ impl Live {
 			}
 		}
 		if let Ok(mut reach) = self.reach.write() {
-			reach.over = true;
+			*reach = Reach::Ended;
 		}
 		Ok(())
 	}
@@ -236,9 +254,8 @@ impl Live {
 /// Serve `fill` from the archive, a group at a time in the fill's order as its readers pick
 /// them up, until every group is answered or nobody waits on it.
 ///
-/// A fetch asks for a group past every stored one too, which the recording may yet reach: it
-/// waits until the live feed `reach`es it, which caches it or passes over it, and is then served
-/// again, or until the feed ends without it, which drops it.
+/// Leave groups the recording may still write to the live feed. A reader can take them there
+/// as they arrive, or get them from storage once the feed has settled them.
 pub(super) async fn serve<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	index: Arc<Mutex<Index>>,
@@ -247,26 +264,10 @@ pub(super) async fn serve<S: ObjectStore>(
 ) {
 	while let Some(sequence) = fill.wanted_changed().await {
 		if sequence == fill.start().group && fill.floor() < sequence {
-			look_up(&shared, &index, &fill, sequence).await;
+			look_up(&shared, &index, &reach, &fill, sequence).await;
 			continue;
 		}
-		if serve_group(&shared, &index, &fill, sequence, sequence).await {
-			continue;
-		}
-		let unwanted = std::pin::pin!(fill.unwanted(sequence));
-		// Whether the feed reached it, once it did or ended.
-		let reached = std::pin::pin!(reach.wait(|reach| match reach.over || reach.fed(sequence) {
-			true => Poll::Ready(reach.fed(sequence)),
-			false => Poll::Pending,
-		}));
-		let gone = match future::select(unwanted, reached).await {
-			// The index holds what the feed reached, unless the store lost it since.
-			Either::Right((Ok(true), _)) => !serve_group(&shared, &index, &fill, sequence, sequence).await,
-			Either::Right((Ok(false), _)) => true,
-			// Nobody waits on it, or the track is gone.
-			Either::Left(_) | Either::Right((Err(_), _)) => false,
-		};
-		if gone {
+		if !serve_group(&shared, &index, &reach, &fill, sequence, sequence).await {
 			fill.drop_groups(sequence..sequence + 1);
 		}
 	}
@@ -277,11 +278,17 @@ pub(super) async fn serve<S: ObjectStore>(
 /// may hold it. A group starts at its key, as the live cache resolves it. Dropped when the
 /// archive holds none from the fill's floor through it, and refused, failing the reader until
 /// its ranges change, when the store fails or the group found can't be served.
-async fn look_up<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, fill: &FillGroups, pts: u64) {
+async fn look_up<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	fill: &FillGroups,
+	pts: u64,
+) {
 	loop {
 		match search(shared, index, pts).await {
 			Search::Found(sequence) if sequence >= fill.floor() => {
-				serve_group(shared, index, fill, pts, sequence).await;
+				serve_group(shared, index, reach, fill, pts, sequence).await;
 				break;
 			}
 			// The cache holds a newer group at or before it than the archive does.
@@ -368,13 +375,43 @@ async fn load<S: ObjectStore>(
 /// sequences around it that the archive does not hold, or refuse it for now when the store
 /// fails. The group is the key's own, or one below it containing a time start.
 ///
-/// Returns false, leaving it unanswered, when it lies past every group the index holds.
+/// A group the feed may still write stays owed until a live reader takes it or the feed settles
+/// it. Returns false when the archive has passed it and has nothing to serve.
 async fn serve_group<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	fill: &FillGroups,
+	key: u64,
+	sequence: u64,
+) -> bool {
+	// Read the settlement before reading the index. A refresh can index the end while the
+	// fill loads its objects. After settlement the fill needs a fresh listing snapshot.
+	let settled = reach.read().settled(sequence);
+	if serve_stored(shared, index, fill, key, sequence, settled).await {
+		return true;
+	}
+	if settled {
+		return false;
+	}
+	let waiting = reach.wait(|reach| match reach.settled(sequence) {
+		true => Poll::Ready(()),
+		false => Poll::Pending,
+	});
+	match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
+		Either::Right((Ok(()), _)) => serve_stored(shared, index, fill, key, sequence, true).await,
+		Either::Left(_) | Either::Right((Err(_), _)) => true,
+	}
+}
+
+/// Returns false when no complete stored run can be served from this snapshot.
+async fn serve_stored<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	fill: &FillGroups,
 	key: u64,
 	sequence: u64,
+	settled: bool,
 ) -> bool {
 	let frame = fill.frame_start(sequence);
 	let (holding, after, timed, timescale) = {
@@ -483,6 +520,16 @@ async fn serve_group<S: ObjectStore>(
 		}
 	}
 
+	if !settled
+		&& ahead
+		&& end.is_none()
+		&& objects
+			.last()
+			.and_then(|object| object.entries.last())
+			.is_some_and(|last| last.sequence == sequence)
+	{
+		return false;
+	}
 	if !fill.is_wanted(key) {
 		return true;
 	}

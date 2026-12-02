@@ -326,6 +326,66 @@ async fn a_late_group_end_replays_live_and_from_history() {
 	assert_eq!(read_range(&broadcast, "video", from(1500)).await, [2000]);
 }
 
+/// Indexing the newest group before applying a refresh must not let a fetch close it early.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_during_refresh_waits_for_the_live_groups_end() {
+	let archive = Archive::new();
+	for name in ["a", "b"] {
+		archive.track(name, 0, true).await;
+		archive.object(name, 0, vec![timed(0, 0..1)]).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_refresh(REFRESH);
+	let consumer = Consumer::open(archive.store.clone(), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let mut names = consumer.tracks.keys();
+	let video = names.next().unwrap().clone();
+	let another = names.next().unwrap().clone();
+	let _run = tokio::spawn(consumer.run());
+
+	archive.object(&video, 0, vec![timed(1, 0..1)]).await;
+	archive.object(&another, 0, vec![timed(1, 0..1)]).await;
+	let first = layout::Start { group: 1000, frame: 0 }.name().unwrap();
+	let blocked = format!("rec/{another}/{first}");
+	let mock = archive.store.inner();
+	let gate = mock.stall_gets(&blocked);
+	sleep(2 * REFRESH).await;
+	assert!(
+		mock.gets().contains(&blocked),
+		"the refresh is loading the second track"
+	);
+
+	let track = broadcast.consume().track(&video).unwrap();
+	let fetched = tokio::spawn(async move { track.fetch_group(1000, None).await });
+	sleep(REFRESH).await;
+	assert!(!fetched.is_finished(), "the live group has yet to be fed");
+	gate.add_permits(1);
+
+	let mut fetched = timeout(3 * REFRESH, fetched).await.unwrap().unwrap().unwrap();
+	assert_eq!(fetched.read_frame().await.unwrap().unwrap().timestamp.value(), 1000);
+	assert_eq!(fetched.end(), None);
+	archive
+		.object(
+			&video,
+			1,
+			vec![Entry {
+				sequence: 1000,
+				frames: Vec::new(),
+				end: Some(1250),
+			}],
+		)
+		.await;
+	assert!(
+		timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(fetched.end(), Some(1250));
+}
+
 /// History older than the source's max age relative to the newest group is still served.
 #[tokio::test(start_paused = true)]
 async fn history_older_than_any_max_age_is_served() {
