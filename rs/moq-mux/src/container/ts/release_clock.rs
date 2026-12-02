@@ -47,6 +47,7 @@ pub(super) struct Timed {
 	pub read: Instant,
 	pub restart: u64,
 	pub after_loss: bool,
+	pub provisional: bool,
 }
 
 struct Input {
@@ -198,7 +199,7 @@ impl Clock {
 	}
 
 	/// The opening packet run's provisional time if the next sample has yet to arrive.
-	pub(super) fn estimate(&self) -> crate::Result<Option<(moq_net::Timestamp, Instant, u64)>> {
+	pub(super) fn estimate(&self) -> crate::Result<Option<(moq_net::Timestamp, &Timed)>> {
 		// A sample from before missing packets says nothing about their successor's rate.
 		if self.samples.is_empty() {
 			return Ok(None);
@@ -209,7 +210,14 @@ impl Clock {
 		let Some(timestamp) = self.timestamp(*at)? else {
 			return Ok(None);
 		};
-		Ok(Some((timestamp, item.read, item.restart)))
+		Ok(Some((timestamp, item)))
+	}
+
+	pub(super) fn has_rate(&self) -> bool {
+		self.samples
+			.front()
+			.zip(self.samples.back())
+			.is_some_and(|(first, last)| first.ticks < last.ticks)
 	}
 
 	/// Commit the next run's extrapolated time once its deadline leaves no time for another PCR.
@@ -246,6 +254,7 @@ impl Clock {
 				read: input.read,
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
+				provisional: false,
 			},
 		));
 		input.from = input.cursor;
@@ -338,6 +347,7 @@ impl Clock {
 		let (_, mut item) = self.pending.pop_front().expect("the run is pending");
 		self.last_micros = Some(timestamp.value());
 		item.frame.timestamp = timestamp;
+		item.provisional = !self.has_rate();
 		self.pending_bytes -= item.frame.payload.len() as u64;
 		self.ready.push_back(item);
 	}

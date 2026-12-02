@@ -488,6 +488,37 @@ async fn a_live_pcr_stall_releases_the_received_tail() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_run_after_a_lone_pcr_keeps_its_arrival_budget() {
+	let mut objects = clock_run(100, 0x1fff);
+	objects.remove(1);
+	let interval = Duration::from_millis(20);
+	let published = publish(
+		moq_net::broadcast::Info::new().produce(),
+		(),
+		objects.clone(),
+		skips(&objects),
+		&[],
+		move |i, _| interval * i as u32,
+		Ending::Silent,
+	);
+	let source = crate::source::announced(&published.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(10))
+		.await
+		.unwrap();
+	let first = release.next().await.unwrap().unwrap();
+	assert_eq!(first.payload, objects[0].payload);
+	let due = Instant::now();
+	let tail = kio::clock::timeout(STALL, release.next())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(tail.payload, objects[1].payload);
+	assert_eq!(Instant::now() - due, interval);
+	assert_eq!(release.dropped(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stitch_drains_runs_that_are_still_waiting_on_a_pcr() {
 	let origin = crate::source::produce_origin();
 	let head = clock_run(100, 0x1fff);
@@ -515,6 +546,68 @@ async fn a_stitch_drains_runs_that_are_still_waiting_on_a_pcr() {
 	let (_second, released) = tokio::join!(restart, read);
 	assert_paced(&released, &[&head, &tail]);
 	assert_eq!(follower.export().stats().gaps, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let first = origin.route("live", route()).unwrap();
+	let head = clock_run(100, 0x1fff);
+	let later = clock_run(220, 0x1fff);
+	let bytes: Bytes = head
+		.iter()
+		.chain(&later)
+		.flat_map(|object| object.payload.iter().copied())
+		.collect();
+	// The entire object reaches Release at once. Its later runs still wait for room in jitter.
+	let head = vec![Object {
+		payload: bytes.clone(),
+		..head[0].clone()
+	}];
+	let skipped = skips(&head);
+	let _published = publish(
+		first.broadcast().clone(),
+		(),
+		head,
+		skipped,
+		&[],
+		|_, _| Duration::ZERO,
+		Ending::Silent,
+	);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+		.await
+		.unwrap()
+		.with_replay();
+	let mut follower = super::Follower::new(release).unwrap().with_stitch(true);
+	let withdraw = async {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		let second = origin.route("live", route()).unwrap();
+		first.withdraw();
+		let mut broadcast = second.broadcast().clone();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
+		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
+		catalog
+			.mutate(
+				|snapshot| snapshot.ext.mpegts.passthrough = Some(PassthroughTrack::new(track.name())),
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		second.withdraw();
+		track.abort(moq_net::Error::Unroutable).unwrap();
+		catalog.abort(moq_net::Error::Unroutable);
+	};
+	let read = async {
+		let mut packets = Vec::new();
+		while let Ok(Some(frame)) = kio::clock::timeout(STALL, follower.next()).await.unwrap() {
+			packets.extend_from_slice(&frame.payload);
+		}
+		packets
+	};
+	let ((), released) = tokio::join!(withdraw, read);
+	assert_eq!(released, bytes);
 }
 
 #[tokio::test(start_paused = true)]

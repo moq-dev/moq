@@ -32,6 +32,11 @@ pub(super) mod sealed {
 		/// Whether the catalog last subscribed has delivered a snapshot.
 		fn cataloged(&self) -> bool;
 
+		/// Whether output from before the handoff still needs to play.
+		fn draining(&self) -> bool {
+			false
+		}
+
 		/// The source the export reads.
 		fn source(&self) -> &crate::Source;
 
@@ -277,7 +282,10 @@ impl<T: Followed> Follower<T> {
 						Poll::Ready(end) => end.map(|_| ()),
 						Poll::Pending => {
 							// An identity that goes with its catalog still open never served.
-							if let Some(missing) = awaiting.take_if(|_| matches!(self.serving, Serving::Gone)) {
+							// Let the previous output play before settling that withdrawal.
+							if let Some(missing) =
+								awaiting.take_if(|_| matches!(self.serving, Serving::Gone) && !self.export.draining())
+							{
 								self.state = self.withdrawn(missing)?;
 								continue;
 							}

@@ -30,7 +30,7 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// run until that time plus the delay on the jitter buffer's clock, which follows the
 /// source's, then spreads its packets evenly up to the next object's time, seven at a time
 /// (a UDP datagram's worth), so the output keeps the source's rate whatever the arrival jitter.
-/// If a second PCR has not arrived by a run's deadline, it goes out on the clock recovered so far.
+/// If a run comes due before the PCRs establish a rate, it keeps a delay from its own arrival.
 /// An object whose successor is not yet buffered when it comes due, follows a loss, or is more
 /// than ISO 13818-1's 100 ms PCR interval ahead, goes out whole, as does every object under no
 /// delay.
@@ -131,6 +131,7 @@ impl Spread {
 			*at >= start
 				&& at.duration_since(start) <= SPREAD.mul_f64(1.0 + jitter::MAX_DRIFT)
 				&& end.scale() == frame.timestamp.scale()
+				&& end.value() > frame.timestamp.value()
 				&& end
 					.checked_sub(frame.timestamp)
 					.and_then(|interval| interval.as_micros())
@@ -379,13 +380,16 @@ impl Release {
 				read,
 				restart,
 				after_loss,
+				provisional,
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
 				let lost = std::mem::take(&mut self.lost);
+				let arrived = arrived.max(self.subscribed);
 				let arrival = Arrival {
-					arrived: arrived.max(self.subscribed),
+					arrived,
 					read,
+					deadline_floor: provisional.then(|| arrived.saturating_add(self.delay)),
 					decode: frame.timestamp.try_into()?,
 					restart: self.restarts + restart,
 					sync: frame.keyframe || self.released,
@@ -427,14 +431,17 @@ impl Release {
 	}
 
 	fn extrapolate(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
-		let Some((timestamp, read, restart)) = self.clock.estimate()? else {
+		let Some((timestamp, item)) = self.clock.estimate()? else {
 			self.estimate_timer = None;
 			return Ok(false);
 		};
-		let deadline = self
+		let mut deadline = self
 			.jitter
-			.projected(&(), self.restarts + restart, timestamp.try_into()?)
-			.unwrap_or_else(|| read.saturating_add(self.delay));
+			.projected(&(), self.restarts + item.restart, timestamp.try_into()?)
+			.unwrap_or_else(|| item.read.saturating_add(self.delay));
+		if !self.clock.has_rate() {
+			deadline = deadline.max(item.arrived.max(self.subscribed).saturating_add(self.delay));
+		}
 		if poll_deadline(&mut self.estimate_timer, deadline, waiter).is_pending() {
 			return Ok(false);
 		}
@@ -588,6 +595,10 @@ impl super::follower::sealed::Followed for Release {
 
 	fn cataloged(&self) -> bool {
 		self.cataloged
+	}
+
+	fn draining(&self) -> bool {
+		matches!(self.feed, Feed::Switching { .. }) || !self.jitter.is_empty() || self.spread.is_some()
 	}
 
 	fn source(&self) -> &crate::Source {

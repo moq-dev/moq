@@ -341,6 +341,7 @@ impl FlvTrack {
 			crate::jitter::Arrival {
 				arrived,
 				read,
+				deadline_floor: None,
 				decode: moq_net::Timestamp::from_millis(u64::from(timestamp))?.try_into()?,
 				restart,
 				sync,
@@ -567,6 +568,7 @@ impl<S: Stream> Export<S> {
 						let arrival = crate::jitter::Arrival {
 							arrived: track.empty,
 							read: kio::clock::now(),
+							deadline_floor: None,
 							decode: frame.timestamp.try_into()?,
 							restart: track.source.markers(),
 							sync: kind == 1 || frame.keyframe,
