@@ -35,6 +35,7 @@ struct Relay {
 }
 
 async fn relay() -> Relay {
+	kio::clock::host_time(); // real sockets and processes
 	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.expect("test relay");
 	let ready = fixture.relay.ready();
