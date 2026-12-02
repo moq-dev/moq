@@ -41116,6 +41116,53 @@ mod test {
 		assert_eq!(state.arrivals.lowest(), Some(10), "the feed began at its start");
 	}
 
+	/// A forgotten skip under the start stays accounted once the feed's start moves below it: the
+	/// publisher reported it already and does not report it again, so a reader from below the old
+	/// start asks a fill for its keys rather than wait on the live feed for good.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_under_a_start_moved_below_it_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(8..11);
+		write_group(&producer, 11);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 12);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+		producer.start_at(7).unwrap();
+		let from = Subscription::default()
+			.with_range(7..)
+			.with_max(Duration::from_secs(3600));
+		let mut later = producer.subscribe(from).ordered();
+		write_group(&producer, 7);
+		let waiter = kio::Waiter::noop();
+		let mut items = Vec::new();
+		let mut fills = Vec::new();
+		for _ in 0..4 {
+			while let Some(Ok(Some(item))) = later.next_item().now_or_never() {
+				items.push(match item {
+					Item::Group(group) => format!("g{}", group.start),
+					Item::Gap { range, .. } => format!("gap{range:?}"),
+				});
+			}
+			match dynamic.poll_requested_fill(&waiter) {
+				Poll::Ready(Ok(fill)) => {
+					let groups = fill.start().group..fill.end();
+					fills.push(format!("{groups:?}"));
+					fill.drop_groups(groups);
+				}
+				_ => break,
+			}
+		}
+		assert_eq!(fills, ["8..12"]);
+		assert_eq!(items, ["g7", "gap8..12", "g12"]);
+	}
+
 	/// A forgotten stale drop under the start stays unknown, since a newer upstream subscription
 	/// judges it afresh: only a skip there, which is final, is accounted.
 	#[test]

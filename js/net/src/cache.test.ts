@@ -304,6 +304,56 @@ test("a forgotten skip above unaccounted keys settles on the fill answer", async
 	});
 });
 
+// A forgotten skip under the start stays accounted once the feed's start moves below it: the
+// publisher reported it already and does not report it again, so a reader from below the old start
+// asks a fill for its keys rather than wait on the live feed for good. Mirrors Rust
+// `a_forgotten_skip_under_a_start_moved_below_it_settles_on_the_fill_answer`.
+test("a forgotten skip under a start moved below it settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 10n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 8n, 11n);
+		hooks.createEmpty(producer, 11n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 12n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+		hooks.startTrack(producer, { start: 7n, resolved: true });
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 7n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		hooks.createEmpty(producer, 7n).finish();
+		const fills: string[] = [];
+		const items: string[] = [];
+		const read = () => {
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		};
+		read();
+		for (
+			let fill = await Promise.race([requests.requestedFill(), clock.advance(1_000).then(() => undefined)]);
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			read();
+		}
+		// JS asks the evicted group as its own fill, where Rust asks one fill for both.
+		expect(fills).toEqual(["8..11", "11..12"]);
+		expect(items).toEqual(["group 7", "gap 8..11", "gap 11..12", "group 12"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
 // A failed fill answer's drop accounts nothing the feed owes, even once the pool forgets it: the gap
 // stays owed until the feed delivers it or the tail's grace passes, as Rust records no drop for it.
 test("a forgotten failed fill answer leaves its gap owed", async () => {
