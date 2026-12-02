@@ -80,7 +80,12 @@ async fn nodes() -> Result<Vec<Node>, Error> {
 	} else {
 		None
 	};
-	crate::capture::blocking(move || {
+	crate::capture::blocking(move || list_nodes(remote, sandboxed)).await
+}
+
+/// [`nodes`], on this thread, through the portal's `remote` in a sandbox.
+fn list_nodes(remote: Option<OwnedFd>, sandboxed: bool) -> Result<Vec<Node>, Error> {
+	{
 		pw::init();
 		let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("pipewire main loop", e))?;
 		let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("pipewire context", e))?;
@@ -98,8 +103,7 @@ async fn nodes() -> Result<Vec<Node>, Error> {
 		let nodes = scan(&mainloop, &core, &registry)?;
 		let formats = formats_each(&mainloop, &core, &registry, &nodes)?;
 		Ok(convertible(nodes, formats).into_iter().map(|(node, _)| node).collect())
-	})
-	.await
+	}
 }
 
 /// Pairs each of `nodes` with its `formats` and keeps the nodes that offer a
@@ -134,23 +138,141 @@ fn convertible(nodes: Vec<Node>, formats: Vec<Result<Vec<Format>, Error>>) -> Ve
 /// A V4L2 device that a node fronts is listed only as that node: PipeWire
 /// shares the device with other clients, while a V4L2 open holds it
 /// exclusively.
+///
+/// A node takes the kind of the V4L2 device it fronts; PipeWire says nothing
+/// of its own about what a camera is.
 fn merge(nodes: Vec<Node>, v4l2: Vec<Camera>) -> Vec<Camera> {
-	let v4l2: Vec<Camera> = v4l2
-		.into_iter()
+	let fronted = |node: &Node| {
+		v4l2.iter()
+			.find(|camera| node.v4l2_path.as_deref() == Some(camera.id.as_str()))
+	};
+	let listed: Vec<Camera> = nodes
+		.iter()
+		.map(|node| Camera {
+			id: format!("{PIPEWIRE}:{}", node.name),
+			name: node.description.clone(),
+			kind: fronted(node).and_then(|camera| camera.kind),
+		})
+		.collect();
+	let unfronted = v4l2
+		.iter()
 		.filter(|camera| {
 			!nodes
 				.iter()
 				.any(|node| node.v4l2_path.as_deref() == Some(camera.id.as_str()))
 		})
-		.collect();
-	nodes
-		.into_iter()
-		.map(|node| Camera {
-			id: format!("{PIPEWIRE}:{}", node.name),
-			name: node.description,
-		})
-		.chain(v4l2)
-		.collect()
+		.cloned();
+	listed.into_iter().chain(unfronted).collect()
+}
+
+/// Hears PipeWire camera nodes come and go for a camera watch: a connection of
+/// its own whose registry announces each node added and removed, dispatched
+/// when its loop's fd is readable.
+pub(in crate::capture) struct Registry {
+	mainloop: pw::main_loop::MainLoopRc,
+	_context: pw::context::ContextRc,
+	_core: pw::core::CoreRc,
+	_registry: pw::registry::RegistryRc,
+	_listener: pw::registry::Listener,
+	/// Set when a camera came or went, and taken by [`dispatch`](Self::dispatch).
+	changed: Rc<std::cell::Cell<bool>>,
+	/// The portal's remote in a sandbox, duplicated for each listing.
+	remote: Option<OwnedFd>,
+	sandboxed: bool,
+}
+
+impl Registry {
+	/// The portal's remote in a sandbox, asked for before the watch's thread
+	/// starts, since asking may wait on the user.
+	pub(in crate::capture) async fn remote() -> Result<Option<OwnedFd>, Error> {
+		remote().await
+	}
+
+	/// Connect for a watch, through the portal's `remote` in a sandbox. A host
+	/// without a PipeWire session has no PipeWire cameras to hear of: `None`.
+	pub(in crate::capture) fn connect(remote: Option<OwnedFd>) -> Result<Option<Self>, Error> {
+		let sandboxed = remote.is_some();
+		pw::init();
+		let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("pipewire main loop", e))?;
+		let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("pipewire context", e))?;
+		let connected = remote
+			.as_ref()
+			.map(OwnedFd::try_clone)
+			.transpose()
+			.map_err(|e| err("duplicate the camera portal's remote", e))?;
+		let core = match super::connect(&context, connected) {
+			Ok(core) => core,
+			Err(error) if !sandboxed => {
+				tracing::debug!(%error, "no PipeWire session to hear cameras from");
+				return Ok(None);
+			}
+			Err(error) => return Err(err("pipewire connect", error)),
+		};
+		let registry = core.get_registry_rc().map_err(|e| err("pipewire registry", e))?;
+		let changed = Rc::new(std::cell::Cell::new(false));
+		let cameras = Rc::new(RefCell::new(std::collections::HashSet::new()));
+		let listener = registry
+			.add_listener_local()
+			.global({
+				let changed = changed.clone();
+				let cameras = cameras.clone();
+				move |global| {
+					let Some(props) = global.props else { return };
+					if global.type_ == pw::types::ObjectType::Node
+						&& Node::from_props(global.id, |key| props.get(key)).is_some()
+					{
+						cameras.borrow_mut().insert(global.id);
+						changed.set(true);
+					}
+				}
+			})
+			.global_remove({
+				let changed = changed.clone();
+				move |id| {
+					if cameras.borrow_mut().remove(&id) {
+						changed.set(true);
+					}
+				}
+			})
+			.register();
+		Ok(Some(Self {
+			mainloop,
+			_context: context,
+			_core: core,
+			_registry: registry,
+			_listener: listener,
+			changed,
+			remote,
+			sandboxed,
+		}))
+	}
+
+	/// The fd that turns readable when the registry has something to say.
+	pub(in crate::capture) fn fd(&self) -> std::os::fd::RawFd {
+		use std::os::fd::AsRawFd;
+		self.mainloop.loop_().fd().as_raw_fd()
+	}
+
+	/// Dispatch what the registry announced, returning whether a camera came
+	/// or went.
+	pub(in crate::capture) fn dispatch(&self) -> bool {
+		self.mainloop
+			.loop_()
+			.iterate(pw::loop_::Timeout::Finite(Duration::ZERO));
+		self.changed.replace(false)
+	}
+
+	/// The PipeWire cameras merged into `v4l2`, as [`cameras`] lists them, on a
+	/// connection of their own.
+	pub(in crate::capture) fn cameras(&self, v4l2: Vec<Camera>) -> Result<Vec<Camera>, Error> {
+		let remote = self
+			.remote
+			.as_ref()
+			.map(OwnedFd::try_clone)
+			.transpose()
+			.map_err(|e| err("duplicate the camera portal's remote", e))?;
+		Ok(merge(list_nodes(remote, self.sandboxed)?, v4l2))
+	}
 }
 
 /// List the modes the camera named `node` (or the default camera) reports, for
@@ -928,6 +1050,7 @@ mod tests {
 		let v4l2 = vec![Camera {
 			id: "/dev/video0".into(),
 			name: "Integrated Camera".into(),
+			kind: Some(crate::capture::CameraKind::BuiltIn),
 		}];
 		let ids = |nodes: &[Node]| -> Vec<String> {
 			merge(nodes.to_vec(), v4l2.clone())
