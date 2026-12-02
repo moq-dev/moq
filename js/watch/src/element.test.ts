@@ -177,12 +177,11 @@ test("<moq-sync> keeps refused markup visible until it is corrected", async () =
 	await yieldNow();
 	expect(group.getAttribute("delay")).toBe("instant");
 	expect(group.delay).toBe("auto");
-	// A valid value set as a property corrects it, and the markup follows.
+	// A valid value set as a property corrects it, and the markup follows, even when that value is
+	// the one already in force.
 	group.delay = "auto";
-	group.controls.delay.set("auto");
-	(group as unknown as { delay: unknown }).delay = require("@moq/clock").Duration.millis(300);
 	await yieldNow();
-	expect(group.getAttribute("delay")).toBe("300ms");
+	expect(group.getAttribute("delay")).toBe("auto");
 	group.close();
 });
 

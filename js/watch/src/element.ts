@@ -872,9 +872,9 @@ export class MoqSync extends HTMLElement {
 		this.#signals = new Effect();
 		this.#signals.run((effect) => {
 			const delay = effect.get(this.controls.delay);
-			this.#reflect("delay", Duration.is(delay) ? formatDuration(delay) : delay);
+			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
 		});
-		this.#signals.run((effect) => this.#reflect("cap", formatDuration(effect.get(this.controls.cap))));
+		this.#signals.run((effect) => this.#reflect(effect, "cap", formatDuration(effect.get(this.controls.cap))));
 	}
 
 	/**
@@ -896,10 +896,10 @@ export class MoqSync extends HTMLElement {
 				const exhaustive: never = name;
 				throw new Error(`Invalid attribute: ${exhaustive}`);
 			}
-			this.#refused.delete(name);
+			this.#accept(name, true);
 		} catch (err) {
 			// Keep the refused markup visible until it is corrected, as `<moq-watch>` does.
-			this.#refused.add(name);
+			this.#accept(name, false);
 			throw err;
 		}
 	}
@@ -914,7 +914,7 @@ export class MoqSync extends HTMLElement {
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
 		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
 		// A valid value written as a property corrects a refused attribute too.
-		this.#refused.delete("delay");
+		this.#accept("delay", true);
 	}
 
 	/** The most a member may trail its own earliest arrival to stay in step (default: 10 s). */
@@ -925,16 +925,25 @@ export class MoqSync extends HTMLElement {
 	set cap(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
 		this.controls.cap.set(value);
-		this.#refused.delete("cap");
+		this.#accept("cap", true);
 	}
 
 	// Write a property's value back to its attribute, so the markup never shows a stale value that
 	// setting it again would then skip as unchanged.
 	#reflecting = false;
-	// The attributes holding a refused value, which reflection leaves alone.
-	#refused = new Set<(typeof SYNC_OBSERVED)[number]>();
-	#reflect(name: (typeof SYNC_OBSERVED)[number], value: string): void {
-		if (this.#refused.has(name)) return;
+	// The attributes holding a refused value, which reflection leaves alone until a valid value
+	// replaces it, which then reflects at once, even when that value was already in force.
+	#refused = new Signal<ReadonlySet<(typeof SYNC_OBSERVED)[number]>>(new Set());
+	#accept(name: (typeof SYNC_OBSERVED)[number], valid: boolean): void {
+		const refused = this.#refused.peek();
+		if (refused.has(name) !== valid) return;
+		const next = new Set(refused);
+		if (valid) next.delete(name);
+		else next.add(name);
+		this.#refused.set(next);
+	}
+	#reflect(effect: Effect, name: (typeof SYNC_OBSERVED)[number], value: string): void {
+		if (effect.get(this.#refused).has(name)) return;
 		this.#reflecting = true;
 		try {
 			if (this.getAttribute(name) !== value) this.setAttribute(name, value);
