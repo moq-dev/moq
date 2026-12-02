@@ -78,11 +78,6 @@ pub enum Error {
 	/// The qmux handshake failed while accepting an incoming connection.
 	#[error("WebSocket accept failed: {0}")]
 	Accept(String),
-
-	/// [`Config::idle_timeout`] is under a millisecond, QMux's unit, or past what its
-	/// millisecond varint can carry.
-	#[error("WebSocket idle timeout must be from 1ms to under 2^62 milliseconds, or \"none\" for no limit")]
-	IdleTimeoutRange,
 }
 
 impl crate::failover::Aggregate for Error {
@@ -194,14 +189,9 @@ where
 {
 	crate::runtime::scope(async move {
 		let deadline = options.server.deadline(kio::clock::now());
-		// A vanished peer sends no FIN. Ping and timeout bound the same stale-session
-		// lifetime that QUIC's idle timeout bounds on the native path.
 		// The subprotocol names the QMux version; an upgrade without one has no wire format.
 		let alpn = options.link.alpn.as_deref().unwrap_or_default();
-		let session = crate::qmux_config(&options.quic);
-		let mut upgraded = qmux::ws::Upgraded::new(io, alpn)
-			.with_ping(heartbeat(&session, alpn))
-			.with_session_config(session);
+		let mut upgraded = qmux::ws::Upgraded::new(io, alpn).with_session_config(crate::qmux_config(&options.quic));
 		if let Some(SocketStats(stats)) = &options.socket {
 			upgraded = upgraded.with_socket_stats(stats.clone());
 		}
@@ -216,24 +206,6 @@ where
 		Ok((setup, Driver(driver)))
 	})
 	.await
-}
-
-/// The heartbeat an accepted session on the subprotocol `alpn` runs.
-///
-/// A version that probes its peer leaves closing a quiet one to the session's idle timeout,
-/// which a `[quic]` keep-alive raises to its hard limit, so the heartbeat waits a ping interval
-/// past it and the session reports an idle timeout rather than a dead socket.
-/// qmux-00 cannot probe, so it keeps the default deadline whatever the idle timeout.
-fn heartbeat(session: &qmux::Config, alpn: &str) -> qmux::ws::Ping {
-	let mut heartbeat = qmux::ws::Ping::default();
-	let probes = qmux::Version::ALL
-		.iter()
-		.find(|version| alpn == version.alpn() || alpn.starts_with(version.prefix()))
-		.is_some_and(|version| version.uses_records());
-	if let Some(idle) = session.idle_timeout.filter(|idle| probes && *idle >= heartbeat.timeout) {
-		heartbeat.timeout = idle + heartbeat.interval;
-	}
-	heartbeat
 }
 
 /// A WebSocket session with QMux established, waiting on the peer's SETUP.
@@ -353,19 +325,6 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub delay: Option<crate::cli::Duration>,
 
-	/// How long a dialed session may go without a frame before it closes, like
-	/// `quic.idle_timeout`. Defaults to 30s, and a quiet session pings every sixth of it.
-	/// `none` turns it off, for a server whose own is off too, so a quiet session sends
-	/// nothing and a dead link surfaces only as the WebSocket closing. Zero is refused.
-	#[usage(
-		name = "connect-websocket-idle-timeout",
-		long = "connect-websocket-idle-timeout",
-		env = "MOQ_CONNECT_WEBSOCKET_IDLE_TIMEOUT",
-		setting = "connect.websocket.idle_timeout"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub idle_timeout: Option<crate::cli::Bound>,
-
 	/// The released `MOQ_CLIENT_WEBSOCKET_*` env vars, named by [`Config::deprecated`].
 	#[usage(flatten)]
 	#[serde(skip)]
@@ -403,10 +362,6 @@ pub(crate) struct Legacy {
 /// The QUIC head start when `--connect-websocket-delay` is unset.
 const DEFAULT_DELAY: time::Duration = time::Duration::from_millis(200);
 
-/// The session idle timeout when `--connect-websocket-idle-timeout` is unset, matching
-/// `@moq/net`'s and qmux's.
-const DEFAULT_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(30);
-
 impl Config {
 	/// The released spellings in use, each paired with what replaced it. Reached
 	/// through [`crate::connect::Config::deprecated`].
@@ -429,36 +384,13 @@ impl Config {
 		found
 	}
 
-	/// Reject an idle timeout QMux can't carry. Called when the client is built.
-	pub(crate) fn validate(&self) -> Result<()> {
-		const MAX_MILLIS: u128 = (1 << 62) - 1;
-		match self.resolve().idle_timeout {
-			Some(timeout) if timeout < time::Duration::from_millis(1) || timeout.as_millis() > MAX_MILLIS => {
-				Err(Error::IdleTimeoutRange)
-			}
-			_ => Ok(()),
-		}
-	}
-
 	/// The fallback knobs with defaults applied, ready to run the race with.
 	pub fn resolve(&self) -> Resolved {
 		Resolved {
 			enabled: self.enabled.unwrap_or(true),
 			delay: self.delay.map(Into::into).unwrap_or(DEFAULT_DELAY),
-			idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into),
 		}
 	}
-}
-
-/// `config` for a client whose sessions run `keep_alive`: a dialed session's idle timeout, which
-/// replaces QMux's, rises to its `hard` as an accepted one's does (see
-/// [`quic::Resolved::qmux_idle_timeout`](crate::quic::Resolved::qmux_idle_timeout)), so it never
-/// closes a quiet peer before the keep-alive does. Off stays off.
-pub(crate) fn dialed(mut config: Config, keep_alive: Option<moq_net::transport::KeepAlive>) -> Config {
-	if let (Some(keep_alive), Some(idle)) = (keep_alive, config.resolve().idle_timeout) {
-		config.idle_timeout = Some(idle.max(crate::quic::qmux_hard(keep_alive)).into());
-	}
-	config
 }
 
 /// The fallback knobs with defaults filled in, produced by [`Config::resolve`].
@@ -472,33 +404,6 @@ pub struct Resolved {
 	pub enabled: bool,
 	/// The head start a QUIC dial gets before the fallback joins the race.
 	pub delay: time::Duration,
-	/// How long a dialed session may go without a frame, or `None` to never time out.
-	pub idle_timeout: Option<time::Duration>,
-}
-
-impl Resolved {
-	/// `session` with this idle timeout applied to both layers that enforce one: QMux's,
-	/// which only drafts 01 and later negotiate, and the WebSocket [`Ping`](qmux::ws::Ping), which
-	/// covers `qmux-00` too. Off turns off both, and QMux's RTT probe, so a quiet session
-	/// sends nothing; it then reports no RTT.
-	fn session(&self, session: &qmux::Config) -> Session {
-		let mut config = session.clone();
-		config.idle_timeout = self.idle_timeout;
-		if self.idle_timeout.is_none() {
-			config.rtt_interval = None;
-		}
-		// A sixth keeps the 5s ping against the 30s default.
-		let ping = self
-			.idle_timeout
-			.map(|timeout| qmux::ws::Ping::new(timeout / 6, timeout));
-		Session { config, ping }
-	}
-}
-
-/// What a dialed session runs with, from [`Resolved::session`].
-struct Session {
-	config: qmux::Config,
-	ping: Option<qmux::ws::Ping>,
 }
 
 /// The fallback arm of the QUIC-vs-WebSocket race.
@@ -558,7 +463,6 @@ pub(crate) async fn connect(
 	if !resolved.enabled {
 		return Err(Error::Disabled);
 	}
-	let session = &resolved.session(session);
 
 	// Convert URL scheme: http:// -> ws://, https:// -> wss://
 	// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
@@ -617,14 +521,10 @@ pub(crate) async fn connect(
 			// `qmux-00`) by default so we still interop with relays that only know a
 			// wire-format version.
 			// The existing TLS config (which respects tls-disable-verify) for secure connections.
-			let mut client = qmux::ws::Client::new()
+			qmux::ws::Client::new()
 				.with_protocols(alpns.iter().map(|&a| (a, qmux_versions_for(a))))
 				.with_tls(Arc::new(tls.clone()))
-				.with_session_config(session.config.clone());
-			if let Some(ping) = session.ping {
-				client = client.with_ping(ping);
-			}
-			client
+				.with_session_config(session.clone())
 				.connect(url.as_str())
 				.await
 				.map(crate::spawn_qmux)
@@ -643,7 +543,7 @@ async fn connect_tls_override(
 	stream: tokio::net::TcpStream,
 	stats: Option<qmux::SharedSocketStats>,
 	alpns: &[&str],
-	session: &Session,
+	session: &qmux::Config,
 ) -> Result<qmux::Session> {
 	let mut request = url
 		.as_str()
@@ -665,10 +565,7 @@ async fn connect_tls_override(
 		.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
 	let negotiated = upgrade(&mut stream, &request).await?;
 
-	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.config.clone());
-	if let Some(ping) = session.ping {
-		upgraded = upgraded.with_ping(ping);
-	}
+	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.clone());
 	if let Some(stats) = stats {
 		upgraded = upgraded.with_socket_stats(stats);
 	}
@@ -969,9 +866,7 @@ impl Listener {
 				.unwrap()
 				.take()
 				.expect("successful upgrade selected a protocol");
-			let mut upgraded = qmux::ws::Upgraded::new(stream, &protocol)
-				.with_ping(heartbeat(&session, &protocol))
-				.with_session_config(session);
+			let mut upgraded = qmux::ws::Upgraded::new(stream, &protocol).with_session_config(session);
 			if let Some(stats) = stats {
 				upgraded = upgraded.with_socket_stats(stats);
 			}
@@ -1060,41 +955,6 @@ fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 mod tests {
 	use super::*;
 	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-
-	/// A `[quic]` keep-alive raises an accepted session's QMux idle timeout to its hard limit,
-	/// rounded up to whole milliseconds. The heartbeat then waits a ping interval past it on a
-	/// version that probes, even at the default, and keeps its default deadline on qmux-00,
-	/// which cannot.
-	#[test]
-	fn accepted_timers_follow_the_keep_alive() {
-		let secs = |secs: u64| std::time::Duration::from_secs(secs);
-		let default = qmux::ws::Ping::default();
-		let quic = crate::quic::Config {
-			idle_timeout: Some(secs(60).into()),
-			keep_alive_soft: Some(secs(35).into()),
-			keep_alive_hard: Some((secs(45) + std::time::Duration::from_micros(500)).into()),
-			..Default::default()
-		};
-		let session = crate::qmux_config(&quic.resolve());
-		assert_eq!(session.idle_timeout, Some(std::time::Duration::from_millis(45_001)));
-		for probes in ["qmux-02.moq-lite-05", "qmux-01.moq-lite-05", "qmux-01"] {
-			assert_eq!(
-				heartbeat(&session, probes).timeout,
-				std::time::Duration::from_millis(45_001) + default.interval,
-				"{probes}"
-			);
-		}
-		assert_eq!(heartbeat(&session, "qmux-00.moq-lite-05").timeout, default.timeout);
-
-		// Without a keep-alive the QMux idle timeout equals the default deadline, and still gets
-		// the margin, so the two never race.
-		let unprobed = crate::qmux_config(&crate::quic::Resolved::default());
-		assert_eq!(unprobed.idle_timeout, Some(default.timeout));
-		assert_eq!(
-			heartbeat(&unprobed, "qmux-02.moq-lite-05").timeout,
-			default.timeout + default.interval
-		);
-	}
 
 	#[test]
 	fn subprotocol_selection_requires_an_offer() {
@@ -1585,13 +1445,9 @@ mod legacy_tests {
 		assert!(!resolved.enabled);
 		assert_eq!(resolved.delay, time::Duration::from_secs(2));
 
-		let config = parse(&["--connect-websocket-idle-timeout", "none"]);
-		assert_eq!(config.resolve().idle_timeout, None);
-
 		// Neither given: the parser resolves to the typed defaults.
 		let config = parse(&[]);
 		assert_eq!(config.resolve().delay, DEFAULT_DELAY);
-		assert_eq!(config.resolve().idle_timeout, Some(DEFAULT_IDLE_TIMEOUT));
 	}
 }
 
@@ -1701,9 +1557,9 @@ mod idle_timeout_tests {
 		value
 	}
 
-	/// The `max_idle_timeout` a dial with `config` advertises, read off the wire: its first
+	/// The `max_idle_timeout` a dial under `quic` advertises, read off the wire: its first
 	/// QMux record leads with `QX_TRANSPORT_PARAMETERS`, absent meaning zero (off).
-	async fn advertised(config: Config) -> u64 {
+	async fn advertised(quic: crate::quic::Config) -> u64 {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
 		let server = tokio::spawn(async move {
@@ -1757,8 +1613,13 @@ mod idle_timeout_tests {
 
 		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
 		let tls = crate::tls::Connect::default().build().unwrap();
+		let config = Config {
+			delay: Some(time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		let session = crate::qmux_config(&quic.resolve());
 		let client = tokio::spawn(async move {
-			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
+			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &session).await;
 		});
 		let advertised = server.await.unwrap();
 		client.abort();
@@ -1787,79 +1648,22 @@ mod idle_timeout_tests {
 		client.abort();
 	}
 
-	/// The dial carries `idle_timeout` into QMux: unset is the 30s default, and zero is off.
+	/// The dial carries `quic.idle_timeout` into QMux: unset is QMux's own 30s default, and
+	/// `none` is off.
 	#[tokio::test]
 	async fn the_idle_timeout_reaches_the_wire() {
 		kio::clock::host_time(); // real sockets over loopback
-		let delay = Some(time::Duration::ZERO.into());
-		assert_eq!(
-			advertised(Config {
-				delay,
-				..Default::default()
-			})
-			.await,
-			30_000
-		);
-		let idle_timeout = Some(time::Duration::from_secs(12).into());
-		assert_eq!(
-			advertised(Config {
-				delay,
-				idle_timeout,
-				..Default::default()
-			})
-			.await,
-			12_000
-		);
-		let idle_timeout = Some(crate::cli::Bound::NONE);
-		assert_eq!(
-			advertised(Config {
-				delay,
-				idle_timeout,
-				..Default::default()
-			})
-			.await,
-			0
-		);
-	}
-
-	/// The WebSocket Ping follows the idle timeout, so turning it off leaves a
-	/// quiet session silent.
-	#[test]
-	fn the_ping_follows_the_idle_timeout() {
-		let session = crate::qmux_default();
-		let ping = Config::default().resolve().session(&session).ping.unwrap();
-		assert_eq!(
-			(ping.interval, ping.timeout),
-			(time::Duration::from_secs(5), time::Duration::from_secs(30))
-		);
-
-		let off = Config {
+		assert_eq!(advertised(crate::quic::Config::default()).await, 30_000);
+		let quic = crate::quic::Config {
+			idle_timeout: Some(time::Duration::from_secs(12).into()),
+			..Default::default()
+		};
+		assert_eq!(advertised(quic).await, 12_000);
+		let quic = crate::quic::Config {
 			idle_timeout: Some(crate::cli::Bound::NONE),
 			..Default::default()
 		};
-		let session = off.resolve().session(&session);
-		assert_eq!(session.config.idle_timeout, None);
-		assert!(session.ping.is_none());
-	}
-
-	/// A keep-alive raises a dialed session's idle timeout and ping deadline to its `hard`, rounded
-	/// up to whole milliseconds, as an accepted session's, never lowers it, and leaves off alone.
-	#[test]
-	fn a_keep_alive_raises_the_dialed_idle_timeout() {
-		let secs = time::Duration::from_secs;
-		let keep_alive = |hard| Some(moq_net::transport::KeepAlive::new(secs(2), hard).unwrap());
-		let session = crate::qmux_default();
-		let hard = secs(45) + time::Duration::from_micros(500);
-		let raised = dialed(Config::default(), keep_alive(hard)).resolve().session(&session);
-		assert_eq!(raised.config.idle_timeout, Some(time::Duration::from_millis(45_001)));
-		assert_eq!(raised.ping.unwrap().timeout, time::Duration::from_millis(45_001));
-		let kept = dialed(Config::default(), keep_alive(secs(10))).resolve();
-		assert_eq!(kept.idle_timeout, Some(secs(30)));
-		let off = Config {
-			idle_timeout: Some(crate::cli::Bound::NONE),
-			..Default::default()
-		};
-		assert_eq!(dialed(off, keep_alive(hard)).resolve().idle_timeout, None);
+		assert_eq!(advertised(quic).await, 0);
 	}
 
 	/// IO that counts the bytes written through it.
@@ -1899,22 +1703,18 @@ mod idle_timeout_tests {
 		}
 	}
 
-	/// Bytes a dialed session with `config` sends over two quiet minutes, against a server
-	/// whose own idle timeout and probes are off.
-	async fn quiet_bytes(config: Config) -> usize {
-		const ALPN: &str = "qmux-02.moq-lite-06";
-		let session = config.resolve().session(&crate::qmux_default());
+	/// Bytes a dialed session under `quic` sends over two quiet minutes, against a server whose
+	/// own idle timeout and probes are off.
+	async fn quiet_bytes(quic: crate::quic::Config, alpn: &str) -> usize {
 		let (client_io, server_io) = tokio::io::duplex(1 << 16);
 		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-		let mut client =
-			qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), ALPN).with_session_config(session.config);
-		if let Some(ping) = session.ping {
-			client = client.with_ping(ping);
-		}
-		let mut quiet = crate::qmux_default();
-		quiet.idle_timeout = None;
-		quiet.rtt_interval = None;
-		let server = qmux::ws::Upgraded::new(server_io, ALPN).with_session_config(quiet);
+		let client = qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), alpn)
+			.with_session_config(crate::qmux_config(&quic.resolve()));
+		let off = crate::quic::Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		let server = qmux::ws::Upgraded::new(server_io, alpn).with_session_config(crate::qmux_config(&off.resolve()));
 		let (client, server) = tokio::join!(client.connect(), server.accept());
 		let (_client, client_driver) = client.unwrap();
 		let (_server, server_driver) = server.unwrap();
@@ -1931,35 +1731,17 @@ mod idle_timeout_tests {
 		sent.load(std::sync::atomic::Ordering::Relaxed) - before
 	}
 
-	/// With the idle timeout off, a quiet session sends nothing at all: no QMux keep-alive,
-	/// RTT probe, or WebSocket Ping. The default keeps pinging.
+	/// With the idle timeout off on both ends, a quiet session sends nothing at all, on every
+	/// QMux version: no QX_PING, RTT probe, or WebSocket Ping. The default keeps probing.
 	#[tokio::test(start_paused = true)]
 	async fn an_idle_timeout_off_leaves_a_quiet_session_silent() {
-		assert!(quiet_bytes(Config::default()).await > 0);
-		let off = Config {
-			idle_timeout: Some(crate::cli::Bound::NONE),
-			..Default::default()
-		};
-		assert_eq!(quiet_bytes(off).await, 0);
-	}
-
-	#[test]
-	fn an_idle_timeout_qmux_cannot_carry_is_refused() {
-		for timeout in [
-			time::Duration::ZERO,
-			time::Duration::from_micros(999),
-			time::Duration::from_millis(1 << 62),
-		] {
-			let config = Config {
-				idle_timeout: Some(timeout.into()),
+		for alpn in ["qmux-02.moq-lite-06", "qmux-00.moq-lite-06"] {
+			assert!(quiet_bytes(crate::quic::Config::default(), alpn).await > 0, "{alpn}");
+			let off = crate::quic::Config {
+				idle_timeout: Some(crate::cli::Bound::NONE),
 				..Default::default()
 			};
-			assert!(matches!(config.validate(), Err(Error::IdleTimeoutRange)));
+			assert_eq!(quiet_bytes(off, alpn).await, 0, "{alpn}");
 		}
-		let config = Config {
-			idle_timeout: Some(time::Duration::from_millis(1).into()),
-			..Default::default()
-		};
-		assert!(config.validate().is_ok());
 	}
 }

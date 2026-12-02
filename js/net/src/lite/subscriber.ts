@@ -2141,7 +2141,7 @@ export class Subscriber {
 				throw new StreamError(StreamCode.Cancel, { message: "cancel" });
 			}
 			const disposeGrant = this.#grant?.subscribe(() => {
-				if (this.#denied(broadcast)) group.abort(refused);
+				if (this.#denied(broadcast)) hooks.abortGroup(group, refused);
 			});
 			void group.closed.then(() => disposeGrant?.());
 			if (this.#denied(broadcast)) throw refused;
@@ -2266,7 +2266,7 @@ export class Subscriber {
 				pending.resolve(undefined);
 			}
 			stream?.abort(e);
-			group.abort(e);
+			hooks.abortGroup(group, e);
 			throw e;
 		}
 	}
@@ -2299,7 +2299,7 @@ export class Subscriber {
 						// The publisher gave up the group: a stream it opened ends with this reason,
 						// even where the browser lost its reset. One received whole stays whole.
 						target.dropped ??= refused;
-						if (target.taken) target.producer.abort(refused);
+						if (target.taken) hooks.abortGroup(target.producer, refused);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
@@ -2339,12 +2339,12 @@ export class Subscriber {
 			if (!target.taken) {
 				throw refused ?? new NotFound(`group ${key}`);
 			}
-			if (target.lost) target.producer.abort(refused ?? target.lost);
+			if (target.lost) hooks.abortGroup(target.producer, refused ?? target.lost);
 		} catch (err: unknown) {
 			closeViolation(this.#quic, err);
 			const e = await sessionCause(this.#quic, err);
 			stream.abort(e);
-			if (target.taken) target.producer.abort(e);
+			if (target.taken) hooks.abortGroup(target.producer, e);
 			throw e;
 		}
 	}
@@ -2376,7 +2376,7 @@ export class Subscriber {
 			// Arm after admission, before checking: another unanswered token may still
 			// widen the union while we wait, which is not a revocation of this fetch.
 			const disposeGrant = this.#grant?.subscribe(() => {
-				if (this.#denied(broadcast)) group.abort(refused);
+				if (this.#denied(broadcast)) hooks.abortGroup(group, refused);
 			});
 			void group.closed.then(() => disposeGrant?.());
 			if (this.#denied(broadcast)) throw refused;
@@ -2401,7 +2401,7 @@ export class Subscriber {
 			hooks.bindGroupCompression(group, accepted.info.compress);
 			void this.#runFetchResponse(accepted.stream, group, accepted.info);
 		} catch (err: unknown) {
-			group.abort(error(err));
+			hooks.abortGroup(group, error(err));
 			throw err;
 		}
 	}
@@ -2484,7 +2484,7 @@ export class Subscriber {
 			stream.close();
 		} catch (err: unknown) {
 			const e = error(err);
-			group.abort(e);
+			hooks.abortGroup(group, e);
 			stream.abort(e);
 		}
 	}
@@ -2881,9 +2881,11 @@ export class Subscriber {
 					hooks.skipTrackGroups(entry.track, start, end);
 				} else {
 					this.#dropped(entry, start, end);
-					// Final, so a stream it overtook is told from one whose gap the grace gave up on.
+					// Final on this subscription, so a stream it overtook is told from one whose gap the grace
+					// gave up on. It says nothing of whether the groups exist, so the fills owing them are
+					// refused for now rather than answered.
 					entry.tail.drop(start, end);
-					giveUp(start, end, dropped(cause));
+					giveUp(start, end, passing(cause));
 				}
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
@@ -2950,7 +2952,7 @@ export class Subscriber {
 			stream.close();
 		} catch (err: unknown) {
 			const e = error(err);
-			group.abort(e);
+			hooks.abortGroup(group, e);
 			stream.abort(e);
 		}
 	}
@@ -3109,17 +3111,28 @@ export class Subscriber {
 					this.#skipped(entry, start, end);
 				} else {
 					// The publisher will never send these groups on this subscription, so they are accounted
-					// for without a stream, and a reader of one still arriving ends with the drop's error now.
-					// Lite-07 tells a stream a drop overtook from one whose gap the grace gave up on.
+					// for without a stream. Lite-07 tells a stream a drop overtook from one whose gap the grace
+					// gave up on.
 					if (hasSkip(this.version)) entry.tail.drop(start, end);
 					else entry.tail.account(start, end);
 					this.#dropped(entry, start, end);
-					// On lite-07 an OLD drop is stale, recorded under the max age it names it judged under: a
-					// reader wider than that does not settle on it, and asks for the group with a request of
-					// its own.
-					const stale = hasSkip(this.version) && toStreamCode(error) === StreamCode.Old;
-					const hole = stale ? staleHole(resp.drop.maxAge ?? NO_MAX_DELAY, entry.staleCap) : { error };
-					hooks.dropTrackGroups(entry.track, start, end, hole);
+					if (hasSkip(this.version) && toStreamCode(error) === StreamCode.Old) {
+						// On lite-07 an OLD drop is stale, recorded under the max age it names it judged under: a
+						// reader wider than that does not settle on it, and asks for the group with a request of
+						// its own.
+						const hole = staleHole(resp.drop.maxAge ?? NO_MAX_DELAY, entry.staleCap);
+						hooks.dropTrackGroups(entry.track, start, end, hole);
+					} else if (!hasSkip(this.version)) {
+						// Before lite-07 a drop carries no code and only ever names staleness, judged under no
+						// budget this side can see: superseded, as it always read. Mirrors the Rust
+						// `ServeLoop::apply_response`.
+						hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
+					} else {
+						// Any other drop is this subscription's alone, which says nothing of whether the groups
+						// exist: a copy of one still arriving on it is given up for now, and a reader
+						// that still wants one asks a fill, which another request or route may answer.
+						hooks.loseTrackGroups(entry.track, start, end);
+					}
 					entry.fills?.refuse(start, end, error);
 				}
 			}
@@ -3692,12 +3705,12 @@ export class Subscriber {
 				stream.stop(StreamCode.Cancel);
 			} catch (err: unknown) {
 				if (err instanceof ProtocolViolation) {
-					target.producer.abort(err);
+					hooks.abortGroup(target.producer, err);
 					throw err;
 				}
 				const e = await sessionCause(this.#quic, err);
 				// A failure with no code waits for the subscription's end to say why.
-				if (e instanceof StreamError || e instanceof SessionError) target.producer.abort(e);
+				if (e instanceof StreamError || e instanceof SessionError) hooks.abortGroup(target.producer, e);
 				else target.lost = e;
 				stream.stop(e);
 			} finally {
@@ -3792,11 +3805,11 @@ export class Subscriber {
 			// A violation ends the session, which the connection does once it escapes; anything
 			// else ends only this group.
 			if (err instanceof ProtocolViolation) {
-				producer?.abort(err);
+				if (producer) hooks.abortGroup(producer, err);
 				throw err;
 			}
 			const e = await sessionCause(this.#quic, err);
-			producer?.abort(e);
+			if (producer) hooks.abortGroup(producer, e);
 			stream.stop(e);
 		} finally {
 			arriving?.release();
@@ -4090,7 +4103,7 @@ export class Subscriber {
 
 		for (const { track, stream, end, datagrams, fillGroup } of this.#subscribes.values()) {
 			if (fillGroup) {
-				fillGroup.producer.abort(err);
+				hooks.abortGroup(fillGroup.producer, err);
 				continue;
 			}
 			if (stream.kind === "finished") track.finish();
@@ -4110,7 +4123,7 @@ export class Subscriber {
 
 		// This also releases callers still awaiting acceptance.
 		for (const { group } of this.#fetches.values()) {
-			group.abort(err);
+			hooks.abortGroup(group, err);
 		}
 	}
 }
@@ -4143,7 +4156,7 @@ async function untilAbandoned<T>(group: netGroup.Producer, step: Promise<T>): Pr
 			// Close here rather than where the error lands, so no fetch coalesces onto the group
 			// in between only to fail with it.
 			const err = new StreamError(StreamCode.Cancel, { message: "cancel" });
-			group.abort(err);
+			hooks.abortGroup(group, err);
 			throw err;
 		}
 	}

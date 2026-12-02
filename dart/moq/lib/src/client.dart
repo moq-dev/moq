@@ -127,7 +127,7 @@ final class QuicConfig {
   final bool idleTimeoutUnlimited;
 
   /// How often an idle QUIC connection sends a PING; null derives it from the
-  /// idle timeout both ends settle on, and zero is refused.
+  /// effective idle timeout, and zero is refused.
   final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.

@@ -50,9 +50,17 @@ pub struct Config {
 	/// unacknowledged outgoing data.
 	pub limits: Limits,
 
-	/// Close the session after this long without hearing from the peer, keeping it alive with
-	/// `QX_PING` meanwhile, or `None` to never time out. Zero is refused. The smaller of the two peers' values
-	/// applies. Only the record-framed drafts (QMux01+) negotiate it.
+	/// Close the session after this long without hearing from the peer, or `None` to never time
+	/// out. Zero is refused. The smaller of the two peers' values applies, floored at one second
+	/// so a peer can't drive the probe rate.
+	///
+	/// A peer unheard for 3/10 of it, or for [`Limits::ping_interval`], gets a probe and counts as
+	/// stale after twice that. The record-framed drafts (QMux01+) negotiate it and probe with
+	/// `QX_PING`; QMux00 can't, so a WebSocket session there sends WebSocket Pings at that
+	/// interval and closes after this long without a frame. With neither side's timeout and no
+	/// configured interval nothing probes, so a server that sleeps between messages stays asleep;
+	/// behind a proxy with its own idle limit (Cloudflare's is about 100s), expect it to close a
+	/// quiet session instead.
 	pub idle_timeout: Option<Duration>,
 	/// Maximum QMux Record size in bytes (draft-01+), at least the default. Default: 16382.
 	pub max_record_size: u64,

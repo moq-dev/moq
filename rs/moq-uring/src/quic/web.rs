@@ -790,12 +790,9 @@ impl moq_net::transport::poll::Session for Session {
 		quic.receive_window = limits.receive_window;
 		Self::set_limits(self, quic).map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
-	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> bool {
-		// QUIC always probes: kuic refuses only an order `KeepAlive::new` already ruled out.
-		self.conn
-			.set_keep_alive(super::KeepAlive::new(keep_alive.soft(), keep_alive.hard()))
-			.is_ok()
+	/// QUIC probes a quiet peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
 	}
 	fn poll_liveness(
 		&self,

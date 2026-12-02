@@ -3229,6 +3229,138 @@ test("a broadcast above a pinned request of another identity shadows nothing", a
 	await demanded.catch(() => {});
 });
 
+// Differential: a listing kept current one changed path at a time presents what a listing opened
+// afresh does, on the same origin after every write and on an origin rebuilt from the final routes.
+test("a listing updated per changed path matches one built from scratch", async () => {
+	const chain = [Path.empty(), Path.from("a"), Path.from("a/b"), Path.from("a/b/c")];
+	const exact = [
+		Path.from("a"),
+		Path.from("a/b"),
+		Path.from("a/b/c"),
+		Path.from("a/.h"),
+		Path.from("a/b/d"),
+		Path.from("x"),
+	];
+	const identities = [Identity.random(), Identity.random()];
+	const advertised = { identity: fc.integer({ min: 0, max: 1 }), epoch: fc.bigInt({ min: 0n, max: 2n }) };
+	const op = fc.oneof(
+		fc.record({
+			kind: fc.constant("route" as const),
+			at: fc.integer({ min: 0, max: exact.length - 1 }),
+			...advertised,
+		}),
+		fc.record({
+			kind: fc.constant("claim" as const),
+			at: fc.integer({ min: 0, max: chain.length - 1 }),
+			deeper: fc.integer({ min: 0, max: 2 }),
+			...advertised,
+		}),
+		fc.record({ kind: fc.constant("close" as const), which: fc.nat() }),
+		fc.record({ kind: fc.constant("price" as const), which: fc.nat() }),
+	);
+	// Each listing shape a reader can open: by prefix, covering, exact, hidden, and through scopes.
+	const listings = (origin: Producer) => [
+		origin.consume().routes(),
+		origin.consume().routes(Path.from("a/b"), { covering: true }),
+		origin.consume().routes(Path.from("a/b"), { exact: true }),
+		origin.consume().routes(Path.from("a"), { hidden: true }),
+		origin
+			.scope(Path.from("a"), Path.Prefixes.parse(["b"]))
+			.consume()
+			.routes(Path.empty(), { covering: true }),
+		origin
+			.scope(Path.empty(), Path.Prefixes.parse(["a/b/c", "x"]))
+			.consume()
+			.routes(),
+		origin
+			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
+			.consume()
+			.routes(Path.from("a"), { covering: true }),
+		origin.consume().routes(Path.from("a/b/c"), { exact: true }),
+	];
+	const view = async (stream: ReturnType<Producer["routes"]>) => {
+		const value = new Map<Path.Valid, WireRoute>();
+		const done = (async () => {
+			for await (const event of stream) {
+				if (event.kind === "end" || event.kind === "offline") value.delete(event.prefix);
+				else value.set(event.prefix, event.route);
+			}
+		})();
+		await settle();
+		return {
+			value,
+			close: () => {
+				stream.close();
+				return done;
+			},
+		};
+	};
+	const fresh = async (origin: Producer) => {
+		const views = await Promise.all(listings(origin).map(view));
+		const values = views.map(({ value }) => new Map(value));
+		await Promise.all(views.map(({ close }) => close()));
+		return values;
+	};
+	type Live = {
+		params: { kind: "route" | "claim"; at: number; deeper: number; identity: number; epoch: bigint };
+		cost: bigint;
+		handle: { setCost(cost: bigint): void; close(): void };
+	};
+	const open = (origin: Producer, { params, cost }: Omit<Live, "handle">) => {
+		const options = { cost, identity: { id: identities[params.identity], epoch: params.epoch } };
+		if (params.kind === "route") return origin.route(exact[params.at], options);
+		const filed = chain[Math.min(params.at + params.deeper, chain.length - 1)];
+		return origin.scope(Path.empty(), Path.Prefixes.parse([filed])).claim(chain[params.at], options);
+	};
+	const run = async (ops: readonly (typeof op extends fc.Arbitrary<infer T> ? T : never)[]) => {
+		const origin = new Producer();
+		const kept = await Promise.all(listings(origin).map(view));
+		const live: Live[] = [];
+		// Every route a distinct cost, so no ranking falls to arrival order, which a rebuild reorders.
+		let cost = 0n;
+		for (const step of ops) {
+			if (step.kind === "close" || step.kind === "price") {
+				if (live.length === 0) continue;
+				const index = step.which % live.length;
+				if (step.kind === "close") live.splice(index, 1)[0].handle.close();
+				else {
+					live[index].cost = ++cost;
+					live[index].handle.setCost(live[index].cost);
+				}
+			} else {
+				const params = { deeper: 0, ...step };
+				if (
+					params.kind === "route" &&
+					live.some((item) => item.params.kind === "route" && item.params.at === params.at)
+				)
+					continue;
+				const item = { params, cost: ++cost };
+				live.push({ ...item, handle: open(origin, item) });
+			}
+			await settle();
+			expect(kept.map(({ value }) => value)).toEqual(await fresh(origin));
+		}
+		const rebuilt = new Producer();
+		for (const item of live) open(rebuilt, item);
+		expect(kept.map(({ value }) => value)).toEqual(await fresh(rebuilt));
+		// A write while no listing is open still reaches the next one.
+		await Promise.all(kept.map(({ close }) => close()));
+		await settle();
+		const last = live.pop();
+		if (last) {
+			last.handle.close();
+			rebuilt.close();
+			const again = new Producer();
+			for (const item of live) open(again, item);
+			expect(await fresh(origin)).toEqual(await fresh(again));
+			again.close();
+		}
+		origin.close();
+		rebuilt.close();
+	};
+	await fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 12 }), run), { seed: 0x6c6973, numRuns: 200 });
+});
+
 test("a scope's merged covering prefixes never supersede across prefixes", async () => {
 	const origin = new Producer();
 	const identity = Identity.random();

@@ -30,16 +30,17 @@ so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. 
 exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
 `moq-tokio` and `moq-relay` fail to resolve the path dependency.
 `kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check.
-`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
-0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
-`CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
-against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
+`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`;
+[moq-dev/moq#10064](https://github.com/moq-dev/moq/pull/10064)), so kodecs's `kodecs-rtmp` can depend on it,
+and main's `rs/kio` is 0.7.0 too: the release-to-main merge keeps release's `CHANGELOG.md` entry and its
+`0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged against 0.7.0 (checked
+2026-12-01). At the cut, check kio against crates.io like the rest and bump it past 0.7.0 if it changed since.
+crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
 kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
-`kopus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
-c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at its own
-`0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
+`kodecs-opus` and `kodecs-rtmp` publish from moq-dev/kodecs on their own version lines; check that the
+versions `moq-audio` and `moq-rtmp` require are on crates.io before publishing them.
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
 trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
@@ -96,7 +97,7 @@ release-plz has published every package it bumps (the API diff's baselines), a
 PR on `main` sets `phase` in `version.json` to `additive` (the cut PR keeps
 the old phase, so its API diff only reports its breaks) and performs the re-split the root
 [questline](/quest/README.md) describes. This epic's remaining publication and
-adoption quests move to a release epic in m0, m3's other quests sort by kind
+adoption quests move to m1's release epic, m3's other quests sort by kind
 into m1 (additive), m2 (API breaks) and m3 (wire changes), m4 stays, m5 moves
 to m6 with its `Required` and a new empty m5 requires the wire cut too, each
 milestone README's Goal and current Plan rule are rewritten for its new
@@ -108,8 +109,7 @@ quests waiting on it, and rewrites every link to a moved path. Each cut
 recurs as one of two quests, which keep their Goal, these recurrence
 paragraphs, and the cut gate template with its decision:
 
-- **The on-demand cut**, `/quest/m0/release/cut.md` in m0's release epic
-  (created if the cut moved nothing there): the next additive or API cut. It
+- **The on-demand cut**, `/quest/m1/release/cut.md` in m1's release epic: the next additive or API cut. It
   has no `Required` and a `## Waiting` item for the maintainer's instruction
   naming the cut and its kind. Any quest that waits only for the next
   publication requires it. Every cut's PR, the wire cut's included, removes
@@ -128,8 +128,13 @@ The wire cut lives in m4 because no quest requires one in a later milestone,
 so it sits in or after m3, the last milestone it waits on; m3 can't hold it,
 since a quest can't require the milestone that holds it. A milestone can't
 require the cut it holds either, so m4 stays open and the gate covers the
-milestones after it. The on-demand cut waits on no milestone, so it stays in
-m0, where its publication follow-ups live and anything can require it.
+milestones after it. The on-demand cut waits on no milestone. It lives in m1, with its
+publication follow-ups (decided 2026-12-01, [questline](/quest/README.md);
+rejected: m0, m3, m4). Not m0: anything in m0 blocks every release, so a cut
+there would block itself, and so would follow-ups that run after it. Not m3:
+the wire cut requires m3 whole, and a cut re-created there would never let it
+start. Not m4: nothing in m1 to m3 could require it. A quest that waits only
+for the next publication joins m1 or later so it can require it.
 
 Each run follows its kind:
 
@@ -140,7 +145,7 @@ Each run follows its kind:
   review](/quest/m3/release/api-review.md), the [feature
   review](/quest/m3/release/feature-review.md), the [Cargo feature
   review](/quest/m3/release/feature-flags.md), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m0's release
+  audit](/quest/m3/release/migrate-audit.md) in m1's release
   epic, each keeping
   its Goal and recurrence paragraph, scoped to what changed since the last
   breaking cut and requiring nothing, and add them to the cut's
@@ -148,7 +153,7 @@ Each run follows its kind:
 - **Wire**, which ends the cycle: finalize the cycle's wire version, then,
   once it merges into `release` and its packages are published, set `phase`
   back to `additive` on `main`, and shift the milestones: remaining
-  publication and adoption quests to m0, m4's quests other than the wire cut
+  publication and adoption quests to m1's release epic, m4's quests other than the wire cut
   by kind into m1, m2 and m3, m5's to m4, and m6 stays the deferred bucket.
   Rewrite the Goal and the current Plan rule of each milestone it moves (m4,
   m5, m6) to match, so no README keeps a rule from an older split.
@@ -345,6 +350,24 @@ candidate:
   Most of the moq-net ones have no same-named test under main's `tests/integration/`, so before deleting
   one, name the main test covering its behavior or port it there. Also delete the API reports for packages main deleted
   (such as `js/flate/api/` and `js/binary/api/`).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ the cut keeps main's cluster drain. Release's
+  `Restart::Wait` for cluster dials ([f1e8cb6fc9](https://github.com/moq-dev/moq/commit/f1e8cb6fc9),
+  from [moq-dev/moq#6423](https://github.com/moq-dev/moq/pull/6423)) holds a peer on a draining relay
+  until it closes. Main replaced it with `Restart::Handoff`
+  ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), whose Decisions record the
+  maintainer's choice) and then deleted `Wait`
+  ([moq-dev/moq#8954](https://github.com/moq-dev/moq/pull/8954)). Under `Handoff`, a peer redials only
+  from a session that is already healthy (up past `backoff.healthy`, 1 s by default) when the
+  GOAWAY arrives; a redial drained before it is healthy waits for the close instead. Session age
+  limits how often a peer redials rather than capping the count: if a redial's GOAWAY arrives
+  after the threshold (such as behind authorization slower than 1 s, while no replacement listens),
+  the peer redials again, at most once per `backoff.healthy`, until the drain deadline. Cluster
+  peers authorize locally in milliseconds, so in practice the GOAWAY arrives promptly, which is the
+  case `tests/integration/cluster_drain.rs` covers with one redial per peer. The merge takes main's `rs/moq-relay/src/cluster.rs`,
+  `rs/moq-tokio/src/connection.rs`, and `doc/bin/relay/cluster.md`, and drops release's
+  `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
+  notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
+  0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's
   PR). Read both results on the cut PR rather than repeating them by hand.

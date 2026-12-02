@@ -316,7 +316,7 @@ pub(super) fn create_after_loss(
 		let lost = writer
 			.create_group(moq_net::frame::Frame::new(lost, bytes::Bytes::new()))
 			.unwrap();
-		writer.drop_groups(lost.start..lost.start + 1, moq_net::StreamError::NotFound);
+		writer.drop_groups(lost.start..lost.start + 1);
 	}
 	group
 }

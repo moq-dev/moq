@@ -168,6 +168,15 @@ pub const DEFAULT_SEND_WINDOW: u64 = 4 << 20;
 /// the PING interval, derived from it, keeps a live but quiet peer from reaching it.
 pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default idle timeout of a QMux session (WebSocket, TCP, TLS, Unix) when `quic.idle_timeout`
+/// is unset.
+///
+/// Longer than QUIC's: QUIC probes an unheard peer every PING interval past its congestion
+/// window, but a QMux probe waits behind TCP, whose retransmits back off exponentially, so after
+/// an outage the peer may not hear the next one until about twice the outage has passed. 30s
+/// keeps a session through the outages QUIC's 10s survives.
+pub(crate) const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -202,10 +211,13 @@ pub struct Config {
 	)]
 	pub gso: Option<bool>,
 
-	/// Idle timeout before an inactive connection is dropped. Defaults to 10s; `none`
-	/// turns it off, and zero is refused.
+	/// Idle timeout before an inactive connection is dropped. Defaults to 10s for QUIC and
+	/// 30s for QMux (WebSocket, TCP, TLS, Unix), whose probes wait behind TCP's retransmit
+	/// backoff; set, it applies to both. `none` turns it off, and zero is refused. With it off on
+	/// both ends a quiet QMux session sends nothing, so a proxy with its own idle limit
+	/// (Cloudflare's is about 100s) may close it; QUIC keeps probing.
 	///
-	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it.
+	/// Both ends use the smaller of their timeouts, so either side can shorten it.
 	#[usage(
 		name = "quic-idle-timeout",
 		long = "quic-idle-timeout",
@@ -215,13 +227,18 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub idle_timeout: Option<crate::cli::Bound>,
 
-	/// PING interval. Defaults to under a third of
-	/// the idle timeout both ends settle on (3s against the 10s default), so changing
-	/// the idle timeout needs no matching change here.
+	/// How long the peer may go unheard before a PING probes it. Defaults to 3/10 of the
+	/// effective idle timeout: the one both ends settle on, but never less than three probe
+	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
+	/// timeout needs no matching change here. The peer counts as stale once unheard for
+	/// twice the interval.
 	///
-	/// Set it for a NAT binding that lives shorter than the idle timeout. A value no
-	/// shorter than the negotiated idle timeout could never keep the connection up,
-	/// so it is capped at the derived interval. Zero is refused.
+	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner
+	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window
+	/// before the idle timeout closes the session, and one under the path's round trip reports
+	/// the peer stale before each probe's answer can arrive. A value no shorter than the
+	/// effective idle timeout could never keep the connection up, so the derived interval runs
+	/// instead. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
 		long = "quic-ping-interval",
@@ -236,35 +253,6 @@ pub struct Config {
 	#[usage(skip)]
 	#[serde(default, skip_serializing)]
 	pub(crate) keep_alive: Option<crate::cli::Duration>,
-
-	/// Report a session's peer stale once it goes unheard this long, probing it once half of
-	/// this passes. A stale peer's routes rank below every other's until it is heard again.
-	/// Set it with `keep_alive_hard`; unset (the default) probes nothing and never reports
-	/// staleness.
-	///
-	/// Every session built from this section probes, so a relay sets it on its peer links
-	/// (`[limits.peer.quic]`) rather than here, which would probe every local client too. A
-	/// session that cannot be probed (qmux draft-00) runs unprobed with a warning, and a peer's
-	/// shorter idle timeout closes a quiet session first and caps `soft`.
-	#[usage(
-		name = "quic-keep-alive-soft",
-		long = "quic-keep-alive-soft",
-		env = "MOQ_QUIC_KEEP_ALIVE_SOFT",
-		setting = "quic.keep_alive_soft"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub keep_alive_soft: Option<crate::cli::Duration>,
-
-	/// Close a session whose peer goes unheard this long, as an idle timeout. Set with
-	/// `keep_alive_soft`, longer than it and no longer than the idle timeout.
-	#[usage(
-		name = "quic-keep-alive-hard",
-		long = "quic-keep-alive-hard",
-		env = "MOQ_QUIC_KEEP_ALIVE_HARD",
-		setting = "quic.keep_alive_hard"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub keep_alive_hard: Option<crate::cli::Duration>,
 
 	/// Enable path MTU discovery. Defaults to off.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -615,19 +603,6 @@ impl Config {
 		if self.keylog.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
 			return Err(crate::Error::KeylogUnset);
 		}
-		let keep_alive = keep_alive("quic", self.keep_alive_soft, self.keep_alive_hard)?;
-		let idle_timeout = self.resolve().idle_timeout;
-		// The transport runs a longer `hard`, since a peer's shorter idle timeout can't be known,
-		// but this one is: the idle timer would close a quiet peer first, so `hard` would never
-		// be reached.
-		if let (Some(keep_alive), Some(idle_timeout)) = (keep_alive, idle_timeout)
-			&& keep_alive.hard() > idle_timeout
-		{
-			return Err(crate::Error::KeepAlive(
-				"quic.keep_alive_hard would never be reached past quic.idle_timeout, which closes a quiet peer first"
-					.to_string(),
-			));
-		}
 		self.validate_limits()
 	}
 
@@ -654,7 +629,6 @@ impl Config {
 		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
-		transport.ping_interval = resolved.ping_interval;
 		match transport.validate() {
 			Ok(()) => {}
 			Err(ConfigError::Limits(LimitsError::MaxStreams)) => return Err(crate::Error::StreamsRange),
@@ -664,8 +638,8 @@ impl Config {
 			Err(ConfigError::Limits(LimitsError::StreamReceiveWindow)) => {
 				return Err(crate::Error::WindowRange("stream_receive_window"));
 			}
+			Err(ConfigError::Limits(LimitsError::PingInterval)) => return Err(crate::Error::PingIntervalZero),
 			Err(ConfigError::IdleTimeout) => return Err(crate::Error::IdleTimeoutRange),
-			Err(ConfigError::PingInterval) => return Err(crate::Error::PingIntervalZero),
 			Err(err) => unreachable!("only the limits, idle timeout, and PING interval are set: {err}"),
 		}
 
@@ -685,17 +659,15 @@ impl Config {
 	/// here as the default rather than the value that was written.
 	pub fn resolve(&self) -> Resolved {
 		let idle_timeout = self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into);
-		// Unset stays unset: the backend derives it from the negotiated idle timeout.
+		// Unset stays unset: the backend derives it from the effective idle timeout.
 		let ping_interval = self.ping_interval.map(Into::into);
 
 		Resolved {
 			max_streams: self.max_streams.unwrap_or(DEFAULT_MAX_STREAMS),
 			gso: self.gso,
 			idle_timeout,
+			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
-			keep_alive: keep_alive("quic", self.keep_alive_soft, self.keep_alive_hard)
-				.ok()
-				.flatten(),
 			mtu_discovery: self.mtu_discovery.unwrap_or(false),
 			congestion_control: self.congestion_control.unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
@@ -705,42 +677,6 @@ impl Config {
 			keylog: self.keylog.clone(),
 		}
 	}
-}
-
-/// `keep_alive`'s `hard`, rounded up to the whole milliseconds a QMux idle timeout carries, since
-/// QMux truncates it.
-pub(crate) fn qmux_hard(keep_alive: moq_net::transport::KeepAlive) -> Duration {
-	let millis = keep_alive.hard().as_nanos().div_ceil(1_000_000);
-	Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
-}
-
-/// The session keep-alive the `<section>.keep_alive_soft` and `keep_alive_hard` keys describe:
-/// both or neither, each nonzero, and `hard` past `soft`.
-pub fn keep_alive(
-	section: &str,
-	soft: Option<crate::cli::Duration>,
-	hard: Option<crate::cli::Duration>,
-) -> crate::Result<Option<moq_net::transport::KeepAlive>> {
-	let (soft, hard) = match (soft, hard) {
-		(None, None) => return Ok(None),
-		(Some(soft), Some(hard)) => (Duration::from(soft), Duration::from(hard)),
-		_ => {
-			return Err(crate::Error::KeepAlive(format!(
-				"{section}.keep_alive_soft and {section}.keep_alive_hard are set together"
-			)));
-		}
-	};
-	let order = || {
-		crate::Error::KeepAlive(format!(
-			"{section}.keep_alive_soft must be nonzero and shorter than {section}.keep_alive_hard"
-		))
-	};
-	if hard <= soft {
-		return Err(order());
-	}
-	moq_net::transport::KeepAlive::new(soft, hard)
-		.map(Some)
-		.map_err(|_| order())
 }
 
 /// Every knob at its default, which is what an untouched [`Config`] resolves to.
@@ -768,14 +704,14 @@ pub struct Resolved {
 	pub gso: Option<bool>,
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
-	/// PING interval, or `None` to derive it from the negotiated idle timeout with
-	/// [`kuic::transport::ping_interval`].
+	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
+	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
+	pub(crate) qmux_idle_timeout: Option<Duration>,
+	/// PING interval, or `None` to derive it from the effective idle timeout with
+	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
 	pub ping_interval: Option<Duration>,
-	/// The keep-alive every session built from this section runs, reporting a quiet peer
-	/// stale; `None` (the default) for none.
-	pub keep_alive: Option<moq_net::transport::KeepAlive>,
 	/// Whether to run path MTU discovery.
 	pub mtu_discovery: bool,
 	/// Congestion control algorithm, defaulting to [`CongestionControl::Bbr`].
@@ -802,17 +738,7 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
-	/// The idle timeout a QMux session (WebSocket, TCP, Unix) built from this section runs:
-	/// QMux's default, raised to the keep-alive's `hard` so the keep-alive closes a quiet peer.
-	pub fn qmux_idle_timeout(&self) -> Option<Duration> {
-		let idle = qmux::Config::default().idle_timeout;
-		let Some(keep_alive) = self.keep_alive else {
-			return idle;
-		};
-		idle.map(|idle| idle.max(qmux_hard(keep_alive)))
-	}
-
-	/// The flow-control limits as kuic and qmux spell them.
+	/// The flow-control limits and PING interval as kuic and qmux spell them.
 	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
 
@@ -821,6 +747,7 @@ impl Resolved {
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
 		limits.send_window = NonZeroU64::new(self.send_window);
+		limits.ping_interval = self.ping_interval;
 		limits
 	}
 }
@@ -1057,30 +984,6 @@ mod tests {
 		assert!(reported.contains("--quic-gso / MOQ_QUIC_GSO"), "{reported}");
 		assert!(reported.contains("--server-quic-qlog"), "{reported}");
 		assert!(reported.contains("--quic-qlog / MOQ_QUIC_QLOG"), "{reported}");
-	}
-
-	/// A session keep-alive is off by default, and a `hard` past the idle timeout, which would
-	/// never be reached, is refused at startup, so the configured limit is the one run.
-	#[test]
-	fn keep_alive_hard_fits_the_idle_timeout() {
-		let keep_alive = |soft: u64, hard: u64| Config {
-			keep_alive_soft: Some(Duration::from_secs(soft).into()),
-			keep_alive_hard: Some(Duration::from_secs(hard).into()),
-			..Default::default()
-		};
-		assert_eq!(Config::default().resolve().keep_alive, None);
-		let fits = keep_alive(2, 10);
-		fits.validate().unwrap();
-		assert_eq!(
-			fits.resolve().keep_alive,
-			Some(moq_net::transport::KeepAlive::new(Duration::from_secs(2), Duration::from_secs(10)).unwrap())
-		);
-		assert!(matches!(keep_alive(2, 11).validate(), Err(crate::Error::KeepAlive(_))));
-		let longer = Config {
-			idle_timeout: Some(Duration::from_secs(30).into()),
-			..keep_alive(2, 11)
-		};
-		longer.validate().unwrap();
 	}
 
 	/// The backends convert this duration with an infallible-by-panic `expect`, and the

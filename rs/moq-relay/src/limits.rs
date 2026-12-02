@@ -135,25 +135,16 @@ pub struct Quic {
 		setting = "limits.peer.quic.send_window"
 	)]
 	pub send_window: std::num::NonZeroU64,
-	/// Report a peer link stale once it goes unheard this long, ranking its routes below
-	/// every other's until it is heard again; see `[quic]`'s `keep_alive_soft`. Unset (the
-	/// default) probes nothing. Set with `keep_alive_hard`.
+	/// How long a peer link may go unheard before a PING probes it, in place of `[quic]`'s; the
+	/// link counts as stale, and its routes drain, once unheard for twice it. Unset (the
+	/// default) keeps `[quic]`'s cadence.
 	#[usage(
-		long = "limits-peer-quic-keep-alive-soft",
-		env = "MOQ_LIMITS_PEER_QUIC_KEEP_ALIVE_SOFT",
-		setting = "limits.peer.quic.keep_alive_soft"
+		long = "limits-peer-quic-ping-interval",
+		env = "MOQ_LIMITS_PEER_QUIC_PING_INTERVAL",
+		setting = "limits.peer.quic.ping_interval"
 	)]
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub keep_alive_soft: Option<moq_tokio::cli::Duration>,
-	/// Close a peer link that goes unheard this long, as an idle timeout. Set with
-	/// `keep_alive_soft`, longer than it and no longer than `[quic]`'s idle timeout.
-	#[usage(
-		long = "limits-peer-quic-keep-alive-hard",
-		env = "MOQ_LIMITS_PEER_QUIC_KEEP_ALIVE_HARD",
-		setting = "limits.peer.quic.keep_alive_hard"
-	)]
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub keep_alive_hard: Option<moq_tokio::cli::Duration>,
+	pub ping_interval: Option<moq_tokio::cli::Duration>,
 }
 
 impl Default for Quic {
@@ -167,8 +158,7 @@ impl Default for Quic {
 			max_streams: std::num::NonZeroU64::new(10 * moq_tokio::quic::DEFAULT_MAX_STREAMS).expect("non-zero"),
 			receive_window: window,
 			send_window: window,
-			keep_alive_soft: None,
-			keep_alive_hard: None,
+			ping_interval: None,
 		}
 	}
 }
@@ -184,17 +174,7 @@ impl Quic {
 			self.receive_window.get() >= min,
 			"invalid [limits.peer.quic]: receive_window must be at least {min} bytes to fit the largest message"
 		);
-		self.keep_alive().context("invalid [limits.peer.quic]")?;
 		Ok(())
-	}
-
-	/// The keep-alive a peer link runs, or `None` for none.
-	pub(crate) fn keep_alive(&self) -> anyhow::Result<Option<moq_net::transport::KeepAlive>> {
-		Ok(moq_tokio::quic::keep_alive(
-			"limits.peer.quic",
-			self.keep_alive_soft,
-			self.keep_alive_hard,
-		)?)
 	}
 
 	/// Apply these limits to the `[quic]` section a peer link is dialed with.
@@ -202,9 +182,8 @@ impl Quic {
 		quic.max_streams = Some(self.max_streams.get());
 		quic.receive_window = Some(self.receive_window.get());
 		quic.send_window = Some(self.send_window.get());
-		if self.keep_alive_soft.is_some() {
-			quic.keep_alive_soft = self.keep_alive_soft;
-			quic.keep_alive_hard = self.keep_alive_hard;
+		if self.ping_interval.is_some() {
+			quic.ping_interval = self.ping_interval;
 		}
 	}
 
@@ -214,6 +193,7 @@ impl Quic {
 		limits.max_streams = Some(self.max_streams);
 		limits.receive_window = Some(self.receive_window);
 		limits.send_window = Some(self.send_window);
+		limits.ping_interval = self.ping_interval.map(Into::into);
 		limits
 	}
 }
@@ -223,4 +203,30 @@ fn resolve(announces: usize, live_edges: u64) -> moq_net::session::Limits {
 	limits.announces = announces;
 	limits.live_edges = (live_edges > 0).then_some(live_edges);
 	limits
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+
+	/// A peer `ping_interval` reaches both accepted and dialed links; unset keeps `[quic]`'s.
+	#[test]
+	fn peer_ping_interval_applies_to_both_directions() {
+		let mut peer = Quic::default();
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.ping_interval = Some(Duration::from_secs(4).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_secs(4).into()));
+		assert_eq!(peer.limits().ping_interval, None);
+
+		peer.ping_interval = Some(Duration::from_millis(500).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_millis(500).into()));
+		assert_eq!(peer.limits().ping_interval, Some(Duration::from_millis(500)));
+
+		peer.ping_interval = Some(Duration::ZERO.into());
+		assert!(peer.validate().is_err(), "a zero interval is refused");
+	}
 }

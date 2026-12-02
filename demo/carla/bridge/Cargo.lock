@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -875,6 +875,17 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
 dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-nvenc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f2b264a5daf7e17d86d977a427e0325e47cbc1bd0e733e7e6930bac51857a6f"
+dependencies = [
+ "cudarc",
+ "libloading 0.9.1",
  "thiserror 2.0.21",
 ]
 
@@ -1045,15 +1056,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-nvenc"
-version = "0.1.2"
-dependencies = [
- "cudarc",
- "libloading 0.9.1",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "moq-video"
 version = "0.1.10"
 dependencies = [
@@ -1068,12 +1070,12 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-nvenc",
  "libc",
  "libloading 0.9.1",
  "linux-raw-sys",
  "moq-mux",
  "moq-net",
- "moq-nvenc",
  "objc2",
  "objc2-av-foundation",
  "objc2-core-foundation",

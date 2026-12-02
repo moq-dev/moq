@@ -119,7 +119,7 @@ Match the variants instead: `U8Planar | S16Planar | S32Planar | F32Planar` for p
   - Updated callers of another crate's change, no moq-audio surface change: #9967, #9930, #9848, #9875, #9719, #9794, #9714, #9490, #9467, #9409, #9359, #9265, #9196, #9150, #9054, #8984, #8977, #8961, #8638, #8220, #8298, #8247, #8007, #7806, #7678, #7864, #7729, #7652, #7218, #7027, #7172, #7110, #6937, #6783, #6750, #6171, #6138, #6298, #6595, #6176, #5924, #5930, #5725, #5732, #5681, #5715, #5311, #5429, #5288, #5083, #4826, #4973, #4034, #4032, #4242.
   - Internal: #6421 (codec resource release), #9996 (moq-opus dependency renamed kopus; no moq-audio API).
 
-## rs/kopus (kopus unpublished -> 0.1.0)
+## rs/kopus (kopus unpublished; moved to moq-dev/kodecs as kodecs-opus 0.1.0)
 
 ### Corrections to `## Unreleased`
 
@@ -135,7 +135,7 @@ None.
 
 ### Disposition
 
-- No note needed: #9996 (first publish; `moq-opus` was never published, so there is no predecessor to migrate from).
+- No note needed: #9996 (`moq-opus` was never published, so there is no predecessor to migrate from), and [#10050](https://github.com/moq-dev/moq/pull/10050) moved the crate to moq-dev/kodecs, which first-published it as `kodecs-opus` 0.1.0; this cut publishes neither `kopus` nor `kodecs-opus`, and `moq-audio`'s use of it is internal.
 
 ## rs/moq-opus (moq-opus, never published; now kopus)
 
@@ -318,54 +318,53 @@ moq-video no longer reads `MOQ_VAAPI_DEVICE`, `MOQ_V4L2_ENCODER`, or `MOQ_V4L2_D
   - Behavior only: #9714 (a clockless source catalog is mirrored on the source timeline), #7164 (capture default, not transcode surface).
   - Updated callers of another crate's change, no moq-transcode surface change: #9967, #9979, #9924, #9848, #9719, #9686, #9490, #9409, #9316, #9281, #9223, #9265, #9228, #9130, #9150, #9054, #8910, #8977, #8961, #8852, #8851, #8638, #8220, #8372, #8276, #8121, #8017, #7806, #7607, #7678, #7736, #7873, #7729, #7652, #7691, #7597, #7218, #7027, #7036, #7172, #6783, #6752, #6751, #6750, #6744, #6760, #6464, #6428, #6465, #6171, #6298, #6526, #6249, #6060, #5930, #5725, #5808, #5681, #5715, #5664, #5560, #4904, #4915, #4034, #4295, #4152, #4032.
 
-## rs/moq-nvenc (moq-nvenc 0.1.2 -> 0.22.0)
+## rs/moq-nvenc (moq-nvenc 0.1.2: retired; now kodecs-nvenc 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-nvenc` and its `MIGRATE.md` moved to moq-dev/kodecs as `kodecs-nvenc`
+([#10055](https://github.com/moq-dev/moq/pull/10055)), so this crate gets no
+0.22 release; its final patch only points at `kodecs-nvenc`. `kodecs-nvenc`'s
+`MIGRATE.md` covers #9363 and #8693 but not #8461. The note below has no guide
+in this repository to live in: put it in the cut's top-level release notes,
+where `doc/setup/upgrade.md` links `kodecs-nvenc`'s guide.
 
 ### Missing notes
 
-#### Sessions and their buffers stay on one thread ([#9363](https://github.com/moq-dev/moq/pull/9363))
+#### moq-nvenc is now kodecs-nvenc ([#10055](https://github.com/moq-dev/moq/pull/10055), [#9363](https://github.com/moq-dev/moq/pull/9363), [#8693](https://github.com/moq-dev/moq/pull/8693), [#8461](https://github.com/moq-dev/moq/pull/8461))
 
-`Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`, since NVENC binds them to the CUDA context current on the creating thread. Create the `Session` and its buffers on the thread that encodes with them, and send only the encoded bytes (or a channel message) to other threads.
+Replace `moq-nvenc = "0.1"` with `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `kodecs_nvenc::`. Against `moq-nvenc` 0.1.2, `kodecs-nvenc` 0.1.0 also:
 
-- `Session::register_cuda_resource` is `unsafe`: the caller vouches that the buffer holds `pitch` bytes per row for the session's height.
-- `Session::encode_picture` and `end_of_stream` take `&mut self`. `encode_picture`'s error is `Rejected<I>`: read `.error`, and reuse `.input` and `.output` to retry after `EncoderBusy`.
-- Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
-
-#### Registering a resource no longer maps it ([#8693](https://github.com/moq-dev/moq/pull/8693))
-
-`Session::register_cuda_resource` no longer maps. Call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
-
-#### Windows is unsupported ([#8461](https://github.com/moq-dev/moq/pull/8461))
-
-Windows no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`; loading fails there with `LoadError`, as on macOS.
+- Binds sessions and their buffers to one thread: `Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`. Create the `Session` and its buffers on the thread that encodes with them.
+- Makes `Session::register_cuda_resource` `unsafe` (the caller vouches that `pitch` is the row stride in bytes and that the allocation covers every plane of the session's format at that stride, e.g. 1.5 × `pitch` × height for NV12), and has `Session::encode_picture` and `end_of_stream` take `&mut self`; `encode_picture`'s error is `Rejected<I>`, which hands back `.input` and `.output` to retry after `EncoderBusy`. Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
+- No longer maps a resource when registering it: call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
+- Drops Windows: it no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`, and loading fails there with `LoadError`, as on macOS.
 
 ### Auto-trait changes
 
-- `RegisteredResource`, `Buffer`, `Submission`, and `Bitstream` lost `Send` ([#9363](https://github.com/moq-dev/moq/pull/9363)): intended soundness fix (the old `unsafe impl Send` let CUDA-context-bound handles cross threads). Covered by "Sessions and their buffers stay on one thread".
+- `RegisteredResource`, `Buffer`, `Submission`, and `Bitstream` lost `Send` ([#9363](https://github.com/moq-dev/moq/pull/9363)): intended soundness fix (the old `unsafe impl Send` let CUDA-context-bound handles cross threads). Covered by the Missing note above.
 
 ### Disposition
 
-- Covered by the Missing notes above: #8461, #8693, #9363.
+- Covered by the Missing note above: #10055, #9363, #8693, #8461.
 - No note needed: #4032 (updated callers only).
 
-## rs/moq-v4l (moq-v4l 0.1.0 -> 0.22.0)
+## rs/moq-v4l (moq-v4l 0.1.0: retired; now kodecs-v4l 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-v4l` and its `MIGRATE.md` moved to moq-dev/kodecs as `kodecs-v4l`
+([#10052](https://github.com/moq-dev/moq/pull/10052)), so this crate gets no
+0.22 release; its final patch only points at `kodecs-v4l`. The note below has
+no guide in this repository to live in: put it in the cut's top-level release
+notes, where `doc/setup/upgrade.md` links `kodecs-v4l`'s guide.
 
 ### Missing notes
 
-#### Controls are gone, and a variant typo is fixed ([#7459](https://github.com/moq-dev/moq/pull/7459))
+#### moq-v4l is now kodecs-v4l ([#10052](https://github.com/moq-dev/moq/pull/10052), [#7459](https://github.com/moq-dev/moq/pull/7459), [#9366](https://github.com/moq-dev/moq/pull/9366))
 
-`moq_v4l::control`, `moq_v4l::Control`, and `Device::{query_controls, control, set_control, set_controls}` are removed, along with the empty `v4l2::videodev` module. Use the raw `v4l2` ioctl layer for controls. `buffer::Type::VbiCaputre` is `VbiCapture` (still value 4).
+Replace `moq-v4l = "0.1"` with `kodecs-v4l = "0.1"` and `moq_v4l::` with `kodecs_v4l::`. Against `moq-v4l` 0.1.0, `kodecs-v4l` 0.1.0 also:
 
-#### File descriptors close themselves ([#9366](https://github.com/moq-dev/moq/pull/9366))
-
-`v4l2::open` returns `io::Result<OwnedFd>`, and `v4l2::close` is removed: keep the `OwnedFd`, drop it to close, and pass `fd.as_raw_fd()` to `ioctl` and `mmap`. `io::mmap::Stream` has no lifetime parameter: write `Stream` for `Stream<'_>` or `Stream<'static>`. Output mmap streams now stream, and `with_buffers` fails on zero buffers.
+- Removes `control`, `Control`, `Device::{query_controls, control, set_control, set_controls}`, and the empty `v4l2::videodev` module. Use the raw `v4l2` ioctl layer for controls.
+- Spells `buffer::Type::VbiCaputre` as `VbiCapture` (still value 4).
+- Returns `io::Result<OwnedFd>` from `v4l2::open` and removes `v4l2::close`: keep the `OwnedFd`, drop it to close, and pass `fd.as_raw_fd()` to `ioctl` and `mmap`.
+- Drops `io::mmap::Stream`'s lifetime parameter: write `Stream` for `Stream<'_>` or `Stream<'static>`. Output mmap streams now stream, and `with_buffers` fails on zero buffers.
 
 ### Auto-trait changes
 
@@ -373,7 +372,7 @@ None.
 
 ### Disposition
 
-- Covered by the Missing notes above: #7459, #9366.
+- Covered by the Missing note above: #10052, #7459, #9366.
 
 ## rs/moq-vaapi (moq-vaapi 0.2.1 -> 0.22.0)
 
@@ -802,7 +801,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - The brief's skip list is stale: #9919, #9920, #9923, #9924, #9930, #9956, #9967, #9970, #9979, and #9996 are all merged on HEAD (`18ec1af051`), so this file dispositions them as landed (including `@moq/signals/react`'s removal by #9956).
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
-- `moq-opus` was never published; `kopus` is a first publish, so neither needs a note.
+- `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
 - `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.

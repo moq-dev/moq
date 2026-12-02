@@ -59,8 +59,6 @@ use datagrams::DatagramState;
 pub use datagrams::Datagrams;
 
 mod keep_alive;
-use keep_alive::Liveness;
-pub use keep_alive::{KeepAlive, KeepAliveError};
 
 mod mtud;
 pub mod mux;
@@ -234,13 +232,13 @@ pub(crate) struct Conn<R: Route> {
 	permit_idle_reset: bool,
 	/// Negotiated idle timeout
 	idle_timeout: Option<Duration>,
-	/// PING interval, derived from [`Self::idle_timeout`] unless configured
+	/// The configured PING interval, from [`Limits::ping_interval`]; see [`Self::probe_interval`]
 	ping_interval: Option<Duration>,
-	/// The keep-alive [`Self::set_keep_alive`] started, which replaces [`Self::ping_interval`]
-	liveness: Option<Liveness>,
+	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
+	stale: bool,
 	/// When the peer was last heard: the latest authenticated packet
 	heard: Instant,
-	/// The keep-alive owes a PING-only probe that skips the congestion window and pacer
+	/// A PING-only probe is owed that skips the congestion window and pacer
 	keep_alive_probe: bool,
 	/// The packet numbers of the latest [`MAX_TRACKED_PROBES`] keep-alive probes, oldest first;
 	/// the next one forgets the oldest, so a peer that never acknowledges leaves no more than that
@@ -401,9 +399,8 @@ impl<R: Route> Conn<R> {
 				None | Some(VarInt(0)) => None,
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
-			// Armed only once established, after the peer's parameters set it.
-			ping_interval: None,
-			liveness: None,
+			ping_interval: config.limits.ping_interval,
+			stale: false,
 			heard: now,
 			keep_alive_probe: false,
 			keep_alive_probes_sent: VecDeque::new(),
@@ -1542,7 +1539,7 @@ impl<R: Route> Conn<R> {
 				// A datagram read after the idle deadline, as one buffered while this process was
 				// stopped, finds the connection already timed out: handling it first would restart
 				// the idle timer, and its ACKs would fold the stop into the RTT and so into 3 * PTO.
-				if self.timers.is_expired(Timer::Idle, now) || self.timers.is_expired(Timer::Silent, now) {
+				if self.timers.is_expired(Timer::Idle, now) {
 					self.handle_timeout(now);
 					return;
 				}
@@ -1627,20 +1624,12 @@ impl<R: Route> Conn<R> {
 						false => Error::TimedOut,
 					});
 				}
-				Timer::KeepAlive if self.liveness.is_some() => self.probe(now),
-				Timer::KeepAlive => {
-					trace!("sending keep-alive");
-					self.ping();
-				}
+				Timer::KeepAlive => self.probe(now),
 				Timer::Stale => {
-					if self.liveness.as_mut().is_some_and(|liveness| liveness.expire(now)) {
+					if !mem::replace(&mut self.stale, true) {
 						debug!("peer is stale");
 						self.streams.waits.wake_stale();
 					}
-				}
-				Timer::Silent => {
-					debug!("keep-alive closing on a silent peer");
-					self.kill(Error::TimedOut);
 				}
 				Timer::LossDetection => {
 					self.on_loss_detection_timeout(now);
@@ -1916,24 +1905,12 @@ impl<R: Route> Conn<R> {
 		self.streams.peak_stream_receive_window()
 	}
 
-	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		let liveness = Liveness::new(keep_alive, self.idle_timeout, self.heard, now)?;
-		let stale = liveness.is_stale();
-		if self
-			.liveness
-			.replace(liveness)
-			.map_or(stale, |old| old.is_stale() != stale)
-		{
-			self.streams.waits.wake_stale();
-		}
-		self.arm_liveness();
-		// The driver reads the new deadlines when it next polls.
-		self.streams.waits.wake_transmit();
-		Ok(())
+	pub fn probes(&self) -> bool {
+		true
 	}
 
 	pub fn is_stale(&self) -> bool {
-		self.liveness.as_ref().is_some_and(Liveness::is_stale)
+		self.stale
 	}
 
 	pub fn poll_stale(&mut self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
@@ -1974,7 +1951,12 @@ impl<R: Route> Conn<R> {
 			self.set_max_concurrent_streams(Dir::Bi, streams);
 			self.set_max_concurrent_streams(Dir::Uni, streams);
 		}
-		// MAX_DATA or MAX_STREAMS may be due, and a new rate moves the pacing deadline.
+		if let Some(interval) = limits.ping_interval {
+			self.ping_interval = Some(interval);
+			self.arm_keep_alive();
+		}
+		// MAX_DATA or MAX_STREAMS may be due, a new rate moves the pacing deadline, and a new PING
+		// interval moves the probe and stale deadlines.
 		self.streams.waits.wake_transmit();
 		Ok(())
 	}
@@ -2707,15 +2689,12 @@ impl<R: Route> Conn<R> {
 		// Version Negotiation packet.
 		if packet.is_some() {
 			self.heard = self.heard.max(now);
-			if let Some(liveness) = &mut self.liveness
-				&& liveness.heard(now)
-			{
+			if mem::take(&mut self.stale) {
 				debug!("peer is live again");
 				self.streams.waits.wake_stale();
 			}
-			self.arm_liveness();
+			self.arm_keep_alive();
 		}
-		self.reset_keep_alive(now);
 		self.reset_idle_timeout(now, space_id);
 		self.permit_idle_reset = true;
 		self.receiving_ecn |= ecn.is_some();
@@ -2765,42 +2744,66 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	fn reset_keep_alive(&mut self, now: Instant) {
-		// A keep-alive counts only what the peer sends; see [`Self::arm_liveness`].
-		if self.liveness.is_some() {
-			return;
-		}
-		let interval = match self.ping_interval {
-			Some(x) if self.state.is_established() => x,
-			_ => return,
-		};
-		// A peer may advertise an idle timeout whose derived interval is too far out to represent;
-		// that keep-alive never fires.
-		match now.checked_add(interval) {
-			Some(deadline) => self.timers.set(Timer::KeepAlive, deadline),
-			None => self.timers.stop(Timer::KeepAlive),
+	/// The interval to probe an unheard peer at, once established: the configured
+	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
+	/// derived from that timeout (see [`transport::ping_interval`])
+	fn probe_interval(&self) -> Option<Duration> {
+		match &self.state {
+			State::Established => {
+				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
+				// probe timeouts, so a peer advertising a tiny idle timeout can't set the probe rate.
+				// Our PTO counts the peer's max_ack_delay while its idle timer counts ours, so a peer
+				// pairing a tiny idle timeout with a far larger max_ack_delay can time out between our
+				// probes. Left as is: only a peer that sends nothing itself is hit, it closes only its own
+				// connection, and RFC 9000 section 10.1.2 leaves keep-alive to the end that wants it.
+				let idle_timeout = self
+					.idle_timeout
+					.map(|timeout| cmp::max(timeout, 3 * self.pto(SpaceId::Data)));
+				Some(transport::ping_interval(self.ping_interval, idle_timeout))
+			}
+			_ => None,
 		}
 	}
 
-	/// Probe an unheard peer under a keep-alive, unless something ack-eliciting went out within half
-	/// of its `soft`, then check again half a `soft` after the latest
-	///
-	/// Ack-eliciting packets on a dead path stay in flight, and PTO probes back off exponentially,
-	/// so this bounds the gap between probes: a path that heals is heard within half a `soft`, even
-	/// with the congestion window full.
-	fn probe(&mut self, now: Instant) {
-		let Some(liveness) = &self.liveness else {
+	/// Arm the probe and stale timers from when the peer was last heard
+	fn arm_keep_alive(&mut self) {
+		let Some(interval) = self.probe_interval() else {
+			self.timers.stop(Timer::KeepAlive);
+			self.timers.stop(Timer::Stale);
 			return;
 		};
-		let after = liveness.probe_after();
+		// A deadline too far out to represent never fires.
+		match self.heard.checked_add(interval) {
+			Some(at) => self.timers.set(Timer::KeepAlive, at),
+			None => self.timers.stop(Timer::KeepAlive),
+		}
+		match self.heard.checked_add(keep_alive::stale_after(interval)) {
+			Some(at) if !self.stale => self.timers.set(Timer::Stale, at),
+			_ => self.timers.stop(Timer::Stale),
+		}
+	}
+
+	/// Probe the unheard peer, unless something ack-eliciting went out within the probe interval,
+	/// then check again an interval after the latest
+	///
+	/// Ack-eliciting packets on a dead path stay in flight, and PTO probes back off exponentially,
+	/// so this bounds the gap between probes: a path that heals is heard within an interval, even
+	/// with the congestion window full.
+	fn probe(&mut self, now: Instant) {
+		let Some(after) = self.probe_interval() else {
+			return;
+		};
 		let sent = self.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
-		match sent.map(|sent| sent.saturating_add(after)).filter(|&at| at > now) {
+		match sent.and_then(|sent| sent.checked_add(after)).filter(|&at| at > now) {
 			Some(at) => self.timers.set(Timer::KeepAlive, at),
 			None => {
 				trace!("queueing keep-alive probe");
 				// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
 				self.keep_alive_probe = true;
-				self.timers.set(Timer::KeepAlive, now.saturating_add(after));
+				match now.checked_add(after) {
+					Some(at) => self.timers.set(Timer::KeepAlive, at),
+					None => self.timers.stop(Timer::KeepAlive),
+				}
 			}
 		}
 	}
@@ -2809,10 +2812,10 @@ impl<R: Route> Conn<R> {
 	/// or pacer holds back
 	///
 	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
-	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window; the send
-	/// rate cap, a local policy rather than the path's, still holds it. It carries
-	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
-	/// `hard` closes the connection. They stay tracked, so an outage's probes are declared lost
+	/// can fall past the idle timeout, so the probe skips both, as a PTO's probe skips the window;
+	/// the send rate cap, a local policy rather than the path's, still holds it. It carries
+	/// only a PING, never stream data, so what it adds is a few dozen bytes per probe interval
+	/// until the idle timeout closes the connection. They stay tracked, so an outage's probes are declared lost
 	/// with the rest and count toward persistent congestion, but only the latest
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
@@ -2877,22 +2880,6 @@ impl<R: Route> Conn<R> {
 			segment_size: None,
 			local_ip: self.local_ip,
 		})
-	}
-
-	/// Arm the keep-alive's probe, stale, and silent timers from when the peer was last heard
-	fn arm_liveness(&mut self) {
-		let Some(liveness) = &self.liveness else {
-			return;
-		};
-		if self.state.is_closed() {
-			return;
-		}
-		self.timers.set(Timer::KeepAlive, liveness.probe_at());
-		match liveness.stale_at() {
-			Some(at) => self.timers.set(Timer::Stale, at),
-			None => self.timers.stop(Timer::Stale),
-		}
-		self.timers.set(Timer::Silent, liveness.silent_at());
 	}
 
 	fn reset_cid_retirement(&mut self) {
@@ -3514,6 +3501,7 @@ impl<R: Route> Conn<R> {
 				self.state = State::Established;
 				// Swap the handshake idle timeout for the negotiated one.
 				self.reset_idle_timeout(now, SpaceId::Data);
+				self.arm_keep_alive();
 				trace!("established");
 				Ok(())
 			}
@@ -4537,15 +4525,7 @@ impl<R: Route> Conn<R> {
 	fn set_peer_params(&mut self, params: TransportParameters) {
 		self.streams.set_params(&params);
 		self.idle_timeout = negotiate_max_idle_timeout(self.config.max_idle_timeout(), Some(params.max_idle_timeout));
-		if let Some(liveness) = &mut self.liveness {
-			liveness.cap(self.idle_timeout);
-			self.arm_liveness();
-		}
-		self.ping_interval = Some(transport::ping_interval(self.config.ping_interval, self.idle_timeout));
-		trace!(
-			"negotiated max idle timeout {:?}, ping interval {:?}",
-			self.idle_timeout, self.ping_interval
-		);
+		trace!("negotiated max idle timeout {:?}", self.idle_timeout);
 		if let Some(info) = params.preferred_address {
 			self.rem_cids
 				.insert(NewConnectionId {
@@ -4770,7 +4750,7 @@ impl<R: Route> Conn<R> {
 			.filter(|&&t| {
 				!matches!(
 					t,
-					Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard | Timer::Stale | Timer::Silent
+					Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard | Timer::Stale
 				)
 			})
 			.filter_map(|&t| Some((t, self.timers.get(t)?)))
@@ -5056,9 +5036,8 @@ pub enum Error {
 	Reset,
 	/// Communication with the peer has lapsed for longer than the negotiated idle timeout
 	///
-	/// If neither side is sending keep-alives, a connection will time out after a long enough idle
-	/// period even if the peer is still reachable. See also [`transport::Config::idle_timeout`]
-	/// and [`transport::Config::ping_interval`].
+	/// A reachable peer answers our PINGs, so this means the path or the peer went away. See also
+	/// [`transport::Config::idle_timeout`] and [`Limits::ping_interval`](crate::Limits::ping_interval).
 	#[error("timed out")]
 	TimedOut,
 	/// The handshake did not finish within [`transport::Config::handshake_timeout`]

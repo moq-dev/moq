@@ -356,7 +356,7 @@ pub enum Error {
 	Duplicate,
 
 	/// A group was created at a key its track declared skipped: a skip says the
-	/// key will never be produced, so it is final. See `track::Producer::skip_to`.
+	/// key will never be produced, so it is final. See `group::Producer::skip`.
 	#[error("key was skipped")]
 	Skipped,
 
@@ -498,8 +498,7 @@ pub enum Error {
 	/// Session and stream unknowns are [`Self::Session`] / [`Self::Stream`], not this.
 	#[error("remote error: code={0}")]
 	Remote(u32),
-	/// The underlying connection reached its transport idle deadline, or a
-	/// [`KeepAlive`](crate::transport::KeepAlive)'s hard limit.
+	/// The underlying connection reached its transport idle deadline.
 	#[error("transport idle timeout")]
 	IdleTimeout,
 }

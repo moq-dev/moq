@@ -143,7 +143,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -167,7 +166,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -200,10 +198,6 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
-	export interface KeepAlive {
-		hard: Clock.Duration;
-		soft: Clock.Duration;
-	}
 	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
@@ -215,7 +209,6 @@ export namespace Connection {
 		cost?: Origin.Cost;
 		enabled?: boolean | Signals.Signal<boolean>;
 		goaway?: Connection.Handover;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
@@ -414,7 +407,7 @@ export namespace Frame {
 		timestamp: Time.Timestamp;
 	}
 	export class Producer {
-		abort(error: Error): void;
+		abort(): void;
 		finish(): Group.Producer;
 		get remaining(): number;
 		readonly size: number;
@@ -460,12 +453,13 @@ export namespace Group {
 	}
 	export class Producer {
 		constructor(start: bigint);
-		abort(error: Error): void;
+		abort(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Group.Consumer;
 		createFrame(info: Frame.Info): Frame.Producer;
 		finish(): Group.Finished;
 		finishAt(end: bigint): Group.Finished;
+		skip(): void;
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
 	}
@@ -835,7 +829,6 @@ export namespace Track {
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		demand(): Track.Demand;
-		dropTo(end: bigint, error: Error): void;
 		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
@@ -844,7 +837,6 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		requests(): Track.Requests;
-		skipTo(end: bigint): void;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		get timescale(): Time.Timescale | null | undefined;
@@ -868,7 +860,7 @@ export namespace Track {
 		close(): void;
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
-		dropGroups(start: bigint, end: bigint, error: Error): void;
+		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
 		skipGroups(start: bigint, end: bigint): void;

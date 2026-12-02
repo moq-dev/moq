@@ -1,15 +1,30 @@
-//! A per-connection keep-alive: probes a quiet peer, reports it stale, and closes on a dead one
+//! Probing a quiet peer: a PING once it has been unheard for the probe interval, and stale once
+//! unheard for twice that, while only the idle timeout closes it
 
 use std::num::NonZeroU64;
 
 use super::*;
-use crate::connection::KeepAlive;
 use crate::entropy;
 use crate::sim::{Bottleneck, Link};
 use crate::{Limits, Rate};
 
-const SOFT: Duration = Duration::from_secs(2);
-const HARD: Duration = Duration::from_secs(10);
+/// The probe interval the tests configure, well under the derived 9 s of the default 30 s idle
+/// timeout
+const PROBE: Duration = Duration::from_secs(1);
+/// How long the peer goes unheard before it turns stale, probing every [`PROBE`]
+const STALE: Duration = Duration::from_secs(2);
+/// The default idle timeout, the only thing that closes a quiet peer
+const IDLE: Duration = Duration::from_secs(30);
+
+/// Probe every `interval` on the live connection `ch`
+fn probe_every(pair: &mut Pair, ch: ConnectionHandle, interval: Duration) {
+	pair.client_conn_mut(ch)
+		.set_limits(Limits {
+			ping_interval: Some(interval),
+			..Limits::default()
+		})
+		.unwrap();
+}
 
 /// A path whose rate collapses to nothing: its queue holds one packet and drops the rest, as a
 /// bufferbloated link does once its queue fills
@@ -31,14 +46,11 @@ fn run(pair: &mut Pair, until: Instant, mut each: impl FnMut(&mut Pair, Instant)
 	}
 }
 
-/// A client running the keep-alive against a server with the default 30 s idle timeout
+/// A client probing every [`PROBE`] against a server with the default 30 s idle timeout
 fn connect() -> (Pair, ConnectionHandle, ConnectionHandle) {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
-	let now = pair.time;
-	pair.client_conn_mut(client_ch)
-		.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
-		.unwrap();
+	probe_every(&mut pair, client_ch, PROBE);
 	(pair, client_ch, server_ch)
 }
 
@@ -46,10 +58,10 @@ fn pings(pair: &mut Pair, ch: ConnectionHandle) -> u64 {
 	pair.client_conn_mut(ch).stats().frame_tx.ping
 }
 
-/// An idle session pings about once per half of `soft` and stays live; a blackholed one turns
-/// stale within `soft`, and live again once the path heals before `hard`
+/// An idle session pings about once per probe interval and stays live; a blackholed one turns
+/// stale within two intervals, and live again once the path heals
 #[test]
-fn stale_within_soft_and_live_once_healed() {
+fn stale_within_two_intervals_and_live_once_healed() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, _) = connect();
 
@@ -77,7 +89,7 @@ fn stale_within_soft_and_live_once_healed() {
 		},
 	);
 	let after = stale.expect("turned stale") - blackholed;
-	assert!(after > SOFT / 2 && after <= SOFT, "stale {after:?} after the blackhole");
+	assert!(after > PROBE && after <= STALE, "stale {after:?} after the blackhole");
 	assert_eq!(woken.wakes(), 1);
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 
@@ -85,23 +97,46 @@ fn stale_within_soft_and_live_once_healed() {
 	pair.to_client = Link::default();
 	let healed = pair.time;
 	let mut live = None;
-	run(&mut pair, healed.saturating_add(SOFT), |pair, at| {
+	run(&mut pair, healed.saturating_add(STALE), |pair, at| {
 		if live.is_none() && !pair.client_conn_mut(client_ch).is_stale() {
 			live = Some(at);
 		}
 	});
 	let after = live.expect("live again") - healed;
 	assert!(
-		after <= SOFT / 2 + Duration::from_millis(100),
+		after <= PROBE + Duration::from_millis(100),
 		"live {after:?} after healing"
 	);
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
-/// A path that stays dead closes the connection as timed out once `hard` passes unheard, well
-/// before the 30 s idle timeout
+/// One probe lost on an idle session doesn't turn the peer stale: the probe's loss recovery and
+/// the next probe both draw an answer within the second interval
 #[test]
-fn dead_path_closes_at_hard() {
+fn one_lost_probe_leaves_the_peer_live() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, _) = connect();
+	pair.drive();
+
+	pair.to_server.loss = 1.0;
+	let before = pings(&mut pair, client_ch);
+	while pings(&mut pair, client_ch) == before {
+		if !pair.step() {
+			pair.time = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).expect("a probe is due");
+		}
+	}
+	pair.to_server.loss = 0.0;
+
+	let end = pair.time.saturating_add(4 * STALE);
+	run(&mut pair, end, |pair, _| {
+		assert!(!pair.client_conn_mut(client_ch).is_stale())
+	});
+	assert!(pings(&mut pair, client_ch) > before + 1);
+}
+
+/// A path that stays dead turns the peer stale but closes the connection only at the idle timeout
+#[test]
+fn dead_path_closes_at_the_idle_timeout() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, _) = connect();
 	pair.drive();
@@ -110,18 +145,14 @@ fn dead_path_closes_at_hard() {
 	pair.to_client = collapsed();
 	let blackholed = pair.time;
 	let mut closed = None;
-	run(
-		&mut pair,
-		blackholed.saturating_add(Duration::from_secs(20)),
-		|pair, at| {
-			if closed.is_none() && pair.client_conn_mut(client_ch).is_closed() {
-				closed = Some(at);
-			}
-		},
-	);
+	run(&mut pair, blackholed.saturating_add(IDLE + STALE), |pair, at| {
+		if closed.is_none() && pair.client_conn_mut(client_ch).is_closed() {
+			closed = Some(at);
+		}
+	});
 	let after = closed.expect("closed") - blackholed;
 	assert!(
-		after > HARD - SOFT && after <= HARD,
+		after > IDLE - STALE && after <= IDLE + PROBE,
 		"closed {after:?} after the blackhole"
 	);
 	let conn = pair.client_conn_mut(client_ch);
@@ -131,17 +162,15 @@ fn dead_path_closes_at_hard() {
 	);
 }
 
-/// The PINGs a client sends while busy sending for `3 * SOFT` over a 1 Mbps bottleneck, every
-/// one of them some other mechanism's (such as MTU discovery's) unless a keep-alive adds its own
-fn busy_pings(keep_alive: bool) -> u64 {
+/// The PINGs a client sends while busy sending for `3 * STALE` over a 1 Mbps bottleneck, every
+/// one of them some other mechanism's (such as MTU discovery's) unless probing every [`PROBE`]
+/// adds its own
+fn busy_pings(probe: bool) -> u64 {
 	entropy::reseed(7);
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
-	if keep_alive {
-		let now = pair.time;
-		pair.client_conn_mut(client_ch)
-			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
-			.unwrap();
+	if probe {
+		probe_every(&mut pair, client_ch, PROBE);
 	}
 	pair.drive();
 	pair.latency = Duration::from_millis(10);
@@ -153,7 +182,7 @@ fn busy_pings(keep_alive: bool) -> u64 {
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
 		.unwrap();
-	let end = pair.time.saturating_add(3 * SOFT);
+	let end = pair.time.saturating_add(3 * STALE);
 	let chunk = [0u8; 1000];
 	let mut accepted = None;
 	while pair.time < end {
@@ -176,17 +205,17 @@ fn busy_pings(keep_alive: bool) -> u64 {
 	pings(&mut pair, client_ch) - before
 }
 
-/// A session busy sending hears the peer's ACKs, so the keep-alive adds no PING
+/// A session busy sending hears the peer's ACKs, so probing adds no PING
 #[test]
 fn busy_session_pays_nothing() {
 	let _guard = subscribe();
 	assert_eq!(busy_pings(true), busy_pings(false));
 }
 
-/// How long after healing an `outage` a client blackholed mid-send hears its peer again (`SOFT` if
-/// it never does): the dead path fills its congestion window with packets nothing acknowledges,
-/// and its PTO probes back off further apart than `soft`. A `straggler` lets one of the peer's
-/// packets through that long into the outage.
+/// How long after healing an `outage` a client blackholed mid-send hears its peer again (`STALE`
+/// if it never does): the dead path fills its congestion window with packets nothing
+/// acknowledges, and its PTO probes back off further apart than the probe interval. A
+/// `straggler` lets one of the peer's packets through that long into the outage.
 fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
@@ -217,7 +246,7 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 			chunks.finalize();
 		}
 	};
-	let busy = pair.time.saturating_add(SOFT);
+	let busy = pair.time.saturating_add(STALE);
 	run(&mut pair, busy, |pair, _| send(pair));
 
 	pair.to_server = collapsed();
@@ -240,26 +269,26 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	pair.to_client = throttled();
 	let healed = pair.time;
 	let mut live = None;
-	run(&mut pair, healed.saturating_add(SOFT), |pair, at| {
+	run(&mut pair, healed.saturating_add(STALE), |pair, at| {
 		send(pair);
 		if live.is_none() && !pair.client_conn_mut(client_ch).is_stale() {
 			live = Some(at);
 		}
 	});
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
-	live.map_or(SOFT, |live| live - healed)
+	live.map_or(STALE, |live| live - healed)
 }
 
-/// The keep-alive's probe leaves with a full window, so a busy session turns live within half a
-/// `soft` of healing instead of waiting for the next backed-off PTO, perhaps past `hard`
+/// The probe leaves with a full window, so a busy session turns live within a probe interval of
+/// healing instead of waiting for the next backed-off PTO, perhaps past the idle timeout
 #[test]
 fn full_window_still_probes_after_healing() {
 	let _guard = subscribe();
-	// Outages from just past `soft` to just short of `hard`, landing between backed-off PTOs.
+	// Outages from just past the stale threshold, landing between backed-off PTOs.
 	for ms in (3_000..9_000).step_by(500) {
 		let after = full_window_heal(Duration::from_millis(ms), None);
 		assert!(
-			after <= SOFT / 2 + Duration::from_millis(100),
+			after <= PROBE + Duration::from_millis(100),
 			"live {after:?} after healing a {ms} ms outage"
 		);
 	}
@@ -270,46 +299,42 @@ fn full_window_still_probes_after_healing() {
 #[test]
 fn straggler_does_not_end_full_window_probes() {
 	let _guard = subscribe();
-	// Outages long enough to turn stale again after the straggler, short of `hard` after it.
+	// Outages long enough to turn stale again after the straggler.
 	for ms in (6_000..9_500).step_by(500) {
-		let after = full_window_heal(Duration::from_millis(ms), Some(SOFT + SOFT / 4));
+		let after = full_window_heal(Duration::from_millis(ms), Some(STALE + STALE / 4));
 		assert!(
-			after <= SOFT / 2 + Duration::from_millis(100),
+			after <= PROBE + Duration::from_millis(100),
 			"live {after:?} after healing a {ms} ms outage"
 		);
 	}
 }
 
-/// A straggler late in an outage moves `hard` out by most of another `hard`, and the probes keep
-/// going until that new deadline, not just as many as the first `hard` would have drawn
+/// A straggler late in an outage doesn't end the probes: they keep going through a long outage
+/// after it, short of the idle timeout
 #[test]
-fn late_straggler_probes_through_the_extended_deadline() {
+fn late_straggler_keeps_probing() {
 	let _guard = subscribe();
-	// Healing past the first `hard`, short of the one the straggler extended it to.
 	for ms in (12_000..17_000).step_by(1_000) {
-		let after = full_window_heal(Duration::from_millis(ms), Some(HARD - SOFT));
+		let after = full_window_heal(Duration::from_millis(ms), Some(Duration::from_secs(8)));
 		assert!(
-			after <= SOFT / 2 + Duration::from_millis(100),
+			after <= PROBE + Duration::from_millis(100),
 			"live {after:?} after healing a {ms} ms outage"
 		);
 	}
 }
 
 /// The client's CUBIC window once it detects the first loss after healing a 6 s outage that
-/// began just as it sent some data. The round trip puts its PTO past a quarter of `soft`, so the
-/// PTO sends one probe of its own before the keep-alive's, which push the PTO back, send the
+/// began just as it sent some data. The round trip puts its PTO past half the probe interval, so
+/// the PTO sends one probe of its own before the keep-alive's, which push the PTO back, send the
 /// rest of the outage's.
-fn window_after_outage(keep_alive: bool) -> u64 {
+fn window_after_outage(probe: bool) -> u64 {
 	let mut pair = Pair::default();
 	pair.latency = Duration::from_millis(300);
 	let mut config = client_config();
 	config.transport = cubic_transport();
 	let (client_ch, _) = pair.connect_with(config);
-	if keep_alive {
-		let now = pair.time;
-		pair.client_conn_mut(client_ch)
-			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
-			.unwrap();
+	if probe {
+		probe_every(&mut pair, client_ch, PROBE);
 	}
 	pair.drive();
 
@@ -327,7 +352,7 @@ fn window_after_outage(keep_alive: bool) -> u64 {
 	pair.to_client = Link::default();
 	let losses = pair.client_conn_mut(client_ch).stats().path.congestion_events;
 	let mut window = None;
-	let healed = pair.time.saturating_add(SOFT);
+	let healed = pair.time.saturating_add(STALE);
 	run(&mut pair, healed, |pair, _| {
 		let conn = pair.client_conn_mut(client_ch);
 		if window.is_none() && conn.stats().path.congestion_events > losses {
@@ -344,19 +369,16 @@ fn outage_with_probes_is_persistent_congestion() {
 	let _guard = subscribe();
 	let without = window_after_outage(false);
 	let with = window_after_outage(true);
-	assert!(with <= without, "window {with} with a keep-alive, {without} without");
+	assert!(with <= without, "window {with} with probes, {without} without");
 }
 
 /// Bytes a backlogged client holds in flight past its congestion window after `secs` of a peer
-/// that pings it every `3/4 soft` but, hearing nothing, acknowledges nothing
-fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
+/// that pings it every 1.5 s but, hearing nothing, acknowledges nothing
+fn unacknowledged_excess(probe: bool, secs: u64) -> u64 {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
-	if keep_alive {
-		let now = pair.time;
-		pair.client_conn_mut(client_ch)
-			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
-			.unwrap();
+	if probe {
+		probe_every(&mut pair, client_ch, PROBE);
 	}
 	pair.drive();
 	let s = pair
@@ -374,7 +396,7 @@ fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
 			let _ = pair.client_send(client_ch, s).try_write(&mut &chunk[..]);
 			if at >= next {
 				pair.server_conn_mut(server_ch).ping();
-				next = at.saturating_add(SOFT * 3 / 4);
+				next = at.saturating_add(Duration::from_millis(1_500));
 			}
 		},
 	);
@@ -383,13 +405,13 @@ fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
 	in_flight.saturating_sub(window)
 }
 
-/// A peer that keeps talking but never acknowledges draws a probe per half `soft` for as long as
+/// A peer that keeps talking but never acknowledges draws a probe per interval for as long as
 /// it goes on, yet only the latest 32 stay tracked, so they hold at most that many PING-only
 /// packets past the congestion window and the sent history cannot grow without bound
 #[test]
 fn unacknowledging_peer_keeps_probes_within_the_window() {
 	let _guard = subscribe();
-	// Over 28 s the keep-alive draws about 18 probes from a peer pinging every 1.5 s.
+	// Over 28 s probing draws about 18 probes from a peer pinging every 1.5 s.
 	let bound = unacknowledged_excess(false, 28) + 32 * PING_ONLY;
 	let excess = unacknowledged_excess(true, 28);
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
@@ -400,7 +422,7 @@ fn unacknowledging_peer_keeps_probes_within_the_window() {
 const PING_ONLY: u64 = 64;
 
 /// A probe past a full window carries a PING alone, never the stream data waiting behind the
-/// window, so a dead path costs a few dozen bytes per half `soft` rather than a datagram each
+/// window, so a dead path costs a few dozen bytes per probe interval rather than a datagram each
 #[test]
 fn full_window_probe_carries_only_a_ping() {
 	let _guard = subscribe();
@@ -416,21 +438,21 @@ fn full_window_probe_carries_only_a_ping() {
 		.open(Dir::Uni, Default::default())
 		.unwrap();
 	let chunk = [0u8; 1000];
-	let busy = pair.time.saturating_add(SOFT);
+	let busy = pair.time.saturating_add(STALE);
 	run(&mut pair, busy, |pair, _| {
 		let _ = pair.client_send(client_ch, s).try_write(&mut &chunk[..]);
 		let _ = pair.server_streams(server_ch).accept(Dir::Uni);
 	});
 
-	// Dead long enough for the PTO to back off past half a `soft`, with data still queued.
+	// Dead long enough for the PTO to back off past the probe interval, with data still queued.
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
 	let blackholed = pair.time;
-	run(&mut pair, blackholed.saturating_add(4 * SOFT), |pair, _| {
+	run(&mut pair, blackholed.saturating_add(4 * STALE), |pair, _| {
 		let _ = pair.client_send(client_ch, s).try_write(&mut &chunk[..]);
 	});
 
-	let until = pair.time.saturating_add(SOFT / 2 + Duration::from_millis(10));
+	let until = pair.time.saturating_add(PROBE + Duration::from_millis(10));
 	let conn = pair.client_conn_mut(client_ch);
 	let (in_flight, window) = conn.in_flight_and_window();
 	assert!(in_flight >= window, "{in_flight} in flight within a window of {window}");
@@ -450,8 +472,8 @@ fn full_window_probe_carries_only_a_ping() {
 	assert!(sizes.iter().all(|&size| size as u64 <= PING_ONLY), "sent {sizes:?}");
 }
 
-/// A send rate cap holds the probes too: a peer that answers every probe draws one per half
-/// `soft`, more than a cap this low allows, so the cap spaces them out
+/// A send rate cap holds the probes too: a peer that answers every probe draws one per interval,
+/// more than a cap this low allows, so the cap spaces them out
 #[test]
 fn probes_keep_to_the_send_rate_cap() {
 	let _guard = subscribe();
@@ -460,15 +482,13 @@ fn probes_keep_to_the_send_rate_cap() {
 	let mut pair = Pair::default();
 	let (client_ch, _) = pair.connect();
 	pair.drive();
-	let now = pair.time;
 	let conn = pair.client_conn_mut(client_ch);
 	conn.set_limits(Limits {
 		send_rate: Some(Rate::BytesPerSecond(NonZeroU64::new(RATE).unwrap())),
+		ping_interval: Some(Duration::from_millis(100)),
 		..Limits::default()
 	})
 	.unwrap();
-	conn.set_keep_alive(now, KeepAlive::new(Duration::from_millis(200), HARD))
-		.unwrap();
 	let before = conn.stats().udp_tx.bytes;
 
 	let end = pair.time.saturating_add(Duration::from_secs(SECS));
@@ -503,16 +523,13 @@ fn read_uni(pair: &mut Pair, server_ch: ConnectionHandle, accepted: &mut Option<
 }
 
 /// Whether a write lost just before the client goes quiet arrives, on a path with one-way
-/// `latency`, under a keep-alive with this `soft`. On a round trip longer than half a `soft`, the
-/// next probe always leaves before the last one's ACK returns, and each pushes the PTO back, so
-/// only an ACK of a probe can reveal the loss.
-fn lost_write_arrives(latency: Duration, soft: Duration) -> bool {
+/// `latency`, probing every `probe`. On a round trip longer than the probe interval, the next
+/// probe always leaves before the last one's ACK returns, and each pushes the PTO back, so only
+/// an ACK of a probe can reveal the loss.
+fn lost_write_arrives(latency: Duration, probe: Duration) -> bool {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
-	let now = pair.time;
-	pair.client_conn_mut(client_ch)
-		.set_keep_alive(now, KeepAlive::new(soft, HARD))
-		.unwrap();
+	probe_every(&mut pair, client_ch, probe);
 	pair.drive();
 	pair.latency = latency;
 	let s = pair
@@ -560,7 +577,7 @@ fn lost_write_arrives(latency: Duration, soft: Duration) -> bool {
 #[test]
 fn probe_ack_detects_a_loss_the_pto_never_reaches() {
 	let _guard = subscribe();
-	assert!(lost_write_arrives(Duration::from_millis(1000), SOFT));
+	assert!(lost_write_arrives(Duration::from_millis(1000), PROBE));
 }
 
 /// A 600 ms round trip against a probe every 10 ms: probes roll out of the sent history before
@@ -570,27 +587,30 @@ fn forgotten_probe_ack_detects_a_loss() {
 	let _guard = subscribe();
 	assert!(lost_write_arrives(
 		Duration::from_millis(300),
-		Duration::from_millis(20)
+		Duration::from_millis(10)
 	));
 }
 
-/// Starting a keep-alive on a peer already unheard for `soft` reports it stale at once, as JS does,
-/// rather than at the next timeout
+/// Shortening the probe interval on a peer already unheard for twice the new interval reports it
+/// stale at the next timeout, rather than after another two intervals
 #[test]
-fn starts_stale_on_a_peer_already_quiet() {
+fn shorter_interval_on_a_quiet_peer_turns_it_stale() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, _) = pair.connect();
 	pair.drive();
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
-	let quiet = pair.time.saturating_add(SOFT + Duration::from_millis(100));
+	let quiet = pair.time.saturating_add(STALE + Duration::from_millis(100));
 	run(&mut pair, quiet, |_, _| {});
+	assert!(!pair.client_conn_mut(client_ch).is_stale());
 
+	probe_every(&mut pair, client_ch, PROBE);
 	let now = pair.time;
 	let conn = pair.client_conn_mut(client_ch);
-	conn.set_keep_alive(now, KeepAlive::new(SOFT, HARD)).unwrap();
-	assert!(conn.is_stale());
+	let due = conn.poll_timeout().expect("the stale deadline");
+	assert!(due <= now);
+	conn.handle_timeout(now);
 	assert_eq!(conn.poll_stale(&kio::Waiter::noop(), false), Poll::Ready(true));
 }
 
@@ -619,15 +639,12 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
 	let (client_ch, _) = pair.connect();
-	let now = pair.time;
-	pair.client_conn_mut(client_ch)
-		.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
-		.unwrap();
+	probe_every(&mut pair, client_ch, PROBE);
 	pair.drive();
 
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
-	let stale = pair.time.saturating_add(SOFT + Duration::from_millis(100));
+	let stale = pair.time.saturating_add(STALE + Duration::from_millis(100));
 	run(&mut pair, stale, |_, _| {});
 	assert!(pair.client_conn_mut(client_ch).is_stale());
 
@@ -639,46 +656,28 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
-/// A `hard` past the negotiated idle timeout runs: the peer still turns stale after `soft`, and a
-/// dead path closes as timed out by the 30 s idle timeout, not the 60 s asked for
+/// Two idle peers that both probe never turn each other stale, on a round trip that is a fair
+/// share of the probe interval: whichever probes first draws an answer within the second interval
 #[test]
-fn runs_hard_past_the_idle_timeout() {
+fn idle_peers_probing_each_other_stay_live() {
 	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, _) = pair.connect();
-	let now = pair.time;
-	pair.client_conn_mut(client_ch)
-		.set_keep_alive(now, KeepAlive::new(SOFT, Duration::from_secs(60)))
-		.unwrap();
-	pair.drive();
-
-	pair.to_server = collapsed();
-	pair.to_client = collapsed();
-	let blackholed = pair.time;
-	let (mut stale, mut closed) = (None, None);
-	run(
-		&mut pair,
-		blackholed.saturating_add(Duration::from_secs(40)),
-		|pair, at| {
-			let conn = pair.client_conn_mut(client_ch);
-			if stale.is_none() && conn.is_stale() {
-				stale = Some(at);
-			}
-			if closed.is_none() && conn.is_closed() {
-				closed = Some(at);
-			}
-		},
-	);
-	assert!(stale.expect("turned stale") - blackholed <= SOFT);
-	// The idle timer, which the first probe after the last hearing rearms, closes it, long
-	// before the 60 s asked for.
-	let after = closed.expect("closed") - blackholed;
-	assert!(
-		after <= Duration::from_secs(30) + SOFT,
-		"closed {after:?} after the blackhole"
-	);
-	assert_matches!(
-		pair.client_conn_mut(client_ch).poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(ConnectionError::TimedOut)
-	);
+	for latency in [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(150)] {
+		let mut server = server_config();
+		server.transport.idle_timeout = Some(Duration::from_secs(2));
+		let mut pair = Pair::new(Default::default(), server);
+		pair.latency = latency;
+		let (client_ch, server_ch) = pair.connect();
+		pair.drive();
+		let end = pair.time.saturating_add(Duration::from_secs(60));
+		run(&mut pair, end, |pair, at| {
+			assert!(
+				!pair.client_conn_mut(client_ch).is_stale(),
+				"client stale at {at:?}, {latency:?}"
+			);
+			assert!(
+				!pair.server_conn_mut(server_ch).is_stale(),
+				"server stale at {at:?}, {latency:?}"
+			);
+		});
+	}
 }

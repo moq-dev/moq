@@ -222,9 +222,9 @@ const std::vector<Field> &Fields()
 		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)",
 				   Millis(d.quic.idle_timeout, QUIC_IDLE_TIMEOUT), 0, 600000, 1000,
 				   "How long an idle connection survives before it is dropped. 0 never drops it "
-				   "locally."));
+				   "locally. Left at the default, the WebSocket fallback uses 30000."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
-				   "0 derives the interval from the negotiated idle timeout."));
+				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
 				   "Batches sends into one syscall. Turn it off if large sends vanish; some "
 				   "NICs and middleboxes mangle segmented packets."));
@@ -365,10 +365,15 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
-	if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
-		config.quic.idle_timeout = idle;
-	else
-		config.quic.idle_timeout_unlimited = true;
+	// Left at its default, the library picks per transport: QUIC's 10 s shown here, and 30 s
+	// over the WebSocket fallback, whose probes wait behind TCP's retransmit backoff. A set
+	// value applies to both.
+	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT)) {
+		if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
+			config.quic.idle_timeout = idle;
+		else
+			config.quic.idle_timeout_unlimited = true;
+	}
 	// 0 derives the interval, which the library spells as unset.
 	if (const auto ping = Milliseconds(settings, QUIC_PING_INTERVAL, error); ping.count() != 0)
 		config.quic.ping_interval = ping;

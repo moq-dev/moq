@@ -90,16 +90,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kopus" = rec {
-      packageId = "kopus";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kopus";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic" = rec {
       packageId = "kuic";
       build = internal.buildRustCrateWithFeatures {
@@ -360,16 +350,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-nvenc" = rec {
-      packageId = "moq-nvenc";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-nvenc";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-relay" = rec {
       packageId = "moq-relay";
       build = internal.buildRustCrateWithFeatures {
@@ -384,16 +364,6 @@ rec {
       packageId = "moq-rtmp";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-rtmp";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-rtmp-fuzz" = rec {
-      packageId = "moq-rtmp-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-rtmp-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -474,16 +444,6 @@ rec {
       packageId = "moq-uring-fuzz";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-uring-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-v4l" = rec {
-      packageId = "moq-v4l";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-v4l";
       };
 
       # Debug support which might change between releases.
@@ -16002,7 +15962,7 @@ rec {
       };
       "kio" = rec {
         crateName = "kio";
-        version = "0.6.2";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16205,6 +16165,126 @@ rec {
         ];
 
       };
+      "kodecs-nvenc" = rec {
+        crateName = "kodecs-nvenc";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0vvshm8sq2wkwvkk7ryh3fy7rr150dz44ylpdpc1fzmgbm52cavg";
+        libName = "kodecs_nvenc";
+        dependencies = [
+          {
+            name = "cudarc";
+            packageId = "cudarc";
+            usesDefaultFeatures = false;
+            features = [
+              "driver"
+              "fallback-dynamic-loading"
+              "cuda-12020"
+            ];
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-opus" = rec {
+        crateName = "kodecs-opus";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "1sxqwg5hfzd8iipm8j4vq7ll698y7h1prl488r2jx3pfhgbnbpvp";
+        libName = "kodecs_opus";
+        dependencies = [
+          {
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+          "ent-dump" = [ "dep:hex" ];
+        };
+      };
+      "kodecs-rtmp" = rec {
+        crateName = "kodecs-rtmp";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        libName = "kodecs_rtmp";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "rind";
+            packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+        ];
+        features = {
+        };
+      };
+      "kodecs-v4l" = rec {
+        crateName = "kodecs-v4l";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0lx3qqi1yzkr6nm6g06m8r89s46cszlf15dg0wkfmglpzq6q6yqb";
+        libName = "kodecs_v4l";
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+        ];
+
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -16255,48 +16335,6 @@ rec {
           "lab" = [ "dep:tracing" ];
         };
         resolvedDefaultFeatures = [ "lab" ];
-      };
-      "kopus" = rec {
-        crateName = "kopus";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/kopus;
-        };
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-            optional = true;
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "dep:hex" ];
-        };
-        resolvedDefaultFeatures = [ "ent-dump" ];
       };
       "kqueue" = rec {
         crateName = "kqueue";
@@ -18181,8 +18219,8 @@ rec {
             ];
           }
           {
-            name = "kopus";
-            packageId = "kopus";
+            name = "kodecs-opus";
+            packageId = "kodecs-opus";
           }
           {
             name = "moq-mux";
@@ -18575,6 +18613,10 @@ rec {
             "dep:tracing"
             "tokio/net"
           ];
+          "test-support" = [
+            "client"
+            "kio/sim"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -18582,6 +18624,7 @@ rec {
           "default"
           "fuzz"
           "serve"
+          "test-support"
         ];
       };
       "moq-auth-fuzz" = rec {
@@ -19819,6 +19862,11 @@ rec {
             packageId = "moq-json";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "fuzz" ];
+          }
+          {
             name = "moq-tokio";
             packageId = "moq-tokio";
           }
@@ -20685,43 +20733,6 @@ rec {
         ];
 
       };
-      "moq-nvenc" = rec {
-        crateName = "moq-nvenc";
-        version = "0.1.2";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-nvenc;
-        };
-        libName = "moq_nvenc";
-        dependencies = [
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            features = [
-              "driver"
-              "fallback-dynamic-loading"
-              "cuda-12020"
-            ];
-          }
-          {
-            name = "libloading";
-            packageId = "libloading 0.9.1";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-relay" = rec {
         crateName = "moq-relay";
         version = "0.17.2";
@@ -21158,10 +21169,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "byteorder";
-            packageId = "byteorder";
-          }
-          {
             name = "bytes";
             packageId = "bytes";
           }
@@ -21179,6 +21186,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-rtmp";
+            packageId = "kodecs-rtmp";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21190,11 +21201,6 @@ rec {
           {
             name = "rand";
             packageId = "rand 0.10.4";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21237,11 +21243,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -21266,36 +21267,6 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-rtmp-fuzz" = rec {
-        crateName = "moq-rtmp-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "amf0";
-            path = "fuzz_targets/amf0.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-rtmp/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-rtmp";
-            packageId = "moq-rtmp";
-            features = [ "fuzz" ];
           }
         ];
 
@@ -22518,33 +22489,6 @@ rec {
         ];
 
       };
-      "moq-v4l" = rec {
-        crateName = "moq-v4l";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-v4l;
-        };
-        libName = "moq_v4l";
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-vaapi" = rec {
         crateName = "moq-vaapi";
         version = "0.2.1";
@@ -22678,6 +22622,18 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-nvenc";
+            packageId = "kodecs-nvenc";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
+            name = "kodecs-v4l";
+            packageId = "kodecs-v4l";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22707,18 +22663,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-nvenc";
-            packageId = "moq-nvenc";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
-            name = "moq-v4l";
-            packageId = "moq-v4l";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "moq-vaapi";
@@ -22936,7 +22880,7 @@ rec {
         ];
         features = {
           "capture" = [
-            "dep:moq-v4l"
+            "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
           ];
@@ -22950,7 +22894,7 @@ rec {
           "nvidia" = [
             "dep:ash"
             "dep:cudarc"
-            "dep:moq-nvenc"
+            "dep:kodecs-nvenc"
             "dep:libloading"
           ];
           "openh264" = [
@@ -22971,7 +22915,7 @@ rec {
             "objc2-core-video/CVMetalTextureCache"
             "objc2-core-video/objc2-metal"
           ];
-          "v4l2" = [ "dep:moq-v4l" ];
+          "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:moq-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
         };
@@ -58974,30 +58918,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
             name = "der";
             packageId = "der";
             usesDefaultFeatures = false;
@@ -59155,6 +59075,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -60443,30 +60385,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
             name = "der";
             packageId = "der";
             usesDefaultFeatures = false;
@@ -60638,6 +60556,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {

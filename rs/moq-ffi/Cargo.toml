@@ -41,7 +41,7 @@ moq-tokio = { workspace = true }
 # The hardware codecs back on: the workspace turns moq-video's defaults off for
 # `capture` (device code the bindings don't expose), and the codecs are
 # collateral rather than the goal. Each costs nothing off its own platform:
-# cudarc / moq-nvenc / libloading / moq-vaapi sit behind
+# cudarc / kodecs-nvenc / libloading / moq-vaapi sit behind
 # `cfg(target_os = "linux")`, and MediaCodec's `ndk` behind
 # `cfg(target_os = "android")`. On Linux NVIDIA and VAAPI dlopen the driver, so
 # the wrappers still link GPU-less and start driverless. MediaCodec needs API 26,

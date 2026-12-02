@@ -1608,18 +1608,19 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 
 /// Drill: a peer link that goes quiet demotes its routes, and only while it is quiet.
 ///
-/// An edge relay dials the origin as a cluster peer with `[limits.peer.quic]`'s keep-alive.
-/// Cutting the link leaves the edge's session up, still within `keep_alive_hard`, but once
-/// `keep_alive_soft` passes unheard the edge ranks the routes it learned there as draining,
-/// which a lite-07 subscriber of the edge sees on the route itself. Restoring the link brings
-/// the route back undrained, the session never having closed.
+/// An edge relay dials the origin as a cluster peer with `[limits.peer.quic] ping_interval`.
+/// Cutting the link leaves the edge's session up, still within its idle timeout, but once two
+/// probe intervals pass unheard the edge ranks the routes it learned there as draining, which a
+/// lite-07 subscriber of the edge sees on the route itself. Restoring the link brings the route
+/// back undrained, the session never having closed.
 #[tokio::test]
 async fn a_stale_peer_link_drains_its_routes_until_heard() {
-	const SOFT: Duration = Duration::from_secs(1);
-	const HARD: Duration = Duration::from_secs(10);
+	// Stale after twice the probe interval, well before the idle timeout closes the session.
+	const PING: Duration = Duration::from_millis(500);
+	const IDLE: Duration = Duration::from_secs(10);
 	let relay_quic = || {
 		let mut quic = quic();
-		quic.idle_timeout = Some(HARD.into());
+		quic.idle_timeout = Some(IDLE.into());
 		quic
 	};
 	let mut config = relay_config();
@@ -1633,8 +1634,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	let mut config = relay_config();
 	config.quic = relay_quic();
 	config.connect = dial();
-	config.limits.peer.quic.keep_alive_soft = Some(SOFT.into());
-	config.limits.peer.quic.keep_alive_hard = Some(HARD.into());
+	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 	// lite-07 is work in progress and off by default.
 	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
@@ -1694,8 +1694,8 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 
 	let outage = peer.shaper.as_ref().expect("a shaper on the link").cut();
 	let cut = kio::clock::now();
-	// Well inside `HARD`, so a route that never drains fails here rather than ending.
-	kio::clock::timeout(HARD / 2, async {
+	// Well inside `IDLE`, so a route that never drains fails here rather than ending.
+	kio::clock::timeout(IDLE / 2, async {
 		while !route.draining() {
 			route = next().await;
 		}

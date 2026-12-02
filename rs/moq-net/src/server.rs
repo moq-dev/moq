@@ -36,7 +36,6 @@ pub struct Server {
 	timeout: Option<Duration>,
 	receive_window: Option<NonZeroU64>,
 	allocator: Option<crate::bandwidth::Allocator>,
-	keep_alive: Option<crate::transport::KeepAlive>,
 	cost: Option<u64>,
 }
 
@@ -53,7 +52,6 @@ impl Default for Server {
 			timeout: Some(DEFAULT_TIMEOUT),
 			receive_window: None,
 			allocator: None,
-			keep_alive: None,
 			cost: None,
 		}
 	}
@@ -173,17 +171,6 @@ impl Server {
 	/// transport set it.
 	pub fn with_receive_window(mut self, window: NonZeroU64) -> Self {
 		self.receive_window = Some(window);
-		self
-	}
-
-	/// Probe a quiet client and report it [`Stale`](crate::transport::Liveness::Stale) through
-	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
-	///
-	/// Started once the caller admits the session ([`Handshake::ok`]). A session whose transport
-	/// cannot probe, such as qmux draft-00, runs unprobed with a warning and never reports
-	/// stale. A [`Handshake`] can set its own with [`Handshake::with_keep_alive`].
-	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
 		self
 	}
 
@@ -1184,12 +1171,6 @@ impl Handshake {
 		self.configure(|server| server.limits = limits)
 	}
 
-	/// Run `keep_alive` on this session. Overrides any value from the [`Server`] builder; see
-	/// [`Server::with_keep_alive`].
-	pub fn with_keep_alive(self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.configure(|server| server.keep_alive = Some(keep_alive))
-	}
-
 	/// Price this session's link; see [`Server::with_cost`]. Overrides any value from the
 	/// [`Server`] builder, so a server can price a peer once it knows who it is.
 	pub fn with_cost(self, cost: impl Into<crate::origin::Cost>) -> Self {
@@ -1328,7 +1309,6 @@ impl Answer {
 			if let Err(err) = open_window(&server, &paused) {
 				return Poll::Ready(Some(Err(err)));
 			}
-			start_keep_alive(&server, &paused);
 			let peer_node = Some(self.handshake.assigned_hop);
 			let auth = self.handshake.auth.clone();
 			let started = match paused {
@@ -1379,19 +1359,6 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 	match paused.transport().0.set_limits(limits) {
 		Ok(()) | Err(crate::transport::LimitsError::Unsupported) => Ok(()),
 		Err(err) => Err(Error::Transport(err.to_string())),
-	}
-}
-
-/// Start the keep-alive before anything answers SETUP.
-///
-/// Only a previous release's client picks a transport that cannot probe (qmux draft-00), so it
-/// runs unprobed, with a warning, instead of being refused: its routes simply never turn stale.
-fn start_keep_alive(server: &Server, paused: &PausedHandshake) {
-	let Some(keep_alive) = server.keep_alive else {
-		return;
-	};
-	if !paused.transport().0.set_keep_alive(keep_alive) {
-		crate::transport::unprobed();
 	}
 }
 
@@ -1958,24 +1925,6 @@ mod tests {
 		let request = server.handshake(kio::clock::now(), fixed.clone()).await.unwrap();
 		let _accepted = request.ok().await.expect("a transport that can't widen starts");
 		assert_eq!(fixed.close_code(), None);
-	}
-
-	/// The client picks the transport, so one that cannot probe is served unprobed rather
-	/// than refused, and never reports stale.
-	#[kio::test]
-	async fn ok_serves_a_transport_that_cannot_probe_unprobed() {
-		let keep_alive =
-			crate::transport::KeepAlive::new(std::time::Duration::from_secs(1), std::time::Duration::from_secs(2))
-				.unwrap();
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let request = Server::new()
-			.with_keep_alive(keep_alive)
-			.handshake(kio::clock::now(), session.clone())
-			.await
-			.unwrap();
-		let (accepted, _driver) = request.ok().await.expect("an unprobed session starts");
-		assert_eq!(session.close_code(), None);
-		assert_eq!(accepted.liveness(), None);
 	}
 
 	/// A window the transport refuses fails the session and tells the peer, rather than

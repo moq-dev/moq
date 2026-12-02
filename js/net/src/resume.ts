@@ -77,6 +77,7 @@ import {
 	removeRun,
 	runGaps,
 	settles,
+	skipHole,
 	staleHole,
 	type Within,
 } from "./internal.ts";
@@ -1822,12 +1823,7 @@ class Reader implements ResumeSource {
 		}
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
-		const feeding: Run[] = [];
-		for (const copy of this.#copies) {
-			if (copy === serving || !this.#feeds(copy)) continue;
-			const start = max(cursor.start, copy.floor ?? 0n);
-			insertRun(feeding, start, copyEnd(copy) ?? UNBOUNDED);
-		}
+		const feeding = this.#feeding(serving);
 		for (const run of this.#drops) {
 			const end = min(run.end, cursor.end ?? run.end);
 			for (const gap of delivered.gaps(max(run.start, cursor.start), end)) {
@@ -1838,21 +1834,108 @@ class Reader implements ResumeSource {
 				if (open) {
 					// Report once without marking it delivered: a late fill may still land.
 					this.#drops = removeRun(this.#drops, open.start, open.end);
-					return { kind: "drop", ...open, error: run.error, skip: run.skip, stale: run.stale };
+					return { kind: "drop", ...open, reason: run.reason, maxAge: run.maxAge };
 				}
 			}
 		}
 		return undefined;
 	}
 
+	// The groups a copy other than `serving` may still deliver, whose drops wait on it.
+	#feeding(serving: Copy | undefined): Run[] {
+		const cursor = this.#shell.cursor.peek();
+		const feeding: Run[] = [];
+		for (const copy of this.#copies) {
+			if (copy === serving || !this.#feeds(copy)) continue;
+			// A backfill owes what the reader's window hands out below its floor too, as #bound reads it.
+			const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
+			insertRun(feeding, start, copyEnd(copy) ?? UNBOUNDED);
+		}
+		return feeding;
+	}
+
+	/**
+	 * The first run of `[start, end)` that settles the reader, that no copy may still deliver and
+	 * the reader has not been handed, as `trySkip` and `#tryDrop` would report it: a skip this
+	 * reader kept from a copy it let go, or the serving copy's drop. Mirrors the Rust
+	 * `Reader::next_settled_drop`.
+	 */
+	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
+		this.sync();
+		const delivered = this.#delivered;
+		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy again, so
+		// it feeds.
+		this.#letGo(delivered);
+		// No route serving yet gave no verdict yet, which is not the same as none; once the front
+		// concluded without one, none comes.
+		const serving = this.#serving();
+		if (!serving) return this.route.concluded ? undefined : "pending";
+		const cursor = this.#shell.cursor.peek();
+		start = max(start, cursor.start);
+		end = min(end, cursor.end ?? end);
+		const feeding = this.#feeding(serving);
+		const window = this.#window();
+		// The retained skips and the serving copy's drops are walked each from its own cursor, and each
+		// candidate is looked up once and kept until it is judged.
+		let [skips, drops] = [start, start];
+		let skip: Run | undefined;
+		let drop: DropRun | undefined;
+		for (;;) {
+			if (!skip && skips < end) {
+				skip = this.route.skips.held({ start: skips, end });
+				skips = end;
+			}
+			// Only up to the next skip, which goes first, so a walk past many skips never scans the
+			// copy's drops beyond each one again.
+			const until = skip ? max(skip.start, drops) : end;
+			if (!drop && drops < until) {
+				const found = hooks.nextSettledDrop(serving.sub, drops, until);
+				if (found === "pending") return "pending";
+				drop = found;
+				drops = until;
+			}
+			// The serving copy may never have learned a skip this reader kept, which goes first where
+			// both start, as trySkip reports it first.
+			let held: DropRun;
+			const kept = skip !== undefined && !(drop && drop.start < skip.start);
+			if (skip && kept) {
+				[held, skip] = [{ ...skipHole(), ...skip }, undefined];
+			} else if (drop) {
+				// Judged only up to the next skip, so passing a drop that is no verdict never steps over
+				// that skip. The rest is looked up again. A skip goes whole: whatever it returns settles
+				// every key it covers, a drop there included.
+				[held, drop] = [{ ...drop, end: skip ? min(drop.end, skip.start) : drop.end }, undefined];
+			} else return undefined;
+			let open: Run | undefined;
+			// Within the reader's window, as trySkip clips it.
+			if (held.reason === "skip") {
+				for (const clipped of window.runs(held.start, held.end)) {
+					open = delivered.gaps(clipped.start, clipped.end).next().value;
+					if (open) break;
+				}
+			} else if (!(held.reason === "drop" && copyFailed(serving))) {
+				// A drop from a copy whose route failed is no verdict, as #queueDrop judges it: another
+				// route may deliver. Mirrors the Rust `route_failed` filter.
+				for (const gap of delivered.gaps(held.start, held.end)) {
+					open = runGaps(feeding, gap.start, gap.end)[0];
+					if (open) break;
+				}
+			}
+			if (open) return { ...held, start: open.start, end: open.end };
+			if (kept) skips = held.end;
+			else drops = held.end;
+		}
+	}
+
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
-		// A route failing is no verdict: another route may still deliver the group, and one it
-		// failed while buffered is handed out to continue through its recovery.
-		if (routeFailed(dropped.error)) return;
+		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
+		// it failed while buffered is handed out to continue through its recovery. Only a skip it
+		// failed with, or a stale verdict, says anything of the track.
+		if (dropped.failed && dropped.reason === "drop") return;
 		// A stale run the copy holds came from its upstream, which a new subscription may supersede.
 		const received =
-			dropped.stale !== undefined && hooks.staleHeld(serving.sub, dropped.start, dropped.end).length > 0;
+			dropped.maxAge !== undefined && hooks.staleHeld(serving.sub, dropped.start, dropped.end).length > 0;
 		this.#drops = insertDrop(this.#drops, dropped.start, dropped.end, { ...dropped, received });
 	}
 
@@ -2712,11 +2795,20 @@ class Reader implements ResumeSource {
 	}
 
 	// Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the
-	// serving copy. Mirrors the Rust `Subscriber::join_start` on a reader following route copies.
-	joinStart(placed: bigint, budget: number): bigint {
+	// serving copy, from what its feed vouches for when `vouch`. Mirrors the Rust
+	// `Subscriber::join_start` on a reader following route copies.
+	joinStart(placed: bigint, budget: number, vouch = false): bigint {
 		this.sync();
 		const serving = this.#serving();
-		return serving ? hooks.joinStart(serving.sub, placed, budget) : placed;
+		return serving ? hooks.joinStart(serving.sub, placed, budget, vouch) : placed;
+	}
+
+	// The first group the serving copy holds from `placed` up that `budget` milliseconds leave
+	// fresh. Mirrors the Rust `Subscriber::fresh_start` on a reader following route copies.
+	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint {
+		this.sync();
+		const serving = this.#serving();
+		return serving ? hooks.freshStart(serving.sub, placed, budget, cap) : placed;
 	}
 
 	// The reader's ranges as its window resolved them, whichever copy serves.

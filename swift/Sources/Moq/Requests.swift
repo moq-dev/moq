@@ -137,7 +137,8 @@ public final class TrackRequests: AsyncSequence, Sendable {
 
     /// Declare that groups `start` up to the exclusive `end`, below the newest group or not,
     /// will never be produced, so readers move past them. A skip is final: creating a group
-    /// there then throws, while a group already written keeps what it is.
+    /// there then throws, while a group already finished keeps what it is and one still being
+    /// written ends skipped.
     public func skipGroups(start: UInt64, end: UInt64) throws {
         try ffi.skipGroups(start: start, end: end)
     }

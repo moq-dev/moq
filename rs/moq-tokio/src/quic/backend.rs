@@ -15,7 +15,6 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
 	// MTU discovery is enabled by default; disable it unless asked.
 	if !quic.mtu_discovery {
 		transport.mtu = None;

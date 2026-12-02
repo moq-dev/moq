@@ -549,71 +549,31 @@ test("urlAuth cannot reach a supplied transport, which never dials the URL", asy
 	);
 });
 
-test("a keep-alive refuses a connect that would dial WebTransport, before dialing", async () => {
-	let dialed = false;
-	function StubWebTransport() {
-		dialed = true;
-	}
-	const original = globalThis.WebTransport;
-	globalThis.WebTransport = StubWebTransport as unknown as typeof WebTransport;
-	try {
-		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-		await expect(connect(url, { keepAlive })).rejects.toThrow("would dial WebTransport");
-		expect(dialed).toBe(false);
-	} finally {
-		globalThis.WebTransport = original;
-	}
-});
-
-test("a keep-alive passes the check once WebTransport is disabled, which then never dials", async () => {
-	let dialed = false;
-	function StubWebTransport() {
-		dialed = true;
-	}
-	const original = globalThis.WebTransport;
-	globalThis.WebTransport = StubWebTransport as unknown as typeof WebTransport;
-	try {
-		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-		// With WebSocket off too, nothing is left to dial: the check passed and WebTransport stayed closed.
-		await expect(
-			connect(url, { keepAlive, webtransport: { enabled: false }, websocket: { enabled: false } }),
-		).rejects.toThrow("no transport available");
-		expect(dialed).toBe(false);
-	} finally {
-		globalThis.WebTransport = original;
-	}
-});
-
-test("a supplied transport that refuses the keep-alive is closed", async () => {
+test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
 	const pair = createMockTransportPair(ALPN_06);
-	let closed = false;
-	void pair.client.closed.then(() => {
-		closed = true;
-	});
-	const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-	await expect(connect(url, { transport: pair.client, keepAlive })).rejects.toThrow("WebTransport cannot");
-	await settle();
-	expect(closed).toBe(true);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client }),
+	]);
+	expect(client.liveness).toBeUndefined();
+	expect(server.liveness).toBeUndefined();
+	client.abort();
+	server.abort();
 });
 
-test("accept reads a qmux session's protocol once the keep-alive waits for its parameters", async () => {
+test("accept reads a qmux session's protocol once its liveness waits for its parameters", async () => {
 	const pair = createMockTransportPair(ALPN_06);
-	// The server side as a qmux session whose parameters have not arrived: no protocol yet, and
-	// a keep-alive refused until they do.
+	// The server side as a probing qmux session whose parameters have not arrived: no protocol yet.
 	let ready = false;
 	const params = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server, "protocol", { get: () => (ready ? ALPN_06 : "") });
 	Object.defineProperty(pair.server, "ready", { value: params.promise });
 	Object.assign(pair.server, {
+		probes: true,
 		stale: false,
-		keepAlive() {
-			if (!ready) throw new Error("keep-alive needs the peer's transport parameters; await ready");
-			return true;
-		},
 		staleChanged: () => new Promise(() => {}),
 	});
-	const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-	const accepting = accept({ url, transport: pair.server, keepAlive });
+	const accepting = accept({ url, transport: pair.server });
 	const connecting = connect(url, { transport: pair.client });
 	await settle();
 	ready = true;

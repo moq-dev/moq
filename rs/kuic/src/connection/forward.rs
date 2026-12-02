@@ -375,20 +375,19 @@ impl Connection {
 		route!(&self.inner, c => c.stream_receive_window())
 	}
 
-	/// Start `keep_alive` at `now`, replacing any running, measured from when the peer was last
-	/// heard
+	/// Whether the connection probes a quiet peer and reports it stale ([`Self::is_stale`]): QUIC
+	/// always does, and QMux does on the drafts that carry `QX_PING` (01 and later)
 	///
-	/// It replaces the PING [`transport::Config::ping_interval`] derives: a PING goes out each
-	/// half of `soft` the peer stays unheard and nothing else ack-eliciting went out, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`Error::TimedOut`] once `hard` does. The negotiated idle timeout stays
-	/// in force as a backstop, closing first when `hard` is longer, and caps `soft`. Errors,
-	/// changing nothing, on a `soft` too short to halve or longer than `hard`.
-	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		route!(&mut self.inner, c => c.set_keep_alive(now, keep_alive))
+	/// A probe goes out once the peer has been unheard for the probe interval, the configured
+	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
+	/// derived from that timeout ([`transport::ping_interval`]). The peer turns stale once unheard
+	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
+	/// closes it.
+	pub fn probes(&self) -> bool {
+		route!(&self.inner, c => c.probes())
 	}
 
-	/// Whether a [`KeepAlive`] found the peer unheard for its `soft` limit
+	/// Whether the peer went unheard for twice the probe interval; see [`Self::probes`]
 	pub fn is_stale(&self) -> bool {
 		route!(&self.inner, c => c.is_stale())
 	}

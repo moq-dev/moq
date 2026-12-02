@@ -38,7 +38,7 @@ const SUPERSEDED: std::time::Duration = std::time::Duration::from_secs(1);
 /// so anything shorter than the burst loses the first group to lag. A frame is
 /// dropped from the queue once every listener has read it, so only a rung that
 /// is actually behind holds this many.
-const CAPACITY: usize = 128;
+pub(crate) const CAPACITY: usize = 128;
 
 /// One item of the shared live feed, in stream order.
 #[derive(Clone)]
@@ -52,7 +52,10 @@ pub(crate) enum Item {
 	Group(u64),
 	/// A decoded frame of the current group. Cloning is cheap (`Arc`), and a GPU
 	/// frame stays on the GPU for every receiving rung.
-	Frame(Arc<moq_video::Frame>),
+	Frame {
+		frame: Arc<moq_video::Frame>,
+		ready: kio::clock::Instant,
+	},
 	/// The current group ended cleanly, with its exclusive end if known.
 	End(Option<u64>),
 	/// The source track ended cleanly; no more items follow.
@@ -346,7 +349,10 @@ async fn decode_group(
 
 			decoder.decode(frame.payload, timestamp, keyframe).await?;
 			while let Some(decoded) = decoder.receive()? {
-				let _ = sender.send(Item::Frame(Arc::new(decoded)));
+				let _ = sender.send(Item::Frame {
+					frame: Arc::new(decoded),
+					ready: kio::clock::now(),
+				});
 			}
 		}
 	};
@@ -356,7 +362,10 @@ async fn decode_group(
 	decoder.flush().await?;
 	if complete {
 		while let Some(decoded) = decoder.receive()? {
-			let _ = sender.send(Item::Frame(Arc::new(decoded)));
+			let _ = sender.send(Item::Frame {
+				frame: Arc::new(decoded),
+				ready: kio::clock::now(),
+			});
 		}
 	} else {
 		while decoder.receive()?.is_some() {}
@@ -400,7 +409,7 @@ mod tests {
 		let mut frames = 0;
 		loop {
 			match listener.recv().await.expect("the feed died") {
-				Item::Frame(_) => frames += 1,
+				Item::Frame { .. } => frames += 1,
 				Item::End(_) => return (key, frames, true),
 				Item::Lost => return (key, frames, false),
 				Item::Skip(_) | Item::Group(_) | Item::Finished => panic!("group {key} never ended"),
@@ -444,7 +453,7 @@ mod tests {
 	async fn next_seen(listener: &mut Listener) -> Seen {
 		loop {
 			match listener.recv().await.expect("the feed died") {
-				Item::Frame(_) => {}
+				Item::Frame { .. } => {}
 				Item::Skip(groups) => return Seen::Skip(groups),
 				Item::Group(key) => return Seen::Group(key),
 				Item::End(end) => return Seen::End(end),
@@ -479,8 +488,7 @@ mod tests {
 		let lost = media_group(&track, Open::Append, frames(60, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(1..60 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(60 * FRAME));
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 		assert_eq!(next_seen(&mut listener).await, Seen::Lost);
 
 		let last = media_group(&track, Open::Append, frames(150, 2));

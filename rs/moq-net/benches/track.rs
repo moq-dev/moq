@@ -141,7 +141,7 @@ use moq_net::clock::Instant;
 
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use moq_net::{Error, Timestamp, broadcast, cache, group, track};
+use moq_net::{Timestamp, broadcast, cache, group, track};
 
 /// A millisecond track: the frames written here carry timestamps.
 fn timed() -> track::Info {
@@ -471,7 +471,7 @@ impl AbortedScan {
 			.finish()
 			.unwrap();
 		for group in stale {
-			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+			group.abort();
 		}
 
 		Self {
@@ -1693,7 +1693,7 @@ impl GapFlush {
 		let handed: Vec<_> = (0..gaps).map(|gap| hand_out(gap * 2)).collect();
 		hand_out(gaps * 2).finish().unwrap();
 		for group in handed {
-			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+			group.abort();
 		}
 		Self {
 			_broadcast: broadcast,

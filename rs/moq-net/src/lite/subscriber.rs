@@ -2204,7 +2204,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => drop(frame.abort(err.clone())),
+								true => frame.abort_with(err.clone()),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -4413,15 +4413,15 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		fetches.poll(&sub, start, &waiter);
 		let polled = fetches.polled;
-		track.drop_groups(1..2, crate::StreamError::Old);
+		track.drop_groups(1..2);
 		fetches.poll(&sub, start, &waiter);
 		assert_eq!(fetches.polled - polled, 1);
 		assert!(!fetches.held.contains_key(&1));
 		assert_eq!(fetches.held.len(), 2);
-		// The held fetch ends with the drop's own error.
+		// The held fetch ends: the group is not found.
 		assert!(matches!(
 			callers.remove(0).now_or_never(),
-			Some(Err(Error::Stream(crate::StreamError::Old)))
+			Some(Err(Error::Stream(crate::StreamError::NotFound)))
 		));
 	}
 
@@ -6432,7 +6432,7 @@ mod tests {
 
 			// The reset lands: the reader already handed the original waits on the held stream
 			// rather than failing, and continues on it from its frame once it takes the group.
-			first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+			first.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 			assert!(original.poll_read_frame(&waiter).is_pending());
 			let res = kio::wait(|waiter| duplicate.poll_serve(waiter)).await;
 			assert!(res.is_ok(), "{res:?}");
@@ -7901,12 +7901,22 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
-	/// A SUBSCRIBE_DROP ends a group still arriving now, with its Error Code.
+	/// A SUBSCRIBE_DROP ends a group still arriving now: on lite-07, given up for now
+	/// whatever its Error Code, as the drop is the subscription's own (such as a reset that
+	/// lost the GROUP header); before it, stale.
 	#[kio::test]
-	async fn a_subscribe_drop_ends_an_arriving_group_with_its_code() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+	async fn a_subscribe_drop_ends_an_arriving_group() {
+		use crate::StreamError::{App, Cancel, Evicted, TooFarBehind};
+		for (version, error) in [
+			(Version::Lite05, App(5)),
+			(Version::Lite06, App(5)),
+			(Version::Lite07, App(5)),
+			(Version::Lite07, TooFarBehind),
+			(Version::Lite07, Evicted),
+			(Version::Lite07, Cancel),
+		] {
 			let mut responses = Vec::new();
-			let code = crate::coding::StreamCodes::encode_stream_code(&Version::Lite07, &crate::StreamError::App(5));
+			let code = crate::coding::StreamCodes::encode_stream_code(&Version::Lite07, &error);
 			for resp in [
 				lite::SubscribeResponse::Start(start_answer(version, None)),
 				lite::SubscribeResponse::Drop(lite::SubscribeDrop {
@@ -7980,12 +7990,12 @@ mod tests {
 
 			let res = group.read_frame().now_or_never();
 			let expected = match version {
-				Version::Lite07 => crate::StreamError::App(5),
+				Version::Lite07 => crate::StreamError::Cancel,
 				_ => crate::StreamError::Old,
 			};
 			assert!(
 				matches!(&res, Some(Err(Error::Stream(err))) if *err == expected),
-				"{version:?}: {res:?}"
+				"{version:?} {error:?}: {res:?}"
 			);
 			let _ = arriving.finish();
 
@@ -8003,6 +8013,119 @@ mod tests {
 			assert_eq!(next.start, 3, "{version:?}");
 			assert_eq!(next.read_frame().await.unwrap().unwrap().payload.as_ref(), b"3");
 		}
+	}
+
+	/// A lite-07 SKIP supersedes a copy that has not finished the group, even after its first
+	/// frame reached a reader here: the publisher skipped the group after all, so its readers end
+	/// with SKIP and the key is skipped for good. Only a group that finished here contradicts
+	/// the skip, which keeps it (and warns).
+	#[kio::test]
+	async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
+		let version = Version::Lite07;
+		let mut responses = Vec::new();
+		let skip = crate::coding::StreamCodes::encode_stream_code(&version, &crate::StreamError::Skip);
+		for resp in [
+			lite::SubscribeResponse::Start(start_answer(version, None)),
+			lite::SubscribeResponse::Drop(lite::SubscribeDrop {
+				groups: 1..3,
+				error: skip.into(),
+				max_age: None,
+			}),
+		] {
+			resp.encode(
+				&mut crate::coding::Encoder::new(&mut responses, version.into()),
+				version,
+			)
+			.unwrap();
+		}
+		// No FIN: the subscription stays open, so only the SKIP ends the group.
+		let session = crate::lite::test_transport::ScriptedSession::new(responses);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::clock::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: None,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".to_string(),
+			meta: false,
+		};
+		let broadcast = crate::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track("video").unwrap();
+		let serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
+		let producer = serving.serving.clone();
+		let mut finished = serving.serving.create_empty(group::Info { start: 1 }).unwrap();
+		finished
+			.write_frame(Frame::new(finished.key_time(), b"1".as_slice()))
+			.unwrap();
+		finished.finish().unwrap();
+		let mut arriving = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
+		arriving
+			.write_frame(Frame::new(arriving.key_time(), b"2".as_slice()))
+			.unwrap();
+		let mut reader = broadcast
+			.consume()
+			.track("video")
+			.unwrap()
+			.subscribe(
+				crate::track::Subscription::default()
+					.with_ranges([crate::track::Range::ALL])
+					.ordered(crate::track::Order::Ascending),
+			)
+			.await
+			.unwrap();
+		let mut first = reader.recv_group().await.unwrap().unwrap();
+		assert_eq!(first.start, 1);
+		let mut group = reader.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"2");
+
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		assert!(kio::Task::poll(&mut running, &kio::Waiter::noop()).is_pending());
+
+		let res = group.read_frame().now_or_never();
+		assert!(
+			matches!(&res, Some(Err(Error::Stream(crate::StreamError::Skip)))),
+			"{res:?}"
+		);
+		assert!(
+			arriving
+				.write_frame(Frame::new(arriving.key_time(), b"x".as_slice()))
+				.is_err(),
+			"the superseded copy takes no more frames"
+		);
+		assert_eq!(
+			producer.skipped(1..3).iter().cloned().collect::<Vec<_>>(),
+			vec![2..3],
+			"the arriving group is skipped, the finished one kept"
+		);
+		assert_eq!(first.read_frame().await.unwrap().unwrap().payload.as_ref(), b"1");
+		// The contradiction the warning names: a skip of the finished group keeps it.
+		assert_eq!(
+			producer.skip_received(1..3).iter().cloned().collect::<Vec<_>>(),
+			vec![1..2]
+		);
 	}
 
 	/// A finished copy still serving fetches while our FIN waits for the publisher ends once
@@ -15725,6 +15848,10 @@ struct ServeLoop {
 	/// A demand or fill change that arrived while an update was still flushing, applied once
 	/// that one is on the wire.
 	deferred: bool,
+	/// History groups the subscription is still delivering to their own readers when
+	/// nothing asks for it any more: its cancel waits until each is final or owed to no
+	/// reader, since it would cut them mid-stream.
+	draining: Vec<group::Handle>,
 }
 
 #[expect(
@@ -16050,6 +16177,7 @@ impl ServeLoop {
 			linger: crate::clock::Deadline::new(&serve.subscriber.runtime),
 			held: None,
 			deferred: false,
+			draining: Vec::new(),
 		}
 	}
 
@@ -16107,11 +16235,40 @@ impl ServeLoop {
 		pref.is_none() && self.range_fills.ask.is_empty()
 	}
 
+	/// Whether the active subscription is still delivering an open history group owed to a
+	/// reader, within the history the copy reached, which cancelling it would cut: such a
+	/// read leaves the demand once the copy reached it, but waits on the stream already
+	/// arriving. Only the group's own readers count, a cursor that admits it but has not
+	/// picked it up yet included, so a reader elsewhere in the track never holds the
+	/// subscription for it. Keeps those groups in `draining`. Costs the groups the cache
+	/// holds in what the subscription feeds.
+	fn drains(&mut self) -> bool {
+		self.draining.clear();
+		let Sub::Active(active) = &self.sub else {
+			return false;
+		};
+		let Some(reached) = self.serving.reached_end() else {
+			return false;
+		};
+		let fed = match active.fed() {
+			track::Fed::All => std::iter::once(0..reached).collect(),
+			track::Fed::Groups(fed) => fed,
+		};
+		for run in fed.overlapping(&(0..reached)) {
+			(self.draining).extend(self.serving.owed_groups(run.start..run.end.min(reached)));
+		}
+		!self.draining.is_empty()
+	}
+
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
 		// A read of history the copy already reached opens no feed: its fills answer it, which
 		// lite-07 asks on a subscription's ranges whatever groups they span.
 		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
+		if self.cancels(&pref) && self.drains() {
+			return Ok(());
+		}
+		self.draining.clear();
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -16338,11 +16495,13 @@ impl ServeLoop {
 					tail.account(requested..served, serve.subscriber.runtime.now());
 				}
 			}
-			// The publisher will never send these groups, so they
-			// are accounted for without a stream. On lite-07, SKIP names starts never produced:
-			// it ends no reader and replaces any drop of the same groups. Any other drop ends a
-			// reader of one still arriving with the drop's error now. Every drop is final on the
-			// subscription, a stale one included.
+			// The publisher will never send these groups on this subscription, so they are
+			// accounted for without a stream. On lite-07, SKIP names starts never produced: it
+			// ends no reader, replaces any drop of the same groups, and supersedes a copy that
+			// did not finish the group. OLD is a stale verdict under its max age, as is every
+			// drop before lite-07. Any other drop is this subscription's alone: it ends the copy
+			// it was delivering, and a reader still owed the group asks for it afresh. Every drop
+			// is final on the subscription.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
@@ -16355,15 +16514,15 @@ impl ServeLoop {
 				if serve.subscriber.version.has_skip() && error == crate::StreamError::Skip {
 					// A fill owing them is answered: the source never had them.
 					self.range_fills.refuse(groups.clone(), crate::StreamError::NotFound);
-					// A group that arrived was produced after all, so the skip contradicts it: it
-					// keeps the group, and the session goes on, since the draft requires no more.
+					// A group that finished here was produced after all, so the skip contradicts it:
+					// it keeps the group, and the session goes on, since the draft requires no more.
 					let cached = self.serving.skip_received(groups);
 					if let Some(first) = cached.iter().next() {
 						tracing::warn!(
 							track = %serve.name,
 							groups = ?dropped.groups,
 							cached = first.start,
-							"protocol error: SUBSCRIBE_DROP(SKIP) names a group that arrived; keeping the group"
+							"protocol error: SUBSCRIBE_DROP(SKIP) names a group that finished; keeping the group"
 						);
 					}
 					return Ok(());
@@ -16387,8 +16546,13 @@ impl ServeLoop {
 							);
 						}
 					}
+					// Before lite-07 a drop carries no code and only ever names staleness, judged
+					// under no budget this side can see: superseded, as it always read.
+					false if error == crate::StreamError::Old => {
+						self.serving.give_up(groups.clone(), track::Hole::superseded());
+					}
 					false => {
-						self.serving.give_up(groups.clone(), track::Hole::drop(error.clone()));
+						self.serving.drop_received(groups.clone());
 					}
 				}
 				self.range_fills.refuse(groups, error);
@@ -16725,6 +16889,19 @@ impl ServeLoop {
 							active.wanted = Some(wanted);
 							let ranges = active.live.unchanged();
 							if let Err(err) = buffer_update(active, ranges) {
+								return Poll::Ready(ServeEnd::GiveBack(err));
+							}
+							continue;
+						}
+					}
+
+					// A cancel waiting on the history groups still arriving goes once each is final
+					// or owed to no reader.
+					if !self.draining.is_empty() {
+						(self.draining).retain(|group| group.poll_released(waiter).is_pending());
+						if self.draining.is_empty() {
+							let pref = self.serving.subscription();
+							if let Err(err) = self.begin(serve, pref) {
 								return Poll::Ready(ServeEnd::GiveBack(err));
 							}
 							continue;
@@ -17846,10 +18023,11 @@ impl kio::Task for SubFillRun {
 									// A stale verdict holds only under the max age it was judged by,
 									// as does every drop of a version with no drop code.
 									crate::StreamError::Skip | crate::StreamError::Old => req.reject(Error::from(err)),
-									// A failure asking again may cure refuses this request only; the
-									// rest say the source will never deliver the group.
+									// A failure asking again may cure refuses this request only.
 									_ if Error::Stream(err.clone()).retryable() => req.reject(Error::from(err)),
-									_ => req.drop_groups(dropped.groups.clone(), err),
+									// The rest answer this request: it will not deliver the groups,
+									// which a later request may still get.
+									_ => req.drop_groups(dropped.groups.clone()),
 								}
 							}
 						}

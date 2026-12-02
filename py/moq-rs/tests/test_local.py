@@ -1167,7 +1167,17 @@ def test_raw_group_abort_after_finish():
     track = broadcast.publish_track("t")
     group = track.append_group(b"", moq.Timestamp.unscaled(0))
     group.finish()
-    group.abort(409)
+    group.abort()
+
+
+def test_raw_group_skip_is_final():
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("t")
+    requests = track.requests()
+    group = track.append_group(b"", moq.Timestamp.unscaled(0))
+    group.skip()
+    with pytest.raises(Exception):
+        requests.create_group(b"", moq.Timestamp.unscaled(0))
 
 
 def test_raw_track_abort_after_finish():

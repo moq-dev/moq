@@ -432,16 +432,9 @@ impl poll::Session for Session {
 		Session::set_limits(self, quic).map_err(|err| net::LimitsError::Refused(err.to_string()))
 	}
 
-	/// QX_PING probes the peer, so draft-00, which has none, cannot.
-	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> bool {
-		let keep_alive = kuic::KeepAlive::new(keep_alive.soft(), keep_alive.hard());
-		// kuic refuses draft-00, and otherwise only an order `KeepAlive::new` already ruled out.
-		// It wakes the driver to read the new deadline.
-		self.inner
-			.lock()
-			.conn
-			.set_keep_alive(kio::clock::now(), keep_alive)
-			.is_ok()
+	/// QX_PING probes the peer, so draft-00, which has none, doesn't.
+	fn probes(&self) -> bool {
+		self.inner.lock().conn.probes()
 	}
 
 	fn poll_liveness(

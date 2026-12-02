@@ -6,20 +6,18 @@
 //! restart the deadline they exist to test, and a peer that went silent while its socket
 //! still accepts writes would never be reclaimed.
 //!
-//! Keep-alive QX_PINGs go out after a third of the idle window without receiving, so even a
-//! one-way sender whose peer has nothing to say draws an answer before its deadline. RTT probes
-//! go out on their own interval regardless, since an application that is busy talking is
-//! when latency matters and the keep-alive never fires. While the transport refuses writes,
-//! the peer is evidently there but slow, so the idle close is deferred by at most one more
-//! window.
-//!
-//! A [`KeepAlive`] instead pings every half of its `soft` limit while the peer stays unheard, marks
-//! the peer stale once all of `soft` passes, and closes once `hard` does.
+//! Keep-alive QX_PINGs go out once the peer has been unheard for the probe interval, so even a
+//! one-way sender whose peer has nothing to say draws an answer before its deadline, and the
+//! peer turns stale once unheard for twice that (see [`keep_alive`]), even while the transport
+//! refuses writes: a peer that neither reads nor speaks is no route to rely on. RTT probes go out on
+//! their own interval regardless, since an application that is busy talking is when latency
+//! matters and the keep-alive never fires. While the transport refuses writes, the peer is
+//! evidently there but slow, so the idle close is deferred by at most one more window.
 
 use std::collections::VecDeque;
 
-use crate::connection::keep_alive::{KeepAlive, KeepAliveError, Liveness};
-use crate::{Duration, Instant};
+use crate::connection::keep_alive::{self, MUX_MIN_IDLE_TIMEOUT};
+use crate::{Duration, Instant, transport};
 
 /// The most unanswered probes tracked. A peer that answers retires them at once, so this
 /// only fills against one that keeps the session busy while ignoring QX_PING.
@@ -29,9 +27,17 @@ const MAX_OUTSTANDING: usize = 64;
 pub(super) struct Timer {
 	/// Fails the handshake if the peer's parameters have not arrived by then
 	handshake: Option<Instant>,
-	/// The negotiated idle timeout, once the peer's parameters arrive
+	/// The negotiated idle timeout, floored at [`MUX_MIN_IDLE_TIMEOUT`], once the peer's
+	/// parameters arrive
 	idle: Option<Duration>,
 	rtt_interval: Option<Duration>,
+	/// Whether the peer's parameters arrived on a draft that carries QX_PING, so the peer is
+	/// probed and can turn stale
+	probing: bool,
+	/// The configured PING interval; see [`Self::probe_interval`]
+	ping_interval: Option<Duration>,
+	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
+	stale: bool,
 
 	last_recv: Instant,
 	/// The send that last restarted the idle deadline
@@ -46,8 +52,6 @@ pub(super) struct Timer {
 	/// Probes sent and not yet answered, oldest first, with the time each was written
 	outstanding: VecDeque<(u64, Instant)>,
 	rtt: Option<Duration>,
-
-	liveness: Option<Liveness>,
 }
 
 /// What [`Timer::poll`] found due
@@ -61,11 +65,14 @@ pub(super) struct Due {
 }
 
 impl Timer {
-	pub(super) fn new(handshake: Option<Duration>, now: Instant) -> Self {
+	pub(super) fn new(handshake: Option<Duration>, ping_interval: Option<Duration>, now: Instant) -> Self {
 		Self {
 			handshake: handshake.map(|timeout| now.saturating_add(timeout)),
 			idle: None,
 			rtt_interval: None,
+			probing: false,
+			ping_interval,
+			stale: false,
 			last_recv: now,
 			send_reset: now,
 			send_credit: true,
@@ -74,33 +81,33 @@ impl Timer {
 			backpressured: false,
 			outstanding: VecDeque::new(),
 			rtt: None,
-			liveness: None,
 		}
 	}
 
-	/// Start `keep_alive` at `now`, measured from the last record received; see [`Due::stale`]
-	pub(super) fn set_keep_alive(
-		&mut self,
-		keep_alive: KeepAlive,
-		now: Instant,
-	) -> Result<Option<Liveness>, KeepAliveError> {
-		let liveness = Liveness::new(keep_alive, self.idle, self.last_recv, now)?;
-		Ok(self.liveness.replace(liveness))
-	}
-
-	/// Whether a keep-alive found the peer unheard for its `soft` limit
+	/// Whether the peer went unheard for twice the probe interval
 	pub(super) fn is_stale(&self) -> bool {
-		self.liveness.as_ref().is_some_and(Liveness::is_stale)
+		self.stale
 	}
 
-	/// Arm the idle timeout and RTT probing once the peer's parameters arrive
-	pub(super) fn established(&mut self, idle: Option<Duration>, rtt_interval: Option<Duration>, now: Instant) {
+	/// Probe at `interval` from now on, if it is shorter than the idle timeout
+	pub(super) fn set_ping_interval(&mut self, interval: Duration) {
+		self.ping_interval = Some(interval);
+	}
+
+	/// Arm the idle timeout, keep-alive, and RTT probing once the peer's parameters arrive, with
+	/// the negotiated idle timeout `idle`; `probing` on a draft that carries QX_PING
+	pub(super) fn established(
+		&mut self,
+		idle: Option<Duration>,
+		rtt_interval: Option<Duration>,
+		probing: bool,
+		now: Instant,
+	) {
 		self.handshake = None;
-		self.idle = idle;
-		if let Some(liveness) = &mut self.liveness {
-			liveness.cap(idle);
-		}
+		// A peer can't set our probe rate with a tiny timeout; see `MUX_MIN_IDLE_TIMEOUT`.
+		self.idle = idle.map(|idle| idle.max(MUX_MIN_IDLE_TIMEOUT));
 		self.rtt_interval = rtt_interval;
+		self.probing = probing;
 		self.last_recv = now;
 		self.send_reset = now;
 		self.send_credit = true;
@@ -112,7 +119,7 @@ impl Timer {
 		self.last_recv = now;
 		self.send_credit = true;
 		self.deferred = None;
-		self.liveness.as_mut().is_some_and(|liveness| liveness.heard(now))
+		std::mem::take(&mut self.stale)
 	}
 
 	pub(super) fn on_send(&mut self, now: Instant) {
@@ -130,13 +137,25 @@ impl Timer {
 		self.last_recv.max(self.send_reset)
 	}
 
-	/// The idle keep-alive's interval, which a [`KeepAlive`] replaces: its `soft` is capped at the
-	/// idle timeout, so its probes already reach the peer before that deadline
-	fn keepalive(&self) -> Option<Duration> {
-		match self.liveness {
-			Some(_) => None,
-			None => self.idle.map(|idle| (idle / 3).max(Duration::from_millis(1))),
-		}
+	/// The interval to probe an unheard peer at, once established on a draft that carries
+	/// QX_PING: the configured one if it is shorter than the idle timeout, else one derived from
+	/// that timeout, as QUIC does ([`transport::ping_interval`])
+	///
+	/// With neither an idle timeout nor a configured interval nothing probes, unlike QUIC, so a
+	/// server that sleeps between messages stays asleep.
+	fn probe_interval(&self) -> Option<Duration> {
+		let wanted = self.idle.is_some() || self.ping_interval.is_some();
+		(self.probing && wanted).then(|| transport::ping_interval(self.ping_interval, self.idle))
+	}
+
+	/// When the peer turns stale, unless it already is
+	fn stale_at(&self, interval: Duration) -> Option<Instant> {
+		(!self.stale).then(|| self.last_recv.saturating_add(keep_alive::stale_after(interval)))
+	}
+
+	/// When to probe the peer, unheard and unpinged for `interval`
+	fn probe_at(&self, interval: Duration) -> Instant {
+		self.last_recv.max(self.last_ping).saturating_add(interval)
 	}
 
 	/// The next instant [`Self::poll`] has something to do
@@ -145,24 +164,12 @@ impl Timer {
 			Some(since) => since.saturating_add(idle),
 			None => self.last_activity().saturating_add(idle),
 		});
-		let keepalive = self
-			.keepalive()
-			.map(|every| self.last_recv.max(self.last_ping).saturating_add(every));
 		let rtt = self.rtt_interval.map(|every| self.last_ping.saturating_add(every));
-		let liveness = self.liveness.as_ref().map(|liveness| {
-			let probe = liveness
-				.probe_at()
-				.max(self.last_ping.saturating_add(liveness.probe_after()));
-			[Some(probe), liveness.stale_at(), Some(liveness.silent_at())]
-				.into_iter()
-				.flatten()
-				.min()
-				.expect("probe and silent are always set")
-		});
-		[self.handshake, idle, keepalive, rtt, liveness]
-			.into_iter()
-			.flatten()
-			.min()
+		let (probe, stale) = match self.probe_interval() {
+			Some(interval) => (Some(self.probe_at(interval)), self.stale_at(interval)),
+			None => (None, None),
+		};
+		[self.handshake, idle, probe, rtt, stale].into_iter().flatten().min()
 	}
 
 	pub(super) fn poll(&mut self, now: Instant) -> Due {
@@ -171,22 +178,21 @@ impl Timer {
 			..Due::default()
 		};
 
-		let keepalive = self
-			.keepalive()
-			.is_some_and(|every| now >= self.last_recv.max(self.last_ping).saturating_add(every));
+		let interval = self.probe_interval();
+		let probe = interval.is_some_and(|interval| now >= self.probe_at(interval));
 		let rtt = self
 			.rtt_interval
 			.is_some_and(|every| now >= self.last_ping.saturating_add(every));
-		// Probe every half of `soft` while the peer stays unheard.
-		let probe = self.liveness.as_ref().is_some_and(|liveness| {
-			now >= liveness
-				.probe_at()
-				.max(self.last_ping.saturating_add(liveness.probe_after()))
-		});
-		if keepalive || rtt || probe {
+		if probe || rtt {
 			// A ping cannot get past a stalled transport, and must not pile up behind it
 			due.ping = !self.backpressured;
 			self.last_ping = now;
+		}
+		if let Some(at) = interval.and_then(|interval| self.stale_at(interval))
+			&& now >= at
+		{
+			self.stale = true;
+			due.stale = true;
 		}
 
 		if let Some(idle) = self.idle
@@ -198,11 +204,6 @@ impl Timer {
 				None if self.backpressured => self.deferred = Some(now),
 				None => due.idle = true,
 			}
-		}
-		// The hard limit closes whatever the transport's backpressure, unlike the idle timeout.
-		if let Some(liveness) = &mut self.liveness {
-			due.stale = liveness.expire(now);
-			due.idle |= now >= liveness.silent_at();
 		}
 		due
 	}
@@ -242,22 +243,5 @@ impl Timer {
 
 	pub(super) fn rtt(&self) -> Option<Duration> {
 		self.rtt
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A keep-alive started before the peer's parameters arrive gets `soft` capped once they set
-	/// the idle timeout, so its probes still go out in time
-	#[test]
-	fn caps_soft_once_the_idle_timeout_is_negotiated() {
-		let secs = Duration::from_secs;
-		let now = Instant::ZERO;
-		let mut timer = Timer::new(Some(secs(10)), now);
-		timer.set_keep_alive(KeepAlive::new(secs(40), secs(60)), now).unwrap();
-		timer.established(Some(secs(30)), None, now);
-		assert_eq!(timer.liveness.as_ref().unwrap().probe_after(), secs(15));
 	}
 }

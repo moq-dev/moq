@@ -162,11 +162,6 @@ impl Workers {
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.listen.server()?;
 		let quic = &server.quic;
-		// The `[quic]` keep-alive, as the tokio listeners apply it.
-		let moq = match quic.resolve().keep_alive {
-			Some(keep_alive) => moq.with_keep_alive(keep_alive),
-			None => moq,
-		};
 		for (configured, setting) in [
 			(preferred_v4.is_some(), "listen.preferred_v4"),
 			(preferred_v6.is_some(), "listen.preferred_v6"),
@@ -498,7 +493,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
+	transport.limits.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
 	// the same ones rather than each backend's own.
@@ -865,11 +860,6 @@ impl crate::incoming::Incoming for Request {
 
 	fn with_limits(mut self, limits: moq_net::session::Limits) -> Self {
 		self.handshake = self.handshake.with_limits(limits);
-		self
-	}
-
-	fn with_keep_alive(mut self, keep_alive: moq_net::transport::KeepAlive) -> Self {
-		self.handshake = self.handshake.with_keep_alive(keep_alive);
 		self
 	}
 

@@ -2,10 +2,13 @@
 
 ## Goal
 
-The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
-and Video runs, which the cut's release gate runs, and the test flakes that turn
-them red. CI cost and `release`-line backports
-that need not block the cut live in m3, including the ci epic.
+Everything that blocks a release, of any kind: the cut, a release-plz patch,
+or a backport waits while m0 holds a quest (decided 2026-12-01, see the
+[questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
+operational work: passing Nightly, Interop, and Video runs, the test flakes that
+turn them red, and regressions a Nightly batch or release check finds. CI cost
+and `release`-line work that need not block a release live in m3, including the
+ci epic.
 
 ## Plan
 

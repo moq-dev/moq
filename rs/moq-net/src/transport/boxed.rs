@@ -15,8 +15,7 @@ use bytes::{Buf, Bytes};
 
 use super::open::{self, Dir, Open};
 use super::poll::{self, SendOptions};
-use super::{Address, CloseKind, Limits, LimitsError, Probe, ReceiveWindow, Wire};
-use super::{KeepAlive, Liveness};
+use super::{Address, CloseKind, Limits, LimitsError, Liveness, Probe, ReceiveWindow, Wire};
 
 /// A boxed [`poll::Boxable`] session, shared by every task that uses it.
 #[derive(Clone)]
@@ -116,15 +115,33 @@ impl Session {
 		Arc::downgrade(&self.inner)
 	}
 
-	/// The peer's liveness, once a keep-alive started on this transport.
-	pub(crate) fn liveness(&self) -> Option<kio::Consumer<Liveness>> {
-		self.inner.liveness.get().map(|watch| watch.consumer.clone())
+	/// Whether the transport probes a quiet peer and reports its liveness.
+	pub(crate) fn probes(&self) -> bool {
+		self.inner.session.probes()
 	}
 
-	/// Where the peer's liveness is published, once a keep-alive started: handed out once,
+	/// The peer's liveness, on a transport that probes it, which the subscribers' routes follow.
+	pub(crate) fn liveness(&self) -> Option<kio::Consumer<Liveness>> {
+		self.watch().map(|watch| watch.consumer.clone())
+	}
+
+	/// Where the peer's liveness is published, on a transport that probes it: handed out once,
 	/// to the task that polls the transport for it.
 	pub(crate) fn take_liveness(&self) -> Option<kio::Producer<Liveness>> {
-		self.inner.liveness.get()?.producer.lock().ok()?.take()
+		self.watch()?.producer.lock().ok()?.take()
+	}
+
+	fn watch(&self) -> Option<&Watch> {
+		let watch = self.inner.liveness.get_or_init(|| {
+			self.probes().then(|| {
+				let producer = kio::Producer::new(Liveness::Live);
+				Watch {
+					consumer: producer.consume(),
+					producer: Mutex::new(Some(producer)),
+				}
+			})
+		});
+		watch.as_ref()
 	}
 
 	/// How this side closed the transport.
@@ -162,13 +179,14 @@ pub(super) struct Shared<S: ?Sized> {
 	paused: AtomicU64,
 	/// The slots of the streams this session shapes the credit of; see [`Pacing::allowance`].
 	slots: Mutex<Slots>,
-	/// The peer's liveness, set once a keep-alive starts.
-	liveness: OnceLock<Watch>,
+	/// The peer's liveness, or `None` on a transport that cannot probe; read once the session
+	/// is negotiated, since whether qmux probes depends on its version.
+	liveness: OnceLock<Option<Watch>>,
 	session: S,
 }
 
-/// The peer's liveness under a keep-alive: one task takes the producer and publishes what
-/// the transport reports, and every other reads it.
+/// The peer's liveness: one task takes the producer and publishes what the transport reports,
+/// and every other reads it.
 struct Watch {
 	producer: Mutex<Option<kio::Producer<Liveness>>>,
 	consumer: kio::Consumer<Liveness>,
@@ -846,7 +864,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn receive_window(&self) -> Option<ReceiveWindow>;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool;
+	fn probes(&self) -> bool;
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness>;
 }
 
@@ -999,8 +1017,8 @@ impl<S: poll::Boxable> ErasedSession for S {
 		poll::Session::set_limits(self, limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool {
-		poll::Session::set_keep_alive(self, keep_alive)
+	fn probes(&self) -> bool {
+		poll::Session::probes(self)
 	}
 
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness> {
@@ -1301,18 +1319,8 @@ impl poll::Session for Session {
 		self.inner.session.set_limits(limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool {
-		if !self.inner.session.set_keep_alive(keep_alive) {
-			return false;
-		}
-		self.inner.liveness.get_or_init(|| {
-			let producer = kio::Producer::new(Liveness::Live);
-			Watch {
-				consumer: producer.consume(),
-				producer: Mutex::new(Some(producer)),
-			}
-		});
-		true
+	fn probes(&self) -> bool {
+		self.inner.session.probes()
 	}
 
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness> {

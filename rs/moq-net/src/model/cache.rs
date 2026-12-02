@@ -54,7 +54,7 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use super::track::{self, Position, TrackState};
-use super::{aborts, expiry, flate, group};
+use super::{expiry, flate, group};
 
 /// Fixed bookkeeping charged per cached group on top of its frame payload bytes.
 ///
@@ -268,9 +268,9 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
-	/// Bytes no eviction can reclaim while their tracks live: every live track's newest group
-	/// and spare encoder.
-	pub(crate) fn pinned(&self) -> u64 {
+	/// The part of [`Self::used`] no eviction can reclaim while its tracks live: every live
+	/// track's newest group and spare encoder.
+	pub fn pinned(&self) -> u64 {
 		self.inner.pinned.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
 
@@ -1134,8 +1134,6 @@ pub(super) struct Track {
 	// The track's reads parked on their drift budget. Here because this account is the
 	// link every group's frame writes already follow back to the track.
 	wakes: expiry::Wakes,
-	// Allocated only when a subscriber parks groups behind a serving cap.
-	aborts: OnceLock<Arc<aborts::Aborts>>,
 
 	// Here rather than on the track state so a frame write advances it without the track
 	// lock, and wakes only the readers following it.
@@ -1325,7 +1323,6 @@ impl Track {
 			state,
 			sweep: OnceLock::new(),
 			wakes: Default::default(),
-			aborts: OnceLock::new(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
 			encoder: Mutex::default(),
@@ -1471,18 +1468,6 @@ impl Track {
 	/// Whether the track ever declared an end, so the end may be worth the track lock.
 	pub(super) fn end_declared(&self) -> bool {
 		self.declared.load(Ordering::Acquire)
-	}
-
-	/// Watch every group the publisher cuts, rather than chosen keys.
-	pub(super) fn watch_cuts(&self) -> aborts::Watch {
-		self.aborts.get_or_init(Arc::default).watch_cuts()
-	}
-
-	/// Notify watchers that group `key` aborted, if the publisher cut it.
-	pub(super) fn aborted(&self, key: u64, cut: bool) {
-		if cut && let Some(aborts) = self.aborts.get() {
-			aborts.notify(key);
-		}
 	}
 
 	/// Park `waiter` until the pool's wall clock reaches `at`. While no driver collects the

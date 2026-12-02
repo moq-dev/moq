@@ -426,9 +426,6 @@ impl Server {
 		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
 
 		let mut moq = config.server()?.with_stats(stats);
-		if let Some(keep_alive) = resolved.keep_alive {
-			moq = moq.with_keep_alive(keep_alive);
-		}
 		if let Some(window) = window {
 			moq = moq.with_receive_window(window);
 		}
@@ -858,12 +855,7 @@ pub(crate) async fn accept_websocket(
 		deadline,
 		active: options.active,
 	};
-	// The `[quic]` keep-alive covers WebSocket sessions too, whichever HTTP server upgraded them.
-	let server = match options.quic.keep_alive {
-		Some(keep_alive) => options.server.with_keep_alive(keep_alive),
-		None => options.server,
-	};
-	Request::accept_qmux(&server, session, incoming).await
+	Request::accept_qmux(&options.server, session, incoming).await
 }
 
 /// Finish a transport handshake by `deadline`, or fail with a timeout.
@@ -940,9 +932,10 @@ impl TcpTls {
 
 /// A bound stream listener, before its accept loop is spawned.
 enum BoundListener {
-	Tcp(crate::tcp::Listener),
+	// Boxed, as each carries a whole session config and the two differ by a TLS one.
+	Tcp(Box<crate::tcp::Listener>),
 	#[cfg(unix)]
-	Unix(crate::unix::Listener),
+	Unix(Box<crate::unix::Listener>),
 }
 
 impl StreamBind {
@@ -1045,7 +1038,7 @@ impl StreamListeners {
 					let local = listener.local_addr()?;
 					tracing::info!(addr = %local, tls = encrypted, "listening (tcp)");
 					self.tcp_local_addr = Some(local);
-					pending.push(BoundListener::Tcp(listener));
+					pending.push(BoundListener::Tcp(Box::new(listener)));
 				}
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
@@ -1061,7 +1054,7 @@ impl StreamListeners {
 					// directory or uid/gid/pid allowlist is the access gate.
 					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
-					pending.push(BoundListener::Unix(listener));
+					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
 			}
 		}
@@ -1086,9 +1079,9 @@ impl StreamListeners {
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		for listener in self.pending.drain(..) {
 			let task = match listener {
-				BoundListener::Tcp(listener) => spawn_tcp_loop(listener, setup.clone(), tx.clone()),
+				BoundListener::Tcp(listener) => spawn_tcp_loop(*listener, setup.clone(), tx.clone()),
 				#[cfg(unix)]
-				BoundListener::Unix(listener) => spawn_unix_loop(listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
+				BoundListener::Unix(listener) => spawn_unix_loop(*listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
 			};
 			self.tasks.push(task);
 		}
@@ -1472,14 +1465,6 @@ impl Request {
 	/// Set request caps after authorizing the peer and before answering SETUP.
 	pub fn with_limits(mut self, limits: moq_net::session::Limits) -> Self {
 		*self.handshake = (*self.handshake).with_limits(limits);
-		self
-	}
-
-	/// Probe a quiet peer and report it stale, overriding `[quic]`'s keep-alive, such as for
-	/// a peer the caller authorized as a relay link; see
-	/// [`moq_net::server::Handshake::with_keep_alive`].
-	pub fn with_keep_alive(mut self, keep_alive: moq_net::transport::KeepAlive) -> Self {
-		*self.handshake = (*self.handshake).with_keep_alive(keep_alive);
 		self
 	}
 

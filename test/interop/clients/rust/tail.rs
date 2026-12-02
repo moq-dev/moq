@@ -51,7 +51,7 @@ fn write(track: &mut moq_net::track::Producer, mode: Option<&str>) -> anyhow::Re
 				timestamp: at(sequence),
 				size,
 			})?;
-			frame.abort(moq_net::Error::App(1))?;
+			frame.abort();
 			continue;
 		}
 		append(track, sequence, frames(sequence, mode))?.finish()?;

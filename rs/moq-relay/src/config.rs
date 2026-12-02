@@ -381,25 +381,6 @@ impl Config {
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
-		// A peer link runs `[quic]` with the peer limits on top, so its keep-alive must fit
-		// `[quic]`'s idle timeout.
-		let mut peer = self.quic.clone();
-		self.limits.peer.quic.dial(&mut peer);
-		peer.validate().context("invalid [limits.peer.quic]")?;
-		// The transport runs a `hard` past the idle timeout, since a peer's shorter one can't be
-		// known, but this relay's own is: an accepted QMux session's is fixed from `[quic]` alone,
-		// before its peer grant is known, and would close a quiet link first, so a longer `hard`
-		// would never be reached there.
-		if let (Some(keep_alive), Some(idle)) = (
-			self.limits.peer.quic.keep_alive()?,
-			self.quic.resolve().qmux_idle_timeout(),
-		) {
-			anyhow::ensure!(
-				keep_alive.hard() <= idle,
-				"invalid [limits.peer.quic]: keep_alive_hard {:?} would never be reached on a peer link accepted over QMux (WebSocket, TCP), whose {idle:?} idle timeout closes a quiet link first; set it to at most {idle:?}",
-				keep_alive.hard(),
-			);
-		}
 		self.check_runtime()?;
 		self.check_handoff()?;
 		self.stats.check(&self.cluster)?;
@@ -664,9 +645,11 @@ mod tests {
 	fn peer_quic_table_merges_with_flags() {
 		if !test_env::Env::without(&[
 			"MOQ_QUIC_MAX_STREAMS",
+			"MOQ_QUIC_PING_INTERVAL",
 			"MOQ_LIMITS_PEER_QUIC_MAX_STREAMS",
 			"MOQ_LIMITS_PEER_QUIC_RECEIVE_WINDOW",
 			"MOQ_LIMITS_PEER_QUIC_SEND_WINDOW",
+			"MOQ_LIMITS_PEER_QUIC_PING_INTERVAL",
 		])
 		.isolate()
 		{
@@ -676,7 +659,7 @@ mod tests {
 		let path = dir.path().join("peer-quic.toml");
 		std::fs::write(
 			&path,
-			"[quic]\nmax_streams = 4\n[limits.peer.quic]\nmax_streams = 64\nsend_window = 1000\n",
+			"[quic]\nmax_streams = 4\n[limits.peer.quic]\nmax_streams = 64\nsend_window = 1000\nping_interval = \"500ms\"\n",
 		)
 		.unwrap();
 		let config = Config::parse([
@@ -689,71 +672,13 @@ mod tests {
 		assert_eq!(config.limits.peer.quic.max_streams.get(), 64);
 		assert_eq!(config.limits.peer.quic.receive_window.get(), 2000);
 		assert_eq!(config.limits.peer.quic.send_window.get(), 1000);
+		assert_eq!(config.quic.ping_interval, None);
+		assert_eq!(
+			config.limits.peer.quic.ping_interval,
+			Some(std::time::Duration::from_millis(500).into())
+		);
 
 		assert!(toml::from_str::<Config>("[limits.peer]\nmax_streams = 64\n").is_err());
-	}
-
-	/// A peer link's keep-alive merges from the file and flags into one, reaches the links the
-	/// relay dials without touching `[quic]`, and is refused half set or past `[quic]`'s idle
-	/// timeout.
-	#[test]
-	fn peer_keep_alive_merges_and_dials() {
-		if !test_env::Env::without(&[
-			"MOQ_QUIC_KEEP_ALIVE_SOFT",
-			"MOQ_QUIC_KEEP_ALIVE_HARD",
-			"MOQ_LIMITS_PEER_QUIC_KEEP_ALIVE_SOFT",
-			"MOQ_LIMITS_PEER_QUIC_KEEP_ALIVE_HARD",
-		])
-		.isolate()
-		{
-			return;
-		}
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("peer-keep-alive.toml");
-		std::fs::write(&path, "[limits.peer.quic]\nkeep_alive_soft = \"2s\"\n").unwrap();
-		let config = Config::parse([
-			std::ffi::OsString::from("moq-relay"),
-			path.into(),
-			"--limits-peer-quic-keep-alive-hard=8s".into(),
-		])
-		.unwrap();
-		let peer = &config.limits.peer.quic;
-		peer.validate().unwrap();
-		let keep_alive = peer.keep_alive().unwrap().expect("a keep-alive");
-		assert_eq!(
-			(keep_alive.soft(), keep_alive.hard()),
-			(std::time::Duration::from_secs(2), std::time::Duration::from_secs(8))
-		);
-		assert_eq!(config.quic.resolve().keep_alive, None, "[quic] stays unprobed");
-		let mut dialed = config.quic.clone();
-		peer.dial(&mut dialed);
-		assert_eq!(dialed.resolve().keep_alive, Some(keep_alive));
-
-		let half: Config = toml::from_str("[limits.peer.quic]\nkeep_alive_soft = \"2s\"\n").unwrap();
-		assert!(half.limits.peer.quic.validate().is_err());
-		let inverted: Config =
-			toml::from_str("[limits.peer.quic]\nkeep_alive_soft = \"8s\"\nkeep_alive_hard = \"2s\"\n").unwrap();
-		assert!(inverted.limits.peer.quic.validate().is_err());
-		let past_idle: Config = toml::from_str(
-			"[quic]\nidle_timeout = \"5s\"\n[limits.peer.quic]\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"8s\"\n",
-		)
-		.unwrap();
-		past_idle.limits.peer.quic.validate().unwrap();
-		assert!(past_idle.resolve().is_err(), "a peer hard past [quic]'s idle timeout");
-
-		// QUIC's idle timeout fits a 40s peer hard limit, but an accepted QMux session runs QMux's
-		// 30s unless `[quic]`'s own keep-alive raises it.
-		let peer = "[limits.peer.quic]\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n";
-		let past_qmux: Config = toml::from_str(&format!("[quic]\nidle_timeout = \"60s\"\n{peer}")).unwrap();
-		let err = format!("{:#}", past_qmux.resolve().expect_err("past QMux's idle timeout"));
-		assert!(err.contains("accepted over QMux"), "{err}");
-		let raised: Config = toml::from_str(&format!(
-			"[quic]\nidle_timeout = \"60s\"\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n{peer}"
-		))
-		.unwrap();
-		raised
-			.resolve()
-			.expect("[quic]'s keep-alive raises QMux's idle timeout");
 	}
 
 	/// A zero peer stream limit or window would wedge the connection, so it never parses.

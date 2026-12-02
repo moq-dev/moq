@@ -2,9 +2,9 @@
 
 ## Goal
 
-When an `@moq/net` session's `keepAlive` reports its peer `stale`, that session's routes rank as draining, and they are restored once the peer is heard again. This mirrors Rust's stale-route demotion ([#9838](https://github.com/moq-dev/moq/pull/9838)).
+When an `@moq/net` session's `liveness` reports its peer `stale`, that session's routes rank as draining, and they are restored once the peer is heard again. This mirrors Rust's stale-route demotion ([#9838](https://github.com/moq-dev/moq/pull/9838)).
 
-- `keepAlive` (#9698) runs over QMux WebSocket and Node QUIC. Browser WebTransport cannot probe, so it is out of scope.
+- `liveness` (`js/net/src/connection/liveness.ts`) is set wherever the transport probes: QMux WebSocket after qmux-00, and Node QUIC. Browser WebTransport cannot probe, so it is out of scope.
 - The session stays open, the wire is unchanged, and a GOAWAY still lasts after recovery.
 
 ## Plan
