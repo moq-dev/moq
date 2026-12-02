@@ -280,3 +280,34 @@ test("Player keeps placing its group's playhead through an outgoing rendition's 
 		player.close();
 	}
 });
+
+test("Player keeps placing its group's playhead while its catalog is gone, and lets go when it has no video", async () => {
+	using _decoders = stubSupport({ video: () => true, audio: () => true });
+	const video = Catalog.VideoConfigSchema.parse({
+		codec: "avc1.640028",
+		container: { kind: "legacy" },
+		codedWidth: 640,
+		codedHeight: 360,
+	});
+	const catalog = new Signal<Catalog.Root | undefined>({ video: { renditions: { "360p": video } } } as Catalog.Root);
+	const player = new Player({ name: Path.from("live"), catalogFormat: "manual", catalog, video: { visible: "always" } });
+	try {
+		const config = player.video.source.out.config;
+		while (config.peek() === undefined) await config.changed();
+		await flush();
+		expect(player.sync.video.peek()).toBe(true);
+
+		// A publisher restart withdraws the catalog until the new one arrives: the tile still shows
+		// video, so the member keeps its place on the group's timeline.
+		catalog.set(undefined);
+		await flush();
+		expect(player.sync.video.peek()).toBe(true);
+
+		// A catalog without video: nothing to show, so it only follows the playhead.
+		catalog.set({} as Catalog.Root);
+		await flush();
+		expect(player.sync.video.peek()).toBe(false);
+	} finally {
+		player.close();
+	}
+});

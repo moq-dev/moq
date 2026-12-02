@@ -228,6 +228,10 @@ export class Clock {
 	// lasting step in its path delay is measured against.
 	readonly need = new Signal<Duration>(Duration.ZERO);
 
+	// Whether a whole window of arrivals has closed on the current timeline, so the reference no longer
+	// reflects a join's backlog. Cleared with the reference.
+	readonly settled = new Signal(false);
+
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
 
@@ -273,6 +277,7 @@ export class Clock {
 
 		// The arrival that closes a window counts in it and opens the next.
 		part.window = { start: at, least: ref };
+		this.settled.set(true);
 		if (part.anchor === undefined || window.least - part.anchor <= this.need.peek().asMillis() / 2) {
 			return false;
 		}
@@ -391,6 +396,7 @@ export class Clock {
 		this.floor = undefined;
 		this.owner = undefined;
 		this.phase.set(this.out.buffered.peek() ? "starting" : "idle");
+		this.settled.set(false);
 		this.out.reference.set(undefined);
 	}
 
@@ -571,11 +577,14 @@ type Verdict = { kind: "waiting" } | { kind: "joined"; lock: number } | { kind: 
 type Member = {
 	sync: Sync;
 	verdict: Signal<Verdict>;
-	// The reference the member's place was last read from, the PTS zero it was read on, and the
-	// place itself, kept while a member showing video restarts its timeline.
+	// The reference the member's place was last read from and the PTS zero it was read on; the place
+	// itself and the zero it was placed with, held while a member showing video restarts its timeline.
 	read?: number;
 	kept?: number;
 	place?: number;
+	placed?: number;
+	// Its timeline restarted while it held a place, and the new one has not settled yet.
+	restarting?: boolean;
 };
 
 /**
@@ -911,21 +920,34 @@ export class Sync {
 	// timeline: only differences between members matter, so the viewer's own wall clock never enters,
 	// and a step in it moves nothing. Without a clock, or refused, the member has no place on it, and
 	// it is apart once it plays media without one (before its catalog it only waits); refused, at once.
-	// A member showing video keeps its place while its timeline restarts, as when its publisher does,
-	// so the others don't jump ahead and back. One that stops showing video, as a hidden tile, lets go
-	// at once, and so does one whose clock changed since its reference was read, since the place it
-	// kept mixes the two. A clock that first arrives after the reference describes the timeline it
-	// was read on. `own` is its deepest track's target, as its `"auto"` delay holds alone.
+	//
+	// A member showing video holds its place while its timeline restarts, as when its publisher does,
+	// so the others don't jump ahead and back: across a gap in its catalog, as long as the clock that
+	// returns is the one its reference was read on, and until its new timeline settles, since its
+	// first frames are a join's backlog that would drag the whole wall back. One that stops showing
+	// video, as a hidden tile, lets go at once, and so does one whose clock changed since its reference
+	// was read, since the place it kept mixes the two. A clock that first arrives after the reference
+	// describes the timeline it was read on. `steady` when its place no longer reflects a backlog.
+	// `own` is its deepest track's target, as its `"auto"` delay holds alone.
 	#seat(
 		effect: Effect,
 		member: Member,
-	): { apart: boolean; zero?: number; place?: number; video: boolean; own: Duration } {
+	): {
+		apart: boolean;
+		zero?: number;
+		place?: number;
+		fresh?: number;
+		steady: boolean;
+		video: boolean;
+		own: Duration;
+	} {
 		const sync = member.sync;
 		const refused = sync.#refused(effect, this) !== undefined;
 		const clock = effect.get(sync.in.clock);
 		const reference = effect.get(sync.#clock.out.reference);
+		const settled = effect.get(sync.#clock.settled);
 		const video = effect.get(sync.video);
-		const zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
+		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
 
 		if (reference !== member.read) {
 			member.read = reference;
@@ -933,13 +955,35 @@ export class Sync {
 		} else if (reference !== undefined && member.kept === undefined) {
 			member.kept = zero;
 		}
-		let place = zero === undefined || reference === undefined ? undefined : reference - zero;
-		if (place === undefined && zero !== undefined && zero === member.kept && video) place = member.place;
+		// Its catalog gone while its timeline restarts: it is still on the clock it was read on.
+		if (zero === undefined && !refused && reference === undefined && video) zero = member.kept;
+
+		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
+		// The held place still stands where it was placed on the clock the reference was read on.
+		const held =
+			video && member.place !== undefined && zero !== undefined && zero === member.kept && zero === member.placed;
+		if (!held || settled) member.restarting = false;
+		else if (reference === undefined) member.restarting = true;
+		let place = fresh;
+		let steady = settled;
+		if (member.restarting) {
+			place = member.place;
+			steady = true;
+		}
 		member.place = place;
+		member.placed = place === undefined ? undefined : place === fresh ? zero : member.placed;
 
 		let own = Duration.ZERO;
 		for (const { props } of effect.get(sync.#clock.parts)) own = own.max(effect.get(props.target) ?? Duration.ZERO);
-		return { apart: refused || (!clock && reference !== undefined), zero, place, video, own: own.min(DELAY_MAX) };
+		return {
+			apart: refused || (!clock && reference !== undefined),
+			zero,
+			place,
+			fresh,
+			steady,
+			video,
+			own: own.min(DELAY_MAX),
+		};
 	}
 
 	// As a group: place the playhead where the most members can play in step, and in the same pass
@@ -951,7 +995,7 @@ export class Sync {
 		// or the group's fixed delay, which replaces it as it would for a sync playing alone.
 		const mode = effect.get(this.in.delay);
 		const members = effect.get(this.#members).map((member) => {
-			const { apart, zero, place, video, own } = this.#seat(effect, member);
+			const { apart, zero, place, fresh, steady, video, own } = this.#seat(effect, member);
 			const target = (Duration.is(mode) ? mode : own).asMillis();
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
@@ -965,10 +1009,12 @@ export class Sync {
 				apart,
 				zero,
 				place,
+				fresh,
 				video,
 				target,
 				reach,
 				tight,
+				steady,
 				joined: last === "joined",
 				returning: last === "alone",
 			};
@@ -980,8 +1026,12 @@ export class Sync {
 		const placed = members.flatMap((m) =>
 			m.apart || m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
 		);
-		const video = placed.filter((m) => m.video);
-		const placing = video.length ? video : placed;
+		// A member whose place still reflects a join's backlog follows the playhead the settled ones place,
+		// so its first frames don't drag the wall back; with none settled, as a wall starting, all place.
+		const ready = placed.filter((m) => m.steady);
+		const settled = ready.length ? ready : placed;
+		const video = settled.filter((m) => m.video);
+		const placing = video.length ? video : settled;
 		const spans = placing.map((m) => ({
 			lo: m.place + m.target,
 			hi: m.place + m.reach,
@@ -995,7 +1045,7 @@ export class Sync {
 		const held = new Set(placing.flatMap((m, index) => (chosen?.holds.has(index) ? [m.member] : [])));
 		const placers = new Set(placing.map((m) => m.member));
 
-		for (const { member, apart, zero, place, target, reach } of members) {
+		for (const { member, apart, zero, place, fresh, target, reach } of members) {
 			let verdict: Verdict;
 			if (apart) verdict = { kind: "apart" };
 			// No clock yet, as before its catalog arrives: nowhere to place it, nothing to flag.
@@ -1006,10 +1056,13 @@ export class Sync {
 			else if (at === undefined) verdict = { kind: "waiting" };
 			// Nothing received, as captions alone: it follows the playhead without placing it.
 			// The playhead in its own reference domain, from the very zero its place was read with.
+			// A member placing the playhead from where it is now is in step exactly when it holds it. One
+			// placing it from a place held across a restart, or not placing it, is judged on its own
+			// arrivals, so a backlog that can't play at the playhead plays alone rather than late.
 			else if (
-				placers.has(member)
+				placers.has(member) && place === fresh
 					? held.has(member)
-					: place === undefined || (place + target <= at && at <= place + reach)
+					: fresh === undefined || (fresh + target <= at && at <= fresh + reach)
 			)
 				verdict = { kind: "joined", lock: at + zero };
 			else verdict = { kind: "alone" };

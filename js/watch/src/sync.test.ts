@@ -1323,6 +1323,8 @@ describe("group", () => {
 		// A's path takes 400ms more for good: two windows of its arrivals all trail its anchor by that.
 		for (let arrival = 5040; arrival <= 9500; arrival += 40) {
 			a.video.received(Duration.millis(arrival - 4400), at(arrival));
+			// B keeps arriving at its own 1.5s path.
+			if (arrival >= 6540) b.video.received(Duration.millis(arrival - 5500), at(arrival));
 		}
 		await flush();
 		// Its anchor follows, so its place on the group's timeline is where its frames really arrive.
@@ -1737,6 +1739,70 @@ describe("group", () => {
 		expect(state()).toEqual(settled);
 
 		for (const { sync } of [a, b, c, d, { sync: group }]) sync.close();
+	});
+
+	// Arrivals at a steady path delay from `from` for `ms`, every 40ms: a whole window, so the member settles.
+	const steady = (track: { received(timestamp: Duration, arrival: ReturnType<typeof at>): boolean }, ref: number, from: number, ms: number) => {
+		for (let arrival = from; arrival <= from + ms; arrival += 40) track.received(Duration.millis(arrival - ref), at(arrival));
+	};
+
+	it("lets a newcomer place the playhead only once its arrivals settle, so its backlog moves no one", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// A and B play in step for a whole window: B, 100ms slower, places the playhead.
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		// C joins mid-GOP: its first frame is the head of a backlog 1.2s old, then its live frames
+		// show its path is as fast as A's.
+		const c = member(group, 1000);
+		await flush();
+		// Live, C's frame arriving at 8300 would be 4300; the backlog's head is 1.2s older.
+		c.video.received(Duration.millis(3100), at(8300));
+		await flush();
+		// Its backlog moves no one: it follows the playhead, or plays alone, until it settles.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		steady(c.video, 4000, 8340, 2100);
+		await flush();
+		expect(c.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const s of [a.sync, b.sync, c.sync, group]) s.close();
+	});
+
+	it("holds a restarting member's place across its catalog's gap, and until its new timeline settles", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
+		const b = member(group, wall);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		// B's publisher restarts: its catalog, and with it its clock, goes away, then returns unchanged.
+		wall.set(undefined);
+		b.video.reset();
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		wall.set(zero(1000));
+		await flush();
+		// Its first frames are a backlog 1s old: until they settle, B keeps the place it had.
+		b.video.received(Duration.millis(3000), at(8100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		steady(b.video, 4100, 8140, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
