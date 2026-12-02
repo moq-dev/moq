@@ -15,13 +15,14 @@ set -euo pipefail
 if [[ " $* " != *" --version "* ]]; then
     status=0
     child=
-    # Each run is a background job, so a signal to this shell runs its trap at once instead of
-    # after the run. A background job ignores ^C, so either signal reaches it as TERM, whose trap
-    # tears the run down; this shell waits for that before exiting.
+    # Each run gets its own process group (`set -m`), so a signal to this shell runs its trap at
+    # once, and the trap sends TERM to the whole group: the run's foreground build or sampler dies,
+    # its shell's teardown trap fires, and this shell waits for that before exiting.
+    set -m
     # shellcheck disable=SC2329  # invoked indirectly via the traps below
     stop() {
         if [[ -n $child ]]; then
-            kill -TERM "$child" 2>/dev/null || true
+            kill -TERM -- "-$child" 2>/dev/null || true
             wait "$child" || true
         fi
         exit "$1"
