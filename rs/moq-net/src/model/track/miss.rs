@@ -2136,6 +2136,9 @@ impl TrackState {
 			for (dropped, _) in self.drops.overlapping(&(from..end)) {
 				awaited.remove(dropped.clone());
 			}
+			for (dropped, _) in self.lost.dropped.overlapping(&(from..end)) {
+				awaited.remove(dropped.clone());
+			}
 		}
 		(end.checked_sub(1), awaited)
 	}
@@ -2335,6 +2338,11 @@ impl Lost {
 		}
 		self.dropped.insert(run.clone(), now);
 		self.order.push_back((now, run));
+	}
+
+	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
+	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		self.dropped.gaps(run)
 	}
 
 	/// The cache holds `key` again.

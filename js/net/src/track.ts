@@ -63,7 +63,7 @@ import {
 	type TrackRequestOptions,
 	wireMillis,
 } from "./internal.ts";
-import { grace, Ledger } from "./ledger.ts";
+import { grace, Ledger, MAX_RUNS } from "./ledger.ts";
 import { rescale } from "./rescale.ts";
 import { floorAt, Timescale, type Timestamp } from "./time.ts";
 import { checkKey, max, min, UNBOUNDED } from "./util/key.ts";
@@ -889,6 +889,8 @@ type End = {
 type Wire = {
 	// How its start bounds the fills readers ask below it.
 	starts: FillStarts;
+	// Keys this feed gave up on its own subscription, eligible for a fill.
+	dropped?: Run[];
 	// The first group its live feed serves (see `hooks.startTrack`), unset until its START
 	// resolves it, null for a resolved-empty range, and the floor its SUBSCRIBE requested.
 	// `resolved` when the publisher placed the start itself, whatever the wire, and `restated` once
@@ -1055,7 +1057,8 @@ let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint
 // local producer too, whose ledger waits for its gaps the same way: a key that arrived, was
 // evicted, or was given up and since forgotten is accounted. Mirrors the Rust `TrackState::unfed`.
 let awaitedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
-let fillEdge: (producer: Producer, bounded: boolean) => bigint | undefined;
+let fillEdge: (producer: Producer) => bigint | undefined;
+let scopedDrops: (producer: Producer) => readonly Run[];
 let sourceStart: (producer: Producer) => bigint | "pending" | undefined;
 // The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
 let vouchedFeed: (producer: Producer) => bigint | "pending" | undefined;
@@ -1798,12 +1801,11 @@ export class Producer {
 				closeTrackState(sink, error);
 			}
 		};
-		fillEdge = (producer, bounded) => {
-			// An open-ended tail can settle on the feed's drops alone. A bounded reader
-			// still owes the history inside its requested window.
-			if (producer.#wire) return bounded ? producer.#droppedThrough : undefined;
-			return producer.#state.info.peek()?.ietf !== undefined ? producer.#state.largest.peek()?.group : undefined;
-		};
+		fillEdge = (producer) =>
+			!producer.#wire && producer.#state.info.peek()?.ietf !== undefined
+				? producer.#state.largest.peek()?.group
+				: undefined;
+		scopedDrops = (producer) => producer.#wire?.dropped ?? [];
 		hooks.receiveTrack = (producer, starts = {}) => {
 			// A new feed's answer says afresh where the live feed is.
 			producer.#wire = { starts, served: producer.#wire?.served };
@@ -2224,9 +2226,6 @@ export class Producer {
 		return runs;
 	}
 
-	// A scoped drop can expose a fillable hole even before any group arrives.
-	#droppedThrough?: bigint;
-
 	// The upstream subscription dropped `[start, end)` for itself: not delivered on it, which says
 	// nothing of whether the groups exist, so the track records no drop. A copy of one still
 	// arriving on it is given up for now, as `GroupProducer.abort` gives one up, unless it finished;
@@ -2240,7 +2239,12 @@ export class Producer {
 			if (entry.group.closed.peek() === undefined)
 				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
-		this.#droppedThrough = max(this.#droppedThrough ?? 0n, end - 1n);
+		if (this.#wire) {
+			this.#wire.dropped ??= [];
+			const dropped = this.#wire.dropped;
+			insertRun(dropped, start, end);
+			if (dropped.length > MAX_RUNS) dropped.shift();
+		}
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
 		// the feed for one looks again, rather than on its next change.
@@ -5213,11 +5217,11 @@ export class Subscriber {
 			}
 			const budget = drift.budget;
 			const coverage = this.#coverage();
-			const received = max(
-				this.#state.received.peek(),
-				(fillEdge(producer, this.#window.end() !== undefined) ?? -1n) + 1n,
-			);
-			this.#reopen(producer, fills, budget, coverage, received);
+			this.#reopen(producer, fills, budget, coverage);
+			// A terminating live tail can settle directly on its drops. A history read
+			// or an ongoing feed can still fill the keys the subscription gave up.
+			const scoped =
+				this.#state.end.peek() === undefined || this.#window.end() !== undefined ? scopedDrops(producer) : [];
 			const timeline = this.#state.timeline;
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
 			const floor = fillFloor(producer, this.#window.start());
@@ -5226,7 +5230,7 @@ export class Subscriber {
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
 			const fetches = own && fills.serving;
-			const edge = fetches ? end : min(end, received);
+			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -5248,11 +5252,14 @@ export class Subscriber {
 				// for it, so the live feed brings none of it unless an update supersedes it. Only the
 				// unknown runs overlapping what is unjudged are walked.
 				const over = max(from, above);
+				const recovery = over < to ? intersect(scoped, over, to) : [];
 				for (let i = runsFrom(unknown, over); i < unknown.length && unknown[i].start < to; i++) {
 					const dropped = unknown[i];
 					const span = { ...dropped, start: max(dropped.start, over), end: min(dropped.end, to) };
-					if (span.start < span.end && !settles(span, budget, coverage)) spans.push(span);
+					if (span.start < span.end && !settles(span, budget, coverage))
+						insertRun(recovery, span.start, span.end);
 				}
+				for (const run of recovery) spans.push(run);
 				// Only what the window lets a miss ask for: none below the oldest group held for a time
 				// start reaching back past it.
 				const missable = spans.flatMap((span) => this.#window.missable(span.start, span.end));
@@ -5458,9 +5465,10 @@ export class Subscriber {
 	// was judged under change, else the drop runs changed or forgotten, the groups the timeline
 	// lost or gained with the gaps they bound, and what the received edge rose over, which
 	// arrives live no more.
-	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage, edge: bigint): void {
+	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage): void {
 		const state = this.#state;
 		const at = this.#judgedAt;
+		const edge = max(state.received.peek(), (fillEdge(producer) ?? -1n) + 1n);
 		const opened = fills.opened.peek();
 		const removed = at && state.drops.removedSince(at.drops);
 		if (
@@ -5759,7 +5767,8 @@ export class Subscriber {
 		const held = this.#state.groups.peek();
 		const cursor = this.#cursor.peek();
 		const producer = this.#state.producer;
-		const received = max(this.#state.received.peek(), ((producer && fillEdge(producer, true)) ?? -1n) + 1n);
+		const received = max(this.#state.received.peek(), ((producer && fillEdge(producer)) ?? -1n) + 1n);
+		const scoped = producer ? scopedDrops(producer) : [];
 		const local = producer !== undefined && !wireFed(producer);
 		// A received stale run that does not settle this reader is unknown to it (see `settles`):
 		// the reader still wants those groups, however the feed accounted for them.
@@ -5797,7 +5806,7 @@ export class Subscriber {
 				if (producer && under.start < under.end && cachedIn(producer, under.start, under.end).length > 0)
 					return false;
 				// Not received yet, so it may still arrive.
-				if (open.end > received) return false;
+				if (open.end > received && runGaps(scoped, max(open.start, received), open.end).length) return false;
 				// Held, so a read still hands it out, skips it, or waits for the cap to rise.
 				const index = timelineIndex(held, open.start);
 				if (held[index] && held[index].start < open.end) return false;

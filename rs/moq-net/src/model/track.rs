@@ -2709,11 +2709,8 @@ impl TrackState {
 	/// Account `run`, which the upstream subscription dropped for itself alone: an ordered
 	/// read need not wait on those keys, and a reader still owed one asks for history.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
+		self.account_given(run.clone());
 		let now = self.cache.pool().now_wall();
-		// A lite-07 DROP accounts for exactly these keys. Keep the part below the current
-		// floor too: a pending time start can resolve below it and still owe a fill there.
-		self.arrivals.account(run.clone(), now);
-		self.bill_arrivals();
 		self.lost.expire(now, self.arrival_grace());
 		self.lost.dropped(run.clone(), now);
 		self.bill_lost();
@@ -4723,11 +4720,12 @@ impl TrackState {
 			if folds.is_some_and(|folds| now >= folds) {
 				continue;
 			}
-			let found = self
-				.drops
-				.gaps(&gap)
-				.flat_map(|open| self.outside_spans(open))
-				.find_map(|open| f(open, folds));
+			let found = self.drops.gaps(&gap).find_map(|open| {
+				self.lost
+					.not_dropped(&open)
+					.flat_map(|open| self.outside_spans(open))
+					.find_map(|open| f(open, folds))
+			});
 			if found.is_some() {
 				return found;
 			}
@@ -4924,7 +4922,11 @@ impl TrackState {
 
 	/// An ended wire copy can still place time ranges through an upstream probe.
 	fn awaits_time_answer(&self, window: &Window) -> bool {
-		self.anchors == Anchors::Wire && window.asks().next().is_some() && self.fills.read().has_handlers()
+		self.anchors == Anchors::Wire
+			&& !self.starts_at_keys
+			&& !self.outcome.is_final()
+			&& window.asks().next().is_some()
+			&& self.fills.read().has_handlers()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
@@ -22795,6 +22797,16 @@ mod test {
 			None => panic!("the empty range holds back 66"),
 			Some(res) => panic!("not a group: {:?}", res.map(|item| item.is_some())),
 		}
+	}
+
+	/// A disjoint drop before an unknown feed's first arrival does not lower its tail floor.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_drop_does_not_lower_an_unknown_feed_floor() {
+		let producer = received_producer(Info::timed());
+		write_group(&producer, 4000);
+		producer.drop_received(0..3000);
+		assert_eq!(producer.state.read().tail_floor(), 4000);
 	}
 
 	/// An answer below the requested time may name a key the subscription then drops.
@@ -44338,39 +44350,43 @@ mod test {
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}
 
-	/// A fetch of a group above the newest held, below the largest the upstream reported, that
-	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
-	/// rather than wait on a subscription that never delivers it.
+	/// A fetch can ask for a group above the newest held once the live feed drops it.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_fetch_asks_a_group_its_feed_dropped_stale() {
-		let (producer, _pool) = pooled_producer(1 << 40);
-		producer.received();
-		let dynamic = producer.requests();
-		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
-			.unwrap();
-		group.finish().unwrap();
-		producer.report_largest(Position::group(2), false);
-		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
-		producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
-		let mut fetch = producer.subscribe(Subscription {
-			history: true,
-			placed: [(0, 1)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(1),
-				end: Some(1),
-				..Default::default()
-			}])
-		});
-		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
-		let fill = dynamic
-			.requested_fill()
-			.now_or_never()
-			.expect("the stale group is asked")
-			.unwrap();
-		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	async fn a_fetch_asks_a_group_its_feed_dropped() {
+		for scoped in [false, true] {
+			let (producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+				.unwrap();
+			group.finish().unwrap();
+			producer.report_largest(Position::group(2), false);
+			producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+			if scoped {
+				producer.drop_received(1..2);
+			} else {
+				producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+			}
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 1)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(1),
+					end: Some(1),
+					..Default::default()
+				}])
+			});
+			assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.expect("the dropped group is asked")
+				.unwrap();
+			assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+		}
 	}
 
 	/// A fetch waiting on a group above the newest held, below the largest the upstream

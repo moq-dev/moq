@@ -786,6 +786,35 @@ test("a capped read asks a stale run again before passing a time start", async (
 	requests.close();
 });
 
+test("an open-ended read fills only the keys its feed dropped before delivering any group", async () => {
+	const producer = anchoredTrack();
+	const requests = producer.requests();
+	hooks.startTrack(producer, { start: 2n });
+	const ordered = producer.subscribe({ ranges: [{ start: 2n }] }).ordered();
+	hooks.timeStarts(producer, [[2n, 2n]]);
+	hooks.loseTrackGroups(producer, 4n, 5n);
+	expect(items(ordered)).toEqual([]);
+	const fill = await requests.requestedFill();
+	expect([fill?.start, fill?.end]).toEqual([4n, 5n]);
+	ordered.close();
+	requests.close();
+});
+
+test("a new feed does not recover drops from the subscription it replaced", async () => {
+	const producer = anchoredTrack();
+	const requests = producer.requests();
+	hooks.startTrack(producer, { start: 2n });
+	hooks.loseTrackGroups(producer, 2n, 5n);
+	hooks.receiveTrack(producer);
+	hooks.startTrack(producer, { start: 2n });
+	const ordered = producer.subscribe({ ranges: [{ start: 2n, end: 4n }] }).ordered();
+	hooks.timeStarts(producer, [[2n, 2n]]);
+	expect(items(ordered)).toEqual([]);
+	expect(await askedAgain(requests)).toBe(false);
+	ordered.close();
+	requests.close();
+});
+
 // Whether a fill is asked again within a few microtasks.
 async function askedAgain(requests: ReturnType<TrackProducer["requests"]>): Promise<boolean> {
 	let again = false;
