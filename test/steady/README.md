@@ -16,8 +16,11 @@ cuts a group a second. Growth that scales with groups shows in minutes.
 
 ```bash
 just test steady
-just test steady --seconds 1200 --fps 120
+just test steady --version moq-lite-06 --seconds 1200 --fps 120
 ```
+
+It runs the chain over lite-07, then again over lite-06, which clients still
+negotiate by default; `--version` picks one.
 
 It builds `moq-relay` and `moq-cli` with the `jemalloc` feature under the
 `profiling` cargo profile, release code with line tables so heap dumps name
@@ -68,6 +71,8 @@ every process. Resident bytes and VmRSS can't separate the two at this length:
 the leak's VmRSS slope ran +9 to +59 B/group over 300-900 s, while the fixed
 relay's swung to +140 B/group over 180-600 s.
 
-The run uses lite-07 because lite-06, which clients negotiate by default,
-still grows in the relay and the export
+Over lite-06, measured on 2026-12-01 at 60 groups a second, every process
+levels off too (300-900 s: import +14.6, relay -7.2, export -2.9 B/group).
+Lite-06 has no `SUBSCRIBE_SKIP`, so the keys between groups arrive as drops,
+which the export still reports as "media skipped upstream" on every group
 ([quest](/quest/m1/lite06-sparse-skips.md)).

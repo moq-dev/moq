@@ -63,8 +63,8 @@ use crate::clock::Instant;
 use crate::{Error, Result, StreamError, group, stats, track};
 
 use super::delivered::Delivered;
-use super::record::{Record, Report};
 use super::idle::{Idle, Walk};
+use super::record::{Record, Report};
 use super::skips::Skips;
 use super::subscription::{
 	Accounted, Budget, Containing, Cover, Holdings, Joining, Position, Resolved, Subscription, Unheld, Window,
@@ -1890,9 +1890,20 @@ impl Subscriber {
 	}
 }
 
-/// Tell `record` the parts of `run` it has not reported, a drop of keys it already handed out
-/// or passed: final, so the run coalesces with the reports around it.
-fn tell_passed(record: &mut Record, run: std::ops::Range<u64>) {
+/// Tell `record` the parts of `run`, keys it already handed out or passed, that it has not
+/// reported, when `hole` gave them up as superseded under no budget, so the run coalesces with
+/// the reports around it.
+///
+/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between a
+/// sparse track's groups: left untold, they keep a run per group in `reported` for as long as
+/// the reader lives. No wider budget reverses such a verdict, so the only thing told away is
+/// an ordered read's gap for a group that still lands there after the read passed it. A run
+/// the reader's own budget judged stale stays untold, so a group landing in it late is still
+/// reported as a gap.
+fn tell_passed(record: &mut Record, run: std::ops::Range<u64>, hole: &track::Hole) {
+	if !matches!(hole, track::Hole::Old { max_age: None, .. }) {
+		return;
+	}
 	for gap in record.untold(run).iter() {
 		record.tell(gap.clone(), Report::Final);
 	}
@@ -4065,20 +4076,19 @@ impl Reader {
 	/// deliver.
 	///
 	/// A drop of keys the reader already handed out or passed, as an ordered read passes
-	/// everything below it, goes unreported, but is told in `record`: otherwise `reported`
-	/// keeps a run per group on a sparse track whose upstream names the keys between groups
-	/// only as drops (lite-05/06, which has no SUBSCRIBE_SKIP).
+	/// everything below it, goes unreported. One superseded under no budget is also told in
+	/// `record` (see [`tell_passed`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn next_drop(&mut self, record: &mut Record, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		// A delivered run goes once a scan reaches it, never in a pass over the whole queue:
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
-		while let Some((run, hole)) = self.drops.first_range_value().map(|(run, hole)| (run.clone(), hole))
+		while let Some((run, hole)) = (self.drops.first_range_value()).map(|(run, hole)| (run.clone(), hole.clone()))
 			&& !matches!(hole, track::Hole::Skip)
 			&& record.delivered.covers(run.clone())
 		{
 			self.remove_drop(run.clone());
-			tell_passed(record, run);
+			tell_passed(record, run, &hole);
 		}
 		let delivered = &record.delivered;
 		// The common case: nothing to report on one route, and the serving copy's own poll
@@ -4098,7 +4108,7 @@ impl Reader {
 			// an ordered read's `forget_below` or debt compaction), so the logical `reported`
 			// map still receives and coalesces them rather than fragmenting per group.
 			if !matches!(err, track::Hole::Skip) && delivered.covers(run.clone()) {
-				passed.push(run.clone());
+				passed.push((run.clone(), err.clone()));
 				return None;
 			}
 			let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
@@ -4114,9 +4124,9 @@ impl Reader {
 			};
 			Some((open, err.clone()))
 		});
-		for run in passed {
+		for (run, hole) in passed {
 			self.remove_drop(run.clone());
-			tell_passed(record, run);
+			tell_passed(record, run, &hole);
 		}
 		let Some((open, err)) = next else {
 			return Poll::Pending;

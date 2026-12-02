@@ -454,8 +454,9 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
-        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on
-        # a heap slope after warm-up, too long for a pull request (see test/steady).
+        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
+        # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
+        # (see test/steady).
         recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
