@@ -1,19 +1,13 @@
-# [M] Scheduled CI passes on main
+# [M] Nightly passes on main
 
 ## Goal
 
-Every scheduled suite on `main` passes every run, so a red run, and the alert
-it raises, means a new break instead of noise: Nightly and the suites
-[its batches](/quest/m0/nightly-batch.md) call (TS, Smoke, Instructions, Cache),
-Video, and the weekly GStreamer CI image and Smoke toolchain update. Interop
-belongs to [interop green](/quest/m0/interop-green/README.md) until it
-closes on its first passing run, then returns here. Since 2026-12-01 this is
-signal: no release reads a scheduled run, and every release candidate runs
-[moq's release checks](/quest/m0/release-checks.md) itself instead. Nightly
-is the backstop for what the PR gate skips on purpose (benches, examples,
-feature shapes; see [moq-dev/moq#5531](https://github.com/moq-dev/moq/pull/5531)),
-and it has failed every night since at least 2026-10-19, which let a bench
-and two example breaks reach `main` unnoticed.
+The scheduled Nightly on `main` passes end to end, so a red run means a new
+break instead of noise. Nightly is the backstop for what the PR gate skips on
+purpose (benches, examples, feature shapes; see
+[moq-dev/moq#5531](https://github.com/moq-dev/moq/pull/5531)), and it has
+failed every night since at least 2026-10-19, which let a bench and two
+example breaks reach `main` unnoticed.
 
 ## Plan
 
@@ -480,17 +474,3 @@ New children:
 Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).
 
 Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
-
-Decided 2026-11-30 (maintainer, cross-repo CI planning): the Goal widens from Nightly to every scheduled workflow on `main`. Heavy suites run on `main` every 6 hours when `main` changed (coalesced batches). There is no quarantine list, so every red scheduled workflow or job is fixed or deliberately removed.
-
-Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-11-30 rule that a red scheduled job blocks releases: batches are signal and alerts only, each suite runs only when its inputs changed, weekly suites stay weekly, and Interop is never a release gate. A release instead runs [moq's release checks](/quest/m0/release-checks.md) on its own candidate. A red suite in them still blocks that release, which is why the suites the release checks share with Nightly matter most here. Scheduled runs from 11-23 to 11-30 passed Nightly 0 of 7, Interop 0 of 7, TS 2 of 7, and Smoke 5 of 7. Video, the GStreamer CI image, and the Smoke toolchain update passed every one, and Instructions every one since 11-22.
-
-Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow:
-
-- Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) (`64ff4bb1d2`): every failed job is in the triage above except `features / Features (rs features)`, cancelled at its 60-minute job limit during the workspace nextest after ten nights of growth. Its split is planned in [moq's release checks take about 20 minutes](/quest/m0/release-checks-fast.md), since Features is a release check. The PRs that triage opened have merged since ([moq-dev/moq#10069](https://github.com/moq-dev/moq/pull/10069), [moq-dev/moq#10071](https://github.com/moq-dev/moq/pull/10071), [moq-dev/moq#10076](https://github.com/moq-dev/moq/pull/10076), [moq-dev/moq#10078](https://github.com/moq-dev/moq/pull/10078), [moq-dev/moq#10079](https://github.com/moq-dev/moq/pull/10079)), except miri's [moq-dev/moq#10080](https://github.com/moq-dev/moq/pull/10080), still a draft. The bursty audio rows are owned by [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037).
-- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new` (154 in `Rust shared bench targets`). That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md) read its cells' head times there and no longer waits.
-- Interop [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564) (`87254a8bf0`): only `Harness regressions` failed, on `open-gop.browser.ts`'s `page: Decoding error.`. [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081) fixed the fixture after the run (caused by [moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848), exposed by [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968)). `Relay fills` passed, the first scheduled run after [moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020), so [interop green](/quest/m0/interop-green/README.md) waits only for a passing scheduled run.
-- TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). Every red run from 11-23 to 11-28 failed `TS congested path`, `TS long recovery`, or `EIT fixtures`. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056): `PID 0x101 mp2` played 4.5 s to 121.4 s of 1.5 s to 121.4 s). It has passed the three runs since, so that last failure stays the one-night failure the 11-28 triage dropped; re-check if it repeats. `EIT fixtures` failed only on 11-23 and 11-24 and has passed since.
-- Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([45675725911](https://github.com/moq-dev/moq/actions/runs/45675725911), [moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([46285975818](https://github.com/moq-dev/moq/actions/runs/46285975818), [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
-
-The same planning, as amended on 2026-12-01, added to m0 [the nightly batch](/quest/m0/nightly-batch.md) (a 6-hour `nightly.yml` entry workflow whose suites run when their inputs changed, in `batch` and `weekly` tiers), [moq's release checks](/quest/m0/release-checks.md) on every release candidate, [their 20-minute target](/quest/m0/release-checks-fast.md), and [the x86_64 macOS drop](/quest/m0/drop-x86-macos.md). It added CI quests to m3, since none breaks a release: [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) (its B2 traffic may also slow Nightly through mbx throttling), [Nightly compiles each moq-ffi library once](/quest/m3/ci/ffi-build-once.md), and [the bench docs' bisect promises](/quest/m3/ci/bisect-docs.md). It deleted `nightly-benchmarks-input`, whose only consumer, Kixel Quest's regression bisect, was removed the same day (maintainer).
