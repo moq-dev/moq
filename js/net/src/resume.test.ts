@@ -4230,6 +4230,28 @@ test("a parked front keeps its readers on the copy they have", async () => {
 	b.close();
 });
 
+test("a routed fetch returns a fill handler's refusal while the route stays live", async () => {
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const { producer } = copy(source);
+	const requests = producer.requests();
+	front.serve(source.consume());
+	try {
+		const fetching = front.consumer.track("seq").fetchGroup(5n);
+		void fetching.catch(() => {});
+		const fill = defined(await requests.requestedFill());
+		const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
+		fill.refuseGroups(5n, 6n, refusal);
+		fill.close();
+		expect(await isPending(fetching)).toBe(false);
+		await expect(fetching).rejects.toBe(refusal);
+	} finally {
+		requests.close();
+		front.consumer.close();
+		source.close();
+	}
+});
+
 test("a fetched group continues from the next route once its own fails", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();

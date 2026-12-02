@@ -376,7 +376,11 @@ async function fetchGroup(
 						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
-					throw recv.refusal ?? holeError(recv);
+					if (recv.refusal) {
+						(options as FetchFrom).refused?.(recv.refusal);
+						throw recv.refusal;
+					}
+					throw holeError(recv);
 				case "error":
 					throw recv.error;
 				case "done":
@@ -404,6 +408,8 @@ export interface FetchFrom {
 	 * resets a response that goes stale meanwhile.
 	 */
 	held?: boolean;
+	/** Report an explicit fill refusal to the route issuing this fetch. */
+	refused?: (error: Error) => void;
 }
 
 // Settles once a read of `subscriber` may go differently.

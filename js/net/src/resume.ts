@@ -4048,15 +4048,21 @@ export class Front {
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
 			const signal = options?.signal ? AbortSignal.any([options.signal, retired]) : retired;
+			let refusal: Error | undefined;
 			try {
 				// Asked alongside the check that the source claims the track's recorded properties,
 				// rather than a round trip after it: only handing the group out waits for the check.
 				const fetchGroup = (meta ? source.meta : source.wire).fetchGroup;
 				const ahead = new AbortController();
-				const fetching = fetchGroup?.(name, key, {
+				let reported: Error | undefined;
+				const request: track.FetchGroupOptions & broadcast.FetchFrom = {
 					...options,
 					signal: AbortSignal.any([signal, ahead.signal]),
-				});
+					refused: (error) => {
+						reported = error;
+					},
+				};
+				const fetching = fetchGroup?.(name, key, request);
 				fetching?.catch(() => {});
 				try {
 					await until(this.#verify(name, source), signal);
@@ -4069,7 +4075,11 @@ export class Front {
 					throw err;
 				}
 				if (!fetching) throw new Error("fetch group is not supported by this session's version");
-				const group = await fetching;
+				const group = await fetching.catch((error) => {
+					// An independent failure while verifying the track may arrive first.
+					refusal = reported;
+					throw error;
+				});
 				// A copy that already failed continues nothing: that is the route failing again.
 				const failed = group.closed.peek();
 				if (failed instanceof Error) {
@@ -4080,6 +4090,10 @@ export class Front {
 			} catch (err) {
 				source.release();
 				if (retired.aborted && !options?.signal?.aborted && !this.#concluded) continue;
+				if (refusal) {
+					(options as broadcast.FetchFrom | undefined)?.refused?.(refusal);
+					throw refusal;
+				}
 				const error = err instanceof Error ? err : new Error(String(err));
 				// The route failed: ask the next one, unless none will come.
 				if (!routeFailed(error) || this.#concluded || options?.signal?.aborted) throw error;

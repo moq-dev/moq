@@ -44538,6 +44538,28 @@ mod test {
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}
 
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		let dynamic = producer.requests();
+		producer.set_idle();
+		producer.set_fed(Fed::none());
+		let mut reader = producer.subscribe(replay().ordered(Order::Descending).with_range(0..2));
+		assert_eq!(read_now(&mut reader, false), None);
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the holes are asked at once")
+			.unwrap();
+		assert_eq!(fill.next_run(), Some(0..2));
+		assert_eq!(fill.wanted(), Some(1));
+
+		fill.group(1).reject_old(Duration::from_secs(1));
+
+		assert_eq!(fill.wanted(), Some(0));
+	}
+
 	/// A fetch of a group above the newest held, below the largest the upstream reported, that
 	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
 	/// rather than wait on a subscription that never delivers it.
