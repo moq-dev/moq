@@ -1508,7 +1508,18 @@ fn bench_sparse_poll(c: &mut Criterion) {
 					assert!(sparse.sub.poll_recv_group(&waiter).is_pending());
 					sparse
 				});
-				b.iter(|| assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending()));
+				// Quick mode may request just one iteration after building a large fixture.
+				// Time a batch so even that sample resolves the cost of one poll.
+				const POLLS: u32 = 256;
+				b.iter_custom(|iterations| {
+					let start = WallInstant::now();
+					for _ in 0..iterations {
+						for _ in 0..POLLS {
+							assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending());
+						}
+					}
+					start.elapsed() / POLLS
+				});
 			});
 		}
 	}
