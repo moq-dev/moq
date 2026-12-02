@@ -76,6 +76,11 @@ lint *args:
         run cargo sort --check --no-format . "${manifests[@]}"
     ) & pids+=($!)
     run cargo hakari generate --diff & pids+=($!)
+    # The Verus proofs build in their own workspaces, whose lockfiles a version bump of a path
+    # dependency such as kio leaves stale, and `verify` (nightly) refuses a stale one.
+    for manifest in rs/kio/verify/Cargo.toml rs/moq-net/verify-verus/Cargo.toml; do
+        run cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null & pids+=($!)
+    done
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
     fail=0
