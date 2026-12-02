@@ -3018,13 +3018,14 @@ impl TrackState {
 	/// since upstream may still hold the group. A verdict the publisher's own max age decided
 	/// names `budget`, so a reader wider than that max age settles on it rather than ask again.
 	fn stale_name(&self, budget: Duration) -> Duration {
-		let Some(info) = self.info.as_ref() else {
-			return budget;
-		};
-		match self.broadcast.cache_duration {
-			Some(ceiling) if ceiling < budget && info.max_age.is_none_or(|age| ceiling < age) => ceiling,
-			_ => budget,
-		}
+		clamp_max_delay(budget, self.stale_naming_bound())
+	}
+
+	fn stale_naming_bound(&self) -> Option<Duration> {
+		let published = self.info.as_ref()?.max_age;
+		self.broadcast
+			.cache_duration
+			.filter(|&ceiling| published.is_none_or(|age| ceiling < age))
 	}
 
 	/// The bound on the aggregate subscription: the local cache ceiling alone, or `None`
@@ -10394,6 +10395,8 @@ impl Taking<'_> {
 #[derive(Clone)]
 struct Drift {
 	budget: Budget,
+	/// The budget to name when a publisher limit clamps what the reader can deliver.
+	naming: Option<Budget>,
 	/// The track's max age bound, which no widening passes: a verdict at it is final.
 	bound: Option<Duration>,
 	edge: Edge,
@@ -10486,6 +10489,10 @@ fn settling(old: &Coverage, new: &Coverage) -> Option<Option<ops::Range<u64>>> {
 }
 
 impl Drift {
+	fn named(&self, key: u64) -> Duration {
+		self.naming.as_ref().unwrap_or(&self.budget).at(key)
+	}
+
 	/// Whether `hole`, over a run from `start`, settles this reader; see [`settles`].
 	fn settles(&self, start: u64, hole: &Hole) -> bool {
 		settles(&self.budget, &self.coverage, start, hole)
@@ -12996,8 +13003,10 @@ impl Cursor {
 		let coverage = self.coverage();
 		self.poll(waiter, |state| {
 			let bound = state.max_age_bound();
+			let naming_bound = state.stale_naming_bound();
 			Poll::Ready(Ok(Drift {
 				budget: budget.clone().clamped(bound),
+				naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
 				bound,
 				edge: state.drift_edge(servable),
 				coverage: coverage.clone(),
@@ -13892,7 +13901,7 @@ impl Cursor {
 		{
 			self.record
 				.pending
-				.insert(key..end, Pending::own(Hole::stale(drift.budget.at(key))));
+				.insert(key..end, Pending::own(Hole::stale(drift.named(key))));
 		}
 		match drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
 			// A re-offered group stale at the bound is final.
@@ -14205,7 +14214,7 @@ impl Cursor {
 				// Re-snapshot on every re-examination so the eventual count reflects the
 				// group's latest observed content.
 				self.seek_pending
-					.insert(group.start, (group.content(), drift.budget.at(group.start)));
+					.insert(group.start, (group.content(), drift.named(group.start)));
 				floor = group.start.saturating_add(1);
 				continue;
 			}
@@ -14250,7 +14259,7 @@ impl Cursor {
 						}
 						// The budget gives it up while the fill is out, as [`Self::poll_stale`] would.
 						None if self.poll_head_stale(key, &drift, waiter) => {
-							self.seek_pending.insert(key, (group.content(), drift.budget.at(key)));
+							self.seek_pending.insert(key, (group.content(), drift.named(key)));
 							floor = key.saturating_add(1);
 							continue;
 						}
@@ -25573,6 +25582,7 @@ mod test {
 		let state = producer.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(Duration::ZERO),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,

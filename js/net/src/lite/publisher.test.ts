@@ -2815,6 +2815,54 @@ test.each([false, true])("lite draft-07: a queued OLD keeps its Max Age (started
 	}
 });
 
+test("lite draft-07: OLDs queued before the first START share its narrowest Max Age", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, ranges: [within(1000)] });
+	const retune = async (max: number) => {
+		const before = sub.track.subscription.peek();
+		await new SubscribeUpdate({
+			priority: 0,
+			ranges: [],
+			retune: [[0n, { priority: 0, order: "descending", max }]],
+		}).encode(sub.client.writer, version);
+		while (sub.track.subscription.peek() === before) await sub.track.subscription.changed();
+	};
+	const open = async (key: bigint) => {
+		const reset = sub.stall(true);
+		const group = hooks.createEmpty(sub.track, key);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+		expect(await sub.servedHeader()).toBe(key);
+		return { group, reset };
+	};
+	const fail = async ({ group, reset }: Awaited<ReturnType<typeof open>>) => {
+		hooks.abortGroup(group, new StreamError(StreamCode.Old));
+		expect(toStreamCode(fromTransport(await reset))).toBe(StreamCode.Old);
+		await settle();
+	};
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.startTrack(sub.track, { start: 0n });
+		const first = await open(1n);
+		const second = await open(2n);
+		const parked = sub.hold();
+		hooks.answerEdge(sub.track);
+		await parked;
+		await fail(first);
+		await retune(100);
+		await fail(second);
+		await retune(1000);
+		sub.release();
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");
+		for (const start of [1n, 2n]) {
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+				old: { start, end: start + 1n, maxAge: 100 },
+			});
+		}
+	} finally {
+		await sub.close();
+	}
+});
+
 // A relay's group stream can beat the upstream START on its own stream. Resolving from that
 // group would give up the backlog the START still promises, so the START waits for it, holding the
 // first group before lite-07.
@@ -2924,7 +2972,7 @@ for (const skipped of ["skipped", "stale"] as const) {
 
 // A group stale under the track's own max age is dropped below a lite-07 START: the subscriber
 // asked for history, so it gave no Max Age that could have judged the group.
-test("lite draft-07: a group stale under the max age is named below the start", async () => {
+test("lite draft-07: a history group expired under Publisher Max Age is dropped below START", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_07, ranges: [{}], maxAge: Duration.millis(0) });
 	try {
 		hooks.receiveTrack(sub.track);

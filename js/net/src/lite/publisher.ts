@@ -825,9 +825,9 @@ function narrower(a: number | undefined, b: number | undefined): number | undefi
 	return Math.min(a, b);
 }
 
-// A stream that reset OLD before the first START also follows the held Max Age rule.
-type QueuedHole = Hole & { unjudged?: true };
-type QueuedDrop = DropRun & QueuedHole;
+// A stream reset before the first START borrows the budget of the held drops.
+type QueuedHole = Hole | { reason: "held-old" };
+type QueuedDrop = Run & QueuedHole;
 
 type StartAnswer =
 	| { kind: "legacy" }
@@ -844,7 +844,9 @@ type StartAnswer =
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
-	const skipped = new Runs<QueuedDrop>((a, b) => sameHole(a, b) && a.unjudged === b.unjudged);
+	const skipped = new Runs<QueuedDrop>((a, b) =>
+		a.reason === "held-old" || b.reason === "held-old" ? a.reason === b.reason : sameHole(a, b),
+	);
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
 }
 
@@ -1931,10 +1933,17 @@ export class Publisher {
 		// or for the first SUBSCRIBE_START, undefined with none held. An unjudged OLD among them names
 		// no wider, since a widening since never judged it. Mirrors the Rust `Ranges::held_narrowest`.
 		let heldNarrowest: number | undefined;
+		// A stream can give up while the first START write is blocked. Those outcomes drain
+		// after the held drops have been released, so keep their shared minimum for them.
+		let queuedNarrowest: number | undefined;
+		const holdMaxAge = (maxAge = requested.narrowest()) => {
+			heldNarrowest = narrower(heldNarrowest, maxAge);
+			queuedNarrowest = narrower(queuedNarrowest, heldNarrowest);
+		};
 		// Hold `[start, end)` given up before delivery resolved, which the start names. Mirrors the Rust
 		// `TrackRun::hold_hole`.
 		const holdSkipped = (skipped: Runs<QueuedDrop>, start: bigint, end: bigint, run: QueuedDrop) => {
-			if (hasRanges(this.version)) heldNarrowest = narrower(heldNarrowest, requested.narrowest());
+			if (hasRanges(this.version)) holdMaxAge();
 			skipped.set(start, end, run);
 		};
 		// Send a range's SUBSCRIBE_START, then whatever was withheld for the first one.
@@ -1958,7 +1967,7 @@ export class Publisher {
 		const sendHole = (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (answer.kind === "unresolved") holdSkipped(answer.skipped, start, end, { ...hole, start, end });
 			else if (answer.kind === "withheld") {
-				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
+				holdMaxAge();
 				answer.held.push([start, end, hole]);
 			} else
 				return controls.response(encodeSubscribeResponse(stream, holeMessage(start, end, hole), this.version));
@@ -2040,7 +2049,10 @@ export class Publisher {
 			for (let i = skipped.size - 1; i >= 0; i--) {
 				const range = skipped.all[i];
 				if (range.start >= reach) continue;
-				if (range.end < reach || (!range.unjudged && range.maxAge !== undefined && !finalStale(range.maxAge)))
+				if (
+					range.end < reach ||
+					(range.reason !== "held-old" && range.maxAge !== undefined && !finalStale(range.maxAge))
+				)
 					break;
 				reach = range.start;
 			}
@@ -2201,8 +2213,8 @@ export class Publisher {
 		// the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
 			const narrowest = narrower(requested.narrowest(), heldNarrowest);
-			if (hole.unjudged) {
-				return givenUp(start, end, { reason: "old" }, narrower(hole.maxAge, narrowest), this.version);
+			if (hole.reason === "held-old") {
+				return givenUp(start, end, { reason: "old" }, narrower(queuedNarrowest, narrowest), this.version);
 			}
 			return givenUp(start, end, hole, narrowest, this.version);
 		};
@@ -2814,9 +2826,10 @@ export class Publisher {
 							// The control reader can widen the ranges before this event drains.
 							const maxAge = requested.narrowest();
 							if (maxAge === undefined) hole = dropHole();
-							else if (answer.kind === "unresolved" || answer.kind === "withheld")
-								hole = { ...staleHole(Math.min(maxAge, heldNarrowest ?? maxAge)), unjudged: true };
-							else hole = staleHole(maxAge);
+							else if (answer.kind === "unresolved" || answer.kind === "withheld") {
+								holdMaxAge(maxAge);
+								hole = { reason: "held-old" };
+							} else hole = staleHole(maxAge);
 						} else hole = code === StreamCode.Skip ? skipHole() : dropHole();
 						pendingDrops.push({ start: group.start, end, hole });
 						drops.update((revision) => revision + 1);

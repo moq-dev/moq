@@ -5618,7 +5618,7 @@ struct GroupOutcomes {
 	unencodable: Mutex<Option<Error>>,
 	/// Groups whose stream failed, with why, for the control stream to name: each one's span
 	/// (see [`span`]).
-	dropped: Mutex<Vec<(Range<u64>, Hole)>>,
+	dropped: Mutex<Vec<(Range<u64>, GroupDrop)>>,
 	/// The spans of the groups whose GROUP_END went out, which their stream accounts for.
 	whole: Mutex<Vec<Range<u64>>>,
 	/// Lite-07: the starts strictly inside a whole group's span whose GROUP_END a reset may
@@ -5627,6 +5627,12 @@ struct GroupOutcomes {
 	/// Lite-07: the frame each group a range ends partway through stops before, by group
 	/// ([`Frames::stops`]), which a group already streaming follows as an update moves it.
 	stops: kio::Producer<Vec<(u64, u64)>>,
+}
+
+enum GroupDrop {
+	Verdict(Hole),
+	/// A stream reset OLD without a verdict, with the narrowest Max Age at the reset.
+	Unjudged(Duration),
 }
 
 impl GroupOutcomes {
@@ -6854,7 +6860,23 @@ impl TrackRun {
 						record.tell(gap.clone(), Report::Final);
 					}
 				}
-				self.buffer_hole(span, failed, writer)?;
+				let hole = match failed {
+					GroupDrop::Verdict(hole) => hole,
+					GroupDrop::Unjudged(budget) => {
+						if let Answer::Ranges(Ranges {
+							delivery: Delivery::Unresolved { .. } | Delivery::Withheld { .. },
+							held_narrowest,
+							..
+						}) = &mut self.answer
+						{
+							*held_narrowest = (*held_narrowest).min(budget);
+							Hole::superseded()
+						} else {
+							Hole::stale(budget)
+						}
+					}
+				};
+				self.buffer_hole(span, hole, writer)?;
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
@@ -7286,11 +7308,15 @@ impl TrackRun {
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
 	/// wider settles on it.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
-		let held = match &self.answer {
-			Answer::Ranges(ranges) => ranges.held_narrowest,
-			_ => Duration::MAX,
+		let unjudged = if matches!(hole, Hole::Old { max_age: None, .. }) {
+			let held = match &self.answer {
+				Answer::Ranges(ranges) => ranges.held_narrowest,
+				_ => Duration::MAX,
+			};
+			crate::track::max_of(self.track.subscription().narrowest().min(held))
+		} else {
+			None
 		};
-		let unjudged = crate::track::max_of(self.track.subscription().narrowest().min(held));
 		lite::SubscribeResponse::given_up(groups, hole, unjudged, self.ctx.version)
 	}
 
@@ -7302,7 +7328,6 @@ impl TrackRun {
 		hole: Hole,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
-		let asked = self.track.subscription().narrowest();
 		match &mut self.answer {
 			// A group served before delivery resolved, whose stream failed: the start names it.
 			Answer::Ranges(Ranges {
@@ -7310,6 +7335,7 @@ impl TrackRun {
 				held_narrowest,
 				..
 			}) => {
+				let asked = self.track.subscription().narrowest();
 				*held_narrowest = (*held_narrowest).min(asked);
 				held.insert(groups, hole);
 			}
@@ -8939,7 +8965,18 @@ impl GroupServe {
 			return;
 		}
 		let span = span(self.key, self.group.end());
-		let failed = self.group.expired_under().map_or(failed, Hole::stale);
+		let failed = match self.group.expired_under() {
+			Some(budget) => GroupDrop::Verdict(Hole::stale(budget)),
+			None if failed == Hole::superseded() && self.ctx.version.has_skip() => {
+				let steer = self.ctx.steer.read();
+				let narrowest = steer.ranges.values().map(|range| range.budget).min();
+				match narrowest.and_then(crate::track::max_of) {
+					Some(budget) => GroupDrop::Unjudged(budget),
+					None => GroupDrop::Verdict(Hole::Drop),
+				}
+			}
+			None => GroupDrop::Verdict(failed),
+		};
 		self.ctx.outcomes.dropped.lock().unwrap().push((span, failed));
 	}
 }
@@ -12157,6 +12194,20 @@ mod serve_group_test {
 		assert_eq!(named.last().map(|(_, run)| run.end), Some(1_000), "{named:?}");
 	}
 
+	#[kio::test]
+	async fn lite07_drops_history_expired_under_publisher_max_age() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed().with_max_age(Duration::ZERO),
+		);
+		write_group(&mut track, 5, 5);
+		write_group(&mut track, 6, 6);
+		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(holes(&mut writer, &log).await, [("drop", 5..6)]);
+	}
+
 	/// A copy whose feed start resolved before its upstream said where the live edge is resolves
 	/// delivery with no range answered: a range following the edge waits for it. A skip given
 	/// up meanwhile waits for that START too, since a subscriber reads none before the first.
@@ -13793,6 +13844,49 @@ mod serve_group_test {
 		assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
 	}
 
+	#[kio::test]
+	async fn lite07_a_queued_old_keeps_its_max_age() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		let short = Duration::from_millis(100);
+		let long = Duration::from_secs(1);
+		let range = |max| live_at(max, 0, Order::Descending);
+		let (mut run, mut writer, log) = lite07_policy_run(SinkSession::new(Log::default()), &track, &[range(short)]);
+		write_group(&mut track, 0, 0);
+		settle_run(&mut run, &mut writer).await;
+		assert!(run.answer.from().is_some());
+
+		let group = track.create_empty(group::Info { start: 3 }).unwrap();
+		run.open(group.consume(), 0);
+		let mut failed = run.opening.take().unwrap();
+		failed.settle_failed(&StreamError::Old.into());
+		run.ctx.outcomes.cut.lock().unwrap().push(1..3);
+		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
+		run.update(lite::SubscribeUpdate {
+			wanted_group: None,
+			priority: 0,
+			order: Order::Descending,
+			max_delay: None,
+			ranges: lite::Applied::Edit {
+				retired: Vec::new(),
+				added: Vec::new(),
+				retuned: vec![(0, range(long))],
+			},
+		});
+		settle_run(&mut run, &mut writer).await;
+		let named = responses(&mut writer, &log)
+			.await
+			.into_iter()
+			.find_map(|response| match response {
+				lite::SubscribeResponse::Old(old) if old.groups == (3..4) => Some(old.max_age),
+				_ => None,
+			});
+		assert_eq!(named, Some(short));
+	}
+
 	/// A whole group whose stream fails before its GROUP_END names its span in its drop, which
 	/// tells the rest of the span too, so the end of the track names none of it again.
 	#[kio::test]
@@ -13807,7 +13901,12 @@ mod serve_group_test {
 		write_group(&mut track, 0, 0);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		// Group 0's stream failed while its span reached 4.
-		run.ctx.outcomes.dropped.lock().unwrap().push((0..4, Hole::Drop));
+		run.ctx
+			.outcomes
+			.dropped
+			.lock()
+			.unwrap()
+			.push((0..4, GroupDrop::Verdict(Hole::Drop)));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		write_group(&mut track, 6, 6);
 		let _track = track.finish().unwrap();
@@ -14061,7 +14160,12 @@ mod serve_group_test {
 				}
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				// Group 3's stream expired, as a blocked transport would leave it.
-				run.ctx.outcomes.dropped.lock().unwrap().push((3..4, Hole::Drop));
+				run.ctx
+					.outcomes
+					.dropped
+					.lock()
+					.unwrap()
+					.push((3..4, GroupDrop::Verdict(Hole::Drop)));
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				let case = format!("{version:?}, widen={widen}");
 				assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");
