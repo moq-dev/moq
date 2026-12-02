@@ -591,7 +591,7 @@ function run(argv) {
 				}
 			}
 		};
-		tokio::time::timeout(Duration::from_secs(10), wait)
+		kio::clock::timeout(Duration::from_secs(10), wait)
 			.await
 			.expect("the watch reported the change")
 	}
@@ -603,6 +603,7 @@ function run(argv) {
 	#[tokio::test]
 	#[ignore = "needs a macOS desktop session with Screen Recording granted; opens test windows"]
 	async fn mac_groups_bundled_and_unbundled_apps_with_icons_and_placements() {
+		kio::clock::host_time();
 		let _one = Unbundled::open("moq list one");
 		let _two = Unbundled::open("moq list two");
 		let mut watch = Watch::desktop(WindowEvents::Relist).await.expect("watch");
@@ -649,6 +650,7 @@ function run(argv) {
 	#[tokio::test]
 	#[ignore = "needs a macOS desktop session with Screen Recording granted; opens a test window"]
 	async fn mac_relist_watch_sees_a_window_open_retitle_and_close() {
+		kio::clock::host_time();
 		let mut watch = Watch::desktop(WindowEvents::Relist).await.expect("watch");
 		let first = watch.next().await.expect("the current list at once");
 		assert!(titled(&first, "moq watch").is_empty());
@@ -675,6 +677,7 @@ function run(argv) {
 	#[tokio::test]
 	#[ignore = "needs a macOS desktop session with Screen Recording granted; opens a test window"]
 	async fn mac_captures_an_unbundled_app_by_its_identity() {
+		kio::clock::host_time();
 		let _window = Unbundled::open("moq capture app");
 		let mut watch = Watch::desktop(WindowEvents::Relist).await.expect("watch");
 		let desktop = until(&mut watch, |desktop| titled(desktop, "moq capture app").len() == 1).await;
@@ -695,6 +698,71 @@ function run(argv) {
 			..Default::default()
 		};
 		assert!(crate::capture::open(&empty).await.is_err());
+	}
+
+	/// This process's CPU time, user plus system.
+	fn cpu() -> Duration {
+		let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+		// SAFETY: `usage` is writable and RUSAGE_SELF is valid.
+		assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+		// SAFETY: getrusage filled it.
+		let usage = unsafe { usage.assume_init() };
+		let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+		time(usage.ru_utime) + time(usage.ru_stime)
+	}
+
+	/// Read a picture stream of `source` at a picker's size and rate for
+	/// `span`, returning the frames read and this process's CPU share.
+	async fn picture(source: Source, width: u32, height: u32, span: Duration) -> (usize, f64) {
+		let config = Config {
+			source,
+			width: Some(width),
+			height: Some(height),
+			framerate: Some(crate::FrameRate::integer(1)),
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		let mut stream = crate::capture::open(&config).await.expect("open a picture");
+		let start = (std::time::Instant::now(), cpu());
+		let mut frames = 0;
+		while start.0.elapsed() < span {
+			let frame = stream.read().await.unwrap().expect("a frame");
+			assert!(
+				matches!(frame.surface, crate::Surface::I420(_)),
+				"pictures are CPU pixels"
+			);
+			assert!(frame.size().width <= width && frame.size().height <= height);
+			frames += 1;
+		}
+		let share = (cpu() - start.1).as_secs_f64() / start.0.elapsed().as_secs_f64();
+		(frames, share)
+	}
+
+	#[tokio::test]
+	#[ignore = "needs a macOS desktop session with Screen Recording granted; measures for 20 seconds"]
+	async fn mac_picture_cost() {
+		kio::clock::host_time();
+		let _window = Unbundled::open("moq picture");
+		let mut watch = Watch::desktop(WindowEvents::Relist).await.expect("watch");
+		let desktop = until(&mut watch, |desktop| titled(desktop, "moq picture").len() == 1).await;
+		drop(watch);
+		let display = &desktop.displays[0];
+		let window = titled(&desktop, "moq picture")[0];
+		let span = Duration::from_secs(10);
+		let (frames, share) = picture(display.source(), 320, 320 * display.height / display.width, span).await;
+		println!(
+			"display {}x{} as 320 wide at 1 fps: {frames} frames, {:.2}% of a core",
+			display.width,
+			display.height,
+			share * 100.0
+		);
+		let (frames, share) = picture(window.source(), 160, 160 * window.height / window.width, span).await;
+		println!(
+			"window {}x{} as 160 wide at 1 fps: {frames} frames, {:.2}% of a core",
+			window.width,
+			window.height,
+			share * 100.0
+		);
 	}
 
 	#[tokio::test]

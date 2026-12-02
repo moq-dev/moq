@@ -29,7 +29,7 @@ use objc2_av_foundation::{
 	AVCaptureSessionWasInterruptedNotification, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
 	AVError, AVFoundationErrorDomain, AVMediaType, AVMediaTypeVideo,
 };
-use objc2_core_media::CMSampleBuffer;
+use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{
 	NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSString,
@@ -142,12 +142,6 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 			.ok_or_else(|| Error::SourceUnavailable("no default camera".to_string()))?,
 	};
 
-	// Honoring these means picking an `activeFormat` and locking a frame
-	// duration, which this backend doesn't do yet. Say so rather than letting the
-	// camera quietly come up at its default mode.
-	if config.width.is_some() || config.height.is_some() || config.framerate.is_some() {
-		tracing::warn!("width/height/framerate are ignored for camera capture on macOS; using the device default");
-	}
 	let device_id = unsafe { device.uniqueID() }.to_string();
 
 	let input = unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(&device) }
@@ -159,7 +153,7 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 
 	let output = unsafe { AVCaptureVideoDataOutput::new() };
 	unsafe {
-		output.setVideoSettings(Some(&nv12_settings()));
+		output.setVideoSettings(Some(&nv12_settings(scaled(config, dimensions(&device)))));
 		// Drop late frames instead of queuing them; we want the newest.
 		output.setAlwaysDiscardsLateVideoFrames(true);
 		let proto = ProtocolObject::from_ref(&*delegate);
@@ -188,6 +182,11 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	}
 	drop(configuration);
 	unsafe { session.startRunning() };
+	// After the session starts, which may pick the device's format for its
+	// preset and with it the frame rate.
+	if let Some(rate) = config.framerate {
+		limit_rate(&device, rate);
+	}
 
 	// Await the first frame to learn the negotiated resolution (and to surface a
 	// permission failure as an error rather than a silent hang).
@@ -216,13 +215,89 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	))
 }
 
-/// The `videoSettings` that make the output deliver NV12. Without a pixel
-/// format AVFoundation passes the device's native one through.
-fn nv12_settings() -> Retained<NSDictionary<NSString, AnyObject>> {
-	let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+/// The `videoSettings` that make the output deliver NV12, scaled to `size`
+/// when the caller asked for one. Without a pixel format AVFoundation passes
+/// the device's native one through.
+fn nv12_settings(size: Option<(u32, u32)>) -> Retained<NSDictionary<NSString, AnyObject>> {
+	let format_key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
 	let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-	let format: &AnyObject = &format;
-	NSDictionary::from_slices(&[key], &[format])
+	let Some((width, height)) = size else {
+		return NSDictionary::from_slices(&[format_key], &[&*format as &AnyObject]);
+	};
+	let width_key: &NSString = unsafe { objc2_core_video::kCVPixelBufferWidthKey }.as_ref();
+	let height_key: &NSString = unsafe { objc2_core_video::kCVPixelBufferHeightKey }.as_ref();
+	let (width, height) = (NSNumber::new_u32(width), NSNumber::new_u32(height));
+	NSDictionary::from_slices(
+		&[format_key, width_key, height_key],
+		&[&*format as &AnyObject, &*width, &*height],
+	)
+}
+
+/// The size of the frames `device`'s active format delivers.
+fn dimensions(device: &AVCaptureDevice) -> Option<(u32, u32)> {
+	let format = unsafe { device.activeFormat() };
+	let description = unsafe { format.formatDescription() };
+	// SAFETY: a capture device format describes video.
+	let dimensions = unsafe { objc2_core_media::CMVideoFormatDescriptionGetDimensions(&description) };
+	(dimensions.width > 0 && dimensions.height > 0).then_some((dimensions.width as u32, dimensions.height as u32))
+}
+
+/// The size to scale a camera's frames to: what `config` asks for, with a
+/// dimension it leaves out following the camera's aspect, each even and at
+/// least 2. `None` keeps the camera's own size.
+fn scaled(config: &Config, native: Option<(u32, u32)>) -> Option<(u32, u32)> {
+	let even = |value: u64| (value.min(u64::from(u32::MAX)) as u32 & !1).max(2);
+	match (config.width, config.height, native) {
+		(None, None, _) => None,
+		(Some(width), Some(height), _) => Some((even(width.into()), even(height.into()))),
+		(Some(width), None, Some((native_width, native_height))) => Some((
+			even(width.into()),
+			even(u64::from(width) * u64::from(native_height) / u64::from(native_width)),
+		)),
+		(None, Some(height), Some((native_width, native_height))) => Some((
+			even(u64::from(height) * u64::from(native_width) / u64::from(native_height)),
+			even(height.into()),
+		)),
+		// Without the camera's size, one dimension cannot keep its aspect.
+		(Some(_), None, None) | (None, Some(_), None) => None,
+	}
+}
+
+/// Cap the camera at `rate`, or the nearest rate its active format offers. A
+/// camera that refuses keeps its own rate, which costs more but delivers the same pictures.
+fn limit_rate(device: &AVCaptureDevice, rate: crate::FrameRate) {
+	let ranges = unsafe { device.activeFormat().videoSupportedFrameRateRanges() };
+	let ranges: Vec<_> = (0..ranges.count()).map(|index| ranges.objectAtIndex(index)).collect();
+	let wanted = rate.as_f64();
+	let duration = if ranges
+		.iter()
+		.any(|range| (unsafe { range.minFrameRate() }..=unsafe { range.maxFrameRate() }).contains(&wanted))
+	{
+		// SAFETY: a plain value constructor.
+		unsafe { CMTime::new(i64::from(rate.denominator()), rate.numerator() as i32) }
+	} else if let Some(slowest) = ranges
+		.iter()
+		.filter(|range| unsafe { range.minFrameRate() } > wanted)
+		.min_by(|a, b| unsafe { a.minFrameRate().total_cmp(&b.minFrameRate()) })
+	{
+		// Slower than the camera goes: its slowest.
+		unsafe { slowest.maxFrameDuration() }
+	} else if let Some(fastest) = ranges
+		.iter()
+		.max_by(|a, b| unsafe { a.maxFrameRate().total_cmp(&b.maxFrameRate()) })
+	{
+		unsafe { fastest.minFrameDuration() }
+	} else {
+		return;
+	};
+	if let Err(error) = unsafe { device.lockForConfiguration() } {
+		tracing::warn!(error = %error.localizedDescription(), "could not lock the camera to cap its frame rate");
+		return;
+	}
+	unsafe {
+		device.setActiveVideoMinFrameDuration(duration);
+		device.unlockForConfiguration();
+	}
 }
 
 /// Ensure the process is authorized to use the camera, prompting once if the
@@ -528,12 +603,51 @@ mod tests {
 	/// CI has no camera, and `videoSettings` reads back nil until a device is
 	/// connected, so check the settings `open` hands the output.
 	#[test]
-	fn the_output_requests_nv12() {
-		let settings = nv12_settings();
-		let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
-		let format = settings.objectForKey(key).expect("pixel format requested");
-		let format = format.downcast::<NSNumber>().expect("pixel format is a number");
-		assert_eq!(format.as_u32(), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+	fn the_output_requests_nv12_at_the_asked_size() {
+		let number = |settings: &NSDictionary<NSString, AnyObject>, key: &objc2_core_foundation::CFString| {
+			let key: &NSString = key.as_ref();
+			settings
+				.objectForKey(key)
+				.map(|value| value.downcast::<NSNumber>().expect("a number").as_u32())
+		};
+		let format = unsafe { kCVPixelBufferPixelFormatTypeKey };
+		let (width, height) = unsafe {
+			(
+				objc2_core_video::kCVPixelBufferWidthKey,
+				objc2_core_video::kCVPixelBufferHeightKey,
+			)
+		};
+		let native = nv12_settings(None);
+		assert_eq!(
+			number(&native, format),
+			Some(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+		);
+		assert_eq!((number(&native, width), number(&native, height)), (None, None));
+		let small = nv12_settings(Some((320, 180)));
+		assert_eq!(
+			number(&small, format),
+			Some(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+		);
+		assert_eq!((number(&small, width), number(&small, height)), (Some(320), Some(180)));
+	}
+
+	#[test]
+	fn a_missing_dimension_follows_the_cameras_aspect() {
+		let config = |width, height| Config {
+			width,
+			height,
+			..Default::default()
+		};
+		let hd = Some((1920, 1080));
+		assert_eq!(scaled(&config(None, None), hd), None);
+		assert_eq!(scaled(&config(Some(320), None), hd), Some((320, 180)));
+		assert_eq!(scaled(&config(None, Some(180)), hd), Some((320, 180)));
+		assert_eq!(
+			scaled(&config(Some(321), Some(1)), hd),
+			Some((320, 2)),
+			"even and at least 2"
+		);
+		assert_eq!(scaled(&config(Some(320), None), None), None);
 	}
 
 	/// Teardown must never call `stopRunning` while configuration is open. This
