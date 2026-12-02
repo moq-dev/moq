@@ -564,23 +564,18 @@ export class Track {
 type Verdict = { kind: "waiting" } | { kind: "joined"; lock: number } | { kind: "alone" } | { kind: "apart" };
 
 /**
- * Where a member sits on the group's timeline: its clock's PTS zero there (undefined without a
- * clock or while the group refuses it), and its place, its earliest arrival there (its reference
- * less that zero). One value, so the group never pairs a zero with a place read from another.
- */
-type Seat = { zero?: number; place?: number };
-
-/**
- * What a group member offers its group: its seat, and the delay it needs held behind its place.
- * The group alone writes its verdict.
+ * A member of a group. The group reads the member's own sync first hand, every input in the one
+ * pass that places the playhead, so no value it reads lags another it pairs it with. The rest is
+ * the group's bookkeeping, written only by that pass, and its verdict, which the member applies.
  */
 type Member = {
-	seat: Signal<Seat>;
-	// Refused, or playing media without a clock to place it. Before its catalog, it only waits.
-	apart: Signal<boolean>;
-	target: Getter<Duration>;
-	video: Getter<boolean>;
+	sync: Sync;
 	verdict: Signal<Verdict>;
+	// The reference the member's place was last read from, the PTS zero it was read on, and the
+	// place itself, kept while a member showing video restarts its timeline.
+	read?: number;
+	kept?: number;
+	place?: number;
 };
 
 /**
@@ -686,9 +681,17 @@ export class Sync {
 	}
 
 	#runGrouped(effect: Effect): void {
+		this.#grouped.set(this.#applies(effect) !== undefined);
+	}
+
+	// The group whose delay applies, if one does: linked, open, taking this member, and not out of
+	// step with it. Read straight from the signals the group's verdict writes together with the lock,
+	// so the delay never pairs a lock's absence with a stale reading of whether the group applies.
+	#applies(effect: Effect): Sync | undefined {
 		const group = effect.get(this.in.sync);
-		const open = group !== undefined && !effect.get(group.#clock.closed);
-		this.#grouped.set(open && !effect.get(this.out.error) && !effect.get(this.out.outOfSync));
+		if (!group || effect.get(group.#clock.closed)) return undefined;
+		if (effect.get(this.out.error) || effect.get(this.out.outOfSync)) return undefined;
+		return group;
 	}
 
 	/**
@@ -800,7 +803,7 @@ export class Sync {
 	#runDelay(effect: Effect): void {
 		const clock = this.#clock;
 		let mode = effect.get(this.in.delay);
-		const group = effect.get(this.grouped) ? effect.get(this.in.sync) : undefined;
+		const group = this.#applies(effect);
 		if (group) mode = effect.get(group.in.delay);
 		let need = Duration.ZERO;
 		if (Duration.is(mode)) need = mode;
@@ -818,20 +821,7 @@ export class Sync {
 	// elsewhere in the group doesn't report it again.
 	#runRefusal(effect: Effect): void {
 		const group = effect.get(this.in.sync);
-		const reason =
-			group && !effect.get(group.#clock.closed)
-				? this.#refusal(
-						group,
-						{ delay: effect.get(this.in.delay), lookahead: effect.get(this.in.lookahead) },
-						{
-							delay: effect.get(group.in.delay),
-							lookahead: effect.get(group.in.lookahead),
-							cap: effect.get(group.in.cap),
-							member: effect.get(group.in.sync) !== undefined,
-							tracks: effect.get(group.#clock.parts).length > 0,
-						},
-					)
-				: undefined;
+		const reason = group && !effect.get(group.#clock.closed) ? this.#refused(effect, group) : undefined;
 		if (reason === this.#reason) return;
 		this.#reason = reason;
 		this.#clock.out.error.set(reason === undefined ? undefined : new Error(reason));
@@ -847,54 +837,31 @@ export class Sync {
 
 		// Registered once per group, so it keeps its place in line and any margin it owes while its
 		// clock or refusal changes.
-		const member: Member = {
-			seat: new Signal<Seat>({}),
-			apart: new Signal(false),
-			target: this.#target,
-			video: this.video,
-			verdict: new Signal<Verdict>({ kind: "waiting" }),
-		};
-		const { seat, apart } = member;
+		const member: Member = { sync: this, verdict: new Signal<Verdict>({ kind: "waiting" }) };
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
-
-		// A member with no clock yet may only be waiting for its catalog, so it is apart once it plays
-		// media without one; refused, at once.
-		effect.run((nested) => {
-			const refused = nested.get(out.error) !== undefined;
-			apart.set(refused || (!nested.get(this.in.clock) && nested.get(out.reference) !== undefined));
-		});
-		// The seat. PTS zero on the group's timeline: only differences between members matter, so the
-		// viewer's own wall clock never enters, and a step in it moves nothing. Without a clock, or
-		// refused, this broadcast has no place on the group's timeline. A member showing video keeps
-		// its place while its timeline restarts, as when its publisher does, so the others don't jump
-		// ahead and back. One that stops showing video, as a hidden tile, lets go at once, and so does
-		// one whose clock changed since its reference was read, since the place it kept mixes the two.
-		// A clock that first arrives after the reference describes the timeline it was read on.
-		let read: number | undefined;
-		let kept: number | undefined;
-		effect.run((nested) => {
-			const clock = nested.get(this.in.clock);
-			const zero = clock && !nested.get(out.error) ? (clock.wall * 1000) / clock.timescale : undefined;
-			const reference = nested.get(out.reference);
-			if (reference !== read) {
-				read = reference;
-				if (reference !== undefined) kept = zero;
-			} else if (reference !== undefined && kept === undefined) {
-				kept = zero;
-			}
-			let place = zero === undefined || reference === undefined ? undefined : reference - zero;
-			if (place === undefined && zero !== undefined && zero === kept && nested.get(this.video)) {
-				place = seat.peek().place;
-			}
-			seat.set({ zero, place });
-		});
 
 		effect.run((nested) => {
 			const verdict = nested.get(member.verdict);
 			nested.set(out.outOfSync, verdict.kind === "alone" || verdict.kind === "apart", false);
 			if (verdict.kind === "joined") nested.set(this.#clock.lock, verdict.lock, undefined);
 		});
+	}
+
+	// Why `group` won't take this member, read through `effect`: by the member to report it, and by
+	// the group in the pass that places the playhead.
+	#refused(effect: Effect, group: Sync): string | undefined {
+		return this.#refusal(
+			group,
+			{ delay: effect.get(this.in.delay), lookahead: effect.get(this.in.lookahead) },
+			{
+				delay: effect.get(group.in.delay),
+				lookahead: effect.get(group.in.lookahead),
+				cap: effect.get(group.in.cap),
+				member: effect.get(group.in.sync) !== undefined,
+				tracks: effect.get(group.#clock.parts).length > 0,
+			},
+		);
 	}
 
 	// Why `group` won't take this member, if it won't.
@@ -918,6 +885,41 @@ export class Sync {
 		return undefined;
 	}
 
+	// As a group: read where `member` sits on the timeline, first hand. PTS zero on the group's
+	// timeline: only differences between members matter, so the viewer's own wall clock never enters,
+	// and a step in it moves nothing. Without a clock, or refused, the member has no place on it, and
+	// it is apart once it plays media without one (before its catalog it only waits); refused, at once.
+	// A member showing video keeps its place while its timeline restarts, as when its publisher does,
+	// so the others don't jump ahead and back. One that stops showing video, as a hidden tile, lets go
+	// at once, and so does one whose clock changed since its reference was read, since the place it
+	// kept mixes the two. A clock that first arrives after the reference describes the timeline it
+	// was read on. `own` is its deepest track's target, as its `"auto"` delay holds alone.
+	#seat(
+		effect: Effect,
+		member: Member,
+	): { apart: boolean; zero?: number; place?: number; video: boolean; own: Duration } {
+		const sync = member.sync;
+		const refused = sync.#refused(effect, this) !== undefined;
+		const clock = effect.get(sync.in.clock);
+		const reference = effect.get(sync.#clock.out.reference);
+		const video = effect.get(sync.video);
+		const zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
+
+		if (reference !== member.read) {
+			member.read = reference;
+			if (reference !== undefined) member.kept = zero;
+		} else if (reference !== undefined && member.kept === undefined) {
+			member.kept = zero;
+		}
+		let place = zero === undefined || reference === undefined ? undefined : reference - zero;
+		if (place === undefined && zero !== undefined && zero === member.kept && video) place = member.place;
+		member.place = place;
+
+		let own = Duration.ZERO;
+		for (const { props } of effect.get(sync.#clock.parts)) own = own.max(effect.get(props.target) ?? Duration.ZERO);
+		return { apart: refused || (!clock && reference !== undefined), zero, place, video, own: own.min(DELAY_MAX) };
+	}
+
 	// As a group: place the playhead where the most members can play in step, and in the same pass
 	// tell every member whether it does, from the very places and targets the playhead came from.
 	#runPlayhead(effect: Effect): void {
@@ -927,9 +929,8 @@ export class Sync {
 		// or the group's fixed delay, which replaces it as it would for a sync playing alone.
 		const mode = effect.get(this.in.delay);
 		const members = effect.get(this.#members).map((member) => {
-			const apart = effect.get(member.apart);
-			const { zero, place } = effect.get(member.seat);
-			const target = (Duration.is(mode) ? mode : effect.get(member.target)).asMillis();
+			const { apart, zero, place, video, own } = this.#seat(effect, member);
+			const target = (Duration.is(mode) ? mode : own).asMillis();
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
@@ -941,7 +942,7 @@ export class Sync {
 				apart,
 				zero,
 				place,
-				video: effect.get(member.video),
+				video,
 				target,
 				reach,
 				joined: last === "joined",

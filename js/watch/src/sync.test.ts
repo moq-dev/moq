@@ -1592,6 +1592,66 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("presents nothing early when the group's delay changes in the turn the placer's reference moves", async () => {
+		const delay = new Signal<Delay>(Duration.millis(300));
+		const group = new Sync({ delay });
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// B places the playhead, 100ms behind A.
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(400));
+
+		// A's frame 750 is due at 4400 + 750 = 5150.
+		const parked = a.video.wait(Duration.millis(750));
+		await flush();
+		// In one turn the group's delay drops to 100ms and B's timeline restarts 160ms later: the
+		// playhead lands at 4260 + 100, so the frame comes due at 5110, never sooner.
+		delay.set(Duration.millis(100));
+		b.video.reset();
+		b.video.received(Duration.millis(1000), at(5260));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(360));
+		await clock.advance(Duration.millis(109));
+		expect(Bun.peek.status(parked)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		expect(await parked).toBe(true);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("plays a member that falls out of step at its own delay from the first instant, never the group's", async () => {
+		const group = new Sync({ delay: Duration.millis(50) });
+		const a = member(group, 1000);
+		// B shows no video, so it follows A's playhead; alone, it holds its own 109ms target.
+		const b = member(group, 1000, 109);
+		b.sync.video.set(false);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5100));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(150));
+
+		// B's frame 1100 is due at 4150 + 1100 = 5250 on the playhead.
+		const parked = b.video.wait(Duration.millis(1100));
+		await clock.advance(Duration.millis(160));
+		// A arrives 300ms sooner: the playhead moves before what B can hold, so B plays alone, where the
+		// frame comes due at 4000 + 109 + 1100 = 5209.
+		a.video.received(Duration.millis(1360), at(5160));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(109));
+		await clock.advance(Duration.millis(48));
+		expect(Bun.peek.status(parked)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		expect(await parked).toBe(true);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.
