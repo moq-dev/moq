@@ -135,8 +135,9 @@ the one you want to hear.
 
 A member that would have to wait longer than `cap` (10 s by default) to stay in
 step plays alone instead, at its own delay, and carries an `out-of-sync`
-attribute you can style, until it fits again. So does a broadcast that plays
-media without a `sync.clock`, and one whose clock is far off. A member that
+attribute you can style, until it fits again. So does a broadcast whose
+catalog carries no `sync.clock`, from the moment the catalog arrives, and one
+whose clock is far off. A member that
 receives nothing yet, as before its catalog arrives, or is hidden by `visible`,
 neither holds the group back nor leaves it, unless its own target is already
 past the cap. Once frames arrive, it joins at the shared playhead if it has a

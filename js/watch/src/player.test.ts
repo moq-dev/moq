@@ -30,9 +30,9 @@ test("Player links to a shared sync through its catalog clock, and plays alone w
 		await flush();
 		expect(timed.sync.in.clock.peek()).toEqual(clock);
 		expect(timed.sync.out.outOfSync.peek()).toBe(false);
-		// Without a clock, it plays alone once media plays (sync.test.ts); until then it only waits.
-		expect(untimed.sync.in.clock.peek()).toBeUndefined();
-		expect(untimed.sync.out.outOfSync.peek()).toBe(false);
+		// A catalog without a clock plays apart at once, before it subscribes at the group's delay.
+		expect(untimed.sync.in.clock.peek()).toBeNull();
+		expect(untimed.sync.out.outOfSync.peek()).toBe(true);
 		expect(alone.sync.in.sync.peek()).toBeUndefined();
 		expect(alone.sync.out.outOfSync.peek()).toBe(false);
 	} finally {

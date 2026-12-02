@@ -77,8 +77,12 @@ export type SyncInput = {
 	 */
 	sync: Getter<Sync | undefined>;
 
-	/** The broadcast's catalog `sync.clock`, which places this member on its group's timeline. */
-	clock: Getter<Catalog.Clock | undefined>;
+	/**
+	 * The broadcast's catalog `sync.clock`, which places this member on its group's timeline: `null`
+	 * once a catalog without one arrived, so the member plays apart from its first subscription
+	 * rather than after its first frame; undefined while no catalog is known.
+	 */
+	clock: Getter<Catalog.Clock | null | undefined>;
 
 	/**
 	 * As a group: the most a member may trail its own fastest arrival to stay in step (default: 10 s).
@@ -853,6 +857,11 @@ export class Sync {
 
 		const lock = effect.get(clock.lock);
 		const reference = lock === undefined ? undefined : effect.get(clock.out.reference);
+		// A reference read on another clock says nothing about this one.
+		const catalog = effect.get(this.in.clock);
+		const zero = catalog ? (catalog.wall * 1000) / catalog.timescale : undefined;
+		if (zero !== undefined && zero !== this.#zero) this.#read = undefined;
+		if (zero !== undefined) this.#zero = zero;
 		if (lock === undefined) this.#read = undefined;
 		else if (reference !== undefined) this.#read = reference;
 		const held = lock === undefined || this.#read === undefined ? undefined : Math.max(0, lock - this.#read);
@@ -864,6 +873,8 @@ export class Sync {
 	// live edge as far behind as it will play, rather than at its own target, which would hold its
 	// first picture until the playhead came.
 	#read: number | undefined;
+	// The PTS zero of the clock `#read` was read on.
+	#zero: number | undefined;
 
 	// Why the group refuses this member, if it does. Kept while the reason holds, so a change
 	// elsewhere in the group doesn't report it again.
@@ -967,14 +978,15 @@ export class Sync {
 		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
 
 		let standing = member.standing;
-		if (refused || (zero !== undefined && standing.kind !== "new" && zero !== standing.zero))
+		if (refused || clock === null || (zero !== undefined && standing.kind !== "new" && zero !== standing.zero))
 			standing = { kind: "new" };
 		if (standing.kind === "placed" && (!video || epoch !== standing.epoch)) {
 			const joined = member.verdict.peek().kind === "joined";
 			standing = joined ? { kind: "held", zero: standing.zero, place: standing.place } : { kind: "new" };
 		}
-		// Its catalog gone while its timeline restarts: it is still on the clock it was placed on.
-		if (zero === undefined && standing.kind !== "new" && reference === undefined) zero = standing.zero;
+		// Its catalog gone, as while its publisher restarts: it is still on the clock it was placed on,
+		// whether its tracks have ended yet or not.
+		if (zero === undefined && clock === undefined && standing.kind !== "new") zero = standing.zero;
 		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
 		// Arrivals showing video place a held member again from where they are once they settle, or at
 		// once when they put it sooner than its held place: a backlog only ever reads as later.
@@ -996,7 +1008,7 @@ export class Sync {
 		let own = Duration.ZERO;
 		for (const { props } of effect.get(sync.#clock.parts)) own = own.max(effect.get(props.target) ?? Duration.ZERO);
 		return {
-			apart: refused || (!clock && reference !== undefined),
+			apart: refused || clock === null || (zero === undefined && reference !== undefined),
 			zero,
 			fresh,
 			epoch,
@@ -1046,15 +1058,22 @@ export class Sync {
 		// Where each places the playhead from, if it does: a placed member from its arrivals, a held one
 		// showing video from its held place while a new timeline's arrivals come in, and a member without
 		// video, held or new, from its arrivals where none shows video.
-		// While no member shows video, as in a background tab, a held one keeps placing from its held
-		// place, so the audio still playing doesn't skip ahead of a hidden member and back.
-		const unseen = !read.some((m) => m.able && m.video);
+		// While no member showing video receives anything, as in a background tab or right after one
+		// is shown again, a held one still receiving nothing keeps placing from its held place, so the
+		// wall keeps its playhead: audio still playing doesn't skip ahead, and tiles shown again join the
+		// live edge as far behind as they played. Once a member showing video receives, held ones place
+		// only from their own arrivals, so one gone for good holds no one.
+		const unseen = !read.some((m) => m.able && m.video && m.fresh !== undefined);
 		const sources = read.map((m) => {
 			const standing = m.member.standing;
 			let place: number | undefined;
 			if (standing.kind === "placed") place = standing.place;
-			else if (!m.video) place = m.fresh ?? (standing.kind === "held" && unseen ? standing.place : undefined);
-			else if (standing.kind === "held" && m.fresh !== undefined) place = standing.place;
+			else if (
+				standing.kind === "held" &&
+				((m.video && m.fresh !== undefined) || (unseen && m.fresh === undefined))
+			)
+				place = standing.place;
+			else if (!m.video) place = m.fresh;
 			return { m, place: m.able ? place : undefined };
 		});
 		// A held place only shields the others from a backlog: with no other member placing beside it, its

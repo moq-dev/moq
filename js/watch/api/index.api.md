@@ -198,7 +198,7 @@ export class Sync {
 
 export type SyncInput = {
 	cap: Signals.Getter<Clock.Duration>;
-	clock: Signals.Getter<Hang.Catalog.Clock | undefined>;
+	clock: Signals.Getter<Hang.Catalog.Clock | null | undefined>;
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;

@@ -1980,6 +1980,90 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("drops a hidden member's delay when its clock changes, rather than mix its old reference in", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
+		const b = member(group, wall);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4080, 5000, 2100);
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// B's timeline ends, then its new catalog puts PTS zero an hour later.
+		b.video.reset();
+		await flush();
+		wall.set(zero(1000 + 3_600_000));
+		await flush();
+		// Nothing B received is on the new clock: no delay read across the two.
+		expect(b.sync.out.delay.peek().lt(Duration.secs(10))).toBe(true);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("keeps a muted wall's playhead when it is shown again, before its first frames", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4300, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		// Hidden, then shown again: nothing has arrived yet.
+		for (const m of [a, b]) {
+			m.sync.video.set(false);
+			m.video.reset();
+		}
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		for (const m of [a, b]) m.sync.video.set(true);
+		await flush();
+		// A joins the live edge as far behind as it played, so its backlog fills the hold.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("plays a member whose catalog carries no clock apart, at its own delay, before its first frame", async () => {
+		const group = new Sync({ delay: Duration.secs(2) });
+		// `null`: the catalog arrived, without a clock.
+		const sync = new Sync({ sync: group, clock: null });
+		sync.track({ target: new Signal<Duration | undefined>(Duration.millis(30)) });
+		await flush();
+		expect(sync.out.outOfSync.peek()).toBe(true);
+		expect(sync.grouped.peek()).toBe(false);
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(30));
+		for (const s of [sync, group]) s.close();
+	});
+
+	it("keeps a member's place when its catalog goes a turn before its tracks end", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
+		const b = member(group, wall);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		// The catalog goes first; the tracks end a turn later, as `Player` orders a manual withdrawal.
+		wall.set(undefined);
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		b.video.reset();
+		await flush();
+		wall.set(zero(1000));
+		await flush();
+		// Its new timeline opens on a backlog: it places from the place it kept.
+		b.video.received(Duration.millis(3000), at(8100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("holds a re-shown tile's place until its arrivals settle, so its backlog moves no one", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);

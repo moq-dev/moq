@@ -195,7 +195,11 @@ export class Player {
 			stretch: this.in.stretch,
 			sync: this.in.sync,
 			// Every rendition shares the root catalog's timeline, includes too.
-			clock: this.#signals.computed((effect) => effect.get(this.broadcast.out.catalog)?.sync?.clock),
+			// `null` once a catalog without a clock arrived, so a group knows at once this member plays apart.
+			clock: this.#signals.computed((effect) => {
+				const catalog = effect.get(this.broadcast.out.catalog);
+				return catalog === undefined ? undefined : (catalog.sync?.clock ?? null);
+			}),
 		});
 		this.#signals.cleanup(() => this.sync.close());
 
