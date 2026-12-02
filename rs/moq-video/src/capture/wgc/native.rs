@@ -1,7 +1,7 @@
 //! One WGC session for either a monitor or a window, owned by its MTA thread.
 
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ use crate::{Error, FrameRate, Size};
 
 const BUFFERS: i32 = 2;
 
-/// How often a window capture checks whether its window was minimized or
+/// How often a window capture checks whether its window was minimized, hidden, or
 /// destroyed. WGC reports a minimize with no event, and Windows 11 raised no
 /// `Closed` for a destroyed window to this capture thread either.
 const WINDOW_POLL: Duration = Duration::from_millis(250);
@@ -119,14 +119,22 @@ impl Drop for Guard {
 /// apartment down under those cached factories, and the next capture would call
 /// a released one and crash.
 fn join_mta() -> Result<(), Error> {
-	static MTA: OnceLock<windows::core::Result<()>> = OnceLock::new();
-	MTA.get_or_init(|| {
+	static MTA: Mutex<bool> = Mutex::new(false);
+	let mut pinned = MTA.lock().unwrap();
+	if !*pinned {
 		// SAFETY: the cookie is deliberately leaked; the MTA must outlive every
-		// cached factory, which lives until the process exits.
-		unsafe { CoIncrementMTAUsage() }.map(|_| ())
-	})
-	.clone()
-	.map_err(|e| error("keep the COM MTA alive", e))
+		// cached factory, which lives until the process exits. A failure is left
+		// uncached so the next capture tries again.
+		unsafe { CoIncrementMTAUsage() }.map_err(|e| error("keep the COM MTA alive", e))?;
+		*pinned = true;
+	}
+	Ok(())
+}
+
+/// Whether a window shows no picture to capture: minimized, or hidden (as an
+/// application that keeps running in the tray hides its window on close).
+fn hidden(window: HWND) -> bool {
+	unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() }
 }
 
 fn run(config: &Config, chan: &Arc<FrameChannel>, signal: &Arc<Signal>) -> Result<(), Error> {
@@ -209,9 +217,9 @@ impl Capture {
 			}
 			Source::Window(selector) => {
 				let handle = HWND(window_handle(selector)? as *mut c_void);
-				if unsafe { IsIconic(handle) }.as_bool() {
+				if hidden(handle) {
 					return Err(Error::SourceUnavailable(
-						"cannot start capture from a minimized window".into(),
+						"cannot start capture from a minimized or hidden window".into(),
 					));
 				}
 				(
@@ -332,10 +340,10 @@ impl Capture {
 				return Err(Error::SourceUnavailable(format!("{} closed", config.source.label())));
 			}
 			startup.check(now)?;
-			if self.window.is_some_and(|window| unsafe { IsIconic(window) }.as_bool()) {
+			if self.window.is_some_and(hidden) {
 				if opened.is_none() {
 					return Err(Error::SourceUnavailable(
-						"cannot start capture from a minimized window".into(),
+						"cannot start capture from a minimized or hidden window".into(),
 					));
 				}
 				pending = None;
@@ -606,12 +614,15 @@ fn error(context: &str, error: windows::core::Error) -> Error {
 mod tests {
 	use super::*;
 
+	use std::sync::OnceLock;
+
 	use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, WPARAM};
 	use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 	use windows::Win32::UI::WindowsAndMessaging::{
 		CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostThreadMessageW,
-		RegisterClassW, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOZORDER, SetCursorPos, SetWindowPos, ShowWindow,
-		TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+		RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOZORDER, SetCursorPos,
+		SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_MINIMIZE,
+		WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 	};
 
 	/// The test window's solid client color, so captures can be checked by value.
@@ -648,11 +659,15 @@ mod tests {
 
 	impl TestWindow {
 		fn new(style: WINDOW_STYLE, width: i32, height: i32) -> Self {
+			// Tests on a real desktop wait in real time.
+			kio::clock::host_time();
 			let (tx, rx) = std::sync::mpsc::channel();
 			let pump = std::thread::spawn(move || {
 				// SAFETY: the window belongs to this thread, which pumps its messages
 				// until the test posts WM_QUIT.
 				unsafe {
+					// Physical pixels, as WGC captures them, whatever the display scaling.
+					SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 					let hwnd = CreateWindowExW(
 						Default::default(),
 						test_window_class(),
@@ -698,6 +713,7 @@ mod tests {
 		}
 
 		fn resize(&self, width: i32, height: i32) {
+			let _dpi = DpiContext::enter().unwrap();
 			unsafe { SetWindowPos(self.hwnd(), None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER) }
 				.expect("resize test window");
 		}
@@ -708,6 +724,7 @@ mod tests {
 
 		/// The visible bounds WGC captures, which exclude the invisible resize border.
 		fn visible(&self) -> Size {
+			let _dpi = DpiContext::enter().unwrap();
 			let mut rect = RECT::default();
 			unsafe {
 				DwmGetWindowAttribute(
@@ -834,35 +851,39 @@ mod tests {
 	}
 
 	#[tokio::test]
-	#[ignore = "requires a Windows desktop; minimizes a test window under capture"]
-	async fn wgc_window_minimize_pauses_and_restore_resumes() {
+	#[ignore = "requires a Windows desktop; minimizes and hides a test window under capture"]
+	async fn wgc_window_minimize_or_hide_pauses_and_restore_resumes() {
 		let window = TestWindow::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, 641, 481);
 		let config = Config {
 			source: window.source(),
 			..Default::default()
 		};
 		let mut stream = open(&config).await.expect("open WGC");
-		let first = next(&mut stream).await.unwrap().expect("first frame");
-		window.show(SW_MINIMIZE);
-		// A minimized window has no picture; the stream must neither end nor repeat
-		// the stale one.
-		kio::clock::sleep(Duration::from_millis(500)).await;
-		while let Ok(frame) = kio::clock::timeout(Duration::from_millis(1), stream.read()).await {
-			frame.unwrap().expect("minimize must not end the stream");
-		}
-		assert!(
-			kio::clock::timeout(Duration::from_secs(1), stream.read())
+		let mut last = next(&mut stream).await.unwrap().expect("first frame");
+		// Hiding is how a tray application "closes" its window.
+		for (pause, resume) in [(SW_MINIMIZE, SW_RESTORE), (SW_HIDE, SW_SHOW)] {
+			window.show(pause);
+			// A window with no picture must neither end the stream nor repeat the
+			// stale one.
+			kio::clock::sleep(Duration::from_millis(500)).await;
+			while let Ok(frame) = kio::clock::timeout(Duration::from_millis(1), stream.read()).await {
+				frame.unwrap().expect("pausing must not end the stream");
+			}
+			assert!(
+				kio::clock::timeout(Duration::from_secs(1), stream.read())
+					.await
+					.is_err(),
+				"{pause:?}: a window with no picture must not deliver frames"
+			);
+			window.show(resume);
+			let resumed = next(&mut stream)
 				.await
-				.is_err(),
-			"a minimized window must not deliver frames"
-		);
-		window.show(SW_RESTORE);
-		let resumed = next(&mut stream)
-			.await
-			.unwrap()
-			.expect("restore must resume the stream");
-		assert_eq!(resumed.size(), first.size());
-		assert!(resumed.timestamp > first.timestamp);
+				.unwrap()
+				.expect("showing the window must resume the stream");
+			assert_eq!(resumed.size(), last.size());
+			assert!(resumed.timestamp > last.timestamp);
+			last = resumed;
+		}
 	}
 
 	#[tokio::test]
@@ -911,6 +932,7 @@ mod tests {
 	}
 
 	/// Assert the middle of `frame` reads back as the test window's red.
+	#[cfg(feature = "openh264")]
 	fn assert_red_center(frame: &crate::Frame, what: &str) {
 		let rgba = frame.surface.to_rgba(&crate::convert::Config::default()).unwrap();
 		let size = frame.size();
@@ -928,7 +950,10 @@ mod tests {
 	#[ignore = "requires a Windows desktop; moves the mouse cursor over a test window"]
 	async fn wgc_cursor_is_drawn_only_when_asked() {
 		let window = TestWindow::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, 641, 481);
-		unsafe { SetCursorPos(100 + 320, 100 + 260) }.expect("move cursor");
+		{
+			let _dpi = DpiContext::enter().unwrap();
+			unsafe { SetCursorPos(100 + 320, 100 + 260) }.expect("move cursor");
+		}
 		let mut off = Vec::new();
 		for cursor in [crate::capture::Cursor::Drawn, crate::capture::Cursor::Hidden] {
 			let config = Config {
@@ -944,6 +969,7 @@ mod tests {
 		assert!(off[0] > off[1] + 50, "{off:?}");
 	}
 
+	#[cfg(feature = "openh264")]
 	#[tokio::test]
 	#[ignore = "requires a Windows desktop and a Media Foundation hardware H.264 encoder"]
 	async fn wgc_window_color_survives_capture_encode_and_decode() {
@@ -973,6 +999,14 @@ mod tests {
 				.expect("requested encoder must be available");
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC frame");
 				encoded.extend(encoder.flush_all().unwrap());
+				// Without a description the decoder would infer the same space from the
+				// size, so the decoded label proves nothing unless the SPS names one.
+				assert!(
+					encoded
+						.iter()
+						.any(|unit| crate::encode::backend::test_util::declared_color(&unit.payload).is_some()),
+					"{backend} {size}: the SPS must describe its color"
+				);
 				let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 					inline: true,
 					profile: 0x42,

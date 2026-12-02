@@ -2254,6 +2254,14 @@ mod tests {
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC texture");
 				encoded.extend(encoder.flush_all().unwrap());
 				assert!(!encoded.is_empty(), "{backend} must produce a frame");
+				// Without a description the decoder would infer the same space from the
+				// size, so the decoded label proves nothing unless the SPS names one.
+				assert!(
+					encoded
+						.iter()
+						.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
+					"{backend} {size}: the SPS must describe its color"
+				);
 
 				// Decode rather than compare SPS code points: Media Foundation names
 				// BT.601 with one enum, which a driver may write as matrix 5 or 6

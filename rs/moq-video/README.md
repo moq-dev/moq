@@ -75,23 +75,26 @@ drops rather than latency. `read` ends with `None` when the source stopped for
 a benign reason, such as a window resize, so reopen to follow it. Permission
 denial and a source disappearing are terminal, reported as
 `Error::PermissionDenied` and `Error::SourceUnavailable`.
-On Windows, opening an already minimized window returns `Error::SourceUnavailable`.
-After capture starts, receiving no usable first frame within five seconds also
-returns `Error::SourceUnavailable` and releases the capture session.
-An established capture pauses while the window is minimized. Unchanged Windows
-content repeats the last owned GPU texture at the configured frame rate, with
-advancing presentation timestamps, so a static share remains live.
+On Windows, opening a minimized or hidden window returns `Error::SourceUnavailable`,
+as does one that becomes so before its first frame. After capture starts,
+receiving no usable first frame within five seconds also returns
+`Error::SourceUnavailable` and releases the capture session.
+An established capture pauses while the window is minimized or hidden, and
+fails with `Error::SourceUnavailable` once the window is destroyed. Unchanged
+Windows content repeats the last owned GPU texture every 250 ms (or every frame
+interval, if longer), with advancing presentation timestamps, so a static share
+remains live.
 
-On a Windows desktop, `just rs test -p moq-video --features capture --run-ignored only -E 'test(wgc_)'` runs the opt-in WGC hardware exercises.
-Set `MOQ_WGC_WINDOW=window:HWND` to a visible, odd-sized window from
-`moq devices` first. These tests capture each monitor and the selected window
-with cursor capture on and off, reopen sessions, verify owned NV12 pixels after
-pool reuse, and check SD/HD conversion and encoder color descriptions. They
-require a GPU video processor and a hardware H.264 encoder; unsupported
-hardware fails rather than silently skipping the exercise. Cursor appearance,
-resize/close/minimize behavior, hybrid-GPU monitors, and border permissions
-still need visual checks. The conversion workload prints submission time and
-batch completion time including one final readback, not end-to-end latency.
+On a Windows desktop, `just rs wgc` runs the opt-in WGC hardware exercises.
+They capture each monitor and their own test windows: cursor on and off, an
+odd-sized window, SD/HD color through Media Foundation and openh264 to decoded
+pixels, resize, close, minimize (including during startup), and still-window
+pacing. They open windows and move the mouse, so leave the desktop alone while
+they run. They require a GPU video processor and a hardware H.264 encoder;
+unsupported hardware fails rather than silently skipping the exercise.
+Multi-monitor and hybrid-GPU machines and the Windows 10 border still need a
+manual run. The conversion workload prints submission time and batch completion
+time including one final readback, not end-to-end latency.
 
 ## Encode
 
