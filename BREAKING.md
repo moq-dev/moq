@@ -129,7 +129,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
   - `moq-e2ee`: Now `publish = false` until the finished E2EE format lands in `m3`.
 - **Newly published packages** (free shape until `0.22.0` ships):
-  - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kodecs-opus` (from moq-dev/kodecs), `moq-rtsp`, `moq-webrtc`.
+  - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `moq-rtsp`, `moq-webrtc`.
   - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/stats`, `@moq/video`, `@moq/hang/cmaf`, `@moq/net/prefix`.
 
 ### 3.2 Wire Protocol, Catalog (`hang-04`), Stats & Archive Formats

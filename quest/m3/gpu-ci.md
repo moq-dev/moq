@@ -77,7 +77,8 @@ skipping inside the Nix shell.
   pictures_after_end_of_stream_are_rejected_with_their_buffers}`, ignored
   there and panicking without a device; they passed on the CI host's RTX 3070
   Ti with `--include-ignored` and `LD_LIBRARY_PATH=/run/opengl-driver/lib`.
-  kodecs's queue job runs them with `--ignored`. moq-video's NVENC, NVDEC,
+  kodecs's merge queue doesn't run them yet, since its `just ci` skips ignored
+  tests. moq-video's NVENC, NVDEC,
   and CUDA tests stay here.
 - Found 2026-11-30 on the CI host's RTX 3070 Ti (driver 580): moq-video's
   20 NVIDIA tests (`--features nvidia,openh264`, filter
