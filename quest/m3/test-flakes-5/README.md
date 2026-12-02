@@ -14,7 +14,7 @@ for earlier rounds). Decided 2026-11-15 (maintainer): a new flake joins this
 epic while it is open; once it completes, the next flake opens a fresh one.
 One child per flake, grouping only those that share a fixture.
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [interop green](/quest/m3/interop-green/README.md), keeping its Goal as signal (rejected: keeping both in m0). It had stayed in m0 because its interop finish-lane flakes failed the Interop run the cut's gate ran, and Interop now gates no release. A flake a Nightly batch or release check finds is filed in m0 instead ([questline](/quest/README.md)).
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [interop green](/quest/m3/interop-green/README.md), keeping its Goal as signal (rejected: keeping both in m0). It had stayed in m0 because its interop finish-lane flakes failed the Interop run the cut's gate ran, and Interop now gates no release. A flake in a suite the release checks run is filed in m0 instead ([questline](/quest/README.md)).
 
 Rules every child keeps:
 

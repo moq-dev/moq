@@ -2,7 +2,7 @@
 
 ## Goal
 
-`features.yml`'s `Features (rs features)` finishes well inside its 60-minute `timeout-minutes` on every scheduled run and release-check run, by splitting its phases across parallel jobs and deleting any phase another release check already runs on the same tree, never by raising the limit.
+`features.yml`'s `Features (rs features)` finishes well inside its 60-minute `timeout-minutes` on every scheduled run and release-check run, by splitting its phases across parallel jobs, never by raising the limit or deleting a phase.
 
 ## Plan
 
