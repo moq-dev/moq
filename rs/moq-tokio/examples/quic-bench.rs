@@ -47,7 +47,7 @@ mod bench {
 		endpoint::{self, Endpoint},
 		recv, send, server, transport,
 	};
-	use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+	use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 	use tokio::{
 		sync::{mpsc, oneshot},
 		task::JoinSet,
@@ -472,7 +472,7 @@ mod bench {
 
 	async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
 		let mode = args.mode()?;
-		let (tls, server_name) = client_tls(&args.ca)?;
+		let tls = client_tls(&args.ca)?;
 		let mut config = client::Config::new(Arc::new(tls));
 		config.transport = transport(args.cc);
 
@@ -482,7 +482,7 @@ mod bench {
 		};
 		let endpoint = Endpoint::new(endpoint::Config::default(), UdpSocket::bind(local)?)?;
 		let conn = endpoint
-			.connect(&config, args.connect, &server_name)?
+			.connect(&config, args.connect, "localhost")?
 			.await
 			.with_context(|| format!("connect to {}", args.connect))?;
 
@@ -718,90 +718,21 @@ mod bench {
 		stream.write_all(filler.slice(..frame.size as usize - HEADER)).await
 	}
 
-	/// TLS trusting the certificates in `ca`, and the server name to dial: the first one's first
-	/// DNS name, else `localhost`.
-	fn client_tls(ca: &Path) -> anyhow::Result<(rustls::ClientConfig, String)> {
-		let roots = CertificateDer::pem_file_iter(ca)
-			.with_context(|| format!("open {}", ca.display()))?
-			.collect::<Result<Vec<_>, _>>()
-			.with_context(|| format!("parse {}", ca.display()))?;
-		let first = roots
-			.first()
-			.with_context(|| format!("{} holds no certificate", ca.display()))?;
-		let name = dns_name(first).unwrap_or_else(|| "localhost".to_string());
+	/// TLS trusting the certificates in `ca`, for a server named `localhost`.
+	fn client_tls(ca: &Path) -> anyhow::Result<rustls::ClientConfig> {
+		let mut store = rustls::RootCertStore::empty();
+		for root in CertificateDer::pem_file_iter(ca).with_context(|| format!("open {}", ca.display()))? {
+			store.add(root.with_context(|| format!("parse {}", ca.display()))?)?;
+		}
+		ensure!(!store.is_empty(), "{} holds no certificate", ca.display());
 
 		let provider = moq_tokio::crypto::provider();
-		let mut store = rustls::RootCertStore::empty();
-		for root in &roots {
-			store.add(root.clone())?;
-		}
-		let chain =
-			rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider.clone()).build()?;
 		let mut tls = rustls::ClientConfig::builder_with_provider(provider)
 			.with_protocol_versions(&[&rustls::version::TLS13])?
-			.dangerous()
-			.with_custom_certificate_verifier(Arc::new(CaVerifier { roots, chain }))
+			.with_root_certificates(store)
 			.with_no_client_auth();
 		tls.alpn_protocols = vec![ALPN.to_vec()];
-		Ok((tls, name))
-	}
-
-	fn dns_name(cert: &CertificateDer) -> Option<String> {
-		let (_, cert) = x509_parser::parse_x509_certificate(cert).ok()?;
-		let san = cert.subject_alternative_name().ok()??;
-		san.value.general_names.iter().find_map(|name| match name {
-			x509_parser::extensions::GeneralName::DNSName(dns) => Some((*dns).to_string()),
-			_ => None,
-		})
-	}
-
-	/// Trusts a server presenting one of the roots itself, or a chain to one of them.
-	///
-	/// webpki alone refuses the first: a self-signed certificate made by `openssl req -x509` is a
-	/// CA, which it won't take as the end entity.
-	#[derive(Debug)]
-	struct CaVerifier {
-		roots: Vec<CertificateDer<'static>>,
-		chain: Arc<rustls::client::WebPkiServerVerifier>,
-	}
-
-	impl rustls::client::danger::ServerCertVerifier for CaVerifier {
-		fn verify_server_cert(
-			&self,
-			end_entity: &CertificateDer<'_>,
-			intermediates: &[CertificateDer<'_>],
-			server_name: &ServerName<'_>,
-			ocsp: &[u8],
-			now: UnixTime,
-		) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-			if self.roots.iter().any(|root| root == end_entity) {
-				return Ok(rustls::client::danger::ServerCertVerified::assertion());
-			}
-			self.chain
-				.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-		}
-
-		fn verify_tls12_signature(
-			&self,
-			message: &[u8],
-			cert: &CertificateDer<'_>,
-			dss: &rustls::DigitallySignedStruct,
-		) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-			self.chain.verify_tls12_signature(message, cert, dss)
-		}
-
-		fn verify_tls13_signature(
-			&self,
-			message: &[u8],
-			cert: &CertificateDer<'_>,
-			dss: &rustls::DigitallySignedStruct,
-		) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-			self.chain.verify_tls13_signature(message, cert, dss)
-		}
-
-		fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-			self.chain.supported_verify_schemes()
-		}
+		Ok(tls)
 	}
 
 	fn write_csv(path: &Path, header: &str, rows: impl Iterator<Item = String>) -> anyhow::Result<()> {
