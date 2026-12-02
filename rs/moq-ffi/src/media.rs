@@ -86,8 +86,13 @@ impl MoqContainer {
 			hang::catalog::Container::Loc => Some(Self::Loc),
 			hang::catalog::Container::Raw => Some(Self::Raw),
 			hang::catalog::Container::Cts => Some(Self::Cts),
-			other => {
-				tracing::warn!(container = ?other, "ignoring unknown container");
+			hang::catalog::Container::Unknown(unknown) => {
+				tracing::warn!(kind = unknown.kind(), "ignoring unknown container");
+				None
+			}
+			// Not `{other:?}`: an unknown container keeps every JSON field, so it can be megabytes.
+			_ => {
+				tracing::warn!("ignoring unsupported container");
 				None
 			}
 		}
