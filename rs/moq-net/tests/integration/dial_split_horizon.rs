@@ -11,7 +11,7 @@ use crate::support;
 
 use std::time::Duration;
 
-use moq_net::{Client, Server, Session, Version, origin, stats};
+use moq_net::{Client, NodeId, Server, Session, Version, origin, stats};
 use std::num::NonZeroU64;
 use support::{
 	harness::{now, spawn},
@@ -29,24 +29,28 @@ fn produce(hop: NonZeroU64) -> origin::Producer {
 
 /// One dial from `dialer` to `edge`, held open for the test.
 struct Link {
-	_client: Session,
-	_server: Session,
+	client: Session,
+	server: Session,
 	/// Stats on the accepted session, so an announce or subscribe that arrives
 	/// there is visible without reading the wire.
 	registry: stats::Registry,
 }
 
-async fn dial(version: Version, dialer: &origin::Producer, edge: &origin::Producer) -> Link {
-	dial_as(version, dialer, edge, None).await
+/// The node ids each end of a dial pins for its peer instead of a fresh one.
+#[derive(Clone, Copy, Default)]
+struct Pins {
+	/// What the dialer assigns the edge, through `Client::with_peer_node`.
+	dialer: Option<NodeId>,
+	/// What the edge assigns the dialer, through `server::Handshake::with_peer_node`.
+	edge: Option<NodeId>,
 }
 
-/// [`dial`], with the dialer assigning the session `peer_node` instead of a fresh id.
-async fn dial_as(
-	version: Version,
-	dialer: &origin::Producer,
-	edge: &origin::Producer,
-	peer_node: Option<NonZeroU64>,
-) -> Link {
+async fn dial(version: Version, dialer: &origin::Producer, edge: &origin::Producer) -> Link {
+	dial_pinned(version, dialer, edge, Pins::default()).await
+}
+
+/// [`dial`], with either end pinning the node it assigns the other.
+async fn dial_pinned(version: Version, dialer: &origin::Producer, edge: &origin::Producer, pins: Pins) -> Link {
 	let registry = stats::Registry::new(stats::Config::new());
 	let session_stats = registry
 		.tier(stats::Tier::default())
@@ -63,8 +67,8 @@ async fn dial_as(
 		.with_versions(version.into())
 		.with_publisher(dialer_origin.consume().with_hidden(true))
 		.with_subscriber(dialer_origin);
-	if let Some(node) = peer_node {
-		client = client.with_peer_node(node.into());
+	if let Some(node) = pins.dialer {
+		client = client.with_peer_node(node);
 	}
 	let server = Server::new()
 		.with_versions(version.into())
@@ -81,17 +85,21 @@ async fn dial_as(
 		session
 	};
 	let server = async {
-		let (session, driver) = server
-			.accept(now(), server_transport)
+		let mut handshake = server
+			.handshake(now(), server_transport)
 			.await
 			.expect("server handshake failed");
+		if let Some(node) = pins.edge {
+			handshake = handshake.with_peer_node(node);
+		}
+		let (session, driver) = handshake.ok().await.expect("server handshake failed");
 		spawn(driver);
 		session
 	};
 	let (client, server) = futures::join!(client, server);
 	Link {
-		_client: client,
-		_server: server,
+		client,
+		server,
 		registry,
 	}
 }
@@ -106,9 +114,9 @@ fn traffic(registry: &stats::Registry, role: stats::Role) -> stats::Traffic {
 		.unwrap_or_default()
 }
 
-/// The hop the dialer attributed `path` to, once that announce has arrived.
-async fn learned_hop(dialer: &origin::Producer, path: &str) -> u64 {
-	let mut announced = dialer.consume().routes();
+/// The node `origin` attributed `path` to, once that announce has arrived.
+async fn learned_node(origin: &origin::Producer, path: &str) -> NodeId {
+	let mut announced = origin.consume().routes();
 	let event = kio::clock::timeout(SETTLE, async {
 		loop {
 			let event = announced.next().await.expect("announce cursor closed");
@@ -133,32 +141,98 @@ async fn learned_hop(dialer: &origin::Producer, path: &str) -> u64 {
 		}
 	})
 	.await
-	.unwrap_or_else(|_| panic!("{path}: the dialer never learned the namespace"));
+	.unwrap_or_else(|_| panic!("{path}: the origin never learned the namespace"));
 
 	event
 		.route
 		.peer_node()
 		.unwrap_or_else(|| panic!("{path}: a route learned from the peer looks local"))
-		.get()
 }
 
 fn hop(id: u64) -> NonZeroU64 {
 	NonZeroU64::new(id).unwrap()
 }
 
-/// A route reads the id the dialer assigned the session, never the hop the edge declares,
-/// and the same id on lite-06, whose AnnounceOk names the edge, as on lite-07 and on
-/// moq-transport with the Cluster extension.
+fn node(id: u64) -> NodeId {
+	NodeId::new(id).unwrap()
+}
+
+/// Versions whose peers declare their node in different places: lite-06 in its
+/// AnnounceOk, lite-07 in its SETUP, and moq-transport through the Cluster extension.
+const DECLARING: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"];
+
+/// A route reads the id the dialer pinned for the session, never the hop the edge
+/// declares, and the same id on every version.
 #[kio::test]
-async fn peer_node_is_the_assigned_id_on_every_version() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
+async fn peer_node_is_the_dialer_pinned_id_on_every_version() {
+	for version in DECLARING {
 		let version: Version = version.parse().unwrap();
 		let dialer = produce(hop(1));
 		let edge = produce(hop(2));
-		let _link = dial_as(version, &dialer, &edge, Some(hop(9))).await;
+		let pins = Pins {
+			dialer: Some(node(9)),
+			..Pins::default()
+		};
+		let link = dial_pinned(version, &dialer, &edge, pins).await;
+		assert_eq!(link.client.peer_node(), node(9), "{version:?}");
 
 		let _room = edge.route("room", moq_net::origin::RouteOptions::default()).unwrap();
-		assert_eq!(learned_hop(&dialer, "room").await, 9, "{version:?}");
+		assert_eq!(learned_node(&dialer, "room").await, node(9), "{version:?}");
+	}
+}
+
+/// The accepting side reads the id it pinned on the handshake, never the hop the dialing
+/// edge declares, and the same id on every version.
+#[kio::test]
+async fn peer_node_is_the_acceptor_pinned_id_on_every_version() {
+	for version in DECLARING {
+		let version: Version = version.parse().unwrap();
+		let edge = produce(hop(2));
+		let acceptor = produce(hop(1));
+		let pins = Pins {
+			edge: Some(node(9)),
+			..Pins::default()
+		};
+		// The edge dials and declares hop 2; the acceptor assigns it 9.
+		let link = dial_pinned(version, &edge, &acceptor, pins).await;
+		assert_eq!(link.server.peer_node(), node(9), "{version:?}");
+
+		let _room = edge.route("room", moq_net::origin::RouteOptions::default()).unwrap();
+		assert_eq!(learned_node(&acceptor, "room").await, node(9), "{version:?}");
+	}
+}
+
+/// Without a pin, a route reads the random id its session assigned, which the session
+/// reports too, so a caller matches the two directly.
+#[kio::test]
+async fn peer_node_matches_the_unpinned_session() {
+	for version in DECLARING {
+		let version: Version = version.parse().unwrap();
+		let dialer = produce(hop(1));
+		let edge = produce(hop(2));
+		let link = dial(version, &dialer, &edge).await;
+
+		let _from_edge = edge
+			.route("from-edge", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let _from_dialer = dialer
+			.route("from-dialer", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		assert_ne!(
+			link.client.peer_node(),
+			node(2),
+			"{version:?}: the declared hop leaked in"
+		);
+		assert_eq!(
+			learned_node(&dialer, "from-edge").await,
+			link.client.peer_node(),
+			"{version:?}"
+		);
+		assert_eq!(
+			learned_node(&edge, "from-dialer").await,
+			link.server.peer_node(),
+			"{version:?}"
+		);
 	}
 }
 
@@ -192,13 +266,12 @@ async fn split_horizon(version: &str, [publisher_hop, subscriber_hop]: [NonZeroU
 	let track = broadcast.broadcast().create_track("video", None).unwrap();
 	broadcast.announce().unwrap();
 
-	let publisher_hop = learned_hop(&dialer, "room").await;
-	assert_ne!(
-		publisher_hop, 0,
-		"an anonymous dial still needs a hop, or its routes echo"
-	);
+	// An anonymous dial still needs a node, or its routes echo; `learned_node` fails
+	// without one.
+	let publisher_node = learned_node(&dialer, "room").await;
+	assert_eq!(publisher_node, to_publisher.client.peer_node());
 
-	// The other edge learns the namespace, attributed to a different hop, so the
+	// The other edge learns the namespace, attributed to a different node, so the
 	// two dials are not one endpoint.
 	let mut subscriber_announced = subscriber.consume().routes();
 	let subscriber_saw = kio::clock::timeout(SETTLE, subscriber_announced.next())
@@ -214,13 +287,12 @@ async fn split_horizon(version: &str, [publisher_hop, subscriber_hop]: [NonZeroU
 		panic!("the other edge's first event was not the namespace: {subscriber_saw:?}");
 	};
 	assert_eq!(subscriber_saw.prefix.as_str(), "room");
-	let subscriber_hop = subscriber_saw
+	let subscriber_node = subscriber_saw
 		.route
 		.peer_node()
-		.expect("the forwarded route looks local")
-		.get();
-	assert_ne!(subscriber_hop, publisher_hop, "each dial gets its own hop");
-	assert_ne!(subscriber_hop, 0);
+		.expect("the forwarded route looks local");
+	assert_eq!(subscriber_node, to_subscriber.server.peer_node());
+	assert_ne!(subscriber_node, publisher_node, "each dial gets its own node");
 
 	kio::clock::sleep(SETTLE).await;
 
