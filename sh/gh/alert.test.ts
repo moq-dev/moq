@@ -70,3 +70,70 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+// A stub `gh` that answers the tag lookup and issue search, logging every call.
+const fileIssue = async (env: { ref: string; tags: string[]; open: { number: number; title: string }[] }) => {
+	const root = mkdtempSync(join(tmpdir(), "moq-alert-issue-"));
+	try {
+		const log = join(root, "calls");
+		writeFileSync(join(root, "tags.json"), JSON.stringify(env.tags.map((tag) => `refs/tags/${tag}`).join("\n")));
+		writeFileSync(join(root, "open.json"), JSON.stringify(env.open));
+		writeFileSync(
+			join(root, "gh"),
+			`#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+case "$1 $2" in
+	"api "*) jq -r . ${JSON.stringify(join(root, "tags.json"))} ;;
+	"issue list") cat ${JSON.stringify(join(root, "open.json"))} ;;
+esac
+`,
+			{ mode: 0o755 },
+		);
+		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", "issue"], {
+			env: {
+				...process.env,
+				PATH: `${root}:${process.env.PATH}`,
+				GH_TOKEN: "token",
+				GITHUB_REPOSITORY: "moq-dev/moq",
+				RUN_NAME: "Docker",
+				RUN_URL: "https://example.test/run",
+				RUN_CONCLUSION: "failure",
+				RUN_REF: env.ref,
+			},
+		});
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+		return (await Bun.file(log).text()).split("\n").filter(Boolean);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+};
+
+test("a failed run on a branch files no issue", async () => {
+	const calls = await fileIssue({ ref: "main", tags: ["main-v1"], open: [] });
+	expect(calls.filter((call) => call.startsWith("issue"))).toEqual([]);
+});
+
+test("the first failure on a tag opens an issue, matching the exact title", async () => {
+	const calls = await fileIssue({
+		ref: "moq-cli-v0.14.19",
+		tags: ["moq-cli-v0.14.19", "moq-cli-v0.14.190"],
+		open: [{ number: 7, title: "Publishing moq-cli-v0.14.190 failed" }],
+	});
+	const created = calls.filter((call) => call.startsWith("issue create"));
+	expect(created).toHaveLength(1);
+	expect(created[0]).toContain("--title Publishing moq-cli-v0.14.19 failed");
+	expect(calls.some((call) => call.startsWith("issue comment"))).toBe(false);
+});
+
+test("a further failure on the same tag comments on its open issue", async () => {
+	const calls = await fileIssue({
+		ref: "moq-cli-v0.14.19",
+		tags: ["moq-cli-v0.14.19"],
+		open: [{ number: 42, title: "Publishing moq-cli-v0.14.19 failed" }],
+	});
+	expect(calls.filter((call) => call.startsWith("issue comment"))).toEqual([
+		"issue comment 42 --repo moq-dev/moq --body - [Docker failure](https://example.test/run)",
+	]);
+	expect(calls.some((call) => call.startsWith("issue create"))).toBe(false);
+});

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Discord alerting for cron, release, and deployment failures.
+# Alerting for cron, release, and deployment failures.
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
+#   alert.sh issue            File a failed run on a release tag as a GitHub issue.
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
@@ -14,6 +15,10 @@
 #   RUN_REF           head_branch: a branch name, or a tag for tag-triggered runs.
 #   RUN_TITLE         display_title, usually the commit subject.
 #   RUN_ACTOR         Triggering actor login.
+#
+# Environment (issue): the RUN_* values above, plus
+#   GH_TOKEN            A token with issues: write.
+#   GITHUB_REPOSITORY   owner/repo.
 
 set -euo pipefail
 
@@ -57,6 +62,46 @@ discord() {
         -H "Content-Type: application/json" \
         -d "$payload" \
         "$DISCORD_WEBHOOK"
+}
+
+# A failed run on a release tag leaves that version missing from a channel, and
+# a Discord post alone let one sit for days. File it as one issue per tag, which
+# triage picks up; a further failure on the same tag comments on that issue.
+# Other refs get only the Discord post.
+issue() {
+    : "${GH_TOKEN:?GH_TOKEN is required}"
+    : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+    : "${RUN_REF:?RUN_REF is required}"
+
+    # head_branch names a branch or a tag, so ask which. matching-refs lists by
+    # prefix and answers an empty list, not an error, when nothing matches.
+    local refs
+    refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RUN_REF" --jq '.[].ref')
+    if ! grep -qFx "refs/tags/$RUN_REF" <<<"$refs"; then
+        echo "$RUN_REF is not a tag; no issue filed"
+        return 0
+    fi
+
+    local title="Publishing $RUN_REF failed"
+    local line="- [${RUN_NAME:-workflow} ${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
+    local found open
+    found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+        --search "\"$title\" in:title" --json number,title)
+    open=$(jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty' <<<"$found")
+
+    if [[ -n "$open" ]]; then
+        gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$line"
+        return 0
+    fi
+
+    local body
+    body=$(printf '%s\n' \
+        "A release workflow failed on \`$RUN_REF\`, so that version is missing from at least one channel." \
+        "" \
+        "$line" \
+        "" \
+        "Rerun the failed jobs if the cause was transient. Otherwise fix it on \`main\`, backport it to \`release\`, and ship the next release: a tag's code cannot change.")
+    gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
 }
 
 # Watch cron and publishing workflows. Ordinary CI stays on GitHub, avoiding
@@ -172,9 +217,10 @@ if (list.length) console.log(list.join("\n"));
 
 case "${1:-}" in
     discord) discord ;;
+    issue) issue ;;
     check-coverage) check_coverage ;;
     *)
-        echo "Usage: $0 {discord|check-coverage}" >&2
+        echo "Usage: $0 {discord|issue|check-coverage}" >&2
         exit 1
         ;;
 esac
