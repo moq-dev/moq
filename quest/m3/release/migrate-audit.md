@@ -74,7 +74,7 @@ The delta pass, once m2 has landed:
   moq-relay's; the wire sections go in
   [the upgrade guide](/doc/setup/upgrade.md), which describes wire and
   format limits. Delete `/migrate-0.22/` in the same PR.
-- Re-run the API-diff report on the cut PR and read the diff of the
+- Re-run the API-diff report (`just api-diff`) on the cut's head and read the diff of the
   hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `dart/moq`,
   `go/wrapper`, `swift`, `cpp/moq`, `cpp/obs`) and of each binary's flags,
   env vars, config keys, NixOS options, and GStreamer properties by hand, for
