@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
-import { Emitter } from "./emitter";
+import type { Decoder } from "./decoder.ts";
+import { Emitter } from "./emitter.ts";
 
 // Records the automation a GainNode is scheduled with, as [method, value, time].
 class FakeGainNode {

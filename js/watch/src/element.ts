@@ -10,14 +10,14 @@ import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Derived, Effect, Signal } from "@moq/signals";
-import type * as Audio from "./audio";
-import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast";
-import { formatDuration, parseDuration } from "./duration";
-import { checkName, Echo } from "./echo";
-import { Player } from "./player";
-import { type Delay, STRETCH, type Sync } from "./sync";
-import type * as Text from "./text";
-import type * as Video from "./video";
+import type * as Audio from "./audio/index.ts";
+import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
+import { formatDuration, parseDuration } from "./duration.ts";
+import { checkName, Echo } from "./echo.ts";
+import { Player } from "./player.ts";
+import { type Delay, STRETCH, type Sync } from "./sync.ts";
+import type * as Text from "./text/index.ts";
+import type * as Video from "./video/index.ts";
 
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
