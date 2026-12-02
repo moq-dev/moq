@@ -3518,32 +3518,22 @@ mod tests {
 	}
 
 	// A group the row's subscription reports dropped, as a peer's SUBSCRIBE_DROP does, is a
-	// missing row when the media is unavailable, but a drop that denies it stays a denial (403).
+	// missing row: the media is unavailable.
 	#[tokio::test]
-	async fn a_dropped_gap_is_a_missing_row_unless_it_denies() {
-		for (error, denied) in [
-			(moq_net::StreamError::Cancel, false),
-			(moq_net::StreamError::NotFound, false),
-			(moq_net::StreamError::Unauthorized, true),
-		] {
-			let broadcast = moq_net::broadcast::Info::new().produce();
-			let track = broadcast.create_track("video", None).expect("a new track");
-			track.requests().drop_groups(0..1, error.clone());
-			let source = GroupTrack {
-				broadcast: broadcast.consume(),
-				track: track.consume(),
-				timed: false,
-			};
-			let mut span = source.span(0, 0);
-			let got =
-				std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
-					.await;
-			match got {
-				Ok(Err(miss)) => assert!(!denied, "{error:?} is a missing row: {miss:?}"),
-				Err(err) => assert!(denied && err.is_denied(), "{error:?} fails the read: {err:?}"),
-				Ok(Ok(_)) => panic!("{error:?}: a dropped group was delivered"),
-			}
-		}
+	async fn a_dropped_gap_is_a_missing_row() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast.create_track("video", None).expect("a new track");
+		track.requests().drop_groups(0..1);
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: false,
+		};
+		let mut span = source.span(0, 0);
+		let got =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
 	}
 
 	#[test]

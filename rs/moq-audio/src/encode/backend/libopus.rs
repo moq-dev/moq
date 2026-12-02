@@ -1,9 +1,9 @@
-//! Opus through libopus 1.3.1, via [`kopus`].
+//! Opus through libopus 1.3.1, via [`kodecs_opus`].
 
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use kopus::{Application, Signal};
+use kodecs_opus::{Application, Signal};
 
 use super::Backend;
 use crate::encode::{Config, Encoded, Kind};
@@ -15,7 +15,7 @@ pub(super) const NAME: &str = "libopus";
 const MAX_PACKET_BYTES: usize = 4_000;
 
 pub(super) struct Libopus {
-	inner: kopus::Encoder,
+	inner: kodecs_opus::Encoder,
 	scratch: Vec<u8>,
 	/// Packets submitted but not yet received, which reuse their slots across calls.
 	ready: VecDeque<Encoded>,
@@ -41,7 +41,7 @@ impl Libopus {
 		let frame_size = opus::frame_size(sample_rate, config.frame_duration)?;
 		let (application, signal, dtx) = tuning(config.kind);
 
-		let inner = kopus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application)
+		let inner = kodecs_opus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application)
 			.map_err(|err| opus::error(err, "create"))?;
 		let mut backend = Self {
 			inner,

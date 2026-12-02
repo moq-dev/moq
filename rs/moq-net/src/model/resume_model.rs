@@ -491,11 +491,11 @@ impl Model {
 				}
 				let parts = copy.groups.get_mut(&group).map(Vec::as_mut_slice).unwrap_or_default();
 				for writer in parts.iter_mut().filter_map(|part| part.writer.take()) {
-					let _ = writer.abort(Error::Stream(GIVE_UP));
+					let _ = writer.handle().abort(Error::Stream(GIVE_UP));
 				}
 				// A fetched tail is not the live feed's: the feed reports the group dropped.
 				if !parts.iter().any(|part| part.from == 0) {
-					copy.track.drop_groups(group..group + 1, GIVE_UP);
+					copy.track.drop_groups(group..group + 1);
 				}
 				publisher.given_up.insert(group);
 			}
@@ -597,7 +597,7 @@ impl Model {
 		copy.serving.abort();
 		for part in copy.groups.into_values().flatten() {
 			if let Some(writer) = part.writer {
-				let _ = writer.abort(route_failure());
+				let _ = writer.handle().abort(route_failure());
 			}
 		}
 		let _ = copy.track.abort(route_failure());

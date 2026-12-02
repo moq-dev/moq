@@ -125,9 +125,10 @@ impl Live {
 			self.close()?;
 		}
 		let requests = &self.requests;
-		let drop = |err: moq_net::Error| -> Result<()> {
+		// The archive can't serve the group, though it may have had it.
+		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			requests.drop_groups(sequence..end, moq_net::StreamError::from(&err));
+			requests.drop_groups(sequence..end);
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -145,7 +146,7 @@ impl Live {
 				let feed = match first {
 					0 => Feed::Unopened,
 					_ => {
-						drop(moq_net::Error::Stream(moq_net::StreamError::NotFound))?;
+						drop()?;
 						Feed::Refused
 					}
 				};
@@ -168,7 +169,7 @@ impl Live {
 				// under the key the archive indexes it by.
 				Feed::Unopened if timestamp.value() != sequence => {
 					tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-					drop(moq_net::Error::TimestampMismatch)?;
+					drop()?;
 					open.feed = Feed::Refused;
 				}
 				Feed::Unopened => {
@@ -177,8 +178,9 @@ impl Live {
 				}
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
+					// Given up for now: a reader still owed it asks a fill, which refuses it.
 					if let Some(group) = open.feed.take() {
-						let _ = group.abort(moq_net::Error::TimestampMismatch);
+						group.abort();
 					}
 				}
 				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
@@ -197,10 +199,10 @@ impl Live {
 	/// End the feed with `err` when serving the archive failed, the open group included, so
 	/// readers see why rather than a dropped producer.
 	pub fn abort(self, err: moq_net::Error) {
-		if let Some(group) = self.open.and_then(|mut open| open.feed.take()) {
-			let _ = group.abort(err.clone());
-		}
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.open.and_then(|mut open| open.feed.take());
 		let _ = self.producer.abort(err);
+		drop(group);
 	}
 
 	/// End the feed as the archive recorded.
@@ -484,8 +486,11 @@ async fn serve_group<S: ObjectStore>(
 	// at its frame 0, and its timestamps never decrease.
 	let mut latest = None;
 	for (index, stored) in &stored {
+		// Refused before it is accepted: a group given up after would be asked again.
 		let Ok(timestamp) = timestamp(stored.timestamp, timescale, sequence) else {
-			break;
+			tracing::warn!(sequence, "archived group's timestamp is out of range, refusing it");
+			fill.refuse_groups(key..key + 1, moq_net::Error::ProtocolViolation);
+			return true;
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
@@ -511,7 +516,7 @@ async fn serve_group<S: ObjectStore>(
 			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
-			let _ = producer.abort(err);
+			producer.abort();
 			return true;
 		}
 	}

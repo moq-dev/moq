@@ -203,7 +203,7 @@ fn publish(
 				// What the relay neither delivered nor skipped below this group it lost.
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				if from < object.group {
-					requests.drop_groups(from..object.group, moq_net::StreamError::DeliveryTimeout);
+					requests.drop_groups(from..object.group);
 				}
 				group = Some((object.group, Lazy::creating(&track, &requests)));
 			}
@@ -249,7 +249,7 @@ fn publish(
 /// Finish `group`, or abort it as evicted if it is one of the `cut`.
 fn end(sequence: u64, group: Lazy, cut: &[u64]) {
 	match cut.contains(&sequence) {
-		true => group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap(),
+		true => group.abort(),
 		false => {
 			group.finish().unwrap();
 		}

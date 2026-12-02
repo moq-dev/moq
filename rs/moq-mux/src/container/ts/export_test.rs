@@ -1064,7 +1064,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 			false => {
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				let key = crate::start::key(&track, Timestamp::from_millis(stamps[0]).unwrap()).unwrap();
-				requests.drop_groups(from..key, moq_net::StreamError::DeliveryTimeout);
+				requests.drop_groups(from..key);
 				Lazy::creating(&track, &requests)
 			}
 		};
@@ -6570,7 +6570,7 @@ async fn a_start_group_cut_short_goes_out() {
 	}
 	let mut group = Lazy::new(&track);
 	wire.write(&mut group.writer(), &[picture(GOP)]).unwrap();
-	cut.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+	cut.abort();
 	for tick in 5..GOP {
 		rig.at(tick * VIDEO_US).await;
 		out.extend(poll_frames(&mut export));

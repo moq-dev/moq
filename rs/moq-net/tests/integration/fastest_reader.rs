@@ -242,9 +242,7 @@ async fn a_reset_reaches_a_paused_relay() {
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(reader.frame_count() < 30, "{version}: the relay never paused");
 
-		group
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		group.abort();
 		let end = kio::clock::timeout(TIMEOUT, reader.finished())
 			.await
 			.unwrap_or_else(|_| panic!("{version}: the reset never reached the paused relay"));

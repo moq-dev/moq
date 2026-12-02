@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import type { Effect } from "@moq/signals";
-import type { BufferedRanges } from "../..";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
+import type { BufferedRanges } from "../../index.ts";
 
 // In milliseconds, as the slider draws and steps them.
 const MIN_RANGE = 0;

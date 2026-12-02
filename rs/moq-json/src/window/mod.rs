@@ -658,14 +658,8 @@ mod test {
 
 	#[test]
 	fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
-		// Any failure is that group's gap: a loss this side raises, one a publisher's reset carries,
-		// or the publisher's own abort.
-		for err in [
-			moq_net::Error::Lagged,
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::Stream(moq_net::StreamError::Internal),
-			moq_net::Error::App(7),
-		] {
+		// Any failure is that group's gap: its publisher gave it up for now, or skipped it for good.
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -686,7 +680,10 @@ mod test {
 					value: rec(0)
 				}]
 			);
-			lost.abort(err).unwrap();
+			match skip {
+				true => lost.skip(),
+				false => lost.abort(),
+			}
 
 			let second = encoder.push(&rec(1)).unwrap();
 			let payload = second.payload.clone();

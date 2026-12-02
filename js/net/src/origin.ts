@@ -2851,9 +2851,7 @@ export class Consumer implements Reader {
 		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
-			// Draining is this node's selection state: readers, and the peers a relay forwards to, see
-			// the route as it is.
-			route: entry.route.draining === undefined ? entry.route : { ...entry.route, draining: undefined },
+			route: entry.route,
 			lost: entry.lost,
 		});
 		// Every prefix at or above the root presents as the empty path, where the claims covering the

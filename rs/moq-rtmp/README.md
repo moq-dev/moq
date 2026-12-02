@@ -10,8 +10,8 @@ origin, muxes it back to FLV, and streams the tags down to the player. It's the
 sibling of `moq-srt`, `moq-cli` HLS import/export, and `moq-webrtc`'s WHIP/WHEP. Both
 legacy RTMP (H.264 + AAC) and enhanced RTMP (E-RTMP: HEVC, AV1, VP9, Opus, AC-3)
 work in each direction, since the codec handling lives in the `moq-mux` FLV
-demuxer/muxer. Pure Rust: the protocol is provided by `rml_rtmp`, with no librtmp
-or ffmpeg dependency.
+demuxer/muxer. Pure Rust: the protocol is provided by
+[`kodecs-rtmp`](https://github.com/moq-dev/kodecs/tree/main/kodecs-rtmp), with no librtmp or ffmpeg dependency.
 
 ## Library
 

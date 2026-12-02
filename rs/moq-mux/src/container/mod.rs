@@ -45,6 +45,17 @@ pub use producer::{Finished, Guard, Producer};
 pub(crate) use source::{ExportSource, Resume};
 pub use writer::Writer;
 
+// Every use of a producer's catalog rendition goes through `&mut self`, so a `!Sync` rendition
+// would cost these their `Sync` for nothing.
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	assert_sync::<fmp4::Import>();
+	assert_sync::<mkv::Import>();
+	assert_sync::<flv::Import>();
+	assert_sync::<ts::Import>();
+};
+
 /// The media role that determines how a container represents frame durations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

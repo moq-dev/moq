@@ -6,9 +6,9 @@ import type * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path } from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Broadcast } from "./broadcast";
-import { checkName, Echo } from "./echo";
-import type { Received } from "./feedback";
+import { Broadcast } from "./broadcast.ts";
+import { checkName, Echo } from "./echo.ts";
+import type { Received } from "./feedback.ts";
 
 const flush = async (): Promise<void> => {
 	for (let i = 0; i < 5; i++) await yieldNow();

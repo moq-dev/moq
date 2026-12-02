@@ -49,6 +49,8 @@ moq-archive = { path = "../moq-archive" }
 # Compile the gateways for the tests, with or without the `server` feature.
 moq-hls = { path = ".", default-features = false, features = ["async"] }
 moq-json = { path = "../moq-json" }
+# Evicts a finished group in a test, as the cache pool's expiry does.
+moq-net = { path = "../moq-net", features = ["fuzz"] }
 moq-tokio = { path = "../moq-tokio" }
 mp4-atom = { workspace = true }
 object_store = { workspace = true }

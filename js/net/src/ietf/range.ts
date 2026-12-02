@@ -76,7 +76,8 @@ export class RangeFetch {
 	/** Abort only this stream's unfinished group and refuse what it still owes. Complete history stays cached. */
 	cancel(err: Error): void {
 		if (this.#finished) return;
-		this.#current?.producer?.abort(err);
+		const producer = this.#current?.producer;
+		if (producer) hooks.abortGroup(producer, err);
 		this.fill.refuseGroups(this.#next, this.last + 1n, err);
 		this.#finish(err);
 	}

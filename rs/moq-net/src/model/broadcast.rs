@@ -2954,7 +2954,7 @@ mod test {
 		drop(track);
 
 		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);
 		dynamic.assert_request();
@@ -2978,7 +2978,7 @@ mod test {
 		track.abandon();
 
 		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
 		assert!(kept.append_next().is_err(), "the clone can't extend it");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);

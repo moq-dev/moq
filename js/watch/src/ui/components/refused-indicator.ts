@@ -1,5 +1,5 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
 
 /** Shows why the relay refused the connection, or the origin the broadcast, in place of the offline notice. */
 export function refusedIndicator(parent: Effect, watch: MoqWatch): HTMLElement {

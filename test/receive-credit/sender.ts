@@ -92,7 +92,7 @@ try {
 	}
 } finally {
 	// The partial frame never completes, so its group can only end failed.
-	partial?.abort(new Error("sender closed"));
+	partial?.abort();
 	// End the live tracks, or the close waits out its deadline for them.
 	low.finish();
 	low.close();
