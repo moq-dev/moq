@@ -1309,6 +1309,29 @@ describe("group", () => {
 		for (const sync of [a.sync, fixed, b]) sync.close();
 	});
 
+	it("follows a lasting step in a member's path against its own target, not the group's delay", async () => {
+		const group = new Sync();
+		// A's path takes 0ms, B's 1.5s: A holds about 1.5s behind its reference to stay in step.
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(6500));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(1520));
+
+		// A's path takes 400ms more for good: two windows of its arrivals all trail its anchor by that.
+		for (let arrival = 5040; arrival <= 9500; arrival += 40) {
+			a.video.received(Duration.millis(arrival - 4400), at(arrival));
+		}
+		await flush();
+		// Its anchor follows, so its place on the group's timeline is where its frames really arrive.
+		expect(a.sync.out.reference.peek()).toBe(4400);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(1120));
+
+		for (const { sync } of [a, b, { sync: group }]) sync.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();

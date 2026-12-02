@@ -245,7 +245,9 @@ export class Clock {
 	}
 
 	// Move a track's anchor later once a whole window of its arrivals trailed it by more than half the
-	// delay, as after a lasting increase in path delay. Reports whether the anchor moved.
+	// need, as after a lasting increase in path delay. The need, not the delay: in step with a group,
+	// the delay also holds the gap to the slowest member, which would hide a step up to half of it.
+	// Reports whether the anchor moved.
 	follow(part: Part, at: number, ref: number): boolean {
 		const window = part.window;
 		if (!window) {
@@ -257,7 +259,7 @@ export class Clock {
 
 		// The arrival that closes a window counts in it and opens the next.
 		part.window = { start: at, least: ref };
-		if (part.anchor === undefined || window.least - part.anchor <= this.out.delay.peek().asMillis() / 2) {
+		if (part.anchor === undefined || window.least - part.anchor <= this.need.peek().asMillis() / 2) {
 			return false;
 		}
 		part.anchor = window.least;
