@@ -67,7 +67,9 @@ pub enum Config {
 /// One sample: where it lies in the file, and when it decodes and presents.
 ///
 /// Times count the track's [`timescale`](Track::timescale), after its edit list: the edit's
-/// start presents at zero, or later by the edit's leading empty time. The first sample is a
+/// start presents at zero, or later by the edit's leading empty time. An edit list other than
+/// leading empty edits and one media edit at rate 1, such as a splice or a rate change, plays the
+/// media whole from its first media edit's start, with a warning. The first sample is a
 /// keyframe at or after the edit's start, and the last is the last one in decode order that
 /// presents before the edit's end. The pictures decoding before it that present at or after the
 /// end are kept, since it may reference them, so a B-frame before the end still decodes. A sample
@@ -322,7 +324,8 @@ pub(super) struct Moov {
 }
 
 /// Decode a `moov` box, header included, whose sample tables may be larger than the metadata a
-/// stream sends. The box is dropped once filtered, so no more than two copies are held at once.
+/// stream sends. The box is filtered into one buffer and dropped, so no more than two copies are
+/// held at once.
 pub(super) fn decode_moov(data: Vec<u8>) -> Result<Moov> {
 	let filtered = without_metadata(&data)?;
 	drop(data);
@@ -417,51 +420,50 @@ pub(super) fn decode_moof(data: &[u8]) -> Result<mp4_atom::Moof> {
 fn without_metadata(data: &[u8]) -> Result<Vec<u8>> {
 	let mut input = data;
 	let header = mp4_atom::Header::decode(&mut input).map_err(Error::mp4)?;
-	let body = children(input, true)?;
-	let mut out = Vec::with_capacity(body.len() + 16);
-	mp4_atom::Header {
-		kind: header.kind,
-		size: Some(body.len()),
-	}
-	.encode(&mut out)
-	.map_err(Error::mp4)?;
-	out.extend_from_slice(&body);
+	// Every box keeps or shrinks its size, so the filtered box fits what `data` holds.
+	let mut out = Vec::with_capacity(data.len());
+	boxed(&mut out, header.kind, |out| children(input, true, out))?;
 	Ok(out)
 }
 
-/// The child boxes in `body` without their `udta` and `meta` boxes, descending into each `trak`
-/// and `traf` when `descend` is set.
+/// Append to `out` a box of `kind` whose body `body` appends, behind an 8-byte header.
+fn boxed(out: &mut Vec<u8>, kind: mp4_atom::FourCC, body: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+	let start = out.len();
+	out.extend_from_slice(&[0; 4]);
+	out.extend_from_slice(kind.as_ref());
+	body(out)?;
+	// A `moov` or `moof` is held whole, well below 4 GiB, before it is filtered.
+	let size = u32::try_from(out.len() - start).map_err(|_| Error::mp4(mp4_atom::Error::InvalidSize))?;
+	out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+	Ok(())
+}
+
+/// Append to `out` the child boxes in `body` without their `udta` and `meta` boxes, descending
+/// into each `trak` and `traf` when `descend` is set.
 ///
 /// A `trak` or `traf` sits directly in a `moov` or `moof`, so only that level descends, and the
 /// recursion is one level deep however the boxes nest.
-fn children(mut body: &[u8], descend: bool) -> Result<Vec<u8>> {
-	let mut kept = Vec::with_capacity(body.len());
+fn children(mut body: &[u8], descend: bool, out: &mut Vec<u8>) -> Result<()> {
 	while let Some(header) = mp4_atom::Header::decode_maybe(&mut body).map_err(Error::mp4)? {
 		let size = header.size.unwrap_or(body.len());
 		let (child, rest) = body
 			.split_at_checked(size)
 			.ok_or(Error::mp4(mp4_atom::Error::OutOfBounds))?;
 		body = rest;
-		let filtered;
-		let child = match header.kind {
-			mp4_atom::Udta::KIND | mp4_atom::Meta::KIND => continue,
+		match header.kind {
+			mp4_atom::Udta::KIND | mp4_atom::Meta::KIND => {}
 			mp4_atom::Trak::KIND | mp4_atom::Traf::KIND if descend => {
-				filtered = children(child, false)?;
-				filtered.as_slice()
+				boxed(out, header.kind, |out| children(child, false, out))?
 			}
-			_ => child,
-		};
-		mp4_atom::Header {
-			kind: header.kind,
-			size: Some(child.len()),
+			kind => boxed(out, kind, |out| {
+				out.extend_from_slice(child);
+				Ok(())
+			})?,
 		}
-		.encode(&mut kept)
-		.map_err(Error::mp4)?;
-		kept.extend_from_slice(child);
 	}
 	// Keep what is too short for a box, such as the padding mp4-atom tolerates.
-	kept.extend_from_slice(body);
-	Ok(kept)
+	out.extend_from_slice(body);
+	Ok(())
 }
 
 /// The samples a file may still declare, so a table of billions of samples is refused before it
@@ -515,6 +517,9 @@ pub(super) struct Declared {
 	/// Where the last sample listed ends on the decode timeline, which a fragment without a
 	/// `tfdt` continues from.
 	next_dts: i64,
+	/// When the latest listing of samples, its tables' or a fragment's, starts decoding, which a
+	/// fragment's `tfdt` must pass.
+	decode_base: Option<i64>,
 }
 
 /// A track a file declares that a [`Reader`] or [`Import`](super::Import) skips.
@@ -637,6 +642,7 @@ pub(super) fn declare(
 				.map_or(1, |trex| trex.default_sample_description_index),
 			audio,
 			next_dts: table.end,
+			decode_base: (table.len() > 0).then_some(0),
 			table,
 			samples: VecDeque::new(),
 		});
@@ -930,7 +936,8 @@ impl Table {
 
 impl Declared {
 	/// Append the samples of one track fragment whose data offsets count from `base`, and return
-	/// where its data ends. A fragment without a `tfdt` continues from the track's last sample.
+	/// where its data ends. A fragment without a `tfdt` continues from the track's last sample,
+	/// and one with a `tfdt` must start after the previous fragment, or the tables, did.
 	///
 	/// The fragment must name the track's one sample description, in its `tfhd` or its `trex`.
 	fn fragment(
@@ -948,6 +955,19 @@ impl Declared {
 			Some(tfdt) => i64::try_from(tfdt.base_media_decode_time).map_err(|_| Error::PtsOverflow)?,
 			None => self.next_dts,
 		};
+		// A stale `tfdt` lands two different samples on the same time, as the fMP4 import refuses.
+		if let Some(previous) = self.decode_base
+			&& traf.tfdt.is_some()
+			&& dts <= previous
+		{
+			return Err(Error::NonMonotonicDecodeTime {
+				track: self.id,
+				decode_time: moq_net::Timestamp::new(dts.unsigned_abs(), self.timescale)?,
+				previous: moq_net::Timestamp::new(previous.unsigned_abs(), self.timescale)?,
+			}
+			.into());
+		}
+		self.decode_base = Some(dts);
 		let end = runs(traf, base, self.defaults, |offset, sample, cts| {
 			let duration = sample.duration.unwrap_or(0);
 			self.samples.push_back(Raw {
@@ -1529,11 +1549,9 @@ pub(super) mod tests {
 		}
 	}
 
-	/// A fragment without a `tfdt` continues the track where the last one ended, and the samples
-	/// take the `trex` defaults. Audio samples all decode alone, though the defaults flag them
-	/// non-sync.
-	#[test]
-	fn fragments_without_tfdt_continue() {
+	/// A fragmented file's `moov`, whose `trex` defaults are non-sync samples of [`SIZE`] bytes
+	/// lasting 100 ticks.
+	fn fragmented_moov() -> Vec<u8> {
 		let mut init = moov(stbl(0), Vec::new());
 		init.mvex = Some(mp4_atom::Mvex {
 			trex: vec![mp4_atom::Trex {
@@ -1547,24 +1565,60 @@ pub(super) mod tests {
 		});
 		let mut data = Vec::new();
 		init.encode(&mut data).unwrap();
+		data
+	}
+
+	/// Append to `data` a [`moof`] of `count` samples and the `mdat` holding them, and return where
+	/// its samples start.
+	fn append_fragment(data: &mut Vec<u8>, count: u32, tfdt: Option<u64>) -> u64 {
+		let mut moof = moof(count, tfdt);
+		let mut encoded = Vec::new();
+		moof.encode(&mut encoded).unwrap();
+		// The samples follow the `moof` and the `mdat` header.
+		let start = data.len() as u64;
+		moof.traf[0].trun[0].data_offset = Some(encoded.len() as i32 + 8);
+		moof.encode(data).unwrap();
+		data.extend(mdat(count));
+		start + encoded.len() as u64 + 8
+	}
+
+	/// A fragment without a `tfdt` continues the track where the last one ended, and the samples
+	/// take the `trex` defaults. Audio samples all decode alone, though the defaults flag them
+	/// non-sync.
+	#[test]
+	fn fragments_without_tfdt_continue() {
+		let mut data = fragmented_moov();
 		for (count, tfdt) in [(3, Some(0)), (2, None)] {
-			let mut moof = moof(count, tfdt);
-			let mut encoded = Vec::new();
-			moof.encode(&mut encoded).unwrap();
-			// The samples follow the `moof` and the `mdat` header.
-			let start = data.len() as u64;
-			moof.traf[0].trun[0].data_offset = Some(encoded.len() as i32 + 8);
-			moof.encode(&mut data).unwrap();
-			data.extend(mdat(count));
+			let media = append_fragment(&mut data, count, tfdt);
 			let samples = index(data.clone()).unwrap().remove(0).samples;
-			assert_eq!(
-				samples.last().unwrap().offset,
-				start + encoded.len() as u64 + 8 + u64::from(SIZE * (count - 1))
-			);
+			assert_eq!(samples.last().unwrap().offset, media + u64::from(SIZE * (count - 1)));
 		}
 		let samples = index(data).unwrap().remove(0).samples;
 		assert_eq!(pts(&samples), [0, 100, 200, 300, 400]);
 		assert!(samples.iter().all(|sample| sample.keyframe));
+	}
+
+	/// A fragment whose `tfdt` doesn't pass the previous fragment's start on its track is refused,
+	/// whether that one stated its own or continued the one before.
+	#[test]
+	fn a_stale_tfdt_is_refused() {
+		for fragments in [
+			&[Some(0), Some(0)][..],
+			&[Some(0), None, Some(200)],
+			&[Some(500), Some(300)],
+		] {
+			let mut data = fragmented_moov();
+			for &tfdt in fragments {
+				append_fragment(&mut data, 2, tfdt);
+			}
+			assert!(
+				matches!(
+					index(data),
+					Err(crate::Error::Cmaf(Error::NonMonotonicDecodeTime { .. }))
+				),
+				"{fragments:?}"
+			);
+		}
 	}
 
 	/// Without base offsets, a track fragment's data follows the previous one's, a skipped
