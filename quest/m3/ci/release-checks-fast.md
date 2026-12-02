@@ -16,14 +16,14 @@ Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/ki
 
 Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: 6-hour signal-only batches, and one reusable `release-checks.yml` of about 20 minutes that `release`'s merge queue and the publishers run on every candidate (rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
 
-Agent: m3, in the ci epic, since a slow release check blocks no release. [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) stays in m0, since a Features run cancelled at its limit fails every candidate.
+Agent: m3, in the ci epic, since a slow release check blocks no release. Features finishes inside its job limit stayed in m0, since a Features run cancelled at its limit fails every candidate.
 
 Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) (`64ff4bb1d2`, 2026-11-30): 142 minutes of wall time and 2,545 job-minutes over 210 jobs; the other 11-30 scheduled runs took TS 49 (one job) and Video 1. Release-check members over 20 minutes, and what each does:
 
 | Suite | Runner today | Min | Plan |
 | ----- | ------------ | --- | ---- |
 | `platform / macOS` | `macos-latest` | 79 | stays hosted; shard its build and tests (`just rs macos`, `macos-test`), with `mbx` hits |
-| `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | [features-limit](/quest/m0/nightly/features-limit.md) splits it by phase; move the shards to self-hosted runners |
+| `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | split into five shards (`just rs features <shard>`); move the shards to self-hosted runners |
 | TS validation | `ubuntu-latest` | 49 | one job of sequential steps; one shard per step |
 | `platform / Windows` | `windows-2022` | 47 | the Windows PC; shard |
 | `Tests (test route-sweep)`, `(test route-race)` | `ubuntu-24.04-arm` | 30, 25 | shard by seed range |
@@ -49,7 +49,6 @@ Public API: none. Wire: none.
 ## Required
 
 - [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the workflow this speeds up
-- [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) - the phase split whose shards move here
 - [Drop x86_64 macOS from CI and release artifacts](/quest/m2/drop-x86-macos.md) - removes the Intel legs before the checks are measured
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - the tiers the left-out suites run in
 - [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - the dev shell the checks substitute
