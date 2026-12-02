@@ -22,7 +22,7 @@ default = []
 # methods and explicit-time model drivers stay available without it.
 async = ["dep:futures", "kio/async", "kio/runtime"]
 
-# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, and live-edge benches,
+# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
@@ -248,6 +248,11 @@ required-features = ["fuzz"]
 
 [[bench]]
 name = "edges"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "standby"
 harness = false
 required-features = ["fuzz"]
 

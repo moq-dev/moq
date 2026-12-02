@@ -19,6 +19,8 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub(crate) use front::StandbyBench;
 
 mod bytes;
 mod clock;

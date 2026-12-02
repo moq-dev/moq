@@ -90,8 +90,9 @@ struct Killed {
 
 /// `M1` is killed without a close partway through group [`KILLED`]. `O` notices at
 /// the idle timeout, and `E` notices `detect` after the kill and resumes on the cold `M2`,
-/// unless its standby on `M2` moved the track first.
-async fn silent_kill(budget: Duration, detect: Duration, standby: bool) -> Killed {
+/// unless its standby on `M2` moved the track first. `M2`'s route reaches `E` after the
+/// reader subscribes, or before when `early`.
+async fn silent_kill(budget: Duration, detect: Duration, standby: bool, early: bool) -> Killed {
 	let version: Version = "moq-lite-07-wip".parse().unwrap();
 	let (p, o, m1, m2, e) = (
 		relay(1, false),
@@ -107,6 +108,14 @@ async fn silent_kill(budget: Duration, detect: Duration, standby: bool) -> Kille
 	let o_m1 = link(version, &o, &m1).await;
 	let o_m2 = link(version, &o, &m2).await;
 	let m1_e = link(version, &m1, &e).await;
+	let early = match early {
+		true => {
+			let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
+			settle().await;
+			Some(m2_e)
+		}
+		false => None,
+	};
 
 	let consumer = e.consume();
 	let remote = consumer
@@ -122,7 +131,10 @@ async fn silent_kill(budget: Duration, detect: Duration, standby: bool) -> Kille
 		.with_max(budget)
 		.ordered(track::Order::Ascending);
 	let mut rx = read(remote.track("video").unwrap().subscribe(prefs).await.unwrap());
-	let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
+	let m2_e = match early {
+		Some(m2_e) => m2_e,
+		None => priced_link(version, &m2, &e, Some(1_000)).await,
+	};
 	settle().await;
 
 	let kill = KILLED * FRAMES + KILLED_AT;
@@ -193,7 +205,7 @@ async fn silent_kill_loses_what_detection_outlasts() {
 		(Duration::from_secs(2), Duration::from_millis(500), vec![]),
 	];
 	for (budget, detect, expected) in cases {
-		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, detect, false))
+		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, detect, false, false))
 			.await
 			.expect("timed out");
 		assert_eq!(killed.lost, expected, "budget {budget:?}, detection {detect:?}");
@@ -207,7 +219,7 @@ async fn a_clean_close_moves_at_once() {
 	for standby in [false, true] {
 		let killed = kio::clock::timeout(
 			TEST_TIMEOUT,
-			silent_kill(Duration::from_secs(2), Duration::ZERO, standby),
+			silent_kill(Duration::from_secs(2), Duration::ZERO, standby, false),
 		)
 		.await
 		.expect("timed out");
@@ -226,7 +238,7 @@ async fn a_clean_close_moves_at_once() {
 #[kio::test]
 async fn a_standby_recovers_a_silent_kill_within_its_budget() {
 	for budget in [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)] {
-		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, IDLE_TIMEOUT, true))
+		let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, IDLE_TIMEOUT, true, false))
 			.await
 			.expect("timed out");
 		assert_eq!(killed.lost, Vec::<u64>::new(), "budget {budget:?}");
@@ -240,6 +252,22 @@ async fn a_standby_recovers_a_silent_kill_within_its_budget() {
 			"budget {budget:?}: moved before the budget ran out"
 		);
 	}
+}
+
+/// A route the relay knew before the track's first reader is watched as well, though the
+/// table never changes after the front resolves.
+#[kio::test]
+async fn a_standby_watches_a_route_known_before_the_reader() {
+	let budget = Duration::from_secs(2);
+	let killed = kio::clock::timeout(TEST_TIMEOUT, silent_kill(budget, IDLE_TIMEOUT, true, true))
+		.await
+		.expect("timed out");
+	assert_eq!(killed.lost, Vec::<u64>::new());
+	assert!(
+		killed.gap <= budget + HANDOVER,
+		"the reader went {:?} without a frame",
+		killed.gap
+	);
 }
 
 /// How `M1` stops delivering payload to `E` while every session stays up.

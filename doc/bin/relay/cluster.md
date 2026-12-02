@@ -378,7 +378,9 @@ by default. Each read track then costs its standby's metadata subscription on a
 second route. A group the serving route gives up as stale while it keeps
 delivering newer groups on time is no reason to move, and a track quiet on both
 routes never moves. A track moves alone: the rest of the broadcast stays on the
-route it reads.
+route it reads. A track whose subscription the serving route never answers moves
+the same way. Only a route to a moq-lite-07 peer can be a standby: only that version
+carries the broadcast's identity, which says two routes serve the same stream.
 
 ## Authentication
 

@@ -4,8 +4,12 @@
 
 Rust's opt-in standby ([moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314))
 moves a stalled track to another route to the same Instance, and holds that
-route's source beside the front's serving one. Two parts of the original goal
-remain.
+route's source beside the front's serving one. A silent death and a payload
+stall now recover within the readers' budget plus one handover
+(`rs/moq-net/tests/integration/route_health.rs`). `Liveness::Stale` was
+evaluated and not wired in: it demotes a silent peer's routes at about 6 s, later
+than a 2 s budget, and never fires on a payload stall. Two parts of the original
+goal remain.
 
 Below `Front`, a shared per-Instance copy layer deduplicates upstream pulls when
 tracks or fronts pick different routes to the same Instance, so per-track

@@ -196,9 +196,11 @@ pub(super) enum Action {
 	/// Open (or replace) `track`'s standby: a metadata subscription on `source`'s copy,
 	/// compared with the copy the track reads, feeding back [`Event::Lagged`] once and
 	/// [`Event::Quiet`] after `patience` doublings of the readers' budget without progress.
+	/// With no `source`, its route still being asked, it only reports quiet, so a route that
+	/// never answers gives way to the next.
 	Watch {
 		track: track::Key,
-		source: u64,
+		source: Option<u64>,
 		patience: u32,
 	},
 	/// Close `track`'s standby.
@@ -238,6 +240,10 @@ struct Track {
 	/// Sources that refused this track, by id. A refusal is authoritative for
 	/// that source; a source that reattaches has a new id and is asked afresh.
 	refused: HashSet<u64>,
+	/// The alternate routes whose source refused or failed the track: none is watched or asked
+	/// for it again while it stands. By route, since standbys detach an alternate's source and
+	/// ask it afresh as they come and go.
+	shunned: BTreeSet<u64>,
 	/// The most recent refusal, reported when every source has refused, with the Retry
 	/// Interval an upstream refusal asked for.
 	refusal: Option<(Error, Option<Duration>)>,
@@ -263,14 +269,17 @@ struct Track {
 	/// How the track ended, once it did. It stays only until it goes unread for the linger.
 	ended: Option<Ended>,
 	/// The alternate route a standby moved the track to, whose source serves it instead of
-	/// the serving one.
+	/// the serving one. While the track asks or reads a source, the route of that source.
 	detour: Option<u64>,
 	/// The routes the track moved off: none serves it again while the route it moved to does.
 	demoted: BTreeSet<u64>,
 	/// How many times its standby moved on because neither route showed progress.
 	explore: u32,
-	/// The alternate route and source its standby watches, as last told to the driver.
-	watching: Option<(u64, u64)>,
+	/// The alternate route its standby watches, and that route's source once attached, as last
+	/// told to the driver.
+	watching: Option<(u64, Option<u64>)>,
+	/// The alternate routes it holds a use of ([`Front::uses`]), as of its last sync.
+	needs: Vec<u64>,
 }
 
 /// How a logical track ended.
@@ -327,6 +336,9 @@ pub(super) struct Front {
 	alternates: Vec<Candidate>,
 	/// The sources held on alternate routes, by route.
 	held_alternates: BTreeMap<u64, Alternate>,
+	/// How many tracks use each alternate route, for a standby, a detour, or a copy they ask or
+	/// read: an alternate is held exactly while one does.
+	uses: BTreeMap<u64, usize>,
 }
 
 impl Front {
@@ -352,6 +364,7 @@ impl Front {
 			standby: false,
 			alternates: Vec::new(),
 			held_alternates: BTreeMap::new(),
+			uses: BTreeMap::new(),
 		}
 	}
 
@@ -450,6 +463,8 @@ impl Front {
 			_ => None,
 		};
 		let before = touched.as_ref().and_then(|name| self.parked_at(name));
+		// A track's event changes only that track's standby; any other may change every one.
+		let scope = touched.clone();
 		match event {
 			Event::Selected {
 				best,
@@ -463,11 +478,12 @@ impl Front {
 			// afresh. Unread until a reader shows up, so a lookup whose reader left
 			// early is forgotten too.
 			Event::TrackAssigned { track, now } => {
-				self.tracks.insert(
+				let replaced = self.tracks.insert(
 					track,
 					Track {
 						state: TrackState::Parked { since: now },
 						refused: HashSet::new(),
+						shunned: BTreeSet::new(),
 						refusal: None,
 						lost: None,
 						closed: None,
@@ -479,8 +495,12 @@ impl Front {
 						demoted: BTreeSet::new(),
 						explore: 0,
 						watching: None,
+						needs: Vec::new(),
 					},
 				);
+				if let Some(replaced) = replaced {
+					self.release(replaced.needs, &mut actions);
+				}
 			}
 			Event::TrackInfo {
 				track,
@@ -501,7 +521,9 @@ impl Front {
 			Event::Deadline { now } => self.deadline(now, &mut actions),
 			// Its metadata goes too, so a peer naming endless tracks grows nothing.
 			Event::Forgotten { track } => {
-				self.tracks.remove(&track);
+				if let Some(forgotten) = self.tracks.remove(&track) {
+					self.release(forgotten.needs, &mut actions);
+				}
 				self.info.remove(&track);
 			}
 			Event::Held => {
@@ -515,13 +537,15 @@ impl Front {
 			Event::Alternates { routes } => self.set_alternates(routes, &mut actions),
 			Event::AlternateResolved { route, result } => self.alternate_resolved(route, result, &mut actions),
 			Event::Lagged { track } => self.lagged(track, &mut actions),
-			Event::Quiet { track } => {
-				// The next alternate takes the standby, if there is another; the sync below
-				// moves it. The driver's standby doubles its own patience either way.
-				if let Some(track) = self.tracks.get_mut(&track)
-					&& track.watching.is_some()
+			Event::Quiet { track: name } => {
+				// The next alternate takes the standby, with doubled patience: the sync below
+				// opens a fresh one, on the same route if it is the only one, which resubscribes
+				// a feed that ended.
+				if let Some(track) = self.tracks.get_mut(&name)
+					&& track.watching.take().is_some()
 				{
 					track.explore = track.explore.saturating_add(1);
+					actions.push(Action::Unwatch { track: name });
 				}
 			}
 		}
@@ -537,7 +561,11 @@ impl Front {
 			}
 		}
 		if self.standby && !self.ended {
-			self.sync_standbys(&mut actions);
+			self.sync_standbys(scope.as_ref(), &mut actions);
+		}
+		#[cfg(test)]
+		if !self.ended {
+			self.assert_standbys();
 		}
 		if !self.ended {
 			let at = self.next_deadline();
@@ -672,11 +700,11 @@ impl Front {
 				None if track.wanted && track.state == TrackState::Idle => {
 					// A kept detour asks its alternate, unless that refused the track.
 					let alternate = (track.detour)
+						.filter(|route| !track.shunned.contains(route))
 						.and_then(|route| match self.held_alternates.get(&route) {
 							Some(Alternate::Attached { source }) => Some(*source),
 							_ => None,
-						})
-						.filter(|alternate| !track.refused.contains(alternate));
+						});
 					if alternate.is_none() && track.detour.take().is_some() {
 						track.demoted.clear();
 					}
@@ -966,6 +994,10 @@ impl Front {
 		let strands = self.strands();
 		let claim_lost = self.claim_lost();
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
+		// A draining copy read again is read from its own route.
+		let back = (self.tracks.get(&name))
+			.and_then(|track| track.draining)
+			.and_then(|draining| self.alternate_route(draining));
 		let track = self.tracks.get_mut(&name).expect("refusing a known track");
 		track.state = TrackState::Idle;
 		// A closing source's answer is not a verdict: it is on its way out and its
@@ -984,6 +1016,7 @@ impl Front {
 		if refusal.0.unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
 			if let Some(draining) = track.draining {
 				track.state = TrackState::Spliced { source: draining };
+				track.detour = back;
 			} else if !serving {
 				self.redispatch(name, actions);
 				return;
@@ -1004,6 +1037,7 @@ impl Front {
 		// refusal stands once it runs out.
 		if let Some(draining) = track.draining {
 			track.state = TrackState::Spliced { source: draining };
+			track.detour = back;
 			return;
 		}
 		self.fail_over(name, actions);
@@ -1038,12 +1072,14 @@ impl Front {
 		};
 		// A detour reads its alternate's source. One whose alternate is gone, or refused the
 		// track, returns to the serving source, which judges the track.
-		let detour = self.tracks.get(&name).expect("dispatching a known track").detour;
-		let alternate = detour.and_then(|route| self.alternate_source(route));
+		let track = self.tracks.get(&name).expect("dispatching a known track");
+		let alternate = (track.detour)
+			.filter(|route| !track.shunned.contains(route))
+			.and_then(|route| self.alternate_source(route));
 		let track = self.tracks.get_mut(&name).expect("dispatching a known track");
 		let source = match alternate {
-			Some(source) if !track.refused.contains(&source) => source,
-			_ => {
+			Some(source) => source,
+			None => {
 				if track.detour.take().is_some() {
 					track.demoted.clear();
 				}
@@ -1194,21 +1230,49 @@ impl Front {
 		let reading = track.detour.unwrap_or(serving);
 		let (fresh, demoted): (Vec<u64>, Vec<u64>) = std::iter::once(serving)
 			.chain((self.alternates.iter().map(|candidate| candidate.route)).filter(|route| *route != serving))
-			.filter(|route| *route != reading)
-			.filter(|route| match self.held_alternates.get(route) {
-				Some(Alternate::Spent) => false,
-				Some(Alternate::Attached { source }) => !track.refused.contains(source),
-				Some(Alternate::Asking) | None => true,
-			})
+			.filter(|route| *route != reading && !track.shunned.contains(route))
+			.filter(|route| self.held_alternates.get(route) != Some(&Alternate::Spent))
 			.partition(|route| !track.demoted.contains(route));
 		let candidates: Vec<u64> = fresh.into_iter().chain(demoted).collect();
 		let index = usize::try_from(track.explore).unwrap_or(usize::MAX) % candidates.len().max(1);
 		candidates.get(index).copied()
 	}
 
+	/// What `track`'s standby watches: its route, and that route's source once attached, while
+	/// the track reads or asks the source it should. One asking compares what the route it
+	/// asks has not answered with what the standby's route already reports.
+	fn watch_for(&self, name: &track::Key, track: &Track) -> Option<(u64, Option<u64>)> {
+		let route = self.standby_route(name, track)?;
+		let reading = self.track_source(track)?;
+		match track.state {
+			TrackState::Spliced { source } | TrackState::Querying { source } if source == reading => {
+				Some((route, self.alternate_source(route)))
+			}
+			_ => None,
+		}
+	}
+
+	/// The alternate routes `track` uses: the one it moved to, until it ends, even unread, so a
+	/// returning reader asks it again; those of the copies it asks, reads, or drains; and its
+	/// standby's.
+	fn track_needs(&self, name: &track::Key, track: &Track) -> Vec<u64> {
+		let asked = match track.state {
+			TrackState::Querying { source } | TrackState::Spliced { source } => Some(source),
+			TrackState::Idle | TrackState::Parked { .. } => None,
+		};
+		let mut needs: Vec<u64> = (track.detour.filter(|_| track.ended.is_none()))
+			.into_iter()
+			.chain((asked.into_iter().chain(track.draining)).filter_map(|source| self.alternate_route(source)))
+			.chain(self.standby_route(name, track))
+			.collect();
+		needs.sort_unstable();
+		needs.dedup();
+		needs
+	}
+
 	/// Take the routes of the identity other than the best. An alternate gone from them is let
 	/// go, its detours returning to the serving source, and a route no longer standing is no
-	/// longer demoted.
+	/// longer demoted nor shunned.
 	fn set_alternates(&mut self, routes: Vec<Candidate>, actions: &mut Vec<Action>) {
 		self.alternates = routes;
 		let standing: BTreeSet<u64> = (self.alternates.iter().map(|candidate| candidate.route))
@@ -1224,6 +1288,7 @@ impl Front {
 		}
 		for track in self.tracks.values_mut() {
 			track.demoted.retain(|route| standing.contains(route));
+			track.shunned.retain(|route| standing.contains(route));
 		}
 	}
 
@@ -1243,38 +1308,49 @@ impl Front {
 		self.held_alternates.insert(route, held);
 	}
 
-	/// `name`'s copy lags its standby: move the track alone to the alternate the standby
-	/// watches, from its first missing frame, the way a better route takes over. The copy it
-	/// reads keeps serving until the alternate's answers, and its route serves the track again
-	/// only once the alternate stops.
+	/// `name`'s copy lags its standby, or the source it asks has not answered what the standby
+	/// reports: move the track alone to the alternate the standby watches, from its first
+	/// missing frame, the way a better route takes over. The copy it reads keeps serving until
+	/// the alternate's answers, and its route serves the track again only once the alternate
+	/// stops.
 	fn lagged(&mut self, name: track::Key, actions: &mut Vec<Action>) {
 		let Some(track) = self.tracks.get(&name) else {
 			return;
 		};
-		let reading = self.track_source(track).zip(track.detour.or(self.serving_route()));
+		let active = self.track_source(track);
+		let from = track.detour.or(self.serving_route());
+		let track = self.tracks.get_mut(&name).expect("looked up above");
 		// The driver's standby fires once: whatever happens here, the next sync opens a fresh
 		// one where one still belongs.
-		let watching = track.watching;
-		let track = self.tracks.get_mut(&name).expect("looked up above");
-		track.watching = None;
-		let Some(((route, source), (active, from))) = watching.zip(reading) else {
+		let Some((route, watched)) = track.watching.take() else {
 			return;
+		};
+		actions.push(Action::Unwatch { track: name.clone() });
+		let (Some(source), Some(active), Some(from)) = (watched, active, from) else {
+			return;
+		};
+		let reading = match track.state {
+			TrackState::Spliced { source } | TrackState::Querying { source } => source == active,
+			TrackState::Idle | TrackState::Parked { .. } => false,
 		};
 		if !track.wanted
 			|| track.ended.is_some()
-			|| track.state != (TrackState::Spliced { source: active })
+			|| !reading
 			|| self.held_alternates.get(&route) != Some(&Alternate::Attached { source })
 		{
 			return;
+		}
+		// A copy it reads keeps serving until the alternate's answers; one it only asks for is
+		// abandoned, keeping whatever copy already drains.
+		if let TrackState::Spliced { source: spliced } = track.state {
+			track.draining = Some(spliced);
 		}
 		// A route it moves back to, on the same evidence, is demoted no longer.
 		track.demoted.remove(&route);
 		track.demoted.insert(from);
 		track.detour = Some(route);
-		track.draining = Some(active);
 		track.explore = 0;
 		track.state = TrackState::Querying { source };
-		actions.push(Action::Unwatch { track: name.clone() });
 		actions.push(Action::Query { track: name, source });
 	}
 
@@ -1310,8 +1386,9 @@ impl Front {
 	}
 
 	/// The alternate copy a detoured track reads ended. A completed copy finishes the track,
-	/// as any copy of the identity does, and a transient loss asks the alternate again. Any
-	/// other end is no verdict on the track: it returns to the serving source, which judges it.
+	/// and a content verdict aborts it, as from any copy of the identity; a transient loss asks
+	/// the alternate again. Any other end judges the route, not the track: it returns to the
+	/// serving source, which judges it.
 	fn alternate_ended(
 		&mut self,
 		name: track::Key,
@@ -1322,6 +1399,7 @@ impl Front {
 		actions: &mut Vec<Action>,
 	) {
 		let serving = self.serving();
+		let route = self.alternate_route(source);
 		let track = self.tracks.get_mut(&name).expect("an alternate copy of a known track");
 		track.state = TrackState::Idle;
 		match result {
@@ -1339,8 +1417,16 @@ impl Front {
 				track.lost = Some(err);
 				self.redispatch(name, actions);
 			}
+			Err(err) if delivered && !err.transient() && !err.unroutable() => {
+				track.ended = Some(Ended::Aborted);
+				actions.push(Action::Abort {
+					track: name,
+					err,
+					retry: None,
+				});
+			}
 			Err(_) => {
-				track.refused.insert(source);
+				track.shunned.extend(route);
 				track.detour = None;
 				track.demoted.clear();
 				self.redispatch(name, actions);
@@ -1349,18 +1435,24 @@ impl Front {
 	}
 
 	/// A move to `source`, an alternate's, failed before its copy served: the copy the track
-	/// left keeps serving, its route is no longer demoted, and `source` is not asked again.
+	/// left keeps serving, its route is no longer demoted, and the route of `source` is not
+	/// asked again.
 	fn revert(&mut self, name: track::Key, source: u64, actions: &mut Vec<Action>) {
+		let route = self.alternate_route(source);
 		let track = self.tracks.get(&name).expect("reverting a known track");
 		let back = track.draining.map(|draining| self.alternate_route(draining));
-		let serving_route = self.serving_route();
+		let serving = self.serving;
 		let track = self.tracks.get_mut(&name).expect("reverting a known track");
-		track.refused.insert(source);
+		track.shunned.extend(route);
 		match (track.draining, back) {
 			(Some(draining), Some(back)) => {
 				track.state = TrackState::Spliced { source: draining };
 				track.detour = back;
-				if let Some(route) = back.or(serving_route) {
+				// Read again as the copy of its route; a detached one still runs out.
+				if back.is_some() || serving.is_some_and(|(serving, _)| serving == draining) {
+					track.draining = None;
+				}
+				if let Some(route) = back.or(serving.map(|(_, candidate)| candidate.route)) {
 					track.demoted.remove(&route);
 				}
 			}
@@ -1374,8 +1466,9 @@ impl Front {
 	}
 
 	/// Let go of the alternate `route`: its source closed (`spent`, so it is not asked again
-	/// while it stays an alternate) or nothing needs it. Tracks it served return to the serving
-	/// source, the route they moved to having stopped, and standbys on it close.
+	/// while it stays an alternate) or nothing uses it. Tracks it served return to the copy they
+	/// left or the serving source, the route they moved to having stopped, and standbys on it
+	/// close.
 	fn drop_alternate(&mut self, route: u64, spent: bool, actions: &mut Vec<Action>) {
 		let held = match spent {
 			true => self.held_alternates.insert(route, Alternate::Spent),
@@ -1386,9 +1479,17 @@ impl Front {
 		};
 		// A move still asking it is dropped below, so nothing waits on its queries.
 		actions.push(Action::Detach { source, drain: false });
+		// The routes of the alternate copies a track may return to.
+		let routes: BTreeMap<u64, u64> = (self.held_alternates.iter())
+			.filter_map(|(route, held)| match held {
+				Alternate::Attached { source } => Some((*source, *route)),
+				Alternate::Asking | Alternate::Spent => None,
+			})
+			.collect();
+		let serving = self.serving();
 		let mut idle = Vec::new();
 		for (name, track) in &mut self.tracks {
-			if track.watching.is_some_and(|(_, watched)| watched == source) {
+			if track.watching.is_some_and(|(_, watched)| watched == Some(source)) {
 				track.watching = None;
 				actions.push(Action::Unwatch { track: name.clone() });
 			}
@@ -1403,10 +1504,16 @@ impl Front {
 					track.state = TrackState::Idle;
 					idle.push(name.clone());
 				}
-				// A move in flight: the copy it left still serves, and the serving source is
-				// asked again once that is all there is.
+				// A move in flight: the copy it left still serves, from its own route, and the
+				// serving source is asked again once that is all there is.
 				TrackState::Querying { source: asked } if asked == source => match track.draining {
-					Some(draining) => track.state = TrackState::Spliced { source: draining },
+					Some(draining) => {
+						track.state = TrackState::Spliced { source: draining };
+						track.detour = routes.get(&draining).copied();
+						if track.detour.is_some() || serving == Some(draining) {
+							track.draining = None;
+						}
+					}
 					None => {
 						track.state = TrackState::Idle;
 						idle.push(name.clone());
@@ -1420,53 +1527,94 @@ impl Front {
 		}
 	}
 
-	/// Bring standbys and alternates in line with the tracks: each read payload track watches
-	/// its standby's alternate while it reads the copy it should, and the front holds a source
-	/// on exactly the alternate routes a standby or a detour uses.
-	fn sync_standbys(&mut self, actions: &mut Vec<Action>) {
-		let mut needed = BTreeSet::new();
-		let mut changed = Vec::new();
-		for (name, track) in &self.tracks {
-			if track.wanted
-				&& track.ended.is_none()
-				&& let Some(route) = track.detour
-			{
-				needed.insert(route);
-			}
-			let standby = self.standby_route(name, track);
-			needed.extend(standby);
-			let reading = self.track_source(track);
-			let want = (standby.and_then(|route| Some((route, self.alternate_source(route)?))))
-				.filter(|_| reading.is_some_and(|source| track.state == TrackState::Spliced { source }));
+	/// Bring standbys and alternates in line with the tracks in scope, `only` one or all: each
+	/// read payload track watches its standby's alternate while it reads or asks the source it
+	/// should, and the front holds a source on exactly the alternate routes a track uses. Every
+	/// use is counted before any is let go, so a route moving between tracks stays held.
+	fn sync_standbys(&mut self, only: Option<&track::Key>, actions: &mut Vec<Action>) {
+		let names: Vec<track::Key> = match only {
+			Some(name) => vec![name.clone()],
+			None => self.tracks.keys().cloned().collect(),
+		};
+		let mut released = Vec::new();
+		for name in names {
+			let Some(track) = self.tracks.get(&name) else {
+				continue;
+			};
+			let needs = self.track_needs(&name, track);
+			let want = self.watch_for(&name, track);
+			let track = self.tracks.get_mut(&name).expect("looked up above");
 			if track.watching != want {
-				changed.push((name.clone(), want));
+				track.watching = want;
+				actions.push(match want {
+					Some((_, source)) => Action::Watch {
+						track: name,
+						source,
+						patience: track.explore,
+					},
+					None => Action::Unwatch { track: name },
+				});
+			}
+			for route in &needs {
+				*self.uses.entry(*route).or_default() += 1;
+				if !self.held_alternates.contains_key(route) {
+					self.held_alternates.insert(*route, Alternate::Asking);
+					actions.push(Action::RequestAlternate { route: *route });
+				}
+			}
+			released.extend(std::mem::replace(&mut track.needs, needs));
+		}
+		self.release(released, actions);
+	}
+
+	/// Let go of a use of each of `routes`, dropping an alternate no track uses any more.
+	fn release(&mut self, routes: Vec<u64>, actions: &mut Vec<Action>) {
+		for route in routes {
+			let Some(uses) = self.uses.get_mut(&route) else {
+				debug_assert!(false, "released route {route} was never used");
+				continue;
+			};
+			*uses -= 1;
+			if *uses > 0 {
+				continue;
+			}
+			self.uses.remove(&route);
+			if self
+				.held_alternates
+				.get(&route)
+				.is_some_and(|held| *held != Alternate::Spent)
+			{
+				self.drop_alternate(route, false, actions);
 			}
 		}
-		for (name, want) in changed {
-			let track = self.tracks.get_mut(&name).expect("listed above");
-			track.watching = want;
-			actions.push(match want {
-				Some((_, source)) => Action::Watch {
-					track: name,
-					source,
-					patience: track.explore,
-				},
-				None => Action::Unwatch { track: name },
-			});
-		}
-		for route in &needed {
-			if !self.held_alternates.contains_key(route) {
-				self.held_alternates.insert(*route, Alternate::Asking);
-				actions.push(Action::RequestAlternate { route: *route });
+	}
+
+	/// Each track's counted uses are what it uses now, each used route is held, and a track
+	/// asking or reading a source does so on that source's route.
+	#[cfg(test)]
+	fn assert_standbys(&self) {
+		let mut uses = BTreeMap::new();
+		for (name, track) in &self.tracks {
+			assert_eq!(track.needs, self.track_needs(name, track), "{name:?} uses stale routes");
+			for route in &track.needs {
+				*uses.entry(*route).or_insert(0) += 1;
+				assert!(
+					matches!(
+						self.held_alternates.get(route),
+						Some(Alternate::Asking | Alternate::Attached { .. })
+					),
+					"{name:?} uses route {route}, which is not held",
+				);
+			}
+			if let TrackState::Querying { source } | TrackState::Spliced { source } = track.state {
+				if let Some(route) = self.alternate_route(source) {
+					assert_eq!(track.detour, Some(route), "{name:?} reads route {route} off its detour");
+				} else if self.serving() == Some(source) {
+					assert_eq!(track.detour, None, "{name:?} reads the serving source on a detour");
+				}
 			}
 		}
-		let unneeded: Vec<u64> = (self.held_alternates.iter())
-			.filter(|(route, held)| !needed.contains(*route) && **held != Alternate::Spent)
-			.map(|(route, _)| *route)
-			.collect();
-		for route in unneeded {
-			self.drop_alternate(route, false, actions);
-		}
+		assert_eq!(uses, self.uses, "counted uses differ from the tracks'");
 	}
 
 	fn wanted(&mut self, name: track::Key, actions: &mut Vec<Action>) {
@@ -1551,6 +1699,82 @@ impl Front {
 		// track still waiting on its info can be spliced to the copy it asked.
 		self.serving = None;
 		actions.push(Action::End { err });
+	}
+}
+
+/// A front with standbys on, for the standby bench: it serves route 1 with every alternate
+/// attached, and each of its read tracks watches one.
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub(crate) struct StandbyBench {
+	front: Front,
+	next: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+impl StandbyBench {
+	/// `tracks` read tracks, spliced and watching, on a front with `alternates` alternates.
+	pub(crate) fn new(tracks: usize, alternates: usize) -> Self {
+		let route = |route| Candidate {
+			route,
+			local: false,
+			carried: true,
+			claim: false,
+		};
+		let mut front = Front::new(Duration::from_secs(30)).with_standby(true);
+		front.step(Event::Selected {
+			best: Some(route(1)),
+			serving_closing: false,
+			superseded: false,
+		});
+		front.step(Event::Resolved {
+			route: 1,
+			result: Ok(1),
+		});
+		let alternates: Vec<u64> = (2..).take(alternates).collect();
+		front.step(Event::Alternates {
+			routes: alternates.iter().copied().map(route).collect(),
+		});
+		for alternate in alternates {
+			front.step(Event::AlternateResolved {
+				route: alternate,
+				result: Ok(alternate),
+			});
+		}
+		let mut bench = Self { front, next: 0 };
+		for _ in 0..tracks {
+			bench.open();
+		}
+		bench
+	}
+
+	/// Assign, read, and splice one more track, returning its name.
+	fn open(&mut self) -> track::Key {
+		let name = track::Key::from(format!("track{}", self.next).as_str());
+		self.next += 1;
+		self.front.step(Event::TrackAssigned {
+			track: name.clone(),
+			now: Instant::ZERO,
+		});
+		self.front.step(Event::Wanted { track: name.clone() });
+		self.front.step(Event::TrackInfo {
+			track: name.clone(),
+			source: 1,
+			closing: false,
+			result: Ok(track::Info::timed()),
+			retry: None,
+		});
+		name
+	}
+
+	/// A reader arriving on a new track, which is spliced and watched, then leaving it to be
+	/// forgotten: the events one track's reader costs a front of this size.
+	pub(crate) fn churn(&mut self) {
+		let name = self.open();
+		self.front.step(Event::Unwanted {
+			track: name.clone(),
+			now: Instant::ZERO,
+		});
+		self.front.step(Event::Forgotten { track: name });
 	}
 }
 
@@ -1679,12 +1903,24 @@ mod tests {
 	/// A front with standbys on, serving `video` from source 100 on route 1 and watching it
 	/// from source 200 on the alternate route 2.
 	fn standing_by() -> Front {
-		let mut front = serve_on(Front::new(LINGER).with_standby(true), remote(1), 100);
+		stand_by(serve_on(Front::new(LINGER).with_standby(true), remote(1), 100))
+	}
+
+	/// `front`, its `video` watching source 200 on the alternate route 2, which a standby
+	/// watches while it is still asked.
+	fn stand_by(mut front: Front) -> Front {
 		assert_actions(
 			front.step(Event::Alternates {
 				routes: vec![remote(2)],
 			}),
-			&[Action::RequestAlternate { route: 2 }],
+			&[
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
+				Action::RequestAlternate { route: 2 },
+			],
 		);
 		assert_actions(
 			front.step(Event::AlternateResolved {
@@ -1693,7 +1929,7 @@ mod tests {
 			}),
 			&[Action::Watch {
 				track: name("video"),
-				source: 200,
+				source: Some(200),
 				patience: 0,
 			}],
 		);
@@ -1711,6 +1947,11 @@ mod tests {
 				Action::Query {
 					track: name("video"),
 					source: 200,
+				},
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
 				},
 				Action::RequestAlternate { route: 1 },
 			],
@@ -1755,7 +1996,7 @@ mod tests {
 			}),
 			&[Action::Watch {
 				track: name("video"),
-				source: 101,
+				source: Some(101),
 				patience: 0,
 			}],
 		);
@@ -1771,7 +2012,11 @@ mod tests {
 				routes: vec![remote(2), remote(3)],
 			}),
 			&[
-				Action::Unwatch { track: name("video") },
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
 				Action::RequestAlternate { route: 3 },
 				Action::Detach {
 					source: 101,
@@ -1795,12 +2040,29 @@ mod tests {
 				result: Err(Error::Unsupported),
 				retry: None,
 			}),
-			&[Action::Detach {
-				source: 200,
-				drain: false,
-			}],
+			&[
+				Action::Unwatch { track: name("video") },
+				Action::Detach {
+					source: 200,
+					drain: false,
+				},
+			],
 		);
 		assert_eq!(front.tracks[&name("video")].state, TrackState::Spliced { source: 100 });
+		// Its route stays refused when the table moves, though its source was let go.
+		assert_actions(
+			front.step(Event::Alternates {
+				routes: vec![remote(2), remote(3)],
+			}),
+			&[
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
+				Action::RequestAlternate { route: 3 },
+			],
+		);
 	}
 
 	/// The alternate a track moved to closing returns it to the serving source.
@@ -1818,6 +2080,7 @@ mod tests {
 					track: name("video"),
 					source: 100,
 				},
+				Action::Unwatch { track: name("video") },
 			],
 		);
 	}
@@ -1836,6 +2099,11 @@ mod tests {
 			front.step(Event::Quiet { track: name("video") }),
 			&[
 				Action::Unwatch { track: name("video") },
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 1,
+				},
 				Action::RequestAlternate { route: 3 },
 				Action::Detach {
 					source: 200,
@@ -1850,10 +2118,221 @@ mod tests {
 			}),
 			&[Action::Watch {
 				track: name("video"),
-				source: 300,
+				source: Some(300),
 				patience: 1,
 			}],
 		);
+		// Quiet again, with no other alternate standing: a fresh standby on the same route.
+		assert_actions(
+			front.step(Event::Alternates {
+				routes: vec![remote(3)],
+			}),
+			&[],
+		);
+		assert_actions(
+			front.step(Event::Quiet { track: name("video") }),
+			&[
+				Action::Unwatch { track: name("video") },
+				Action::Watch {
+					track: name("video"),
+					source: Some(300),
+					patience: 2,
+				},
+			],
+		);
+	}
+
+	/// A moved track keeps its alternate while nobody reads it, so a returning reader asks the
+	/// route it moved to rather than the one that stalled.
+	#[test]
+	fn a_parked_detour_keeps_its_alternate() {
+		let mut front = moved();
+		let now = Instant::now();
+		assert_actions(
+			front.step(Event::Unwanted {
+				track: name("video"),
+				now,
+			}),
+			&[
+				Action::Park { track: name("video") },
+				Action::Unwatch { track: name("video") },
+				Action::Arm {
+					at: Some(now.saturating_add(LINGER)),
+				},
+			],
+		);
+		assert_actions(
+			front.step(Event::Wanted { track: name("video") }),
+			&[
+				Action::Query {
+					track: name("video"),
+					source: 200,
+				},
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
+				Action::RequestAlternate { route: 1 },
+				Action::Arm { at: None },
+			],
+		);
+	}
+
+	/// A track moving on from one alternate to another keeps the one it leaves until the next
+	/// accepts, and returns to it, on its route, when the next refuses.
+	#[test]
+	fn a_refused_second_move_returns_to_the_alternate_it_left() {
+		let mut front = moved();
+		assert_actions(
+			front.step(Event::Alternates {
+				routes: vec![remote(2), remote(3)],
+			}),
+			&[
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
+				Action::RequestAlternate { route: 3 },
+			],
+		);
+		front.step(Event::AlternateResolved {
+			route: 3,
+			result: Ok(300),
+		});
+		front.step(Event::Lagged { track: name("video") });
+		assert_eq!(front.tracks[&name("video")].state, TrackState::Querying { source: 300 });
+		let refused = front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 300,
+			closing: false,
+			result: Err(Error::Unsupported),
+			retry: None,
+		});
+		assert!(
+			!refused
+				.iter()
+				.any(|action| matches!(action, Action::Detach { source: 200, .. })),
+			"{refused:?}"
+		);
+		let track = &front.tracks[&name("video")];
+		assert_eq!(track.state, TrackState::Spliced { source: 200 });
+		assert_eq!(track.detour, Some(2));
+	}
+
+	/// A move back whose alternate closes before answering leaves the track on the copy it was
+	/// reading, on that copy's route.
+	#[test]
+	fn a_move_back_whose_alternate_closes_stays_on_its_route() {
+		let mut front = moved();
+		front.step(Event::AlternateResolved {
+			route: 1,
+			result: Ok(101),
+		});
+		front.step(Event::Lagged { track: name("video") });
+		assert_eq!(front.tracks[&name("video")].state, TrackState::Querying { source: 101 });
+		let closed = front.step(Event::SourceClosed { source: 101 });
+		assert!(
+			!closed
+				.iter()
+				.any(|action| matches!(action, Action::Detach { source: 200, .. })),
+			"{closed:?}"
+		);
+		let track = &front.tracks[&name("video")];
+		assert_eq!(track.state, TrackState::Spliced { source: 200 });
+		assert_eq!(track.detour, Some(2));
+	}
+
+	/// A content verdict from the alternate a track moved to ends the track, as from any copy.
+	#[test]
+	fn a_detour_ending_on_a_content_verdict_aborts_the_track() {
+		let mut front = moved();
+		let actions = front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 200,
+			closing: false,
+			result: Err(Error::Unsupported),
+			delivered: true,
+		});
+		assert!(
+			actions.iter().any(|action| matches!(
+				action,
+				Action::Abort {
+					err: Error::Unsupported,
+					..
+				}
+			)),
+			"{actions:?}"
+		);
+	}
+
+	/// A track whose first query goes unanswered while its standby's route reports frames moves
+	/// its query there, and the answer to the abandoned query is ignored.
+	#[test]
+	fn an_unanswered_query_moves_to_the_standby() {
+		let mut front = stand_by(query_on(Front::new(LINGER).with_standby(true), remote(1), 100));
+		assert_actions(
+			front.step(Event::Lagged { track: name("video") }),
+			&[
+				Action::Unwatch { track: name("video") },
+				Action::Query {
+					track: name("video"),
+					source: 200,
+				},
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 0,
+				},
+				Action::RequestAlternate { route: 1 },
+			],
+		);
+		assert_actions(
+			front.step(Event::TrackInfo {
+				track: name("video"),
+				source: 100,
+				closing: false,
+				result: Ok(info()),
+				retry: None,
+			}),
+			&[],
+		);
+		assert_actions(
+			front.step(Event::TrackInfo {
+				track: name("video"),
+				source: 200,
+				closing: false,
+				result: Ok(info()),
+				retry: None,
+			}),
+			&[Action::Splice {
+				track: name("video"),
+				source: 200,
+			}],
+		);
+	}
+
+	/// A standby whose route never answers reports quiet like any other, and moves to the next.
+	#[test]
+	fn an_unanswered_alternate_gives_way_to_the_next() {
+		let mut front = serve_on(Front::new(LINGER).with_standby(true), remote(1), 100);
+		front.step(Event::Alternates {
+			routes: vec![remote(2), remote(3)],
+		});
+		assert_actions(
+			front.step(Event::Quiet { track: name("video") }),
+			&[
+				Action::Unwatch { track: name("video") },
+				Action::Watch {
+					track: name("video"),
+					source: None,
+					patience: 1,
+				},
+				Action::RequestAlternate { route: 3 },
+			],
+		);
+		assert!(!front.asking_alternate(2), "the unanswered request is dropped");
 	}
 
 	#[test]

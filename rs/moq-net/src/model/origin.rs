@@ -5362,10 +5362,14 @@ impl FrontServe {
 					let delivered = copy.latest_key().is_some();
 					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
-				if let Some(standby) = &mut io.standby
-					&& let Poll::Ready(verdict) = standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), waiter)
-				{
-					return Some(FrontStep::Standby(name.clone(), verdict));
+				if let Some(standby) = &mut io.standby {
+					// Judged against the readers' budget as it stands, which their edits move.
+					let budget = super::standby::budget(io.weak.subscription().map(|(demand, _)| demand).as_ref());
+					if let Poll::Ready(verdict) =
+						standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
+					{
+						return Some(FrontStep::Standby(name.clone(), verdict));
+					}
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -5488,9 +5492,15 @@ impl kio::Task for FrontServe {
 								name: name.name.clone(),
 								meta: true,
 							};
-							let copy = (self.sources.get(&source))
-								.ok_or(Error::Unroutable)
-								.and_then(|source| source_track(source, &meta));
+							// No source yet: the standby reports only quiet, once its patience
+							// runs out with the route still unanswered.
+							let copy = source
+								.map(|source| {
+									(self.sources.get(&source))
+										.ok_or(Error::Unroutable)
+										.and_then(|source| source_track(source, &meta))
+								})
+								.transpose();
 							io.standby = Some(super::standby::Standby::new(copy, budget, patience, &self.timers));
 						}
 						Action::Unwatch { track: name } => {
@@ -5532,6 +5542,12 @@ impl kio::Task for FrontServe {
 							if let Ok(mut pending) = self.request.write() {
 								pending.resolved.get_or_insert(Ok(identity));
 								pending.epoch = epoch;
+							}
+							// The identity names the routes standbys watch, which a selection
+							// before it could not: read them now, not on the table's next change.
+							if self.front.standby() {
+								let event = self.select();
+								self.events.push_back(event);
 							}
 						}
 						Action::Query { track: name, source } => {
