@@ -1,5 +1,5 @@
 import type { Effect, Getter, Signal } from "@moq/signals";
-import type { AnnounceMode, SourceType } from "./element";
+import type { AnnounceMode, SourceType } from "./element.ts";
 
 // One captured track, as the announce gate sees it.
 interface Track {

@@ -4,12 +4,12 @@ import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { hosted } from "../assets";
-import { base64ToBytes } from "../base64";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media";
-import { DELAY_MAX, type Sync, type Track } from "../sync";
-import { AudioBuffer, holeWait } from "./buffer";
+import { hosted } from "../assets.ts";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
+import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
 	type DecoderConfig,
 	decoderDescription,
@@ -17,14 +17,14 @@ import {
 	type PlaybackIdentity,
 	packetDuration,
 	playbackIdentity,
-} from "./config";
-import { Handover } from "./handover";
-import { bound, maxDelay, ringHold, target } from "./latency";
-import { Order } from "./order";
+} from "./config.ts";
+import { Handover } from "./handover.ts";
+import { bound, maxDelay, ringHold, target } from "./latency.ts";
+import { Order } from "./order.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import RenderWorklet from "./render-worklet.ts?worklet";
-import type { Source } from "./source";
-import { Terminal } from "./terminal";
+import type { Source } from "./source.ts";
+import { Terminal } from "./terminal.ts";
 
 type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 

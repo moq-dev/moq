@@ -1,5 +1,5 @@
 import type { Effect, Signal } from "@moq/signals";
-import { createFullscreen } from "./fullscreen";
+import { createFullscreen } from "./fullscreen.ts";
 import fullscreenEnter from "./icons/fullscreen-enter.svg?raw";
 import fullscreenExit from "./icons/fullscreen-exit.svg?raw";
 import settings from "./icons/settings.svg?raw";

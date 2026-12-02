@@ -178,7 +178,7 @@ function compatible(a: track.Info, b: track.Info): boolean {
 	return INFO_FIELDS.every((field) => {
 		const [l, r] = [a[field], b[field]];
 		if (field === "refresh") return sameRefresh(a.refresh, b.refresh);
-		return l instanceof Duration && r instanceof Duration ? l.eq(r) : l === r;
+		return Duration.is(l) && Duration.is(r) ? l.eq(r) : l === r;
 	});
 }
 

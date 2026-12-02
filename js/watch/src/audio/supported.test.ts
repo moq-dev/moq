@@ -1,12 +1,12 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
-import { Source } from "./source";
+import type { Broadcast } from "../broadcast.ts";
+import { Source } from "./source.ts";
 
 // Bun cannot load the blob-URL worklet import, so mock it before the decoder imports it.
 mock.module("./render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-const { supported } = await import("./supported");
+const { supported } = await import("./supported.ts");
 
 test("renditions are probed through the libav fallback without a native AudioDecoder", async () => {
 	// The premise: Bun ships no WebCodecs, so only the fallback can report support.

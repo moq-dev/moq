@@ -90,8 +90,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       # release-plz bumps Cargo.lock and the manifests without regenerating
-      # nix/Cargo.nix, which Check then fails as stale, so commit it on top.
-      # The app token's push, unlike GITHUB_TOKEN's, triggers Check. Authoring
+      # nix/Cargo.nix, which the `release` merge queue's `just gate` then fails
+      # as stale, so commit it on top. The app token's push, unlike
+      # GITHUB_TOKEN's, triggers queue-pr.yml, whose skipped `Merge queue / CI`
+      # the queue needs on the PR's new head. Authoring
       # as moq-bot, as release-plz does, keeps its next run force-pushing this
       # PR instead of closing it to preserve a contributor's commit.
       - name: Regenerate the release PR's nix/Cargo.nix
