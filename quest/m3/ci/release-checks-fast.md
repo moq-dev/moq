@@ -10,7 +10,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](
 
 - ✅ Aim the release checks at about 20 minutes on self-hosted runners with aggressive caching, without a hard limit (rejected: a hard 20-minute gate; running the full nightly unchanged). The maintainer, on backports: "CI shouldn't take longer than 20".
 - ✅ Keep slow signal-only work (mutants, miri, fuzz, benches, long measurements) out of the release checks, in the weekly tier.
-- ✅ Drop x86_64 macOS from CI, the release checks, and release artifacts ([drop x86_64 macOS](/quest/m2/drop-x86-macos.md)).
+- ✅ Drop x86_64 macOS from CI, the release checks, and release artifacts ([drop x86_64 macOS](https://github.com/moq-dev/moq/pull/10302)).
 
 Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/kixel-ai/quest/pull/1150)): the Windows PC takes public release candidates' Windows legs, and macOS release legs stay on hosted runners.
 
@@ -32,7 +32,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `moq-cli / release / Build Windows zip` | `windows-latest` | 25 | the Windows PC, with `mbx` |
 | `libmoq / Build (aarch64-apple-darwin)` | `macos-latest` | 24 | `mbx` |
 | `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; the Python and Dart repeats wait for [ffi-exporter](/quest/m3/ffi-exporter.md) |
-| `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted by [drop x86_64 macOS](/quest/m2/drop-x86-macos.md) |
+| `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted by [drop x86_64 macOS](https://github.com/moq-dev/moq/pull/10302) |
 
 Instructions counts its range from its newest tested run, usually a few landings ([the release count](/quest/m3/landing-counts/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
 
@@ -49,7 +49,6 @@ Public API: none. Wire: none.
 ## Required
 
 - [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the workflow this speeds up
-- [Drop x86_64 macOS from CI and release artifacts](/quest/m2/drop-x86-macos.md) - removes the Intel legs before the checks are measured
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - the tiers the left-out suites run in
 - [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - the dev shell the checks substitute
 
