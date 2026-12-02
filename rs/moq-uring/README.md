@@ -122,12 +122,12 @@ worker: the same QUIC echo with receive batching, GRO, and GSO toggled one
 at a time. `worker_turns` sweeps sockets against datagrams per burst for UDP,
 and connections against reply bytes for QUIC request/reply.
 The QUIC client and server run as worker tasks; the root only waits for a
-measurement to finish. Counter deltas stay in the run's log beside the timing
-series in the nightly `rust-shared` group.
+measurement to finish. The worker's counter deltas per round are swole counters,
+reported beside each time, including in the nightly `rust-shared` group's swole report.
 
 ```bash
-just rs bench-udp --sample-size 20 --measurement-time 2 --warm-up-time 1
-just rs bench-echo
+just bench -- -p moq-uring --bench udp_tokio --bench udp_uring
+just bench -- -p moq-uring --bench echo_quic
 ```
 
 `benchmark_socket_queues` (ignored integration tests, run nightly) attributes

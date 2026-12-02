@@ -3,35 +3,55 @@
 //!
 //! Run with `cargo bench -p moq-net --bench prefixes`.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use moq_net::{Prefix, Prefixes};
+use swole::bench;
 
-fn grants(c: &mut Criterion) {
-	let mut group = c.benchmark_group("prefixes");
-	// Prefixes reduce in one sort and one sweep, so every row should grow as n log n.
-	for bytes in [4096, 16384, MAX_MESSAGE] {
-		let (message, previous) = grant(bytes);
-		let size = wire(&message);
-		assert!(
-			size <= bytes && size * 16 > bytes * 15,
-			"prefixes fill {size} of {bytes} bytes"
-		);
-		let message: Vec<Prefix> = message.iter().map(|text| text.parse().unwrap()).collect();
-		let reduced: Prefixes = message.iter().cloned().collect();
-		assert_eq!(reduced.len(), message.len(), "members are disjoint");
-		assert!(previous.covers(&reduced));
-		group.throughput(Throughput::Bytes(size as u64));
-		group.bench_function(BenchmarkId::new("collect", bytes), |b| {
-			b.iter(|| std::hint::black_box(message.iter().cloned().collect::<Prefixes>().len()));
-		});
-		group.bench_function(BenchmarkId::new("covers", bytes), |b| {
-			b.iter(|| std::hint::black_box(previous.covers(&reduced)));
-		});
-		group.bench_function(BenchmarkId::new("intersect", bytes), |b| {
-			b.iter(|| std::hint::black_box(previous.intersect(&reduced).len()));
-		});
+// Prefixes reduce in one sort and one sweep, so every row should grow as n log n.
+const BYTES: [usize; 3] = [4096, 16384, MAX_MESSAGE];
+
+/// A grant filling `bytes` encoded, reduced, and the previous grant it is compared with.
+struct Grant {
+	message: Vec<Prefix>,
+	reduced: Prefixes,
+	previous: Prefixes,
+}
+
+fn setup(bytes: usize) -> Grant {
+	let (message, previous) = grant(bytes);
+	let size = wire(&message);
+	assert!(
+		size <= bytes && size * 16 > bytes * 15,
+		"prefixes fill {size} of {bytes} bytes"
+	);
+	let message: Vec<Prefix> = message.iter().map(|text| text.parse().unwrap()).collect();
+	let reduced: Prefixes = message.iter().cloned().collect();
+	assert_eq!(reduced.len(), message.len(), "members are disjoint");
+	assert!(previous.covers(&reduced));
+	Grant {
+		message,
+		reduced,
+		previous,
 	}
-	group.finish();
+}
+
+/// The encoded size of the grant filling `bytes`.
+fn size(bytes: usize) -> usize {
+	wire(&grant(bytes).0)
+}
+
+#[bench(args = BYTES, setup = setup, bytes = size)]
+fn collect(grant: &Grant) -> usize {
+	grant.message.iter().cloned().collect::<Prefixes>().len()
+}
+
+#[bench(args = BYTES, setup = setup, bytes = size)]
+fn covers(grant: &Grant) -> bool {
+	grant.previous.covers(&grant.reduced)
+}
+
+#[bench(args = BYTES, setup = setup, bytes = size)]
+fn intersect(grant: &Grant) -> usize {
+	grant.previous.intersect(&grant.reduced).len()
 }
 
 /// Distinct members two segments beneath a shared parent, filling at most `bytes` encoded
@@ -71,5 +91,6 @@ fn wire(texts: &[String]) -> usize {
 	varint(texts.len()) + texts.iter().map(|text| varint(text.len()) + text.len()).sum::<usize>()
 }
 
-criterion_group!(benches, grants);
-criterion_main!(benches);
+fn main() {
+	swole::main();
+}

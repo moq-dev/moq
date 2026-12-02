@@ -30,7 +30,7 @@ Execution order:
 2. [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) lands the lock-free fanout ring and live-edge fast path with `kio::model` verification of deopt/promotion invariants.
 3. [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress, and one-shot complete-group push.
 4. [Slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 2 and 3).
-5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [m4/perf](/quest/m4/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/m5/quic-af-xdp.md).
+5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [m4/perf](/quest/m4/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/m5/quic-af-xdp.md).
 
 ## Related
 

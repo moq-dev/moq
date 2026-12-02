@@ -213,8 +213,9 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   Callgrind's simulated cache misses are a diagnostic only.
 - **Code size.** `.text` of the bench binaries and of the send and receive
   paths' functions (`cargo bloat`), before and after.
-- **Wall clock.** `just bench <merge-base> quic`: the paired thread-CPU
-  rounds of kuic's benches and the relay workloads over QUIC, within noise.
+- **Wall clock.** `just bench <merge-base> -- -p kuic --features fuzz --benches`
+  for kuic's paired benches, and `just bench-relay <merge-base> quic` for the
+  relay workloads over QUIC, both within noise.
   The relay check is one-path traffic on both sides, since a merge-base
   cannot negotiate what its head adds.
   [Paths on Linux](/quest/m3/quic-multipath/paths-linux.md), the first

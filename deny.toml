@@ -83,5 +83,10 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
-allow-git = ["https://github.com/kixelated/uniffi-rs"]
+allow-git = [
+    # uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
+    "https://github.com/kixelated/uniffi-rs",
+    # The benches' harness, a dev-dependency at the revision of the flake's swole runner, which
+    # refuses a harness of another release.
+    "https://github.com/kixel-ai/swole",
+]
