@@ -300,8 +300,15 @@ features *shards:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
+    all=(isolated media crates lint test)
     shards=("$@")
-    ((${#shards[@]})) || shards=(isolated media crates lint test)
+    ((${#shards[@]})) || shards=("${all[@]}")
+    for shard in "${shards[@]}"; do
+        if [[ " ${all[*]} " != *" $shard "* ]]; then
+            (IFS="|"; echo "usage: just rs features [${all[*]}]..." >&2)
+            exit 2
+        fi
+    done
     for shard in "${shards[@]}"; do
         case $shard in
             isolated)
@@ -327,10 +334,6 @@ features *shards:
                 ;;
             test)
                 run bash sh/rs/nextest.sh cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
-                ;;
-            *)
-                echo "usage: just rs features [isolated|media|crates|lint|test]..." >&2
-                exit 2
                 ;;
         esac
     done

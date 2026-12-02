@@ -353,13 +353,13 @@ assert.ok(targets.some((target: string) => target.includes("-windows-")));
 // The feature matrix shares none of the queue's default-feature test artifacts, but
 // it must block a release.
 const features = await workflow("features");
-assert.deepEqual(features.jobs.features.strategy.matrix.recipe, [
-	"rs features isolated",
-	"rs features media",
-	"rs features crates",
-	"rs features lint",
-	"rs features test",
-]);
+// One job per shard of `just rs features`, so none is left out of CI.
+const shards = /^\s*all=\(([^)]*)\)$/m.exec(readFileSync("rs/justfile", "utf8"))?.[1].split(" ");
+assert.ok(shards, "rs/justfile's features recipe must list its shards as all=(...)");
+assert.deepEqual(
+	features.jobs.features.strategy.matrix.recipe,
+	shards.map((shard) => `rs features ${shard}`),
+);
 // Nightly runs the whole gate over every package on the queue's runners, on main's code alone.
 // The exact command: `just gate -rs` would skip a module.
 assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
