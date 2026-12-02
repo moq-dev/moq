@@ -707,7 +707,7 @@ async fn websocket_ping_runs_during_continuous_output() {
 	config.idle_timeout = None;
 	let a = WsTransport::new(a, Address::Uri).with_ping(Ping {
 		interval: Duration::from_millis(10),
-		timeout: Duration::from_millis(500),
+		timeout: Some(Duration::from_millis(500)),
 	});
 	let b = WsTransport::new(b, Address::Uri);
 	let sender = spawn(Session::new(a, Side::Client, config.clone()).unwrap());

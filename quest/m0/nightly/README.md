@@ -1,4 +1,4 @@
-# Scheduled CI passes on main
+# [M] Scheduled CI passes on main
 
 ## Goal
 
@@ -549,7 +549,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-
 
 Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow beside the Nightly triage above:
 
-- Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `features / Features (rs features)` was cancelled at its 60-minute job limit during the workspace nextest, after ten nights of growth. New child: [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md), since Features is a release check.
+- Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `features / Features (rs features)` was cancelled at its 60-minute job limit during the workspace nextest, after ten nights of growth. New child: Features finishes inside its job limit, since Features is a release check.
 - The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md) read its cells' head times there and no longer waits.
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
@@ -576,7 +576,7 @@ New children (outside m0, by the questline's routing):
 
 Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
-- `Features (rs features)`: [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
+- `Features (rs features)`: Features finishes inside its job limit ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
 - `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
 - Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
 
