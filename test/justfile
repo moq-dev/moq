@@ -127,6 +127,10 @@ portrait:
 vr:
     ./vr/run.sh
 
+# Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
+cc608:
+    ./cc608/run.sh
+
 # Negative control: no publisher, every subscriber must time out (proves the
 
 # harness can actually report failure).

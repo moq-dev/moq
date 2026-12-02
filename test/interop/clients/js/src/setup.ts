@@ -146,6 +146,12 @@ if (role === "finish-publish" || role === "finish-subscribe") {
 	const delay = params.get("delay");
 	if (delay) el.setAttribute("delay", delay);
 
+	// Only the CEA-608 check passes this, to draw the caption track extracted from the video.
+	const captions = params.get("captions");
+	if (captions) el.setAttribute("captions", captions);
+	const catalogFormat = params.get("catalog-format");
+	if (catalogFormat) el.setAttribute("catalog-format", catalogFormat);
+
 	// The interop matrix checks each audio rendition in a page of its own, pinned by codec (the
 	// catalog's up to its first `.`). The target lands with the catalog, before the player has
 	// probed which renditions it can decode, so no other rendition ever plays here.

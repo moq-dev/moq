@@ -1,0 +1,50 @@
+import { describe, expect, it } from "bun:test";
+import type { Caption } from "./model.ts";
+import { Timeline } from "./timeline.ts";
+
+const caption = (text: string): Caption => ({
+	rows: [{ row: 15, indent: 0, spans: [{ text, color: "white", italic: false, underline: false }] }],
+});
+
+describe("Timeline", () => {
+	it("shows each caption from its time until the next", () => {
+		const timeline = new Timeline();
+		timeline.push(2, caption("TWO"));
+		// Arrived late, but presents first.
+		timeline.push(1, caption("ONE"));
+		expect(timeline.at(0.5)).toEqual({ rows: [] });
+		expect(timeline.at(1)).toEqual(caption("ONE"));
+		expect(timeline.at(1.9)).toEqual(caption("ONE"));
+		expect(timeline.at(2)).toEqual(caption("TWO"));
+		expect(timeline.at(60)).toEqual(caption("TWO"));
+	});
+
+	it("lets a later frame at the same time replace the caption", () => {
+		const timeline = new Timeline();
+		timeline.push(1, caption("OLD"));
+		timeline.push(1, caption("NEW"));
+		expect(timeline.at(1)).toEqual(caption("NEW"));
+	});
+
+	it("clears from its time, keeping the captions due before it", () => {
+		const timeline = new Timeline();
+		timeline.push(1, caption("ONE"));
+		timeline.push(2, caption("TWO"));
+		timeline.push(4, caption("FOUR"));
+		// Decoded ahead of the playhead, which is still at 0.
+		timeline.clear(3);
+		expect(timeline.at(1.5)).toEqual(caption("ONE"));
+		expect(timeline.at(2.5)).toEqual(caption("TWO"));
+		expect(timeline.at(3)).toEqual({ rows: [] });
+		expect(timeline.at(5)).toEqual({ rows: [] });
+	});
+
+	it("clears to nothing until the next caption", () => {
+		const timeline = new Timeline();
+		timeline.push(1, caption("ONE"));
+		timeline.clear(2);
+		expect(timeline.at(3)).toEqual({ rows: [] });
+		timeline.push(4, caption("FOUR"));
+		expect(timeline.at(4)).toEqual(caption("FOUR"));
+	});
+});
