@@ -625,10 +625,6 @@ fn map_client_error(err: web::Error) -> Error {
 fn client_status(err: &web::Error) -> Option<u16> {
 	match err {
 		web::Error::Handshake(web::HandshakeError::Status(status)) => Some(*status),
-		web::Error::Handshake(web::HandshakeError::Connect(
-			web_transport_proto::ConnectError::ErrorStatus(status)
-			| web_transport_proto::ConnectError::WrongStatus(Some(status)),
-		)) => Some(status.as_u16()),
 		_ => None,
 	}
 }
@@ -898,7 +894,7 @@ pub(crate) async fn accept(
 			// The authority the client put in its CONNECT URL.
 			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
 
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web_transport_proto::ConnectResponse::new(http::StatusCode::OK);
 			let mut link = link;
 			if let Some(protocol) = request.protocols.iter().find(|p| alpns.contains(&p.as_str())) {
 				response = response.with_protocol(protocol);

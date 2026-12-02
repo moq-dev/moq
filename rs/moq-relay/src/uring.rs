@@ -699,7 +699,7 @@ async fn accept(
 				.iter()
 				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
 				.cloned();
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web_transport_proto::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}

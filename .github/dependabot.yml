@@ -96,6 +96,11 @@ updates:
       # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
       - dependency-name: "boytacean"
         versions: [">=0.14"]
+      # moq-webrtc hands kixel-ai/rind's rind-str0m crypto provider to str0m,
+      # so str0m can only move to a minor rind-str0m has released for. Lift
+      # this once rind-str0m 0.26 ships; see quest/m4/str0m-0.26.md.
+      - dependency-name: "str0m"
+        versions: [">=0.26"]
 
   - package-ecosystem: "bun"
     # Every infra/ directory is a standalone Worker with its own lockfile; the
