@@ -22,6 +22,16 @@ ignore moq-video::render::renderer::tests::the_nv12_dmabuf_import_matches_the_cp
 ignore moq-video::capture::wgc::native::tests::wgc_displays_reopen_with_cursor_on_and_off /quest/m3/capture-wgc.md
 ignore moq-video::capture::wgc::native::tests::wgc_minimized_window_is_rejected_before_the_first_frame /quest/m3/capture-wgc.md
 ignore moq-video::capture::wgc::native::tests::wgc_window_reopens_with_cursor_on_and_off /quest/m3/capture-wgc.md
+ignore moq-video::capture::appkit::mac_captures_an_unbundled_app_by_its_identity /quest/m5/video-hardware.md
+ignore moq-video::capture::appkit::mac_groups_bundled_and_unbundled_apps_with_icons_and_placements /quest/m5/video-hardware.md
+ignore moq-video::capture::appkit::mac_picture_cost /quest/m5/video-hardware.md
+ignore moq-video::capture::appkit::mac_relist_watch_sees_a_window_open_retitle_and_close /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_cameras_report_their_kind_and_the_watch_starts_with_them /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_lists_one_app_for_two_windows_and_places_them /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_names_and_icons_unpackaged_and_packaged_apps /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_picture_cost /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_pictures_a_window_restored_from_minimized_and_a_camera /quest/m5/video-hardware.md
+ignore moq-video::capture::win32::tests::windows_watch_sees_a_window_open_retitle_move_minimize_restore_and_close /quest/m5/video-hardware.md
 ignore moq-video::capture::pipewire::camera::tests::pipewire_camera_captures_frames /quest/m5/video-hardware.md
 ignore moq-video::capture::pipewire::camera::tests::pipewire_camera_shares_a_running_stream /quest/m5/video-hardware.md
 ignore moq-video::capture::pipewire::tests::portal_captures_frames /quest/m5/video-hardware.md

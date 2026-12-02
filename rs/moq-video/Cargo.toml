@@ -253,13 +253,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-core-graphics",
 ] }
 # AXObserver, for following windows with the Accessibility permission.
-objc2-application-services = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "AXError",
-    "AXUIElement",
-    "HIServices",
-    "libc",
-] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "HIServices", "libc"] }
 objc2-av-foundation = { workspace = true }
 objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
 objc2-foundation = { workspace = true }

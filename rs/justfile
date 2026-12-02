@@ -213,9 +213,9 @@ v4l2:
 x11-list:
     xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::x11::tests::xvfb::/) - test(xvfb_picture_cost)'
 
-# Measure what one display picture costs on a private Xvfb server.
+# Measure what one display picture costs on the current X11 display.
 x11-picture-cost:
-    xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs test --release -p moq-video --no-default-features --features capture --lib --run-ignored only --no-capture -E 'test(xvfb_picture_cost)'
+    just rs test --release -p moq-video --no-default-features --features capture --lib --run-ignored only --no-capture -E 'test(xvfb_picture_cost)'
 
 # Compare SHM and GetImage through production capture on the current X11 display.
 x11-bench:
@@ -235,6 +235,7 @@ x11-bench-ci:
         git rev-parse HEAD
         rustc --version
         xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-bench
+        xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-picture-cost
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 
