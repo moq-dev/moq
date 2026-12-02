@@ -865,7 +865,7 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof SYNC_OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (oldValue === newValue) return;
+		if (this.#reflecting || oldValue === newValue) return;
 		if (name === "delay") this.controls.delay.set(parseGroupDelay(newValue));
 		else if (name === "cap") this.controls.cap.set(parseCap(newValue));
 		else {
@@ -882,7 +882,9 @@ export class MoqSync extends HTMLElement {
 	set delay(value: Delay) {
 		if (!Duration.is(value) && typeof value !== "string")
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
-		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
+		const text = Duration.is(value) ? formatDuration(value) : value;
+		this.controls.delay.set(parseGroupDelay(text));
+		this.#reflect("delay", text);
 	}
 
 	/** The most a member may trail its own earliest arrival to stay in step (default: 10 s). */
@@ -893,6 +895,19 @@ export class MoqSync extends HTMLElement {
 	set cap(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
 		this.controls.cap.set(value);
+		this.#reflect("cap", formatDuration(value));
+	}
+
+	// Write a property's value back to its attribute, so the markup never shows a stale value that
+	// setting it again would then skip as unchanged.
+	#reflecting = false;
+	#reflect(name: (typeof SYNC_OBSERVED)[number], value: string): void {
+		this.#reflecting = true;
+		try {
+			if (this.getAttribute(name) !== value) this.setAttribute(name, value);
+		} finally {
+			this.#reflecting = false;
+		}
 	}
 }
 

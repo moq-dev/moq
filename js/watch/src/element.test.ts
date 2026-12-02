@@ -126,6 +126,30 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 	group.sync.close();
 });
 
+test("<moq-sync> reflects its delay and cap properties to its attributes, so markup never goes stale", () => {
+	require("./element");
+	const { Duration } = require("@moq/clock");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
+		getAttribute(name: string): string | null;
+		delay: unknown;
+		cap: unknown;
+		sync: { close(): void };
+	};
+	const group = new MoqSync();
+	group.attributeChangedCallback("delay", null, "300ms");
+	group.delay = "auto";
+	expect(group.getAttribute("delay")).toBe("auto");
+	// Setting the attribute back to what the markup showed before applies again.
+	group.attributeChangedCallback("delay", "auto", "300ms");
+	expect((group.delay as { asMillis(): number }).asMillis()).toBe(300);
+	group.delay = Duration.millis(450);
+	expect(group.getAttribute("delay")).toBe("450ms");
+	group.cap = Duration.secs(5);
+	expect(group.getAttribute("cap")).toBe("5000ms");
+	group.sync.close();
+});
+
 test("<moq-sync> lays out as its children by default, which any page CSS overrides", () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
