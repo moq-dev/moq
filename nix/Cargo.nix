@@ -18323,6 +18323,15 @@ rec {
             packageId = "tracing";
             optional = true;
           }
+          {
+            name = "windows";
+            packageId = "windows";
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [
+              "Win32_Media_MediaFoundation"
+              "Win32_System_Com"
+            ];
+          }
         ];
         devDependencies = [
           {
