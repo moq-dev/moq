@@ -1010,9 +1010,12 @@ simulated CPU, glibc's tunables, the Valgrind version, the library swole preload
 into each counted process to pin its randomness and clock, and the cache and
 branch simulation with its cycle model, which swole's flake input pins. Counts
 compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint does
-not yet reproduce CI's counts: two hosts sharing one agreed exactly on fewer
-than a quarter of the benchmarks. On x86-64 Linux:
+new series. A matching fingerprint reproduces CI's counts only when the
+bench executables' directory is as long as CI's: some counts follow that
+path's length, which still lands on the heap
+([kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121)). To
+reproduce a nightly count, set `CARGO_TARGET_DIR` to a directory of 32
+characters, as long as `/home/runner/work/moq/moq/target`. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
