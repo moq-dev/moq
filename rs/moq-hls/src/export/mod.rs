@@ -1252,6 +1252,55 @@ mod tests {
 		assert!(renditions.targets() <= 3, "{} targets", renditions.targets());
 	}
 
+	/// A set the catalog empties takes back what it last listed once it closes, as a publisher
+	/// dropping its tracks before its broadcast does, while one that lists again forgets it.
+	#[tokio::test]
+	async fn an_emptied_set_closes_on_what_it_last_listed() {
+		let origin = produce_origin();
+		let _broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let upstream = empty_upstream(&origin, "live").await;
+		let listed = |renditions: &renditions::Producer| -> Vec<String> {
+			let snapshot = renditions.snapshot();
+			snapshot.iter().map(|rendition| rendition.name.clone()).collect()
+		};
+		let both = catalog_with_both();
+		let mut video = both.clone();
+		video.audio.renditions.clear();
+		let mut audio = both.clone();
+		audio.video.renditions.clear();
+		let none = joined();
+		let set = |catalogs: &[&moq_mux::catalog::hang::Catalog]| {
+			let renditions = renditions::Producer::spawned(Config::default().window);
+			for catalog in catalogs {
+				renditions.sync(&upstream, catalog);
+			}
+			renditions
+		};
+
+		let emptied = set(&[&both, &none]);
+		assert!(emptied.is_empty());
+		emptied.close();
+		assert_eq!(listed(&emptied), ["video0", "audio0"]);
+		assert!(emptied.get(Kind::Audio, "audio0").is_some());
+
+		// Only the update that emptied the set counts: the audio went while video was listed.
+		let dwindled = set(&[&both, &video, &none]);
+		dwindled.close();
+		assert_eq!(listed(&dwindled), ["video0"]);
+
+		let relisted = set(&[&both, &none, &audio]);
+		relisted.close();
+		assert_eq!(listed(&relisted), ["audio0"]);
+
+		let cleared = set(&[&both, &none]);
+		cleared.clear();
+		cleared.close();
+		assert!(cleared.is_empty());
+	}
+
 	// The whole fetch-on-demand path in process: a broadcast publishes media through the
 	// catalog (which declares its join interval), the Broadcaster renders playlists from the
 	// groups' timestamps, and a segment request fetches and transmuxes exactly its groups.

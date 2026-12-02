@@ -126,11 +126,18 @@ struct State {
 	finished: Option<crate::Result<()>>,
 	// Cache catalog quality order without counting it as a holder.
 	audio: Vec<Weak<Rendition>>,
+	/// The renditions and audio order the catalog last listed, kept while an update has emptied
+	/// the set: a publisher that drops its tracks before its broadcast ends cleanly, and the set
+	/// takes them back on [`close`](Producer::close), so the ended tail serves what it listed.
+	emptied: Option<Listing>,
 	/// Each media track a catalog without a join interval yet lists, by the reference it was held
 	/// on, held subscribed so an on-demand publisher produces the media its interval is measured
 	/// from (see [`hold`]).
 	waiting: BTreeMap<Key, (Held, Owner)>,
 }
+
+/// A rendition set and its audio in catalog quality order.
+type Listing = (BTreeMap<Key, Arc<Rendition>>, Vec<Weak<Rendition>>);
 
 /// Where a rendition's media track is: its broadcast and track name.
 type Held = (Option<moq_net::path::Relative>, String);
@@ -362,6 +369,7 @@ impl Producer {
 		if let Ok(mut current) = self.state.write() {
 			current.renditions.clear();
 			current.audio.clear();
+			current.emptied = None;
 			current.waiting.clear();
 		}
 	}
@@ -406,12 +414,21 @@ impl Producer {
 		self.fanout.cut();
 	}
 
-	/// Close the channel, signalling consumers that no more renditions will appear.
+	/// Close the channel, signalling consumers that no more renditions will appear. A set the
+	/// catalog emptied takes back what it last listed, under the same lock, so no catalog update
+	/// lands in between.
 	///
 	/// Deliberately does NOT cascade into the renditions' own segment windows: each ends with its
 	/// own records.
 	pub fn close(&self) {
-		let _ = self.state.close();
+		let Ok(mut state) = self.state.write() else {
+			return;
+		};
+		if let Some((renditions, audio)) = state.emptied.take() {
+			state.renditions = renditions;
+			state.audio = audio;
+		}
+		state.close();
 	}
 }
 
@@ -754,13 +771,15 @@ impl Producer {
 		// A replacement lists the segments its retired predecessor won't, so no segment is muxed
 		// under both configs.
 		let mut handoffs = BTreeMap::new();
+		let mut removed = BTreeMap::new();
 		for key in stale {
 			if let Some(rendition) = current.renditions.remove(&key) {
 				let successor = match &key {
 					(Kind::Video, name) => catalog.video.renditions.get(name),
 					(Kind::Audio, _) => None,
 				};
-				handoffs.insert(key, rendition.retire(successor));
+				handoffs.insert(key.clone(), rendition.retire(successor));
+				removed.insert(key, rendition);
 			}
 		}
 
@@ -829,12 +848,20 @@ impl Producer {
 
 		// Rank once per catalog update, keeping playlist reads linear. Updating state also wakes
 		// the master's long-poll when metadata changes without replacing a rendition.
-		current.audio = catalog
+		let audio = catalog
 			.audio
 			.ranked()
 			.filter_map(|(name, _)| current.renditions.get(&(Kind::Audio, name.clone())))
 			.map(Arc::downgrade)
 			.collect();
+		let audio = std::mem::replace(&mut current.audio, audio);
+		// Only an update that empties the set keeps what it removed: while any rendition is
+		// listed, a removed one is gone for good.
+		if !current.renditions.is_empty() {
+			current.emptied = None;
+		} else if !removed.is_empty() {
+			current.emptied = Some((removed, audio));
+		}
 	}
 }
 
