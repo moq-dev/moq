@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.28](https://github.com/moq-dev/moq/compare/moq-rtc-v0.3.27...moq-rtc-v0.3.28) - 2026-12-02
+
+### Fixed
+
+- *(rtc)* percent-encode non-ASCII bytes in the WHIP/WHEP Location
+
 ## [0.3.27](https://github.com/moq-dev/moq/compare/moq-rtc-v0.3.26...moq-rtc-v0.3.27) - 2026-11-23
 
 ### Other

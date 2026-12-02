@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.19](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.18...moq-relay-v0.17.19) - 2026-12-02
+
+### Fixed
+
+- *(relay)* drop result_large_err expects that http 1.6 no longer trips
+- *(relay)* keep test relays off process signals ([#6986](https://github.com/moq-dev/moq/pull/6986))
+
 ## [0.17.18](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.17...moq-relay-v0.17.18) - 2026-11-23
 
 ### Fixed
