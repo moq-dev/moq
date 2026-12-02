@@ -29,7 +29,7 @@ use objc2_av_foundation::{
 	AVCaptureSessionWasInterruptedNotification, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
 	AVError, AVFoundationErrorDomain, AVMediaType, AVMediaTypeVideo,
 };
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{
 	NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSString,
@@ -73,15 +73,20 @@ pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
 /// opts in through its Info.plist, so the transport type, which every device
 /// reports, decides the rest.
 fn kind(device: &AVCaptureDevice) -> Option<CameraKind> {
-	use objc2_av_foundation::{AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera};
-	let device_type = unsafe { device.deviceType() };
-	// SAFETY: both are framework-provided static strings.
-	let phone = unsafe { [AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera] };
-	if phone.iter().any(|phone| **phone == *device_type) {
+	let device_type = unsafe { device.deviceType() }.to_string();
+	if PHONE_TYPES.contains(&device_type.as_str()) {
 		return Some(CameraKind::Phone);
 	}
 	transport(unsafe { device.transportType() })
 }
+
+/// The values of `AVCaptureDeviceTypeContinuityCamera` (macOS 14) and
+/// `AVCaptureDeviceTypeDeskViewCamera` (macOS 13). Linking those symbols would
+/// stop the library loading on older systems.
+const PHONE_TYPES: [&str; 2] = [
+	"AVCaptureDeviceTypeContinuityCamera",
+	"AVCaptureDeviceTypeDeskViewCamera",
+];
 
 /// A camera's kind by its CoreAudio-style transport type, a four-character code.
 fn transport(code: i32) -> Option<CameraKind> {
@@ -99,9 +104,23 @@ fn transport(code: i32) -> Option<CameraKind> {
 
 /// Follow the cameras through AVFoundation's connect and disconnect notifications.
 pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
-	super::appkit::main_run_loop("following cameras")?;
-	let publisher = std::sync::Arc::new(Publisher::new());
-	publisher.publish(cameras()?);
+	super::appkit::main_run_loop("following cameras").await?;
+	let publisher = Arc::new(Publisher::new());
+	// Each list is taken and published under one lock, so a list taken before
+	// a change never replaces one taken after it.
+	let listing = Arc::new(Mutex::new(()));
+	let relist = {
+		let publisher = publisher.clone();
+		move || {
+			let _listing = listing.lock().unwrap();
+			match cameras() {
+				Ok(cameras) => {
+					publisher.publish(cameras);
+				}
+				Err(error) => publisher.fail(error),
+			}
+		}
+	};
 	let center = NSNotificationCenter::defaultCenter();
 	let mut observers = super::appkit::Observers::default();
 	// SAFETY: both are framework-provided static strings.
@@ -112,15 +131,12 @@ pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
 		]
 	};
 	for name in names {
-		let publisher = publisher.clone();
-		observers.observe(&center, name, move || match cameras() {
-			Ok(cameras) => {
-				publisher.publish(cameras);
-			}
-			Err(error) => publisher.fail(error),
-		});
+		observers.observe(&center, name, relist.clone());
 	}
-	Ok(Watch::new(&publisher, Box::new(observers)))
+	// Listed after observing, so a camera that comes or goes in between is
+	// caught by the observers.
+	relist();
+	Watch::new(&publisher, Box::new(observers)).started().await
 }
 
 /// Open the default (or requested) camera and stream its frames.
@@ -148,7 +164,10 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		.map_err(|e| Error::codec(anyhow::anyhow!("camera input: {e:?}")))?;
 
 	let chan = FrameChannel::new();
-	let delegate = Delegate::new(chan.clone(), device_id.clone());
+	let interval = config
+		.framerate
+		.map(|rate| Duration::from_secs_f64(1.0 / rate.as_f64()));
+	let delegate = Delegate::new(chan.clone(), device_id.clone(), interval);
 	let dispatch = DispatchQueue::new("dev.moq.video.capture", None);
 
 	let output = unsafe { AVCaptureVideoDataOutput::new() };
@@ -182,11 +201,6 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	}
 	drop(configuration);
 	unsafe { session.startRunning() };
-	// After the session starts, which may pick the device's format for its
-	// preset and with it the frame rate.
-	if let Some(rate) = config.framerate {
-		limit_rate(&device, rate);
-	}
 
 	// Await the first frame to learn the negotiated resolution (and to surface a
 	// permission failure as an error rather than a silent hang).
@@ -260,43 +274,6 @@ fn scaled(config: &Config, native: Option<(u32, u32)>) -> Option<(u32, u32)> {
 		)),
 		// Without the camera's size, one dimension cannot keep its aspect.
 		(Some(_), None, None) | (None, Some(_), None) => None,
-	}
-}
-
-/// Cap the camera at `rate`, or the nearest rate its active format offers. A
-/// camera that refuses keeps its own rate, which costs more but delivers the same pictures.
-fn limit_rate(device: &AVCaptureDevice, rate: crate::FrameRate) {
-	let ranges = unsafe { device.activeFormat().videoSupportedFrameRateRanges() };
-	let ranges: Vec<_> = (0..ranges.count()).map(|index| ranges.objectAtIndex(index)).collect();
-	let wanted = rate.as_f64();
-	let duration = if ranges
-		.iter()
-		.any(|range| (unsafe { range.minFrameRate() }..=unsafe { range.maxFrameRate() }).contains(&wanted))
-	{
-		// SAFETY: a plain value constructor.
-		unsafe { CMTime::new(i64::from(rate.denominator()), rate.numerator() as i32) }
-	} else if let Some(slowest) = ranges
-		.iter()
-		.filter(|range| unsafe { range.minFrameRate() } > wanted)
-		.min_by(|a, b| unsafe { a.minFrameRate().total_cmp(&b.minFrameRate()) })
-	{
-		// Slower than the camera goes: its slowest.
-		unsafe { slowest.maxFrameDuration() }
-	} else if let Some(fastest) = ranges
-		.iter()
-		.max_by(|a, b| unsafe { a.maxFrameRate().total_cmp(&b.maxFrameRate()) })
-	{
-		unsafe { fastest.minFrameDuration() }
-	} else {
-		return;
-	};
-	if let Err(error) = unsafe { device.lockForConfiguration() } {
-		tracing::warn!(error = %error.localizedDescription(), "could not lock the camera to cap its frame rate");
-		return;
-	}
-	unsafe {
-		device.setActiveVideoMinFrameDuration(duration);
-		device.unlockForConfiguration();
 	}
 }
 
@@ -505,6 +482,35 @@ struct DelegateIvars {
 	/// The `uniqueID` of the camera being captured, to match disconnect
 	/// notifications against.
 	device_id: String,
+	/// When the next frame may go out, for a capture asking a lower rate than
+	/// the camera runs at. The camera keeps its own rate: setting the device's
+	/// frame duration would slow every other capture of it in this process.
+	pace: Option<Mutex<Pace>>,
+}
+
+/// Lets frames out at most one per interval.
+struct Pace {
+	interval: Duration,
+	next: kio::clock::Instant,
+}
+
+impl Pace {
+	/// Whether a frame arriving at `now` may go out, taking its slot if so.
+	fn take(&mut self, now: kio::clock::Instant) -> bool {
+		// A frame a little early for its slot still takes it, so the camera's
+		// timing jitter cannot halve the rate.
+		if now.saturating_add(self.interval / 8) < self.next {
+			return false;
+		}
+		// Keep to the schedule, but start a new one after a gap rather than
+		// letting a burst catch up.
+		let slot = match now > self.next.saturating_add(self.interval) {
+			true => now,
+			false => self.next,
+		};
+		self.next = slot.saturating_add(self.interval);
+		true
+	}
 }
 
 define_class!(
@@ -523,6 +529,12 @@ define_class!(
 			sample_buffer: &CMSampleBuffer,
 			_connection: &AVCaptureConnection,
 		) {
+			let now = kio::clock::Instant::now();
+			if let Some(pace) = &self.ivars().pace
+				&& !pace.lock().unwrap().take(now)
+			{
+				return;
+			}
 			if let Some(frame) = surface_frame(sample_buffer) {
 				self.ivars().chan.push(frame);
 			}
@@ -572,8 +584,14 @@ define_class!(
 );
 
 impl Delegate {
-	fn new(chan: Arc<FrameChannel>, device_id: String) -> Retained<Self> {
-		let this = Self::alloc().set_ivars(DelegateIvars { chan, device_id });
+	fn new(chan: Arc<FrameChannel>, device_id: String, interval: Option<Duration>) -> Retained<Self> {
+		let pace = interval.map(|interval| {
+			Mutex::new(Pace {
+				interval,
+				next: kio::clock::Instant::now(),
+			})
+		});
+		let this = Self::alloc().set_ivars(DelegateIvars { chan, device_id, pace });
 		unsafe { msg_send![super(this), init] }
 	}
 }
@@ -594,7 +612,7 @@ mod tests {
 	fn wire(device_id: &str) -> (Arc<FrameChannel>, Retained<AVCaptureSession>, SessionGuard) {
 		let chan = FrameChannel::new();
 		let session = unsafe { AVCaptureSession::new() };
-		let delegate = Delegate::new(chan.clone(), device_id.to_string());
+		let delegate = Delegate::new(chan.clone(), device_id.to_string(), None);
 		let dispatch = DispatchQueue::new("dev.moq.video.capture.test", None);
 		let guard = SessionGuard::new(session.clone(), delegate, dispatch);
 		(chan, session, guard)
@@ -629,6 +647,29 @@ mod tests {
 			Some(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
 		);
 		assert_eq!((number(&small, width), number(&small, height)), (Some(320), Some(180)));
+	}
+
+	#[test]
+	fn a_paced_camera_keeps_the_asked_rate_through_jitter_and_restarts_after_a_gap() {
+		let start = kio::clock::Instant::now();
+		let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
+		let mut pace = Pace {
+			interval: Duration::from_secs(1),
+			next: start,
+		};
+		// Nine and a half seconds of a 30 fps camera, whose frames land either
+		// side of each slot: one frame per second goes out, never two.
+		let taken: Vec<u64> = (0..285u64)
+			.map(|frame| frame * 1000 / 30)
+			.filter(|&millis| pace.take(at(millis)))
+			.collect();
+		assert_eq!(taken.len(), 10, "{taken:?}");
+		assert!(taken.windows(2).all(|pair| pair[1] - pair[0] >= 875), "{taken:?}");
+		// After the camera stalls, the next frame goes out and a new schedule
+		// starts from it, rather than a burst catching up.
+		assert!(pace.take(at(20_000)));
+		assert!(!pace.take(at(20_033)));
+		assert!(pace.take(at(21_000)));
 	}
 
 	#[test]

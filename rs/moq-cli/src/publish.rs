@@ -71,10 +71,11 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the id `moq devices` reports. Bare
-	/// `--display` captures the main display, or on Wayland opens the system
-	/// portal picker (requires the `pipewire` feature). Wayland accepts only
-	/// the XWayland `x11:` ids it lists.
+	/// Capture a whole display, by the id `moq devices` reports on macOS,
+	/// Windows, or X11. Bare `--display` captures the main display, or on
+	/// Wayland opens the system portal picker (requires the `pipewire`
+	/// feature). Wayland lists no displays, but opens an XWayland one by
+	/// `x11:<monitor>`, as `xrandr --listmonitors` names it.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
@@ -84,8 +85,9 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
-	/// Capture every window of an application, by the bundle id `moq devices`
-	/// reports. Windows opened later are included. macOS only.
+	/// Capture every window of an application, by the app id `moq devices`
+	/// reports (a bundle id, or the executable's path for an unbundled app).
+	/// Windows opened later are included. macOS only.
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 

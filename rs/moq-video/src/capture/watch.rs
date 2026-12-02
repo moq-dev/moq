@@ -97,13 +97,12 @@ impl<T: Clone> Watch<T> {
 
 	/// Wait for the backend's first list, so a backend that fails while
 	/// starting fails the open rather than the first [`next`](Self::next).
-	#[cfg(any(target_os = "windows", target_os = "linux", test))]
 	pub(super) async fn started(self) -> Result<Self, Error> {
 		kio::wait(|waiter| {
-			let polled = self.latest.poll(waiter, |latest| match (&latest.error, &latest.value) {
-				(Some(error), _) => Poll::Ready(Err(error.clone())),
-				(None, Some(_)) => Poll::Ready(Ok(())),
-				_ => Poll::Pending,
+			let polled = self.latest.poll(waiter, |latest| match &**latest {
+				Latest::Starting => Poll::Pending,
+				Latest::Listed { .. } => Poll::Ready(Ok(())),
+				Latest::Failed(error) => Poll::Ready(Err(error.clone())),
 			});
 			polled.map(|started| {
 				started.unwrap_or_else(|_| {
@@ -129,10 +128,10 @@ impl<T: Clone> Watch<T> {
 	/// [`next`](Self::next), polled.
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<T, Error>> {
 		let seen = self.seen;
-		let ready = self.latest.poll(waiter, |latest| match (&latest.error, &latest.value) {
-			(Some(error), _) => Poll::Ready(Err(error.clone())),
-			(None, Some(value)) if seen != Some(latest.version) => Poll::Ready(Ok((latest.version, value.clone()))),
-			_ => Poll::Pending,
+		let ready = self.latest.poll(waiter, |latest| match &**latest {
+			Latest::Listed { version, value } if seen != Some(*version) => Poll::Ready(Ok((*version, value.clone()))),
+			Latest::Starting | Latest::Listed { .. } => Poll::Pending,
+			Latest::Failed(error) => Poll::Ready(Err(error.clone())),
 		});
 		match ready {
 			Poll::Pending => Poll::Pending,
@@ -151,13 +150,13 @@ impl<T: Clone> Watch<T> {
 }
 
 /// What a [`Watch`] reads.
-struct Latest<T> {
-	/// Bumped each time `value` changes.
-	version: u64,
-	/// `None` until the first list.
-	value: Option<T>,
-	/// Set once, when the backend fails; final.
-	error: Option<Error>,
+enum Latest<T> {
+	/// Before the first list.
+	Starting,
+	/// The current list, and its version, bumped each time it changes.
+	Listed { version: u64, value: T },
+	/// The backend failed; final.
+	Failed(Error),
 }
 
 /// The backend's side of a [`Watch`]: publishes each list, waking the watch
@@ -169,11 +168,7 @@ pub(super) struct Publisher<T> {
 impl<T: PartialEq> Publisher<T> {
 	pub fn new() -> Self {
 		Self {
-			producer: kio::Producer::new(Latest {
-				version: 0,
-				value: None,
-				error: None,
-			}),
+			producer: kio::Producer::new(Latest::Starting),
 		}
 	}
 
@@ -182,11 +177,17 @@ impl<T: PartialEq> Publisher<T> {
 		let Ok(mut latest) = self.producer.write() else {
 			return false;
 		};
-		if latest.error.is_some() || latest.value.as_ref() == Some(&value) {
-			return false;
+		match &mut *latest {
+			Latest::Starting => *latest = Latest::Listed { version: 1, value },
+			Latest::Listed {
+				version,
+				value: current,
+			} if *current != value => {
+				*version += 1;
+				*current = value;
+			}
+			Latest::Listed { .. } | Latest::Failed(_) => return false,
 		}
-		latest.version += 1;
-		latest.value = Some(value);
 		true
 	}
 
@@ -195,8 +196,8 @@ impl<T: PartialEq> Publisher<T> {
 		let Ok(mut latest) = self.producer.write() else {
 			return;
 		};
-		if latest.error.is_none() {
-			latest.error = Some(error);
+		if !matches!(*latest, Latest::Failed(_)) {
+			*latest = Latest::Failed(error);
 		}
 	}
 }

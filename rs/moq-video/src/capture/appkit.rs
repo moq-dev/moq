@@ -22,7 +22,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXIsProcessTrusted, AXObserver, AXUIElement};
 use objc2_core_foundation::{
-	CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
+	CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopCommonModes,
+	kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
 	CGBitmapContextCreate, CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayChangeSummaryFlags,
@@ -98,7 +99,13 @@ fn draw(picture: &objc2_core_graphics::CGImage, size: u32) -> Result<Icon, Error
 	let scale = f64::from(size) / source_width.max(source_height).max(1.0);
 	let width = ((source_width * scale).round() as u32).max(1);
 	let height = ((source_height * scale).round() as u32).max(1);
-	let mut rgba = vec![0u8; (width * height * 4) as usize];
+	// `icon` bounds `size`, so these sides are small, but the buffer handed to
+	// CoreGraphics must hold what its dimensions say whatever the caller.
+	let length = (width as usize)
+		.checked_mul(height as usize)
+		.and_then(|pixels| pixels.checked_mul(4))
+		.ok_or_else(|| Error::UnsupportedConfig(format!("a {width}x{height} icon")))?;
+	let mut rgba = vec![0u8; length];
 	// SAFETY: kCGColorSpaceSRGB is a static CFString.
 	let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("no sRGB color space")))?;
@@ -134,18 +141,38 @@ fn draw(picture: &objc2_core_graphics::CGImage, size: u32) -> Result<Icon, Error
 	Ok(Icon { width, height, rgba })
 }
 
+/// How long [`main_run_loop`] waits for the main run loop to take a turn.
+const MAIN_RUN_LOOP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Fail unless the main run loop is running, naming `what` needs it.
 ///
 /// AVFoundation, `NSWorkspace`, and CoreGraphics deliver their change
-/// notifications through it, so without one a watch would stay silent.
-pub(super) fn main_run_loop(what: &str) -> Result<(), Error> {
-	let running = CFRunLoop::main().is_some_and(|main| main.current_mode().is_some());
-	if running {
-		return Ok(());
+/// notifications through it, so without one a watch would stay silent. An
+/// app's main thread spends part of each turn outside the loop, handling the
+/// event it took, so this asks the loop to run a block rather than sampling
+/// whether it is inside one now.
+pub(super) async fn main_run_loop(what: &str) -> Result<(), Error> {
+	let refused = || {
+		Error::Unsupported(format!(
+			"{what} on macOS needs the main run loop running, as an app's is, since the system reports those changes through it"
+		))
+	};
+	let main = CFRunLoop::main().ok_or_else(refused)?;
+	let (ran, turned) = tokio::sync::oneshot::channel();
+	let ran = Mutex::new(Some(ran));
+	let block = block2::RcBlock::new(move || {
+		if let Some(ran) = ran.lock().unwrap().take() {
+			let _ = ran.send(());
+		}
+	});
+	// SAFETY: kCFRunLoopCommonModes is a static CFString, and the run loop
+	// copies the block, which captures only owned, thread-safe values.
+	unsafe { main.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&block)) };
+	main.wake_up();
+	match kio::clock::timeout(MAIN_RUN_LOOP, turned).await {
+		Ok(Ok(())) => Ok(()),
+		Ok(Err(_)) | Err(_) => Err(refused()),
 	}
-	Err(Error::Unsupported(format!(
-		"{what} on macOS needs the main run loop running, as an app's is, since the system reports those changes through it"
-	)))
 }
 
 /// Follow the desktop, learning of window changes as `events` says.
@@ -158,7 +185,7 @@ pub(super) async fn watch(events: WindowEvents) -> Result<Watch<Desktop>, Error>
 					.to_string(),
 			));
 		}
-		main_run_loop("following apps and displays through the Accessibility API")?;
+		main_run_loop("following apps and displays through the Accessibility API").await?;
 	}
 	let publisher = Publisher::new();
 	publisher.publish(screencapture::desktop().await?);
@@ -192,11 +219,14 @@ impl Relist {
 							return;
 						}
 						drop(guard);
-						match screencapture::shareable_content_blocking() {
-							Ok(content) => {
-								publisher.publish(screencapture::snapshot(&content));
-							}
-							Err(error) => return publisher.fail(error),
+						let listed = objc2::rc::autoreleasepool(|_| {
+							screencapture::shareable_content_blocking()
+								.map(|content| publisher.publish(screencapture::snapshot(&content)))
+						});
+						if let Err(error) = listed
+							&& !relist_failed(&publisher, error)
+						{
+							return;
 						}
 					}
 				}
@@ -218,6 +248,21 @@ impl Drop for Relist {
 			let _ = thread.join();
 		}
 	}
+}
+
+/// Handle a listing a watch could not take: end the watch if Screen Recording
+/// was taken away, and otherwise keep the last list to try again, since a
+/// listing also fails while another process asks ScreenCaptureKit at the same
+/// moment. Returns whether the watch goes on.
+fn relist_failed(publisher: &Publisher<Desktop>, error: Error) -> bool {
+	if !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
+		publisher.fail(Error::PermissionDenied(
+			"Screen Recording was taken away while following windows".to_string(),
+		));
+		return false;
+	}
+	tracing::warn!(%error, "could not list windows; keeping the last list and trying again");
+	true
 }
 
 /// What other threads tell [`WindowEvents::Accessibility`]'s thread.
@@ -276,11 +321,14 @@ impl Observe {
 		started
 			.recv()
 			.map_err(|_| Error::codec(anyhow::anyhow!("the Accessibility thread exited at start")))?;
-		// Apps launching and quitting. NSWorkspace posts these on the main thread.
+		// Apps launching and quitting, and a switch of Space, which changes
+		// which windows are on screen without any window changing. NSWorkspace
+		// posts these on the main thread.
 		let center = NSWorkspace::sharedWorkspace().notificationCenter();
 		for name in [
 			"NSWorkspaceDidLaunchApplicationNotification",
 			"NSWorkspaceDidTerminateApplicationNotification",
+			"NSWorkspaceActiveSpaceDidChangeNotification",
 		] {
 			let signal = signal.clone();
 			this._workspace.observe(&center, &NSString::from_str(name), move || {
@@ -345,30 +393,38 @@ fn observe(publisher: &Publisher<Desktop>, signal: &Arc<Signal>, ready: std::syn
 
 	let mut observers: HashMap<i32, Observer> = HashMap::new();
 	let mut pace = Pace::default();
+	// When to list again after a listing failed.
+	let mut retry: Option<kio::clock::Instant> = None;
 	// Observe the apps already running before the first change.
 	pace.changed();
 	loop {
 		if signal.stop.load(Ordering::Acquire) {
 			break;
 		}
-		if signal.changed.swap(false, Ordering::AcqRel) {
+		let now = kio::clock::Instant::now();
+		if signal.changed.swap(false, Ordering::AcqRel) || retry.take_if(|at| now >= *at).is_some() {
 			pace.changed();
 		}
-		let now = kio::clock::Instant::now();
 		if pace.due(now) {
-			match screencapture::shareable_content_blocking() {
-				Ok(content) => {
+			let listed = objc2::rc::autoreleasepool(|_| {
+				screencapture::shareable_content_blocking().map(|content| {
 					publisher.publish(screencapture::snapshot(&content));
 					sync(&mut observers, &content, info);
-				}
-				Err(error) => {
-					publisher.fail(error);
+				})
+			});
+			if let Err(error) = listed {
+				if !relist_failed(publisher, error) {
 					break;
 				}
+				retry = Some(now.saturating_add(RELIST));
 			}
 			continue;
 		}
-		let seconds = pace.timeout(now).map_or(3600.0, |timeout| timeout.as_secs_f64());
+		let wait = [pace.timeout(now), retry.map(|at| at.saturating_duration_since(now))]
+			.into_iter()
+			.flatten()
+			.min();
+		let seconds = wait.map_or(3600.0, |wait| wait.as_secs_f64());
 		CFRunLoop::run_in_mode(mode, seconds, true);
 	}
 	// SAFETY: removes the registration made above with the same arguments.
@@ -442,13 +498,20 @@ fn sync(
 		let observer = unsafe { CFRetained::from_raw(observer) };
 		// SAFETY: `pid` is a running process; the element is a +1 reference.
 		let element: CFRetained<AXUIElement> = unsafe { AXUIElement::new_application(pid) };
+		let mut registered = true;
 		for name in NOTIFICATIONS {
 			let name = CFString::from_str(name);
 			// SAFETY: `info` points at the signal, which outlives the observer.
 			let error = unsafe { observer.add_notification(&element, &name, info) };
 			if error.0 != 0 {
 				tracing::trace!(pid, notification = %name, error = error.0, "could not observe an app notification");
+				registered = false;
 			}
+		}
+		// An app still launching may refuse; leave it unobserved, so the next
+		// listing tries again.
+		if !registered {
+			continue;
 		}
 		// SAFETY: the observer is valid; the source is a +0 reference retained here.
 		let source = unsafe { observer.run_loop_source() };
@@ -766,7 +829,7 @@ function run(argv) {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn watches_needing_the_main_run_loop_refuse_without_one() {
 		// A test thread runs no main run loop, and a CI runner grants no
 		// Accessibility, so both refuse at setup whichever check comes first.

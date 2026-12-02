@@ -8,7 +8,7 @@
 //! that X11 cannot reach is refused rather than handed to the portal.
 
 use kio::clock::Instant;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -70,6 +70,7 @@ struct Atoms {
 	name: u32,
 	utf8: u32,
 	icon: u32,
+	wm_state: u32,
 }
 
 impl Atoms {
@@ -80,6 +81,7 @@ impl Atoms {
 			name: intern(connection, b"_NET_WM_NAME")?,
 			utf8: intern(connection, b"UTF8_STRING")?,
 			icon: intern(connection, b"_NET_WM_ICON")?,
+			wm_state: intern(connection, b"WM_STATE")?,
 		})
 	}
 }
@@ -263,6 +265,11 @@ fn best_icon(data: &[u32], size: u32) -> Option<(u32, u32, &[u32])> {
 
 /// Follow the desktop.
 pub(super) async fn watch() -> Result<Watch<Desktop>, Error> {
+	let (connection, screen) = super::blocking(connect).await?;
+	// SAFETY: the connection's socket stays open while it is borrowed here.
+	let server = unsafe { BorrowedFd::borrow_raw(connection.stream().as_raw_fd()) }
+		.try_clone_to_owned()
+		.map_err(codec)?;
 	let publisher = Arc::new(Publisher::new());
 	let (stop, stopped) = UnixStream::pair().map_err(codec)?;
 	let thread = std::thread::Builder::new()
@@ -270,7 +277,7 @@ pub(super) async fn watch() -> Result<Watch<Desktop>, Error> {
 		.spawn({
 			let publisher = publisher.clone();
 			move || {
-				if let Err(error) = follow(&publisher, &stopped) {
+				if let Err(error) = follow(&publisher, &stopped, connection, screen) {
 					publisher.fail(error);
 				}
 			}
@@ -278,6 +285,7 @@ pub(super) async fn watch() -> Result<Watch<Desktop>, Error> {
 		.map_err(codec)?;
 	let follower = Follower {
 		stop: Some(stop),
+		server,
 		thread: Some(thread),
 	};
 	Watch::new(&publisher, Box::new(follower)).started().await
@@ -287,12 +295,18 @@ pub(super) async fn watch() -> Result<Watch<Desktop>, Error> {
 /// joined on drop.
 struct Follower {
 	stop: Option<UnixStream>,
+	/// The thread's connection to the X server, shut down on drop so a reply
+	/// that never comes ends the thread too.
+	server: OwnedFd,
 	thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Follower {
 	fn drop(&mut self) {
 		drop(self.stop.take());
+		// SAFETY: `server` is a socket this owns; shutting it down ends any
+		// wait on it, including one in the thread, which reads it as gone.
+		unsafe { libc::shutdown(self.server.as_raw_fd(), libc::SHUT_RDWR) };
 		if let Some(thread) = self.thread.take() {
 			let _ = thread.join();
 		}
@@ -302,8 +316,12 @@ impl Drop for Follower {
 /// Run the desktop watch until `stop` closes: hear the client list, each
 /// client's title and geometry, and RandR's monitors change, and list again
 /// after each change, paced.
-fn follow(publisher: &Publisher<Desktop>, stop: &UnixStream) -> Result<(), Error> {
-	let (connection, screen) = connect()?;
+fn follow(
+	publisher: &Publisher<Desktop>,
+	stop: &UnixStream,
+	connection: RustConnection,
+	screen: usize,
+) -> Result<(), Error> {
 	let root = connection.setup().roots[screen].root;
 	let atoms = Atoms::intern(&connection)?;
 	// The root reports its client list and, without a window manager, its
@@ -341,6 +359,9 @@ fn follow(publisher: &Publisher<Desktop>, stop: &UnixStream) -> Result<(), Error
 					connection
 						.change_window_attributes(client, &ChangeWindowAttributesAux::new().event_mask(mask))
 						.map_err(gone)?;
+					// A change between reading the client and selecting its
+					// events went unheard, so list once more.
+					pace.changed();
 				}
 			}
 			connection.flush().map_err(gone)?;
@@ -1066,8 +1087,8 @@ fn select_randr(connection: &RustConnection, root: XWindow) -> Result<(), Error>
 }
 
 /// The client windows, front to back: the window manager's stacking list
-/// reversed, else its client list, else (with no window manager) the root's
-/// children, top first.
+/// reversed, else its client list, else the client each of the root's
+/// children holds, top first.
 fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<Vec<XWindow>, Error> {
 	let read = |atom| -> Result<Vec<XWindow>, Error> {
 		Ok(connection
@@ -1095,7 +1116,41 @@ fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<
 		.map_err(codec)?
 		.children;
 	children.reverse();
-	Ok(children)
+	children
+		.into_iter()
+		.map(|child| held(connection, atoms, child))
+		.collect()
+}
+
+/// The client a top-level window holds: the window itself or its first
+/// descendant, breadth first, with `WM_STATE`, which a window manager sets on
+/// each client it manages, as one without the client lists frames each client
+/// in a window of its own. Under no window manager, the window itself.
+fn held(connection: &RustConnection, atoms: &Atoms, window: XWindow) -> Result<XWindow, Error> {
+	// A window can go while this looks; it then holds nothing.
+	let managed = |window| -> Result<bool, Error> {
+		Ok(connection
+			.get_property(false, window, atoms.wm_state, AtomEnum::ANY, 0, 0)
+			.map_err(codec)?
+			.reply()
+			.is_ok_and(|reply| reply.type_ != u32::from(AtomEnum::NONE)))
+	};
+	if managed(window)? {
+		return Ok(window);
+	}
+	let mut parents = std::collections::VecDeque::from([window]);
+	while let Some(parent) = parents.pop_front() {
+		let Ok(tree) = connection.query_tree(parent).map_err(codec)?.reply() else {
+			continue;
+		};
+		for child in tree.children {
+			if managed(child)? {
+				return Ok(child);
+			}
+			parents.push_back(child);
+		}
+	}
+	Ok(window)
 }
 
 fn blend_cursor(rgb: &mut [u8], width: u32, height: u32, origin_x: i32, origin_y: i32, cursor: &GetCursorImageReply) {
@@ -1361,6 +1416,7 @@ mod tests {
 			name: 3,
 			utf8: 4,
 			icon: 5,
+			wm_state: 6,
 		};
 		let property = |atom| {
 			Event::PropertyNotify(x11rb::protocol::xproto::PropertyNotifyEvent {
@@ -1738,13 +1794,45 @@ mod tests {
 
 			/// Open a window of `class` filled with `pixel`.
 			fn open(&self, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
+				let root = self.connection.setup().roots[self.screen].root;
+				self.open_in(root, class, title, at, pixel)
+			}
+
+			/// Open a client inside a frame, as a window manager without the
+			/// EWMH client lists does: the frame, then the client.
+			fn framed(&self, class: &str, title: &str, at: Rectangle) -> (XWindow, XWindow) {
+				let root = self.connection.setup().roots[self.screen].root;
+				let frame = self.open_in(root, "", "", at, 0);
+				let inside = Rectangle {
+					x: 0,
+					y: 20,
+					width: at.width,
+					height: at.height - 20,
+				};
+				let client = self.open_in(frame, class, title, inside, 0);
+				// `NormalState` and no icon window.
+				self.connection
+					.change_property32(
+						PropMode::REPLACE,
+						client,
+						self.atoms.wm_state,
+						self.atoms.wm_state,
+						&[1, 0],
+					)
+					.unwrap()
+					.check()
+					.unwrap();
+				(frame, client)
+			}
+
+			fn open_in(&self, parent: XWindow, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
 				let screen = &self.connection.setup().roots[self.screen];
 				let window = self.connection.generate_id().unwrap();
 				self.connection
 					.create_window(
 						screen.root_depth,
 						window,
-						screen.root,
+						parent,
 						at.x,
 						at.y,
 						at.width,
@@ -1898,6 +1986,34 @@ mod tests {
 			assert!(icon("MoqList", 16).unwrap().is_some(), "the other window still has it");
 			client.close(second);
 			assert!(matches!(icon("MoqList", 16), Err(Error::SourceUnavailable(_))));
+		}
+
+		#[test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		fn xvfb_lists_the_client_inside_a_frame() {
+			let client = Client::new();
+			let (frame, window) = client.framed(
+				"MoqFramed",
+				"framed",
+				Rectangle {
+					x: 300,
+					y: 600,
+					width: 300,
+					height: 220,
+				},
+			);
+			let desktop = desktop().unwrap();
+			assert!(
+				listed(&desktop, frame).is_none(),
+				"the frame is not a window of its own"
+			);
+			let listed = listed(&desktop, window).expect("the client inside the frame");
+			assert_eq!((listed.app.as_str(), listed.title.as_str()), ("MoqFramed", "framed"));
+			assert_eq!(
+				listed.placements.first().map(|at| (at.x, at.y, at.width, at.height)),
+				Some((300, 620, 300, 200))
+			);
+			client.close(frame);
 		}
 
 		#[tokio::test]

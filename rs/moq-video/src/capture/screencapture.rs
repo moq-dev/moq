@@ -13,6 +13,7 @@
 //! display, so it can't run headless. Exercise it with `moq devices` plus
 //! `moq import capture --display/--window/--app`.
 
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
@@ -243,7 +244,19 @@ pub(super) fn snapshot(content: &SCShareableContent) -> Desktop {
 	};
 	// The main display first, as `DisplaySelection::default` opens it.
 	ids.sort_by_key(|&id| id != main);
-	let ids: Vec<(u32, String)> = ids.into_iter().map(|id| (id, id.to_string())).collect();
+	let ids: Vec<(u32, String)> = ids
+		.into_iter()
+		.filter_map(|id| match display_uuid(id) {
+			Some(uuid) => Some((id, uuid)),
+			None => {
+				tracing::warn!(
+					display = id,
+					"a display without a UUID cannot be named, so it is not listed"
+				);
+				None
+			}
+		})
+		.collect();
 	let screens: Vec<Screen<'_>> = ids
 		.iter()
 		.map(|(id, name)| {
@@ -348,19 +361,35 @@ fn executable(pid: i32) -> Option<String> {
 	String::from_utf8(path).ok()
 }
 
-/// Resolve a display by the id [`snapshot`] reports, its `CGDirectDisplayID`
-/// (`None` = the main display).
+#[link(name = "ColorSync", kind = "framework")]
+unsafe extern "C" {
+	/// Declared in ColorSync's `ColorSyncDevice.h`, which objc2 does not bind.
+	fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Option<NonNull<CFUUID>>;
+}
+
+/// A display's [`Display::id`]: its UUID, which names the monitor across
+/// reconnects and restarts, where its `CGDirectDisplayID` may change.
+fn display_uuid(display: u32) -> Option<String> {
+	// SAFETY: takes a plain id, and returns a +1 reference or null.
+	let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(display) }?;
+	// SAFETY: the reference is +1 and ours.
+	let uuid = unsafe { CFRetained::from_raw(uuid) };
+	CFUUID::new_string(None, Some(&uuid)).map(|uuid| uuid.to_string())
+}
+
+/// Resolve a display by the id [`snapshot`] reports (`None` = the main display).
 fn find_display(content: &SCShareableContent, device: Option<&str>) -> Result<Retained<SCDisplay>, Error> {
 	let displays = unsafe { content.displays() };
-	let wanted = match device {
-		None => objc2_core_graphics::CGMainDisplayID(),
-		Some(id) => id
-			.parse::<u32>()
-			.map_err(|_| Error::SourceUnavailable(format!("invalid display id {id:?}")))?,
-	};
+	let main = objc2_core_graphics::CGMainDisplayID();
 	(0..displays.count())
 		.map(|index| displays.objectAtIndex(index))
-		.find(|display| unsafe { display.displayID() } == wanted)
+		.find(|display| {
+			let id = unsafe { display.displayID() };
+			match device {
+				None => id == main,
+				Some(device) => display_uuid(id).is_some_and(|uuid| uuid.eq_ignore_ascii_case(device)),
+			}
+		})
 		.ok_or_else(|| match device {
 			None => Error::SourceUnavailable("no main display".to_string()),
 			Some(id) => Error::SourceUnavailable(format!("no display with id {id} (was it disconnected?)")),

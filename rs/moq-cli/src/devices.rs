@@ -99,7 +99,6 @@ fn kind(kind: moq_video::capture::CameraKind) -> &'static str {
 	match kind {
 		CameraKind::BuiltIn => "built in",
 		CameraKind::External => "external",
-		CameraKind::CaptureCard => "capture card",
 		CameraKind::Phone => "phone",
 		CameraKind::Virtual => "virtual",
 		_ => "other",

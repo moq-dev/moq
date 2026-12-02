@@ -16,10 +16,17 @@
 //! YUY2 at 1280x720) and then fail the link.
 
 use std::cell::RefCell;
-use std::os::fd::OwnedFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use ashpd::zbus;
+use ashpd::zbus::export::futures_core::Stream as _;
 use pipewire as pw;
 use pw::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -99,11 +106,17 @@ fn list_nodes(remote: Option<OwnedFd>, sandboxed: bool) -> Result<Vec<Node>, Err
 			}
 			Err(error) => return Err(err("pipewire connect", error)),
 		};
-		let registry = core.get_registry_rc().map_err(|e| err("pipewire registry", e))?;
-		let nodes = scan(&mainloop, &core, &registry)?;
-		let formats = formats_each(&mainloop, &core, &registry, &nodes)?;
-		Ok(convertible(nodes, formats).into_iter().map(|(node, _)| node).collect())
+		list_on(&mainloop, &core)
 	}
+}
+
+/// The camera nodes on `core` that offer a mode this backend converts, read
+/// through a registry of their own, which announces every node present.
+fn list_on(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<Vec<Node>, Error> {
+	let registry = core.get_registry_rc().map_err(|e| err("pipewire registry", e))?;
+	let nodes = scan(mainloop, core, &registry)?;
+	let formats = formats_each(mainloop, core, &registry, &nodes)?;
+	Ok(convertible(nodes, formats).into_iter().map(|(node, _)| node).collect())
 }
 
 /// Pairs each of `nodes` with its `formats` and keeps the nodes that offer a
@@ -167,27 +180,146 @@ fn merge(nodes: Vec<Node>, v4l2: Vec<Camera>) -> Vec<Camera> {
 
 /// Hears PipeWire camera nodes come and go for a camera watch: a connection of
 /// its own whose registry announces each node added and removed, dispatched
-/// when its loop's fd is readable.
+/// when its loop's fd is readable. Its listings run on the same connection,
+/// since a sandbox's portal remote is one socket that a second connection
+/// would share.
+///
+/// Fields drop in order: the listeners unlink through the proxies they listen
+/// on, so they go first.
 pub(in crate::capture) struct Registry {
-	mainloop: pw::main_loop::MainLoopRc,
-	_context: pw::context::ContextRc,
-	_core: pw::core::CoreRc,
-	_registry: pw::registry::RegistryRc,
 	_listener: pw::registry::Listener,
+	_core_listener: pw::core::Listener,
+	_registry: pw::registry::RegistryRc,
+	core: pw::core::CoreRc,
+	_context: pw::context::ContextRc,
+	mainloop: pw::main_loop::MainLoopRc,
 	/// Set when a camera came or went, and taken by [`dispatch`](Self::dispatch).
 	changed: Rc<std::cell::Cell<bool>>,
-	/// The portal's remote in a sandbox, duplicated for each listing.
-	remote: Option<OwnedFd>,
-	sandboxed: bool,
+	/// Set when the connection failed, such as the daemon going away.
+	failed: Rc<RefCell<Option<Error>>>,
+}
+
+/// How a camera watch reaches PipeWire, settled before its thread starts,
+/// since asking the portal may wait on the user.
+pub(in crate::capture) enum Access {
+	/// The session's socket, outside a sandbox.
+	Session,
+	/// The camera portal's remote.
+	Portal(OwnedFd),
+	/// A sandbox whose camera portal reports no camera: the portal hands out a
+	/// remote only once one is attached.
+	Absent(Presence),
+}
+
+impl Access {
+	pub(in crate::capture) async fn new() -> Result<Self, Error> {
+		if !ashpd::is_sandboxed() {
+			return Ok(Self::Session);
+		}
+		let portal = ashpd::desktop::camera::Camera::new()
+			.await
+			.map_err(|e| err("camera portal", e))?;
+		// Subscribed before asking, so a camera attached in between is heard.
+		let changes = portal.receive_property_changed("IsCameraPresent").await;
+		match grant(&portal).await? {
+			Some(fd) => Ok(Self::Portal(fd)),
+			None => Ok(Self::Absent(Presence::new(changes)?)),
+		}
+	}
+}
+
+/// Follows the camera portal's `IsCameraPresent` for a sandboxed camera watch
+/// that started with no camera, and asks for the portal's remote once one is
+/// attached. Its futures wake the watch's thread through a socket it polls.
+pub(in crate::capture) struct Presence {
+	changes: zbus::proxy::PropertyStream<'static, bool>,
+	/// Asking for access and the remote, after the portal reported a change.
+	asking: Option<Asking>,
+	/// Readable when a future woke.
+	wakes: UnixStream,
+	waker: Waker,
+}
+
+impl Presence {
+	fn new(changes: zbus::proxy::PropertyStream<'static, bool>) -> Result<Self, Error> {
+		let fail = |e: std::io::Error| err("camera portal wake socket", e);
+		let (wakes, wake) = UnixStream::pair().map_err(fail)?;
+		wakes.set_nonblocking(true).map_err(fail)?;
+		wake.set_nonblocking(true).map_err(fail)?;
+		let waker = Waker::from(Arc::new(Wake(wake)));
+		// The first pass polls the futures, which hands them the waker.
+		waker.wake_by_ref();
+		Ok(Self {
+			changes,
+			asking: None,
+			wakes,
+			waker,
+		})
+	}
+
+	/// The fd that turns readable when [`poll`](Self::poll) has work.
+	pub(in crate::capture) fn fd(&self) -> RawFd {
+		self.wakes.as_raw_fd()
+	}
+
+	/// Advance after a wake, returning the portal's remote once a camera is
+	/// attached and access granted.
+	pub(in crate::capture) fn poll(&mut self) -> Result<Option<OwnedFd>, Error> {
+		let mut drained = [0u8; 64];
+		loop {
+			match (&self.wakes).read(&mut drained) {
+				Ok(0) => break,
+				Ok(_) => continue,
+				Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+				Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(error) => return Err(err("camera portal wake socket", error)),
+			}
+		}
+		let mut cx = Context::from_waker(&self.waker);
+		loop {
+			if let Some(asking) = &mut self.asking {
+				let Poll::Ready(remote) = asking.as_mut().poll(&mut cx) else {
+					return Ok(None);
+				};
+				self.asking = None;
+				if let Some(remote) = remote? {
+					return Ok(Some(remote));
+				}
+			}
+			// The stream yields the current value first, then each change; each
+			// one asks again, which also rechecks that a camera is attached.
+			match Pin::new(&mut self.changes).poll_next(&mut cx) {
+				Poll::Pending => return Ok(None),
+				Poll::Ready(Some(_)) => self.asking = Some(Box::pin(portal())),
+				Poll::Ready(None) => {
+					return Err(Error::codec(anyhow::anyhow!(
+						"the camera portal stopped reporting whether a camera is attached"
+					)));
+				}
+			}
+		}
+	}
+}
+
+/// What [`portal`] returns, as a future [`Presence`] polls.
+type Asking = Pin<Box<dyn Future<Output = Result<Option<OwnedFd>, Error>> + Send>>;
+
+/// Wakes a [`Presence`] by making its socket readable.
+struct Wake(UnixStream);
+
+impl std::task::Wake for Wake {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		// A full socket already holds a wake, and a closed one has no watch
+		// left to wake.
+		let _ = (&self.0).write(&[0]);
+	}
 }
 
 impl Registry {
-	/// The portal's remote in a sandbox, asked for before the watch's thread
-	/// starts, since asking may wait on the user.
-	pub(in crate::capture) async fn remote() -> Result<Option<OwnedFd>, Error> {
-		remote().await
-	}
-
 	/// Connect for a watch, through the portal's `remote` in a sandbox. A host
 	/// without a PipeWire session has no PipeWire cameras to hear of: `None`.
 	pub(in crate::capture) fn connect(remote: Option<OwnedFd>) -> Result<Option<Self>, Error> {
@@ -195,12 +327,7 @@ impl Registry {
 		pw::init();
 		let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("pipewire main loop", e))?;
 		let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("pipewire context", e))?;
-		let connected = remote
-			.as_ref()
-			.map(OwnedFd::try_clone)
-			.transpose()
-			.map_err(|e| err("duplicate the camera portal's remote", e))?;
-		let core = match super::connect(&context, connected) {
+		let core = match super::connect(&context, remote) {
 			Ok(core) => core,
 			Err(error) if !sandboxed => {
 				tracing::debug!(%error, "no PipeWire session to hear cameras from");
@@ -235,43 +362,60 @@ impl Registry {
 				}
 			})
 			.register();
+		let failed = Rc::new(RefCell::new(None));
+		let core_listener = core
+			.add_listener_local()
+			.error({
+				let failed = failed.clone();
+				move |id, _, _, message| {
+					if id == pw::core::PW_ID_CORE {
+						failed
+							.borrow_mut()
+							.get_or_insert_with(|| err("the PipeWire connection failed", message));
+					}
+				}
+			})
+			.register();
 		Ok(Some(Self {
-			mainloop,
-			_context: context,
-			_core: core,
-			_registry: registry,
 			_listener: listener,
+			_core_listener: core_listener,
+			_registry: registry,
+			core,
+			_context: context,
+			mainloop,
 			changed,
-			remote,
-			sandboxed,
+			failed,
 		}))
 	}
 
 	/// The fd that turns readable when the registry has something to say.
-	pub(in crate::capture) fn fd(&self) -> std::os::fd::RawFd {
-		use std::os::fd::AsRawFd;
+	pub(in crate::capture) fn fd(&self) -> RawFd {
 		self.mainloop.loop_().fd().as_raw_fd()
 	}
 
 	/// Dispatch what the registry announced, returning whether a camera came
-	/// or went.
-	pub(in crate::capture) fn dispatch(&self) -> bool {
+	/// or went, or the error that ended the connection.
+	pub(in crate::capture) fn dispatch(&self) -> Result<bool, Error> {
 		self.mainloop
 			.loop_()
 			.iterate(pw::loop_::Timeout::Finite(Duration::ZERO));
-		self.changed.replace(false)
+		self.check()?;
+		Ok(self.changed.replace(false))
 	}
 
-	/// The PipeWire cameras merged into `v4l2`, as [`cameras`] lists them, on a
-	/// connection of their own.
+	/// The PipeWire cameras merged into `v4l2`, as [`cameras`] lists them.
 	pub(in crate::capture) fn cameras(&self, v4l2: Vec<Camera>) -> Result<Vec<Camera>, Error> {
-		let remote = self
-			.remote
-			.as_ref()
-			.map(OwnedFd::try_clone)
-			.transpose()
-			.map_err(|e| err("duplicate the camera portal's remote", e))?;
-		Ok(merge(list_nodes(remote, self.sandboxed)?, v4l2))
+		let nodes = list_on(&self.mainloop, &self.core)?;
+		self.check()?;
+		Ok(merge(nodes, v4l2))
+	}
+
+	/// The error that ended the connection, if one did.
+	fn check(&self) -> Result<(), Error> {
+		match self.failed.borrow_mut().take() {
+			Some(error) => Err(error),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -343,6 +487,11 @@ async fn portal() -> Result<Option<OwnedFd>, Error> {
 	let portal = ashpd::desktop::camera::Camera::new()
 		.await
 		.map_err(|e| err("camera portal", e))?;
+	grant(&portal).await
+}
+
+/// [`portal`], through `portal`.
+async fn grant(portal: &ashpd::desktop::camera::Camera) -> Result<Option<OwnedFd>, Error> {
 	if !portal.is_present().await.map_err(|e| err("camera portal", e))? {
 		return Ok(None);
 	}

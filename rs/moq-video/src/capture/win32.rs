@@ -30,8 +30,9 @@ use windows::Win32::Devices::Properties::{
 	DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_STRING, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-	APPMODEL_ERROR_NO_APPLICATION, CloseHandle, DEVPROPKEY, E_ACCESSDENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
-	HANDLE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, SIZE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+	APPMODEL_ERROR_NO_APPLICATION, CloseHandle, DEVPROPKEY, E_ACCESSDENIED, ERROR_ACCESS_DENIED,
+	ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, SIZE,
+	WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -223,13 +224,23 @@ struct Target {
 }
 
 /// The monitor shown on each active GDI device, by the device's name.
+///
+/// A session without access to the console's display configuration, such as
+/// a Remote Desktop one, gets none, and its displays list by their GDI names.
 fn targets() -> Result<HashMap<String, Target>, Error> {
+	let denied = || {
+		tracing::debug!("the display configuration is not this session's to read; listing displays by GDI name");
+		Ok(HashMap::new())
+	};
 	let paths = loop {
 		let (mut path_count, mut mode_count) = (0u32, 0u32);
 		// SAFETY: both counts outlive the call.
-		unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
-			.ok()
-			.map_err(|e| error("size the display configuration", e))?;
+		let sized = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) };
+		// Documented as the answer to a session off the console.
+		if sized == ERROR_ACCESS_DENIED {
+			return denied();
+		}
+		sized.ok().map_err(|e| error("size the display configuration", e))?;
 		let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
 		let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
 		// SAFETY: each array holds as many entries as its count says.
@@ -246,6 +257,9 @@ fn targets() -> Result<HashMap<String, Target>, Error> {
 		// The configuration grew between the two calls; size it again.
 		if result == ERROR_INSUFFICIENT_BUFFER {
 			continue;
+		}
+		if result == ERROR_ACCESS_DENIED {
+			return denied();
 		}
 		result.ok().map_err(|e| error("read the display configuration", e))?;
 		paths.truncate(path_count as usize);
@@ -419,9 +433,7 @@ fn app(handle: HWND, processes: &mut HashMap<u32, Option<String>>) -> Option<Str
 
 /// The app a process belongs to, by an identity that is the same after it
 /// restarts: a packaged app's application user model id, otherwise the
-/// executable's path. moq-audio names an app the same way, so a picker can
-/// pair a window with its app's audio. `None` if the process is gone or not
-/// ours to query.
+/// executable's path. `None` if the process is gone or not ours to query.
 fn identity(pid: u32) -> Option<String> {
 	// SAFETY: opening a process by id borrows nothing.
 	let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
@@ -504,20 +516,28 @@ fn description(path: &str) -> Option<String> {
 	let mut data = vec![0u8; size as usize];
 	// SAFETY: `data` holds the `size` bytes it is told of.
 	unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }.ok()?;
-	let query = |key: &str| -> Option<&[u16]> {
+	// `length` counts a string value's 16-bit units, and a `binary` value's
+	// bytes, which `Translation` holds as 16-bit units.
+	let query = |key: &str, binary: bool| -> Option<&[u16]> {
 		let mut value: *mut c_void = std::ptr::null_mut();
 		let mut length = 0u32;
 		// SAFETY: `data` is a version resource, which the returned pointer
-		// points into; `length` counts its 16-bit units (or bytes for binary
-		// values, which `Translation` holds as pairs of 16-bit units).
+		// points into.
 		let found = unsafe { VerQueryValueW(data.as_ptr().cast(), &HSTRING::from(key), &mut value, &mut length) };
-		(found.as_bool() && !value.is_null())
-			.then(|| unsafe { std::slice::from_raw_parts(value.cast::<u16>(), length as usize) })
+		let units = match binary {
+			true => length as usize / 2,
+			false => length as usize,
+		};
+		// SAFETY: the value holds `units` 16-bit units, inside `data`.
+		(found.as_bool() && !value.is_null()).then(|| unsafe { std::slice::from_raw_parts(value.cast::<u16>(), units) })
 	};
 	// Pairs of language and code page; a description is under the first.
-	let translation = query(r"\VarFileInfo\Translation")?;
+	let translation = query(r"\VarFileInfo\Translation", true)?;
 	let (language, page) = (*translation.first()?, *translation.get(1)?);
-	let description = query(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
+	let description = query(
+		&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"),
+		false,
+	)?;
 	Some(wide(description).trim().to_string())
 }
 
@@ -665,21 +685,24 @@ pub(super) fn camera_kind(link: &str) -> Option<CameraKind> {
 			unsafe { CM_Get_DevNode_PropertyW(node, key, kind, buffer, size, 0) }
 		})
 	};
+	let enumerator = node_property(&DEVPKEY_Device_EnumeratorName, DEVPROP_TYPE_STRING).map(|name| string(&name));
+	// A software device, such as a camera made with `MFCreateVirtualCamera`,
+	// which also sits in the computer's own container.
+	if enumerator
+		.as_deref()
+		.is_some_and(|name| name.eq_ignore_ascii_case("SWD"))
+	{
+		return Some(CameraKind::Virtual);
+	}
 	// Part of the computer, such as a laptop's camera, whatever bus it is on.
 	let built_in = node_property(&DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN)
 		.is_some_and(|value| value.first().is_some_and(|value| *value != 0));
 	if built_in {
 		return Some(CameraKind::BuiltIn);
 	}
-	let enumerator = string(&node_property(&DEVPKEY_Device_EnumeratorName, DEVPROP_TYPE_STRING)?);
-	if enumerator.eq_ignore_ascii_case("USB") {
-		Some(CameraKind::External)
-	} else if enumerator.eq_ignore_ascii_case("SWD") {
-		// A software device, such as a camera made with `MFCreateVirtualCamera`.
-		Some(CameraKind::Virtual)
-	} else {
-		None
-	}
+	enumerator
+		.is_some_and(|name| name.eq_ignore_ascii_case("USB"))
+		.then_some(CameraKind::External)
 }
 
 /// Read a device property of the `expected` type through `get`, which takes
@@ -1381,6 +1404,15 @@ mod tests {
 	async fn windows_names_and_icons_unpackaged_and_packaged_apps() {
 		kio::clock::host_time();
 		let mut watch = Watch::desktop(WindowEvents::default()).await.unwrap();
+		// Windows open before the test are the user's, and left alone.
+		let before: HashSet<String> = watch
+			.next()
+			.await
+			.unwrap()
+			.windows
+			.into_iter()
+			.map(|window| window.id)
+			.collect();
 		let charmap = r"C:\Windows\System32\charmap.exe";
 		let mut child = std::process::Command::new(charmap).spawn().unwrap();
 		// Explorer hands the launch to the app and exits.
@@ -1389,9 +1421,23 @@ mod tests {
 			.status()
 			.unwrap();
 		let wanted = [charmap, CALCULATOR];
-		let has = |desktop: &Desktop, app: &str| desktop.apps.iter().any(|listed| listed.id.eq_ignore_ascii_case(app));
+		let opened = |desktop: &Desktop| -> Vec<String> {
+			desktop
+				.windows
+				.iter()
+				.filter(|window| !before.contains(&window.id))
+				.filter(|window| wanted.iter().any(|app| window.app.eq_ignore_ascii_case(app)))
+				.map(|window| window.id.clone())
+				.collect()
+		};
 		let desktop = until(&mut watch, "Character Map and Calculator", |desktop| {
-			wanted.iter().all(|app| has(desktop, app))
+			let opened = opened(desktop);
+			wanted.iter().all(|app| {
+				desktop
+					.windows
+					.iter()
+					.any(|window| opened.contains(&window.id) && window.app.eq_ignore_ascii_case(app))
+			})
 		})
 		.await;
 
@@ -1432,17 +1478,14 @@ mod tests {
 		}
 
 		// Calculator's window belongs to ApplicationFrameHost, yet lists as Calculator's.
-		for window in desktop
-			.windows
-			.iter()
-			.filter(|window| wanted.iter().any(|app| window.app.eq_ignore_ascii_case(app)))
-		{
-			let handle: usize = window.id.trim_start_matches("window:").parse().unwrap();
+		let opened = opened(&desktop);
+		for id in &opened {
+			let handle: usize = id.trim_start_matches("window:").parse().unwrap();
 			// SAFETY: asks the window to close, as its close button does.
 			unsafe { PostMessageW(Some(HWND(handle as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
 		}
-		until(&mut watch, "both apps close", |desktop| {
-			!wanted.iter().any(|app| has(desktop, app))
+		until(&mut watch, "both windows close", |desktop| {
+			!desktop.windows.iter().any(|window| opened.contains(&window.id))
 		})
 		.await;
 		let _ = child.wait();

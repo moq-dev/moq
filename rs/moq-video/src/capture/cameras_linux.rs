@@ -15,7 +15,7 @@ use crate::Error;
 /// Follow the cameras.
 pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
 	#[cfg(feature = "pipewire")]
-	let remote = super::pipewire::camera::Registry::remote().await?;
+	let access = super::pipewire::camera::Access::new().await?;
 	let publisher = Arc::new(Publisher::new());
 	let (stop, stopped) = UnixStream::pair().map_err(|e| Error::codec(anyhow::anyhow!("camera watch stop: {e}")))?;
 	let thread = std::thread::Builder::new()
@@ -24,7 +24,7 @@ pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
 			let publisher = publisher.clone();
 			move || {
 				#[cfg(feature = "pipewire")]
-				let result = follow(&publisher, &stopped, remote);
+				let result = follow(&publisher, &stopped, access);
 				#[cfg(not(feature = "pipewire"))]
 				let result = follow(&publisher, &stopped);
 				if let Err(error) = result {
@@ -61,25 +61,29 @@ impl Drop for Follower {
 fn follow(
 	publisher: &Publisher<Vec<Camera>>,
 	stop: &UnixStream,
-	#[cfg(feature = "pipewire")] remote: Option<OwnedFd>,
+	#[cfg(feature = "pipewire")] access: super::pipewire::camera::Access,
 ) -> Result<(), Error> {
+	#[cfg(feature = "pipewire")]
+	use super::pipewire::camera::{Access, Registry};
+
 	let devices = Devices::watch()?;
 	#[cfg(feature = "pipewire")]
-	let registry = super::pipewire::camera::Registry::connect(remote)?;
-	let list = || -> Result<Vec<Camera>, Error> {
-		let cameras = super::v4l2::cameras()?;
-		#[cfg(feature = "pipewire")]
-		let cameras = match &registry {
-			Some(registry) => registry.cameras(cameras)?,
-			None => cameras,
-		};
-		Ok(cameras)
+	let (mut registry, mut presence) = match access {
+		Access::Session => (Registry::connect(None)?, None),
+		Access::Portal(remote) => (Registry::connect(Some(remote))?, None),
+		Access::Absent(presence) => (None, Some(presence)),
 	};
 	let mut pace = Pace::default();
 	pace.changed();
 	loop {
 		if pace.due(Instant::now()) {
-			publisher.publish(list()?);
+			let cameras = super::v4l2::cameras()?;
+			#[cfg(feature = "pipewire")]
+			let cameras = match &registry {
+				Some(registry) => registry.cameras(cameras)?,
+				None => cameras,
+			};
+			publisher.publish(cameras);
 		}
 		let timeout = pace.timeout(Instant::now()).map_or(-1, |wait| {
 			// Round up, so a wait never ends just short of the deadline.
@@ -91,11 +95,19 @@ fn follow(
 			revents: 0,
 		};
 		#[cfg(feature = "pipewire")]
-		let pipewire = registry.as_ref().map_or(-1, |registry| registry.fd());
+		let (pipewire, portal) = (
+			registry.as_ref().map_or(-1, Registry::fd),
+			presence.as_ref().map_or(-1, |presence| presence.fd()),
+		);
 		#[cfg(not(feature = "pipewire"))]
-		let pipewire = -1;
+		let (pipewire, portal) = (-1, -1);
 		// poll(2) skips an entry whose fd is negative.
-		let mut fds = [poll(stop.as_raw_fd()), poll(devices.0.as_raw_fd()), poll(pipewire)];
+		let mut fds = [
+			poll(stop.as_raw_fd()),
+			poll(devices.0.as_raw_fd()),
+			poll(pipewire),
+			poll(portal),
+		];
 		// SAFETY: `fds` holds as many entries as it says, and outlives the call.
 		if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
 			let error = std::io::Error::last_os_error();
@@ -111,7 +123,19 @@ fn follow(
 			pace.changed();
 		}
 		#[cfg(feature = "pipewire")]
-		if fds[2].revents != 0 && registry.as_ref().is_some_and(|registry| registry.dispatch()) {
+		if fds[2].revents != 0
+			&& let Some(registry) = &registry
+			&& registry.dispatch()?
+		{
+			pace.changed();
+		}
+		#[cfg(feature = "pipewire")]
+		if fds[3].revents != 0
+			&& let Some(follower) = &mut presence
+			&& let Some(remote) = follower.poll()?
+		{
+			presence = None;
+			registry = Registry::connect(Some(remote))?;
 			pace.changed();
 		}
 	}
@@ -272,8 +296,12 @@ mod vivid {
 		sudo("modprobe -r vivid");
 		until(&mut watch, "vivid unload", |cameras| vivid(cameras).is_none()).await;
 		// The runner's user is not in the video group, so the nodes become
-		// openable, and listed, only once their permissions change.
-		sudo("modprobe vivid && udevadm settle && chmod a+rw /dev/video*");
+		// openable, and listed, only once their permissions change: vivid's
+		// own, leaving the host's other cameras as they were.
+		sudo(
+			"modprobe vivid && udevadm settle && for node in /sys/class/video4linux/video*; do \
+			 case \"$(cat \"$node/name\")\" in vivid-*) chmod a+rw \"/dev/${node##*/}\";; esac; done",
+		);
 		let cameras = until(&mut watch, "vivid load", |cameras| vivid(cameras).is_some()).await;
 		assert_eq!(vivid(&cameras).unwrap().kind, Some(CameraKind::Virtual));
 	}

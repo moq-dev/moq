@@ -22733,7 +22733,10 @@ rec {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
             target = { target, features }: ("macos" == target."os" or null);
-            features = [ "CGDirectDisplay" ];
+            features = [
+              "CGDirectDisplay"
+              "CGWindow"
+            ];
           }
           {
             name = "objc2-core-media";

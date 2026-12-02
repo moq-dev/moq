@@ -644,6 +644,9 @@ pub async fn desktop() -> Result<Desktop, Error> {
 	}
 }
 
+/// The largest icon [`icon`] draws, so its pixels stay a bounded allocation.
+const ICON_LIMIT: u32 = 1024;
+
 /// The icon of the app with this [`App::id`], scaled to fit within `size` x
 /// `size` pixels, or `None` when it has none. Never a made-up one, such as a
 /// system's generic program icon.
@@ -652,8 +655,14 @@ pub async fn desktop() -> Result<Desktop, Error> {
 /// on every change. macOS reads the app bundle's icon, Windows the
 /// executable's or package's icon, and X11 the `_NET_WM_ICON` an open window
 /// of the app sets, so on X11 the app needs a window open. Wayland refuses, as
-/// [`desktop`] does.
+/// [`desktop`] does. A `size` over 1024, larger than any system stores an
+/// icon, is refused with [`Error::UnsupportedConfig`].
 pub async fn icon(app: &str, size: u32) -> Result<Option<Icon>, Error> {
+	if size > ICON_LIMIT {
+		return Err(Error::UnsupportedConfig(format!(
+			"an icon {size} pixels on a side; the most is {ICON_LIMIT}"
+		)));
+	}
 	let app = app.to_string();
 	let size = size.max(1);
 	#[cfg(target_os = "macos")]

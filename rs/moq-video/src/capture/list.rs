@@ -29,12 +29,9 @@ impl Camera {
 pub enum CameraKind {
 	/// Part of the computer or its display, such as a laptop's camera.
 	BuiltIn,
-	/// Plugged in, such as a USB webcam. A capture card that uses the same
-	/// device class as a webcam, as most USB ones do, reports this too: no
-	/// system tells them apart.
+	/// Plugged in, such as a USB webcam. A USB capture card reports this too,
+	/// since it uses the same device class as a webcam.
 	External,
-	/// A capture card or other video input that the system identifies as one.
-	CaptureCard,
 	/// A phone used as a camera, such as Continuity Camera.
 	Phone,
 	/// Made by software rather than a sensor, such as a virtual camera.
