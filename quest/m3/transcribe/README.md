@@ -145,7 +145,10 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
   when non-padding pairs arrive (rejected: cutting on 608 state resets;
   synthesizing 608 screen-state snapshots at every group start).
 - ✅ Keep [export](/quest/m3/transcribe/export.md) (WebVTT/SRT/HLS sidecars)
-  text-native (`vtt`, `ttml`, `utf8`, `transcript`) and limit
-  [caption export](/quest/m3/transcribe/caption-export.md) to captions missing
-  from the exported video's SEI (rejected: decoding `cea608` to WebVTT/SRT in
-  Rust inside `export.md`).
+  text-native (`vtt`, `ttml`, `utf8`, `transcript`), scope
+  [caption export](/quest/m3/transcribe/caption-export.md)'s SEI re-injection
+  to push container exporters (`ts`, `flv`, `fmp4`, `mkv`) for captions missing
+  from the exported video's SEI, and keep on-demand `moq-hls` stateless via
+  passthrough in-band SEI manifest declarations plus WebVTT sidecars (rejected:
+  decoding `cea608` to WebVTT/SRT in Rust inside `export.md`; injecting
+  stateful 608 SEI inside stateless on-demand `moq-hls` segments).
