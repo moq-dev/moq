@@ -304,7 +304,9 @@ features *shards:
     shards=("$@")
     ((${#shards[@]})) || shards=("${all[@]}")
     for shard in "${shards[@]}"; do
-        if [[ " ${all[*]} " != *" $shard "* ]]; then
+        known=0
+        for name in "${all[@]}"; do [[ $shard == "$name" ]] && known=1; done
+        if ((!known)); then
             (IFS="|"; echo "usage: just rs features [${all[*]}]..." >&2)
             exit 2
         fi
