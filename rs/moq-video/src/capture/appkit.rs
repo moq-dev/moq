@@ -723,9 +723,9 @@ function run(argv) {
 			..Default::default()
 		};
 		let mut stream = crate::capture::open(&config).await.expect("open a picture");
-		let start = (std::time::Instant::now(), cpu());
+		let start = (kio::clock::Instant::now(), cpu());
 		let mut frames = 0;
-		while start.0.elapsed() < span {
+		while kio::clock::Instant::now().saturating_duration_since(start.0) < span {
 			let frame = stream.read().await.unwrap().expect("a frame");
 			assert!(
 				matches!(frame.surface, crate::Surface::I420(_)),
@@ -734,7 +734,8 @@ function run(argv) {
 			assert!(frame.size().width <= width && frame.size().height <= height);
 			frames += 1;
 		}
-		let share = (cpu() - start.1).as_secs_f64() / start.0.elapsed().as_secs_f64();
+		let elapsed = kio::clock::Instant::now().saturating_duration_since(start.0);
+		let share = (cpu() - start.1).as_secs_f64() / elapsed.as_secs_f64();
 		(frames, share)
 	}
 

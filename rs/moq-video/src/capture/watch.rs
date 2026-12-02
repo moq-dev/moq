@@ -95,6 +95,28 @@ impl<T: Clone> Watch<T> {
 		}
 	}
 
+	/// Wait for the backend's first list, so a backend that fails while
+	/// starting fails the open rather than the first [`next`](Self::next).
+	#[cfg(any(target_os = "windows", target_os = "linux", test))]
+	pub(super) async fn started(self) -> Result<Self, Error> {
+		kio::wait(|waiter| {
+			let polled = self.latest.poll(waiter, |latest| match (&latest.error, &latest.value) {
+				(Some(error), _) => Poll::Ready(Err(error.clone())),
+				(None, Some(_)) => Poll::Ready(Ok(())),
+				_ => Poll::Pending,
+			});
+			polled.map(|started| {
+				started.unwrap_or_else(|_| {
+					Err(Error::codec(anyhow::anyhow!(
+						"capture watch ended before its first list"
+					)))
+				})
+			})
+		})
+		.await?;
+		Ok(self)
+	}
+
 	/// The current list, at once on the first call, then each time it differs
 	/// from what this returned last.
 	///
@@ -271,6 +293,26 @@ mod tests {
 				matches!(now(&mut watch), Poll::Ready(Err(Error::SourceUnavailable(message))) if message == "first")
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn started_waits_for_the_first_list_and_reports_a_failed_start() {
+		let publisher = Publisher::new();
+		publisher.publish(vec![1]);
+		let mut started = watch(&publisher).started().await.expect("started");
+		assert!(
+			matches!(now(&mut started), Poll::Ready(Ok(list)) if list == [1]),
+			"the first list is still unread"
+		);
+
+		let failed = Publisher::<Vec<u32>>::new();
+		failed.fail(Error::Unsupported("no hooks".into()));
+		assert!(matches!(watch(&failed).started().await, Err(Error::Unsupported(_))));
+
+		let dropped = Publisher::<Vec<u32>>::new();
+		let pending = watch(&dropped);
+		drop(dropped);
+		assert!(pending.started().await.is_err());
 	}
 
 	#[test]
