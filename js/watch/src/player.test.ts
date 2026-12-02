@@ -316,3 +316,45 @@ test("Player keeps placing its group's playhead while its catalog is gone, and l
 		player.close();
 	}
 });
+
+test("Player keeps placing its group's playhead while a returning catalog's video is still being probed", async () => {
+	let release: (supported: boolean) => void = () => {};
+	let held = false;
+	using _decoders = stubSupport({
+		video: () => (held ? new Promise<boolean>((resolve) => (release = resolve)) : true),
+		audio: () => true,
+	});
+	const rendition = (codec: string) =>
+		Catalog.VideoConfigSchema.parse({ codec, container: { kind: "legacy" }, codedWidth: 640, codedHeight: 360 });
+	const catalog = new Signal<Catalog.Root | undefined>({
+		video: { renditions: { a: rendition("avc1.640028") } },
+	} as Catalog.Root);
+	const player = new Player({
+		name: Path.from("live"),
+		catalogFormat: "manual",
+		catalog,
+		video: { visible: "always" },
+	});
+	try {
+		const config = player.video.source.out.config;
+		while (config.peek() === undefined) await config.changed();
+		await flush();
+		expect(player.sync.video.peek()).toBe(true);
+
+		// The publisher restarts: its catalog goes, then returns with a rendition still to be probed.
+		held = true;
+		catalog.set(undefined);
+		await flush();
+		catalog.set({ video: { renditions: { b: rendition("avc1.64002a") } } } as Catalog.Root);
+		await flush();
+		expect(player.video.source.pending.peek()).toBe(true);
+		expect(player.sync.video.peek()).toBe(true);
+
+		release(true);
+		while (config.peek() === undefined) await config.changed();
+		await flush();
+		expect(player.sync.video.peek()).toBe(true);
+	} finally {
+		player.close();
+	}
+});

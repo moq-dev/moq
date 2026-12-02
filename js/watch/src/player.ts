@@ -282,12 +282,14 @@ export class Player {
 
 		// Only a member showing video places a group's playhead; audio or captions alone follow it. A
 		// failed decoder shows nothing until another source is selected, so it lets go too. A catalog
-		// gone, as while its publisher restarts, says nothing about video yet: the tile still shows it.
+		// gone, as while its publisher restarts, or one whose video is still being probed says nothing
+		// about video yet: the tile still shows it.
 		this.#signals.run((effect) => {
 			const catalog = effect.get(this.broadcast.out.catalog);
+			const known = catalog !== undefined && !effect.get(videoSource.pending);
 			const video =
 				effect.get(this.#videoEnabled) &&
-				(catalog === undefined || effect.get(videoSource.out.config) !== undefined) &&
+				(!known || effect.get(videoSource.out.config) !== undefined) &&
 				!effect.get(this.video.out.ended) &&
 				!effect.get(this.video.failed);
 			this.sync.video.set(video);
