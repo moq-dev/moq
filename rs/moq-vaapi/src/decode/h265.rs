@@ -12,7 +12,6 @@
 //! moment each picture decodes.
 
 use std::cell::RefCell;
-use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -173,14 +172,12 @@ impl Decoder {
 
 	/// Decodes one access unit into the ready queue, returning how many NAL units it held.
 	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<usize> {
-		let mut cursor = Cursor::new(access_unit);
 		let mut current: Option<CurrentPicture> = None;
-		let mut nalus = 0usize;
+		let mut count = 0usize;
 
-		// `Nalu::next` reports the end of the buffer as an error, so a truncated
-		// unit is indistinguishable from a complete one and simply stops us.
-		while let Ok(nalu) = Nalu::next(&mut cursor) {
-			nalus += 1;
+		for nalu in nalus(access_unit) {
+			let nalu = nalu?;
+			count += 1;
 			// A base-layer decoder discards the NAL units of every other layer
 			// (Annex A), whose parameter set ids would collide with its own.
 			if nalu.header.nuh_layer_id > 0 {
@@ -255,7 +252,7 @@ impl Decoder {
 			self.finish_picture(picture)?;
 		}
 
-		Ok(nalus)
+		Ok(count)
 	}
 
 	/// Moves the DPB to the ready queue and forgets the state the next picture
@@ -548,6 +545,33 @@ impl Decoder {
 
 /// Checks that `sps` describes something this decoder handles, and returns what
 /// its VA state is built for.
+/// The NAL units of an Annex B access unit. A parameter set or slice with a damaged header is an
+/// error rather than a unit skipped, which would leave the decoder on the set it replaced; any
+/// other damaged unit (an SEI, say) is skipped.
+fn nalus(access_unit: &[u8]) -> impl Iterator<Item = anyhow::Result<Nalu<'_>>> {
+	let mut starts = access_unit
+		.windows(3)
+		.enumerate()
+		.filter(|(_, window)| *window == [0, 0, 1])
+		.map(|(at, _)| at)
+		.peekable();
+	std::iter::from_fn(move || {
+		let start = starts.next()? + 3;
+		Some(&access_unit[start..starts.peek().copied().unwrap_or(access_unit.len())])
+	})
+	.filter(|bytes| bytes.iter().any(|&byte| byte != 0))
+	.filter_map(|bytes| {
+		let kind = NaluType::new(bytes[0] >> 1);
+		match Nalu::new(bytes) {
+			Ok(nalu) => Some(Ok(nalu)),
+			Err(e) if kind.is_slice() || matches!(kind, NaluType::Vps | NaluType::Sps | NaluType::Pps) => {
+				Some(Err(anyhow!("parse {kind:?} header: {e}")))
+			}
+			Err(_) => None,
+		}
+	})
+}
+
 fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// A.3: Main, Main 10, and Main Still Picture, either named or claimed
 	// through the compatibility flags, which is how a stream marks itself
@@ -945,6 +969,22 @@ fn build_slice_param(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_damaged_parameter_set_header_fails_but_other_units_skip() {
+		// nuh_temporal_id_plus1 0 makes a header invalid.
+		let unit = |header: [u8; 2]| [&[0, 0, 0, 1][..], &header, &[0x50]].concat();
+		let sei = unit([0x4e, 0x00]);
+		let pps = unit([0x44, 0x00]);
+		let good = unit([0x44, 0x01]);
+
+		let stream = [sei.clone(), good.clone(), vec![0, 0, 1]].concat();
+		let ok: Vec<_> = nalus(&stream).collect::<anyhow::Result<_>>().unwrap();
+		assert_eq!(ok.len(), 1);
+		assert_eq!(ok[0].header.type_, NaluType::Pps);
+
+		assert!(nalus(&[good, pps, sei].concat()).any(|nalu| nalu.is_err()));
+	}
 
 	/// An SPS this decoder takes: Main, 8-bit 4:2:0, 64x64.
 	fn main_sps() -> Sps {
