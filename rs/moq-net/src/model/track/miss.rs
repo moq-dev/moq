@@ -2344,6 +2344,12 @@ impl Lost {
 		self.order.push_back((now, run));
 	}
 
+	/// Forget every run the feed dropped for itself: a new subscription replacing it may
+	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped(&mut self) {
+		self.dropped.clear();
+	}
+
 	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
 	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
 		self.dropped.gaps(run)

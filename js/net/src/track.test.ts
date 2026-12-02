@@ -6626,8 +6626,9 @@ test("track: readers with the same lag and end share one pending join", () => {
 	}
 });
 
-// Readers waiting on the same join share its answer within the max it was asked under, since the
-// publisher starts a join past the groups its max expired: a wider reader asks again. The copy asks
+// Readers waiting on the same join share its answer within the max it was asked under, since a
+// relay starts a join no lower than the groups its own copy's max age bound expired: a wider reader
+// asks again. The copy asks
 // it upstream once, under the widest. Mirrors the Rust `a_received_copy_shares_a_join_answer_within_its_budget`.
 test("track: a received copy shares a join answer within its budget", () => {
 	const producer = receivedTrack({ timescale: Timescale.MILLI });

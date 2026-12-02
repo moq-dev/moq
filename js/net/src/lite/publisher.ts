@@ -1958,15 +1958,23 @@ export class Publisher {
 		// waits for where its whole feed starts. Mirrors the Rust `TrackRun::per_range`.
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
-		// A time range reaching back before the first group held names drops from its time.
-		// Start at a recorded drop there so the subscriber does not pass over it.
+		// A time range reaching back before the first group held names drops from its time: start
+		// there when a drop is recorded at the time or between it and that group, so the subscriber
+		// does not pass over it. Mirrors the Rust `TrackState::source_start`.
 		const historyStart = (ask: Asked | undefined, range: Resolved, from: bigint): bigint => {
+			const start = max(range.start, from);
 			const time = ask?.time;
 			if (time !== undefined && !range.floored && !perRange() && (range.end === undefined || time < range.end)) {
-				const first = hooks.nextSettledDrop(track, time, time + 1n);
-				if (first && first !== "pending" && first.reason !== "skip") return time;
+				const reach = max(start, time + 1n);
+				const until = range.end === undefined ? reach : min(reach, range.end);
+				for (let at = time; at < until; ) {
+					const run = hooks.nextSettledDrop(track, at, until);
+					if (!run || run === "pending") break;
+					if (run.reason !== "skip") return time;
+					at = run.end;
+				}
 			}
-			return max(range.start, from);
+			return start;
 		};
 
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up

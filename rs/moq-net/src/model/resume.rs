@@ -4039,6 +4039,7 @@ impl Reader {
 			}
 		}
 		let feeding = self.feeding();
+		let budget = self.budget();
 		let (start, end) = self.groups;
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
@@ -4049,11 +4050,14 @@ impl Reader {
 			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
 			// the copy received it as its upstream's verdict on groups there: a live join reaching
 			// back past groups its max expired is told of each, and reads them as gaps directly too.
-			let runs = match hole.error() == crate::StreamError::Old {
-				true => self
-					.received
-					.overlapping(&run)
+			// Only for a reader within the budget it was judged under: one widened since waits for
+			// the groups its wider budget asks upstream for again.
+			let runs: Vec<_> = match hole.error() == crate::StreamError::Old {
+				true => (self.received.overlapping(&run))
 					.map(|held| held.start.max(run.start)..held.end.min(run.end))
+					.flat_map(|held| budget.runs(held))
+					.filter(|(_, within)| hole.stale_budget().is_some_and(|stale| *within <= stale))
+					.map(|(held, _)| held)
 					.collect(),
 				false => vec![run],
 			};

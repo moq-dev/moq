@@ -743,9 +743,9 @@ pub(crate) enum SourceStart {
 struct JoinAnswer {
 	/// The group the join starts at, `None` for nothing to deliver.
 	start: Option<u64>,
-	/// The narrowest `max` the range was asked under before its answer, as a budget: the
-	/// publisher starts a join past the groups its `max` expired, so the start holds only for a
-	/// reader within it.
+	/// The narrowest `max` the range was asked under before its answer, as a budget: a relay
+	/// answering it starts no lower than the groups its own copy's max age bound expired, a bound
+	/// that `max` may have set, so the start holds only for a reader within it.
 	budget: Duration,
 	/// When it was recorded, by the join tick (see [`demand::Prefs::since`]): a reader that
 	/// began waiting later takes only a newer answer, since the live edge moved on.
@@ -2472,8 +2472,10 @@ impl TrackState {
 		});
 	}
 
-	/// Forget every run held as stale; see [`Producer::supersede_stale`].
+	/// Forget every run held as stale, and every run the replaced subscription dropped for
+	/// itself alone; see [`Producer::supersede_stale`].
 	fn supersede_stale(&mut self) -> RangeSet<u64> {
+		self.lost.forget_dropped();
 		let stale: RangeSet<u64> = self
 			.drops
 			.iter()
@@ -6961,8 +6963,9 @@ impl Producer {
 		self.state.read().unholdable(groups)
 	}
 
-	/// Forget every run held as stale: a new upstream subscription judges them afresh, and
-	/// may deliver them, so they are unknown again, and a reader that wants one fills it.
+	/// Forget every run held as stale, and every run the subscription it replaces dropped for
+	/// itself alone: a new upstream subscription judges them afresh, and may deliver them, so
+	/// they are unknown again, and a reader that wants one fills it.
 	/// Returns the runs forgotten; a group that arrived since its stale drop replaced it, so
 	/// it is not among them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -22807,6 +22810,19 @@ mod test {
 		write_group(&producer, 4000);
 		producer.drop_received(0..3000);
 		assert_eq!(producer.state.read().tail_floor(), 4000);
+	}
+
+	/// A new upstream subscription forgets the drops its predecessor made for itself alone:
+	/// the new one may deliver those groups.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_new_subscription_forgets_its_predecessors_drops() {
+		let producer = received_producer(Info::timed());
+		write_group(&producer, 0);
+		producer.drop_received(1..3);
+		assert!(producer.state.read().lost.holds(1..=2));
+		producer.supersede_stale();
+		assert!(!producer.state.read().lost.holds(1..=2));
 	}
 
 	/// An answer below the requested time may name a key the subscription then drops.

@@ -743,6 +743,50 @@ async fn a_time_start_in_a_recorded_drop() {
 	.await;
 }
 
+/// A time start before the first group held names the drops recorded between them.
+#[kio::test]
+async fn a_time_start_before_a_recorded_drop() {
+	check(Case {
+		name: "time before a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(3000, 3500),
+			Step::Release,
+			Step::Append(4000),
+			Step::Append(5000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 3000..3500 not found", "group 4000", "group 5000"],
+		ordered: &["gap 3000..3500 not found", "group 4000", "group 5000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time start inside a held group starts at that group, past a drop recorded above it.
+#[kio::test]
+async fn a_time_start_in_a_group_below_a_recorded_drop() {
+	check(Case {
+		name: "time in a group below a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(0, 3000),
+			Step::Release,
+			Step::Append(2000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["group 2000", "gap 2001..3000 not found", "group 4000"],
+		ordered: &["group 2000", "gap 2001..3000 not found", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
 /// A bounded range can be answered wholly by drops, with no group reaching the copy.
 #[kio::test]
 async fn a_bounded_time_range_in_evicted_groups() {

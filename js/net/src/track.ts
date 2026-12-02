@@ -1171,9 +1171,9 @@ type JoinAnswer = {
 	/** The group the join starts at, undefined for nothing to deliver. */
 	start?: bigint;
 	/**
-	 * The narrowest max the range was asked under before its answer, as a budget in milliseconds:
-	 * the publisher starts a join past the groups its max expired, so the start holds only for a
-	 * reader within it.
+	 * The narrowest max the range was asked under before its answer, as a budget in milliseconds: a
+	 * relay answering it starts no lower than the groups its own copy's max age bound expired, a bound
+	 * that max may have set, so the start holds only for a reader within it.
 	 */
 	budget: number;
 	/** When it was recorded: a reader that began waiting later takes only a newer answer, since the live edge moved on. */

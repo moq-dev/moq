@@ -497,6 +497,24 @@ const cases: Case[] = [
 		early: ["gap 2500..3000 not found", "group 4000", "group 5000"],
 		ordered: ["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
 	},
+	// A time start before the first group held names the drops recorded between them.
+	{
+		name: "time before a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [3000, 3500] }, "release", { append: 4000 }, { append: 5000 }],
+		after: ["finish"],
+		early: ["gap 3000..3500 not found", "group 4000", "group 5000"],
+		ordered: ["gap 3000..3500 not found", "group 4000", "group 5000", "end"],
+	},
+	// A time start inside a held group starts at that group, past a drop recorded above it.
+	{
+		name: "time in a group below a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 2000 }, { append: 4000 }],
+		after: ["finish"],
+		early: ["group 2000", "gap 2001..3000 not found", "group 4000"],
+		ordered: ["group 2000", "gap 2001..3000 not found", "group 4000", "end"],
+	},
 	// A bounded range can be answered wholly by drops, with no group reaching the copy.
 	{
 		name: "bounded time in a recorded drop",

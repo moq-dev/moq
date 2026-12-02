@@ -13085,8 +13085,9 @@ struct SubStream {
 	/// [`track::Producer::answer_join`]): one with none is still unanswered.
 	join_ticks: std::collections::BTreeMap<u64, u64>,
 	/// The narrowest max age each live join range was asked under up to its answer, or each
-	/// placed one ever, by Range ID, beside the one it asks now: its publisher starts it past the groups
-	/// that max expired, so the answer places only readers within it.
+	/// placed one ever, by Range ID, beside the one it asks now: a relay answering it starts no lower
+	/// than the groups its own copy's max age bound expired, a bound that max may have set, so the
+	/// answer places only readers within it.
 	join_budgets: std::collections::BTreeMap<u64, Duration>,
 	/// What [`Self::declare`] last declared on the copy, so an unchanged one is not declared
 	/// again: each declaration restarts the grace of the gaps above it.
