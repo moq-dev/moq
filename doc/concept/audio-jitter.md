@@ -549,7 +549,9 @@ So each track's anchor follows its arrivals later on sustained evidence. A
 track's arrivals fall into back-to-back windows of `WINDOW` of arrival time, the
 arrival that closes one counting in it and opening the next. When a window
 closes and every arrival in it trailed the track's anchor by more than **half
-the delay**, the anchor moves later to the window's earliest arrival. The
+the delay** it would hold alone (a player grouped with others measures against
+that, not the gap to the group's slowest member it also holds), the anchor moves
+later to the window's earliest arrival. The
 reference is still the earliest anchor, so it moves fully once every arriving
 track has followed; a track that stops arriving keeps its anchor and holds the
 reference where it was.

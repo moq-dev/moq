@@ -1887,6 +1887,99 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("keeps a tile that joined and fit in step when the playhead then moves sooner", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2400);
+		await flush();
+		// B joins with a backlog 1s old, draining to its true path, 3ms faster than A's: it fits.
+		const b = member(group, 1000);
+		await flush();
+		for (let ts = 7440 - 3997 - 1000; ts <= 7440 - 3997; ts += 40) b.video.received(Duration.millis(ts), at(7440));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		// One of A's frames arrives 5ms sooner than any before: B still fits, and is not flagged.
+		a.video.received(Duration.millis(7480 - 3995), at(7480));
+		b.video.received(Duration.millis(7480 - 3997), at(7480));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("keeps a wall's playhead when every member stops showing video while audio still arrives", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4300, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		// The tab goes to the background: no member shows video, but A's audio keeps arriving.
+		a.sync.video.set(false);
+		b.sync.video.set(false);
+		const audio = a.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		steady(audio, 4000, 7140, 400);
+		await flush();
+		// Members playing audio place the playhead where none shows video: A stays locked to one.
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.position()).toBe(clock.now().since(Instant.ZERO).asMillis() - (a.sync.anchor() ?? 0));
+		expect(a.sync.anchor()).not.toBe(a.sync.out.reference.peek());
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("updates a hidden member's delay as the playhead moves, so it rejoins as far behind as the group is", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4080, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(100));
+		// A is hidden: it follows the playhead with nothing received.
+		a.sync.video.set(false);
+		a.video.reset();
+		await flush();
+		// A slower camera joins and settles 400ms later than B: the playhead moves 400ms later.
+		const c = member(group, 1000);
+		await flush();
+		steady(c.video, 4480, 7200, 2100);
+		await flush();
+		// The delay A will join the live edge with when shown follows the playhead it holds now.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(500));
+
+		for (const s of [a.sync, b.sync, c.sync, group]) s.close();
+	});
+
+	it("keeps an unmuted tile's delay when the whole wall stops showing video", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const audio = a.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(audio, 4000, 5000, 2100);
+		steady(b.video, 4300, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		const before = a.sync.position();
+		// A background tab: no tile shows video, and only A's audio keeps arriving.
+		a.sync.video.set(false);
+		a.video.reset();
+		b.sync.video.set(false);
+		b.video.reset();
+		await flush();
+		expect(a.sync.position()).toBe(before);
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("holds a re-shown tile's place until its arrivals settle, so its backlog moves no one", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);

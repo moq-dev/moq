@@ -144,9 +144,10 @@ past the cap. Once frames arrive, it joins at the shared playhead if it has a
 frames of a tile that joins, is shown again, or whose publisher restarts are
 often the backlog of the group it joined, older than the live edge: until its
 arrivals settle (about 2 s), such a tile follows the playhead without moving it,
-showing its catch-up frames as they land, so one tile's backlog never stalls the
-wall. While a restarting tile receives nothing, the others play at their own
-pace. Members
+showing its catch-up frames as they land, so one tile's backlog doesn't stall a
+wall that is already playing. While a wall starts, before any tile has settled,
+every tile places the playhead from its first frames. While a restarting tile
+receives nothing, the others play at their own pace. Members
 showing video, with a decoder that hasn't failed, place the playhead; one
 playing only audio follows it when it can and plays alone otherwise, and members
 playing audio place it only when none shows video. One with a `sync.clock`
