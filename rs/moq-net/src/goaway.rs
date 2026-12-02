@@ -166,14 +166,14 @@ impl GoingAway {
 }
 
 /// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
-/// went unheard past its keep-alive's `soft` limit, which clears once it is heard again.
+/// went unheard for twice its PING interval, which clears once it is heard again.
 ///
 /// A stale peer is demoted the way a draining one is, never closed: it still serves when
 /// nothing else does, and recovers its rank the moment it is heard.
 #[derive(Clone)]
 pub(crate) struct Draining {
 	pub going_away: GoingAway,
-	/// The peer's liveness, under a keep-alive.
+	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<crate::transport::Liveness>>,
 }
 
@@ -204,7 +204,7 @@ impl Draining {
 	}
 
 	/// Ready with whether the peer is stale once that differs from `last`. Pending forever
-	/// without a keep-alive, or once the session ends.
+	/// on a transport that doesn't probe, or once the session ends.
 	pub fn poll_stale(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
 		let Some(liveness) = &self.liveness else {
 			return Poll::Pending;

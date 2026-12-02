@@ -700,8 +700,9 @@ impl RouteInfo {
 
 	/// Whether the route ranks below every other available one, whatever its priority or
 	/// cost, yet above one held unavailable, and still serves when nothing else does: the
-	/// session it arrived on is going away (the peer sent a GOAWAY), or went unheard past its
-	/// keep-alive's `soft` limit, or a lite-07 path to its origin crosses such a session.
+	/// session it arrived on is going away (the peer sent a GOAWAY), or went unheard for twice
+	/// its PING interval (its transport reports it stale), or a lite-07 path to its origin
+	/// crosses such a session.
 	/// A stale session's routes stop draining once it is heard again.
 	///
 	/// A ranking state, never a saturated metric: a relay advertises a draining route at its

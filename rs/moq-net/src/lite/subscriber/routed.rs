@@ -821,7 +821,7 @@ impl Routed {
 		self.stream.goaway();
 	}
 
-	/// The peer went unheard past its keep-alive's `soft` limit, or was heard again: what
+	/// The peer went unheard for twice its PING interval, or was heard again: what
 	/// it gave ranks below everything else while it is stale.
 	pub(in crate::lite) fn stale(&mut self, stale: bool) {
 		self.stream.stale(stale);

@@ -586,7 +586,7 @@ struct Peer<I, A> {
 	session: u64,
 	/// It sent GOAWAY.
 	draining: bool,
-	/// It went unheard past its keep-alive's `soft` limit, until it is heard again.
+	/// It went unheard for twice its PING interval, until it is heard again.
 	stale: bool,
 	/// Its first marker arrived: what it sends now answers what this node asked.
 	answering: bool,
@@ -1293,7 +1293,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.done();
 	}
 
-	/// `peer` went unheard past its keep-alive's `soft` limit when `stale`, or was heard
+	/// `peer` went unheard for twice its PING interval when `stale`, or was heard
 	/// again. While stale, every route through it ranks as draining, here and at every node
 	/// this node's routes reach, and so does every claim it gave. Unlike a GOAWAY it names
 	/// nothing draining to the mesh, so being heard again restores every route at once.
