@@ -54,9 +54,10 @@ Scope:
      expand-before-contract rollout: ship v3 decoding in an earlier release
      while writers still emit v2, require every reader serving a shared archive
      prefix to upgrade to a v3-capable release before enabling v3 writes on
-     that prefix (and document in `doc/setup/upgrade.md` and
-     `rs/moq-archive/MIGRATE.md` to use a fresh prefix for deployments that
-     must keep v2-only readers), and flip writers to emit v3 only in a later
+     that prefix (and put the fresh-prefix note in `doc/setup/upgrade.md` and
+     the PR's `Impact` section, leaving `rs/moq-archive/MIGRATE.md` to the
+     release cut, for deployments that must keep v2-only readers), and flip
+     writers to emit v3 only in a later
      release (or hold v3 writes for the next breaking release) so deployed
      `0.22.0` readers never fail with `Error::Version(3)`. When v3 writes are
      enabled and a declared skip arrives after the flush timer has already

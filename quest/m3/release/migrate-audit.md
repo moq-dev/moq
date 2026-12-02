@@ -80,7 +80,7 @@ The delta pass, once m2 has landed:
   its subtree and prefixes have no exact-only syntax), and (b) add a
   `moq-archive` v1->v2 bullet noting v1-reader retention / fresh-v2-prefix
   rollout alongside `migrate-0.22/formats.md`. Delete `/migrate-0.22/` in the same PR.
-- Re-run the API-diff report on the cut PR and read the diff of the
+- Re-run the API-diff report (`just api-diff`) on the cut's head and read the diff of the
   hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `dart/moq`,
   `go/wrapper`, `swift`, `cpp/moq`, `cpp/obs`) and of each binary's flags,
   env vars, config keys, NixOS options, and GStreamer properties by hand, for
