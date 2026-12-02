@@ -17,6 +17,10 @@ Decided 2026-11-30 (maintainer, [moq-dev/moq#10090](https://github.com/moq-dev/m
 
 Not a published API break: the crate is `publish = false`.
 
+## Closes
+
+- [#10158](https://github.com/moq-dev/moq/issues/10158)
+
 ## Related
 
 - [moq-shaper's own socket](/quest/m4/shaper-socket.md) - the other open shaper fix

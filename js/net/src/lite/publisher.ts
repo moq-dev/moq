@@ -1923,7 +1923,7 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
-		// Lite-07: the narrowest max age asked while drops given up were held, for delivery to resolve
+		// Lite-07: the narrowest max age asked as each held drop was given up, for delivery to resolve
 		// or for the first SUBSCRIBE_START, undefined with none held. An unjudged OLD among them names
 		// no wider, since a widening since never judged it. Mirrors the Rust `Ranges::held_narrowest`.
 		let heldNarrowest: number | undefined;
@@ -2191,7 +2191,7 @@ export class Publisher {
 		};
 
 		// The message naming `[start, end)` given up as `hole`. An `old` with no verdict of its own
-		// names the narrowest max age the live ranges ask, and asked while it was held
+		// names the narrowest max age the live ranges ask, and asked as each held drop was given up
 		// (`heldNarrowest`), so only a reader no wider settles on it; with none it is a drop. Mirrors
 		// the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: Hole): SubscribeResponse =>

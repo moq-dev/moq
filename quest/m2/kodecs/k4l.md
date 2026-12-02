@@ -1,10 +1,9 @@
-# [S] moq-v4l points at kodecs-v4l, which publishes through OIDC
+# [XS] moq-v4l points at kodecs-v4l
 
 ## Goal
 
 `moq-v4l`'s final pointer release (0.1.1) is on crates.io, naming `kodecs-v4l` as
-its replacement, and `kodecs-v4l` has a crates.io trusted publisher for
-moq-dev/kodecs's `release.yml`, which publishes through OIDC.
+its replacement.
 
 ## Plan
 
@@ -45,16 +44,9 @@ every released `moq-video` that depends on `moq-v4l` keeps building.
 release-plz on `release` then proposes 0.1.1 and publishes it once its
 release PR lands. Confirm with `cargo info moq-v4l` naming `kodecs-v4l`.
 
-kodecs's `release.yml` still passes `CARGO_REGISTRY_TOKEN` and lacks
-`id-token: write`, so a trusted publisher alone changes nothing. Once the
-publisher exists, switch the job to `rust-lang/crates-io-auth-action` with
-`id-token: write` (for every kodecs crate, so coordinate with the other
-kodecs moves) and confirm a publish without the static token.
-
-## Waiting
-
-- Maintainer (action): add the crates.io trusted publisher for `kodecs-v4l`
-  (repository moq-dev/kodecs, workflow `release.yml`, environment `publish`)
-  at https://crates.io/crates/kodecs-v4l/settings; it needs a crates.io login.
-  Verify with a kodecs `Release` run that publishes a `kodecs-v4l` version through
-  OIDC.
+`kodecs-v4l` already has its verified trusted publisher (moq-dev/kodecs
+`release.yml`, environment `publish`), and switching kodecs's `release.yml` to
+OIDC is kodecs's own `quest/m1/release-oidc.md`
+([moq-dev/kodecs#22](https://github.com/moq-dev/kodecs/pull/22)), per
+[moq-dev/moq#10163](https://github.com/moq-dev/moq/issues/10163): a first
+publish's trusted-publisher work lives in kodecs, not here.
