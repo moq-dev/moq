@@ -290,7 +290,12 @@ test("Player keeps placing its group's playhead while its catalog is gone, and l
 		codedHeight: 360,
 	});
 	const catalog = new Signal<Catalog.Root | undefined>({ video: { renditions: { "360p": video } } } as Catalog.Root);
-	const player = new Player({ name: Path.from("live"), catalogFormat: "manual", catalog, video: { visible: "always" } });
+	const player = new Player({
+		name: Path.from("live"),
+		catalogFormat: "manual",
+		catalog,
+		video: { visible: "always" },
+	});
 	try {
 		const config = player.video.source.out.config;
 		while (config.peek() === undefined) await config.changed();

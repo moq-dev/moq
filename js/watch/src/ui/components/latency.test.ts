@@ -92,8 +92,13 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 		expect(delay.peek()).toEqual(Duration.millis(250));
 		grouped.set(true);
 		delay.set("auto");
+		await yieldNow();
+		// The group's delay applies again: the presets are disabled and set nothing.
+		expect(chips.every((chip) => chip.disabled === true)).toBe(true);
+		chips[1].listeners.get("click")?.({});
+		expect(delay.peek()).toBe("auto");
 
-		// Likewise once it applies and lets go again, as when the group closes.
+		// Likewise once it lets go again, as when the group closes.
 		grouped.set(false);
 		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);

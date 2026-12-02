@@ -84,4 +84,4 @@ follow-up wires the capture worklet to the encoder worker with a
 ## Related
 
 - [Watch worker](/quest/m4/watch-worker.md) - the implementation this rewrites
-- [Watch sync across broadcasts](/quest/m3/watch-sync-broadcasts.md) - preserve the shared Sync group when its players move off main
+- [Watch sync across broadcasts](/doc/lib/js/watch.md#playing-in-step) - preserve the shared Sync group when its players move off main

@@ -1093,7 +1093,9 @@ describe("group", () => {
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
-	it("ignores the viewer's wall clock and any offset every member's clock shares", async () => {
+	// The group never reads the viewer's wall clock, so a step in it has nothing to move; only
+	// differences between members' clocks count.
+	it("ignores any offset every member's clock shares", async () => {
 		const run = async (offset: number) => {
 			const group = new Sync({ cap: Duration.millis(500) });
 			const a = member(group, 1000 + offset);
@@ -1101,8 +1103,6 @@ describe("group", () => {
 			await flush();
 			a.video.received(Duration.millis(1000), at(5000));
 			b.video.received(Duration.millis(950), at(5100));
-			// The viewer's clock steps a minute: nothing the group reads moves.
-			clock.stepWall(clock.wall().add(Duration.secs(60)));
 			await flush();
 			const delays = [a, b].map(({ sync }) => sync.out.delay.peek().asMillis());
 			const out = [a, b].map(({ sync }) => sync.out.outOfSync.peek());

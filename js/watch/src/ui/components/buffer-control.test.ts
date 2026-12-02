@@ -64,8 +64,12 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 		expect(delay.peek()).toEqual(Duration.millis(310));
 		grouped.set(true);
 		delay.set("auto");
+		await yieldNow();
+		// The group's delay applies again: the control sets nothing.
+		press();
+		expect(delay.peek()).toBe("auto");
 
-		// Likewise once it applies and lets go again, as when the group closes.
+		// Likewise once it lets go again, as when the group closes.
 		grouped.set(false);
 		await yieldNow();
 		press();

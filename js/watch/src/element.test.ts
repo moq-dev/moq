@@ -189,6 +189,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 			out: { error: { peek(): Error | undefined }; outOfSync: { peek(): boolean } };
 		};
 		delay: unknown;
+		getAttribute(name: string): string | null;
 		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
 		connectedCallback(): void;
 		disconnectedCallback(): void;
@@ -207,6 +208,8 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		expect(watch.connection.enabled.peek()).toBe(true);
 		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
 		expect(watch.sync.out.outOfSync.peek()).toBe(true);
+		// The page styles the attribute, so that is what must say so.
+		expect(watch.getAttribute("out-of-sync")).toBe("");
 		expect(reported).toEqual([watch.sync.out.error.peek()]);
 
 		// Rendered in a component's shadow root, inside the group: it still finds it.
@@ -237,6 +240,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		await yieldNow();
 		expect(watch.sync.out.error.peek()).toBeUndefined();
 		expect(watch.sync.out.outOfSync.peek()).toBe(false);
+		expect(watch.getAttribute("out-of-sync")).toBeNull();
 	} finally {
 		globalThis.reportError = report;
 		watch.signals.close();
