@@ -1658,7 +1658,11 @@ impl Rendition {
 			return Poll::Ready(());
 		}
 		// A predecessor's segment this playlist still lists is indexed, as `segment` finds it.
-		if self.lineage().iter().any(|rendition| rendition.live.holds(&id.tag, id.at)) {
+		if self
+			.lineage()
+			.iter()
+			.any(|rendition| rendition.live.holds(&id.tag, id.at))
+		{
 			return Poll::Ready(());
 		}
 		self.live.poll_indexed(waiter, &id.tag, id.at)
