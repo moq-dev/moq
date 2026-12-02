@@ -365,11 +365,14 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
-	// Left at its default, the library picks per transport: QUIC's 10 s shown here, and 30 s
-	// over the WebSocket fallback, whose probes wait behind TCP's retransmit backoff. A set
-	// value applies to both.
-	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT)) {
-		if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
+	// At the QUIC default shown here, the library picks per transport: 10 s over QUIC, and 30 s
+	// over the WebSocket fallback, whose probes wait behind TCP's retransmit backoff. Decided by
+	// value, since the advanced dialog saves every field and older releases stored the shown
+	// default too. Any other value applies to both, so an explicit 10 s can't reach the fallback.
+	const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
+	const auto idle_default = moq::client_defaults().quic.idle_timeout;
+	if (!idle_default || std::chrono::duration_cast<std::chrono::milliseconds>(*idle_default) != idle) {
+		if (idle.count() != 0)
 			config.quic.idle_timeout = idle;
 		else
 			config.quic.idle_timeout_unlimited = true;

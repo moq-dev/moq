@@ -64,7 +64,7 @@ outage. Set `websocket.idleTimeout` in `@moq/net` or `quic.idle_timeout` in
 `moq-tokio` to change it. A quiet session probes its peer with a QMux PING, as
 QUIC does, every 3/10 of the timeout or at `quic.ping_interval` in `moq-tokio`,
 and reports it stale after two probes go unanswered. Set it to `null` and
-`none` on both ends and a quiet session sends nothing at all, which lets a
+`none` on both ends, with no `quic.ping_interval`, and a quiet session sends nothing at all, which lets a
 server that sleeps between messages stay asleep; behind a proxy with its own
 idle limit, such as Cloudflare's of about 100 s, expect the proxy to close it
 instead. QMux negotiates the timeout and carries the probe only on drafts 01

@@ -235,6 +235,20 @@ int main()
 		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
 	}
 
+	// The advanced dialog saves every field, and older releases stored the shown default too:
+	// a stored QUIC default still leaves the idle timeout to the library, so the WebSocket
+	// fallback keeps its own 30 s.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.ints["quic_idle_timeout_ms"] = Ms(*library.quic.idle_timeout);
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
+	}
+	printf("a stored default idle timeout stays the library's: ok\n");
+
 	// An explicit interval remains available when a NAT needs more frequent pings.
 	{
 		obs_data settings;
