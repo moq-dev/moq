@@ -92,25 +92,23 @@ impl Vaapi {
 			Codec::H264 => moq_vaapi::Codec::H264,
 			Codec::H265 => moq_vaapi::Codec::H265,
 		};
-		let (min_qp, max_qp) = config.qp.resolve(moq_vaapi::encode::MIN_QP);
+		let (min_qp, max_qp) = config.qp.resolve(moq_vaapi::encode::DEFAULT_MIN_QP);
 		if max_qp == 0 {
 			// libva reads a zero ceiling as none at all.
 			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
 		}
-		let vaapi = VaapiConfig {
-			device: vaapi::device(codec, config.device.render()),
-			color: vaapi::color(color)?,
-			codec,
-			qp: min_qp..=max_qp,
-			..VaapiConfig::new(
-				config.width,
-				config.height,
-				config.framerate.rounded(),
-				bitrate,
-				std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-			)
-		};
-		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
+		let mut settings = VaapiConfig::new(
+			config.width,
+			config.height,
+			config.framerate.rounded(),
+			bitrate,
+			std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+		);
+		settings.device = vaapi::device(codec, config.device.render());
+		settings.color = vaapi::color(color)?;
+		settings.codec = codec;
+		settings.qp = min_qp..=max_qp;
+		let encoder = Encoder::new(settings).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(
 			encoder = NAME,

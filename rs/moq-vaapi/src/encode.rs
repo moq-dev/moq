@@ -64,7 +64,8 @@ mod h265;
 
 /// The default quantizer floor, the start of [`Config::qp`].
 ///
-/// The floor is the quality: the rate controller holds the stream to
+/// This is the default, not the finest floor [`Encoder::new`] accepts: any
+/// floor from 0 up to the ceiling is allowed. The floor is the quality: the rate controller holds the stream to
 /// [`Config::bitrate`], and a calm scene the floor already codes cleanly spends
 /// less instead of buying a finer quantizer than anyone can see. 24 is the
 /// coarsest that kept a 720p30 talking head at VMAF 95, the usual mark for
@@ -72,7 +73,7 @@ mod h265;
 /// cap, H.265 95.7 at 1.6 under 2.8) and radeonsi (RX 9070: 95.4 at 1.7, H.265
 /// 95.4 at 1.5). It also keeps an IDR on easy content from taking a large share
 /// of the rate.
-pub const MIN_QP: u8 = 24;
+pub const DEFAULT_MIN_QP: u8 = 24;
 /// The coarsest quantizer H.264 and H.265 define, the default ceiling and the
 /// end of [`Config::qp`].
 ///
@@ -97,7 +98,10 @@ pub const RATE_CONTROL_WINDOW_MS: u32 = 1_500;
 const LIMIT: u32 = 2048;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
+///
+/// Build one with [`Config::new`] and set the public fields after it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
 	/// The format to encode, H.264 unless set. Main profile either way.
 	pub codec: Codec,
@@ -110,7 +114,7 @@ pub struct Config {
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
 	/// The quantizers the rate controller may pick between, from the finest to
-	/// the coarsest, [`MIN_QP`] to [`MAX_QP`] unless set. A frame the bitrate
+	/// the coarsest, [`DEFAULT_MIN_QP`] to [`MAX_QP`] unless set. A frame the bitrate
 	/// cannot code at the ceiling spends past the bitrate instead.
 	/// [`Encoder::new`] refuses a range past [`MAX_QP`], an empty one, and a
 	/// ceiling of 0, which libva reads as no ceiling at all.
@@ -138,7 +142,7 @@ impl Config {
 			framerate,
 			bitrate,
 			gop,
-			qp: MIN_QP..=MAX_QP,
+			qp: DEFAULT_MIN_QP..=MAX_QP,
 			device: None,
 			color: Color::infer(height),
 		}

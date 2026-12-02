@@ -73,7 +73,7 @@ const HNS_PER_SEC: i64 = 10_000_000;
 
 /// The quantizer floor, which is the quality: the coarsest quantizer that kept
 /// a 720p30 talking head at VMAF 95, the usual mark for transparent, on the
-/// Intel and AMD encoders measured through VA-API (`moq_vaapi`'s `MIN_QP`).
+/// Intel and AMD encoders measured through VA-API (`moq_vaapi`'s `DEFAULT_MIN_QP`).
 /// The same silicon sits behind their Media Foundation MFTs.
 const MIN_QP: u8 = 24;
 
