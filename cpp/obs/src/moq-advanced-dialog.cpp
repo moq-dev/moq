@@ -223,7 +223,7 @@ void MoQAdvancedPanel::Save(obs_data_t *settings)
 			obs_data_set_bool(settings, field.key, static_cast<QCheckBox *>(widget)->isChecked());
 			break;
 		case MoQSettings::Kind::Int:
-			MoQSettings::SetInt(settings, field, static_cast<QSpinBox *>(widget)->value());
+			obs_data_set_int(settings, field.key, static_cast<QSpinBox *>(widget)->value());
 			break;
 		case MoQSettings::Kind::Text:
 		case MoQSettings::Kind::File:
