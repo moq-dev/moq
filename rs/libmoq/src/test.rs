@@ -1,4 +1,5 @@
 use super::*;
+use moq_net::frame::Frame;
 
 use crate::ffi::ReturnCode;
 use std::ffi::{c_char, c_void};
@@ -18,6 +19,22 @@ fn micros(value: u64) -> moq_timestamp {
 	}
 }
 
+/// Append a raw group whose first frame is `payload` at `timestamp`.
+fn track_group(track: u32, payload: &[u8], timestamp: moq_timestamp) -> i32 {
+	unsafe { moq_publish_track_group(track, payload.as_ptr(), payload.len(), &timestamp) }
+}
+
+/// Append a raw group whose first frame is empty, at `us` microseconds.
+fn append_group(track: u32, us: u64) -> i32 {
+	unsafe { moq_publish_track_group(track, std::ptr::null(), 0, &micros(us)) }
+}
+
+/// Create a group through track request handler `dynamic`, whose first frame is empty, at
+/// `us` microseconds.
+fn create_group(dynamic: u32, us: u64) -> i32 {
+	unsafe { moq_publish_requests_create_group(dynamic, std::ptr::null(), 0, &micros(us)) }
+}
+
 /// A range time at the group containing `value`, unscaled in the track's timescale.
 fn time(value: u64) -> moq_timestamp {
 	moq_timestamp::unscaled(value)
@@ -26,6 +43,45 @@ fn time(value: u64) -> moq_timestamp {
 /// The timestamp a read points at, which is never NULL.
 fn read_timestamp(timestamp: *const moq_timestamp) -> moq_timestamp {
 	*unsafe { timestamp.as_ref() }.expect("a read always carries a timestamp")
+}
+
+/// Fill `dst` with a raw read's frame, failing the test on a gap. Its pointers borrow the read.
+///
+/// # Safety
+/// `dst` must point to a writable [moq_frame].
+unsafe fn raw_frame(read: u32, dst: *mut moq_frame) -> i32 {
+	let mut raw: moq_raw_read = unsafe { std::mem::zeroed() };
+	let code = unsafe { moq_consume_track_read(read, &mut raw) };
+	if code == 0 {
+		assert_eq!(
+			raw.kind,
+			moq_raw_read_kind::MOQ_RAW_READ_FRAME,
+			"a gap where a frame was due"
+		);
+		unsafe { dst.write(raw.frame) };
+	}
+	code
+}
+
+/// A raw read's gap, failing the test on a frame, and the read freed: its groups, code, and
+/// protocol error as `(scope, code, kind)`.
+fn raw_gap(read: u32) -> (std::ops::Range<u64>, i32, Option<(u32, u32, u32)>) {
+	let mut raw: moq_raw_read = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { moq_consume_track_read(read, &mut raw) }, 0);
+	assert_eq!(
+		raw.kind,
+		moq_raw_read_kind::MOQ_RAW_READ_GAP,
+		"a frame where a gap was due"
+	);
+	assert!(!raw.gap.reason.is_null() && raw.gap.reason_len > 0, "a gap says why");
+	let protocol = raw.gap.protocol;
+	let protocol = raw
+		.gap
+		.has_protocol
+		.then_some((protocol.scope, protocol.code, protocol.kind));
+	let gap = (raw.gap.start..raw.gap.end, raw.gap.code, protocol);
+	assert_eq!(moq_consume_track_read_free(read), 0);
+	gap
 }
 
 /// The broadcast clock's current time, which every write on the broadcast is stamped from.
@@ -239,8 +295,6 @@ fn announce_info(announced: u32) -> moq_announce_event {
 	let mut info = moq_announce_event {
 		prefix: std::ptr::null(),
 		prefix_len: 0,
-		captures: std::ptr::null(),
-		captures_len: 0,
 		kind: moq_announce_kind::MOQ_ANNOUNCE_KIND_PRESENT,
 		route: moq_route_info {
 			cost: 0,
@@ -566,6 +620,45 @@ fn last_error_protocol_is_none_for_a_local_failure() {
 	};
 	assert!(unsafe { moq_error_protocol(&mut out) } < 0);
 	assert_eq!(out.scope, 99, "a non-protocol error must not write the record");
+	assert_eq!(moq_error_retry(), moq_retry::MOQ_RETRY_NEVER as i32);
+}
+
+/// A status callback reads the verdict for the error it delivers.
+#[test]
+fn last_error_retry_set_before_callback() {
+	use crate::ffi::OnStatus;
+
+	extern "C" fn capture(user_data: *mut c_void, code: i32) {
+		assert!(code < 0, "expected a negative status, got {code}");
+		unsafe { *(user_data as *mut i32) = moq_error_retry() };
+	}
+
+	let mut captured = 0;
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	assert_eq!(captured, moq_retry::MOQ_RETRY_REROUTE as i32);
+}
+
+/// A message quoting a NUL still replaces the last error, so its verdict is never stale.
+#[test]
+fn last_error_records_a_message_with_a_nul() {
+	use crate::ffi::OnStatus;
+
+	extern "C" fn capture(user_data: *mut c_void, _code: i32) {
+		let message = unsafe { std::ffi::CStr::from_ptr(moq_error()) }
+			.to_str()
+			.unwrap()
+			.to_owned();
+		unsafe { *(user_data as *mut (String, i32)) = (message, moq_error_retry()) };
+	}
+
+	let mut captured = (String::new(), 0);
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::UnknownFormat("a\0b".into())));
+	assert_eq!(captured.0, "unknown format: a\\0b");
+	assert_eq!(captured.1, moq_retry::MOQ_RETRY_NEVER as i32);
 }
 
 #[test]
@@ -1619,12 +1712,13 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 
 	let timestamp_us = 42_000;
 	let payload = b"codec frame";
-	let loc = moq_loc::encode(timestamp_us, payload).unwrap();
-	let group = id(unsafe { moq_publish_track_group(track, &micros(timestamp_us)) });
-	assert_eq!(
-		unsafe { moq_publish_group_frame(group, loc.as_ptr(), loc.len(), &micros(timestamp_us)) },
-		0
-	);
+	let loc = moq_loc::encode(&moq_loc::Frame {
+		timestamp: timestamp_us,
+		timescale: None,
+		payload: bytes::Bytes::from_static(payload),
+	})
+	.unwrap();
+	let group = id(track_group(track, &loc, micros(timestamp_us)));
 	assert_eq!(moq_publish_group_finish(group), 0);
 
 	let frame_id = id(frame_cb.recv());
@@ -1986,7 +2080,8 @@ fn publish_track_invalid_broadcast() {
 		compression: 0,
 	};
 	assert!(unsafe { moq_publish_track(0, name.as_ptr() as *const c_char, name.len(), &info) } < 0);
-	assert!(unsafe { moq_publish_track_group(9999, &micros(0)) } < 0);
+	assert!(track_group(9999, name, micros(0)) < 0);
+	assert!(create_group(9999, 0) < 0);
 	assert!(unsafe { moq_publish_track_frame(9999, name.as_ptr(), name.len(), &micros(0)) } < 0);
 	assert!(unsafe { moq_publish_group_frame(9999, name.as_ptr(), name.len(), &micros(0)) } < 0);
 	assert!(moq_publish_track_finish(9999) < 0);
@@ -2012,7 +2107,7 @@ fn publish_track_with_info_rejects_invalid_timescale() {
 		priority: 0,
 		max_age_us: 0,
 		max_age_unlimited: false,
-		timescale: 0,
+		timescale: u64::MAX,
 		timescale_present: true,
 		refresh: 0,
 		refresh_present: false,
@@ -2021,8 +2116,35 @@ fn publish_track_with_info_rejects_invalid_timescale() {
 		compression: 0,
 	};
 
-	assert!(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) } < 0);
+	assert_eq!(
+		unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) },
+		MOQ_ERROR_TIMESTAMP_OVERFLOW
+	);
 	assert_eq!(moq_publish_close(broadcast), 0);
+}
+
+/// NULL and a zeroed struct keep the microsecond default; only a present zero is scale-less.
+#[test]
+fn track_info_timescale() {
+	let info = |timescale, timescale_present| moq_track_info {
+		timescale,
+		timescale_present,
+		..c_track_info(&moq_net::track::Info::default())
+	};
+	let timescale = |info: moq_track_info| moq_net::track::Info::try_from(&info).unwrap().timescale;
+
+	assert_eq!(
+		unsafe { crate::api::parse_track_info(std::ptr::null()) }
+			.unwrap()
+			.timescale,
+		Some(moq_net::Timescale::MICRO)
+	);
+	assert_eq!(timescale(info(0, false)), Some(moq_net::Timescale::MICRO));
+	assert_eq!(timescale(info(0, true)), None);
+	assert_eq!(
+		timescale(info(90_000, true)),
+		Some(moq_net::Timescale::new(90_000).unwrap())
+	);
 }
 
 /// A zeroed struct serves only the live edge, and the unlimited flag wins over a stated age,
@@ -2064,8 +2186,7 @@ fn track_info_max_age() {
 
 /// Raw frames, datagrams, and JSON values read back exactly the timestamp written: a 90 kHz
 /// tick that microseconds cannot express, a present zero, and a scale-less track's unscaled
-/// key. The C API only creates timed tracks, so the tracks and the JSON producer come from
-/// moq-net.
+/// key. The JSON producer comes from moq-net.
 #[test]
 fn timestamps_round_trip_exactly() {
 	let origin = id(moq_origin_create());
@@ -2095,7 +2216,13 @@ fn timestamps_round_trip_exactly() {
 				.unwrap()
 				.into()
 		};
-		let track = create(name);
+		// Through the C API: a present zero timescale is a scale-less track.
+		let c_info = moq_track_info {
+			timescale: scale.unwrap_or_default(),
+			timescale_present: true,
+			..c_track_info(&moq_net::track::Info::default())
+		};
+		let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr().cast(), name.len(), &c_info) });
 		let datagram_track = id(unsafe {
 			moq_publish_datagrams(
 				broadcast,
@@ -2156,22 +2283,14 @@ fn timestamps_round_trip_exactly() {
 			timestamp: &tick,
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		assert_eq!(read_timestamp(frame.timestamp), written, "{name} frame");
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 		// The datagram consumer is live once its subscription is answered.
 		wait_datagram_reader(datagram_track);
 		assert_eq!(
-			unsafe {
-				moq_publish_datagrams_append(
-					datagram_track,
-					payload.as_ptr(),
-					payload.len(),
-					timestamp,
-					std::ptr::null_mut(),
-				)
-			},
+			unsafe { moq_publish_datagrams_write(datagram_track, payload.as_ptr(), payload.len(), timestamp) },
 			0
 		);
 		let datagram_id = id(datagrams.recv());
@@ -2179,7 +2298,6 @@ fn timestamps_round_trip_exactly() {
 			payload: std::ptr::null(),
 			payload_size: 0,
 			timestamp: &tick,
-			sequence: 0,
 		};
 		assert_eq!(unsafe { moq_consume_datagram(datagram_id, &mut datagram) }, 0);
 		assert_eq!(read_timestamp(datagram.timestamp), written, "{name} datagram");
@@ -2318,28 +2436,29 @@ fn raw_track_publish_consume() {
 		timestamp: std::ptr::null(),
 		keyframe: true, // should be overwritten with false
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, payload);
 	assert_eq!(read_timestamp(frame.timestamp), micros(timestamp_us));
 	assert!(!frame.keyframe, "raw frames have no keyframe flag");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	// Multi-frame group via the explicit group API, starting at a time converted to the
 	// track's microseconds. A start that doesn't move past the last group is refused.
-	assert!(unsafe { moq_publish_track_group(track, std::ptr::null()) } < 0);
-	assert!(unsafe { moq_publish_track_group(track, &micros(timestamp_us)) } < 0);
+	let parts: [(&[u8], u64); 2] = [(b"part-0", 20_000), (b"part-1", 30_000)];
+	assert!(unsafe { moq_publish_track_group(track, parts[0].0.as_ptr(), parts[0].0.len(), std::ptr::null()) } < 0);
+	assert!(track_group(track, parts[0].0, micros(timestamp_us)) < 0);
 	let start = moq_timestamp {
 		value: 20,
 		scale: 1_000,
 		has_scale: true,
 	};
-	let group = id(unsafe { moq_publish_track_group(track, &start) });
+	let group = id(track_group(track, parts[0].0, start));
 	let mut key = 0;
 	assert_eq!(unsafe { moq_publish_group_start(group, &mut key) }, 0);
 	assert_eq!(key, 20_000);
-	let parts: [(&[u8], u64); 2] = [(b"part-0", 20_000), (b"part-1", 30_000)];
-	for (part, timestamp_us) in parts {
+	for (part, timestamp_us) in &parts[1..] {
+		let (part, timestamp_us) = (*part, *timestamp_us);
 		assert_eq!(
 			unsafe { moq_publish_group_frame(group, part.as_ptr(), part.len(), &micros(timestamp_us)) },
 			0
@@ -2355,11 +2474,11 @@ fn raw_track_publish_consume() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, expected);
 		assert_eq!(read_timestamp(frame.timestamp), micros(timestamp_us));
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
@@ -2446,9 +2565,7 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	assert_eq!(priority, 12);
 	let payload = b"on demand";
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(7), std::ptr::null_mut())
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(7)) },
 		0
 	);
 	let dg_id = id(dg_cb.recv());
@@ -2456,14 +2573,13 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) },
 		payload
 	);
-	assert_eq!(datagram.sequence, 0);
+	assert_eq!(read_timestamp(datagram.timestamp), micros(7));
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	// The reader leaving is the demand leaving.
@@ -2515,16 +2631,17 @@ fn a_datagram_only_track_is_read() {
 		.block_on(async { kio::clock::timeout(TIMEOUT, reader).await })
 		.expect("no datagram reader arrived");
 
-	assert_eq!(
-		datagrams.append(moq_net::Timestamp::unscaled(0), &b"only"[..]).unwrap(),
-		0
-	);
+	datagrams
+		.write(moq_net::datagram::Datagram::new(
+			moq_net::Timestamp::unscaled(0),
+			&b"only"[..],
+		))
+		.unwrap();
 	let dg_id = id(dg_cb.recv());
 	let mut datagram = moq_datagram {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
@@ -2573,11 +2690,8 @@ fn raw_track_datagram_publish_consume() {
 
 	wait_datagram_reader(track);
 	let payload = b"hello datagram";
-	let mut sequence: u64 = u64::MAX;
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(120_000), &mut sequence)
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(120_000)) },
 		0
 	);
 
@@ -2586,13 +2700,11 @@ fn raw_track_datagram_publish_consume() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: 0,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) };
 	assert_eq!(received, payload);
 	assert_eq!(read_timestamp(datagram.timestamp), micros(120_000));
-	assert_eq!(datagram.sequence, sequence);
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	assert_eq!(moq_consume_datagrams_cancel(consumer), 0);
@@ -2614,12 +2726,12 @@ fn raw_track_sparse_groups_and_known_end() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	let group = id(moq_publish_track_group_at(track, 2));
+	let group = id(append_group(track, 2));
 	assert_eq!(moq_publish_group_finish(group), 0);
 	assert_eq!(moq_publish_track_finish_at(track, 5), 0);
-	let group = id(moq_publish_track_group_at(track, 4));
+	let group = id(append_group(track, 4));
 	assert_eq!(moq_publish_group_finish(group), 0);
-	assert!(moq_publish_track_group_at(track, 5) < 0);
+	assert!(append_group(track, 5) < 0);
 	assert_eq!(moq_publish_track_finish(track), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
@@ -2632,11 +2744,11 @@ fn raw_group_finish_at_sets_end_and_rejects_below_start() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	let group = id(moq_publish_track_group_at(track, 10));
+	let group = id(append_group(track, 10));
 	assert_eq!(moq_publish_group_finish_at(group, 20), 0);
 	assert!(moq_publish_group_finish_at(group, 20) < 0);
 
-	let bad = id(moq_publish_track_group_at(track, 30));
+	let bad = id(append_group(track, 30));
 	assert!(moq_publish_group_finish_at(bad, 25) < 0);
 
 	assert_eq!(moq_publish_track_finish(track), 0);
@@ -2651,13 +2763,118 @@ fn raw_track_skips_are_final() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	assert_eq!(moq_publish_track_skip(track, 1, 3), 0);
-	assert!(moq_publish_track_group_at(track, 2) < 0);
-	let group = id(moq_publish_track_group_at(track, 3));
+	// A request handler may create below the newest group, but never a skipped one.
+	let group_cb = Callback::new();
+	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), group_cb.ptr) });
+	let group = id(create_group(dynamic, 5));
 	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(moq_publish_requests_skip(dynamic, 1, 3), 0);
+	assert!(create_group(dynamic, 2) < 0);
+	let group = id(create_group(dynamic, 3));
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	// A skip above the newest group covers the head too.
+	assert_eq!(moq_publish_requests_skip(dynamic, 6, 8), 0);
+	assert!(append_group(track, 7) < 0);
+	let group = id(append_group(track, 8));
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(group_cb.recv_terminal(), 0);
+	assert!(create_group(dynamic, 9) < 0, "a cancelled handler creates nothing");
 	assert_eq!(moq_publish_track_finish(track), 0);
-	assert!(moq_publish_track_skip(track, 4, 5) < 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
+}
+
+/// A drop reaches a raw reader as a not-found gap, where skipped groups never existed and leave
+/// none, and unlike a skip it is not final: a request handler may create a dropped group again.
+#[test]
+fn raw_track_drops_are_not_found_gaps() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"raw-track-drops-are-not-found-gaps");
+	let consume = consume_local(broadcast);
+	// From the oldest group, so a reader waits on the groups below the head.
+	let ranges = [moq_range {
+		start: time(0),
+		start_present: true,
+		..moq_range::default()
+	}];
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_unlimited: true,
+			..moq_delay::default()
+		},
+		ranges: ranges.as_ptr(),
+		ranges_len: ranges.len(),
+	};
+	let publish = |name: &[u8], cb: &Callback| {
+		let track =
+			id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+		let reader = id(unsafe {
+			moq_consume_track(
+				consume,
+				name.as_ptr() as *const c_char,
+				name.len(),
+				&subscription,
+				Some(channel_callback),
+				cb.ptr,
+			)
+		});
+		(track, reader)
+	};
+	let group_cb = Callback::new();
+
+	let dropped_cb = Callback::new();
+	let (dropped, dropped_reader) = publish(b"dropped", &dropped_cb);
+	let dynamic = id(unsafe { moq_publish_track_requests(dropped, Some(channel_callback), group_cb.ptr) });
+	assert_eq!(moq_publish_requests_drop(dynamic, 0, 3), 0);
+	assert_eq!(moq_publish_group_finish(id(append_group(dropped, 3))), 0);
+	let not_found = moq_protocol_kind::MOQ_PROTOCOL_KIND_NOT_FOUND as u32;
+	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
+	let (range, code, protocol) = raw_gap(id(dropped_cb.recv()));
+	assert_eq!((range, code), (0..3, MOQ_ERROR_MOQ));
+	assert_eq!(
+		protocol.map(|(scope, _, kind)| (scope, kind)),
+		Some((stream, not_found))
+	);
+	// The drop is not final.
+	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 1))), 0);
+	assert_eq!(moq_publish_requests_drop(dynamic, 4, 6), 0);
+	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 5))), 0);
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(group_cb.recv_terminal(), 0);
+	assert!(
+		moq_publish_requests_drop(dynamic, 6, 7) < 0,
+		"a cancelled handler drops nothing"
+	);
+
+	let skipped_cb = Callback::new();
+	let (skipped, skipped_reader) = publish(b"skipped", &skipped_cb);
+	// The first append skips every group below it.
+	assert_eq!(moq_publish_group_finish(id(append_group(skipped, 3))), 0);
+	// The skipped groups never existed, so the reader's first read is group 3.
+	let read = id(skipped_cb.recv());
+	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { raw_frame(read, &mut frame) }, 0);
+	assert_eq!(read_timestamp(frame.timestamp), micros(3));
+	assert_eq!(moq_consume_track_read_free(read), 0);
+
+	assert_eq!(moq_publish_track_finish(dropped), 0);
+	assert_eq!(moq_publish_track_finish(skipped), 0);
+	// Each reader's user data outlives its terminal callback: free the reads still queued.
+	for (reader, cb) in [(dropped_reader, &dropped_cb), (skipped_reader, &skipped_cb)] {
+		let _ = moq_consume_track_cancel(reader);
+		loop {
+			let code = cb.recv();
+			if code <= 0 {
+				break;
+			}
+			assert_eq!(moq_consume_track_read_free(id(code)), 0);
+		}
+	}
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
 }
 
 #[test]
@@ -2667,20 +2884,20 @@ fn raw_track_and_group_abort_consume_their_handles() {
 	let name = b"aborted";
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
-	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
-	assert_eq!(moq_publish_group_abort(group, 409), 0);
+	let group = id(track_group(track, b"", micros(0)));
+	assert_eq!(moq_publish_group_abort(group), 0);
 	assert!(moq_publish_group_finish(group) < 0);
 	assert_eq!(moq_publish_track_abort(track, 410), 0);
 	assert!(moq_publish_track_finish(track) < 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
 
-/// A publisher's abort of a group a raw reader is mid-way through ends the track with it, so the
-/// truncation is never silent.
+/// A publisher's abort of a group a raw reader is mid-way through is that group's gap: the reader
+/// is told which group and why, then reads on until the track itself ends.
 #[test]
-fn raw_track_ends_on_an_aborted_group() {
+fn raw_track_reads_past_an_aborted_group() {
 	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"raw-track-ends-on-an-aborted-group");
+	let broadcast = publish_broadcast(origin, b"raw-track-reads-past-an-aborted-group");
 	let name = b"cut";
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
@@ -2688,35 +2905,82 @@ fn raw_track_ends_on_an_aborted_group() {
 	let frame_cb = Callback::new();
 	let _reader = consume_track(consume, name, &frame_cb);
 
-	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
+	let group = id(track_group(track, b"cut", micros(0)));
+	assert_eq!(moq_consume_track_read_free(id(frame_cb.recv())), 0);
+	assert_eq!(moq_publish_group_abort(group), 0);
+	// The reader is told the group was given up.
+	let cancel = moq_protocol_kind::MOQ_PROTOCOL_KIND_CANCEL as u32;
+	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
+	let (range, code, protocol) = raw_gap(id(frame_cb.recv()));
+	assert_eq!((range, code), (0..1, MOQ_ERROR_MOQ));
+	assert_eq!(protocol.map(|(scope, _, kind)| (scope, kind)), Some((stream, cancel)));
+
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, b"cut".as_ptr(), 3, &micros(0)) },
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(1)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frame_cb.recv())), 0);
-	assert_eq!(moq_publish_group_abort(group, 409), 0);
-	assert!(frame_cb.recv() < 0, "the abort ends the track");
+	let read = id(frame_cb.recv());
+	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { raw_frame(read, &mut frame) }, 0);
+	assert_eq!(
+		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
+		b"next"
+	);
+	assert_eq!(moq_consume_track_read_free(read), 0);
 
 	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(frame_cb.recv_terminal(), 0, "only the track's end ends the read");
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// What [header_callback] forwards: a header's group, frame, size, and timestamp, or the terminal code.
-type HeaderEvent = Result<(u64, u64, u64, u64), i32>;
+/// What [meta_callback] forwards: a header's group, frame, size, and timestamp, a gap's groups and
+/// code, or the terminal code.
+#[derive(Debug, PartialEq, Eq)]
+enum MetaEvent {
+	Header(u64, u64, u64, u64),
+	Gap(std::ops::Range<u64>, i32),
+	End(i32),
+}
 
-extern "C" fn header_callback(user_data: *mut c_void, header: *const moq_header, code: i32) {
-	let tx = unsafe { &*(user_data as *const mpsc::Sender<HeaderEvent>) }.clone();
-	let event = match unsafe { header.as_ref() } {
-		Some(h) => Ok((h.group, h.frame, h.size, h.timestamp.value)),
-		None => Err(code),
+extern "C" fn meta_callback(user_data: *mut c_void, read: *const moq_meta_read, code: i32) {
+	let tx = unsafe { &*(user_data as *const mpsc::Sender<MetaEvent>) }.clone();
+	let event = match unsafe { read.as_ref() } {
+		Some(read) => match read.kind {
+			moq_raw_read_kind::MOQ_RAW_READ_FRAME => {
+				let h = read.header;
+				MetaEvent::Header(h.group, h.frame, h.size, h.timestamp.value)
+			}
+			moq_raw_read_kind::MOQ_RAW_READ_GAP => {
+				assert!(!read.gap.reason.is_null() && read.gap.reason_len > 0, "a gap says why");
+				MetaEvent::Gap(read.gap.start..read.gap.end, read.gap.code)
+			}
+		},
+		None => MetaEvent::End(code),
 	};
 	let _ = tx.send(event);
 }
 
+/// A metadata subscription to `name` on `consume`, its events, and the sender to free once it ends.
+fn consume_meta(consume: u32, name: &[u8]) -> (u32, mpsc::Receiver<MetaEvent>, *mut mpsc::Sender<MetaEvent>) {
+	let (tx, rx) = mpsc::channel::<MetaEvent>();
+	let tx = Box::into_raw(Box::new(tx));
+	let meta = id(unsafe {
+		moq_consume_meta(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			std::ptr::null(),
+			Some(meta_callback),
+			tx as *mut c_void,
+		)
+	});
+	(meta, rx, tx)
+}
+
 /// A metadata subscription delivers each frame's position, declared size, and timestamp, an
-/// empty frame as size 0, then ends cleanly with the track on a NULL header.
+/// empty frame as size 0, then ends cleanly with the track on a NULL read.
 #[test]
 fn meta_reads_headers() {
 	let origin = id(moq_origin_create());
@@ -2725,33 +2989,54 @@ fn meta_reads_headers() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 	let consume = consume_local(broadcast);
-	let (tx, rx) = mpsc::channel::<HeaderEvent>();
-	let tx = Box::into_raw(Box::new(tx));
-	let meta = id(unsafe {
-		moq_consume_meta(
-			consume,
-			name.as_ptr() as *const c_char,
-			name.len(),
-			std::ptr::null(),
-			Some(header_callback),
-			tx as *mut c_void,
-		)
-	});
+	let (meta, rx, tx) = consume_meta(consume, name);
 
-	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
-	for (payload, at) in [(&b"key"[..], 0), (b"", 1)] {
-		assert_eq!(
-			unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(at)) },
-			0
-		);
-	}
+	let group = id(track_group(track, b"key", micros(0)));
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, std::ptr::null(), 0, &micros(1)) },
+		0
+	);
 	assert_eq!(moq_publish_group_finish(group), 0);
 
 	let headers: Vec<_> = (0..2).map(|_| rx.recv().expect("header")).collect();
-	assert_eq!(headers, [Ok((0, 0, 3, 0)), Ok((0, 1, 0, 1))]);
+	assert_eq!(headers, [MetaEvent::Header(0, 0, 3, 0), MetaEvent::Header(0, 1, 0, 1)]);
 
 	assert_eq!(moq_publish_track_finish(track), 0);
-	assert_eq!(rx.recv().expect("terminal"), Err(0), "the track finished");
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0), "the track finished");
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A group aborted partway through a metadata read is that group's gap, and the read goes on.
+#[test]
+fn meta_reads_past_an_aborted_group() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-past-an-aborted-group");
+	let name = b"video";
+	let track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	let consume = consume_local(broadcast);
+	let (meta, rx, tx) = consume_meta(consume, name);
+
+	let group = id(track_group(track, b"key", micros(0)));
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(0, 0, 3, 0));
+	assert_eq!(moq_publish_group_abort(group), 0);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..1, MOQ_ERROR_MOQ));
+
+	assert_eq!(
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(1)) },
+		0
+	);
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(1, 0, 4, 1));
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(
+		rx.recv().expect("terminal"),
+		MetaEvent::End(0),
+		"only the track's end ends it"
+	);
 	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
 	drop(unsafe { Box::from_raw(tx) });
 	assert_eq!(moq_publish_close(broadcast), 0);
@@ -2842,11 +3127,11 @@ fn raw_track_subscription_options_and_update() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, payload);
 		assert_eq!(read_timestamp(frame.timestamp), micros(at));
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	};
 	expect(b"one", 20_000);
 	expect(b"two", 40_000);
@@ -2943,10 +3228,10 @@ fn raw_track_time_start() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, expected);
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
@@ -3018,10 +3303,10 @@ fn raw_track_joins_the_latest_group_without_a_stated_min() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, b"two", "joined at the latest group, not the oldest");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -3092,7 +3377,7 @@ fn subscription_ranges_parse() {
 
 /// An update with a scaled range time is refused at the call, keeping its ranges: a time
 /// is an unscaled key in the track's timescale, which the call can't check a scale
-/// against. The C API only publishes timed tracks, so the track comes from moq-net.
+/// against.
 #[test]
 fn raw_track_update_refuses_a_scaled_range_time() {
 	let origin = id(moq_origin_create());
@@ -3100,19 +3385,21 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 	let broadcast = publish_broadcast(origin, path);
 
 	let track_name = b"data";
-	let track = State::lock()
-		.publish
-		.track(
-			Id::try_from(broadcast).unwrap(),
-			"data",
-			Some(moq_net::track::Info::default().with_timescale(None)),
-		)
-		.unwrap();
+	let info = moq_track_info {
+		timescale: 0,
+		timescale_present: true,
+		..c_track_info(&moq_net::track::Info::default())
+	};
+	let track =
+		id(unsafe { moq_publish_track(broadcast, track_name.as_ptr() as *const c_char, track_name.len(), &info) });
 	// A scale-less track has no time: each frame opens the group its unscaled key names.
 	let key = std::cell::Cell::new(0);
 	let write = |payload: &'static [u8]| {
-		let timestamp = moq_net::Timestamp::unscaled(key.replace(key.get() + 1));
-		State::lock().publish.track_frame(track, timestamp, payload).unwrap()
+		let timestamp = moq_timestamp::unscaled(key.replace(key.get() + 1));
+		assert_eq!(
+			unsafe { moq_publish_track_frame(track, payload.as_ptr(), payload.len(), &timestamp) },
+			0
+		);
 	};
 
 	let consume = request_broadcast(origin, path);
@@ -3131,7 +3418,7 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 	// The first frame proves the subscription is established.
 	write(b"zero");
 	let frame_id = id(frame_cb.recv());
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	let ranges = [moq_range {
 		start: micros(0),
@@ -3157,10 +3444,10 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, b"one");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -3600,9 +3887,9 @@ fn json_window_refreshes_a_bounded_checkpoint() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) }.to_vec();
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 	let header: serde_json::Value = serde_json::from_slice(&payload).unwrap();
 	assert_eq!(header["records"], serde_json::json!([{ "n": 38 }, { "n": 39 }]));
@@ -3772,15 +4059,15 @@ fn a_lost_catalog_track_is_a_transport_error() {
 		)
 		.unwrap();
 	let at = moq_net::Timestamp::from_millis(1_000).unwrap();
-	let mut group = track.append_group(at).unwrap();
-	group.write_frame(at, "{}").unwrap();
-	group.finish().unwrap();
+	track.append_group(Frame::new(at, "{}")).unwrap().finish().unwrap();
 	let consume = i32::from(State::lock().consume.start(broadcast.consume(), None).unwrap()) as u32;
 
 	let cb = Callback::new();
 	id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), cb.ptr) });
 	assert_eq!(moq_consume_catalog_free(id(cb.recv())), 0);
-	track.abort(moq_net::Error::Cancel).unwrap();
+	track
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 	assert_eq!(cb.recv_terminal(), crate::error::MOQ_ERROR_MOQ);
 	assert_eq!(moq_consume_close(consume), 0);
 }
@@ -3822,8 +4109,9 @@ fn a_holding_reader_reads_every_update_within_its_delay() {
 			.unwrap();
 		for ms in [1_000, 2_000, 3_000] {
 			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let mut group = track.append_group(at).unwrap();
-			group.write_frame(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+			let group = track
+				.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		// Kept alive, so the reader subscribing later still finds the finished track.
@@ -4028,10 +4316,10 @@ fn publish_finish_serves_finished_tracks_until_closed() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, payload);
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	// The track finished, so the subscription ends cleanly on its own, racing any cancel.
 	assert_eq!(frame_cb.recv_terminal(), 0);
 	assert_eq!(moq_consume_close(consume), 0);
@@ -4140,8 +4428,7 @@ fn double_close_all_resource_types() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// `moq_publish_media_cut` closes an audio group early, here one per packet, and `_seek` does the
-/// same with a chosen start.
+/// `moq_publish_media_cut` closes an audio group early, here one per packet.
 #[test]
 fn media_cut_bounds_audio_groups() {
 	let origin = id(moq_origin_create());
@@ -4158,20 +4445,12 @@ fn media_cut_bounds_audio_groups() {
 		);
 		assert_eq!(moq_publish_media_cut(media), 0);
 	}
-
-	// The same boundary, with the next group explicitly started past the last.
-	assert_eq!(
-		unsafe { moq_publish_media_frame(media, payload.as_ptr(), payload.len(), micros(60_000)) },
-		0
-	);
-	assert_eq!(moq_publish_media_seek(media, 100_000), 0);
 	assert_eq!(moq_publish_media_discontinuity(media), 0);
 
 	// Both report a missing importer rather than panicking on an unknown id.
 	assert!(moq_publish_media_discontinuity(9999) < 0);
 	assert!(moq_publish_media_discontinuity(0) < 0);
 	assert!(moq_publish_media_cut(9999) < 0);
-	assert!(moq_publish_media_seek(9999, 0) < 0);
 
 	assert_eq!(moq_publish_media_finish(media), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
@@ -4224,44 +4503,42 @@ fn local_announce() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard.
 #[test]
-fn announced_filters_patterns_and_reports_captures() {
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let origin = id(moq_origin_create());
-		let cb = Callback::new();
-		let prefix = b"room";
-		let config = moq_announce_config {
-			prefix: prefix.as_ptr().cast(),
-			prefix_len: prefix.len(),
-			filter: filter.as_ptr().cast(),
-			filter_len: filter.len(),
-			hidden: false,
-		};
-		let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
+fn announced_lists_a_prefix_and_refuses_a_wildcard() {
+	let origin = id(moq_origin_create());
+	let cb = Callback::new();
+	let prefix = b"room/alice";
+	let config = moq_announce_config {
+		prefix: prefix.as_ptr().cast(),
+		prefix_len: prefix.len(),
+		hidden: false,
+	};
+	let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
 
-		let audio = publish_broadcast(origin, b"room/alice/audio");
-		let chat = publish_broadcast(origin, b"room/alice/chat");
-		let (announced_id, info) = cb.recv_route();
+	let other = publish_broadcast(origin, b"room/bob/chat");
+	let chat = publish_broadcast(origin, b"room/alice/chat");
+	let (announced_id, info) = cb.recv_route();
+	let announced_prefix =
+		unsafe { std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap() };
+	assert_eq!(announced_prefix, "room/alice/chat");
 
-		let announced_prefix = unsafe {
-			std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap()
-		};
-		assert_eq!(announced_prefix, "room/alice/chat");
-		assert_eq!(info.captures_len, captures.len());
-		for (index, expected) in captures.iter().enumerate() {
-			let capture = unsafe { &*info.captures.add(index) };
-			let capture =
-				unsafe { std::str::from_utf8(std::slice::from_raw_parts(capture.data.cast(), capture.len)).unwrap() };
-			assert_eq!(capture, *expected);
-		}
+	assert_eq!(moq_origin_announced_free(announced_id), 0);
+	assert_eq!(moq_origin_announced_cancel(announced_task), 0);
+	assert_eq!(cb.recv_terminal(), 0);
 
-		assert_eq!(moq_origin_announced_free(announced_id), 0);
-		assert_eq!(moq_origin_announced_cancel(announced_task), 0);
-		assert_eq!(cb.recv_terminal(), 0);
-		assert_eq!(moq_publish_close(audio), 0);
-		assert_eq!(moq_publish_close(chat), 0);
-		assert_eq!(moq_origin_close(origin), 0);
-	}
+	let wildcard = b"room/*";
+	let config = moq_announce_config {
+		prefix: wildcard.as_ptr().cast(),
+		prefix_len: wildcard.len(),
+		hidden: false,
+	};
+	let refused = Callback::new();
+	assert!(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), refused.ptr) } < 0);
+
+	assert_eq!(moq_publish_close(other), 0);
+	assert_eq!(moq_publish_close(chat), 0);
+	assert_eq!(moq_origin_close(origin), 0);
 }
 
 /// A `.`-named broadcast is listed only when `hidden` opts in or the prefix names it.
@@ -4280,8 +4557,6 @@ fn announced_hides_dot_paths_unless_asked() {
 		let config = moq_announce_config {
 			prefix: prefix.as_ptr().cast(),
 			prefix_len: prefix.len(),
-			filter: std::ptr::null(),
-			filter_len: 0,
 			hidden,
 		};
 		let task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
@@ -4792,7 +5067,7 @@ fn cancel_track(consumer: u32, cb: &Callback) {
 			assert_eq!(code, 0);
 			return;
 		}
-		assert_eq!(moq_consume_track_frame_free(id(code)), 0);
+		assert_eq!(moq_consume_track_read_free(id(code)), 0);
 	}
 }
 
@@ -4831,13 +5106,11 @@ fn track_demand_reports_wanted_and_refresh() {
 	assert_eq!(refresh_cb.recv(), moq_demand::MOQ_DEMAND_REFRESH as i32);
 
 	// A delta after the first frame puts the group past a `refresh` of 0.
-	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
-	for timestamp_us in [0, 1_000] {
-		assert_eq!(
-			unsafe { moq_publish_group_frame(group, name.as_ptr(), name.len(), &micros(timestamp_us)) },
-			0
-		);
-	}
+	let group = id(track_group(track, name, micros(0)));
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, name.as_ptr(), name.len(), &micros(1_000)) },
+		0
+	);
 
 	// The group answered the first request, so the next wait lasts until a joiner asks.
 	demand_refresh(watcher, &refresh_cb);
@@ -4899,14 +5172,13 @@ fn track_refresh_fires_once_sent() {
 	let consume = consume_local(broadcast);
 	let track_cb = Callback::new();
 	let consumer = consume_track(consume, name, &track_cb);
-	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
-	for timestamp_us in [0, 1_000] {
-		assert_eq!(
-			unsafe { moq_publish_group_frame(group, name.as_ptr(), name.len(), &micros(timestamp_us)) },
-			0
-		);
-		assert_eq!(moq_consume_track_frame_free(id(track_cb.recv())), 0);
-	}
+	let group = id(track_group(track, name, micros(0)));
+	assert_eq!(moq_consume_track_read_free(id(track_cb.recv())), 0);
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, name.as_ptr(), name.len(), &micros(1_000)) },
+		0
+	);
+	assert_eq!(moq_consume_track_read_free(id(track_cb.recv())), 0);
 
 	// Nothing reads the demand yet, so a cancelled request is never sent.
 	let refresh_cb = Callback::new();
@@ -5028,7 +5300,7 @@ fn c_track_info(info: &moq_net::track::Info) -> moq_track_info {
 		max_age_us: info.max_age.map_or(0, |age| age.as_micros() as u64),
 		max_age_unlimited: info.max_age.is_none(),
 		timescale: info.timescale.map_or(0, |scale| scale.as_u64()),
-		timescale_present: info.timescale.is_some(),
+		timescale_present: true,
 		refresh: refresh.ratio.unwrap_or(0),
 		refresh_present: refresh.ratio.is_some(),
 		refresh_interval_us: refresh.interval.map_or(0, |interval| interval.as_micros() as u64),
@@ -5090,7 +5362,7 @@ fn free_ends_on_demand(
 		unsafe { moq_publish_track_frame(track, payload.as_ptr(), payload.len(), &micros(0)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frame_cb.recv())), 0);
+	assert_eq!(moq_consume_track_read_free(id(frame_cb.recv())), 0);
 
 	// The watcher follows the track, not the freed handle, so it is stopped here.
 	assert_eq!(moq_publish_demand_cancel(watcher), 0);
@@ -5219,7 +5491,7 @@ fn video_free_ends_on_demand() {
 				codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 				bitrate: 0,
 				join_us: 0,
-				kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+				backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 				encoder: std::ptr::null(),
 				encoder_len: 0,
 			};
@@ -5280,13 +5552,13 @@ fn dynamic_serves_track_requests() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
 		payload
 	);
 	assert_eq!(read_timestamp(frame.timestamp), micros(42));
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	// A second request is aborted, and its subscriber sees the application code.
 	let denied_cb = ProtocolCallback::new();
@@ -5369,7 +5641,7 @@ fn dynamic_track_request_publishes_media() {
 		0
 	);
 	let frame_id = id(frame_cb.recv());
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -5464,7 +5736,7 @@ fn track_dynamic_serves_a_fetch_miss() {
 	assert!(moq_group_request_free(request) < 0, "accept consumes the request");
 	let payload = b"fetched";
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(100_000)) },
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(5)) },
 		0
 	);
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -5478,7 +5750,10 @@ fn track_dynamic_serves_a_fetch_miss() {
 		.recv_timeout(TIMEOUT)
 		.unwrap()
 		.expect_err("a rejected fetch fails");
-	assert!(matches!(err, moq_net::Error::NotFound), "got {err:?}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+		"got {err:?}"
+	);
 
 	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
 	assert_eq!(group_cb.recv_terminal(), 0);
@@ -5521,12 +5796,12 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	};
 	let mut reader = {
 		let mut state = State::lock();
+		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		let reader = producer.subscribe(ascending(7, None));
-		producer.start_at(10).unwrap();
-		let mut group = producer.create_group(moq_net::group::Info { start: 10 }).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(10).unwrap(), &b"live"[..])
+		// Created, so the handler still owes the history below it.
+		let group = writer
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		reader
@@ -5588,12 +5863,12 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 		// Subscribed once the groups are held, which then place the time or ask for it.
 		let mut reader = {
 			let mut state = State::lock();
+			let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 			let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
-			producer.start_at(held[0]).unwrap();
+			// Created, so the handler still owes the history below them.
 			for &key in held {
-				let mut group = producer.create_group(moq_net::group::Info { start: key }).unwrap();
-				group
-					.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..])
+				let group = writer
+					.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -5695,11 +5970,11 @@ fn a_rejected_group_request_binds_only_its_readers() {
 	// The live feed ran from 10 and ended, so only a fill can serve group 6.
 	{
 		let mut state = State::lock();
+		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
-		producer.start_at(10).unwrap();
-		let mut group = producer.create_group(moq_net::group::Info { start: 10 }).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(10).unwrap(), &b"live"[..])
+		// Created, so the handler still owes the history below it.
+		let group = writer
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		drop(producer.clone().finish().unwrap());
@@ -5733,7 +6008,7 @@ fn a_rejected_group_request_binds_only_its_readers() {
 	let group = id(moq_group_request_accept(request));
 	let payload = b"fetched";
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(6_000)) },
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(6)) },
 		0
 	);
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -5771,7 +6046,7 @@ fn track_request_dynamic_survives_accept() {
 	let group = id(moq_group_request_accept(group_request));
 	let payload = b"archive";
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(180_000)) },
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(9)) },
 		0
 	);
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -6886,7 +7161,7 @@ fn video_raw_publish_consume() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7072,7 +7347,7 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7193,7 +7468,7 @@ fn video_raw_publish_from_many_threads() {
 		// opened at, which openh264 requires.
 		bitrate: 1_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7265,7 +7540,7 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7344,7 +7619,7 @@ fn closing_a_broadcast_does_not_block_unrelated_calls_behind_its_encoder() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7398,7 +7673,7 @@ fn video_raw_publish_rejects_frame_size_mismatch() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7439,7 +7714,7 @@ fn video_raw_publish_rejects_invalid_config() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7512,7 +7787,7 @@ fn video_raw_publish_rejects_invalid_config() {
 	assert!(unsafe { moq_encode_video(broadcast, &valid_input, &bad_codec, std::ptr::null()) } < 0);
 
 	let bad_kind = moq_video_encoder_output {
-		kind: 99,
+		backend: 99,
 		..valid_output
 	};
 	assert!(unsafe { moq_encode_video(broadcast, &valid_input, &bad_kind, std::ptr::null()) } < 0);
@@ -7532,7 +7807,7 @@ fn video_raw_publish_rejects_invalid_config() {
 fn video_raw_decode() {
 	// Encode a few gray frames to Annex-B (avc3, SPS/PPS inline on the keyframe).
 	let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-	config.kind = moq_video::encode::Kind::Software;
+	config.backend = moq_video::encode::Backend::Software;
 	let mut encoder = moq_video::encode::Encoder::new(&config).expect("openh264 encoder");
 	let gray = vec![0x80u8; 320 * 240 * 4];
 	let mut frames: Vec<moq_video::encode::Encoded> = Vec::new();
@@ -7541,7 +7816,7 @@ fn video_raw_decode() {
 			encoder.cut().unwrap();
 		}
 		let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
-		let frame = moq_video::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+		let frame = moq_video::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
 		encoder.encode(&frame).unwrap();
 		while let Some(encoded) = encoder.receive().unwrap() {
 			frames.push(encoded);
@@ -8067,8 +8342,8 @@ fn defaults_report_what_a_zeroed_config_dials() {
 		quic.idle_timeout.unwrap_or_default().as_micros() as u64
 	);
 	assert_eq!(
-		config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
-		quic.keep_alive.map(|d| d.as_micros() as u64)
+		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
+		quic.ping_interval.map(|d| d.as_micros() as u64)
 	);
 
 	// The backend-dependent knobs have no single value to report, so they come
@@ -8090,20 +8365,27 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; keep-alive zero resolves to the
-/// derived interval.
+/// A zero PING interval with its flag set derives it, as moq-tokio's unset one does, and a
+/// zero idle timeout turns it off, as moq-tokio's `none` does: moq-tokio refuses either zero.
 #[test]
-fn zero_with_a_flag_set_is_a_real_value() {
+fn zero_with_a_flag_set_maps_onto_moq_tokio() {
 	let mut config = client_config();
-	config.quic_keep_alive_us = 0;
-	config.has_quic_keep_alive = true;
-	assert_eq!(
-		parsed(&config).quic.keep_alive,
-		Some((std::time::Duration::ZERO).into())
-	);
+	config.quic_ping_interval_us = 0;
+	config.has_quic_ping_interval = true;
+	config.quic_idle_timeout_us = 0;
+	config.has_quic_idle_timeout = true;
+	config.connect_timeout_us = 0;
+	config.has_connect_timeout = true;
+	let out = parsed(&config);
+	assert_eq!(out.connect.resolve().timeout, None);
+	let quic = out.quic;
+	assert!(quic.validate().is_ok());
+	let quic = quic.resolve();
+	assert_eq!(quic.ping_interval, None);
+	assert_eq!(quic.idle_timeout, None);
 
-	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().keep_alive, None);
+	// Without the flags the idle timeout is the default.
+	assert!(parsed(&client_config()).quic.resolve().idle_timeout.is_some());
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and
@@ -8586,7 +8868,7 @@ fn encode_video_bitrate_caps_the_reservation() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 4_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -8649,7 +8931,7 @@ fn encode_finish_releases_a_reservation_the_caller_keeps() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 4_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -8734,7 +9016,7 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -8975,6 +9257,123 @@ fn a_minted_identity_pins_request_and_follow() {
 	}
 }
 
+/// A group an on-demand track's dropped producer left open while a raw reader across a session
+/// held it is that group's gap on moq-lite and moq-transport alike, so the reader reads on to
+/// the next producer's group instead of ending the track.
+#[test]
+fn raw_track_reads_past_a_group_a_drop_left_open() {
+	let info = || moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
+	let payload = |frame_id: u32| {
+		let mut frame = moq_frame {
+			payload: std::ptr::null(),
+			payload_size: 0,
+			timestamp: std::ptr::null(),
+			keyframe: false,
+		};
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
+		let payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) }.to_vec();
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
+		payload
+	};
+
+	for version in ["moq-lite-06", "moq-transport-22"] {
+		let source = id(moq_origin_create());
+		let sink = id(moq_origin_create());
+		// Announced before the session syncs discovery, so the request below finds it.
+		let route = publish(source, "live", moq_net::origin::RouteOptions::default());
+		let mut requests = route.broadcast().requests();
+		let server_cb = Callback::new();
+		let (server, addr, fingerprint) = listen(&server_cb);
+		let url = format!("https://{addr}/");
+		let fingerprints = [moq_str(&fingerprint)];
+		let versions = [moq_str(version)];
+		let mut config = client_config();
+		config.tls_fingerprints = fingerprints.as_ptr();
+		config.tls_fingerprints_len = fingerprints.len();
+		config.tls_host_name = "localhost".as_ptr() as *const c_char;
+		config.tls_host_name_len = "localhost".len();
+		config.versions = versions.as_ptr();
+		config.versions_len = versions.len();
+		let client_cb = States::new();
+		let client = id(unsafe {
+			moq_session_connect(
+				url.as_ptr() as *const c_char,
+				url.len(),
+				&config,
+				source,
+				0,
+				Some(state_callback),
+				client_cb.ptr,
+			)
+		});
+		let session_cb = States::new();
+		let session = id(unsafe {
+			moq_session_request_accept(id(server_cb.recv()), 0, sink, Some(state_callback), session_cb.ptr)
+		});
+		for cb in [&client_cb, &session_cb] {
+			assert_eq!(cb.recv().phase, moq_connection_phase::MOQ_CONNECTION_PHASE_CONNECTED);
+		}
+
+		let consume = request_broadcast(sink, b"live");
+		let frame_cb = Callback::new();
+		// No budget of its own, so only the group's end tells the reader to move on.
+		let mut subscription = moq_subscription_defaults();
+		subscription.delay.max_unlimited = true;
+		let reader = id(unsafe {
+			moq_consume_track(
+				consume,
+				b"video".as_ptr() as *const c_char,
+				b"video".len(),
+				&subscription,
+				Some(channel_callback),
+				frame_cb.ptr,
+			)
+		});
+
+		let first = crate::ffi::RUNTIME
+			.block_on(requests.requested_track())
+			.unwrap()
+			.accept(info());
+		let open = first.append_group(Frame::new(at(0), b"held".as_slice())).unwrap();
+		assert_eq!(payload(id(frame_cb.recv())), b"held", "{version}");
+		{
+			let _runtime = crate::ffi::RUNTIME.enter();
+			drop((first, open));
+		}
+
+		let next = crate::ffi::RUNTIME
+			.block_on(requests.requested_track())
+			.unwrap()
+			.accept(info());
+		let group = next.append_group(Frame::new(at(100), b"next".as_slice())).unwrap();
+		group.finish().unwrap();
+		let code = frame_cb.recv();
+		assert!(code > 0, "{version}: the held group ended the track with {code}");
+		assert_eq!(raw_gap(code as u32).0, 0..1, "{version}");
+		let code = frame_cb.recv();
+		assert!(code > 0, "{version}: the track ended after the gap with {code}");
+		assert_eq!(payload(code as u32), b"next", "{version}");
+
+		assert_eq!(moq_consume_track_cancel(reader), 0);
+		assert_eq!(frame_cb.recv_terminal(), 0);
+		assert_eq!(moq_consume_close(consume), 0);
+		assert_eq!(moq_session_close(client), 0);
+		client_cb.recv_terminal();
+		session_cb.recv_terminal();
+		assert!(moq_session_close(session) < 0);
+		assert_eq!(moq_server_close(server), 0);
+		assert_eq!(server_cb.recv_terminal(), 0);
+		{
+			let _runtime = crate::ffi::RUNTIME.enter();
+			drop((next, requests, route));
+		}
+		for origin in [source, sink] {
+			assert_eq!(moq_origin_close(origin), 0);
+		}
+	}
+}
+
 #[test]
 fn server_accepts_a_session() {
 	let served = id(moq_origin_create());
@@ -9056,7 +9455,7 @@ fn server_accepts_a_session() {
 		unsafe { moq_publish_track_frame(track, first.as_ptr(), first.len(), &micros(0)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frames.recv())), 0);
+	assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
 	let tail = vec![42; 64 * 1024];
 	assert_eq!(
 		unsafe { moq_publish_track_frame(track, tail.as_ptr(), tail.len(), &micros(1)) },
@@ -9066,12 +9465,12 @@ fn server_accepts_a_session() {
 	assert_eq!(moq_session_close(session), 0);
 	let frame_id = id(frames.recv());
 	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
 		tail
 	);
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	assert_eq!(frames.recv_terminal(), 0, "the tail ends cleanly");
 	let terminal = session_cb.recv_terminal();
 	assert_eq!((terminal.failure, terminal.connects), (0, 1));
@@ -9922,7 +10321,7 @@ impl AuthServer {
 			let mut live: Option<(moq_net::Session, tokio::task::JoinHandle<()>)> = None;
 			while admits.recv().await.is_some() {
 				if let Some((session, forward)) = live.take() {
-					session.abort(moq_net::Error::Cancel);
+					session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 					forward.abort();
 				}
 				let mut request = listener.accept().await.unwrap();

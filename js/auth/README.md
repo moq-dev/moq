@@ -6,7 +6,7 @@ a client presents in its query and the keys that sign and verify it. For the
 contract, the relay flags, and worked examples, see the
 [Authentication Documentation](../../doc/bin/relay/auth.md).
 
-Grants and claims name paths with prefixes from `@moq/pattern`: `foo` is `foo`
+Grants and claims name paths with prefixes from `@moq/net/prefix`: `foo` is `foo`
 and everything beneath it, and the empty prefix `""` is everything. Signing takes
 no wildcard, so `foo/**`, `**`, and `cam-*` are refused. Tokens, a parsed key's
 scope, `Key.public`, and `GrantSchema`'s output spell each prefix as the subtree
@@ -43,11 +43,12 @@ You would first generate a key as so:
 
 ```typescript
 import { Key } from "@moq/auth";
-// Use this for signing
+// Use this for signing; pass a second argument to set its `kid`
 const key = await Key.generate("HS256");
 ```
 
-or as a CLI
+or as a CLI, which writes base64url-encoded JSON with a random `kid`, as `moq auth generate` does
+(to stdout without `--out`):
 
 ```bash
 # generate secret key
@@ -103,7 +104,7 @@ const claims = await Key.verify(key, token); // signature, kid, strict claims, a
 const permissions = Claims.authorize(claims, "rooms/meeting-123"); // prefixes relative to the path
 ```
 
-Or as a CLI:
+Or as a CLI, which prints the verified claims as normalized JSON (prefixes in their `room/**` subtree spelling), as `moq auth verify` does:
 
 ```bash
 moq-auth verify --key root.jwk --in alice.jwt

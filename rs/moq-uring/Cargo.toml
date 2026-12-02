@@ -20,8 +20,8 @@ doc = false
 
 [features]
 default = ["quic"]
-# QUIC and WebTransport on moq-quic, with TLS through rustls.
-quic = ["dep:moq-congestion", "dep:moq-crypto", "dep:moq-quic", "dep:rustls"]
+# QUIC and WebTransport on kuic, with TLS through rustls.
+quic = ["dep:kongest", "dep:moq-crypto", "dep:kuic", "dep:rustls"]
 # Workers created inside a tokio runtime with a `kio::clock::Manual` clock installed
 # run on that clock, so a test decides when their time passes. For test builds.
 _manual = ["kio/manual"]
@@ -29,7 +29,7 @@ _manual = ["kio/manual"]
 # example, so building it skips the dev-dependencies. For the bench harness.
 _probe = []
 # Exposes the `fuzz/` harness's target body and seeds through the `udp::fuzz` module, on 64-bit.
-fuzz = ["moq-sock/fuzz"]
+fuzz = ["kuic-sock/fuzz"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes = "1"
@@ -38,13 +38,13 @@ http = "1"
 io-uring = { workspace = true }
 # The worker is a kio clock backend: its turn's instant is the ambient clock.
 kio = { workspace = true, features = ["async", "runtime"] }
+kongest = { workspace = true, optional = true }
+kuic = { workspace = true, features = ["_quiesce"], optional = true }
+kuic-sock = { workspace = true }
 libc = { workspace = true }
-moq-congestion = { workspace = true, optional = true }
-# rind's rustls provider and the `UnsupportedCpu` error the transport crates share.
+# The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
 moq-net = { workspace = true, features = ["async"] }
-moq-quic = { workspace = true, features = [], optional = true }
-moq-sock = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 # Runtime thread checks for the session moq-transport's `Send` drivers capture.
@@ -67,11 +67,11 @@ workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 io-uring = { workspace = true }
+# The control-message fuzz target's input format, which its tests replay.
+kuic-sock = { path = "../kuic-sock", features = ["fuzz"] }
 libc = { workspace = true }
 # The socket-queue benchmark's rate-limited path.
 moq-shaper = { path = "../moq-shaper" }
-# The control-message fuzz target's input format, which its tests replay.
-moq-sock = { path = "../moq-sock", features = ["fuzz"] }
 # The reference QUIC and WebTransport peers the interop tests and benches dial.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 # Tests run workers on a manual clock.

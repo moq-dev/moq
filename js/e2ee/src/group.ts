@@ -20,7 +20,8 @@ export interface Frame {
 }
 
 /**
- * Exclusive writer for one group; frames are numbered from 0 in write order.
+ * Exclusive writer for one group; frames are numbered from 0 in write order, frame 0 being the
+ * one the track opened the group with.
  *
  * Writes run through the track's serial pump, so each frame's index is its net write order.
  */
@@ -30,8 +31,9 @@ export class Producer {
 
 	#inner: NetGroup.Producer;
 	#writer: Writer;
-	// Frames encrypted so far: the next frame's index, equal to the net group's frame count.
-	#next = 0;
+	// Frames encrypted so far: the next frame's index, equal to the net group's frame count. The
+	// track wrote frame 0.
+	#next = 1;
 	#closed = false;
 	#aborted?: Error;
 
@@ -102,16 +104,20 @@ export class Producer {
 		});
 	}
 
-	/** Abort at once, rejecting pending writes; a finished or aborted group keeps its outcome. */
-	abort(error: Error): void {
+	/**
+	 * Abort at once, a retryable teardown as the net group's `abort`, rejecting pending writes; a
+	 * finished or aborted group keeps its outcome.
+	 */
+	abort(): void {
 		if (this.#closed) return;
-		this.#abort(error);
+		this.#abort(new Error("group aborted"));
 	}
 
+	// Pending writes reject with `error`; readers see the net group's abort.
 	#abort(error: Error): void {
 		this.#closed = true;
 		this.#aborted ??= error;
-		this.#inner.abort(error);
+		this.#inner.abort();
 	}
 }
 

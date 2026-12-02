@@ -8,7 +8,7 @@
 //! identity's cached groups.
 
 use crate::support;
-use support::AppendNext;
+use moq_net::frame::Frame;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -103,9 +103,9 @@ async fn quiet(version: Version, announced: &mut origin::Routes) {
 
 /// Write the next group of one frame tagged `tag`, starting at its key in milliseconds.
 fn write(track: &track::Producer, tag: &str) {
-	let mut group = track.append_next().unwrap();
-	let start = Timestamp::from_millis(group.start).unwrap();
-	group.write_frame(start, tag.as_bytes().to_vec()).unwrap();
+	let key = track.largest().map_or(0, |largest| largest.group + 1);
+	let start = Timestamp::from_millis(key).unwrap();
+	let group = track.append_group(Frame::new(start, tag.as_bytes().to_vec())).unwrap();
 	group.finish().unwrap();
 }
 
@@ -479,6 +479,7 @@ dynamic_identity_tests! {
 
 /// A held track must not fill an old identity's cache from its replacement.
 async fn retired_fetch(version: &str, explicit: bool) {
+	let waits = version == "moq-lite-07-wip";
 	let version: Version = version.parse().unwrap();
 	let publisher = produce_origin(1);
 	let viewer = produce_origin(2);
@@ -519,15 +520,27 @@ async fn retired_fetch(version: &str, explicit: bool) {
 	write(&replacement_track, "new:1");
 	expect_restart(version, &mut announced, "live").await;
 
-	let fetched = track.fetch_group(1, None).await;
-	assert!(
-		fetched.is_err(),
-		"{version}: retired handle fetched replacement content"
-	);
+	// A lite-07 handle, pinned to the old identity, waits past its live edge for the old group, as
+	// any SUBSCRIBE does; an older FETCH is refused. Neither reads the replacement's.
+	let mut fetched = std::pin::pin!(track.fetch_group(1, None));
+	if !waits {
+		assert!(
+			fetched.as_mut().await.is_err(),
+			"{version}: retired handle fetched replacement content"
+		);
+	}
 	let mut cached = track.fetch_group(0, None).await.expect("old cache stays readable");
 	assert_eq!(cached.read_frame().await.unwrap().unwrap().payload.as_ref(), b"old:0");
 	write(&old_track, "old:1");
 	assert_eq!(read(&mut subscription).await, "old:1");
+	if waits {
+		let mut fetched = fetched.await.expect("the old group arrives");
+		assert_eq!(
+			fetched.read_frame().await.unwrap().unwrap().payload.as_ref(),
+			b"old:1",
+			"{version}: retired handle fetched replacement content"
+		);
+	}
 	if let Ok(late) = held.track("late")
 		&& let Ok(info) = late.info().await
 	{
@@ -561,8 +574,6 @@ macro_rules! retired_fetch_tests {
 }
 
 retired_fetch_tests! {
-	retired_fetch_lite05: "moq-lite-05",
-	retired_fetch_lite06: "moq-lite-06",
 	retired_fetch_lite07: "moq-lite-07-wip",
 	retired_fetch_ietf18: "moq-transport-18",
 	retired_fetch_ietf22: "moq-transport-22",
@@ -703,12 +714,26 @@ async fn a_more_specific_source_cannot_fill_a_held_covering_track() {
 				..
 			}
 		));
-		assert!(
-			track.fetch_group(1, None).await.is_err(),
-			"{version}: covering handle fetched replacement"
-		);
+		// On lite-07 the held handle waits past its live edge for its own group, as any
+		// SUBSCRIBE does; an older FETCH is refused. Neither reads the replacement's.
+		let lite07 = name == "moq-lite-07-wip";
+		let mut fetched = std::pin::pin!(track.fetch_group(1, None));
+		if !lite07 {
+			assert!(
+				fetched.as_mut().await.is_err(),
+				"{version}: covering handle fetched replacement"
+			);
+		}
 		old.write(0, "old:1");
 		assert_eq!(read(&mut subscription).await, "old:1");
+		if lite07 {
+			let mut fetched = fetched.await.expect("the held group arrives");
+			assert_eq!(
+				fetched.read_frame().await.unwrap().unwrap().payload.as_ref(),
+				b"old:1",
+				"{version}: covering handle fetched replacement"
+			);
+		}
 	}
 }
 

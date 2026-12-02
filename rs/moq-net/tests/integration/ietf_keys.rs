@@ -6,6 +6,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -78,9 +79,8 @@ async fn a_relay_keeps_keys_and_the_gaps_between_them() {
 
 			const KEYS: [u64; 3] = [2, 5, 8];
 			for key in KEYS {
-				let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-				group
-					.write_frame(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+				let group = track
+					.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 					.unwrap();
 				group.finish().unwrap();
 			}

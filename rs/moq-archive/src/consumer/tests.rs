@@ -3,8 +3,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use kio::clock::{sleep, timeout};
 use moq_net::track::{Order, Position, Subscription};
-use moq_net::{Timescale, Timestamp, broadcast, group, track};
-use object_store::ObjectStoreExt;
+use moq_net::{Timescale, Timestamp, broadcast, track};
+use object_store::{ObjectStoreExt, PutMode};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -28,8 +28,8 @@ impl Archive {
 
 	/// A timed track, timescale 1000, or an untimed one.
 	async fn track(&self, track: &str, priority: i8, timed: bool) {
-		let info = Info::new(priority, timed.then_some(1000)).unwrap();
-		self.store.put_info(track, &info).await.unwrap();
+		let info = Info::new(priority, timed.then_some(Timescale::MILLI)).unwrap();
+		self.store.put_info(track, &info, PutMode::Create).await.unwrap();
 	}
 
 	/// Store one object whose first entry starts at `frame_start`.
@@ -79,10 +79,11 @@ impl Archive {
 	}
 }
 
-/// Frame `index` of `sequence`, its timestamp and payload naming both.
+/// Frame `index` of `sequence`, its payload naming both. A timed one is `index` ticks past its
+/// group's start, which is its key.
 fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 	Frame {
-		timestamp: timed.then_some(sequence * 1000 + index),
+		timestamp: timed.then_some(sequence + index),
 		payload: Bytes::from(format!("{sequence}/{index}")),
 	}
 }
@@ -182,7 +183,10 @@ async fn next(reader: &mut track::Ordered) -> Option<(u64, Vec<String>)> {
 }
 
 fn not_found(result: moq_net::Result<Vec<String>>) {
-	assert!(matches!(result, Err(moq_net::Error::NotFound)), "{result:?}");
+	assert!(
+		matches!(result, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+		"{result:?}"
+	);
 }
 
 /// Recorded through the real producer, served back with every group, frame, form, and
@@ -208,19 +212,23 @@ async fn a_recording_round_trips() {
 		sleep(Duration::from_millis(1)).await;
 	}
 	for sequence in 0..6 {
-		let mut group = video.create_group(group::Info { start: sequence }).unwrap();
-		for index in 0..3 {
-			let pts = Timestamp::from_millis(sequence * 10_000 + index).unwrap();
+		let pts = |index: u64| Timestamp::from_millis(sequence * 10_000 + index).unwrap();
+		let payload = |index: u64| Bytes::from(vec![sequence as u8, index as u8, 0xff]);
+		let mut group = video
+			.append_group(moq_net::frame::Frame::new(pts(0), payload(0)))
+			.unwrap();
+		for index in 1..3 {
 			group
-				.write_frame(pts, Bytes::from(vec![sequence as u8, index as u8, 0xff]))
+				.write_frame(moq_net::frame::Frame::new(pts(index), payload(index)))
 				.unwrap();
 		}
 		group.finish().unwrap();
 		sleep(Duration::from_millis(10)).await;
 	}
-	let mut group = log.create_group(group::Info { start: 0 }).unwrap();
-	group.write_frame(moq_net::Timestamp::unscaled(0), "a").unwrap();
-	group.finish().unwrap();
+	log.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap()
+		.finish()
+		.unwrap();
 	sleep(Duration::from_millis(10)).await;
 	let _video = video.finish().unwrap();
 	let _log = log.finish().unwrap();
@@ -238,7 +246,7 @@ async fn a_recording_round_trips() {
 	let mut reader = subscribe(&broadcast, "video").await;
 	for sequence in 0..6 {
 		let mut group = reader.next_group().await.unwrap().unwrap();
-		assert_eq!(group.start, sequence);
+		assert_eq!(group.start, sequence * 10_000);
 		for index in 0..3 {
 			let frame = group.read_frame().await.unwrap().unwrap();
 			assert_eq!(frame.timestamp.value(), sequence * 10_000 + index);
@@ -247,7 +255,7 @@ async fn a_recording_round_trips() {
 		assert!(group.read_frame().await.unwrap().is_none());
 	}
 	assert!(reader.next_group().await.unwrap().is_none());
-	assert_eq!(reader.finished().await.unwrap(), Position::group(6));
+	assert_eq!(reader.finished().await.unwrap(), Position::group(50_001));
 
 	let info = broadcast.consume().track("log").unwrap().info().await.unwrap();
 	assert_eq!((info.priority, info.timescale), (9, None));
@@ -319,44 +327,37 @@ async fn a_decreasing_stored_group_is_refused() {
 	let fetched = fetch(&broadcast, "video", 0).await;
 	assert!(refused(&fetched), "{fetched:?}");
 
-	// A subscription moves past the refused fill and gets the live group, which ends refused.
+	// The live feed gives up its copy of group 4000 for now, so a fill asked for it again
+	// refuses it too, and a subscription moves past both to the track's end.
+	let fetched = fetch(&broadcast, "video", 4000).await;
+	assert!(refused(&fetched), "{fetched:?}");
 	let mut reader = subscribe(&broadcast, "video").await;
-	let mut group = group(&mut reader).await.unwrap();
-	assert_eq!(group.start, 4000);
-	let read = loop {
-		match timeout(Duration::from_secs(10), group.read_frame()).await.unwrap() {
-			Ok(Some(_)) => continue,
-			done => break done.map(|_| Vec::new()),
-		}
-	};
-	assert!(refused(&read), "{read:?}");
 	assert!(next(&mut reader).await.is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4001));
 }
 
-/// A timed live group whose head was pruned can't be shown never to decrease, so it reads as
-/// gone, as a fill reads it. An untimed one's frames all share its key, so its tail stands.
+/// A live group whose head was pruned has no frame 0 to create it from, so it reads as gone.
 #[tokio::test(start_paused = true)]
-async fn a_live_group_with_a_pruned_head_is_served_only_untimed() {
+async fn a_live_group_with_a_pruned_head_is_dropped() {
 	for timed in [true, false] {
 		let archive = Archive::new();
 		archive.track("video", 0, timed).await;
 		archive.object("video", 2, vec![frames(timed, 5, 2..4)]).await;
-		archive.end("video", End::Finish(At { group: 6, frame: 0 })).await;
+		archive.object("video", 0, vec![frames(timed, 6, 0..2)]).await;
+		archive.end("video", End::Finish(At { group: 7, frame: 0 })).await;
 		archive.complete().await;
 
+		// A group is created from its frame 0, so one without it reads as missing and the reader
+		// moves on past it.
 		let (broadcast, _run) = serve(&archive.store).await;
 		let mut reader = subscribe(&broadcast, "video").await;
-		let mut group = group(&mut reader).await.unwrap();
-		assert_eq!(group.start, 5);
-		let read = timeout(Duration::from_secs(10), group.read_frame()).await.unwrap();
-		// A reader from frame 0 finds the untimed head evicted rather than the group gone.
-		match timed {
-			true => assert!(matches!(read, Err(moq_net::Error::NotFound)), "{read:?}"),
-			false => assert!(matches!(read, Err(moq_net::Error::Evicted)), "{read:?}"),
-		}
-		assert!(next(&mut reader).await.is_none());
-		assert_eq!(reader.finished().await.unwrap(), Position::group(6));
+		assert_eq!(
+			next(&mut reader).await,
+			Some((6, expected(timed, 6, 0..2))),
+			"timed {timed}"
+		);
+		assert!(next(&mut reader).await.is_none(), "timed {timed}");
+		assert_eq!(reader.finished().await.unwrap(), Position::group(7));
 	}
 }
 
@@ -473,7 +474,10 @@ async fn a_failed_get_refuses_its_group_for_now() {
 	let (broadcast, _run) = serve(&archive.store).await;
 	archive.store.inner().fail_gets("rec/video/0000000000000000000-");
 	let err = fetch(&broadcast, "video", 0).await.unwrap_err();
-	assert!(!matches!(err, moq_net::Error::NotFound), "{err}");
+	assert!(
+		!matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+		"{err}"
+	);
 	archive.store.inner().heal_gets();
 	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap(), expected(true, 0, 0..2));
 }
@@ -506,7 +510,7 @@ async fn a_growing_archive_is_followed() {
 
 	assert!(matches!(
 		broadcast.consume().track("c").unwrap().info().await,
-		Err(moq_net::Error::NotFound)
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 	));
 	archive.track("c", 0, false).await;
 	archive.object("c", 0, vec![frames(false, 0, 0..1)]).await;
@@ -514,6 +518,66 @@ async fn a_growing_archive_is_followed() {
 	let mut c = subscribe(&broadcast, "c").await;
 	archive.object("c", 0, vec![frames(false, 1, 0..1)]).await;
 	assert_eq!(next(&mut c).await.unwrap(), (0, expected(false, 0, 0..1)));
+}
+
+/// A fetch past the newest group a growing archive stored waits for the recording to reach it
+/// rather than finding it not found. One the recording passes over, or ends before, is then not
+/// found.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_a_growing_archive_waits_for_its_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let fetching = |sequence| {
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move { fetch(&broadcast, "video", sequence).await })
+	};
+	let (next, passed, ended) = (fetching(1), fetching(2), fetching(4));
+	sleep(3 * REFRESH).await;
+	assert!(
+		!next.is_finished() && !passed.is_finished() && !ended.is_finished(),
+		"each waits for the recording"
+	);
+
+	// Group 3 closes group 1, and the recording never stored group 2.
+	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
+	archive.object("video", 0, vec![frames(true, 3, 0..1)]).await;
+	assert_eq!(next.await.unwrap().unwrap(), expected(true, 1, 0..2));
+	not_found(passed.await.unwrap());
+	sleep(3 * REFRESH).await;
+	assert!(!ended.is_finished(), "group 4 still waits for the recording");
+
+	// The recording ends past group 4 without storing it.
+	archive.end("video", End::Finish(At { group: 6, frame: 0 })).await;
+	archive.complete().await;
+	not_found(ended.await.unwrap());
+}
+
+/// Retention pruning a growing archive's newest object before the reader lists again leaves a
+/// fetch past it waiting for the recording, rather than reading the pruned object as the
+/// group's absence.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_a_pruned_newest_object_waits_for_its_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	archive.prune("video", 0).await;
+	let fetching = {
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move { fetch(&broadcast, "video", 1).await })
+	};
+	sleep(3 * REFRESH).await;
+	assert!(!fetching.is_finished(), "group 1 waits for the recording");
+
+	// Group 2 closes group 1.
+	archive.object("video", 0, vec![frames(true, 1, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 2, 0..1)]).await;
+	assert_eq!(fetching.await.unwrap().unwrap(), expected(true, 1, 0..1));
 }
 
 /// Without markers, an archive whose producer stopped stays live.
@@ -552,7 +616,10 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	broadcast.close();
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
-	assert!(matches!(err, moq_net::Error::Cancel), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		"{err}"
+	);
 }
 
 /// A continuation that skips frames of the open group fails the replay, and the open group is
@@ -692,10 +759,12 @@ async fn a_re_added_track_replays_both_runs() {
 			sleep(Duration::from_millis(1)).await;
 		}
 		for sequence in sequences {
-			let mut group = track.create_group(group::Info { start: sequence }).unwrap();
 			let pts = Timestamp::from_millis(sequence * 1000).unwrap();
-			group.write_frame(pts, format!("run{run}/{sequence}")).unwrap();
-			group.finish().unwrap();
+			track
+				.append_group(moq_net::frame::Frame::new(pts, format!("run{run}/{sequence}")))
+				.unwrap()
+				.finish()
+				.unwrap();
 		}
 		let track = track.finish().unwrap();
 		sleep(Duration::from_secs(2)).await;
@@ -752,7 +821,7 @@ async fn an_empty_or_unrecognized_prefix_is_refused() {
 		let archive = Archive::new();
 		archive.raw("video/.info", info).await;
 		archive.raw(key, b"x").await;
-		assert_eq!(open(archive.store.clone()).await, Some(Error::Version(version)));
+		assert!(matches!(open(archive.store.clone()).await, Some(Error::Version(v)) if v == version));
 	}
 
 	// A directory that is not a canonical track name.
@@ -809,10 +878,7 @@ fn at(millis: u64) -> Option<u64> {
 /// Group `sequence`'s frames `frames` on a timed track, keyed by its first frame's time:
 /// `sequence` seconds.
 fn timed(sequence: u64, frames: std::ops::Range<u64>) -> Entry {
-	Entry {
-		sequence: sequence * 1000,
-		..self::frames(true, sequence, frames)
-	}
+	self::frames(true, sequence * 1000, frames)
 }
 
 /// Groups `sequences` of a timed track, two to an object, each group starting at its
@@ -1017,10 +1083,10 @@ async fn a_continuation_does_not_bound_a_group_start() {
 	assert_eq!(read_range(&broadcast, "video", range).await, [500]);
 }
 
-/// A group starts at its key even when its first frame comes later, as one a seek opened, so
-/// the archive resolves a time to the group the live cache would.
+/// A group starts at its frame 0, so a stored group whose first frame is elsewhere, as an
+/// earlier release's seek recorded one, is refused rather than served under the wrong key.
 #[tokio::test(start_paused = true)]
-async fn a_time_resolves_by_key_not_first_frame() {
+async fn a_group_whose_first_frame_is_not_at_its_key_is_refused() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	let frame = |sequence: u64, pts: u64| Frame {
@@ -1034,14 +1100,13 @@ async fn a_time_resolves_by_key_not_first_frame() {
 		};
 		archive.object("video", 0, vec![entry]).await;
 	}
+	archive.end("video", End::Finish(At { group: 3_001, frame: 0 })).await;
+	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(2_200),
-		end: at(2_300),
-		..Default::default()
-	};
-	assert_eq!(read_range(&broadcast, "video", range).await, [2_000]);
+	assert_eq!(fetch(&broadcast, "video", 1_000).await.unwrap(), ["1000@1000"]);
+	assert!(refused(&fetch(&broadcast, "video", 2_000).await));
+	assert_eq!(fetch(&broadcast, "video", 3_000).await.unwrap(), ["3000@3000"]);
 }
 
 /// A scale-less track's times are bare starts, which the archive looks up by key.
@@ -1232,10 +1297,12 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 		sleep(Duration::from_millis(1)).await;
 	}
 	let write = |sequence: u64| {
-		let mut group = video.create_group(group::Info { start: sequence * 1000 }).unwrap();
 		let pts = Timestamp::from_millis(sequence * 1000).unwrap();
-		group.write_frame(pts, Bytes::from(format!("{sequence}"))).unwrap();
-		group.finish().unwrap();
+		video
+			.append_group(moq_net::frame::Frame::new(pts, Bytes::from(format!("{sequence}"))))
+			.unwrap()
+			.finish()
+			.unwrap();
 	};
 	// Each group is its own object, stored once the next one starts.
 	for sequence in 0..2 {

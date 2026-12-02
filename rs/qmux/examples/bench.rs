@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
 use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
-use qmux::{Session, Version};
+use qmux::Session;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -131,24 +131,21 @@ struct Tls {
 impl Tls {
 	fn new() -> anyhow::Result<Self> {
 		let identity = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
 			Ok(rcgen::CertifiedKey { cert, signing_key })
 		})()?;
 		let cert = CertificateDer::from(identity.cert.der().to_vec());
-		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-			identity.signing_key.to_pkcs8().secret_pkcs8_der().to_vec(),
-		));
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()));
 		// The relay's provider, so the TLS share matches what it pays.
-		let provider = moq_crypto::provider::provider().unwrap();
+		let provider = moq_crypto::provider::provider();
 
-		let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+		let server = rustls::ServerConfig::builder_with_provider(provider.clone())
 			.with_safe_default_protocol_versions()?
 			.with_no_client_auth()
 			.with_single_cert(vec![cert.clone()], key)?;
-		server.alpn_protocols = vec![Version::QMux02.alpn().as_bytes().to_vec()];
 
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(cert)?;

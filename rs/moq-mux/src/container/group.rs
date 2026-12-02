@@ -118,7 +118,8 @@ impl<F: Container> GroupConsumer<F> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::hang::Container as Hang;
+	use crate::catalog::hang::Wire as Hang;
+	use crate::container::test_util::Lazy;
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no max age, so a
 	/// group finished whole stays readable after its span has passed.
@@ -145,14 +146,14 @@ mod tests {
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let consumer = broadcast.consume();
 
-		let mut media = crate::container::Producer::new(track, Hang::Legacy(crate::container::Kind::Data));
+		let mut media = crate::container::Producer::new(track, Hang::legacy(crate::container::Kind::Data));
 		media.write(frame(1_000_000, b"keyframe", true)).unwrap();
 		media.write(frame(1_020_000, b"delta", false)).unwrap();
 		let _finished = media.finish().unwrap();
 
 		// The group starts at its keyframe, a second in, in the track's milliseconds.
 		let group = consumer.track("media").unwrap().fetch_group(1_000, None).await.unwrap();
-		let mut group = GroupConsumer::new(group, Hang::Legacy(crate::container::Kind::Data));
+		let mut group = GroupConsumer::new(group, Hang::legacy(crate::container::Kind::Data));
 		assert_eq!(group.start(), 1_000);
 
 		let first = group.read().await.unwrap().unwrap();
@@ -216,7 +217,7 @@ mod tests {
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let consumer = broadcast.consume();
 
-		let mut media = crate::container::Producer::new(track, Hang::Legacy(crate::container::Kind::Video));
+		let mut media = crate::container::Producer::new(track, Hang::legacy(crate::container::Kind::Video));
 		media.write(frame(1_000_000, b"keyframe", true)).unwrap();
 		media.write(frame(1_020_000, b"delta", false)).unwrap();
 		media
@@ -225,7 +226,7 @@ mod tests {
 		let _finished = media.finish().unwrap();
 
 		let group = consumer.track("media").unwrap().fetch_group(1_000, None).await.unwrap();
-		let mut group = GroupConsumer::new(group, Hang::Legacy(crate::container::Kind::Video));
+		let mut group = GroupConsumer::new(group, Hang::legacy(crate::container::Kind::Video));
 
 		let first = group.read().await.unwrap().unwrap();
 		assert_eq!(first.payload, b"keyframe".as_slice());
@@ -246,18 +247,19 @@ mod tests {
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
-		let format = Hang::Legacy(crate::container::Kind::Video);
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		let mut live = GroupConsumer::new(group.consume(), Hang::Legacy(crate::container::Kind::Video));
-
+		let format = Hang::legacy(crate::container::Kind::Video);
+		let mut group = Lazy::new(&track);
 		format
-			.write(&mut group, &[frame(1_000_000, b"keyframe", true)])
+			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();
+		let mut live = GroupConsumer::new(group.consume(), Hang::legacy(crate::container::Kind::Video));
 		let first = live.read().now_or_never().expect("held the frame").unwrap().unwrap();
 		assert_eq!(first.payload, b"keyframe".as_slice());
 		assert_eq!(first.duration, None);
 
-		format.write(&mut group, &[frame(1_020_000, b"delta", false)]).unwrap();
+		format
+			.write(&mut group.writer(), &[frame(1_020_000, b"delta", false)])
+			.unwrap();
 		let second = live.read().now_or_never().expect("held the frame").unwrap().unwrap();
 		assert_eq!(second.payload, b"delta".as_slice());
 		assert!(live.read().now_or_never().is_none(), "the open group has nothing more");
@@ -271,13 +273,12 @@ mod tests {
 	async fn a_frame_before_a_malformed_object_is_returned_first() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
-		let format = Hang::Legacy(crate::container::Kind::Video);
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		let mut live = GroupConsumer::new(group.consume(), Hang::Legacy(crate::container::Kind::Video));
-
+		let format = Hang::legacy(crate::container::Kind::Video);
+		let mut group = Lazy::new(&track);
 		format
-			.write(&mut group, &[frame(1_000_000, b"keyframe", true)])
+			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();
+		let mut live = GroupConsumer::new(group.consume(), Hang::legacy(crate::container::Kind::Video));
 		// A truncated timestamp varint.
 		group
 			.write_frame(
@@ -286,7 +287,9 @@ mod tests {
 			)
 			.unwrap();
 		// Frames past the malformed object are never returned.
-		format.write(&mut group, &[frame(1_040_000, b"after", false)]).unwrap();
+		format
+			.write(&mut group.writer(), &[frame(1_040_000, b"after", false)])
+			.unwrap();
 		group.finish().unwrap();
 
 		let first = live.read().await.unwrap().unwrap();

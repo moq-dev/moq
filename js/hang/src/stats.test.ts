@@ -1,18 +1,24 @@
 import { expect, test } from "bun:test";
+import { Duration, Wall } from "@moq/clock";
 import { Path } from "@moq/net";
 import * as z from "zod/mini";
+import { MOQ_EPOCH_UNIX_MILLIS } from "./catalog/clock";
 import * as Echo from "./echo";
+import { toWire as wire } from "./snapshot";
 import * as Stats from "./stats";
 
-for (const [name, schema] of [
-	["../../../rs/hang/fixtures/stats-snapshot.json", Stats.SnapshotSchema],
-	["../../../rs/hang/fixtures/echo-snapshot.json", Echo.SnapshotSchema],
-	["../../../rs/hang/fixtures/stats-zero.json", Stats.SnapshotSchema],
-	["../../../rs/hang/fixtures/echo-zero.json", Echo.SnapshotSchema],
+for (const [name, roundTrip] of [
+	[
+		"../../../rs/hang/fixtures/stats-snapshot.json",
+		(input: unknown) => Stats.toJSON(Stats.SnapshotSchema.parse(input)),
+	],
+	["../../../rs/hang/fixtures/echo-snapshot.json", (input: unknown) => Echo.toJSON(Echo.SnapshotSchema.parse(input))],
+	["../../../rs/hang/fixtures/stats-zero.json", (input: unknown) => Stats.toJSON(Stats.SnapshotSchema.parse(input))],
+	["../../../rs/hang/fixtures/echo-zero.json", (input: unknown) => Echo.toJSON(Echo.SnapshotSchema.parse(input))],
 ] as const) {
 	test(`shared Rust fixture ${name} round trips through JS`, async () => {
 		const input = await Bun.file(new URL(name, import.meta.url)).json();
-		expect(JSON.parse(JSON.stringify(schema.parse(input)))).toEqual(input);
+		expect(JSON.parse(JSON.stringify(roundTrip(input)))).toEqual(input);
 	});
 }
 
@@ -46,16 +52,14 @@ test("rendition IDs are any string, and a malformed one refuses the snapshot", (
 
 test("optional null measurements mean unavailable rather than measured zero", () => {
 	expect(
-		JSON.parse(
-			JSON.stringify(
-				Stats.SnapshotSchema.parse({
-					transport: { rtt: null, rate: null, lostBytes: null, lostPackets: null, age: null },
-					renditions: { hd: { bitrate: null } },
-				}),
-			),
+		wire(
+			Stats.SnapshotSchema.parse({
+				transport: { rtt: null, rate: null, lostBytes: null, lostPackets: null, age: null },
+				renditions: { hd: { bitrate: null } },
+			}),
 		),
 	).toEqual({ transport: {}, renditions: { hd: {} } });
-	expect(JSON.parse(JSON.stringify(Echo.RenditionSchema.parse({ arrival: null })))).toEqual({});
+	expect(wire(Echo.RenditionSchema.parse({ arrival: null }))).toEqual({});
 });
 
 test("unknown track fields are ignored and flattened snapshot extensions survive", () => {
@@ -88,6 +92,39 @@ test("shared invalid counters refuse instead of rounding", async () => {
 		expect(() => Stats.TransportSchema.parse(value)).toThrow();
 });
 
+test("durations and walls parse as clock values", () => {
+	const stats = Stats.TransportSchema.parse({ rtt: 20, age: 5 });
+	expect(stats.rtt).toEqual(Duration.millis(20));
+	expect(stats.age).toEqual(Duration.millis(5));
+	const echo = Echo.RenditionSchema.parse({ stalled: 1500, arrival: { timestamp: 33, wall: 1000 } });
+	expect(echo.stalled).toEqual(Duration.millis(1500));
+	expect(echo.arrival?.timestamp).toEqual(Duration.millis(33));
+	expect(echo.arrival?.wall).toEqual(Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000));
+});
+
+test("a fractional clock value serializes as whole milliseconds that read back", () => {
+	const wall = Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000.5);
+	const snapshot = {
+		renditions: { video: { stalled: Duration.millis(2.5), arrival: { timestamp: Duration.millis(33.7), wall } } },
+	};
+	const json = JSON.parse(JSON.stringify(Echo.toJSON(snapshot)));
+	expect(json).toEqual({ renditions: { video: { stalled: 2, arrival: { timestamp: 33, wall: 1000 } } } });
+	expect(Echo.SnapshotSchema.parse(json).renditions?.video.arrival?.wall).toEqual(
+		Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000),
+	);
+});
+
+test("writing a report keeps an extension's own JSON encoding", () => {
+	class Stamp {
+		toJSON(): string {
+			return "stamp";
+		}
+	}
+	expect(JSON.stringify(wire({ renditions: {}, note: { at: new Stamp() } }))).toBe(
+		'{"renditions":{},"note":{"at":"stamp"}}',
+	);
+});
+
 test("feedback discovery agrees with the Rust fixed track and final path suffix", () => {
 	expect({ track: Echo.TRACK, suffix: Echo.SUFFIX }).toEqual({ track: "feedback.json", suffix: ".echo" });
 	expect(Echo.isEcho(Path.from("room/alice.echo"))).toBe(true);
@@ -99,7 +136,7 @@ test("a rendition's version field is an unknown field, not a catalog entry versi
 	// A catalog map would skip the first entry and refuse the second; Rust ignores both versions.
 	const input = { renditions: { hd: { version: 99, frames: 3 }, sd: { version: "x", frames: 1 } } };
 	for (const schema of [Stats.SnapshotSchema, Echo.SnapshotSchema])
-		expect(JSON.parse(JSON.stringify(schema.parse(input).renditions))).toEqual({
+		expect(wire(schema.parse(input).renditions)).toEqual({
 			hd: { frames: 3 },
 			sd: { frames: 1 },
 		});

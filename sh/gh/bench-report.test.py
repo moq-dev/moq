@@ -125,7 +125,7 @@ class ReportTest(unittest.TestCase):
             "nextest-1.xml",
             [
                 (
-                    "moq-congestion",
+                    "kongest",
                     "bbr3::bench::benchmark_per_packet",
                     "\nrunning 1 test\nstate,size_bytes\npacket,40\n"
                     "steady,flight,cpu_ns,peak_bytes\nfalse,16,3170,1336\n"
@@ -134,7 +134,7 @@ class ReportTest(unittest.TestCase):
                 ),
                 # Another controller's benchmark, named alike in the same package.
                 (
-                    "moq-congestion",
+                    "kongest",
                     "gcc::bench::benchmark_per_packet",
                     "steady,flight,cpu_ns\nfalse,16,2210\n",
                 ),
@@ -160,14 +160,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(
             [(entry["name"], entry["unit"], entry["value"]) for entry in entries],
             [
-                ("rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/state=packet/size_bytes", "bytes", 40),
-                ("rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 3170),
+                ("rust-test/kongest/bbr3/bench/benchmark_per_packet/state=packet/size_bytes", "bytes", 40),
+                ("rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 3170),
                 (
-                    "rust-test/moq-congestion/bbr3/bench/benchmark_per_packet/steady=false/flight=16/peak_bytes",
+                    "rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/peak_bytes",
                     "bytes",
                     1336,
                 ),
-                ("rust-test/moq-congestion/gcc/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 2210),
+                ("rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16/cpu_ns", "ns", 2210),
                 (
                     "rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/mib_per_s",
                     "MiB/s",

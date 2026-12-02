@@ -45,8 +45,9 @@ api-diff` cannot see (GStreamer properties, CLI flags and env, MIGRATE drift)
 and publish versions of packages exempt from the cut's version. `just
 api-diff` compares against this repository's `release` branch, which never
 held `@moq/qmux`, so compare `js/qmux`'s candidate API against npm's newest
-`@moq/qmux` (0.3.4 today, from moq-dev/web-transport) by hand, and the Rust `qmux`
-crate against crates.io's newest `qmux` (0.6.6 today) the same way. Run
+`@moq/qmux` (0.3.6 on 2026-12-01, from moq-dev/web-transport) by hand. `just api-diff` already
+compares the Rust `qmux` crate against crates.io's newest `qmux` (0.7.0 on 2026-12-01, also from
+web-transport). Run
 this comparison only after both web-transport publishers are frozen
 ([qmux-js-retire](/quest/m3/release/qmux-js-retire.md),
 [qmux-rs-retire](/quest/m3/release/qmux-rs-retire.md)), so the newest is
@@ -71,7 +72,7 @@ re-read this list, so it is settled:
 - `moq_mux`'s `set_wait` folded into `Delay`: a hole is waited for
   `Delay::min`, and native audio states its live estimate there.
 - `Rendition::applied()` and `moq_video::encode::Applied` stay: the media
-  sweep found moq.pro's transcode bench reading them. moq-sock's ICMP error
+  sweep found moq.pro's transcode bench reading them. kuic-sock's ICMP error
   queue and `qmux::Config::fixed_receive_window` went in the transport sweep,
   [moq-dev/moq#8957](https://github.com/moq-dev/moq/pull/8957).
 - Already gone: `TcpTls::new`
@@ -98,4 +99,3 @@ What that audit learned, for the run after m2 and the next cut's:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - the release's code is final before it is reviewed
-- [rind 0.4 adapters](/quest/m0/rind-adapters.md) - removes `UnsupportedCpu` and updates `moq_crypto::provider` signatures before the final API diff

@@ -569,6 +569,7 @@ fn live(live: usize) -> Sessions {
 	let connect = request(live);
 	let mut end = connect.clone();
 	end.event = Event::End {
+		auth: None,
 		reason: lease::Reason::Shutdown,
 		duration: Duration::ZERO,
 		bytes: moq_auth::Bytes::default(),
@@ -609,7 +610,7 @@ fn server(algorithm: Algorithm) -> Http {
 	let url = format!("http://{}/", listener.local_addr().unwrap());
 	RUNTIME.runtime.spawn(async move { server.serve(listener).await });
 	// reqwest reads rustls's process default, which a binary's main installs.
-	moq_crypto::provider::install_default().unwrap();
+	moq_crypto::provider::install_default();
 	let http = Http {
 		client: reqwest::Client::new(),
 		url,

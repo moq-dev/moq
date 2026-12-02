@@ -73,8 +73,8 @@ impl KeySet {
 		Ok(serde_json::from_str(&json)?)
 	}
 
-	/// Encode the set as JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the set as JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_json(&self) -> crate::Result<String> {
 		Ok(serde_json::to_string(&self)?)
 	}
 
@@ -83,7 +83,7 @@ impl KeySet {
 	/// A set holding any private key is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<Path>>(&self, path: P) -> crate::Result<()> {
-		let json = serde_json::to_string(&self)?;
+		let json = self.to_json()?;
 		let private = self.keys.iter().any(|key| key.is_private());
 		crate::fs::write(path.as_ref(), &json, private)?;
 		Ok(())
@@ -116,10 +116,16 @@ impl KeySet {
 			.cloned()
 	}
 
-	/// Sign the claims with the first key in the set that supports signing.
+	/// Sign the claims with the first key in the set that supports signing. A set of several
+	/// keys signs only with one that has a `kid`, since it verifies only a token naming one.
 	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
+		let multiple = self.keys.len() > 1;
 		let key = self
-			.find_supported_key(&KeyOperation::Sign)
+			.keys
+			.iter()
+			.find(|key| {
+				key.operations.contains(&KeyOperation::Sign) && key.is_private() && (!multiple || key.kid.is_some())
+			})
 			.ok_or(KeyError::NoSigningKey)?;
 		key.sign(payload)
 	}
@@ -196,7 +202,7 @@ mod tests {
 			keys: vec![Arc::new(key1), Arc::new(key2)],
 		};
 
-		let json = set.to_str().unwrap();
+		let json = set.to_json().unwrap();
 		let deserialized = KeySet::from_str(&json).unwrap();
 
 		assert_eq!(deserialized.keys.len(), 2);
@@ -301,6 +307,26 @@ mod tests {
 		let result = set.sign(&claims);
 		assert!(result.is_err());
 		assert!(result.unwrap_err().to_string().contains("cannot find signing key"));
+	}
+
+	/// A set of several keys verifies only a token naming its key, so it never signs one
+	/// that cannot, and a lone key without a `kid` still signs.
+	#[test]
+	fn a_set_of_several_keys_signs_with_a_kid() {
+		let claims = create_test_claims();
+		let anonymous = Arc::new(create_test_key(None));
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))],
+		};
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
+
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(None))],
+		};
+		assert!(set.sign(&claims).is_err());
+
+		let set = KeySet { keys: vec![anonymous] };
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
 	#[test]

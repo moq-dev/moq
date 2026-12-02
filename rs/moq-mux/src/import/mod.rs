@@ -1,12 +1,12 @@
 //! Import media into a moq broadcast.
 //!
 //! The importers split by multiplicity: [`Track`] / [`TrackStream`] publish a
-//! single codec onto one MoQ track, while [`Container`] decodes a container
+//! single codec onto one MoQ track, while [`Demuxer`] decodes a container
 //! that may publish more than one track. A single codec splits again by frame
 //! boundaries: [`Track`] takes whole frames (the typical case for files and
 //! reassembled network input), while [`TrackStream`] infers them from a raw
 //! byte stream (piped Annex-B H.264, ...). A container recovers its own
-//! framing, so [`Container`] takes chunks split anywhere.
+//! framing, so [`Demuxer`] takes chunks split anywhere.
 //!
 //! Each importer takes a typed format (parsed from e.g. `"h264"` or `"fmp4"`)
 //! and errors on a format it doesn't handle; `TrackStream` accepts only the
@@ -23,7 +23,7 @@ mod format;
 mod init;
 pub mod track;
 
-pub use container::Container;
+pub use container::Demuxer;
 pub use format::{AudioFormat, ContainerFormat, Format, Kind, VideoFormat};
 pub use init::{AudioInit, ContainerInit, VideoInit};
 pub use track::{Track, TrackStream};
@@ -143,7 +143,7 @@ mod tests {
 	) -> impl Fn(&moq_net::broadcast::Producer, &crate::catalog::Producer) -> Finished {
 		move |broadcast, catalog| {
 			let init = ContainerInit::new(format, Bytes::new());
-			let mut import = Container::new(broadcast.clone(), catalog.reserve(), &init).unwrap();
+			let mut import = Demuxer::new(broadcast.clone(), catalog.reserve(), &init).unwrap();
 			for chunk in data.chunks(chunk) {
 				import.decode(chunk).unwrap();
 			}

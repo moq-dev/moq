@@ -2,13 +2,27 @@
 
 ## Goal
 
-The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
-and Video runs, which the cut's release gate runs, the test flakes that turn
-them red, and the rind 0.4 adapters. CI cost and `release`-line backports
-that need not block the cut live in m3; the ci epic stays here only until its
-child mbx-b2's claim ends, then moves to m3 whole.
+Everything that blocks a release, of any kind: the cut, a release-plz patch,
+or a backport waits while m0 holds a quest (decided 2026-12-01, see the
+[questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
+operational work: moq's release checks, which every release candidate runs on
+itself (decided 2026-12-01), the scheduled suites they share with Nightly
+passing, and the regressions and flakes a Nightly batch or release check finds
+in one of those suites.
+Interop gates no release. CI cost and `release`-line work that need not block a
+release live in m3, including the ci epic.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, cross-repo release model): ✅ every release candidate runs `release-checks.yml` (the nightly suites less Interop and weekly ones) on itself, ✅ batches are signal and alerts only, ✅ Interop is never a release gate, and ✅ x86_64 macOS leaves CI and release artifacts. This supersedes the 2026-11-30 rule that a red scheduled run blocks releases, and the 2026-11-29 rule below that green Interop is a cut blocker.
+
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ [interop green](/quest/m3/interop-green/README.md) and [test-flakes-5](/quest/m3/test-flakes-5/README.md) moved to m3, keeping their Goals as signal (rejected: keeping both in m0). Neither blocks a release: Interop gates none, and test-flakes-5's two flakes were seen in local runs, not by a Nightly batch or release check. The same import placed [release checks](/quest/m0/release-checks.md) here, since the cut requires them (the maintainer kept that after learning they wait on kixel-ai/quest's `release-check-target`), and a [Features](/quest/m0/nightly/features-limit.md) child of the nightly epic, since a Features run cancelled at its job limit fails the release checks. [The x86_64 macOS drop](/quest/m2/drop-x86-macos.md), a breaking platform drop for the `0.22.0` cut, went to m2. The batches, the release checks' speed, and Cache's cadence joined m3's ci epic as CI cost.
+
+Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure. If `finish * -> gst` turns Interop red again before the cut, the gst quest moves back to m0's open `test-flakes-N` epic, since green Interop is a cut blocker. (Superseded 2026-12-01: Interop no longer blocks the cut.)
+
+Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ Kotlin moves off Maven Central to a self-hosted repository at `maven.moq.dev` on Backblaze B2, published per tag (`kt-maven-b2`, replacing `kt-ffi-maven-0428` and its Sonatype request) (rejected: asking Sonatype for higher limits; Cloudflare R2; keeping a monthly Central mirror).
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, `quic-ecn-prior-path`, and `queue-report-isolation`, overriding `#9659`/`#9660` to switch ruleset 2420853 to the build job's own context, since named `Merge queue / CI`), pulled `owed-group-pass-over` and `kt-ffi-maven-0428` back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m3/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus
@@ -17,10 +31,11 @@ later in a patch version (rejected: moving only m1; keeping all of m0 as an
 ops bucket). The [questline](/quest/README.md) states the rule.
 
 Here, js-listing-synced-order and release-attest-backport moved. The
-interop-green and nightly epics and rind-adapters stay as cut blockers, and
+interop-green and nightly epics stay as cut blockers, and
 the test-flakes-5 epic stays because its interop finish-lane flakes fail the
-Interop run the cut's gate runs. The ci epic (its child mbx-b2 is claimed) and
-repeatable-instruction-counts stay only until their claims end.
+Interop run the cut's gate runs. (Superseded 2026-12-01: both moved to m3,
+above.) The ci epic and repeatable-instruction-counts
+moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).
 
 The release API gates (#3829..#3878) and the release that followed them are
 done.

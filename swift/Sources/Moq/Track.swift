@@ -29,8 +29,10 @@ public final class TrackConsumer: AsyncSequence, Sendable {
 
     /// Read the first raw frame of the next group. Convenience for
     /// one-frame-per-group tracks (status/command style). Completed empty groups
-    /// are skipped. `nil` only once the track ends. Cancelling one call keeps
-    /// the current group so a later `readFrame` or `nextGroup` still sees it.
+    /// are skipped, and so are failed ones. `nil` only once the track ends, and
+    /// it throws only when the track ends with an error, or with `AlreadyCommitted`
+    /// once this track was read with `recvGroup`. Cancelling one call
+    /// keeps the current group so a later `readFrame` or `nextGroup` still sees it.
     public func readFrame() async throws -> Frame? {
         try await ffi.readFrame()
     }
@@ -256,22 +258,12 @@ public final class TrackProducer: Sendable {
         TrackRequests(try ffi.requests())
     }
 
-    /// Append the next group at `start`, returning a producer for its frames. `start` is
-    /// converted to the track's timescale; on a scale-less track it is `Timestamp.unscaled(key)`
-    /// at the group's key. A start at or before a group the track holds throws.
-    public func appendGroup(start: Timestamp) throws -> GroupProducer {
-        GroupProducer(try ffi.appendGroup(start: start))
-    }
-
-    /// Create a group with an explicit start.
-    public func createGroup(start: UInt64) throws -> GroupProducer {
-        GroupProducer(try ffi.createGroup(start: start))
-    }
-
-    /// Declare that groups `start` up to the exclusive `end` will never be produced.
-    /// Readers move past them, and creating a group there then throws.
-    public func skipGroups(start: UInt64, end: UInt64) throws {
-        try ffi.skipGroups(start: start, end: end)
+    /// Append the next group with its first frame, returning a producer for the rest. The group
+    /// starts at the frame's `timestamp`, converted to the track's timescale; on a scale-less
+    /// track it is `Timestamp.unscaled(key)` at the group's key. A start at or before a group
+    /// the track holds throws.
+    public func appendGroup(_ payload: Data, timestamp: Timestamp) throws -> GroupProducer {
+        GroupProducer(try ffi.appendGroup(frame: Frame(payload: payload, timestamp: timestamp)))
     }
 
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
@@ -349,8 +341,16 @@ public final class GroupProducer: Sendable {
         try ffi.finishAt(end: end)
     }
 
-    /// Abort the group with an application error code.
-    public func abort(errorCode: UInt16) throws {
-        try ffi.abort(errorCode: errorCode)
+    /// Give up this copy of the group for now: its readers end with a cancel, and a reader still
+    /// owed it asks the track's requests for it again. A finished group only releases this
+    /// handle. Use `skip()` for a group that will never exist.
+    public func abort() throws {
+        try ffi.abort()
+    }
+
+    /// Give up the group for good: it will never be produced. Its readers end with a skip, and
+    /// creating it again throws. A finished group was produced after all, so it throws `closed`.
+    public func skip() throws {
+        try ffi.skip()
     }
 }

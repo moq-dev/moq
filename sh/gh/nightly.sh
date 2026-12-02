@@ -109,8 +109,8 @@ case "$1" in
     rust-test)
         export NEXTEST_PROFILE=bench NEXTEST_TEST_THREADS=1
         nextest just rs bench-tests --no-fail-fast --run-ignored only \
-            -p moq-bench -p moq-congestion -p moq-quic -p moq-net -p moq-tokio -p moq-uring \
-            --features moq-net/async,moq-congestion/lab --lib --bin moq-bench --test integration \
+            -p moq-bench -p kongest -p kuic -p moq-net -p moq-tokio -p moq-uring \
+            --features moq-net/async,kongest/lab --lib --bin moq-bench --test integration \
             -E 'test(benchmark_observation_contention) | test(benchmark_readiness_establishment) | test(benchmark_per_packet) | test(benchmark_feed_fetch_wakes) | test(=mesh_sweep::benchmark_route_mesh) | test(benchmark_route_rules) | test(benchmark_route_churn) | test(benchmark_receive_credit) | test(benchmark_receive_windows) | test(benchmark_join_lag) | test(benchmark_datagram_delivery) | test(benchmark_socket_queues)'
         ;;
     rust-test-apps)
@@ -125,12 +125,12 @@ case "$1" in
     # moq-net's session and track targets hold most of its benchmarks, many with setups of
     # seconds that each side's process runs, so each takes a job of its own.
     rust-bench)
-        # Fuzz exposes moq-net's codec benches, and moq-quic's plaintext crypto in rust-shared.
+        # Fuzz exposes moq-net's codec benches, and kuic's plaintext crypto in rust-shared.
         swole net -p moq-net --features fuzz \
             --bench origin --bench viewers --bench announce --bench synced --bench interests \
             --bench routes --bench codec --bench parameters --bench varint --bench frame --bench ranges \
             --bench backing --bench group --bench tracks --bench demand --bench tail --bench publisher \
-            --bench priority --bench schedule --bench stats --bench admission --bench refresh \
+            --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
             --bench edges
         swole kio -p kio --benches
@@ -144,11 +144,11 @@ case "$1" in
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
         # independently for each target. Keep the explicit targets: --benches would add coverage.
-        swole shared -p moq-relay -p moq-stats -p moq-mux -p moq-rtmp -p moq-uring -p moq-pattern \
-            -p moq-quic --features moq-stats/bench,moq-quic/fuzz \
+        swole shared -p moq-relay -p moq-stats -p moq-mux -p moq-uring \
+            -p kuic --features moq-stats/bench,kuic/fuzz \
             --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
-            --bench catalog --bench ts_schedule --bench export --bench containers --bench matching \
-            --bench chunk_interleaving --bench worker_turns \
+            --bench catalog --bench ts_schedule --bench export --bench containers \
+            --bench worker_turns \
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
@@ -162,11 +162,11 @@ case "$1" in
         # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
         swole gst -p moq-gst --bench catalog
         swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
-            -p moq-quic -p moq-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features moq-json/bench,moq-quic/fuzz,moq-video/openh264 \
+            -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
+            --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
-            --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
+            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
             --bench openh264
         swole audio-capture -p moq-audio --features capture --bench capture
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
@@ -197,7 +197,6 @@ case "$1" in
         javascript jitter just js jitter-bench
         javascript audio-warmup just js audio-warmup-bench
         javascript audio-support just js audio-support-bench
-        javascript pattern just js pattern-bench
         javascript clock just js clock-bench
         ;;
     # The binding benchmark's runners at a token budget, so they keep working at this

@@ -49,8 +49,7 @@ mod protect {
 	fn grouped_1k(track: &mut Track) {
 		track.ms += 1;
 		let at = Timestamp::from_millis(track.ms).unwrap();
-		let mut group = track.producer.append_group(at).unwrap();
-		group.write_frame(at, &GROUPED[..]).unwrap();
+		let group = track.producer.append_group(at, &GROUPED[..]).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -67,11 +66,11 @@ mod protect {
 	}
 
 	#[bench(setup = datagrams, bytes = OPUS.len())]
-	fn datagram_opus160(datagrams: &mut Datagrams) -> u64 {
+	fn datagram_opus160(datagrams: &mut Datagrams) {
 		datagrams.ms += 1;
 		datagrams
 			.producer
-			.append(Timestamp::from_millis(datagrams.ms).unwrap(), &OPUS[..])
+			.write(Timestamp::from_millis(datagrams.ms).unwrap(), &OPUS[..])
 			.unwrap()
 	}
 }

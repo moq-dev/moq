@@ -24,6 +24,13 @@ import { checkName } from "./util/utf8.ts";
 export interface Broadcast {
 	/** Whether datagram metadata comes from an application rather than a peer's kindless SUBSCRIBE. */
 	localDatagrams: boolean;
+	/**
+	 * Whether the source keeps a name's stream track and datagram track apart: a local one, or a
+	 * moq-lite 07 peer's. The others carry both kinds of a name on one subscription.
+	 */
+	distinguishesKinds: boolean;
+	/** Whether the source already publishes a stream track named `name`, before anything is requested of it. */
+	publishesTrack(name: string): boolean;
 	datagrams(name: string): datagram.Consumer;
 	liveDatagrams(name: string): datagram.Consumer | undefined;
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */
@@ -70,7 +77,7 @@ export interface OriginProducer {
 	 * ask their peer for announcements under exactly these. Returns the unsubscribe.
 	 */
 	interests(listener: InterestListener): Dispose;
-	/** Whether an advertised prefix overlaps the handle's allowed paths. */
+	/** Whether an advertised prefix is nameable here and overlaps the handle's allowed paths. */
 	accepts(prefix: Path.Valid): boolean;
 	/** Land a route a peer announced, taken as given and never forwarded back to a peer. */
 	receive(prefix: Path.Valid, route?: Partial<WireRoute>): origin.Claim;
@@ -200,7 +207,7 @@ export function registerWire(handle: object, view: View): void {
 /** Replace selected operations on a broadcast's package-private view. */
 export function overrideBroadcastWire(
 	handle: broadcast.Consumer,
-	overrides: Partial<Pick<Broadcast, "resolveTrackInfo" | "fetchGroup">>,
+	overrides: Partial<Pick<Broadcast, "resolveTrackInfo" | "fetchGroup" | "distinguishesKinds">>,
 ): void {
 	const view = views.get(handle);
 	if (!view) throw new Error("broadcast has no wire view");

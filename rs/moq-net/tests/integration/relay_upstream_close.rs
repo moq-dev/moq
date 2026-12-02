@@ -15,7 +15,7 @@
 
 use crate::WithMax as _;
 use crate::support;
-use support::AppendNext;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -150,10 +150,14 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 	downstream.server_transport.hold_unis();
 	for track in &tracks {
 		for key in 0..GROUPS {
-			let mut group = track.append_next().unwrap();
-			for index in 0..FRAMES {
-				let at = Timestamp::from_millis(key * FRAMES + index).unwrap();
-				group.write_frame(at, index.to_string().into_bytes()).unwrap();
+			let at = |index: u64| Timestamp::from_millis(key * FRAMES + index).unwrap();
+			let mut group = track
+				.append_group(Frame::new(at(0), 0.to_string().into_bytes()))
+				.unwrap();
+			for index in 1..FRAMES {
+				group
+					.write_frame(Frame::new(at(index), index.to_string().into_bytes()))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -169,7 +173,7 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 			// Simulated time advances only once every task is idle: the relay has read
 			// everything the unheld upstream hop carried.
 			kio::clock::sleep(Duration::from_millis(100)).await;
-			upstream.server.abort(Error::Cancel);
+			upstream.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 	drop((tracks, broadcast, publisher, upstream));
@@ -196,7 +200,7 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 #[kio::test]
 async fn relay_delivers_finished_tracks_after_upstream_closes() {
 	let want: Vec<(u64, u64)> = (0..GROUPS)
-		.flat_map(|group| (0..FRAMES).map(move |frame| (group, frame)))
+		.flat_map(|group| (0..FRAMES).map(move |frame| (group * FRAMES, frame)))
 		.collect();
 	for version in VERSIONS {
 		for end in [End::Close, End::Abort] {

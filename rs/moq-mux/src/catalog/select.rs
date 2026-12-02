@@ -30,11 +30,11 @@ impl<S: Stream> Select<S> {
 impl<S: Stream> Stream for Select<S> {
 	type Ext = S::Ext;
 
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Catalog<S::Ext>>>> {
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<S::Ext>>>>> {
 		let next = ready!(self.inner.poll_next(waiter))?;
-		Poll::Ready(Ok(next.map(|mut catalog| {
-			self.selection.retain(&mut catalog);
-			catalog
+		Poll::Ready(Ok(next.map(|mut timed| {
+			self.selection.retain(&mut timed.value);
+			timed
 		})))
 	}
 }
@@ -48,14 +48,18 @@ mod tests {
 	use super::super::hang::Catalog;
 	use super::*;
 
-	/// A one-shot stream: yields its snapshot once, then ends.
+	/// A one-shot stream: yields its snapshot once, at [`at`], then ends.
 	struct Once(Option<Catalog>);
+
+	fn at() -> moq_net::Timestamp {
+		moq_net::Timestamp::from_millis(7).unwrap()
+	}
 
 	impl Stream for Once {
 		type Ext = ();
 
-		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<Catalog>>> {
-			Poll::Ready(Ok(self.0.take()))
+		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
+			Poll::Ready(Ok(self.0.take().map(|catalog| moq_json::Timed::new(catalog, at()))))
 		}
 	}
 
@@ -82,7 +86,8 @@ mod tests {
 			Poll::Ready(Ok(Some(c))) => c,
 			other => panic!("expected snapshot, got {other:?}"),
 		};
-		assert_eq!(out.video.renditions.keys().collect::<Vec<_>>(), vec!["hi"]);
+		assert_eq!(out.value.video.renditions.keys().collect::<Vec<_>>(), vec!["hi"]);
+		assert_eq!(out.at, at(), "the snapshot keeps its timestamp");
 		assert!(matches!(stream.poll_next(&kio::Waiter::noop()), Poll::Ready(Ok(None))));
 	}
 
@@ -99,7 +104,7 @@ mod tests {
 			Poll::Ready(Ok(Some(c))) => c,
 			other => panic!("expected snapshot, got {other:?}"),
 		};
-		assert_eq!(out.video.renditions.keys().collect::<Vec<_>>(), vec!["lo"]);
+		assert_eq!(out.value.video.renditions.keys().collect::<Vec<_>>(), vec!["lo"]);
 		assert!(matches!(stream.poll_next(&kio::Waiter::noop()), Poll::Ready(Ok(None))));
 	}
 }

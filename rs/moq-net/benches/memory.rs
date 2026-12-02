@@ -15,6 +15,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use moq_net::frame::Frame;
 use moq_net::{Client, Server, Timestamp, Version, cache, origin, track, transport::memory};
 use swole::bench;
 
@@ -66,14 +67,14 @@ fn runtime() -> tokio::runtime::Runtime {
 		.unwrap()
 }
 
-fn now() -> moq_net::time::Instant {
+fn now() -> moq_net::clock::Instant {
 	kio::clock::now()
 }
 
 /// One publisher and one subscriber session over an in-memory pair.
 struct Link {
 	pools: Vec<cache::Pool>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	tracks: Vec<track::Producer>,
 	subscribers: Vec<track::Subscriber>,
 	payload: Bytes,
@@ -93,7 +94,7 @@ impl Link {
 			config.pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 			pools.push(config.pool.clone());
 			let (producer, driver) = origin::Producer::new(config);
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			producer
 		};
 		let publisher = origin(1);
@@ -113,12 +114,12 @@ impl Link {
 		let sessions = futures::join!(
 			async {
 				let (session, driver) = client_config.connect(now(), client).await.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server_config.accept(now(), server).await.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -179,9 +180,9 @@ impl Link {
 		self.next += 1;
 		let timestamp = Timestamp::from_millis(key).unwrap();
 		for track in &self.tracks {
-			let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-			for _ in 0..FRAMES {
-				group.write_frame(timestamp, self.payload.clone()).unwrap();
+			let mut group = track.append_group(Frame::new(timestamp, self.payload.clone())).unwrap();
+			for _ in 1..FRAMES {
+				group.write_frame(Frame::new(timestamp, self.payload.clone())).unwrap();
 			}
 			group.finish().unwrap();
 		}

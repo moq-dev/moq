@@ -1,15 +1,6 @@
 import { Duration, now, wall } from "@moq/clock";
 import * as Util from "@moq/hang/util";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets";
 import { Fanout } from "../fanout";
 import * as MediaClock from "../media-clock";
@@ -80,15 +71,15 @@ export type CaptureProps = Inputs<CaptureInput> & {
 export type CaptureOutput = {
 	// The PCM to encode, replaced whenever the source changes. Subscribe for a stream of your own:
 	// several renditions share one capture, and each needs every frame rather than the newest.
-	frames: Signal<Fanout<AudioFrame> | undefined>;
+	frames: Getter<Fanout<AudioFrame> | undefined>;
 
 	// The format the frames arrive in, or undefined while there's no capture.
-	format: Signal<Format | undefined>;
+	format: Getter<Format | undefined>;
 
 	// The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
 	// Its context renders to no device where the browser supports `sinkId`, so nothing connected to
 	// its destination is heard. Undefined for decoded samples, which never touch Web Audio.
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 };
 
 /**
@@ -104,18 +95,18 @@ export class Capture {
 	readonly in: Readonlys<CaptureInput>;
 
 	/** Override the capture rate in Hz. Defaults to the device's, snapped to one every codec takes. */
-	sampleRate: Signal<number | undefined>;
+	readonly sampleRate: Signal<number | undefined>;
 
 	/** Force the captured channel count. Defaults to the track's requested count. */
-	channelCount: Signal<number | undefined>;
+	readonly channelCount: Signal<number | undefined>;
 
-	readonly #out: CaptureOutput = {
+	readonly #out = {
 		frames: new Signal<Fanout<AudioFrame> | undefined>(undefined),
 		format: new Signal<Format | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<CaptureOutput> = this.#out;
 
 	// Whether the track's context is suspended until the page's first click or keypress.
 	readonly #waiting = new Signal(false);

@@ -37,6 +37,11 @@ export class Runs<R extends Run> {
 		return run && run.start <= key ? run : undefined;
 	}
 
+	/** The runs overlapping `[start, end)`, lowest first, found as they are read. */
+	*walk(start: bigint, end: bigint): Generator<R> {
+		for (let i = this.#above(start); i < this.#runs.length && this.#runs[i].start < end; i++) yield this.#runs[i];
+	}
+
 	/** The runs overlapping `[start, end)`, lowest first. */
 	overlapping(start: bigint, end: bigint): R[] {
 		const found: R[] = [];
@@ -176,6 +181,11 @@ export class DropSet {
 		return this.#runs.overlapping(start, end);
 	}
 
+	/** The runs overlapping `[start, end)`, lowest first, found as they are read. */
+	walk(start: bigint, end: bigint): Generator<DropRun> {
+		return this.#runs.walk(start, end);
+	}
+
 	/** The run of keys given up holding `key`, whatever the reason, coalesced across reasons. */
 	keysAt(key: bigint): Run | undefined {
 		return this.#keys.at(key);
@@ -199,13 +209,13 @@ export class DropSet {
 	givenUp(start: bigint, end: bigint, budget: number): boolean {
 		if (start >= end || (this.#gone.at(start)?.end ?? start) >= end) return true;
 		if (!this.covers(start, end)) return false;
-		return this.#runs.overlapping(start, end).every((run) => run.stale === undefined || budget <= run.stale);
+		return this.#runs.overlapping(start, end).every((run) => run.maxAge === undefined || budget <= run.maxAge);
 	}
 
 	/** Give up `[start, end)` as `run` says, or forget it when `run` is undefined. */
 	set(start: bigint, end: bigint, run?: Omit<DropRun, "start" | "end">): void {
 		this.#keys.set(start, end, run && { start, end });
-		this.#gone.set(start, end, run && run.stale === undefined ? { start, end } : undefined);
+		this.#gone.set(start, end, run && run.maxAge === undefined ? { start, end } : undefined);
 		this.#apply(this.#runs.set(start, end, run && { ...run, start, end }));
 	}
 

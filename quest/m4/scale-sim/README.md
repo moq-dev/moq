@@ -29,9 +29,12 @@ measured ceiling, which grows as per-viewer cost drops (rejected: 1M real
 viewers on a large self-hosted runner; going back to sampled edges).
 
 The building blocks exist: `kio::clock::sim` runs tasks on virtual time,
-`moq_quic::sim::Link` carries datagrams over seeded, impaired links, and
-`moq_tokio`'s `sim::Network` routes dials over them (the `test-support`
-feature). `moq-quic` already has a plaintext crypto behind its `fuzz` feature.
+`kuic::sim::Link` carries datagrams over seeded, impaired links, and
+`moq_tokio::quic::driver::sim::Network` binds QUIC endpoints to them (the
+`test-support` feature); the relay integration harness
+(`rs/moq-relay/tests/integration`) already binds listeners, cluster peers, and
+viewers to that network. Not `moq_tokio::sim::Network`, which answers dials
+with an in-memory pair and skips QUIC (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)). `kuic` already has a plaintext crypto behind its `fuzz` feature.
 
 [What a simulated viewer costs](/quest/m4/scale-sim/viewer-cost.md) comes
 first, then [the event scenario](/quest/m4/scale-sim/event.md) runs at the

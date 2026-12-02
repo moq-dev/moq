@@ -18,6 +18,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -183,21 +184,21 @@ impl Topology {
 		match trigger {
 			Trigger::Disconnect => {
 				let pair = self.a_to_r.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::Unannounce => {
 				let pair = self.p_to_a.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::BetterRoute => {
 				self.direct = Some(link(self.version, &self.publisher, &self.subscriber).await);
 			}
 			Trigger::BetterRouteDies => {
 				let pair = self.direct.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 		}
 		settle().await;
@@ -266,7 +267,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	let mut seen = Vec::new();
 
 	// Group 0 in full through `A`.
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(0, frame)).unwrap();
 		expected.push((0, payload(0, frame)));
@@ -283,7 +284,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	if split == 0 {
 		topology.trigger(trigger).await;
 	}
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		if frame == split && split != 0 {
 			topology.trigger(trigger).await;
@@ -295,7 +296,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	group.finish().unwrap();
 
 	// Group 2 entirely through the replacement.
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(2, frame)).unwrap();
 		expected.push((2, payload(2, frame)));
@@ -332,7 +333,7 @@ async fn route_flaps(version: &str) {
 	let triggers = [Trigger::BetterRoute, Trigger::BetterRouteDies, Trigger::Disconnect];
 	let mut expected = Vec::new();
 	let mut seen = Vec::new();
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES * (triggers.len() as u64 + 1) {
 		if frame % FRAMES == FRAMES / 2
 			&& let Some(trigger) = triggers.get((frame / FRAMES) as usize)
@@ -359,7 +360,7 @@ async fn route_dies_without_identities(version: &str, trigger: Trigger) {
 	let mut rx = read(sub);
 	topology.standby().await;
 
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(0, frame)).unwrap();
 		assert_eq!(next(&mut rx).await, (0, payload(0, frame)), "{version}");
@@ -367,8 +368,7 @@ async fn route_dies_without_identities(version: &str, trigger: Trigger) {
 	group.finish().unwrap();
 
 	topology.trigger(trigger).await;
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(1, 0)).unwrap();
+	let mut group = topology.track.append_next(payload(1, 0)).unwrap();
 	settle().await;
 	match kio::clock::timeout(Duration::from_secs(10), rx.next())
 		.await
@@ -390,10 +390,9 @@ async fn route_dies_without_identities(version: &str, trigger: Trigger) {
 		.expect("B serves a re-request");
 	let sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
-	group.write_frame(group.at_start(), payload(1, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(1, 1))).unwrap();
 	group.finish().unwrap();
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(2, 0)).unwrap();
+	let _group = topology.track.append_next(payload(2, 0)).unwrap();
 	while next(&mut rx).await != (2, payload(2, 0)) {}
 }
 
@@ -449,19 +448,18 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 	let _b_to_r = link(version, &relay_b, &standby).await;
 	settle().await;
 
-	let mut group = track_a.append_next().unwrap();
-	group.write_frame(group.at_start(), tagged("A", 0, 0)).unwrap();
+	let group = track_a.append_next(tagged("A", 0, 0)).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut rx).await, (0, tagged("A", 0, 0)), "{version}");
 
 	match trigger {
 		Trigger::Disconnect => {
-			a_to_r.server.abort(Error::Cancel);
-			a_to_r.client.abort(Error::Cancel);
+			a_to_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			a_to_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Trigger::Unannounce => {
-			p_to_a.server.abort(Error::Cancel);
-			p_to_a.client.abort(Error::Cancel);
+			p_to_a.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			p_to_a.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		other => panic!("unexpected loss trigger: {other:?}"),
 	}
@@ -522,8 +520,7 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 	assert!(!second.is_clone(&first), "{version}: joined the replaced broadcast");
 	let sub = second.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
-	let mut group = track_b.append_next().unwrap();
-	group.write_frame(group.at_start(), tagged("B", 0, 0)).unwrap();
+	let group = track_b.append_next(tagged("B", 0, 0)).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut rx).await, (0, tagged("B", 0, 0)), "{version} {trigger:?}");
 }
@@ -546,8 +543,7 @@ async fn better_route_restarts(version: &str) {
 		other => panic!("{version}: expected the route, got {other:?}"),
 	}
 
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(0, 0)).unwrap();
+	let mut group = topology.track.append_next(payload(0, 0)).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 0)), "{version}");
 	let incumbent = consumer.request("live", None).await.unwrap();
 
@@ -562,7 +558,7 @@ async fn better_route_restarts(version: &str) {
 	}
 
 	// The incumbent's subscription carries on through `A`.
-	group.write_frame(group.at_start(), payload(0, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(0, 1))).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 1)), "{version}");
 
 	// A re-request resolves the better route on a fresh broadcast.
@@ -571,8 +567,7 @@ async fn better_route_restarts(version: &str) {
 	let sub = replaced.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut fresh = read(sub);
 	group.finish().unwrap();
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(1, 0)).unwrap();
+	let _group = topology.track.append_next(payload(1, 0)).unwrap();
 	while next(&mut fresh).await != (1, payload(1, 0)) {}
 	assert_eq!(
 		next(&mut rx).await,
@@ -730,8 +725,12 @@ async fn lagging_route_dies(version: Version) {
 		let preferences = track::Subscription::default().with_max(Duration::from_secs(60));
 		remote.track("video").unwrap().subscribe(preferences).await.unwrap()
 	}
-	fn write(group: &mut moq_net::group::Producer, key: u64, frame: u64) {
-		let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
+	// A group is keyed by its frame 0's millisecond.
+	fn start(key: u64) -> u64 {
+		1_000 + key * 100
+	}
+	fn write(group: &mut support::LazyGroup, key: u64, frame: u64) {
+		let timestamp = Timestamp::from_millis(start(key) + frame).unwrap();
 		group.write_frame(timestamp, payload(key, frame)).unwrap();
 	}
 
@@ -754,41 +753,41 @@ async fn lagging_route_dies(version: Version) {
 	let b_r = lagged(version, &b, &r, Duration::ZERO).await;
 	settle().await;
 
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	for frame in 0..4 {
 		write(&mut group, 0, frame);
 	}
 	group.finish().unwrap();
 	for frame in 0..4 {
-		assert_eq!(next(&mut rx).await, (0, payload(0, frame)), "{version}");
+		assert_eq!(next(&mut rx).await, (start(0), payload(0, frame)), "{version}");
 	}
 
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	write(&mut group, 1, 0);
 	write(&mut group, 1, 1);
-	assert_eq!(next(&mut rx).await, (1, payload(1, 0)), "{version}");
-	assert_eq!(next(&mut rx).await, (1, payload(1, 1)), "{version}");
+	assert_eq!(next(&mut rx).await, (start(1), payload(1, 0)), "{version}");
+	assert_eq!(next(&mut rx).await, (start(1), payload(1, 1)), "{version}");
 	// P moves on while A is still behind.
 	write(&mut group, 1, 2);
 	write(&mut group, 1, 3);
 	group.finish().unwrap();
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	for frame in 0..FRAMES {
 		write(&mut group, 2, frame);
 	}
 	let group = group.finish().unwrap();
 
-	a_r.server.abort(Error::Cancel);
-	a_r.client.abort(Error::Cancel);
+	a_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	a_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 	for (key, frame) in (2..FRAMES)
 		.map(|frame| (1, frame))
 		.chain((0..FRAMES).map(|frame| (2, frame)))
 	{
-		let timestamp = Timestamp::from_millis(1_000 + key * 100 + frame).unwrap();
+		let timestamp = Timestamp::from_millis(start(key) + frame).unwrap();
 		assert_eq!(
 			next_timed(&mut rx).await,
-			(key, timestamp, payload(key, frame)),
+			(start(key), timestamp, payload(key, frame)),
 			"{version}"
 		);
 	}
@@ -853,9 +852,7 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 	let mut after = BTreeMap::<u64, Vec<String>>::new();
 	for key in 0..=E_NOTICES + 3 {
 		// Each group starts at its first frame, a second after the last.
-		let mut group = track
-			.append_group(Timestamp::from_millis(key * 1_000).unwrap())
-			.unwrap();
+		let mut group = support::LazyGroup::append(&track);
 		for frame in 0..FRAMES {
 			let timestamp = Timestamp::from_millis(key * 1_000 + frame * STEP.as_millis() as u64).unwrap();
 			group.write_frame(timestamp, payload(key, frame)).unwrap();
@@ -871,8 +868,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 		}
 		group.finish().unwrap();
 		if key == O_NOTICES {
-			o_m1.server.abort(Error::Cancel);
-			o_m1.client.abort(Error::Cancel);
+			o_m1.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			o_m1.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		if key == E_NOTICES {
 			// Off the group boundary, so no group's age sits on the budget.
@@ -880,8 +877,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 			// The groups `O` asks for again reach it newest first, as a congested `P` sends
 			// a descending track.
 			p_o.server_transport.hold_unis();
-			m1_e.server.abort(Error::Cancel);
-			m1_e.client.abort(Error::Cancel);
+			m1_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			m1_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			kio::clock::sleep(STEP).await;
 			p_o.server_transport.release_unis_by_priority();
 		}
@@ -959,7 +956,7 @@ struct Replica {
 	origin: origin::Producer,
 	broadcast: moq_net::origin::Route,
 	track: track::Producer,
-	group: Option<moq_net::group::Producer>,
+	group: Option<support::LazyGroup>,
 	link: Option<MockPair>,
 }
 
@@ -996,12 +993,9 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 	let mut rx = read(first.track("video").unwrap().subscribe(prefs.clone()).await.unwrap());
 	let write = |replicas: &mut Vec<Replica>, key: u64| {
 		for replica in replicas.iter_mut() {
-			let mut group = replica.track.create_group(moq_net::group::Info { start: key }).unwrap();
-			group
-				.write_frame(
-					Timestamp::from_micros(1_000_000 + key * 1_000).unwrap(),
-					tagged(replica.name, key, 0),
-				)
+			let group = replica
+				.track
+				.append_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1018,8 +1012,8 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 	let link = link.unwrap();
 	let kept = match loss {
 		Loss::Unreachable => {
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			None
 		}
 		// Keep the session and its origin up: only the broadcast goes.
@@ -1119,21 +1113,22 @@ async fn replaced_behind_a_relay(version: &str) {
 	let mut dead = None;
 	for key in 0..3 {
 		for replica in &mut replicas {
-			replica.group = Some(replica.track.append_next().unwrap());
+			replica.group = Some(support::LazyGroup::append(&replica.track));
 		}
 		for frame in 0..FRAMES {
 			if key == 1 && frame == FRAMES / 2 {
 				let replica = replicas.remove(0);
 				let link = replica.link.as_ref().unwrap();
-				link.server.abort(Error::Cancel);
-				link.client.abort(Error::Cancel);
+				link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 				dead = Some(replica);
 				settle().await;
 			}
-			let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
 			for replica in &mut replicas {
 				let group = replica.group.as_mut().unwrap();
-				group.write_frame(timestamp, tagged(replica.name, key, frame)).unwrap();
+				group
+					.write_frame(group.at_start(), tagged(replica.name, key, frame))
+					.unwrap();
 			}
 			if dead.is_none() {
 				let expected = (key, tagged(replicas[0].name, key, frame));
@@ -1234,16 +1229,17 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 		if key == 1 {
 			let replica = replicas.remove(0);
 			let link = replica.link.as_ref().unwrap();
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			dead = Some(replica);
 			settle().await;
 		}
 		for replica in &mut replicas {
-			let mut group = replica.track.append_next().unwrap();
+			let mut group = support::LazyGroup::append(&replica.track);
 			for frame in 0..FRAMES {
-				let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
-				group.write_frame(timestamp, tagged(replica.name, key, frame)).unwrap();
+				group
+					.write_frame(group.at_start(), tagged(replica.name, key, frame))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -1262,12 +1258,12 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 	if compress {
 		assert!(rest.is_empty(), "trailing delivery: {rest:?}");
 	} else {
-		// The relay holds both copies and refuses the second itself, which reaches the
-		// reader as the reset of its subscription.
+		// The relay holds both copies and refuses the second itself as unsupported, which
+		// reaches the reader as the reset of its subscription.
 		assert!(
 			matches!(
 				rest.as_slice(),
-				[(u64::MAX, Err(Error::Stream(moq_net::StreamError::Internal)))]
+				[(u64::MAX, Err(Error::Stream(moq_net::StreamError::NotSupported)))]
 			),
 			"the track did not end with the refusal: {rest:?}"
 		);
@@ -1331,8 +1327,8 @@ async fn producer_replaced(version: &str) {
 
 	let first = producers.next().await.unwrap();
 	for key in 0..2 {
-		let mut group = first.append_next().unwrap();
-		assert_eq!(group.start, key, "{version}");
+		let mut group = support::LazyGroup::append(&first);
+		assert_eq!(group.at_start(), first.key_time(key), "{version}");
 		for frame in 0..FRAMES {
 			group.write_frame(group.at_start(), payload(key, frame)).unwrap();
 			assert_eq!(next(&mut rx).await, (key, payload(key, frame)), "{version}");
@@ -1342,14 +1338,14 @@ async fn producer_replaced(version: &str) {
 
 	// The encoder restarts: the old producer goes away mid-broadcast, and the resumed
 	// subscription asks for the track again.
-	first.abort(Error::Cancel).unwrap();
+	first.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 	let second = kio::clock::timeout(Duration::from_secs(10), producers.next())
 		.await
 		.expect("the track was not requested again")
 		.unwrap();
 
 	// The application owns where the replacement starts, so it continues explicitly.
-	let mut group = second.create_group(moq_net::group::Info { start: 2 }).unwrap();
+	let mut group = support::LazyGroup::create(&second, 2);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(2, frame)).unwrap();
 		assert_eq!(next(&mut rx).await, (2, payload(2, frame)), "{version}");

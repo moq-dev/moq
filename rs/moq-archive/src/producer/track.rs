@@ -11,7 +11,7 @@ use kio::clock::Instant;
 use moq_net::track::{Order, Position, Range, Start, Subscription};
 use moq_net::{StreamError, Timescale, group};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::Shared;
 use super::resume::Stored;
@@ -38,10 +38,8 @@ struct Track<S> {
 	shared: Arc<Shared<S>>,
 	name: String,
 	dir: Path,
-	/// The stored properties, once checked or written.
+	/// The stored properties, once read on resume or written.
 	info: Option<Info>,
-	/// Whether `info` is known to be stored.
-	info_stored: bool,
 	timescale: Option<Timescale>,
 	/// The first position not stored yet, unknown until something is.
 	next: Option<Position>,
@@ -82,7 +80,6 @@ impl<S: ObjectStore> Track<S> {
 			name: name.to_string(),
 			dir,
 			info: None,
-			info_stored: false,
 			timescale: None,
 			next: None,
 			object: None,
@@ -95,7 +92,7 @@ impl<S: ObjectStore> Track<S> {
 			return Ok(track);
 		};
 
-		track.timescale = timescale(&stored.info)?;
+		track.timescale = stored.info.timescale;
 		track.info = Some(stored.info);
 		track.end = stored.end;
 		track.next = stored.next;
@@ -131,7 +128,7 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Store the track's properties before its first object, refusing ones that changed.
 	async fn properties(&mut self, source: &moq_net::track::Info) -> Result<()> {
-		let info = Info::new(source.priority, source.timescale.map(Timescale::as_u64))?;
+		let info = Info::new(source.priority, source.timescale)?;
 		if let Some(existing) = &self.info {
 			if existing.priority != info.priority {
 				return Err(Error::Priority {
@@ -145,10 +142,11 @@ impl<S: ObjectStore> Track<S> {
 					intended: info.timescale,
 				});
 			}
-		}
-		if !self.info_stored {
-			self.shared.store.put_info(&self.name, &info).await?;
-			self.info_stored = true;
+		} else {
+			// A resumed `.info` is never rewritten: an overwrite would drop members a newer
+			// writer added.
+			let mode = self.shared.config.put_mode();
+			self.shared.store.put_info(&self.name, &info, mode).await?;
 		}
 		self.timescale = source.timescale;
 		self.info = Some(info);
@@ -389,9 +387,13 @@ impl<S: ObjectStore> Track<S> {
 		let store = self.shared.store.inner();
 		for (path, bytes) in std::mem::take(&mut self.puts) {
 			let payload = PutPayload::from(bytes.clone());
-			match store.put_opts(&path, payload, PutMode::Create.into()).await {
+			match store
+				.put_opts(&path, payload, self.shared.config.put_mode().into())
+				.await
+			{
 				Ok(_) => {}
-				// Written already, by an earlier attempt that failed to report success.
+				// Written already, by an earlier attempt that failed to report success. Only a
+				// create collides, so an exclusive producer never reads here.
 				Err(object_store::Error::AlreadyExists { .. }) => {
 					let existing = store.get(&path).await?.bytes().await?;
 					if existing != bytes {
@@ -426,12 +428,6 @@ impl<S: ObjectStore> Track<S> {
 
 fn push(dir: &Path, name: &str) -> Result<Path> {
 	crate::path::push(dir, name)
-}
-
-fn timescale(info: &Info) -> Result<Option<Timescale>> {
-	info.timescale
-		.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
-		.transpose()
 }
 
 /// `duration` in `timescale` units, saturating.

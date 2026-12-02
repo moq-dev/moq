@@ -20,6 +20,12 @@ path overwrites the earlier one, and a retraction of a start the reader never
 saw cancels it. The JS lite publisher already coalesces this way
 (`js/net/src/lite/publisher.ts`).
 
+A pending restart keeps the identity the reader holds and why it left, as
+Rust's `PendingUpdate::Restart` does, so a restart withdrawn before a read
+retracts the held identity for its own reason: `offline` when it was lost, not
+`end` with the replacement's route.
+
 Tests: churn on one path while the reader is idle leaves one pending event;
 a start then end before a read leaves nothing; a restart after a read is
-still delivered.
+still delivered; a lost identity's takeover withdrawn before a read reports
+`offline` for the lost identity.

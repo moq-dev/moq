@@ -1,23 +1,38 @@
 import { readFileSync } from "node:fs";
 
 /**
- * The scope a supported Rust CLI printed, each grant as prefixes. A released CLI prints
- * patterns: `p/**` is the prefix `p` and `**` the empty prefix, while a pattern without a
- * wildcard names one exact path, written here as `=p`.
+ * A grant member as a prefix. A pattern spells a subtree as `p/**`, the prefix `p`, and `**`, the
+ * empty prefix, while a pattern without a wildcard names one exact path, written here as `=p`.
+ */
+function prefix(pattern: string): string {
+	if (pattern === "**") return "";
+	if (pattern.endsWith("/**") && !pattern.slice(0, -3).includes("*")) return pattern.slice(0, -3);
+	if (pattern.includes("*")) throw new Error(`a wildcard grant: ${pattern}`);
+	return `=${pattern}`;
+}
+
+/**
+ * The scope a supported Rust CLI printed, each grant as prefixes. The current CLI prints the token's
+ * JSON payload, spelling each prefix as a subtree pattern. A released CLI prints the claims' Rust
+ * Debug form, holding prefixes or patterns.
  */
 export function scope(text: string): [string | undefined, string[], string[]] {
+	if (text.trimStart().startsWith("{")) {
+		const claims = JSON.parse(text);
+		const grant = (field: string) => {
+			const access = claims[field];
+			if (access === undefined) throw new Error(`no ${field} in ${text}`);
+			return (Array.isArray(access) ? access : access.path).map(prefix);
+		};
+		return [claims.root ?? "", grant("publish"), grant("subscribe")];
+	}
 	// The CLI's internal Access wrapper exposes the same permission paths.
 	const compact = text.replace(/\s+/g, "");
 	const grant = (field: string) => {
 		const block = compact.match(new RegExp(`${field}:(?:Access\\{path:)?(Prefixes|Patterns)\\(\\[(.*?)\\]`));
 		if (!block) throw new Error(`no ${field} in ${text}`);
 		if (block[1] === "Prefixes") return [...block[2].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-		return [...block[2].matchAll(/Pattern\("([^"]*)"\)/g)].map(([, pattern]) => {
-			if (pattern === "**") return "";
-			if (pattern.endsWith("/**") && !pattern.slice(0, -3).includes("*")) return pattern.slice(0, -3);
-			if (pattern.includes("*")) throw new Error(`a wildcard grant: ${pattern}`);
-			return `=${pattern}`;
-		});
+		return [...block[2].matchAll(/Pattern\("([^"]*)"\)/g)].map(([, pattern]) => prefix(pattern));
 	};
 	return [compact.match(/root:"([^"]*)"/)?.[1], grant("publish"), grant("subscribe")];
 }

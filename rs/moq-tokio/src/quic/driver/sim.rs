@@ -23,8 +23,8 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-pub use moq_quic::sim::{Bottleneck, Link, QueueStats, Rules};
-use moq_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
+pub use kuic::sim::{Bottleneck, Link, QueueStats, Rules};
+use kuic_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::{Duration, endpoint::AsyncUdpSocket};

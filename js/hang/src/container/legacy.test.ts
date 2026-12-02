@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Error as NetError, Time, Track, Varint } from "@moq/net";
+import { Errors as NetError, Time, Track, Varint } from "@moq/net";
 import { Format, Producer } from "./legacy.ts";
 
 // Frozen: nothing here waits on time.
@@ -258,7 +258,7 @@ test("Legacy Producer skips the keys below a non-microsecond track's first group
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(5_500), true);
 	// A group at a skipped key is refused, so the skip covered every millisecond below 5.
-	expect(() => media.appendGroup(Time.Timestamp.fromMillis(4))).toThrow();
+	expect(() => media.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMillis(4) })).toThrow();
 	expect(media.largest()?.group).toBe(5n);
 	producer.finish();
 });

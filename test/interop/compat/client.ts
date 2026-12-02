@@ -24,6 +24,10 @@ const micros = (timestamp: unknown): number =>
 	typeof timestamp === "number" ? timestamp : Math.floor((timestamp as { asMicros(): number }).asMicros());
 type TimestampMicros = Parameters<typeof Moq.Time.Timestamp.fromMicros>[0];
 
+// The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
+const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??
+	(Moq as unknown as { Error: typeof Moq.Errors }).Error) as typeof Moq.Errors;
+
 // Group completion was renamed after @moq/net 0.4.7. Select the installed API
 // once before connecting, so the same client can publish with either package.
 const groupMethods = Moq.Group.Producer.prototype as { finish?: () => void; close?: () => void };
@@ -55,7 +59,7 @@ async function catalog<T>(bc: Moq.Broadcast.Consumer, pick: (root: Catalog.Root)
 			}
 		} catch (err) {
 			// The relay resets a group a newer snapshot supersedes; resync from the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 }
@@ -89,7 +93,7 @@ async function video(bc: Moq.Broadcast.Consumer, [name, config]: [string, Catalo
 			}
 		} catch (err) {
 			// The relay resets a group a newer one supersedes; move on to the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 	throw new Error("no frame data received");
@@ -377,10 +381,17 @@ if (command === "sign") {
 		return value === true || typeof value === "bigint";
 	};
 	while (!wanted()) await watch.changed();
-	// The group starts at its frame's time; a released package's appendGroup takes no start.
-	const timestamp = Moq.Time.Timestamp.fromMicros(1 as TimestampMicros);
-	const group = track.appendGroup(timestamp);
-	group.writeFrame({ payload: new TextEncoder().encode("compat-fetch"), timestamp });
+	// The group opens with its frame, at the frame's time; a released package's appendGroup takes
+	// nothing and opens it empty.
+	const frame = {
+		payload: new TextEncoder().encode("compat-fetch"),
+		timestamp: Moq.Time.Timestamp.fromMicros(1 as TimestampMicros),
+	};
+	const released = track.appendGroup.length === 0;
+	const group = released
+		? (track as unknown as { appendGroup(): Moq.Group.Producer }).appendGroup()
+		: track.appendGroup(frame);
+	if (released) group.writeFrame(frame);
 	finishGroup.call(group);
 	await connection.closed;
 } else if (command === "subscribe") {

@@ -14,7 +14,7 @@ fn relay_default() -> String {
 
 /// A relay on a loopback TCP listener, configured by `set`, whose admissions the test decides.
 async fn spawn_relay(set: impl FnOnce(&mut Config)) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
 	config.listen.version = vec!["moq-lite-07-wip".parse().expect("lite-07")];
 	config.connect.version = config.listen.version.clone();
@@ -66,10 +66,10 @@ async fn the_relay_and_client_exchange_implementations() {
 		let (session, driver) = moq_net::Client::new()
 			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().expect("lite-07").into())
 			.with_implementation("app/1 moq-net-rs/9")
-			.connect(moq_net::time::Instant::now(), transport)
+			.connect(moq_net::clock::Instant::now(), transport)
 			.await
 			.expect("client handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 
 		assert_eq!(
 			admit_next(&mut admissions).await.as_deref(),

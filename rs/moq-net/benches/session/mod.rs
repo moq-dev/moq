@@ -13,7 +13,7 @@
 //! Each round's cache tick runs before it, outside the measurement.
 //! `session_delivery_group_cost` sweeps publishers and viewers independently for SUBSCRIBE
 //! and FETCH; its constrained cases release held streams only after a real blocked write.
-//! A one-relay FETCH fixture asserts one upstream FETCH per group during setup.
+//! A one-relay FETCH fixture asserts one upstream request per group during setup.
 //! `session_delivery_fetch_range` FETCHes missing groups independently, swept over burst length.
 //! `session_range_updates` widens established draft-22 subscriptions over a fresh cached
 //! burst's largest group, swept over burst length and concurrent requests. Narrowing and
@@ -94,6 +94,7 @@ use bytes::Bytes;
 pub(crate) use harness::MockConnectOptions;
 use harness::{MockPair, connect_mock};
 use mock::{MockSession, MockStats};
+use moq_net::frame::Frame;
 use moq_net::{Timestamp, Version, broadcast, cache, datagram, group, origin, track};
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -221,7 +222,9 @@ impl Shape {
 	fn runs_on(&self, version: &str) -> bool {
 		let datagrams =
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
-		datagrams && (self.meta.is_none() || version == "moq-lite-07-wip")
+		// A lite-05/06 copy is live-only: it refuses a fetch by key.
+		let fetch = !self.fetch || version != "moq-lite-06";
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -355,11 +358,14 @@ fn threaded(workers: usize) -> tokio::runtime::Runtime {
 		.unwrap()
 }
 
-/// Append the next group on a [`timed`] track, one millisecond past its largest start or at
-/// 0 on an empty track, so groups keep the key order a counter would give them.
-fn append_next(track: &track::Producer) -> group::Producer {
+/// Append the next group on a [`timed`] track, opened by `first`, one millisecond past its
+/// largest start or at 0 on an empty track, so groups keep the key order a counter would give
+/// them.
+fn append_next(track: &track::Producer, first: &Bytes) -> group::Producer {
 	let key = track.largest().map_or(0, |largest| largest.group + 1);
-	track.append_group(Timestamp::from_millis(key).unwrap()).unwrap()
+	track
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), first.clone()))
+		.unwrap()
 }
 
 /// Where a group on a [`timed`] track starts, as its frames' timestamp.
@@ -377,10 +383,10 @@ fn from(key: u64) -> track::Range {
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
-	let mut group = append_next(track);
+	let mut group = append_next(track, payload);
 	let timestamp = at(&group);
-	for _ in 0..frames {
-		group.write_frame(timestamp, payload.clone()).unwrap();
+	for _ in 1..frames {
+		group.write_frame(Frame::new(timestamp, payload.clone())).unwrap();
 	}
 	let group = group.finish().unwrap();
 	group.start
@@ -738,7 +744,7 @@ pub(crate) struct Room<B: Backend> {
 	payloads: Vec<Bytes>,
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	/// Under `SESSION_EXPIRY_ONLY`, when rounds began and when the next cache sample is due.
 	report: Option<(Instant, Duration)>,
 }
@@ -811,7 +817,7 @@ impl<B: Backend> Room<B> {
 				.map(|index| Bytes::from(vec![index as u8; shape.frame]))
 				.collect(),
 			next: vec![0; shape.total()],
-			cache_now: moq_net::time::Instant::now(),
+			cache_now: moq_net::clock::Instant::now(),
 			report: None,
 		};
 		room.writing.resize_with(room.watched.len(), || None);
@@ -849,10 +855,13 @@ impl<B: Backend> Room<B> {
 		if std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
 			room.report = Some((Instant::now(), Duration::from_secs(10)));
 		}
-		// Lite-07 has no FETCH stream: its fetches travel as bounded SUBSCRIBE ranges.
-		if shape.fetch && shape.relays == 1 && room.cluster.version.as_str() != "moq-lite-07-wip" {
-			// Both FETCH types encode in one byte and every request names one group.
-			let kind = if room.cluster.version.is_lite() { 3 } else { 0x16 };
+		if shape.fetch && shape.relays == 1 {
+			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
+			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
+			let kind = match room.cluster.version.as_str() {
+				"moq-lite-07-wip" => 2,
+				_ => 0x16,
+			};
 			let upstream_fetches = room
 				.cluster
 				._pairs
@@ -865,7 +874,7 @@ impl<B: Backend> Room<B> {
 						.count()
 				})
 				.sum::<usize>();
-			assert_eq!(upstream_fetches, room.groups, "one upstream FETCH per group");
+			assert_eq!(upstream_fetches, room.groups, "one upstream request per group");
 		}
 		room
 	}
@@ -981,7 +990,8 @@ impl<B: Backend> Room<B> {
 			let sequence = self.next[broadcast];
 			let payload = self.payloads[sequence as usize % DATAGRAM_PAYLOADS].clone();
 			let track = &mut self.cluster.datagrams[broadcast];
-			assert_eq!(track.append(Timestamp::ZERO, payload).unwrap(), sequence);
+			let key = Timestamp::from_millis(sequence).expect("a bench key fits");
+			track.write(datagram::Datagram::new(key, payload)).unwrap();
 			self.next[broadcast] = sequence + 1;
 		}
 	}
@@ -1019,7 +1029,7 @@ impl<B: Backend> Room<B> {
 				let mut attempts = 0;
 				loop {
 					match consumer.poll_recv(&waiter) {
-						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.sequence == last => break,
+						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == last => break,
 						std::task::Poll::Ready(Ok(Some(_))) => continue,
 						std::task::Poll::Ready(end) => panic!("the datagram track ended: {end:?}"),
 						std::task::Poll::Pending => {
@@ -1048,7 +1058,7 @@ impl<B: Backend> Room<B> {
 				let first = self.next[broadcast] - burst;
 				for sequence in first..first + burst {
 					let datagram = consumer.recv().await.unwrap().expect("track ended");
-					assert_eq!(datagram.sequence, sequence, "datagram lost or reordered");
+					assert_eq!(datagram.timestamp.value(), sequence, "datagram lost or reordered");
 					assert_eq!(
 						datagram.payload,
 						self.payloads[sequence as usize % DATAGRAM_PAYLOADS],
@@ -1068,8 +1078,10 @@ impl<B: Backend> Room<B> {
 		self.written += 1;
 
 		for (writing, &broadcast) in self.writing.iter_mut().zip(&self.watched) {
-			let group = writing.get_or_insert_with(|| append_next(&self.cluster.tracks[broadcast]));
-			group.write_frame(at(group), self.payload.clone()).unwrap();
+			match writing {
+				Some(group) => group.write_frame(Frame::new(at(group), self.payload.clone())).unwrap(),
+				None => *writing = Some(append_next(&self.cluster.tracks[broadcast], &self.payload)),
+			}
 			if last {
 				writing.take().expect("written above").finish().unwrap();
 			}
@@ -1553,9 +1565,9 @@ pub(crate) fn joining<B: Backend>(case: Case) -> Running<Joining<B>> {
 		for track in &cluster.tracks {
 			for key in 0..shape.history as u64 {
 				let start = Timestamp::from_millis(key).unwrap();
-				let mut group = track.append_group(start).unwrap();
-				for _ in 0..shape.group_frames {
-					group.write_frame(start, payload.clone()).unwrap();
+				let mut group = track.append_group(Frame::new(start, payload.clone())).unwrap();
+				for _ in 1..shape.group_frames {
+					group.write_frame(Frame::new(start, payload.clone())).unwrap();
 				}
 				group.finish().unwrap();
 			}

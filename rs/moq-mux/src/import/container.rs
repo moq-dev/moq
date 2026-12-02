@@ -1,13 +1,13 @@
 //! The container importer.
 //!
-//! [`Container`] decodes a container from chunks split anywhere: every container
+//! [`Demuxer`] decodes a container from chunks split anywhere: every container
 //! recovers its own framing. A container may publish more than one MoQ track, so
 //! it exposes no single-track demand/name handle.
 
 use super::{ContainerFormat, ContainerInit};
 use crate::Result;
 
-/// The concrete container importers [`Container`] dispatches to.
+/// The concrete container importers [`Demuxer`] dispatches to.
 enum ContainerImpl<E: crate::container::ts::Catalog = ()> {
 	// Boxed because it's a large struct and clippy complains about the size.
 	Fmp4(Box<crate::container::fmp4::Import<E>>),
@@ -69,23 +69,14 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 			_ => Ok(()),
 		}
 	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		match self {
-			ContainerImpl::Fmp4(decoder) => decoder.seek(start),
-			ContainerImpl::Mkv(decoder) => decoder.seek(start),
-			ContainerImpl::Ts(decoder) => decoder.seek(start).map_err(Into::into),
-			ContainerImpl::Flv(decoder) => decoder.seek(start),
-		}
-	}
 }
 
 /// A container importer, fed chunks split anywhere. May publish more than one track.
-pub struct Container<E: crate::container::ts::Catalog = ()> {
+pub struct Demuxer<E: crate::container::ts::Catalog = ()> {
 	inner: ContainerImpl<E>,
 }
 
-impl<E: crate::container::ts::Catalog> Container<E> {
+impl<E: crate::container::ts::Catalog> Demuxer<E> {
 	/// Create a new container importer, decoding [`ContainerInit::data`] as the initial chunk.
 	///
 	/// The data may be empty, leaving every byte to [`Self::decode`]. It shifts through
@@ -133,11 +124,6 @@ impl<E: crate::container::ts::Catalog> Container<E> {
 	pub fn cut(&mut self) -> Result<()> {
 		self.inner.cut()
 	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.inner.seek(start)
-	}
 }
 
 /// The finished importers [`Finished`] dispatches to.
@@ -149,10 +135,10 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 	Flv(Box<crate::container::flv::Finished<E>>),
 }
 
-/// A container importer that [finished](Container::finish): every track has ended, and they can
+/// A container importer that [finished](Demuxer::finish): every track has ended, and they can
 /// still be read or aborted, but it takes no more input.
 ///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Container`]
+/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Demuxer`]
 /// does.
 ///
 /// ```compile_fail,E0599
@@ -194,7 +180,7 @@ mod tests {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
 		let init = ContainerInit::new(ContainerFormat::Fmp4, bytes::Bytes::new());
-		let mut stream: Container = Container::new(broadcast, catalog.reserve(), &init).unwrap();
+		let mut stream: Demuxer = Demuxer::new(broadcast, catalog.reserve(), &init).unwrap();
 
 		stream.decode(head).unwrap();
 		// The test file ends on a malformed fragment, so a trailing decode error is expected.

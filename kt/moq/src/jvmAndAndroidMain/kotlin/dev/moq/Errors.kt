@@ -4,6 +4,7 @@ import uniffi.moq.MoqException
 import uniffi.moq.MoqProtocolError
 import uniffi.moq.moqErrorIsAuth
 import uniffi.moq.moqErrorIsShutdown
+import uniffi.moq.moqErrorRetry
 
 /**
  * True for [MoqException.Cancelled] and [MoqException.Closed], which arise from graceful shutdown
@@ -20,6 +21,14 @@ val MoqException.isShutdown: Boolean
  */
 val MoqException.isAuth: Boolean
     get() = moqErrorIsAuth(this)
+
+/**
+ * Whether asking again can succeed: [Retry.SAME] from the same source (its connection dropped, a
+ * call was busy, or a producer was dropped unfinished), [Retry.REROUTE] only through another route,
+ * or [Retry.NEVER] because the answer judged the request itself.
+ */
+val MoqException.retry: Retry
+    get() = moqErrorRetry(this)
 
 /**
  * The structured protocol failure, or null if this is not one.

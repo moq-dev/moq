@@ -9,6 +9,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use moq_net::frame::Frame;
 use moq_net::{broadcast, track};
 
 const TRACKS: [usize; 3] = [1, 100, 1_000];
@@ -37,9 +38,12 @@ fn cases() -> Vec<Case> {
 /// Append group `key`, whose delta outweighs its first frame.
 fn refreshable(track: &track::Producer, key: u64) {
 	let start = moq_net::Timestamp::unscaled(key);
-	let mut group = track.append_group(start).unwrap();
-	group.write_frame(start, Bytes::from_static(b"key")).unwrap();
-	group.write_frame(start, Bytes::from_static(b"delta")).unwrap();
+	let mut group = track
+		.append_group(Frame::new(start, Bytes::from_static(b"key")))
+		.unwrap();
+	group
+		.write_frame(Frame::new(start, Bytes::from_static(b"delta")))
+		.unwrap();
 	group.finish().unwrap();
 }
 

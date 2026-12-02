@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError } from "../error.ts";
+import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
@@ -203,17 +203,18 @@ test("an announcement survives the first of its two sources ending", async () =>
 	expect(await settlesWithin(announced.next(), clock, Duration.millis(250))).toBe(false);
 });
 
-test("announced lists literal matches unless covering asks for overlapping routes too", async () => {
+test("announced lists routes beneath the prefix unless covering asks for those above it too", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
-	const scope = Path.Pattern.parse("**/*.chat");
-	const listed = subscriber.routes(scope);
-	const covering = subscriber.routes(scope, { covering: true });
+	const prefix = Path.from("room/lobby");
+	const listed = subscriber.routes(prefix);
+	const covering = subscriber.routes(prefix, { covering: true });
 
-	// `room` could serve `room/lobby.chat`, but its own name is no match.
+	// `room` could serve `room/lobby/chat`, but it lies above the prefix; `other` lies nowhere near it.
 	for (const [requestId, path] of [
 		[0n, "room"],
-		[1n, "lobby.chat"],
+		[1n, "other"],
+		[2n, "room/lobby/chat"],
 	] as const) {
 		const request = await Stream.open(pair.server, { version: VERSION });
 		void subscriber.runPublishNamespace(
@@ -222,11 +223,39 @@ test("announced lists literal matches unless covering asks for overlapping route
 		);
 	}
 	expect(await covering.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
-	expect(await covering.next()).toMatchObject({ prefix: Path.from("lobby.chat"), kind: "start" });
-	expect(await listed.next()).toMatchObject({ prefix: Path.from("lobby.chat"), kind: "start" });
+	expect(await covering.next()).toMatchObject({ prefix: Path.from("room/lobby/chat"), kind: "start" });
+	expect(await listed.next()).toMatchObject({ prefix: Path.from("room/lobby/chat"), kind: "start" });
 
 	listed.close();
 	covering.close();
+});
+
+test("a starred announcement is never listed", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const listed = subscriber.routes();
+
+	// No origin accepts a `*`, so a listing never reports one.
+	for (const [requestId, path] of [
+		[0n, "room/*"],
+		[1n, "room/ok"],
+	] as const) {
+		const request = await Stream.open(pair.server, { version: VERSION });
+		void subscriber.runPublishNamespace(
+			new PublishNamespace({ requestId, trackNamespace: Path.from(path) }),
+			request,
+		);
+	}
+	expect(await listed.next()).toMatchObject({ prefix: Path.from("room/ok"), kind: "start" });
+
+	listed.close();
+});
+
+test("a prefix no request can carry is refused before anything is asked", () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	expect(() => subscriber.routes(Path.from("room/*"))).toThrow(Path.InvalidPrefix);
+	expect(() => subscriber.routes(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 });
 
 /**
@@ -845,6 +874,23 @@ test("a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIME
 	track.close();
 });
 
+test("a draft-23 group whose first object misses its Group ID is refused, not the track", async () => {
+	const { subscriber, track } = await subscribeTrack({
+		version: Version.DRAFT_23,
+		properties: { timescale: Timescale.MICRO },
+	});
+	// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
+	const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), Version.DRAFT_23);
+	const stop = spyOn(reader, "stop");
+	await subscriber.handleGroup(stampedGroup(7n), reader);
+
+	expect(stop).toHaveBeenCalledTimes(1);
+	expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
+	expect(track.closed.peek()).toBeUndefined();
+	stop.mockRestore();
+	track.close();
+});
+
 test("a compact subgroup stream's later objects carry sparse timestamp ID deltas", async () => {
 	const { subscriber, track } = await subscribeTrack({
 		version: Version.DRAFT_23,
@@ -871,17 +917,21 @@ test("a compact subgroup stream's later objects carry sparse timestamp ID deltas
 });
 
 test("a group whose key no timestamp holds is refused, not the track", async () => {
-	const { subscriber, track } = await subscribeTrack({ properties: { timescale: Timescale.MICRO } });
-	const reader = new Reader(undefined, encodeStamped([]), VERSION);
-	const stop = spyOn(reader, "stop");
+	for (const properties of [{ timescale: Timescale.MICRO }, {}]) {
+		const { subscriber, track } = await subscribeTrack({ properties });
+		const reader = new Reader(undefined, encodeStamped([]), VERSION);
+		const stop = spyOn(reader, "stop");
 
-	await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
+		await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
 
-	expect(stop).toHaveBeenCalledTimes(1);
-	expect(stop.mock.calls[0][0]).toBeInstanceOf(RangeError);
-	expect(track.closed.peek()).toBeUndefined();
-	stop.mockRestore();
-	track.close();
+		expect(stop).toHaveBeenCalledTimes(1);
+		const err = stop.mock.calls[0][0];
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	}
 });
 
 test("a Prior Group ID Gap skips the keys just below its group", async () => {
@@ -1915,17 +1965,17 @@ test("a request overlapping one on its way out waits for the peer to end it", as
 	const session = new NativeSession(pair.server, version, true);
 	const subscriber = new Subscriber({ session });
 
-	const narrow = subscriber.routes(Path.Pattern.subtree(Path.from("a/b")));
+	const narrow = subscriber.routes(Path.from("a/b"));
 	const stream = await acceptSubscribeNamespace(pair.client, version);
 	await inlineNamespace(stream, Path.from("x"), undefined, version);
 	expect(await narrow.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
 
 	// A request still open is no blocker, and hears the narrower one's route go at once.
-	const watcher = subscriber.routes(Path.Pattern.subtree(Path.from("a/b")));
+	const watcher = subscriber.routes(Path.from("a/b"));
 	const watching = await acceptSubscribeNamespace(pair.client, version);
 	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "start" });
 	narrow.close();
-	const broad = subscriber.routes(Path.Pattern.subtree(Path.from("a")));
+	const broad = subscriber.routes(Path.from("a"));
 	expect(await watcher.next()).toMatchObject({ prefix: Path.from("a/b/x"), kind: "offline" });
 
 	// Draft 22 cancels with a reset, and the broader request waits on the peer's half.

@@ -189,12 +189,12 @@ mod http_admission {
 
 	/// The drain's admission with every connection and handshake already entered.
 	struct Admission {
-		admission: moq_net::server::Admission,
-		_held: Vec<moq_net::server::Admitted>,
+		admission: moq_tokio::server::Admission,
+		_held: Vec<moq_tokio::server::Admitted>,
 	}
 
 	fn admission(shape: Shape) -> Admission {
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_tokio::server::Admission::default();
 		let held = (0..shape.connections + shape.pending)
 			.map(|_| admission.enter().unwrap())
 			.collect();

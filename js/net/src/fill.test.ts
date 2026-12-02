@@ -6,7 +6,7 @@ import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, rejectGroups, requestsOf } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
@@ -76,13 +76,48 @@ async function drain(reader: { recvGroup(): Promise<GroupConsumer | undefined> }
 function resumed(first: bigint, maxAge: Duration | null = null): { broadcast: BroadcastProducer; track: Producer } {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge }));
-	const group = track.createGroup(first);
+	const group = hooks.createEmpty(track, first);
 	group.writeFrame({ payload: enc.encode(`live ${first}`), timestamp: Timestamp.unscaled(group.start) });
 	group.finish();
 	return { broadcast, track };
 }
 
+// The writes a stub fill track never takes.
+const unwritable = {
+	createGroup: () => {
+		throw new Error("unwritable");
+	},
+	createFrame: () => {
+		throw new Error("unwritable");
+	},
+	dropGroups: () => {},
+	skipGroups: () => {},
+	skipUnclaimed: () => {},
+};
+
 const history: Subscription = withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" });
+
+// As in Rust: a group is named by its frame 0's time, so a fill writer stamping frame 0 elsewhere
+// is refused at the write rather than by every lite-07 hop.
+test("fill: a timed frame 0 off its group's key is refused", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	requests.createGroup({ payload: enc.encode("live 9"), timestamp: Timestamp.fromMillis(9) }).finish();
+	const fetching = wireOf(broadcast).fetchGroup("video", 5n);
+	const fill = defined(await requests.requestedFill());
+	const group = defined(fill.accept(5n));
+	expect(() => group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(6) })).toThrow(
+		TimestampMismatch,
+	);
+	group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(5) });
+	group.writeFrame({ payload: enc.encode("y"), timestamp: Timestamp.fromMillis(7) });
+	group.finish();
+	fill.close();
+	expect(await frames(await fetching)).toEqual(["x", "y"]);
+	requests.close();
+	broadcast.close();
+});
 
 test("fill: a fetch of a group never cached is served by the request handler, byte for byte", async () => {
 	const { broadcast, track } = resumed(5n);
@@ -138,7 +173,7 @@ test("fill: a fetch of a group about to be written asks the handler at once, and
 	expect(fill.wanted()).toBe(7n);
 
 	// The producer gets there before the handler answers: the live write is the answer.
-	const group = track.createGroup(7n);
+	const group = hooks.createEmpty(track, 7n);
 	group.writeFrame({ payload: enc.encode("written"), timestamp: Timestamp.unscaled(group.start) });
 	group.finish();
 	expect(fill.wanted()).toBeUndefined();
@@ -225,7 +260,7 @@ test("fill: an answer aborted below the end does not hold the end open", async (
 			await yieldNow();
 			expect(track.closed.peek()).toBeUndefined();
 		}
-		group.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(group, new StreamError(StreamCode.Cancel));
 		fill.close();
 		await fetching.catch(() => undefined);
 		if (!parked) track.finishAt({ group: 2n, frame: 0 });
@@ -260,7 +295,7 @@ async function failedAnswerHoldsTheEnd(error: Error) {
 	const fetching = wireOf(broadcast).fetchGroup("video", 1n);
 	const fill = await requests.requestedFill();
 	if (!fill) throw new Error("no fill of groups");
-	defined(fill.accept(1n)).abort(error);
+	hooks.abortGroup(defined(fill.accept(1n)), error);
 	fill.close();
 	await fetching.catch(() => undefined);
 	hooks.endTrack(track, { group: 3n, frame: 0 });
@@ -334,7 +369,7 @@ test("fill: a failed answer is withheld from a subscribed reader that reads at o
 		const fetching = wireOf(broadcast).fetchGroup("video", 1n);
 		const fill = await requests.requestedFill();
 		if (!fill) throw new Error("no fill of groups");
-		defined(fill.accept(1n)).abort(new Error("archive failed"));
+		hooks.abortGroup(defined(fill.accept(1n)), new Error("archive failed"));
 		const seen: unknown[] = [];
 		for (let recv = hooks.tryRecvGroup(reader, dispositions); recv.kind !== "idle"; ) {
 			seen.push(recv.kind === "group" ? recv.group.start : recv);
@@ -362,7 +397,7 @@ test("fill: a held answer that fails keeps its frames and its failure", async ()
 	answer.writeFrame({ payload: enc.encode("fill 1"), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await fetching;
 	const failure = new Error("archive failed");
-	answer.abort(failure);
+	hooks.abortGroup(answer, failure);
 	fill.close();
 	await yieldNow();
 
@@ -397,7 +432,7 @@ test("fill: an answer that fails after a probe judged it is given up", async () 
 	// Waiting on group 1, the bounded window probes everything it names, group 2 held among it.
 	const second = ordered.nextGroup();
 	await yieldNow();
-	answer.abort(new Error("archive failed"));
+	hooks.abortGroup(answer, new Error("archive failed"));
 	defined(fill.accept(1n)).finish();
 	expect((await second)?.start).toBe(1n);
 
@@ -422,14 +457,14 @@ test("fill: a gap below a group that fails after a probe is asked", async () => 
 	const requests = track.requests();
 	const reader = track.subscribe({ ranges: [{ start: 0n }] });
 	const ordered = reader.ordered();
-	const failed = track.createGroup(2n);
-	const group = track.createGroup(4n);
+	const failed = hooks.createEmpty(track, 2n);
+	const group = hooks.createEmpty(track, 4n);
 	group.writeFrame({ payload: enc.encode("live 4"), timestamp: Timestamp.unscaled(group.start) });
-	failed.abort(new StreamError(StreamCode.Cancel));
+	hooks.abortGroup(failed, new StreamError(StreamCode.Cancel));
 	await yieldNow();
 	// Judged stale against group 4, so not asked.
 	hooks.sourceStart(reader);
-	group.abort(new StreamError(StreamCode.Cancel));
+	hooks.abortGroup(group, new StreamError(StreamCode.Cancel));
 	await yieldNow();
 	const next = ordered.nextGroup();
 	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
@@ -449,7 +484,7 @@ test("fill: a gap the newest group rises over after a probe is asked", async () 
 	const reader = track.subscribe(withMax({ ranges: [{ start: 2n }], delay: { max: null } }));
 	expect(reader.tryRecvGroup()?.start).toBe(2n);
 	expect(reader.tryRecvGroup()).toBeUndefined();
-	const group = track.createGroup(5n);
+	const group = hooks.createEmpty(track, 5n);
 	group.writeFrame({ payload: enc.encode("live 5"), timestamp: Timestamp.unscaled(group.start) });
 	group.finish();
 	expect(reader.tryRecvGroup()?.start).toBe(5n);
@@ -473,7 +508,7 @@ test("fill: a miss judged with no handler open is asked once one opens", async (
 	const out = await first.requestedFill();
 	expect(out && [out.start, out.end]).toEqual([0n, 2n]);
 	first.close();
-	const group = track.createGroup(5n);
+	const group = hooks.createEmpty(track, 5n);
 	group.finish();
 	expect(reader.tryRecvGroup()?.start).toBe(5n);
 	reader.tryRecvGroup();
@@ -566,11 +601,27 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 
 	const b = wireOf(broadcast).fetchGroup("video", 3n);
 	await yieldNow();
+	// The last handler closing skips what it left unproduced below the newest group, finished or
+	// not, so what it left queued fails as never produced.
+	track.finish();
 	requests.close();
-	await expect(b).rejects.toBeInstanceOf(NotFound);
+	await expect(b).rejects.toMatchObject({ code: StreamCode.NotFound, message: "group never produced" });
 	// The last handler left, so a miss fails at once again.
 	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
 
+	broadcast.close();
+});
+
+test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {
+	const { broadcast, track } = resumed(5n);
+	const requests = track.requests();
+	const aborted = hooks.createEmpty(track, 2n);
+	aborted.writeFrame({ payload: enc.encode("lost"), timestamp: Timestamp.unscaled(aborted.start) });
+	aborted.abort();
+	const fills = respond(requests, new Map([[2n, ["again"]]]));
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["again"]);
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+	requests.close();
 	broadcast.close();
 });
 
@@ -583,7 +634,8 @@ test("fill: a refusal fails the readers waiting now, and a later reader asks aga
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(2n, 3n, refusal);
 	fill.close();
-	await expect(waiting).rejects.toBe(refusal);
+	// A refusal holds no code of its own: the reader reads the keys not found.
+	await expect(waiting).rejects.toBeInstanceOf(NotFound);
 
 	const later = wireOf(broadcast).fetchGroup("video", 2n);
 	const again = await requests.requestedFill();
@@ -603,7 +655,7 @@ test("fill: a group arriving after a refusal reaches the reader the refusal name
 	if (!fill) throw new Error("no fill of groups");
 	fill.refuseGroups(2n, 3n, new StreamError(StreamCode.Cancel, { message: "storage busy" }));
 	// Before the waiting fetch looks again.
-	const group = track.createGroup(2n);
+	const group = hooks.createEmpty(track, 2n);
 	group.writeFrame({ payload: enc.encode("late"), timestamp: Timestamp.unscaled(group.start) });
 	group.finish();
 	fill.close();
@@ -627,8 +679,8 @@ test("fill: the track's skip of a run a reader's fill refused is what the reader
 	if (!fill) throw new Error("no fill of groups");
 	fill.refuseGroups(0n, 2n, new StreamError(StreamCode.Cancel, { message: "storage busy" }));
 	// The publisher declares the refused run never produced; its verdict wins, as in Rust.
-	track.skipGroups(0n, 2n);
-	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, skip: true });
+	requests.skipGroups(0n, 2n);
+	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, reason: "skip" });
 
 	fill.close();
 	requests.close();
@@ -670,7 +722,7 @@ test("fill: a stale verdict leaves an outstanding fill owed", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
 	const requests = track.requests();
-	track.createGroup(3n).finish();
+	hooks.createEmpty(track, 3n).finish();
 	const fetching = wireOf(broadcast).fetchGroup("video", 2n);
 	const fill = await requests.requestedFill();
 	if (!fill) throw new Error("no fill of groups");
@@ -692,14 +744,14 @@ test("fill: a group arriving live answers the fill", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
 	const requests = track.requests();
-	const late = track.createGroup(3n);
+	const late = hooks.createEmpty(track, 3n);
 	late.finish();
 	const fetching = wireOf(broadcast).fetchGroup("video", 1n);
 	const fill = await requests.requestedFill();
 	if (!fill) throw new Error("no fill of groups");
 
 	// The producer writes it itself before the handler gets to it.
-	const live = track.createGroup(1n);
+	const live = hooks.createEmpty(track, 1n);
 	live.writeFrame({ payload: enc.encode("live"), timestamp: Timestamp.unscaled(live.start) });
 	live.finish();
 	expect(fill.wanted()).toBeUndefined();
@@ -802,7 +854,7 @@ test("fill: a bounded reader keeps waiting on a fresh fill once an older one goe
 		const broadcast = new BroadcastProducer();
 		const track = defined(broadcast.createTrack("video", { maxAge: null }));
 		const write = (key: bigint) => {
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			group.writeFrame({
 				payload: enc.encode(`live ${key}`),
 				timestamp: Timestamp.unscaled(group.start),
@@ -1085,10 +1137,9 @@ test("fill: a group the track gives up elsewhere answers the fill", async () => 
 	expect(fill.wanted()).toBe(2n);
 
 	// An upstream SUBSCRIBE_DROP, say: the handler is no longer asked for it.
-	const cut = new StreamError(StreamCode.Cancel, { message: "cut upstream" });
-	hooks.dropTrackGroups(track, 2n, 3n, { error: cut });
+	hooks.dropTrackGroups(track, 2n, 3n, { reason: "drop" });
 	expect(fill.wanted()).toBeUndefined();
-	await expect(fetching).rejects.toBe(cut);
+	await expect(fetching).rejects.toBeInstanceOf(NotFound);
 
 	fill.close();
 	requests.close();
@@ -1168,7 +1219,7 @@ test("fill: a stale run that does not settle the reader leaves its own refusal r
 	if (!fill) throw new Error("no fill of groups");
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(0n, 2n, refusal);
-	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, reason: "drop" });
 
 	fill.close();
 	requests.close();
@@ -1191,10 +1242,10 @@ test("fill: a stale run that does not settle the reader keeps its pending refusa
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(0n, 1n, refusal);
 	fill.refuseGroups(3n, 4n, refusal);
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 1n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 1n, reason: "drop" });
 	// Folded in as a change, over the refusal still to report.
 	hooks.dropTrackGroups(track, 2n, 5n, staleHole(60_000));
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, reason: "drop" });
 
 	fill.close();
 	requests.close();
@@ -1211,7 +1262,7 @@ test("fill: a cache-miss fetch of a dynamic track serves the one track the broad
 	if (!request) throw new Error("no track request");
 	const track = request.accept({ maxAge: null });
 	const requests = track.requests();
-	const group = track.createGroup(4n);
+	const group = hooks.createEmpty(track, 4n);
 	group.finish();
 
 	const fill = await requests.requestedFill();
@@ -1245,11 +1296,9 @@ async function session(alpn: string) {
 	const publication = origin.route(Path.from("archive"));
 	const broadcast = publication.broadcast;
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	// Groups 0 to 2 were published before this producer existed.
-	const live = track.createGroup(3n);
-	live.writeFrame({ payload: enc.encode("live 3"), timestamp: Timestamp.fromMillis(3000) });
-	live.finish();
+	// Groups 0 to 2, a millisecond apart, were published before this producer existed.
 	const requests = track.requests();
+	requests.createGroup({ payload: enc.encode("live 3"), timestamp: Timestamp.fromMillis(3) }).finish();
 	const fills: FillGroups[] = [];
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
@@ -1260,10 +1309,7 @@ async function session(alpn: string) {
 					continue;
 				}
 				const group = defined(fill.accept(key));
-				group.writeFrame({
-					payload: enc.encode(`old ${key}`),
-					timestamp: Timestamp.fromMillis(Number(key) * 1000),
-				});
+				group.writeFrame({ payload: enc.encode(`old ${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
 				group.finish();
 			}
 			fill.close();
@@ -1292,7 +1338,10 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			const group = await peer.remote.track("video").fetchGroup(2n);
 			const frame = await group.readFrame();
 			expect(dec.decode(frame?.payload)).toBe("old 2");
-			expect(frame?.timestamp?.asMillis()).toBe(2000);
+			// Lite-05/06 drop timestamps on receipt, so the frame carries its group's key.
+			expect(frame?.timestamp).toEqual(
+				alpn === Lite.ALPN_07_WIP ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n),
+			);
 			expect(await group.readFrame()).toBeUndefined();
 
 			const missing = await peer.remote
@@ -1342,7 +1391,7 @@ test("fill: a lite-07 ranged subscription reads history the publisher never cach
 test("fill: an OLD answer under the max age is held as stale until forgotten", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: Duration.millis(10_000) }));
-	const live = track.createGroup(3n);
+	const live = hooks.createEmpty(track, 3n);
 	live.writeFrame({ payload: enc.encode("live 3"), timestamp: Timestamp.unscaled(live.start) });
 	live.finish();
 	const requests = track.requests();
@@ -1371,13 +1420,13 @@ test("fill: an OLD answer under the max age is held as stale until forgotten", a
 	expect([fill.start, fill.end]).toEqual([0n, 3n]);
 	const old = new StreamError(StreamCode.Old, { message: "old" });
 	rejectGroups(fill, 0n, 3n, old, 10_000);
-	expect(hooks.tryDrop(bounded)).toMatchObject({ kind: "drop", start: 0n, end: 3n, error: old });
+	expect(hooks.tryDrop(bounded)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "old" });
 	fill.close();
 
 	const later = track.subscribe(terms);
 	expect(later.tryRecvGroup()?.start).toBe(3n);
 	later.tryRecvGroup();
-	expect(hooks.tryDrop(later)).toMatchObject({ kind: "drop", start: 0n, end: 3n, stale: 10_000 });
+	expect(hooks.tryDrop(later)).toMatchObject({ kind: "drop", start: 0n, end: 3n, maxAge: 10_000 });
 	expect(await asked()).toEqual([]);
 
 	hooks.supersedeStale(track);
@@ -1403,7 +1452,7 @@ function headless(): { broadcast: BroadcastProducer; track: Producer } {
 	for (const frame of ["c3", "c4"])
 		tail.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(2n) });
 	tail.finish();
-	const next = track.createGroup(3n);
+	const next = hooks.createEmpty(track, 3n);
 	next.writeFrame({ payload: enc.encode("d0"), timestamp: Timestamp.unscaled(3n) });
 	next.finish();
 	return { broadcast, track };
@@ -1456,7 +1505,7 @@ test.each(["arrival", "sequence"])(
 test("fill: a bounded newest-first reader peeks the group its take hands out, past a headless one", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
-	const whole = track.createGroup(2n);
+	const whole = hooks.createEmpty(track, 2n);
 	whole.writeFrame({ payload: enc.encode("c0"), timestamp: Timestamp.unscaled(2n) });
 	whole.finish();
 	const tail = hooks.receiveGroup(track, { start: 3n, offset: 1 });
@@ -1580,7 +1629,7 @@ test("fill: a drop of a held group landing while its head is asked leaves the he
 	expect([fill.start, fill.end]).toEqual([2n, 3n]);
 
 	// A drop the feed sent before the head was asked, as a late SUBSCRIBE_DROP, lands now.
-	hooks.dropTrackGroups(track, 0n, 3n, { error: new NotFound("dropped") });
+	hooks.dropTrackGroups(track, 0n, 3n, { reason: "drop" });
 	serve(fill, whole);
 	const group = await first;
 	expect([group?.start, group && (await frames(group))]).toEqual([2n, ["c0", "c1", "c2", "c3", "c4"]]);
@@ -1632,7 +1681,7 @@ test("fill: a fetch of a headless group asks its head, as a fetch from frame 0 d
 function timed(): { broadcast: BroadcastProducer; track: Producer } {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const group = track.createGroup(5n);
+	const group = hooks.createEmpty(track, 5n);
 	group.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
 	group.finish();
 	return { broadcast, track };
@@ -1707,14 +1756,14 @@ test("fill: a lookup answered below the eviction watermark starts the range ther
 		const requests = track.requests();
 		const times = lookups(requests, (ms) => ms);
 		for (let n = 0n; n < 3n; n++) {
-			const group = track.createGroup(n);
+			const group = hooks.createEmpty(track, n);
 			group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
 			group.finish();
 		}
 		// Idle past the cache window, so the next write evicts every group but the new edge: the
 		// answer and the fills below it land at or below the watermark, unverified.
 		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		const edge = track.createGroup(5n);
+		const edge = hooks.createEmpty(track, 5n);
 		edge.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
 		edge.finish();
 
@@ -1753,9 +1802,9 @@ test("fill: an answer evicted again before its reader takes it is asked again", 
 		// Idle past the cache window, so the next write evicts every group but the new edge.
 		const evict = () => {
 			clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-			write(track.createGroup(++edge));
+			write(hooks.createEmpty(track, ++edge));
 		};
-		for (let n = 0n; n <= edge; n++) write(track.createGroup(n));
+		for (let n = 0n; n <= edge; n++) write(hooks.createEmpty(track, n));
 		evict();
 		const reader = track.subscribe(
 			everyRange({ ...history, ranges: [{ start: 0n, end: 4n }] }, topPolicy(history) ?? {}),
@@ -1798,7 +1847,7 @@ test("fill: a looked-up group ending before the time starts past it", async () =
 		const broadcast = new BroadcastProducer();
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const requests = track.requests();
-		const write = (group: ReturnType<typeof track.createGroup>, start: number) =>
+		const write = (group: ReturnType<typeof track.appendGroup>, start: number) =>
 			group.writeFrame({ payload: enc.encode(`g${start}`), timestamp: Timestamp.fromMillis(start) });
 		const times: bigint[] = [];
 		void (async () => {
@@ -1823,7 +1872,7 @@ test("fill: a looked-up group ending before the time starts past it", async () =
 			[3000, 3400n],
 		] as const) {
 			if (start === 1000 && !cached) continue;
-			const group = track.createGroup(BigInt(start));
+			const group = hooks.createEmpty(track, BigInt(start));
 			write(group, start);
 			group.finishAt(end);
 		}
@@ -1843,9 +1892,9 @@ test("fill: a looked-up group with a frame past the time is read before it ends"
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	const write = (group: ReturnType<typeof track.createGroup>, at: number) =>
+	const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
 		group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			if (fill.floor > 1000n) {
@@ -1858,7 +1907,7 @@ test("fill: a looked-up group with a frame past the time is read before it ends"
 		}
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		write(held, start);
 		held.finishAt(BigInt(start + 400));
 	}
@@ -1891,7 +1940,7 @@ test("fill: a looked-up group shedding its head before the time fails the read",
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		const fill = await requests.requestedFill();
 		if (!fill) return;
@@ -1900,7 +1949,7 @@ test("fill: a looked-up group shedding its head before the time fails the read",
 		requests.close();
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		held.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(start) });
 		held.finishAt(BigInt(start + 400));
 	}
@@ -1928,7 +1977,7 @@ test("fill: a time past a held group's End looks up a group starting there", asy
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	const write = (group: ReturnType<typeof track.createGroup>, at: number) =>
+	const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
 		group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
 	const asked: bigint[][] = [];
 	void (async () => {
@@ -1943,10 +1992,10 @@ test("fill: a time past a held group's End looks up a group starting there", asy
 			fill.close();
 		}
 	})();
-	const first = track.appendGroup(Timestamp.fromMillis(0));
+	const first = hooks.appendEmpty(track, Timestamp.fromMillis(0));
 	write(first, 0);
 	first.finishAt(1000n);
-	const later = track.createGroup(3000n);
+	const later = hooks.createEmpty(track, 3000n);
 	write(later, 3000);
 	later.finishAt(3400n);
 	const reader = track.subscribe(fromTime(1700n));
@@ -1964,7 +2013,7 @@ test("fill: a dropped lookup places the time by the group below its floor", asyn
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	const write = (group: ReturnType<typeof track.createGroup>, at: number) =>
+	const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
 		group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
 	const floors: bigint[] = [];
 	void (async () => {
@@ -1974,9 +2023,9 @@ test("fill: a dropped lookup places the time by the group below its floor", asyn
 			fill.close();
 		}
 	})();
-	const open = track.createGroup(1000n);
+	const open = hooks.createEmpty(track, 1000n);
 	write(open, 1000);
-	const later = track.createGroup(3000n);
+	const later = hooks.createEmpty(track, 3000n);
 	write(later, 3000);
 	later.finishAt(3400n);
 	const reader = track.subscribe(fromTime(1700n));
@@ -2002,9 +2051,9 @@ test("fill: a looked-up group is read while its writer paces on readers", async 
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	const write = (group: ReturnType<typeof track.createGroup>, at: number) =>
+	const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
 		group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			if (fill.floor > 1000n) {
@@ -2017,7 +2066,7 @@ test("fill: a looked-up group is read while its writer paces on readers", async 
 		}
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		write(held, start);
 		held.finishAt(BigInt(start + 400));
 	}
@@ -2044,7 +2093,7 @@ test("fill: a looked-up group aborting before the time fails the read", async ()
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		const fill = await requests.requestedFill();
 		if (!fill) return;
@@ -2052,7 +2101,7 @@ test("fill: a looked-up group aborting before the time fails the read", async ()
 		fill.close();
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		held.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(start) });
 		held.finishAt(BigInt(start + 400));
 	}
@@ -2061,7 +2110,7 @@ test("fill: a looked-up group aborting before the time fails the read", async ()
 	while (answered === undefined) await yieldNow();
 	answered.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(1000) });
 	const abort = new StreamError(StreamCode.Cancel, { message: "upstream gone" });
-	answered.abort(abort);
+	hooks.abortGroup(answered, abort);
 	await expect(next).rejects.toBe(abort);
 	reader.close();
 	requests.close();
@@ -2076,7 +2125,7 @@ test("fill: a looked-up group streaming a frame past its tail before the time fa
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		const fill = await requests.requestedFill();
 		if (!fill) return;
@@ -2085,7 +2134,7 @@ test("fill: a looked-up group streaming a frame past its tail before the time fa
 		requests.close();
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		held.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(start) });
 		held.finishAt(BigInt(start + 400));
 	}
@@ -2115,7 +2164,7 @@ test("fill: a subscriber closing mid-lookup stops wanting the looked-up group", 
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();
-	let answered: ReturnType<typeof track.createGroup> | undefined;
+	let answered: ReturnType<typeof track.appendGroup> | undefined;
 	void (async () => {
 		const fill = await requests.requestedFill();
 		if (!fill) return;
@@ -2123,7 +2172,7 @@ test("fill: a subscriber closing mid-lookup stops wanting the looked-up group", 
 		fill.close();
 	})();
 	for (const start of [0, 3000]) {
-		const held = track.createGroup(BigInt(start));
+		const held = hooks.createEmpty(track, BigInt(start));
 		held.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(start) });
 		held.finishAt(BigInt(start + 400));
 	}
@@ -2151,7 +2200,7 @@ test("fill: a time start dropped after its floor's group is evicted starts at th
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const requests = track.requests();
 		const write = (n: bigint) => {
-			const group = track.createGroup(n);
+			const group = hooks.createEmpty(track, n);
 			group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
 			group.finish();
 		};
@@ -2237,7 +2286,7 @@ test("fill: a time start just past a held group, dropped, starts at that group",
 		const broadcast = new BroadcastProducer();
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		for (const n of [4n, 10n]) {
-			const group = track.createGroup(n);
+			const group = hooks.createEmpty(track, n);
 			group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
 			group.finish();
 		}
@@ -2343,6 +2392,7 @@ test("fill: a fill answers what the cache holds whole without the handler", asyn
 		cached: () => undefined,
 		closed: () => false,
 		released: new Once<unknown>(),
+		...unwritable,
 	});
 	const requests = requestsOf(state);
 	const asker: Asker = {

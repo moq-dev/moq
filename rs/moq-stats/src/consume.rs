@@ -7,20 +7,6 @@ use serde::de::DeserializeOwned;
 
 use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, totals_track};
 
-/// Configuration for a [`Consumer`]. Empty for now; construct with
-/// [`Config::new`]. The struct is `#[non_exhaustive]`, so new options stay
-/// additive.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct Config {}
-
-impl Config {
-	/// A config with default settings.
-	pub fn new() -> Self {
-		Self::default()
-	}
-}
-
 /// Reads one published stats broadcast (a `<prefix>/node/<node>` announce),
 /// yielding typed frames per track.
 ///
@@ -34,7 +20,7 @@ pub struct Consumer {
 impl Consumer {
 	/// Wrap a stats broadcast. The broadcast is whatever the announce at a
 	/// stats path resolved to; parse the path with [`crate::parse_node_path`].
-	pub fn new(broadcast: broadcast::Consumer, _config: Config) -> Self {
+	pub fn new(broadcast: broadcast::Consumer) -> Self {
 		Self { broadcast }
 	}
 
@@ -42,7 +28,7 @@ impl Consumer {
 	/// handshake, failing with its error.
 	pub fn totals(&self) -> Result<TotalsConsumer> {
 		Ok(TotalsConsumer {
-			inner: self.subscribe(&totals_track())?,
+			inner: self.subscribe(totals_track())?,
 		})
 	}
 
@@ -62,7 +48,7 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::Error::NotFound) unless the bucket is
+	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
 	/// listed.
 	#[cfg(test)]
 	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
@@ -154,6 +140,7 @@ impl BucketConsumer {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -163,7 +150,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -226,14 +213,12 @@ mod tests {
 		/// Write one frame of `bytes` bytes into the broadcast and read it out on the
 		/// egress side, so the publisher `bytes`/`frames`/`groups` counters advance.
 		async fn write(&mut self, bytes: usize) {
-			let mut group = self
+			let group = self
 				.track
-				.append_group(
+				.append_group(Frame::new(
 					Timestamp::from_millis(self.track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
-				.unwrap();
-			group
-				.write_frame(Timestamp::from_millis(group.start).unwrap(), vec![0u8; bytes])
+					vec![0u8; bytes],
+				))
 				.unwrap();
 			group.finish().unwrap();
 			let mut group = self.sub.recv_group().await.unwrap().unwrap();
@@ -296,7 +281,7 @@ mod tests {
 		drive_tick().await;
 
 		let broadcast = announced(&origin).await;
-		let consumer = Consumer::new(broadcast.consume(), Config::new());
+		let consumer = Consumer::new(broadcast.consume());
 
 		let mut totals = consumer.totals().expect("subscribe totals");
 		let frame = totals.next().await.expect("read").expect("frame");

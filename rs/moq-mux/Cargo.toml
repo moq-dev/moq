@@ -30,9 +30,9 @@ bitstream-io = { workspace = true }
 bytes = { workspace = true }
 crc = "3"
 ebml-iterable = { workspace = true }
-h264-reader = "0.9.0"
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
+kodecs-h264 = { workspace = true }
 memchr = "2"
 moq-json = { workspace = true }
 moq-loc = { workspace = true }

@@ -93,7 +93,7 @@ mod stats {
 			})
 			.collect();
 		let mut report = stats::Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(
 			report.traffic.len(),
 			broadcasts * tiers,
@@ -110,7 +110,7 @@ mod stats {
 
 	#[bench(args = [Case(100, 1), Case(1_000, 1), Case(100, 10), Case(1_000, 10)], setup = registry)]
 	fn report(input: &mut Registry) {
-		input.registry.report(&mut input.report, moq_net::time::Instant::now())
+		input.registry.report(&mut input.report, moq_net::clock::Instant::now())
 	}
 
 	/// A registry with a request context per root and tier, and the last tier's handle.
@@ -219,7 +219,7 @@ mod stats {
 			})
 			.collect();
 		let mut report = stats::Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.sessions.len(), labels);
 		for row in &report.sessions {
 			assert_eq!(row.presence.sessions_started, sessions as u64);
@@ -237,7 +237,7 @@ mod stats {
 	/// Include the live transport walk, independently swept over labels, sessions and connections.
 	#[bench(args = walks(), setup = sessions, items = |walk: Walk| walk.labels * walk.sessions)]
 	fn session_report(input: &mut Sessions) {
-		input.registry.report(&mut input.report, moq_net::time::Instant::now())
+		input.registry.report(&mut input.report, moq_net::clock::Instant::now())
 	}
 
 	/// Sessions on every label, the last label's moving.

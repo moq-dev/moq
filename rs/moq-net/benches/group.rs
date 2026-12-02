@@ -8,9 +8,8 @@
 //! cached group, swept over cache depth so a per-delivery scan shows up as a slope.
 //! It also covers the steady-state path after a subscriber has reached the edge.
 //!
-//! `track_stamp_groups` covers stamping a group's first frame, which checks it
-//! against its neighbors' starts, swept over cache depth so a scan shows as a slope:
-//! `append` among stamped groups, `sparse` among groups created but not yet stamped.
+//! `track_stamp_groups` covers appending a group opened by its first frame, which checks it
+//! against its neighbors' starts, swept over cache depth so a scan shows as a slope.
 //!
 //! `group_contended` reads one live multi-frame group from readers spread over worker
 //! threads, swept over threads, readers, and frames appended per round, so contention
@@ -53,7 +52,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::FutureExt;
-use moq_net::{Timestamp, broadcast, frame, group, track};
+use moq_net::{Timestamp, broadcast, frame, frame::Frame, group, track};
 use swole::bench;
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -100,11 +99,17 @@ struct Ctx<G = group::Producer> {
 	group: G,
 }
 
-/// Build a fresh, empty group via the public producer path.
+/// Build a fresh group via the public producer path, opened by an empty frame since a group
+/// starts at its first.
 fn fresh_group() -> Ctx {
+	seeded_group(Bytes::new())
+}
+
+/// Build a fresh group via the public producer path, opened by `first`.
+fn seeded_group(first: Bytes) -> Ctx {
 	let broadcast = broadcast::Producer::new(broadcast::Info::default());
 	let track = broadcast.create_track("bench", timed()).unwrap();
-	let group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+	let group = track.append_group(Frame::new(Timestamp::ZERO, first)).unwrap();
 	Ctx {
 		_broadcast: broadcast,
 		_track: track,
@@ -159,7 +164,7 @@ mod group_write_frames {
 			write
 				.ctx
 				.group
-				.write_frame(Timestamp::ZERO, write.payload.clone())
+				.write_frame(Frame::new(Timestamp::ZERO, write.payload.clone()))
 				.unwrap();
 		}
 		write
@@ -179,9 +184,9 @@ fn filled_group(frames: usize) -> Filled {
 		_broadcast,
 		_track,
 		mut group,
-	} = fresh_group();
-	for _ in 0..frames {
-		group.write_frame(Timestamp::ZERO, payload.clone()).unwrap();
+	} = seeded_group(payload.clone());
+	for _ in 1..frames {
+		group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
 	}
 	let group = group.finish().unwrap();
 	let consumer = group.consume();
@@ -269,8 +274,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 	let broadcast = broadcast::Producer::new(broadcast::Info::default());
 	let track = broadcast.create_track("bench", timed()).unwrap();
 	for key in 0..n as u64 {
-		let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-		group.write_frame(at(key), payload.clone()).unwrap();
+		let group = track.append_group(Frame::new(at(key), payload.clone())).unwrap();
 		group.finish().unwrap();
 	}
 	TrackCtx {
@@ -354,12 +358,11 @@ mod track_recv_groups {
 	#[bench(args = DEPTHS, setup = edge, items = |_: usize| LIVE_BATCH)]
 	fn caught_up(mut edge: Edge) -> Edge {
 		for key in (edge.next..edge.next + LIVE_BATCH).map(|key| key as u64) {
-			let mut group = edge
+			let group = edge
 				.ctx
 				.track
-				.append_group(Timestamp::from_millis(key).unwrap())
+				.append_group(Frame::new(at(key), edge.payload.clone()))
 				.unwrap();
-			group.write_frame(at(key), edge.payload.clone()).unwrap();
 			group.finish().unwrap();
 			let group = edge.subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 			black_box(group);
@@ -378,7 +381,9 @@ fn group_roundtrip(
 	(mut ctx, payload, frames): (Ctx, Bytes, usize),
 ) -> (broadcast::Producer, track::Producer, group::Finished, group::Consumer) {
 	for _ in 0..frames {
-		ctx.group.write_frame(Timestamp::ZERO, payload.clone()).unwrap();
+		ctx.group
+			.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+			.unwrap();
 	}
 	let group = ctx.group.finish().unwrap();
 	let mut consumer = group.consume();
@@ -471,10 +476,10 @@ mod group_relay_objects {
 	}
 }
 
-/// Append and stamp groups on a track already holding N cached groups.
+/// Append groups, each opened by its first frame, on a track already holding N cached groups.
 ///
-/// A group's first frame is checked against the nearest stamped starts on either side,
-/// once per group. A fresh track takes at most N more groups before `before` replaces it,
+/// A group's first frame is checked against the nearest starts on either side, once per
+/// group. A fresh track takes at most N more groups before `before` replaces it,
 /// so the cache stays within 2N.
 mod track_stamp_groups {
 	use swole::bench;
@@ -534,12 +539,11 @@ mod track_stamp_groups {
 	fn stamp(append: &mut Append) {
 		let key = append.next;
 		append.next += 1;
-		let mut group = append
+		let group = append
 			.ctx
 			.track
-			.append_group(Timestamp::from_millis(key).unwrap())
+			.append_group(Frame::new(at(key), append.payload.clone()))
 			.unwrap();
-		group.write_frame(at(key), append.payload.clone()).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -551,44 +555,6 @@ mod track_stamp_groups {
 	#[bench(args = DEPTHS, setup = waiting_track, before = refill)]
 	fn append_waiting(append: &mut Append) {
 		stamp(append)
-	}
-
-	/// N groups created before any is stamped, then stamped in order: each one's upper
-	/// neighbor is a run of unstamped groups, which a slot scan walks.
-	struct Sparse {
-		_ctx: TrackCtx,
-		groups: Vec<group::Producer>,
-		payload: Bytes,
-		next: usize,
-	}
-
-	fn sparse_track(depth: usize) -> Sparse {
-		let payload = payload();
-		let ctx = filled_track(0, &payload);
-		let groups = (0..depth as u64)
-			.map(|key| ctx.track.append_group(Timestamp::from_millis(key).unwrap()).unwrap())
-			.collect();
-		Sparse {
-			_ctx: ctx,
-			groups,
-			payload,
-			next: 0,
-		}
-	}
-
-	/// Replace a track whose groups are all stamped.
-	fn restamp(sparse: &mut Sparse) {
-		if sparse.next == sparse.groups.len() {
-			*sparse = sparse_track(sparse.groups.len());
-		}
-	}
-
-	#[bench(args = DEPTHS, setup = sparse_track, before = restamp)]
-	fn sparse(sparse: &mut Sparse) {
-		let group = &mut sparse.groups[sparse.next];
-		sparse.next += 1;
-		let start = at(group.start);
-		group.write_frame(start, sparse.payload.clone()).unwrap();
 	}
 }
 
@@ -625,9 +591,9 @@ fn inflate(case: Inflate) -> (broadcast::Producer, track::Producer, Vec<group::C
 		.unwrap();
 	let consumers: Vec<group::Consumer> = (0..case.groups as u64)
 		.flat_map(|key| {
-			let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-			for payload in &payloads {
-				group.write_frame(at(key), payload.clone()).unwrap();
+			let mut group = track.append_group(Frame::new(at(key), payloads[0].clone())).unwrap();
+			for payload in &payloads[1..] {
+				group.write_frame(Frame::new(at(key), payload.clone())).unwrap();
 			}
 			let group = group.finish().unwrap();
 			(0..case.readers).map(move |_| group.consume()).collect::<Vec<_>>()
@@ -697,9 +663,8 @@ fn compressed(case: Updates) -> Compressed {
 					track::Info::default().with_compression(moq_net::track::Compression::Deflate),
 				)
 				.unwrap();
-			let mut group = track.append_group(Timestamp::unscaled(0)).unwrap();
-			group
-				.write_frame(moq_net::Timestamp::unscaled(group.start), payload.clone())
+			let group = track
+				.append_group(Frame::new(Timestamp::unscaled(0), payload.clone()))
 				.unwrap();
 			group.finish().unwrap();
 			track
@@ -726,9 +691,8 @@ fn group_compressed_updates(mut compressed: Compressed) -> Compressed {
 		for track in &compressed.producers {
 			for index in 0..compressed.concurrent {
 				let key = (1 + update * compressed.concurrent + index) as u64;
-				let mut group = track.append_group(Timestamp::unscaled(key)).unwrap();
-				group
-					.write_frame(moq_net::Timestamp::unscaled(group.start), compressed.payload.clone())
+				let group = track
+					.append_group(Frame::new(Timestamp::unscaled(key), compressed.payload.clone()))
 					.unwrap();
 				compressed.groups.push(group);
 			}
@@ -906,11 +870,15 @@ fn contended(case: Contention) -> Contended {
 	let track = broadcast
 		.create_track("bench", track::Info::default().with_max_age(None))
 		.unwrap();
-	let group = track.append_group(Timestamp::unscaled(0)).unwrap();
+	let payload = payload();
+	let group = track
+		.append_group(Frame::new(Timestamp::unscaled(0), payload.clone()))
+		.unwrap();
 	let next = Arc::new(Mutex::new(group.consume()));
 	let mut sets: Vec<Vec<(Option<track::Subscriber>, group::Consumer)>> = (0..threads).map(|_| Vec::new()).collect();
+	let waiter = kio::Waiter::noop();
 	for i in 0..readers {
-		let reader = match subscribed {
+		let mut reader = match subscribed {
 			true => {
 				let mut subscriber = track.subscribe(None);
 				let group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
@@ -919,6 +887,8 @@ fn contended(case: Contention) -> Contended {
 			}
 			false => (None, group.consume()),
 		};
+		// Past the frame that opened the group, so each call reads only its burst.
+		assert!(matches!(reader.1.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		sets[i % threads].push(reader);
 	}
 	let work = sets
@@ -960,9 +930,9 @@ fn contended(case: Contention) -> Contended {
 		group,
 		key: 0,
 		next,
-		written: 0,
+		written: 1,
 		burst,
-		payload: payload(),
+		payload,
 	}
 }
 
@@ -981,22 +951,31 @@ fn contended(case: Contention) -> Contended {
 	items = |case: Contention| case.readers * case.burst,
 )]
 fn group_contended(contended: &mut Contended) {
+	// A rolled group opens with the call's first frame.
+	let mut opened = 0;
 	if contended.written + contended.burst > ROLL {
 		contended.key += 1;
 		let rolled = contended
 			.track
-			.append_group(Timestamp::unscaled(contended.key))
+			.append_group(Frame::new(
+				Timestamp::unscaled(contended.key),
+				contended.payload.clone(),
+			))
 			.unwrap();
 		*contended.next.lock().unwrap() = rolled.consume();
 		let done = std::mem::replace(&mut contended.group, rolled);
 		done.finish().unwrap();
 		contended.written = 0;
+		opened = 1;
 	}
-	for _ in 0..contended.burst {
+	for _ in opened..contended.burst {
 		let start = contended.group.start;
 		contended
 			.group
-			.write_frame(moq_net::Timestamp::unscaled(start), contended.payload.clone())
+			.write_frame(Frame::new(
+				moq_net::Timestamp::unscaled(start),
+				contended.payload.clone(),
+			))
 			.unwrap();
 	}
 	contended.written += contended.burst;
@@ -1080,11 +1059,17 @@ fn streaming(case: Arrival) -> Streaming {
 	let track = broadcast
 		.create_track("bench", track::Info::default().with_max_age(None))
 		.unwrap();
-	let group = track.append_group(Timestamp::unscaled(0)).unwrap();
-	let next = Arc::new(Mutex::new(group.consume()));
+	let chunk = Bytes::from(vec![0u8; STREAM_CHUNK]);
+	let info = frame::Info {
+		size: (arrivals * chunk.len()) as u64,
+		timestamp: moq_net::Timestamp::unscaled(0),
+	};
+	// The group opens with the frame in flight.
+	let first = track.append_frame(info).unwrap();
+	let next = Arc::new(Mutex::new(first.group().consume()));
 	let mut sets: Vec<Vec<(group::Consumer, Option<frame::Consumer>)>> = (0..threads).map(|_| Vec::new()).collect();
 	for i in 0..readers {
-		sets[i % threads].push((group.consume(), None));
+		sets[i % threads].push((first.group().consume(), None));
 	}
 	let work = sets
 		.into_iter()
@@ -1122,19 +1107,17 @@ fn streaming(case: Arrival) -> Streaming {
 			})
 		})
 		.collect();
-	let mut streaming = Streaming {
+	Streaming {
 		crew: Crew::new(work),
 		_broadcast: broadcast,
 		track,
 		key: 0,
 		next,
 		frames: 0,
-		writing: None,
+		writing: Some(first),
 		arrivals,
-		chunk: Bytes::from(vec![0u8; STREAM_CHUNK]),
-	};
-	streaming.writing = Some(group.create_frame(streaming.info()).unwrap());
-	streaming
+		chunk,
+	}
 }
 
 /// Read one frame while it arrives from readers on several threads, as a relay forwards
@@ -1155,14 +1138,11 @@ fn group_stream_read(streaming: &mut Streaming) {
 			streaming.frames += 1;
 			if streaming.frames == ROLL {
 				streaming.key += 1;
-				let rolled = streaming
-					.track
-					.append_group(Timestamp::unscaled(streaming.key))
-					.unwrap();
-				*streaming.next.lock().unwrap() = rolled.consume();
+				let rolled = streaming.track.append_frame(streaming.info()).unwrap();
+				*streaming.next.lock().unwrap() = rolled.group().consume();
 				group.finish().unwrap();
 				streaming.frames = 0;
-				rolled.create_frame(streaming.info()).unwrap()
+				rolled
 			} else {
 				group.create_frame(streaming.info()).unwrap()
 			}
@@ -1176,7 +1156,8 @@ fn group_stream_read(streaming: &mut Streaming) {
 /// in a few hundred frames.
 const SHED_PAYLOAD: usize = 16 * 1024;
 
-/// A live group cached in a pool of `capacity` bytes, or an unbounded one.
+/// A live group cached in a pool of `capacity` bytes, or an unbounded one, opened by an empty
+/// frame.
 fn pooled_group(capacity: Option<u64>) -> Ctx {
 	let mut info = broadcast::Info::default();
 	if let Some(capacity) = capacity {
@@ -1184,7 +1165,7 @@ fn pooled_group(capacity: Option<u64>) -> Ctx {
 	}
 	let broadcast = broadcast::Producer::new(info);
 	let track = broadcast.create_track("bench", timed()).unwrap();
-	let group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+	let group = track.append_group(Frame::new(Timestamp::ZERO, Bytes::new())).unwrap();
 	Ctx {
 		_broadcast: broadcast,
 		_track: track,
@@ -1234,7 +1215,9 @@ fn shed(case: Shed) -> (Ctx, Bytes, usize) {
 #[bench(args = shed_cases(), setup = shed, items = |case: Shed| case.frames)]
 fn group_shed((mut ctx, payload, frames): (Ctx, Bytes, usize)) -> Ctx {
 	for _ in 0..frames {
-		ctx.group.write_frame(Timestamp::ZERO, payload.clone()).unwrap();
+		ctx.group
+			.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+			.unwrap();
 	}
 	ctx
 }
@@ -1271,7 +1254,7 @@ impl Paced {
 		}
 		self.ctx
 			.group
-			.write_frame(Timestamp::ZERO, self.payload.clone())
+			.write_frame(Frame::new(Timestamp::ZERO, self.payload.clone()))
 			.unwrap();
 		parked
 	}
@@ -1284,7 +1267,9 @@ fn paced(readers: usize) -> Paced {
 	let consumers = (0..readers).map(|_| ctx.group.consume()).collect();
 	// One frame past the window, so the writer is paced from the first round.
 	for _ in 0..17 {
-		ctx.group.write_frame(Timestamp::ZERO, payload.clone()).unwrap();
+		ctx.group
+			.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+			.unwrap();
 	}
 	let wakes = Arc::new(Wakes::default());
 	let mut paced = Paced {
@@ -1333,11 +1318,14 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	let broadcast = broadcast::Producer::new(info);
 	let track = broadcast.create_track("bench", track::Info::default()).unwrap();
 	let requests = track.requests();
-	let mut live = track.append_group(Timestamp::unscaled(0)).unwrap();
+	let mut live = track
+		.append_group(Frame::new(Timestamp::unscaled(0), payloads[0].clone()))
+		.unwrap();
 	let mut reader = live.consume();
 	let waiter = kio::Waiter::noop();
-	for payload in payloads {
-		live.write_frame(moq_net::Timestamp::unscaled(live.start), payload.clone())
+	while let Poll::Ready(Ok(Some(_))) = reader.poll_read_frame(&waiter) {}
+	for payload in &payloads[1..] {
+		live.write_frame(Frame::new(moq_net::Timestamp::unscaled(live.start), payload.clone()))
 			.unwrap();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_read_frame(&waiter) {}
 	}
@@ -1407,7 +1395,10 @@ fn replay_flights(ctx: &Flights, payloads: &[Bytes], readers: usize, apart: usiz
 			{
 				flight
 					.group
-					.write_frame(moq_net::Timestamp::unscaled(flight.group.start), payload.clone())
+					.write_frame(Frame::new(
+						moq_net::Timestamp::unscaled(flight.group.start),
+						payload.clone(),
+					))
 					.unwrap();
 				flight.next += 1;
 				written += 1;

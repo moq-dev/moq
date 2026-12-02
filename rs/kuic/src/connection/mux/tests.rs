@@ -1,0 +1,1235 @@
+use bytes::{BufMut, Bytes};
+
+use super::*;
+use crate::{
+	StreamId, TransportErrorCode, coding::BufMutExt, connection::waits::Counter, frame::FrameType, recv, send,
+};
+
+/// Two connections joined by an in-memory transport, on a clock the test advances
+struct Pair {
+	client: Connection,
+	server: Connection,
+	now: Instant,
+}
+
+impl Pair {
+	fn new(config: Config) -> Self {
+		Self::with(config.clone(), config)
+	}
+
+	fn with(client: Config, server: Config) -> Self {
+		let now = Instant::now();
+		let mut pair = Self {
+			client: Connection::new(client, Side::Client, now),
+			server: Connection::new(server, Side::Server, now),
+			now,
+		};
+		pair.drive();
+		pair
+	}
+
+	/// Exchange records until neither side has anything to write
+	fn drive(&mut self) {
+		loop {
+			let mut idle = true;
+			while let Some(record) = self.client.transmit(self.now) {
+				self.server.handle_record(record, self.now);
+				idle = false;
+			}
+			while let Some(record) = self.server.transmit(self.now) {
+				self.client.handle_record(record, self.now);
+				idle = false;
+			}
+			if idle {
+				return;
+			}
+		}
+	}
+
+	fn advance(&mut self, by: Duration) {
+		self.now = self.now.saturating_add(by);
+		self.client.handle_timeout(self.now);
+		self.server.handle_timeout(self.now);
+	}
+}
+
+fn config(version: Version) -> Config {
+	Config {
+		version,
+		..Config::default()
+	}
+}
+
+/// Read every byte currently available on `id`
+fn read_all(conn: &mut Connection, id: StreamId) -> (Vec<u8>, bool) {
+	let mut recv = conn.recv_stream(id);
+	let mut chunks = recv.read().unwrap();
+	let mut data = Vec::new();
+	let mut fin = false;
+	loop {
+		match chunks.try_next(usize::MAX) {
+			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk.bytes),
+			Poll::Ready(Ok(None)) => {
+				fin = true;
+				break;
+			}
+			Poll::Pending => break,
+			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
+		}
+	}
+	chunks.finalize();
+	(data, fin)
+}
+
+fn lost(conn: &mut Connection) -> Option<ConnectionError> {
+	conn.error().cloned()
+}
+
+#[test]
+fn handshake() {
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		assert!(pair.client.is_established(), "{version:?}");
+		assert!(pair.server.is_established(), "{version:?}");
+		for conn in [&mut pair.client, &mut pair.server] {
+			assert_eq!(conn.poll_connected(&kio::Waiter::noop()), Poll::Ready(Ok(())));
+			assert!(conn.error().is_none());
+		}
+	}
+}
+
+#[test]
+fn streams_carry_data_and_fin() {
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		let id = pair.client.streams().open(Dir::Bi, send::Options::default()).unwrap();
+		let payload = vec![7u8; 100_000];
+		let mut sent = 0;
+		while sent < payload.len() {
+			sent += pair.client.send_stream(id).write(&mut &payload[sent..]).unwrap();
+			pair.drive();
+		}
+		pair.client.send_stream(id).finish().unwrap();
+		let end = Counter::new();
+		assert!(pair.client.send_stream(id).poll_end(&end).is_pending());
+		pair.drive();
+
+		assert_eq!(pair.server.streams().accept(Dir::Bi), Some(id));
+		let mut received = Vec::new();
+		loop {
+			let (data, fin) = read_all(&mut pair.server, id);
+			received.extend(data);
+			pair.drive();
+			if fin {
+				break;
+			}
+		}
+		assert_eq!(received, payload, "{version:?}");
+		// Serializing the FIN acknowledged it
+		assert_eq!(end.wakes(), 1);
+		assert_eq!(
+			pair.client.send_stream(id).poll_end(&end),
+			Poll::Ready(Ok(send::End::Finished))
+		);
+	}
+}
+
+/// Every byte received returns its connection credit, whether read, dropped unread, or
+/// arriving after STOP_SENDING, so a long-lived session never stalls on MAX_DATA
+#[test]
+fn credit_returns_for_unread_and_stopped_streams() {
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = NonZeroU64::new(64 << 10);
+	cfg.limits.stream_receive_window = NonZeroU64::new(32 << 10);
+	let mut pair = Pair::new(cfg);
+	let chunk = vec![1u8; 16 << 10];
+
+	// Far more than the connection window, a stream at a time
+	for round in 0..64 {
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		assert_eq!(
+			pair.client.send_stream(id).write(&mut &chunk[..]).unwrap(),
+			chunk.len(),
+			"round {round}"
+		);
+		pair.drive();
+
+		let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
+		match round % 2 {
+			// Stopped before the rest arrives, which then arrives anyway
+			0 => {
+				pair.server.recv_stream(accepted).stop(VarInt::from_u32(1)).unwrap();
+				let _ = pair.client.send_stream(id).try_write(&mut &chunk[..]);
+			}
+			// Read to the end
+			_ => {
+				pair.client.send_stream(id).finish().unwrap();
+				pair.drive();
+				let (data, fin) = read_all(&mut pair.server, accepted);
+				assert_eq!(data.len(), chunk.len());
+				assert!(fin);
+			}
+		}
+		pair.drive();
+	}
+	assert!(pair.client.is_established());
+	assert!(pair.server.is_established());
+}
+
+#[test]
+fn close_delivers_application_close() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	pair.client.close(VarInt::from_u32(42), "bye".to_string());
+	// The first close wins
+	pair.client.close(VarInt::from_u32(7), String::new());
+	assert!(!pair.client.is_drained());
+	pair.drive();
+	assert!(pair.client.is_drained());
+	match lost(&mut pair.server) {
+		Some(ConnectionError::ApplicationClosed(close)) => {
+			assert_eq!(close.error_code, VarInt::from_u32(42));
+			assert_eq!(close.reason, "bye");
+		}
+		other => panic!("unexpected {other:?}"),
+	}
+	assert!(matches!(
+		lost(&mut pair.client),
+		Some(ConnectionError::LocallyClosed { code, reason }) if code == VarInt::from_u32(42) && reason == "bye"
+	));
+}
+
+/// A record carrying the peer's parameters, then `frame`
+/// A close the transport parameters leave no room for goes in the next record
+#[test]
+fn close_spills_past_the_transport_parameters() {
+	let now = Instant::now();
+	let mut conn = Connection::new(config(Version::QMux01), Side::Client, now);
+	conn.close(VarInt::from_u32(7), "bye".into());
+	let mut params = Vec::new();
+	conn.local_params().encode(&mut params);
+	let mut buf = BytesMut::new();
+	assert!(
+		conn.fill_into(&mut buf, wire::transport_parameters_size(&params), now)
+			.is_some()
+	);
+	assert!(matches!(conn.end, End::Closing { frame: Some(_), .. }));
+
+	buf.clear();
+	let budget = conn.budget();
+	assert!(conn.fill_into(&mut buf, budget, now).is_some());
+	assert!(matches!(conn.end, End::Closed(_)));
+	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze()).unwrap().collect();
+	assert_matches::assert_matches!(
+		&frames[..],
+		[Ok(frame::Frame::Close(Close::Application(close)))] if close.reason == "bye"
+	);
+}
+
+fn after_params(version: Version, frame: &[u8]) -> Bytes {
+	let mut peer = Connection::new(config(version), Side::Client, Instant::now());
+	let mut record = peer.transmit(Instant::now()).unwrap().to_vec();
+	record.extend_from_slice(frame);
+	record.into()
+}
+
+fn transport_error(conn: &mut Connection) -> TransportError {
+	match lost(conn) {
+		Some(ConnectionError::TransportError(err)) => err,
+		other => panic!("expected a transport error, got {other:?}"),
+	}
+}
+
+#[test]
+fn rejects_prohibited_frames() {
+	// PING, ACK, CRYPTO, HANDSHAKE_DONE
+	let frames: &[&[u8]] = &[&[0x01], &[0x02, 0x00, 0x00, 0x00, 0x00], &[0x06, 0x00, 0x00], &[0x1e]];
+	for frame in frames {
+		let now = Instant::now();
+		let mut server = Connection::new(config(Version::QMux02), Side::Server, now);
+		server.handle_record(after_params(Version::QMux02, frame), now);
+		let err = transport_error(&mut server);
+		assert_eq!(err.code, TransportErrorCode::PROTOCOL_VIOLATION, "{frame:?}");
+		// The violation goes out as a CONNECTION_CLOSE after our parameters
+		let record = server.transmit(now).unwrap();
+		let mut rest = record.clone();
+		assert!(matches!(
+			wire::next_frame(&mut rest).unwrap(),
+			Some(wire::Frame::TransportParameters(_))
+		));
+		assert!(matches!(
+			wire::next_frame(&mut rest).unwrap(),
+			Some(wire::Frame::Quic(frame::Frame::Close(Close::Connection(_))))
+		));
+		assert!(server.is_drained());
+	}
+}
+
+#[test]
+fn draft02_requires_params_first() {
+	let now = Instant::now();
+	let mut server = Connection::new(config(Version::QMux02), Side::Server, now);
+	// MAX_DATA before the parameters
+	server.handle_record(Bytes::from_static(&[0x10, 0x01]), now);
+	assert_eq!(
+		transport_error(&mut server).code,
+		TransportErrorCode::PROTOCOL_VIOLATION
+	);
+
+	// Draft-01 tolerates it
+	let mut server = Connection::new(config(Version::QMux01), Side::Server, now);
+	server.handle_record(Bytes::from_static(&[0x10, 0x01]), now);
+	assert!(!server.is_closed());
+
+	// A second QX_TRANSPORT_PARAMETERS is a violation on every version
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		let mut repeat = Connection::new(config(version), Side::Client, now);
+		let params = repeat.transmit(now).unwrap();
+		pair.server.handle_record(params, pair.now);
+		assert_eq!(
+			transport_error(&mut pair.server).code,
+			TransportErrorCode::PROTOCOL_VIOLATION
+		);
+	}
+}
+
+#[test]
+fn rejects_empty_records() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	pair.server.handle_record(Bytes::new(), pair.now);
+	assert_eq!(
+		transport_error(&mut pair.server).code,
+		TransportErrorCode::FRAME_ENCODING_ERROR
+	);
+}
+
+#[test]
+fn draft00_counts_each_padding_byte_as_a_frame() {
+	let mut pair = Pair::new(config(Version::QMux00));
+	pair.server.handle_record(Bytes::from_static(&[0x00]), pair.now);
+	assert!(!pair.server.is_closed());
+	pair.server.handle_record(Bytes::from_static(&[0x00, 0x00]), pair.now);
+	assert_eq!(
+		transport_error(&mut pair.server).code,
+		TransportErrorCode::FRAME_ENCODING_ERROR
+	);
+}
+
+#[test]
+fn draft00_rejects_qx_ping() {
+	for ty in [0x348c67529ef8c7bd_u64, 0x348c67529ef8c7be] {
+		let mut pair = Pair::new(config(Version::QMux00));
+		let mut ping = Vec::new();
+		ping.write_var(ty);
+		ping.write_var(0);
+		pair.server.handle_record(ping.into(), pair.now);
+		assert_eq!(
+			transport_error(&mut pair.server).code,
+			TransportErrorCode::FRAME_ENCODING_ERROR
+		);
+	}
+}
+
+#[test]
+fn rejects_oversized_records() {
+	let now = Instant::now();
+	for (version, size) in [
+		(Version::QMux02, DEFAULT_MAX_RECORD_SIZE as usize),
+		(Version::QMux01, DEFAULT_MAX_RECORD_SIZE as usize),
+		(Version::QMux00, MAX_FRAME_SIZE),
+	] {
+		let mut server = Connection::new(config(version), Side::Server, now);
+		server.handle_record(vec![0; size + 1].into(), now);
+		assert_eq!(
+			transport_error(&mut server).code,
+			TransportErrorCode::FRAME_ENCODING_ERROR
+		);
+	}
+}
+
+#[test]
+fn records_stay_under_the_stream_ceiling() {
+	let mut cfg = config(Version::QMux02);
+	cfg.max_record_size = VarInt::from_u32(1 << 20);
+	let mut pair = Pair::new(cfg);
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	pair.client.send_stream(id).write(&mut &[0; 100_000][..]).unwrap();
+	while let Some(record) = pair.client.transmit(pair.now) {
+		assert!(record.len() <= MAX_RECORD_BUDGET);
+		pair.server.handle_record(record, pair.now);
+	}
+}
+
+#[test]
+fn draft00_sends_one_length_prefixed_frame_per_message() {
+	let now = Instant::now();
+	let mut client = Connection::new(config(Version::QMux00), Side::Client, now);
+	let mut server = Connection::new(config(Version::QMux00), Side::Server, now);
+	while let Some(frame) = server.transmit(now) {
+		client.handle_record(frame, now);
+	}
+	let id = client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	client.send_stream(id).write(&mut &[3; 40_000][..]).unwrap();
+	client.send_stream(id).finish().unwrap();
+	let mut messages = 0;
+	while let Some(message) = client.transmit(now) {
+		assert!(message.len() <= MAX_FRAME_SIZE);
+		let ty = message[0];
+		if (0x08..=0x0f).contains(&ty) {
+			assert_ne!(ty & 0x02, 0, "STREAM frame without a Length field");
+		}
+		let mut rest = message.clone();
+		wire::next_frame(&mut rest).unwrap().unwrap();
+		assert!(rest.is_empty(), "more than one frame in a message");
+		server.handle_record(message, now);
+		messages += 1;
+	}
+	assert!(messages > 3);
+	assert!(!server.is_closed());
+	assert_eq!(server.streams().accept(Dir::Uni), Some(id));
+	let (data, fin) = read_all(&mut server, id);
+	assert_eq!(data.len(), 40_000);
+	assert!(fin);
+}
+
+/// A record's stream data is acknowledged only once the transport takes it, so a session that
+/// fails with records still unsent never reports them delivered. On draft-00 that holds for
+/// each frame split from one batch, not only the first. A stream reset between handing a record
+/// out and the transport taking it still counts the record's data.
+#[test]
+fn stream_data_is_acknowledged_once_the_transport_takes_it() {
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		let a = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		let b = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.client.send_stream(a).write(&mut &b"first"[..]).unwrap();
+		pair.client.send_stream(b).write(&mut &b"second"[..]).unwrap();
+		let acked = |pair: &mut Pair| {
+			(
+				pair.client.send_stream(a).acked_len(),
+				pair.client.send_stream(b).acked_len(),
+			)
+		};
+
+		let mut records = Vec::new();
+		while let Poll::Ready(record) = pair.client.poll_transmit(&kio::Waiter::noop(), pair.now) {
+			records.push(record);
+		}
+		assert_eq!(acked(&mut pair), (0, 0), "{version:?}: handed out, none taken");
+		pair.client.send_stream(b).reset(VarInt::from_u32(1)).unwrap();
+		pair.client.transmitted();
+		let first = acked(&mut pair);
+		assert!(first.0 + first.1 > 0, "{version:?}: the first record taken");
+		if version == Version::QMux00 {
+			assert_eq!(records.len(), 2, "one frame per stream");
+			assert!(
+				first.0 == 0 || first.1 == 0,
+				"{version:?}: the second frame is not taken yet"
+			);
+		}
+		for _ in 1..records.len() {
+			pair.client.transmitted();
+		}
+		assert_eq!(acked(&mut pair), (5, 6), "{version:?}: every record taken");
+	}
+}
+
+#[test]
+fn stream_offsets_follow_the_transport_order() {
+	let now = Instant::now();
+	// A STREAM frame on stream 2 (client uni) at offset 5, before any data
+	let mut gap = Vec::new();
+	gap.write_var(0x0e); // OFF | LEN
+	gap.write_var(2);
+	gap.write_var(5);
+	gap.write_var(1);
+	gap.put_u8(0);
+	let mut first = Vec::new();
+	frame::StreamMeta {
+		id: StreamId(2),
+		offsets: 0..3,
+		fin: false,
+	}
+	.encode(true, &mut first);
+	first.extend_from_slice(b"abc");
+
+	let mut server = Connection::new(config(Version::QMux01), Side::Server, now);
+	server.handle_record(after_params(Version::QMux01, &first), now);
+	server.handle_record(gap.clone().into(), now);
+	assert_eq!(
+		transport_error(&mut server).code,
+		TransportErrorCode::PROTOCOL_VIOLATION
+	);
+
+	// Including as the stream's first frame
+	let mut server = Connection::new(config(Version::QMux01), Side::Server, now);
+	server.handle_record(after_params(Version::QMux01, &gap), now);
+	assert_eq!(
+		transport_error(&mut server).code,
+		TransportErrorCode::PROTOCOL_VIOLATION
+	);
+
+	// Released senders omit the offset on every frame, which continues the stream
+	let mut server = Connection::new(config(Version::QMux01), Side::Server, now);
+	server.handle_record(after_params(Version::QMux01, &first), now);
+	server.handle_record(Bytes::from(first.clone()), now);
+	assert!(!server.is_closed());
+	let id = server.streams().accept(Dir::Uni).unwrap();
+	assert_eq!(read_all(&mut server, id).0, b"abcabc");
+}
+
+#[test]
+fn reset_stream_at_delivers_the_prefix() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	pair.client.send_stream(id).write(&mut &b"header"[..]).unwrap();
+	pair.client.send_stream(id).write(&mut &b"payload"[..]).unwrap();
+	let mut stream = pair.client.send_stream(id);
+	let at = stream.offset().rewind(6);
+	stream.reset_at(at, VarInt::from_u32(9)).unwrap();
+	pair.drive();
+
+	let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
+	let mut recv = pair.server.recv_stream(accepted);
+	let mut chunks = recv.read().unwrap();
+	let mut data = Vec::new();
+	let err = loop {
+		match chunks.next(usize::MAX) {
+			Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
+			Ok(None) => panic!("finished instead of reset"),
+			Err(err) => break err,
+		}
+	};
+	chunks.finalize();
+	assert!(data.starts_with(b"header"), "{data:?} {err:?}");
+	assert_eq!(err, recv::Error::Reset);
+	assert_eq!(recv.received_reset(), Ok(Some(VarInt::from_u32(9))));
+}
+
+/// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
+/// peer would read a Reliable Size ahead of the bytes it promises, which some peers reject
+#[test]
+fn reset_stream_at_follows_its_prefix() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	let mut stream = pair.client.send_stream(id);
+	stream.write(&mut &[7u8; 10_000][..]).unwrap();
+	let at = stream.offset().rewind(9000);
+	stream.reset_at(at, VarInt::from_u32(9)).unwrap();
+
+	let mut delivered = 0;
+	let mut reset = None;
+	let mut accepted = None;
+	loop {
+		let mut idle = true;
+		while let Some(record) = pair.client.transmit(pair.now) {
+			idle = false;
+			let mut bytes = record.clone();
+			while let Some(frame) = wire::next_frame(&mut bytes).unwrap() {
+				match frame {
+					wire::Frame::Quic(frame::Frame::Stream(stream)) | wire::Frame::Continue(stream) => {
+						assert!(reset.is_none(), "data after the reset");
+						delivered = stream.offset + stream.data.len() as u64;
+					}
+					wire::Frame::Quic(frame::Frame::ResetStream(frame)) => {
+						let reliable = frame.reliable_size.expect("a RESET_STREAM_AT").into_inner();
+						assert!(delivered >= reliable, "reset at {reliable} ahead of {delivered} bytes");
+						reset = Some(reliable);
+					}
+					_ => {}
+				}
+			}
+			pair.server.handle_record(record, pair.now);
+		}
+		if accepted.is_none() {
+			accepted = pair.server.streams().accept(Dir::Uni);
+		}
+		if let Some(accepted) = accepted {
+			let mut recv = pair.server.recv_stream(accepted);
+			if let Ok(mut chunks) = recv.read() {
+				while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+				chunks.finalize();
+			}
+		}
+		while let Some(record) = pair.server.transmit(pair.now) {
+			idle = false;
+			pair.client.handle_record(record, pair.now);
+		}
+		if idle {
+			break;
+		}
+	}
+	assert_eq!(reset, Some(9000));
+}
+
+/// A reset frees its stream once the transport takes the record carrying it, not once it is
+/// only serialized
+#[test]
+fn resets_are_acknowledged_once_the_transport_takes_them() {
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.client.send_stream(id).reset(VarInt::from_u32(1)).unwrap();
+		let mut records = 0;
+		while pair.client.poll_transmit(&kio::Waiter::noop(), pair.now).is_ready() {
+			records += 1;
+		}
+		assert!(records > 0, "{version:?}");
+		assert_eq!(pair.client.streams().send_streams(), 1, "{version:?}: not taken yet");
+		for _ in 0..records {
+			pair.client.transmitted();
+		}
+		assert_eq!(pair.client.streams().send_streams(), 0, "{version:?}: taken");
+	}
+}
+
+/// A one-way sender whose peer only answers still probes it, so the idle timeout never
+/// reclaims a healthy session, even without RTT probes
+#[test]
+fn a_one_way_sender_draws_answers_before_its_idle_timeout() {
+	let quiet = Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let mut pair = Pair::new(quiet);
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	for _ in 0..120 {
+		pair.now = pair.now.saturating_add(Duration::from_secs(1));
+		// Only the sender runs its timers: the receiver never speaks unprompted.
+		pair.client.handle_timeout(pair.now);
+		pair.client.send_stream(id).write(&mut &b"x"[..]).unwrap();
+		pair.drive();
+		assert!(!pair.client.is_closed(), "{:?}", lost(&mut pair.client));
+	}
+	let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
+	assert_eq!(read_all(&mut pair.server, accepted).0.len(), 120);
+}
+
+/// A ping waits for the next record rather than overflow one
+#[test]
+fn a_ping_respects_the_record_budget() {
+	let now = Instant::now();
+	let mut conn = Connection::new(config(Version::QMux02), Side::Client, now);
+	conn.ping_request = true;
+	let mut params = Vec::new();
+	conn.local_params().encode(&mut params);
+	let budget = wire::transport_parameters_size(&params);
+	let mut buf = BytesMut::new();
+	assert!(conn.fill_into(&mut buf, budget, now).is_some());
+	assert_eq!(buf.len(), budget, "only the parameters");
+	assert!(conn.ping_request, "the ping waits");
+
+	buf.clear();
+	assert!(conn.fill_into(&mut buf, budget, now).is_some());
+	assert!(!conn.ping_request);
+	assert!(matches!(
+		wire::next_frame(&mut buf.freeze()),
+		Ok(Some(wire::Frame::PingRequest(_)))
+	));
+}
+
+/// A due ping wakes whoever waits to transmit
+#[test]
+fn a_due_ping_wakes_the_transmitter() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let woken = Counter::new();
+	assert!(pair.client.poll_transmit(&woken, pair.now).is_pending());
+	pair.advance(Duration::from_secs(1));
+	assert_eq!(woken.wakes(), 1);
+	assert!(pair.client.poll_transmit(&kio::Waiter::noop(), pair.now).is_ready());
+}
+
+#[test]
+fn reset_stream_at_needs_draft02() {
+	let mut reset = Vec::new();
+	reset.write(FrameType::RESET_STREAM_AT);
+	reset.write_var(2);
+	reset.write_var(0);
+	reset.write_var(4);
+	reset.write_var(2);
+	let now = Instant::now();
+	let mut server = Connection::new(config(Version::QMux01), Side::Server, now);
+	server.handle_record(after_params(Version::QMux01, &reset), now);
+	assert_eq!(
+		transport_error(&mut server).code,
+		TransportErrorCode::FRAME_ENCODING_ERROR
+	);
+}
+
+#[test]
+fn datagrams() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let max = pair.client.datagrams().max_size().unwrap();
+	assert!(max > 16_000);
+	let waiter = Counter::new();
+	assert!(pair.server.datagrams().poll_recv(&waiter).is_pending());
+	pair.client
+		.datagrams()
+		.send(Bytes::from_static(b"hello"), send::Options::default())
+		.unwrap();
+	pair.drive();
+	assert_eq!(waiter.wakes(), 1);
+	assert_eq!(pair.server.datagrams().recv().unwrap(), &b"hello"[..]);
+
+	// Nothing follows a close, even one still to be written
+	pair.client.close(VarInt::from_u32(0), String::new());
+	assert_eq!(
+		pair.client
+			.datagrams()
+			.send(Bytes::from_static(b"late"), send::Options::default()),
+		Err(send::Error::ConnectionLost)
+	);
+
+	// Draft-00 has none
+	let mut pair = Pair::new(config(Version::QMux00));
+	assert_eq!(
+		pair.client
+			.datagrams()
+			.send(Bytes::from_static(b"hello"), send::Options::default()),
+		Err(send::Error::Unsupported)
+	);
+}
+
+#[test]
+fn datagram_limits_count_the_encoded_frame() {
+	let mut limited = config(Version::QMux02);
+	limited.max_datagram_frame_size = Some(VarInt::from_u32(1200));
+
+	// A frame without its Length field may fill the limit exactly
+	let mut pair = Pair::with(config(Version::QMux02), limited.clone());
+	let mut fits = vec![0x30];
+	fits.resize(1200, 7);
+	pair.server.handle_record(fits.into(), pair.now);
+	assert_eq!(pair.server.datagrams().recv().unwrap().len(), 1199);
+	let mut over = vec![0x30];
+	over.resize(1201, 7);
+	pair.server.handle_record(over.into(), pair.now);
+	assert_eq!(
+		transport_error(&mut pair.server).code,
+		TransportErrorCode::PROTOCOL_VIOLATION
+	);
+
+	// Sending sizes the Length field exactly: 1200 bytes carry 1197
+	let mut pair = Pair::with(config(Version::QMux02), limited);
+	assert_eq!(pair.client.datagrams().max_size(), Some(1197));
+	pair.client
+		.datagrams()
+		.send(Bytes::from(vec![7; 1197]), send::Options::default())
+		.unwrap();
+	pair.drive();
+	assert_eq!(pair.server.datagrams().recv().unwrap().len(), 1197);
+
+	// A limit too small for an empty frame takes none
+	let mut tiny = config(Version::QMux02);
+	tiny.max_datagram_frame_size = Some(VarInt::from_u32(1));
+	let mut pair = Pair::with(config(Version::QMux02), tiny);
+	assert_eq!(pair.client.datagrams().max_size(), None);
+	assert!(
+		pair.client
+			.datagrams()
+			.send(Bytes::new(), send::Options::default())
+			.is_err()
+	);
+}
+
+#[test]
+fn a_small_datagram_does_not_pin_its_record() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let mut record = Vec::new();
+	record.write_var(0x31); // DATAGRAM with a length
+	record.write_var(1);
+	record.put_u8(7);
+	record.resize(DEFAULT_MAX_RECORD_SIZE as usize, 0); // PADDING
+	let record = Bytes::from(record);
+	let span = record.as_ptr_range();
+	pair.server.handle_record(record.clone(), pair.now);
+
+	let datagram = pair.server.datagrams().recv().unwrap();
+	assert_eq!(datagram, &[7][..]);
+	assert!(
+		!span.contains(&datagram.as_ptr()),
+		"the datagram still points into its record"
+	);
+}
+
+#[test]
+fn negotiates_the_servers_preference() {
+	let mut client = config(Version::QMux01);
+	client.protocols = Some(vec!["a".into(), "b".into(), "c".into()]);
+	let mut server = config(Version::QMux01);
+	server.protocols = Some(vec!["c".into(), "b".into()]);
+	let pair = Pair::with(client.clone(), server);
+	assert_eq!(pair.client.protocol(), Some("c"));
+	assert_eq!(pair.server.protocol(), Some("c"));
+
+	// An offer the other side did not ask for is an error
+	let mut pair = Pair::with(client.clone(), config(Version::QMux01));
+	assert_eq!(
+		transport_error(&mut pair.server).code,
+		TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+	);
+
+	// So is agreeing on nothing
+	let mut server = config(Version::QMux01);
+	server.protocols = Some(vec!["d".into()]);
+	let mut pair = Pair::with(client, server);
+	assert_eq!(
+		transport_error(&mut pair.server).code,
+		TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+	);
+}
+
+#[test]
+fn keepalive_holds_an_idle_session_open() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	for _ in 0..30 {
+		pair.advance(Duration::from_secs(5));
+		pair.drive();
+	}
+	assert!(pair.client.is_established());
+	assert!(pair.client.rtt().is_some());
+}
+
+#[test]
+fn idle_timeout_reclaims_a_silent_peer() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	// The server never hears back: its keep-alives go out, nothing answers
+	for _ in 0..10 {
+		pair.advance(Duration::from_secs(5));
+		while pair.server.transmit(pair.now).is_some() {}
+		while pair.client.transmit(pair.now).is_some() {}
+	}
+	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
+}
+
+#[test]
+fn backpressure_defers_the_idle_timeout_once() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	pair.server.set_backpressured(true);
+	pair.advance(Duration::from_secs(31));
+	assert!(!pair.server.is_closed());
+	pair.advance(Duration::from_secs(31));
+	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
+}
+
+/// Probe every `interval` on `conn`
+fn probe_every(conn: &mut Connection, interval: Duration) {
+	conn.set_limits(Limits {
+		ping_interval: Some(interval),
+		..Limits::default()
+	})
+	.unwrap();
+}
+
+/// A silent peer turns stale after two probe intervals and live again on its next record, and
+/// only the idle timeout closes the session
+#[test]
+fn a_silent_peer_turns_stale_then_live_and_only_idles_out() {
+	let ms = Duration::from_millis;
+	// Without RTT probes, every QX_PING is the keep-alive's.
+	let mut pair = Pair::new(Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	});
+	assert!(pair.server.probes());
+	probe_every(&mut pair.server, ms(1_000));
+
+	// An idle, answering peer stays live, drawing one QX_PING per interval.
+	let before = pair.server.next_ping;
+	for _ in 0..40 {
+		pair.advance(ms(250));
+		pair.drive();
+		assert!(!pair.server.is_stale());
+	}
+	let pings = pair.server.next_ping - before;
+	assert!((9..=11).contains(&pings), "{pings} pings in 10 s");
+
+	// The client stops answering: the server's records go nowhere.
+	let woken = Counter::new();
+	assert!(pair.server.poll_stale(&woken, false).is_pending());
+	let silent = pair.now;
+	let mut stale_at = None;
+	while pair.now < silent.saturating_add(ms(4_000)) {
+		pair.advance(ms(50));
+		while pair.server.transmit(pair.now).is_some() {}
+		if stale_at.is_none() && pair.server.is_stale() {
+			stale_at = Some(pair.now);
+		}
+	}
+	let stale_after = stale_at.expect("turned stale") - silent;
+	assert!(stale_after <= ms(2_000), "stale after {stale_after:?}");
+	assert_eq!(woken.wakes(), 1);
+	assert!(pair.server.poll_stale(&kio::Waiter::noop(), true).is_pending());
+
+	// It heals: the server's next QX_PING draws a response, turning it live again.
+	let healed = pair.now;
+	while pair.server.is_stale() {
+		pair.advance(ms(50));
+		pair.drive();
+		assert!(pair.now - healed <= ms(1_000), "still stale after healing");
+	}
+	assert!(matches!(
+		pair.server.poll_stale(&kio::Waiter::noop(), true),
+		Poll::Ready(false)
+	));
+
+	// Then it goes silent for good: only the 30 s idle timeout closes the session, which the first
+	// send after the last record restarted, at most one interval later.
+	let silent = pair.now;
+	while !pair.server.is_closed() {
+		pair.advance(ms(50));
+		while pair.server.transmit(pair.now).is_some() {}
+		assert!(pair.now - silent <= ms(31_050), "still open past the idle timeout");
+	}
+	assert!(pair.now - silent >= ms(30_000));
+	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
+}
+
+/// A probe answered late, as a retransmitted TCP segment is, but within the next interval leaves
+/// the peer live
+#[test]
+fn a_late_probe_answer_leaves_the_peer_live() {
+	let ms = Duration::from_millis;
+	let mut pair = Pair::new(Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	});
+	probe_every(&mut pair.server, ms(1_000));
+	pair.drive();
+
+	// The first probe goes out after an interval unheard, and its answer is held back.
+	let before = pair.server.next_ping;
+	pair.advance(ms(1_000));
+	let held: Vec<_> = std::iter::from_fn(|| pair.server.transmit(pair.now)).collect();
+	assert_eq!(pair.server.next_ping, before + 1);
+	// It arrives most of an interval later, with the answer straight back.
+	pair.advance(ms(900));
+	assert!(!pair.server.is_stale());
+	for record in held {
+		pair.client.handle_record(record, pair.now);
+	}
+	pair.drive();
+	for _ in 0..40 {
+		pair.advance(ms(100));
+		pair.drive();
+		assert!(!pair.server.is_stale());
+	}
+}
+
+/// A peer advertising a 1 ms idle timeout can't drive our probe rate: QMux floors the idle timeout
+/// the probe interval derives from at `MUX_MIN_IDLE_TIMEOUT`
+#[test]
+fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
+	let ms = Duration::from_millis;
+	let quiet = Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let tiny = Config {
+		idle_timeout: Some(ms(1)),
+		..quiet.clone()
+	};
+	let mut pair = Pair::with(tiny, quiet);
+	let before = pair.server.next_ping;
+	for _ in 0..1_000 {
+		pair.advance(ms(10));
+		pair.drive();
+		assert!(!pair.server.is_closed(), "{:?}", lost(&mut pair.server));
+		assert!(!pair.server.is_stale());
+	}
+	// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+	let pings = pair.server.next_ping - before;
+	assert!(pings <= 34, "{pings} pings in 10 s");
+}
+
+/// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
+/// sends nothing, so a server that sleeps between messages stays asleep; configuring an interval
+/// starts probing again
+#[test]
+fn no_idle_timeout_sends_nothing() {
+	let quiet = Config {
+		idle_timeout: None,
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let mut pair = Pair::with(quiet.clone(), quiet);
+	pair.drive();
+	let before = pair.server.next_ping;
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(10));
+		assert!(pair.server.transmit(pair.now).is_none());
+		assert!(pair.client.transmit(pair.now).is_none());
+	}
+	assert_eq!(pair.server.next_ping, before);
+	assert!(!pair.server.is_stale());
+
+	probe_every(&mut pair.server, Duration::from_secs(1));
+	pair.advance(Duration::from_secs(1));
+	pair.drive();
+	assert_eq!(pair.server.next_ping, before + 1);
+}
+
+/// Draft-00 has no QX_PING, so it never probes or reports a peer stale
+#[test]
+fn draft00_never_probes() {
+	let mut pair = Pair::new(config(Version::QMux00));
+	assert!(!pair.client.probes());
+	probe_every(&mut pair.client, Duration::from_millis(100));
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(1));
+		while pair.client.transmit(pair.now).is_some() {}
+	}
+	assert!(!pair.client.is_stale());
+	assert!(!pair.client.is_closed());
+}
+
+#[test]
+fn handshake_timeout() {
+	let now = Instant::now();
+	let mut server = Connection::new(config(Version::QMux02), Side::Server, now);
+	let deadline = server.poll_timeout().unwrap();
+	server.handle_timeout(deadline);
+	assert!(matches!(lost(&mut server), Some(ConnectionError::HandshakeTimeout)));
+}
+
+#[test]
+fn transport_end_without_close() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	pair.server.transport_closed();
+	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::Reset)));
+	assert!(pair.server.is_drained());
+}
+
+/// The first record of a default client, byte for byte, in the order qmux 0.6 encodes, so a
+/// codec change shows up as a wire change
+#[test]
+fn golden_transport_parameters() {
+	let expected = [
+		(
+			Version::QMux02,
+			concat!(
+				"ff5153300d0a0d0a370104800075300404801000000504800400000604800400",
+				"00070480040000080240640902406420027ffec571c59429cd0845027ffe1d00",
+			),
+		),
+		(
+			Version::QMux01,
+			concat!(
+				"ff5153300d0a0d0a350104800075300404801000000504800400000604800400",
+				"00070480040000080240640902406420027ffec571c59429cd0845027ffe",
+			),
+		),
+		(
+			Version::QMux00,
+			concat!(
+				"ff5153300d0a0d0a2b0404801000000504800400000604800400000704800400",
+				"000802406409024064c571c59429cd0845027ffe",
+			),
+		),
+	];
+	for (version, hex) in expected {
+		let mut client = Connection::new(config(version), Side::Client, Instant::now());
+		let record = client.transmit(Instant::now()).unwrap();
+		let actual: String = record.iter().map(|b| format!("{b:02x}")).collect();
+		assert_eq!(actual, hex, "{version:?}");
+	}
+}
+
+/// An established client's records for a finished stream, a reset, and a close, byte for
+/// byte, so a framing change shows up as a wire change. Every version frames them alike:
+/// the record header is the transport's.
+#[test]
+fn golden_records() {
+	for &version in Version::ALL {
+		let mut pair = Pair::new(config(version));
+		let record = |conn: &mut Connection, now| {
+			let record = conn.transmit(now).unwrap();
+			assert!(conn.transmit(now).is_none());
+			record.iter().map(|b| format!("{b:02x}")).collect::<String>()
+		};
+
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.client.send_stream(id).write(&mut &b"hi"[..]).unwrap();
+		pair.client.send_stream(id).finish().unwrap();
+		let stream = record(&mut pair.client, pair.now);
+
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.client.send_stream(id).write(&mut &b"x"[..]).unwrap();
+		pair.client.send_stream(id).reset(VarInt::from_u32(5)).unwrap();
+		let reset = record(&mut pair.client, pair.now);
+
+		pair.client.close(VarInt::from_u32(42), "bye".to_string());
+		let close = record(&mut pair.client, pair.now);
+
+		// STREAM(OFF=0, LEN, FIN) id 2 "hi"; RESET_STREAM id 6 code 5 final size 1;
+		// CONNECTION_CLOSE(application) code 42 "bye"
+		assert_eq!(
+			[stream, reset, close],
+			["0b02026869", "04060501", "1d2a03627965"],
+			"{version:?}"
+		);
+	}
+}
+
+/// The client's STREAM bytes in the order its records carry them, as `(stream, bytes)` runs
+fn stream_order(pair: &mut Pair) -> Vec<(u64, usize)> {
+	let mut order: Vec<(u64, usize)> = Vec::new();
+	while let Some(record) = pair.client.transmit(pair.now) {
+		let mut rest = record.clone();
+		while let Some(frame) = wire::next_frame(&mut rest).unwrap() {
+			let (wire::Frame::Quic(frame::Frame::Stream(stream)) | wire::Frame::Continue(stream)) = frame else {
+				continue;
+			};
+			let id = u64::from(stream.id);
+			match order.last_mut() {
+				Some((last, len)) if *last == id => *len += stream.data.len(),
+				_ => order.push((id, stream.data.len())),
+			}
+		}
+		pair.server.handle_record(record, pair.now);
+	}
+	order
+}
+
+/// Open a client uni stream with `options` and queue `len` bytes and a FIN on it
+fn queue(pair: &mut Pair, options: send::Options<'_>, len: usize) -> u64 {
+	let id = pair.client.streams().open(Dir::Uni, options).unwrap();
+	assert_eq!(pair.client.send_stream(id).write(&mut &vec![0; len][..]).unwrap(), len);
+	pair.client.send_stream(id).finish().unwrap();
+	u64::from(id)
+}
+
+/// The record writer is QUIC's scheduler: a higher priority preempts a lower one.
+#[test]
+fn records_follow_strict_priority() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let low = queue(
+		&mut pair,
+		send::Options {
+			group: None,
+			priority: 0,
+		},
+		30_000,
+	);
+	let high = queue(
+		&mut pair,
+		send::Options {
+			group: None,
+			priority: 1,
+		},
+		30_000,
+	);
+	assert_eq!(stream_order(&mut pair), [(high, 30_000), (low, 30_000)]);
+}
+
+/// Streams of equal priority share the records instead of one draining first.
+#[test]
+fn records_share_equal_priority() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let a = queue(&mut pair, send::Options::default(), 30_000);
+	let b = queue(&mut pair, send::Options::default(), 30_000);
+	let order = stream_order(&mut pair);
+	assert!(order.len() >= 4, "{order:?}");
+	for (id, _) in &order {
+		assert!([a, b].contains(id));
+	}
+	for stream in [a, b] {
+		let sent: usize = order.iter().filter(|(id, _)| *id == stream).map(|(_, len)| len).sum();
+		assert_eq!(sent, 30_000);
+	}
+}
+
+/// Ungrouped streams go before every send group, and groups order by their own priority.
+#[test]
+fn records_order_send_groups() {
+	let mut pair = Pair::new(config(Version::QMux02));
+	let low = pair.client.send_groups().open(0);
+	let high = pair.client.send_groups().open(1);
+	let in_low = queue(
+		&mut pair,
+		send::Options {
+			group: Some(&low),
+			priority: 0,
+		},
+		20_000,
+	);
+	let in_high = queue(
+		&mut pair,
+		send::Options {
+			group: Some(&high),
+			priority: 0,
+		},
+		20_000,
+	);
+	let ungrouped = queue(&mut pair, send::Options::default(), 20_000);
+	assert_eq!(
+		stream_order(&mut pair),
+		[(ungrouped, 20_000), (in_high, 20_000), (in_low, 20_000)]
+	);
+
+	// Raising a group's priority reorders what it has left to send.
+	let first = queue(
+		&mut pair,
+		send::Options {
+			group: Some(&high),
+			priority: 0,
+		},
+		20_000,
+	);
+	let second = queue(
+		&mut pair,
+		send::Options {
+			group: Some(&low),
+			priority: 0,
+		},
+		20_000,
+	);
+	pair.client.send_groups().set_priority(&low, 2);
+	assert_eq!(stream_order(&mut pair), [(second, 20_000), (first, 20_000)]);
+}
+
+/// The waits work over QMux as over QUIC: arrivals wake them, and a close wakes them to drain
+/// what arrived and then fail
+#[test]
+fn waits_drain_then_fail() {
+	use std::task::Poll;
+
+	use crate::connection::waits::Counter;
+
+	let mut pair = Pair::new(config(Version::QMux02));
+	let (accept, closed) = (Counter::new(), Counter::new());
+	assert_eq!(pair.server.poll_connected(&accept), Poll::Ready(Ok(())));
+	assert!(pair.server.streams().poll_accept(&accept, Dir::Uni).is_pending());
+	assert!(pair.server.poll_closed(&closed).is_pending());
+
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	pair.client.send_stream(id).write(&mut &b"a"[..]).unwrap();
+	pair.drive();
+	assert_eq!(accept.wakes(), 1);
+
+	pair.client.close(VarInt::from_u32(42), "bye".to_string());
+	pair.drive();
+	assert_eq!(closed.wakes(), 1);
+	let reason = match pair.server.poll_closed(&closed) {
+		Poll::Ready(reason) => reason,
+		Poll::Pending => panic!("still open"),
+	};
+	assert_eq!(
+		pair.server.streams().poll_accept(&accept, Dir::Uni),
+		Poll::Ready(Ok(id))
+	);
+	assert_eq!(
+		pair.server.streams().poll_accept(&accept, Dir::Uni),
+		Poll::Ready(Err(reason))
+	);
+	let mut recv = pair.server.recv_stream(id);
+	let mut chunks = recv.read().unwrap();
+	assert!(matches!(
+		chunks.poll_next(&accept, usize::MAX),
+		Poll::Ready(Ok(Some(_)))
+	));
+	assert_eq!(
+		chunks.poll_next(&accept, usize::MAX),
+		Poll::Ready(Err(recv::Error::ConnectionLost))
+	);
+}

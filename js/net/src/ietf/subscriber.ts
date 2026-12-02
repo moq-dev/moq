@@ -19,12 +19,13 @@ import {
 	StreamCode,
 	Stream as StreamError,
 	sessionCause,
+	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { finalKey, hiddenBelow, hooks, scopeCaptures, scopeHead, scopeOverlaps } from "../internal.ts";
+import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -138,16 +139,17 @@ type SubscribeSetupState = {
 /** An announced path: each live advertisement referencing it, oldest first, and the route it holds. */
 type Announced = { adverts: { id: number; route: WireRoute }[]; route: WireRoute };
 
-/** A local announce reader's filter: its scope, the prefix it asked for, and its hidden opt-in. */
-type Filter = { scope: Path.Pattern; prefix: Path.Valid; hidden: boolean; covering: boolean };
+/** A local announce reader's filter: the prefix it asked for, and its hidden and covering opt-ins. */
+type Filter = { prefix: Path.Valid; hidden: boolean; covering: boolean };
 
 /** A local announce reader: its filter, and what settles once its request is off the wire. */
 type Asking = Filter & { gone?: Promise<void> };
 
-/** Whether a reader with `filter` sees an announcement at `path`. */
+/** Whether a reader with `filter` sees an announcement at `path`; never one holding a `*`, which no origin accepts. */
 function sees(filter: Filter, path: Path.Valid): boolean {
 	return (
-		(filter.covering ? scopeOverlaps(filter.scope, path) : filter.scope.matches(path)) &&
+		(Path.hasPrefix(filter.prefix, path) || (filter.covering && Path.hasPrefix(path, filter.prefix))) &&
+		!path.includes("*") &&
 		(filter.hidden || !hiddenBelow(filter.prefix, path))
 	);
 }
@@ -360,29 +362,29 @@ export class Subscriber {
 	}
 
 	/**
-	 * Gets an announced reader matching `scope`. Paths are relative to the session,
-	 * not the scope.
+	 * Gets an announced reader for the routes at or beneath `prefix`. Paths are relative to
+	 * the session, not the prefix.
 	 *
 	 * The peer is asked with SUBSCRIBE_NAMESPACE regardless of what it declared, and an
 	 * unsolicited PUBLISH_NAMESPACE lands here too, so a peer that only tells and one
 	 * that only answers are both discovered.
 	 *
-	 * Hidden routes (a `.`-prefixed segment below the scope's head) are left out unless
+	 * Hidden routes (a `.`-prefixed segment below the prefix) are left out unless
 	 * `options.hidden` opts in. The opt-in rides the SUBSCRIBE_NAMESPACE when the peer
 	 * understands it (MoQ Hidden); the rule is also applied here, since an unsolicited
 	 * PUBLISH_NAMESPACE or a peer that never heard of it hides nothing.
 	 *
-	 * Only routes whose literal name matches `scope` are reported, unless `options.covering`
-	 * also asks for those whose subtree overlaps it.
+	 * Only routes at or beneath `prefix` are reported, unless `options.covering` also asks for
+	 * those above it.
 	 *
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	routes(scope: Path.Pattern = Path.Pattern.all(), options?: announce.Options): announce.Routes {
-		// The wire speaks announce interest by prefix.
-		const prefix = scopeHead(scope);
+	routes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.Routes {
+		// Refuse a prefix no request can carry before any reader registers for it.
+		Path.Prefix.parse(prefix);
+		Path.encode(prefix);
 		const filter: Asking = {
-			scope,
 			prefix,
 			hidden: options?.hidden ?? false,
 			covering: options?.covering ?? false,
@@ -403,7 +405,6 @@ export class Subscriber {
 			if (!sees(filter, active)) continue;
 			announced.append({
 				prefix: active,
-				captures: scopeCaptures(scope, active),
 				kind: "start",
 				route: info.route,
 			});
@@ -444,8 +445,7 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "start", route });
+			consumer.append({ prefix: path, kind: "start", route });
 		}
 		return id;
 	}
@@ -477,8 +477,7 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "update", route });
+			consumer.append({ prefix: path, kind: "update", route });
 		}
 	}
 
@@ -506,11 +505,9 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
 			// Only the peer's withdrawal ends the route; losing its stream or path lets it go.
 			consumer.append({
 				prefix: path,
-				captures: scopeCaptures(scope, path),
 				kind: ended ? "end" : "offline",
 				route: existing.route,
 			});
@@ -666,7 +663,9 @@ export class Subscriber {
 							if (initial > 0) initial -= 1;
 							if (released) break;
 
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 							const params = entry.params ?? {};
 							const held = live.get(path);
 
@@ -694,7 +693,9 @@ export class Subscriber {
 						} else if (msgType === SubscribeNamespaceEntryDone.id) {
 							const entry = await SubscribeNamespaceEntryDone.decode(framed.reader, version);
 							if (released) break;
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 
 							const held = live.get(path);
 							live.delete(path);
@@ -1968,10 +1969,7 @@ export class Subscriber {
 			return producer;
 		};
 		// A group that will never arrive whole is dropped, so readers stop owing it.
-		const dropHeadless = () =>
-			hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, {
-				error: new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
-			});
+		const dropHeadless = () => hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, dropHole());
 		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
 		// object past the group's final one makes the track malformed.
 		const last = async () => {
@@ -2118,12 +2116,18 @@ export class Subscriber {
 					gapped = true;
 					skipPrior(track, group.groupId, frame.groupGap);
 				}
+				const head = priorObject === undefined;
 				const objectId =
 					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
 				priorObject = objectId;
 				const timestamp = sparse
 					? objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n)
 					: objectTime(timescale, group.groupId);
+				// A draft-23 group starts at its first object's time: one this stream carries, by
+				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
+				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
+					throw new TimestampMismatch();
+				}
 				if (frame.payload) open().writeFrame({ payload: frame.payload, timestamp });
 				else if (!(await receiveFrame(stream, open(), { size: frame.streamed ?? 0, timestamp }))) break;
 			}
@@ -2160,13 +2164,13 @@ export class Subscriber {
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
-				producer?.abort(e);
+				if (producer) hooks.abortGroup(producer, e);
 				track.abort(e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().abort(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}
@@ -2292,6 +2296,9 @@ export class Subscriber {
 				const timestamp = timestampIds
 					? objectTime(timescale, join.key, oid, object.tie ?? 0n)
 					: objectTime(timescale, join.key);
+				// The head starts the group, so on a draft-23 timed track its first object sits at
+				// the Group ID.
+				if (first && timestampIds && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
 				if (first) {
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
@@ -2426,16 +2433,13 @@ export class Subscriber {
 				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
-				`dropping a datagram whose sequence is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,
 			);
 			return;
 		}
 		try {
-			binding.producer.insert({
-				sequence: datagram.groupId,
-				timestamp,
-				payload: datagram.body.payload,
-			});
+			// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+			hooks.writeDatagramWire(binding.producer, { timestamp, payload: datagram.body.payload }, datagram.groupId);
 		} catch (err) {
 			console.debug(`dropping a datagram the track refused: ${reason(err)}`);
 		}

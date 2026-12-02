@@ -446,9 +446,9 @@ pub enum Bound {
 	Lone(UdpSocket),
 	/// One member of a steered `SO_REUSEPORT` group. Every connection id an
 	/// endpoint on it issues then names the member's
-	/// [`Shard`](moq_sock::shard::Shard), so the group's filter keeps
+	/// [`Shard`](kuic_sock::shard::Shard), so the group's filter keeps
 	/// delivering a connection's packets to this socket.
-	Member(moq_sock::shard::Socket),
+	Member(kuic_sock::shard::Socket),
 }
 
 impl From<UdpSocket> for Bound {
@@ -457,8 +457,8 @@ impl From<UdpSocket> for Bound {
 	}
 }
 
-impl From<moq_sock::shard::Socket> for Bound {
-	fn from(member: moq_sock::shard::Socket) -> Self {
+impl From<kuic_sock::shard::Socket> for Bound {
+	fn from(member: kuic_sock::shard::Socket) -> Self {
 		Self::Member(member)
 	}
 }
@@ -470,7 +470,7 @@ pub(crate) struct SockShared {
 	owner: Owner,
 	/// This socket's slot in a steered reuseport group, if it is in one.
 	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
-	shard: Option<moq_sock::shard::Shard>,
+	shard: Option<kuic_sock::shard::Shard>,
 	/// The worker's counters, held directly rather than reached through
 	/// `owner`, so counting a datagram is not a `Weak::upgrade`.
 	metrics: std::sync::Arc<Counters>,
@@ -681,11 +681,11 @@ impl Socket {
 		}
 		set_option(&io, libc::IPPROTO_IP, libc::IP_RECVTOS)?;
 		// Stamp each receive on the kernel's clock, for a QUIC peer that asks when its packets
-		// arrived. Best effort, as moq-sock's: without it, receives carry no stamp.
+		// arrived. Best effort, as kuic-sock's: without it, receives carry no stamp.
 		if let Err(err) = set_option(&io, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS) {
 			tracing::debug!(%err, "receive timestamps unavailable");
 		}
-		// Send at the interface MTU and never fragment, as moq-sock does, so a forged ICMP
+		// Send at the interface MTU and never fragment, as kuic-sock does, so a forged ICMP
 		// fragmentation-needed cannot shrink a path below a GSO train and turn its sends into
 		// EMSGSIZE or a worker-wide GSO fallback. The v4 option covers v4-mapped peers on a v6
 		// socket too. IPv6 also needs DONTFRAG, since its output path can still fragment under
@@ -814,7 +814,7 @@ impl Socket {
 
 	/// This socket's slot in a steered reuseport group, if it is in one.
 	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
-	pub(crate) fn shard(&self) -> Option<moq_sock::shard::Shard> {
+	pub(crate) fn shard(&self) -> Option<kuic_sock::shard::Shard> {
 		self.shared.shard
 	}
 
@@ -1668,7 +1668,7 @@ impl SendFailure {
 	fn of(code: i32) -> Self {
 		match code {
 			libc::ECANCELED => Self::Cancelled,
-			code if moq_sock::udp::is_unreachable_err(&io::Error::from_raw_os_error(code)) => Self::Unreachable,
+			code if kuic_sock::udp::is_unreachable_err(&io::Error::from_raw_os_error(code)) => Self::Unreachable,
 			// Not a socket, closed under us, or a buffer the kernel cannot read.
 			libc::EBADF | libc::ENOTSOCK | libc::EFAULT => Self::Socket,
 			_ => Self::Lost,

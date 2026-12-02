@@ -105,6 +105,12 @@ mod request_reply {
 
 	const ALPN: &str = "worker-turns";
 
+	/// The worker's own counts over each call, so a change that batches less shows beside its time.
+	static TURNS: swole::Counter = swole::Counter::new("worker_turns");
+	static PASSES: swole::Counter = swole::Counter::new("worker_passes");
+	static ENTERS: swole::Counter = swole::Counter::new("worker_enters");
+	static RX_DATAGRAMS: swole::Counter = swole::Counter::new("worker_rx_datagrams");
+
 	/// Connections against reply bytes.
 	#[derive(Clone, Copy)]
 	pub struct Case {
@@ -129,7 +135,6 @@ mod request_reply {
 
 	/// One stream per connection to a server that answers each 64-byte request with a reply.
 	pub struct Fixture {
-		case: Case,
 		streams: Streams,
 		reply: Vec<u8>,
 		completed: kio::Queue<(Streams, Vec<u8>)>,
@@ -141,7 +146,7 @@ mod request_reply {
 	}
 
 	pub fn fixture(case: Case) -> Fixture {
-		let _ = rind_rustls::default_provider().unwrap().install_default();
+		let _ = rind_rustls::default_provider().install_default();
 		let certs = super::support::certs().expect("certificates");
 		let tls = certs.server(&[ALPN]);
 		let mut worker = Worker::new(Config::default()).expect("io_uring worker");
@@ -187,7 +192,6 @@ mod request_reply {
 			})
 			.expect("worker");
 		Fixture {
-			case,
 			streams,
 			reply: vec![0; bytes],
 			completed: kio::Queue::bounded(1),
@@ -200,7 +204,7 @@ mod request_reply {
 	}
 
 	/// Runs `rounds` request/reply rounds as one task, timing the worker until it completes, and
-	/// prints the worker's counter deltas over them.
+	/// records the worker's counter deltas over them.
 	#[expect(
 		clippy::disallowed_methods,
 		clippy::disallowed_types,
@@ -232,14 +236,10 @@ mod request_reply {
 		let elapsed = start.elapsed();
 		let after = fixture.handle.metrics().snapshot();
 		assert!(fixture.reply.iter().all(|byte| *byte == 0x5a));
-		eprintln!(
-			"{} rounds={rounds} turns={} passes={} enters={} rx_datagrams={}",
-			fixture.case,
-			after.turns - before.turns,
-			after.passes - before.passes,
-			after.enters - before.enters,
-			after.rx_datagrams - before.rx_datagrams,
-		);
+		TURNS.add(after.turns - before.turns);
+		PASSES.add(after.passes - before.passes);
+		ENTERS.add(after.enters - before.enters);
+		RX_DATAGRAMS.add(after.rx_datagrams - before.rx_datagrams);
 		elapsed
 	}
 }

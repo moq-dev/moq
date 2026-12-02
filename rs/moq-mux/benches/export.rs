@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hang::catalog::{AAC, AudioConfig};
-use moq_mux::catalog::hang::Container;
+use moq_mux::catalog::hang::Wire;
 use moq_mux::container::{Frame, Kind};
 use moq_net::Timestamp;
 
@@ -30,7 +30,7 @@ impl Drop for Fixture {
 /// A broadcast of `tracks` audio tracks with `frames` queued frames each, finished unless `live`.
 async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, moq_mux::catalog::Consumer, Fixture) {
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
@@ -45,7 +45,7 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 			.unwrap();
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-		publishers.push(catalog.audio(track, Container::Legacy(Kind::Audio), config).unwrap());
+		publishers.push(catalog.audio(track, Wire::legacy(Kind::Audio), config).unwrap());
 	}
 	for track in &mut publishers {
 		for index in 0..frames {
@@ -333,7 +333,7 @@ async fn prepare_video(
 	pattern: &str,
 ) -> (moq_mux::Source, moq_mux::catalog::Consumer, Fixture) {
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
@@ -356,7 +356,7 @@ async fn prepare_video(
 	description.extend_from_slice(&[1, 0, 4, 0x68, 0xce, 0x3c, 0x80]);
 	config.description = Some(description.into());
 	config.container = hang::catalog::Container::Legacy;
-	let mut video = catalog.video(track, Container::Legacy(Kind::Video), config).unwrap();
+	let mut video = catalog.video(track, Wire::legacy(Kind::Video), config).unwrap();
 	for index in 0..count {
 		let pts = match pattern {
 			"pyramid" | "step-back" => {

@@ -194,8 +194,8 @@ fn aggregate(case: Case) -> Aggregate {
 	let live = case.live;
 	let (origin, agg, traffic, nodes, total) = runtime.block_on(async {
 		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
-		let agg = aggregate::Consumer::new(origin.consume(), aggregate::Config::new().with_grace(grace));
+		tokio::spawn(moq_net::clock::run(driver));
+		let agg = aggregate::Consumer::new(origin.consume(), aggregate::Config::new().with_grace(grace)).unwrap();
 		let mut traffic = agg.bucket(moq_net::Path::from_static("acme"));
 
 		// Every departed node publishes before any leaves, so one read covers them all

@@ -94,10 +94,8 @@ test("a second group is reported while the first is still open", async () => {
 	const encode = (record: Rec) => new TextEncoder().encode(JSON.stringify(record));
 
 	// Both groups stay open, the way a publisher writing to two at once leaves them.
-	const first = track.appendGroup(Time.Timestamp.fromMillis(1));
-	first.writeFrame({ payload: encode({ n: 0 }), timestamp: Time.Timestamp.fromMillis(1) });
-	const second = track.appendGroup(Time.Timestamp.fromMillis(2));
-	second.writeFrame({ payload: encode({ n: 1 }), timestamp: Time.Timestamp.fromMillis(2) });
+	const first = track.appendGroup({ payload: encode({ n: 0 }), timestamp: Time.Timestamp.fromMillis(1) });
+	const second = track.appendGroup({ payload: encode({ n: 1 }), timestamp: Time.Timestamp.fromMillis(2) });
 
 	// Read history, so the first group is delivered rather than skipped by the default live join
 	// once a newer group exists.
@@ -266,4 +264,50 @@ test("finishing returns a log that appends nothing", async () => {
 	// @ts-expect-error a finished log appends no record
 	expect(() => finished.append({ n: 1 }, key())).toThrow();
 	expect(await drain(track.subscribe())).toEqual([0]);
+});
+
+test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+
+	const failure = new Error("source failed");
+	producer.abort(failure);
+	producer.abort(new Error("ignored"));
+	producer.finish();
+	await expect(consumer.next()).rejects.toBe(failure);
+});
+
+test("closing a consumer ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	consumer.close();
+	expect(await next).toBeUndefined();
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
+});
+
+test("closing a consumer after the track fails still ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	track.abort(new Error("source failed"));
+	consumer.close();
+	expect(await next).toBeUndefined();
+});
+
+test("closing a consumer while a buffered record is in flight ends the read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.append({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+	const next = consumer.next();
+	// Lands after the record is decoded but before the read settles.
+	queueMicrotask(() => consumer.close());
+	expect(await next).toBeUndefined();
 });

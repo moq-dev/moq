@@ -2,13 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode } from "./error.ts";
 import { randomHop } from "./hop.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { NativeSession } from "./ietf/session.ts";
 import { Subscribe as IetfSubscribe } from "./ietf/subscribe.ts";
 import { ALPN, Version as Ietf } from "./ietf/version.ts";
-import { NO_MAX_DELAY } from "./internal.ts";
+import { hooks, NO_MAX_DELAY } from "./internal.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { decodeSubscribeResponse, Subscribe as LiteSubscribe } from "./lite/subscribe.ts";
 import { ALPN_05, ALPN_07_WIP, Version as Lite } from "./lite/version.ts";
@@ -41,7 +40,7 @@ for (const protocol of protocols) {
 			const maxAge = protocol.kind === "ietf" && mode === "expires" ? Duration.millis(budget) : null;
 			const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge }));
 			const write = (key: bigint) => {
-				const group = track.createGroup(key);
+				const group = hooks.createEmpty(track, key);
 				group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(Number(key)) });
 				group.finish();
 			};
@@ -126,9 +125,12 @@ for (const protocol of protocols) {
 				if (protocol.kind === "lite") {
 					for (;;) {
 						const response = await decodeSubscribeResponse(client.reader, protocol.version);
-						if (!("drop" in response) || response.drop.start !== 0n) continue;
-						const cause = mode === "expires" ? StreamCode.Old : StreamCode.TooFarBehind;
-						expect(response.drop.error).toBe(protocol.version === Lite.DRAFT_07 ? cause : 0);
+						const given = "drop" in response ? response.drop : "old" in response ? response.old : undefined;
+						if (given?.start !== 0n) continue;
+						// Lite-07 names an expiry under the reader's budget stale, and a group too far
+						// behind dropped; earlier versions drop either.
+						const stale = protocol.version === Lite.DRAFT_07 && mode === "expires";
+						expect(Object.keys(response)).toEqual([stale ? "old" : "drop"]);
 						break;
 					}
 				}
@@ -165,7 +167,7 @@ for (const protocol of protocols) {
 		// closes the stream of a group gone stale instead of resetting it.
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const write = (key: bigint, frames: number) => {
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			for (let frame = 0; frame < frames; frame++) {
 				group.writeFrame({
 					payload: new Uint8Array([frame]),

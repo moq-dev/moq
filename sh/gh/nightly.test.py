@@ -55,7 +55,7 @@ class FeaturesTest(unittest.TestCase):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
                         for feature, crates in {
-                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['moq-nvenc'],
+                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['kodecs-nvenc'],
                             'render': ['wgpu'], 'vpx': ['libvpx-native-sys'], 'capture': ['cpal'],
                         }.items():
                             if feature in features:
@@ -116,7 +116,7 @@ class FeaturesTest(unittest.TestCase):
         passed, expected = self.run_features(nested=True)
         self.assertEqual(passed.returncode, 0, passed.stderr)
         failures = []
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             failures.append(
                 next(call for call in expected if call[0] == "cargo" and call[1] != "tree" and package in call)
             )
@@ -124,7 +124,7 @@ class FeaturesTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(calls, expected)
         summary = "\n".join(line for line in failed.stderr.splitlines() if line.startswith("checks: failed: "))
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             self.assertIn(package, summary)
         self.assertIn("checks: just rs coroutines", failed.stdout)
 
@@ -326,9 +326,9 @@ class NightlyTest(unittest.TestCase):
         result, calls = self.run_group("rust-shared")
         self.assertEqual(result.returncode, 0, result.stderr)
         (shared,) = self.swole_cargo(calls)
-        for argument in ("http_idle", "chunk_interleaving", "worker_turns", "matching", "containers", "wire"):
+        for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
-        self.assertIn("moq-stats/bench,moq-quic/fuzz", shared)
+        self.assertIn("moq-stats/bench,kuic/fuzz", shared)
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-extra")
         manifests = [

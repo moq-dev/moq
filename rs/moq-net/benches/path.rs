@@ -257,7 +257,7 @@ mod origin {
 		/// Resolve a request on this origin's own broadcasts.
 		fn local(&mut self, pending: kio::Pending<origin::Requesting>) -> broadcast::Consumer {
 			self.driver
-				.poll(moq_net::time::Instant::now(), &kio::Waiter::noop())
+				.poll(moq_net::clock::Instant::now(), &kio::Waiter::noop())
 				.unwrap();
 			pending.now_or_never().expect("resolves").expect("local broadcast")
 		}

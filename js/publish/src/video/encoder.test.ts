@@ -7,6 +7,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast";
+import { serveCatalog } from "../catalog";
 import { Estimator, Order } from "../order";
 import { Slot } from "../publication";
 import { type Config, Encoder } from "./encoder";
@@ -220,7 +221,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 			track.close();
 		},
 	};
-	const broadcast = { video: () => rendition, order: new Order(), join: new Signal(undefined) };
+	const broadcast = { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } };
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: {
@@ -273,7 +274,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -338,7 +339,7 @@ test("a bandwidth estimate updates the bitrate without blanking the config or re
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -419,7 +420,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 		const encoder = new Encoder("video", {
 			enabled: true,
-			broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+			broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 			capture: capture as never,
 			bandwidth,
 		});
@@ -540,7 +541,7 @@ test("a codec without a constant bitrate is skipped, since a variable one has no
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
 	const track = new Moq.Track.Producer("catalog.json").accept({ timescale: Moq.Time.Timescale.MILLI });
 	const effect = new Effect();
-	broadcast.catalog.serve(track, effect);
+	serveCatalog(broadcast.catalog, track, effect);
 	try {
 		return (await new Json.Snapshot.Consumer<Catalog.Root>({ track }).latest())?.value;
 	} finally {
@@ -591,7 +592,7 @@ test("every published config fits a probe for its own codec", async () => {
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1017,7 +1018,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 	const order = new Order();
 	const encoder = new Encoder("video", {
 		enabled,
-		broadcast: { video: () => rendition, order, join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -1188,7 +1189,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1387,7 +1388,7 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 		const broadcast = new Signal<Broadcast | undefined>({
 			video: () => rendition,
 			order,
-			join: new Signal(undefined),
+			out: { join: new Signal(undefined) },
 		} as never);
 		const encoder = new Encoder("video", {
 			enabled,
@@ -1463,7 +1464,7 @@ async function recordKeyframes(
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: recording.capture as never,
 	});
 
@@ -1569,7 +1570,7 @@ test.each(["off", "all"] as const)(
 		let late: Moq.Track.Subscriber | undefined;
 		try {
 			await settle();
-			const net = broadcast.net.peek();
+			const net = broadcast.out.active.peek();
 			if (!net) throw new Error("expected network broadcast");
 			expect(encoder.out.active.peek()).toBe(!onDemand);
 
@@ -1633,7 +1634,7 @@ test("an on-demand rendition declares its join, and a media subscriber starts it
 	const subscribers: { close(): void }[] = [];
 	try {
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		expect(encoder.out.active.peek()).toBe(false);
 
@@ -1729,7 +1730,7 @@ test("an unwatched rendition reserves nothing and encodes at its configured bitr
 	let subscriber: Moq.Track.Subscriber | undefined;
 	try {
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		expect(encoder.out.active.peek()).toBe(true);
 		const configured = encoder.out.resolved.peek()?.bitrate;
@@ -1779,7 +1780,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 	let announced: Moq.Origin.Following | undefined;
 	try {
 		await encoder.out.catalog.changed();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
 		const epoch = announced?.active.peek()?.identity;
@@ -1793,7 +1794,9 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		await flush();
 		const siblingTrack = sibling.track.peek();
 		if (!siblingTrack) throw new Error("expected demanded sibling track");
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(0)).start).toBe(0n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(0) }).start,
+		).toBe(0n);
 		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).not.toBe(false);
 		const live = FakeVideoEncoder.instances.find((instance) => instance.state === "configured");
@@ -1806,10 +1809,12 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 		expect(announced?.active.peek()?.identity).toBe(epoch);
 		expect(siblingTrack.closed.peek()).toBeUndefined();
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(1)).start).toBe(1n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(1) }).start,
+		).toBe(1n);
 		const instances = FakeVideoEncoder.instances.length;
 		broadcast.audio("audio/new");
 		estimate.set(20_000_000);
@@ -1820,7 +1825,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect(FakeVideoEncoder.instances).toHaveLength(instances);
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 
 		// The same capture handed back, as Video.Capture does when its source is released and restored,
 		// is a gap rather than a change.
@@ -1850,9 +1855,11 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		await flush();
 		expect(encoder.out.active.peek()).toBe(true);
 		expect(recovered.closed.peek()).toBeUndefined();
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 		expect(announced?.active.peek()?.identity).toBe(epoch);
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(2)).start).toBe(2n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(2) }).start,
+		).toBe(2n);
 	} finally {
 		subscriber?.close();
 		siblingSubscriber?.close();
@@ -2000,7 +2007,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 	const send = async (millis: number) => {
@@ -2077,7 +2084,7 @@ test("the catalog bitrate and frame rate only rise", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -2128,7 +2135,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 			join: new Signal(undefined),
 			close: () => {},
 		});
-		return { video: rendition, order: new Order(), join: new Signal(undefined) };
+		return { video: rendition, order: new Order(), out: { join: new Signal(undefined) } };
 	};
 	const first = fake();
 	const broadcast = new Signal<unknown>(first);
@@ -2354,7 +2361,7 @@ test("ceiling growth updates the served track in place", async () => {
 		out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(undefined) },
 	};
 	const encoder = new Encoder("video", { broadcast, capture: capture as never, config: { frameRate: 60 } });
-	const net = broadcast.net.peek() ?? (await broadcast.net.changed());
+	const net = broadcast.out.active.peek() ?? (await broadcast.out.active.changed());
 	if (!net) throw new Error("expected a network broadcast");
 	const catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
 	const next = async (done: (config: Catalog.VideoConfig) => boolean) => {
@@ -2378,7 +2385,7 @@ test("ceiling growth updates the served track in place", async () => {
 		const grown = await next((config) => config.codedWidth === 1280);
 		expect(grown).toMatchObject({ codec: initial.codec, codedHeight: 720, framerate: 60 });
 		expect(grown.track).toBeUndefined();
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 	} finally {
 		catalog.close();
 		encoder.close();

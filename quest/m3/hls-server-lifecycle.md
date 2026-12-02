@@ -1,17 +1,14 @@
-# [M] Upgrade moq_hls::Server with metadata indexing, idle eviction, scoping hooks, cold-edge lookup, and transmux coalescing
+# [M] moq_hls::Server evicts idle broadcasts, takes per-request options, waits for a cold index, and coalesces segment fetches
 
 ## Goal
 
-`moq-hls` indexes unwatched timed, catalog-described live renditions over
-metadata-only subscriptions so zero media payload bytes cross the relay mesh
-for them until an HTTP client requests a segment (retaining payload probing
-only for scale-less/legacy tracks or inline-parameter-set video renditions
-that can resize without a catalog update); `moq_hls::Server` supports idle
-eviction and per-request embedder scoping/hooks so downstream gateways delegate
-to `Server` instead of duplicating broadcaster pools; cold edges wait or fetch
-on demand instead of returning spurious 404s before `WatchMedia` finishes
-indexing; and concurrent requests for the same segment share one fetch and
-transmux pass.
+`moq_hls::Server` supports idle eviction and per-request embedder scoping and
+hooks, so downstream gateways delegate to `Server` instead of duplicating
+broadcaster pools; cold edges wait or fetch on demand instead of returning
+spurious 404s before `WatchMedia` finishes indexing; and concurrent requests
+for the same segment share one fetch and transmux pass. An ended broadcast's
+tail lingers until its path goes idle, whether it ended cleanly or by
+disconnect.
 
 ## Plan
 
@@ -21,38 +18,39 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit):
   embedders delegate to `Server` (rejected: keeping a parallel custom pool in
   embedders and exposing `include`/`identity` checks on `Broadcaster`).
 - ✅ Fix cold-edge segment 404s (rejected: relying on player retries).
-- ✅ Switch `WatchMedia` to metadata-only subscriptions now that
-  `broadcast::Consumer::meta` ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) lands in `m2`.
+
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10151](https://github.com/moq-dev/moq/issues/10151)):
+
+- ✅ Metadata-only `WatchMedia` indexing, this quest's former part 1, moved to
+  [HLS metadata indexing](/quest/m3/hls-metadata-indexing.md), so this lands
+  without it (rejected: one PR held until the meta prerequisites land).
+- ✅ The lingering tail keeps the last renditions the catalog listed, so a
+  clean local end (track writers dropped before the route) lingers like a
+  disconnect (rejected: a clean end is final and serves nothing). The branch
+  still lets the catalog empty first, so its ended tail lists nothing and its
+  URLs answer `unknown rendition`; fix that here.
+- ✅ Land before the `0.22.0` cut, as m2 work: the branch breaks
+  `moq_hls`'s API (`Server::new(origin, server::Config)`,
+  `Server::respond(&route, Request)`), which cannot ship in a patch (rejected:
+  m3 for the next breaking release; keeping the old signatures as shims). It
+  stays at this m3 path while its branch claims it, so the
+  [cut](/quest/m3/release/cut.md) requires it directly; `quest mv` it to m2 if
+  the claim is released first. Put the migration note in the PR's Impact
+  section; the release cut writes it into `MIGRATE.md`.
+
+Resume from branch `quest/m3/hls-server-lifecycle` (closed draft
+[moq-dev/moq#10135](https://github.com/moq-dev/moq/pull/10135)), which
+implements the scope below. Kept from it: idle linger fixed at the playlist
+window plus 30 s (`IDLE_GRACE`); `named` on `server::Config`, so a refused
+minted identity is never subscribed to; refusals as short `no-store`
+plain-text reasons rather than a typed enum; the cold-index wait in the route,
+bounded by a public `server::READY_TIMEOUT`, leaving `Rendition::segment`
+immediate; and coalescing through `futures::future::Shared`.
 
 Scope in `rs/moq-hls`:
 
-1. **Metadata-only live indexing (`src/export/rendition.rs`):**
-   - Switch `WatchMedia` to a metadata-only subscription on timed lite-07
-     tracks whose catalog describes codec configuration, so opening
-     `master.m3u8` or watching one rung pulls zero media payload bytes for
-     other timed, catalog-described renditions across the relay mesh.
-   - Account explicitly for every payload-derived fact `WatchMedia` currently
-     decodes so nothing regresses:
-     - **Sample PTS & `Reach` (`rendition.rs:2552-2558, 2638-2640`):** on timed
-       tracks, use wire frame timestamps and `GROUP_END` (`group.end()`) for
-       group start/end and reach; keep a payload subscription on scale-less or
-       legacy (`lite-06` / `moq-transport`) tracks that carry no wire
-       timestamps.
-     - **Pauses and container stop markers (`rendition.rs:2472, 2552-2554, 2596-2597, 2646`):**
-       leave `moq-mux`'s publisher discontinuity contract untouched so legacy
-       (`lite-06` / `moq-transport`) and JS subscribers keep receiving
-       hang-04 pause markers on the shared track. In `WatchMedia`'s metadata
-       watcher, combine wire `GROUP_END` / `SUBSCRIBE_DROP(SKIP)` with marker
-       detection from what metadata already reports: recognize candidate
-       discontinuity or trailing stop markers by their tiny declared wire size
-       (at most the container's empty-frame encoding) and probe only those tiny
-       candidate frames when ambiguous, pulling no real media frames.
-     - **Resized video hand-over:** limit keyframe payload probing strictly to
-       video renditions with inline parameter sets (no catalog `description`)
-       that can resize without a catalog update, so catalog-described video
-       renditions never pull keyframes across the mesh while unwatched and
-       inline-parameter-set resizes still bind to the right init segment.
-2. **Idle eviction and embedder hooks on `moq_hls::Server` (`src/server/`):**
+1. **Idle eviction and embedder hooks on `moq_hls::Server` (`src/server/`):**
    - Add configurable idle eviction to `Server`'s broadcaster pool so
      long-lived streams tear down subscriptions when no HTTP requests arrive.
    - Expose per-request scoping/hooks on `Server` (tenant/origin scoping,
@@ -60,18 +58,32 @@ Scope in `rs/moq-hls`:
      auth/error mapping, packaging/query stamping) so embedders get `include`
      routing and hashed `Identity` validation on `Media`, `Init`, and `Segment`
      requests without reimplementing pooling.
-3. **Cold-edge segment lookup (`src/export/rendition.rs`, `src/server/routes.rs`):**
+2. **Cold-edge segment lookup (`src/export/rendition.rs`, `src/server/routes.rs`):**
    - When `rendition.segment(&id)` misses on a newly opened broadcaster (where
      `broadcaster.ready()` fired as soon as another rendition, typically audio,
      listed one segment), wait boundedly for that rendition's `WatchMedia` to
      index the requested segment (or fetch on demand by grid time via bounded
      `SUBSCRIBE`) instead of returning an immediate synchronous 404.
-4. **Segment transmux coalescing (`src/export/rendition.rs`):**
-   - Coalesce concurrent `Rendition::segment()` requests for the same
-     `(rendition, tag, segment)` so N concurrent viewers or cache PoPs trigger
-     one group fetch and one fMP4 transmux pass.
+3. **Segment transmux coalescing (`src/export/rendition.rs`):**
+   - Coalesce concurrent `Rendition::segment()` requests for the same segment
+     so N concurrent viewers or cache PoPs trigger one group fetch and one
+     fMP4 transmux pass. Key the shared work by the resolved owner row and the
+     publisher run (`Id.generation`), not `(rendition, tag, segment)`: a
+     restart reuses tags and segment numbers on the same `Rendition`, so a
+     new-run request could join an old-run fetch. Each waiter still runs its
+     own `authorize()` and generation check on the shared result.
 
-Public API: additive `moq_hls::Server` eviction/hook configuration and
-request-routing entry points. Wire: none beyond
-metadata subscriptions and
-the Identity rename ([moq-dev/moq#9720](https://github.com/moq-dev/moq/pull/9720)).
+Public API: the branch breaks `Server::new(origin, server::Config)` and
+`Server::respond(&route, Request)`, with a migration in
+[moq-dev/moq#10135](https://github.com/moq-dev/moq/pull/10135)'s Impact, and
+adds `server::READY_TIMEOUT`. Breaking, so it lands before the `0.22.0` cut,
+which requires it. Wire: none beyond the Identity rename
+([moq-dev/moq#9720](https://github.com/moq-dev/moq/pull/9720)).
+
+## Closes
+
+- [#10151](https://github.com/moq-dev/moq/issues/10151) - Server evicts idle broadcasts, takes per-request options, coalesces segment fetches, and waits for a cold index
+
+## Related
+
+- [HLS metadata indexing](/quest/m3/hls-metadata-indexing.md) - the metadata-only indexing split from this quest

@@ -79,7 +79,7 @@ such as `relay_auth_refresh`, is not attributable this way.
   re-measurement is tracked in [perf-recheck](/quest/m3/release/perf-recheck.md).
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
-  copies; moq-quic loss recovery and real congestion controllers; HTTP
+  copies; kuic loss recovery and real congestion controllers; HTTP
   announcement snapshots; MPEG-TS, MKV, FLV, H.265, and AV1 import with real
   media; JS watch audio ring and publish `Fanout`.
 - From the 2026-11-17 pre-cut correctness audit, from source, each needing a
@@ -123,8 +123,6 @@ such as `relay_auth_refresh`, is not attributable this way.
     Chromium's native `WebSocketStream` (`session.ts:936` already normalizes
     `ArrayBuffer`) and `Array.shift()` in `Scheduler.#datagrams` instead of
     `Queue`.
-  - `js/signals/src/react.ts:15-34`: `useValue` triggers a redundant synchronous
-    re-render on mount for `Derived` signals returning fresh objects.
 
 ## Required
 

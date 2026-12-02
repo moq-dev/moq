@@ -6,6 +6,7 @@
 //! the oldest group instead.
 
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::{Timestamp, Version, cache, origin, track};
@@ -26,8 +27,7 @@ fn origin(hop: u64) -> origin::Producer {
 /// Append the 500 ms group starting at `start`, presenting there.
 fn append(source: &track::Producer, start: u64) {
 	let start = Timestamp::from_millis(start).unwrap();
-	let mut group = source.append_group(start).unwrap();
-	group.write_frame(start, &b"x"[..]).unwrap();
+	let group = source.append_group(Frame::new(start, &b"x"[..])).unwrap();
 	group.finish().unwrap();
 }
 

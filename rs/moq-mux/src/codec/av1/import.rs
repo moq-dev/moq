@@ -27,7 +27,7 @@ use crate::container::Frame;
 /// frames a [`Split`](super::Split) produced via [`decode`](Self::decode). The
 /// catalog rendition fills in lazily once the config is known.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_seq: Option<Bytes>,
 	/// A sequence header only a [`dropped`](Self::dropped) keyframe carried, which the next
@@ -48,7 +48,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self {
@@ -202,7 +202,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
 		self.track.finish()
 	}
 
@@ -228,12 +228,6 @@ impl Import {
 	/// disables it, so viewers select another rendition rather than wait for frames.
 	pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
 		self.catalog.set_enabled(&mut self.track, enabled)
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
-		Ok(())
 	}
 
 	/// Write split frames to the track, resolving the config from the first

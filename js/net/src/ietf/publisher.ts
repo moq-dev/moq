@@ -18,7 +18,6 @@ import {
 	SessionError,
 	StreamCode,
 	StreamError,
-	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
@@ -517,8 +516,11 @@ export class Publisher {
 		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
 		// A transport without datagrams never asks: the lookup would open an upstream
 		// subscription nothing here can carry.
+		// Set once the stream track answers a source that keeps the kinds apart: this draft keys
+		// a datagram and a group the same way, so the stream track alone answers its name.
+		let suppressed = false;
 		const datagramOf = () => {
-			if (DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+			if (suppressed || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
 			const local = wireOf(broadcast).localDatagrams;
 			const consumer = local
 				? broadcast.datagrams(msg.trackName)
@@ -535,8 +537,10 @@ export class Publisher {
 			// application handlers can answer either kind independently.
 			const streamInfo = track.info().then((info) => ({ kind: "stream" as const, info }));
 			const consumer = datagrams;
+			// A name its source already publishes as a stream track is answered by that track alone,
+			// so the datagram metadata never races it.
 			const selected = await untilAborted(
-				consumer && wireOf(broadcast).localDatagrams
+				consumer && wireOf(broadcast).localDatagrams && !wireOf(broadcast).publishesTrack(msg.trackName)
 					? Promise.any([
 							streamInfo,
 							consumer.info().then((info) => ({ kind: "datagram" as const, info })),
@@ -544,6 +548,11 @@ export class Publisher {
 					: streamInfo,
 				left.signal,
 			);
+			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
+				suppressed = true;
+				datagrams?.close();
+				datagrams = undefined;
+			}
 			if (selected.kind === "datagram") {
 				track.close();
 				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
@@ -589,6 +598,8 @@ export class Publisher {
 				const answer = await this.#pausedSubscribe(msg, request, streams);
 				if (!answer) return;
 				track = subscribe(broadcast);
+				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
+				suppressed = false;
 				datagrams = datagramOf();
 				let resumed: Info;
 				try {
@@ -1208,8 +1219,9 @@ export class Publisher {
 		const left = hooks.datagramClosed(datagrams);
 		try {
 			for (;;) {
-				const datagram = await datagrams.recv();
-				if (!datagram) return;
+				const next = await hooks.recvDatagramWire(datagrams);
+				if (!next) return;
+				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {
 					body = await encodeDatagram(
@@ -1217,6 +1229,7 @@ export class Publisher {
 						{
 							trackAlias: options.alias,
 							publisherPriority: toWire(publisher),
+							wire,
 						},
 						version,
 					);
@@ -2717,8 +2730,6 @@ class TimedIds {
 	readonly #start: bigint;
 	readonly #timescale: Timescale;
 	#prior?: bigint;
-	// The previous frame's timestamp, in the timescale.
-	#priorDts?: bigint;
 	// The frame `next` reads, which follows the last.
 	#index = 0;
 
@@ -2734,9 +2745,7 @@ class TimedIds {
 
 	/**
 	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
-	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
-	 * one throws {@link TimestampMismatch}, as on lite-07: the draft forbids it, and a lite-05/06 copy
-	 * can still hold one.
+	 * holds the frames before it cannot prove its ID, so the read fails.
 	 */
 	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
 		if (read.index !== this.#index)
@@ -2744,11 +2753,9 @@ class TimedIds {
 				message: "the group's head is gone, so its Object IDs are unknown",
 			});
 		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
-		if (this.#priorDts !== undefined && dts < this.#priorDts) throw new TimestampMismatch();
 		this.#index++;
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
-		this.#priorDts = dts;
 		return { id, tie: tie > 0n ? tie : undefined };
 	}
 }

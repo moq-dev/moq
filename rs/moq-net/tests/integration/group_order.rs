@@ -10,6 +10,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -91,11 +92,9 @@ fn write_backlog(track: &moq_net::track::Producer) -> Vec<moq_net::group::Produc
 	BACKLOG
 		.iter()
 		.map(|&key| {
-			let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-			group
-				.write_frame(Timestamp::from_millis(key * 10).unwrap(), &b"frame"[..])
-				.unwrap();
-			group
+			track
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
+				.unwrap()
 		})
 		.collect()
 }
@@ -157,13 +156,7 @@ async fn round(version: &str, relay: bool, order: Order) -> Vec<u64> {
 #[kio::test]
 async fn a_backlog_is_served_in_the_subscription_order() {
 	let mut failures = Vec::new();
-	for version in [
-		"moq-lite-05",
-		"moq-lite-06",
-		"moq-lite-07-wip",
-		"moq-transport-18",
-		"moq-transport-22",
-	] {
+	for version in ["moq-lite-07-wip", "moq-transport-18", "moq-transport-22"] {
 		for relay in [false, true] {
 			for order in [Order::Ascending, Order::Descending] {
 				let got = round(version, relay, order).await;

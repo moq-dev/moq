@@ -70,7 +70,9 @@ H.264/H.265 access units can span PES, and one PES can hold several. Each
 access unit needs a PTS, or a declared proportional POC clock: AVC needs
 `fixed_frame_rate_flag` and `temporal_poc_flag` in the TS timing descriptor
 plus fixed-rate SPS VUI, and HEVC needs VUI's
-`vui_poc_proportional_to_timing_flag`. Missing timing ends the import rather
+`vui_poc_proportional_to_timing_flag`. An AVC stream using slice groups (FMO,
+Baseline and Extended profiles only) gets no POC clock, so each of its access
+units needs a PTS. Missing timing ends the import rather
 than repeat a timestamp. Sections and whole PES take their place from the
 media clock, or from the first PCR when the PMT declares only data; one before
 the first PCR is dropped. Audio-only and data-only programs work too; a
@@ -134,7 +136,10 @@ padded multiplex sends audio up to half of `--delay` ahead, spreading it across
 slots, and a source that sends its audio only at its decode time adds that much
 latency. A frame that cannot arrive in time at the rate fails the export, as
 does video whose HRD declares a longer buffer delay than `--delay`; the error
-names the delay it needs.
+names the delay it needs. So does a rate the import measures only after the
+export started, when `--delay` is shorter than the source sends its audio
+ahead (FFmpeg's default packs about 186 ms a PES), leaving audio no room to go
+out further ahead for it.
 
 ## Passthrough mode
 

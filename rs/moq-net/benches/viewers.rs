@@ -12,6 +12,7 @@ use std::fmt;
 
 use futures::FutureExt;
 use moq_net::Timestamp;
+use moq_net::frame::Frame;
 
 /// A millisecond track: the frames written here carry timestamps.
 fn timed() -> moq_net::track::Info {
@@ -58,8 +59,9 @@ impl Room {
 					.route(format!("room/{i}"), moq_net::origin::RouteOptions::default())
 					.unwrap();
 				let track = broadcast.broadcast().create_track("video", timed()).unwrap();
-				let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-				group.write_frame(Timestamp::ZERO, b"frame".as_ref()).unwrap();
+				let group = track
+					.append_group(Frame::new(Timestamp::ZERO, b"frame".as_ref()))
+					.unwrap();
 				group.finish().unwrap();
 				(broadcast, track)
 			})
@@ -74,7 +76,7 @@ impl Room {
 
 	fn poll(&mut self) {
 		self.driver
-			.poll(moq_net::time::Instant::now(), &kio::Waiter::noop())
+			.poll(moq_net::clock::Instant::now(), &kio::Waiter::noop())
 			.unwrap();
 	}
 

@@ -34,11 +34,28 @@ case "$command" in
         ;;
 esac
 
+# mbx can compile a rebuilt crate incrementally even with CARGO_INCREMENTAL=0.
+# Use plain, non-incremental Cargo for both sides of a comparison and on CI,
+# where the Rust cache action installs the shim.
+export MBX_DISABLE=1
+export CARGO_INCREMENTAL=0
+
+# Cargo's home differs by host, and its registry paths land in the binaries' panic locations,
+# which shifts their data and so the instructions they count. Remapped, the same code builds the
+# same binary on every host. Cargo ignores RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is set.
+# Exported RUSTFLAGS also replaces any rustflags a Cargo config sets, so a count builds what CI's does.
+if [[ -n ${CARGO_ENCODED_RUSTFLAGS+set} ]]; then
+    echo "instructions.sh: set RUSTFLAGS instead of CARGO_ENCODED_RUSTFLAGS" >&2
+    exit 1
+fi
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${cargo_home%/}=/cargo"
+
 # Only single-threaded targets without I/O, since a count holds what other threads ran beside a
 # call, which swole counts five times over, and none of a syscall's kernel work. Some still read
 # the wall clock, so their counts move with the host's load
-# (quest/m0/repeatable-instruction-counts.md). Nightly still times them all. A self-timed
-# benchmark's count covers its whole call, such as moq-quic's client side beside the server
+# (quest/m3/repeatable-instruction-counts.md). Nightly still times them all. A self-timed
+# benchmark's count covers its whole call, such as kuic's client side beside the server
 # work its timing keeps.
 targets=(
     "kio tasks" "kio waiter"
@@ -50,14 +67,11 @@ targets=(
     "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
     "moq-net announce" "moq-net auth" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
-    "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
-    "moq-pattern matching"
-    "moq-quic endpoint" "moq-quic receive" "moq-quic receive_bursts" "moq-quic sent_packets"
-    "moq-quic streams" "moq-quic wire"
-    "moq-rtmp chunk_interleaving"
+    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
+    "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
 # The features a package's targets need.
-declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["moq-quic"]=fuzz)
+declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
 
 # The targets the `--benchmarks` file names, when given.
 named=()
@@ -88,7 +102,9 @@ if ((${#benches[@]} == 0)); then
     exit 1
 fi
 
-cargo=(--locked)
+# Cargo can treat artifacts left by the shim as fresh after MBX_DISABLE.
+# Keep plain builds separate from prior instruction runs and ordinary benches.
+cargo=(--locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions")
 features_list=()
 for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")

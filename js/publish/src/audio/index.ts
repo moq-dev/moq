@@ -1,7 +1,14 @@
 import type * as Catalog from "@moq/hang/catalog";
 import type { Rendition as BaseRendition } from "../rendition";
 
-export * from "./capture";
+export {
+	type AudioFrame,
+	Capture,
+	type CaptureInput,
+	type CaptureOutput,
+	type CaptureProps,
+	type Format,
+} from "./capture";
 export {
 	type Aac,
 	type AacConfig,

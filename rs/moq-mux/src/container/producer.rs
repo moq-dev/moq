@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::{Container, Frame, Kind};
+use super::{Container, Frame, Kind, Writer};
 
 fn add_micros(timestamp: moq_net::Timestamp, extra: moq_net::Timestamp) -> Option<moq_net::Timestamp> {
 	let micros = timestamp.as_micros().ok()?.saturating_add(extra.as_micros().ok()?);
@@ -53,10 +53,31 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 	Ok(())
 }
 
+/// A buffered group a keyframe closed, finished once the group after it is created: at `end`, or
+/// at that group's start when its first batch starts below `end`, as a CMAF fragment carrying an
+/// open GOP's leading pictures does. Until then [`Producer::ended`] doesn't count it.
+struct Closing {
+	group: moq_net::group::Producer,
+	/// Where the group ends, in the track's timescale.
+	end: moq_net::Timestamp,
+}
+
+/// A group a keyframe opened, which the track creates with the container's first frame.
+struct Open {
+	/// The group on the track, `None` until its first frame is written.
+	created: Option<moq_net::group::Producer>,
+	/// The group's key, which a later keyframe has to pass to open another, even while the group
+	/// is still buffered and the track doesn't hold it yet.
+	key: u64,
+	/// The group the keyframe opening this one closed, while buffering keeps this one from the
+	/// track and so its start unknown.
+	previous: Option<Closing>,
+}
+
 /// A producer for media tracks that manages group boundaries.
 ///
 /// Generic over `C: Container` to support different container encodings
-/// (Legacy, CMAF, LOC). Use [`catalog::hang::Container`](crate::catalog::hang::Container)
+/// (Legacy, CMAF, LOC). Use [`catalog::hang::Wire`](crate::catalog::hang::Wire)
 /// to dispatch on the catalog at runtime.
 ///
 /// ## Group Management
@@ -67,7 +88,7 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 ///
 /// A stream where every frame is independently decodable (e.g. audio) still drives grouping through
 /// this bit: mark only the *first* frame of each group a keyframe and the rest non-keyframes, so the
-/// caller's [`cut`](Self::cut) / [`seek`](Self::seek) boundaries define the groups instead of every
+/// caller's [`cut`](Self::cut) boundaries define the groups instead of every
 /// frame opening its own (one QUIC stream per frame). [`needs_keyframe`](Self::needs_keyframe)
 /// reports whether the next frame has to be one.
 ///
@@ -93,14 +114,10 @@ pub struct Producer<C: Container, R = ()> {
 	rendition: Option<Box<dyn Rendition<R>>>,
 	inner: moq_net::track::Producer,
 	container: C,
-	group: Option<moq_net::group::Producer>,
+	group: Option<Open>,
 	buffer: Vec<Frame>,
 
 	buffer_duration: std::time::Duration,
-
-	/// Start to key the next group opened by [`Self::write`] with, instead of its keyframe's
-	/// timestamp. Set by [`Self::seek`] and consumed on the next group creation.
-	pending_start: Option<u64>,
 
 	/// This track's place in the broadcast's join interval, for a video or audio track a catalog
 	/// minted: it reports the longest group measured.
@@ -222,15 +239,15 @@ impl Streamed {
 		}
 	}
 
-	/// Abort the frame and its group with `err`.
-	pub fn abort(self, err: moq_net::Error) {
+	/// Give up the frame and its group; see [`moq_net::group::Producer::abort`].
+	pub fn abort(self) {
 		if let Payload::Written(writer) = self.payload {
-			let _ = writer.abort(err);
+			writer.abort();
 		}
 	}
 }
 
-impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
+impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	/// Open a `frame` of `size` payload bytes, written through the returned [`Streamed`] as they
 	/// arrive, for a source that learns a frame's size before its bytes. The frame's own payload
 	/// is ignored.
@@ -275,7 +292,9 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
 		// [`hang::container::Frame::write_to`] stamps it. A decode-order container's transport
 		// is its timing, so a frame below the group's latest is refused, before the group is
 		// taken so the frames already written still finish.
-		let latest = self.group.as_ref().and_then(|group| group.latest());
+		let latest = (self.group.as_ref())
+			.and_then(|open| open.created.as_ref())
+			.and_then(|group| group.latest());
 		let transport = match latest {
 			Some(latest) if timestamp < latest => match self.container.decode_order() {
 				true => return Err(moq_net::Error::TimestampMismatch.into()),
@@ -285,12 +304,17 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
 		};
 		let prefix = (self.container.prefix(frame.timestamp)?)
 			.ok_or_else(|| crate::Error::UnsupportedContainer("a streamed frame".into()))?;
-		let group = self.group.take().expect("prepare opens a group");
+		let open = self.group.take().expect("prepare opens a group");
 		let total = prefix.len().checked_add(size).ok_or(moq_net::Error::FrameTooLarge)?;
-		let mut writer = group.create_frame(moq_net::frame::Info {
+		let info = moq_net::frame::Info {
 			timestamp: transport,
 			size: total as u64,
-		})?;
+		};
+		// The group's first frame creates it on the track.
+		let mut writer = match open.created {
+			Some(group) => group.create_frame(info)?,
+			None => self.inner.append_frame(info)?,
+		};
 		writer.write(prefix)?;
 		Ok(Streamed {
 			payload: Payload::Written(writer),
@@ -312,7 +336,11 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
 			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
 		};
 		let group = writer.finish()?;
-		self.group = Some(group);
+		self.group = Some(Open {
+			key: group.start,
+			created: Some(group),
+			previous: None,
+		});
 		// Only once the frame is in, so a refused one leaves the group's order as it was.
 		self.present(frame.presentation, frame.source);
 		self.written(
@@ -327,7 +355,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
 	}
 }
 
-trait Rendition<R>: Send {
+trait Rendition<R>: Send + Sync {
 	fn name(&self) -> &str;
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp>;
 	fn set(&mut self, config: R) -> crate::Result<()>;
@@ -337,10 +365,10 @@ trait Rendition<R>: Send {
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn fresh(
 		&self,
-		container: crate::catalog::hang::Container,
+		container: crate::catalog::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Container, R>>;
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
 }
 
 impl<E, R> Rendition<R> for crate::catalog::tracks::Rendition<E, R>
@@ -354,10 +382,10 @@ where
 
 	fn fresh(
 		&self,
-		container: crate::catalog::hang::Container,
+		container: crate::catalog::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Container, R>> {
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
 		self.fresh(container, info, interval)
 	}
 
@@ -399,7 +427,6 @@ impl<C: Container> Producer<C> {
 			group: None,
 			buffer: Vec::new(),
 			buffer_duration: std::time::Duration::ZERO,
-			pending_start: None,
 			member: None,
 			end: None,
 			live_edge: None,
@@ -446,7 +473,6 @@ where
 			group: None,
 			buffer: Vec::new(),
 			buffer_duration: std::time::Duration::ZERO,
-			pending_start: None,
 			member: None,
 			end: None,
 			live_edge: None,
@@ -540,7 +566,7 @@ where
 	}
 }
 
-impl Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig> {
+impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
 	pub(crate) fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
@@ -552,12 +578,10 @@ impl Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig> {
 		if previous.same_identity(&config) {
 			return self.set(config);
 		}
-		let container = crate::catalog::hang::Container::try_from(&config)?;
+		let container = crate::catalog::hang::Wire::try_from(&config)?;
 		let interval = self.member.as_ref().and_then(|member| member.interval());
 		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
 		next.buffer_duration = self.buffer_duration;
-		// A seek keys the next group, which the successor opens.
-		next.pending_start = self.pending_start;
 		next.set(config)?;
 		self.end_with(None)?;
 		*self = next;
@@ -625,7 +649,7 @@ where
 	///
 	/// A [decode-order](super::Container::decode_order) container measures it from each frame's
 	/// [`decode`](Frame::decode) time; for the others, a caller that demuxed one supplies it.
-	pub fn reorder(&mut self, delay: moq_net::Timestamp) {
+	pub fn reorder(&mut self, delay: std::time::Duration) {
 		self.estimator.reorder(delay);
 	}
 
@@ -646,11 +670,11 @@ where
 	}
 
 	/// Whether the next [`write`](Self::write) has to be a keyframe, i.e. no group is currently open
-	/// (at the start, or after a [`cut`](Self::cut) / [`seek`](Self::seek)).
+	/// (at the start, or after a [`cut`](Self::cut)).
 	///
 	/// A stream where every frame is independently decodable (audio) uses this to mark only the first
 	/// frame of each group a keyframe: `write(Frame { keyframe: producer.needs_keyframe(), .. })`, so
-	/// grouping follows the caller's `cut`/`seek` boundaries rather than opening a group per frame.
+	/// grouping follows the caller's `cut` boundaries rather than opening a group per frame.
 	pub fn needs_keyframe(&self) -> bool {
 		self.group.is_none()
 	}
@@ -658,12 +682,6 @@ where
 	/// Whether the container reads [`Frame::decode`]; the others drop it.
 	pub(crate) fn decode_order(&self) -> bool {
 		self.container.decode_order()
-	}
-
-	/// One past the track's largest group start, even an empty group's: the lowest start a group
-	/// after what the track holds can take.
-	pub(crate) fn next_start(&self) -> u64 {
-		self.inner.largest().map_or(0, |largest| largest.group + 1)
 	}
 
 	/// Buffer up to `duration` of frames into each container frame.
@@ -674,7 +692,9 @@ where
 	///
 	/// This is the publisher-side counterpart to the consumer's max delay, and the one
 	/// knob here that genuinely *adds* delay. A batch's oldest frame reaches the transport
-	/// as late as the batch's span, so the catalog advertises that span as `jitter`.
+	/// as late as the batch's span, so the catalog advertises that span as `jitter`. A group a
+	/// keyframe closes ends only once the next group's first batch flushes or the producer ends,
+	/// since a CMAF fragment may start that group below the keyframe.
 	pub fn with_buffer(mut self, duration: std::time::Duration) -> Self {
 		self.buffer_duration = duration;
 		self
@@ -810,10 +830,19 @@ where
 
 		// Buffer or write the frame.
 		if self.buffer_duration.is_zero() {
-			let group = self.group.as_mut().unwrap();
+			let open = self.group.as_mut().unwrap();
 			let (duration, bytes) = (frame.duration, frame.payload.len());
 			let keyframe = frame.keyframe;
-			self.container.write(group, &[frame])?;
+			if let Err(err) = self
+				.container
+				.write(&mut Writer::new(&self.inner, &mut open.created), &[frame])
+			{
+				// A refused first frame leaves no group, so the next write has to open one.
+				if open.created.is_none() {
+					self.group = None;
+				}
+				return Err(err.into());
+			}
 			// Only once the frame is in, so a refused one leaves the group's order as it was.
 			self.present(presentation, source);
 			// Only what the container accepted is measured. A rejected frame (too large for the
@@ -865,14 +894,6 @@ where
 		{
 			return Err(super::TimestampRewind { timestamp, floor }.into());
 		}
-		// A seek's start is checked on the track the keyframe lands on, before anything can drop
-		// it, so a seek below the latest group's start refuses this keyframe rather than a later
-		// one. A seek has no group open, so cutting it changes nothing this depends on.
-		let sought = match (keyframe, self.pending_start) {
-			(true, Some(start)) => Some((start, self.sought(start)?)),
-			_ => None,
-		};
-
 		// Every frame of a group presents after every frame of the groups before it, so a keyframe
 		// that doesn't start after the newest frame written continues the open group: a splice whose
 		// keyframe dips below the old content's last frames, as a TS content join does, publishes
@@ -906,40 +927,26 @@ where
 		// is stamped at the first start past both. One below the latest group's start is refused,
 		// before anything changes.
 		let mut timestamp = timestamp;
-		// A start moved past a span takes a keyframe below it along, as a keyframe the track's
-		// spans hold is moved, so it never presents below its own group's start.
-		if let Some((start, sought)) = sought
-			&& sought != start
-			&& let Some(scale) = self.inner.info().timescale
-			&& crate::start::key(&self.inner, timestamp)? < sought
-		{
-			timestamp = moq_net::Timestamp::new(sought, scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
-		}
-		let sought = sought.map(|(_, sought)| sought);
-		let start = match (keyframe && self.pending_start.is_none(), &self.group) {
-			(false, _) => None,
-			(true, Some(_)) => match crate::start::opens(&self.inner, timestamp)? {
-				Some(start) => Some(start),
-				None => return Ok(self.continue_keyframe(timestamp)),
-			},
-			(true, None) => {
-				let (start, at) = crate::start::resume(&self.inner, timestamp, self.ended)?;
-				if at != timestamp {
-					tracing::debug!(?timestamp, ?at, "a keyframe starts past the group before it");
-				}
-				timestamp = at;
-				Some(start)
-			}
-		};
-
-		// A keyframe cuts the previous group, its timestamp the boundary where that group's content
-		// ends.
 		if keyframe {
-			self.cut(Some(timestamp))?;
+			match self.group {
+				Some(Open { key: open, .. })
+					if crate::start::opens(&self.inner, timestamp)?.is_none_or(|key| key <= open) =>
+				{
+					return Ok(self.continue_keyframe(timestamp));
+				}
+				Some(_) => {}
+				None => {
+					let (_, at) = crate::start::resume(&self.inner, timestamp, self.ended)?;
+					if at != timestamp {
+						tracing::debug!(?timestamp, ?at, "a keyframe starts past the group before it");
+					}
+					timestamp = at;
+				}
+			}
 		}
 
 		// Start a new group if needed; the first frame of a group must be a keyframe.
-		if self.group.is_none() {
+		if keyframe || self.group.is_none() {
 			if !keyframe {
 				if self.skipping {
 					return Ok(self.drop_frame(timestamp));
@@ -948,19 +955,10 @@ where
 				// mid-stream join) decides whether to skip until the first keyframe.
 				return Err(super::MissingKeyframe.into());
 			}
-			let group = match (self.pending_start.take().and(sought), start) {
-				(Some(start), _) => self.inner.create_group(moq_net::group::Info { start })?,
-				(None, Some(start)) => {
-					// A track's first group says nothing came before it, so a reader can tell it
-					// is the first: a decoder starting there needs no warmup.
-					if self.inner.largest().is_none() {
-						self.inner.skip_groups(0..start);
-					}
-					self.inner.append_group(timestamp)?
-				}
-				(None, None) => unreachable!("a keyframe without a pending start has one"),
-			};
-
+			let key = crate::start::key(&self.inner, timestamp)?;
+			// The keyframe cuts the previous group, its timestamp the boundary where that group's
+			// content ends.
+			let previous = self.close_at(Some(timestamp), true)?;
 			self.floor = self.start;
 			self.ceiling = self.newest;
 			self.skipping = false;
@@ -968,7 +966,12 @@ where
 			self.start = Some(source);
 			self.moved = (timestamp != source).then_some((source, timestamp));
 			self.source_end = None;
-			self.group = Some(group);
+			// Created on the track, keyed by its first frame, once the container writes that.
+			self.group = Some(Open {
+				created: None,
+				key,
+				previous,
+			});
 			self.keyframe = Some(timestamp);
 			self.tainted = false;
 		} else if self.ceiling.is_some_and(|ceiling| !timestamp_lt(ceiling, timestamp)) {
@@ -996,6 +999,7 @@ where
 		self.reordered |= self.presented.is_some_and(|previous| presentation < previous);
 		self.presented = Some(presentation);
 		if let Ok(delay) = presentation.checked_sub(decode)
+			&& let Ok(delay) = std::time::Duration::try_from(delay)
 			&& !delay.is_zero()
 		{
 			self.estimator.reorder(delay);
@@ -1067,18 +1071,24 @@ where
 	/// the source timestamp of a keyframe [`write`](Self::write) moved past an earlier group's end
 	/// is the source's: the group ends at the moved keyframe instead.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		self.close_at(end, false).map(|_| ())
+	}
+
+	/// [`cut`](Self::cut) at `end`, where a keyframe opens the `next` group straight after, which
+	/// takes the closed group while buffering keeps its own start unknown (see [`Open::previous`]).
+	fn close_at(&mut self, end: Option<moq_net::Timestamp>, next: bool) -> crate::Result<Option<Closing>> {
 		let bound = self.bound(end)?;
 		let marker_at = bound.or_else(|| self.estimated_end());
 		// Without a bound, the group's media still lasts past its last frame's timestamp. A data item
 		// has no cadence to last for, so its estimate stays out of the bitrate.
 		let measured = end.or(marker_at.filter(|_| self.container.kind() != Kind::Data));
-		self.close(measured, bound, marker_at, None)
+		self.close(measured, bound, marker_at, None, next)
 	}
 
 	/// Close the current group without declaring where it ends, for a source that can't tell where
 	/// its last frame stops. The next write must be a keyframe.
 	pub(crate) fn cut_unended(&mut self) -> crate::Result<()> {
-		self.close(None, None, None, None)
+		self.close(None, None, None, None, false).map(|_| ())
 	}
 
 	/// Where a group cut at `end` ends: there, or at its moved keyframe when only that frame
@@ -1106,14 +1116,16 @@ where
 	/// The group ends whole at `whole`, else at a bound the caller knows, such as the next
 	/// keyframe, else where a media track's duration marker goes, so a reader can tell the group
 	/// starting there continues it. The catalog's estimate measures to `measured`, the source's
-	/// end, which a moved keyframe can put below `bound`.
+	/// end, which a moved keyframe can put below `bound`. Returns the group for the `next` one to
+	/// finish, as [`close_group`](Self::close_group) does.
 	fn close(
 		&mut self,
 		measured: Option<moq_net::Timestamp>,
 		bound: Option<moq_net::Timestamp>,
 		marker_at: Option<moq_net::Timestamp>,
 		whole: Option<moq_net::Timestamp>,
-	) -> crate::Result<()> {
+		next: bool,
+	) -> crate::Result<Option<Closing>> {
 		// Before the flush, which can fail: an unbounded cut leaves the measurement open to fold
 		// into the next group anyway, so cutting often costs the catalog nothing.
 		self.estimator.cut(measured);
@@ -1136,45 +1148,107 @@ where
 		// Media ends whole where its last frame does, as the duration marker says. A data track's
 		// items have no cadence to estimate that from.
 		let estimated = tail_end.filter(|_| self.container.kind() != Kind::Data);
-		if let Err(err) = self.close_group(whole.or(end).or(estimated), tail_end, reached) {
-			// A group that fails to close fails with the cause, rather than staying open for the next
-			// write to continue.
-			self.buffer.clear();
-			if let Some(group) = self.group.take() {
-				let _ = group.abort(err.reason());
+		let closing = match self.close_group(whole.or(end).or(estimated), tail_end, reached, next) {
+			Ok(closing) => closing,
+			Err(err) => {
+				// A group that fails to close fails with the cause, rather than staying open for the
+				// next write to continue. The one before it was whole.
+				self.buffer.clear();
+				if let Some(group) = self.take_group() {
+					group.abort();
+				}
+				return Err(err);
+			}
+		};
+		// The closed group still finishes, at its own End, so readers see it whole.
+		if let Err(err) = self.publish_estimate() {
+			if let Some(closing) = closing {
+				self.finish_closing(closing, None)?;
 			}
 			return Err(err);
 		}
-		self.publish_estimate()
+		Ok(closing)
+	}
+
+	/// Take the open group, for the caller to give up, and finish the whole one waiting on it
+	/// at its own End.
+	fn take_group(&mut self) -> Option<moq_net::group::Producer> {
+		let Open { created, previous, .. } = self.group.take()?;
+		if let Some(previous) = previous {
+			let _ = self.finish_closing(previous, None);
+		}
+		created
 	}
 
 	/// Flush the buffer into the open group and finish it, raising the live edge to `reached`. With
-	/// a `bound`, the group ends whole there rather than only closing.
+	/// a `bound`, the group ends whole there rather than only closing. While buffering, a group a
+	/// keyframe closes for the `next` one is returned for that one to finish once its own start is
+	/// known (see [`Open::previous`]).
 	fn close_group(
 		&mut self,
 		bound: Option<moq_net::Timestamp>,
 		tail_end: Option<moq_net::Timestamp>,
 		reached: Option<moq_net::Timestamp>,
-	) -> crate::Result<()> {
+		next: bool,
+	) -> crate::Result<Option<Closing>> {
 		self.flush_buffer(tail_end)?;
-		if let Some(group) = self.group.as_mut() {
-			self.container.finish_group(group, tail_end)?;
+		// A group whose first frame was never written holds nothing to end.
+		if let Some(Open { created: Some(_), .. }) = &self.group {
+			let open = self.group.as_mut().unwrap();
+			self.container
+				.finish_group(&mut Writer::new(&self.inner, &mut open.created), tail_end)?;
 		}
-		if let Some(group) = self.group.take() {
-			match bound.and_then(|bound| crate::start::end(&self.inner, group.start, bound)) {
-				Some(end) => {
-					group.finish_at(end.value())?;
-					self.ended = Some(end);
-				}
-				None => {
-					group.finish()?;
-				}
+		let Some(Open { created, previous, .. }) = self.group.take() else {
+			return Ok(None);
+		};
+		// The flush that created the group settled the one before, unless nothing created it.
+		if let Some(previous) = previous {
+			self.finish_closing(previous, None)?;
+		}
+		let Some(group) = created else {
+			return Ok(None);
+		};
+		let mut closing = None;
+		match bound.and_then(|bound| crate::start::end(&self.inner, group.start, bound)) {
+			Some(end) if next && !self.buffer_duration.is_zero() => closing = Some(Closing { group, end }),
+			Some(end) => {
+				group.finish_at(end.value())?;
+				self.ended = Some(end);
 			}
-			// Only a closed group reaches anything; a cut with none open names a point nothing reached.
-			if let Some(end) = reached {
-				self.raise_live_edge(end);
+			None => {
+				group.finish()?;
 			}
 		}
+		// Only a closed group reaches anything; a cut with none open names a point nothing reached.
+		if let Some(end) = reached {
+			self.raise_live_edge(end);
+		}
+		Ok(closing)
+	}
+
+	/// Finish the group waiting on the open one once the track created the open one.
+	fn settle(&mut self) -> crate::Result<()> {
+		let Some(open) = self.group.as_mut() else {
+			return Ok(());
+		};
+		let Some(start) = open.created.as_ref().map(|group| group.start) else {
+			return Ok(());
+		};
+		match open.previous.take() {
+			Some(previous) => self.finish_closing(previous, Some(start)),
+			None => Ok(()),
+		}
+	}
+
+	/// Finish `closing` at `start`, where the group after it starts, when that is below its End and
+	/// not below its frames, else at its End, and record where it ended.
+	fn finish_closing(&mut self, Closing { group, end }: Closing, start: Option<u64>) -> crate::Result<()> {
+		let lowered = start
+			.filter(|&start| start < end.value() && group.latest().is_none_or(|latest| latest.value() <= start))
+			.and_then(|start| moq_net::Timestamp::new(start, end.scale()?).ok());
+		let end = lowered.unwrap_or(end);
+		group.finish_at(end.value())?;
+		self.ended = Some(end);
 		Ok(())
 	}
 
@@ -1241,62 +1315,6 @@ where
 		Some(self.newest.map_or(end, |newest| super::later(end, newest)))
 	}
 
-	/// Close the current group (if any) and open the next group at the given start.
-	///
-	/// The next [`write`](Self::write) must be a keyframe and will land in a group keyed `start`,
-	/// in the track's timescale, rather than at its own timestamp. The groups after it are keyed
-	/// by their keyframes again, which have to start after it. Useful for joining mid-stream.
-	///
-	/// The closing group ends whole where its last frame does, as [`cut(None)`](Self::cut)
-	/// estimates it, but not past `start`, which no group's span may hold. A `start` at or below a
-	/// frame the track holds, or inside the span of a group that ended whole, keys the group at the
-	/// first start past both instead, as [`write`](Self::write) moves a keyframe, and a keyframe
-	/// below that start is stamped at it, with a frame at its timestamp. One that doesn't pass the
-	/// latest group's start refuses the next keyframe with
-	/// [`TimestampRewind`](super::TimestampRewind). A decoder change takes `start` to a fresh
-	/// track, which holds nothing.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		let mut end = self.estimated_end();
-		if let (Some(estimate), Some(newest), Some(scale)) = (end, self.newest, self.inner.info().timescale)
-			&& crate::start::key(&self.inner, estimate)? > start
-			&& crate::start::key(&self.inner, newest)? < start
-		{
-			end = Some(moq_net::Timestamp::new(start, scale).map_err(|_| moq_net::Error::TimestampMismatch)?);
-		}
-		// Measured to where the group ends, as an unbounded cut measures it; a data item has no
-		// cadence to last for.
-		let measured = end.filter(|_| self.container.kind() != Kind::Data);
-		self.close(measured, None, end, None)?;
-		self.pending_start = Some(start);
-		Ok(())
-	}
-
-	/// Where a group a [`seek`](Self::seek) keyed `start` starts: `start`, or the first start past
-	/// every frame the track holds and the span of the group that ended whole last, as a keyframe
-	/// is moved. Refused with [`TimestampRewind`](super::TimestampRewind) when `start` doesn't pass
-	/// the latest group's start.
-	fn sought(&self, start: u64) -> crate::Result<u64> {
-		let Some(scale) = self.inner.info().timescale else {
-			return Ok(start);
-		};
-		let next = self.next_start();
-		if start < next {
-			let at = |key: u64| moq_net::Timestamp::new(key, scale).map_err(|_| moq_net::Error::TimestampMismatch);
-			return Err(super::TimestampRewind {
-				timestamp: at(start)?,
-				floor: at(next)?,
-			}
-			.into());
-		}
-		let key = |timestamp: Option<moq_net::Timestamp>| {
-			timestamp
-				.map(|timestamp| crate::start::key(&self.inner, timestamp))
-				.transpose()
-		};
-		let past_newest = key(self.newest)?.map_or(0, |newest| newest.saturating_add(1));
-		Ok(start.max(past_newest).max(key(self.ended)?.unwrap_or(0)))
-	}
-
 	/// Publish a marker group standing for a break in the timeline: content stopped, and
 	/// whatever comes next does not continue it.
 	///
@@ -1341,47 +1359,30 @@ where
 		// it would otherwise claim to end before. Or one unit past the newest group when that
 		// doesn't pass the group's start. The open group ends whole there, so a reader can tell
 		// the marker follows it.
-		let marker = match (self.pending_start, edge) {
-			// A seek keyed the next group. Its marker is stamped at the live edge, or one unit past
-			// the newest group when the edge is unknown or doesn't pass it, since starts strictly
-			// increase.
-			(Some(start), edge) => {
-				let start = self.sought(start)?;
-				let edge = edge.unwrap_or(moq_net::Timestamp::ZERO);
-				let timestamp = match self.inner.info().timescale {
-					Some(_) => crate::start::next(&self.inner, edge)?.1,
-					None => edge,
-				};
-				Some((start, timestamp, false))
-			}
+		let marker = match edge {
 			// Nothing was written, so there is no timeline to break.
-			(None, None) => None,
-			(None, Some(edge)) => {
+			None => None,
+			Some(edge) => {
 				// Nor inside the span of a group a cut ended whole, which runs to its End.
 				let newest = self.newest.unwrap_or(moq_net::Timestamp::ZERO);
 				let floor = self.ended.map_or(newest, |ended| super::later(newest, ended));
-				let (start, timestamp) = crate::start::before(&self.inner, edge, floor)?;
-				Some((start, timestamp, true))
+				Some(crate::start::before(&self.inner, edge, floor)?.1)
 			}
 		};
-		let whole = marker.and_then(|(_, timestamp, appended)| appended.then_some(timestamp));
-		self.close(None, None, None, whole)?;
+		self.close(None, None, None, marker, false)?;
 		// Nothing is measured across the break: the frames still open on this side have no end, and
 		// the gap to the far side is not a frame duration.
 		self.estimator.discontinuity();
 		self.cadence = None;
-		let Some((start, timestamp, appended)) = marker else {
+		let Some(timestamp) = marker else {
 			return Ok(());
 		};
-		self.pending_start = None;
-		let mut group = match appended {
-			true => self.inner.append_group(timestamp)?,
-			false => self.inner.create_group(moq_net::group::Info { start })?,
-		};
+		let mut group = None;
+		let mut writer = Writer::new(&self.inner, &mut group);
 		match self.container.kind() {
-			Kind::Data => group.write_frame(timestamp, Bytes::new())?,
+			Kind::Data => writer.write_frame(timestamp, Bytes::new())?,
 			Kind::Audio | Kind::Video => self.container.write(
-				&mut group,
+				&mut writer,
 				&[Frame {
 					timestamp,
 					decode: None,
@@ -1391,7 +1392,9 @@ where
 				}],
 			)?,
 		}
-		group.finish()?;
+		if let Some(group) = group {
+			group.finish()?;
+		}
 		Ok(())
 	}
 
@@ -1450,12 +1453,14 @@ where
 			}
 		}
 
-		let group = match &mut self.group {
-			Some(group) => group,
+		let open = match &mut self.group {
+			Some(open) => open,
 			None => return Ok(()),
 		};
 
-		self.container.write(group, &self.buffer)?;
+		self.container
+			.write(&mut Writer::new(&self.inner, &mut open.created), &self.buffer)?;
+		self.settle()?;
 		// The batch reaches the transport at once, so its earliest frame is as late as the span to its
 		// latest. That is jitter, not delay: the latest frame isn't late at all.
 		let span = self.buffered_span();
@@ -1531,10 +1536,10 @@ where
 	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(err.clone());
-		}
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.take_group();
 		let _ = self.inner.abort(err);
+		drop(group);
 	}
 
 	/// Create a consumer for this track.
@@ -1550,7 +1555,7 @@ where
 /// and a catalog rendition it owns leaves the catalog.
 ///
 /// ```compile_fail,E0599
-/// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Container>) {
+/// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>) {
 /// track.discontinuity().unwrap();
 /// # }
 /// ```
@@ -1608,7 +1613,7 @@ impl<C: Container, R> std::ops::Deref for Producer<C, R> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::hang::Container;
+	use crate::catalog::hang::Wire;
 	use moq_net::Timestamp;
 
 	/// Mint a standalone track for tests via a throwaway broadcast, since tracks are
@@ -1660,12 +1665,126 @@ mod tests {
 		}
 	}
 
+	/// Two keyframes landing on one key of a coarser track stay in one group, even while the first
+	/// is still buffered and the track doesn't hold its group yet.
+	#[tokio::test]
+	async fn a_buffered_group_keeps_a_keyframe_on_its_key() {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
+		let track = track_producer("test", info);
+		let consumer = track.consume();
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data))
+			.with_buffer(std::time::Duration::from_secs(10));
+		producer.write(frame(1_500, true)).unwrap();
+		producer.write(frame(1_600, true)).unwrap();
+		producer.write(frame(3_000, true)).unwrap();
+		let _producer = producer.finish().unwrap();
+
+		let mut groups = Vec::new();
+		let from_zero = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let mut reader = consumer.subscribe(from_zero).await.unwrap();
+		while let Some(mut group) = reader.recv_group().await.unwrap() {
+			let mut frames = 0;
+			while group.read_frame().await.unwrap().is_some() {
+				frames += 1;
+			}
+			groups.push((group.start, frames));
+		}
+		groups.sort();
+		assert_eq!(groups, [(1, 2), (3, 1)]);
+	}
+
+	/// A buffered CMAF group whose open-GOP leading pictures present below its keyframe starts
+	/// at the fragment's earliest presentation time, so the group before it ends there rather
+	/// than at the keyframe, and the two spans never overlap.
+	#[tokio::test]
+	async fn a_buffered_open_gop_group_starts_where_the_one_before_ended() {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		config.coded_width = Some(320);
+		config.coded_height = Some(240);
+		let muxer = crate::container::fmp4::Muxer::video(&config).unwrap();
+		let init = muxer.init().unwrap().expect("VP8 init should be available");
+		let cmaf = hang::catalog::Container::Cmaf { init };
+		let format = crate::catalog::hang::Wire::new(&cmaf, crate::container::Kind::Video).unwrap();
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(muxer.timescale());
+		let track = track_producer("video", info);
+		let consumer = track.consume();
+		let mut producer = Producer::new(track, format).with_buffer(std::time::Duration::from_secs(10));
+		// The keyframe at 100ms is followed by leading pictures presenting at 93ms and 96ms, after
+		// the group before it.
+		for (ms, keyframe) in [
+			(0, true),
+			(40, false),
+			(90, false),
+			(100, true),
+			(93, false),
+			(96, false),
+		] {
+			producer.write(frame(ms * 1000, keyframe)).unwrap();
+		}
+		let _producer = producer.finish().unwrap();
+
+		let from_zero = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let mut reader = consumer.subscribe(from_zero).await.unwrap();
+		let mut groups = Vec::new();
+		while let Some(mut group) = reader.recv_group().await.unwrap() {
+			while group.read_frame().await.unwrap().is_some() {}
+			groups.push((group.start, group.end()));
+		}
+		groups.sort();
+		let ms = |ms: u64| {
+			moq_net::Timestamp::from_millis(ms)
+				.unwrap()
+				.convert(muxer.timescale())
+				.unwrap()
+				.value()
+		};
+		// The group before ends where the fragment's earliest picture starts the next.
+		assert_eq!(groups.len(), 2, "{groups:?}");
+		assert_eq!(groups[0], (0, Some(ms(93))), "{groups:?}");
+		assert_eq!(groups[1].0, ms(93), "{groups:?}");
+	}
+
+	/// Aborting while the group a keyframe closed still waits for the next one's start finishes
+	/// that group at its own End: it was whole, so its readers see it end rather than the abort.
+	#[tokio::test]
+	async fn an_abort_finishes_the_buffered_group_before() {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		config.coded_width = Some(320);
+		config.coded_height = Some(240);
+		let muxer = crate::container::fmp4::Muxer::video(&config).unwrap();
+		let init = muxer.init().unwrap().expect("VP8 init should be available");
+		let cmaf = hang::catalog::Container::Cmaf { init };
+		let format = crate::catalog::hang::Wire::new(&cmaf, crate::container::Kind::Video).unwrap();
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(muxer.timescale());
+		let track = track_producer("video", info);
+		let consumer = track.consume();
+		let from_zero = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let mut reader = consumer.subscribe(from_zero).await.unwrap();
+		let mut producer = Producer::new(track, format).with_buffer(std::time::Duration::from_secs(10));
+		for (ms, keyframe) in [(0, true), (40, false), (100, true)] {
+			producer.write(frame(ms * 1000, keyframe)).unwrap();
+		}
+		let mut group = reader.recv_group().await.unwrap().expect("the first group");
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+
+		while group.read_frame().await.unwrap().is_some() {}
+		let end = moq_net::Timestamp::from_millis(100)
+			.unwrap()
+			.convert(muxer.timescale())
+			.unwrap()
+			.value();
+		assert_eq!((group.start, group.end()), (0, Some(end)));
+	}
+
 	/// The catalog estimate falls out of the writes themselves: a publisher never records anything
 	/// by hand, it just hands `estimate()` to its rendition.
 	#[tokio::test]
 	async fn writes_measure_bitrate_without_inventing_jitter() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 25ms frames of 5 kB, a keyframe every 10, over more than the bitrate window.
 		for i in 0..80u64 {
@@ -1684,13 +1803,10 @@ mod tests {
 	#[test]
 	fn a_streamed_reordered_frame_is_raised_or_refused() {
 		use crate::container::Kind;
-		for (container, raised) in [
-			(Container::Legacy(Kind::Video), true),
-			(Container::Raw(Kind::Video), false),
-		] {
+		for (container, raised) in [(Wire::legacy(Kind::Video), true), (Wire::raw(Kind::Video), false)] {
 			let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let mut producer = Producer::new(track, container);
-			let stream = |producer: &mut Producer<Container>, at: u64, keyframe: bool| {
+			let stream = |producer: &mut Producer<Wire>, at: u64, keyframe: bool| {
 				let mut streamed = producer.open(frame(at, keyframe), 2)?;
 				streamed.write(&[0xDE, 0xAD])?;
 				producer.commit(streamed)
@@ -1704,7 +1820,7 @@ mod tests {
 		}
 	}
 
-	type Rendition = Producer<Container, hang::catalog::VideoConfig>;
+	type Rendition = Producer<Wire, hang::catalog::VideoConfig>;
 
 	/// Video renditions sharing one catalog, each opened with a keyframe at 0.
 	fn renditions(names: &[&str]) -> (moq_net::broadcast::Producer, crate::catalog::Producer, Vec<Rendition>) {
@@ -1717,7 +1833,7 @@ mod tests {
 				.unwrap();
 			let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 			let mut track = catalog
-				.video(net, Container::Legacy(crate::container::Kind::Video), config)
+				.video(net, Wire::legacy(crate::container::Kind::Video), config)
 				.unwrap();
 			track.write(frame(0, true)).unwrap();
 			tracks.push(track);
@@ -1758,7 +1874,7 @@ mod tests {
 			config.coded_height = Some(360);
 			slow.reconfigure(config.clone()).unwrap();
 			let name = slow.name().to_string();
-			tracks[1].reorder(Timestamp::from_millis(100).unwrap());
+			tracks[1].reorder(std::time::Duration::from_millis(100));
 			for i in 1..40u64 {
 				tracks[0].write(frame(i * 40_000 + 200_000, true)).unwrap();
 				tracks[1].write(frame(i * 40_000, true)).unwrap();
@@ -1868,7 +1984,7 @@ mod tests {
 	async fn a_passthrough_producer_ratchets_its_bandwidth_claim() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let _sub = track.subscribe(None);
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data))
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data))
 			.with_bandwidth(moq_net::bandwidth::Allocator::unlimited());
 
 		producer.write(sized_frame(0, true, 100_000)).unwrap();
@@ -1927,7 +2043,7 @@ mod tests {
 		let (_passthrough_broadcast, passthrough) = video_track();
 		let _passthrough_sub = passthrough.subscribe(None);
 		let mut producer =
-			Producer::new(passthrough, Container::Legacy(crate::container::Kind::Data)).with_bandwidth(allocator);
+			Producer::new(passthrough, Wire::legacy(crate::container::Kind::Data)).with_bandwidth(allocator);
 
 		producer.write(sized_frame(0, true, 100_000)).unwrap();
 		producer.write(sized_frame(500_000, false, 100_000)).unwrap();
@@ -1951,7 +2067,7 @@ mod tests {
 	#[tokio::test]
 	async fn per_frame_groups_still_measure_bitrate() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 40ms packets of 5 kB: 1 Mbps.
 		for i in 0..40u64 {
@@ -1968,7 +2084,7 @@ mod tests {
 	#[tokio::test]
 	async fn unbounded_data_cuts_measure_to_the_next_item() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 250 bytes every 40 ms, 50 kbps: first as two items 10 ms apart, then one item at a time.
 		producer.write(sized_frame(0, true, 125)).unwrap();
@@ -1987,28 +2103,10 @@ mod tests {
 		);
 	}
 
-	/// An unbounded cut measures a group to where its last frame ends, not to that frame's
-	/// timestamp, or five-packet audio groups would advertise a quarter more than they carry.
-	/// A seek closing each group measures it the same way, and never across the gap it jumps.
-	#[tokio::test]
-	async fn seeks_measure_the_last_frame() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
-		for group in 0..40u64 {
-			// Five 20 ms packets of 250 bytes (100 kbps), then a seek 100 ms past their end.
-			let start = group * 200_000;
-			for i in 0..5 {
-				producer.write(sized_frame(start + i * 20_000, i == 0, 250)).unwrap();
-			}
-			producer.seek(start + 200_000).unwrap();
-		}
-		assert_eq!(producer.estimate().bitrate, Some(100_000));
-	}
-
 	#[tokio::test]
 	async fn grouped_unbounded_cuts_measure_the_last_frame() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 		for i in 0..200u64 {
 			// 20 ms packets of 250 bytes: 100 kbps.
 			producer.write(sized_frame(i * 20_000, i % 5 == 0, 250)).unwrap();
@@ -2024,7 +2122,7 @@ mod tests {
 	#[tokio::test]
 	async fn discontinuity_is_not_measured_across() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(sized_frame(0, true, 5_000)).unwrap();
 		producer.discontinuity().unwrap();
@@ -2044,7 +2142,7 @@ mod tests {
 	impl super::Container for RejectAt {
 		type Error = crate::Error;
 
-		fn write(&self, _group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+		fn write(&self, _group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 			match frames
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
@@ -2084,22 +2182,22 @@ mod tests {
 	impl super::Container for LegacyRejectingAt {
 		type Error = crate::Error;
 
-		fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+		fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 			match frames
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
 				true => Err(moq_net::Error::FrameTooLarge.into()),
-				false => Container::Legacy(crate::container::Kind::Video).write(group, frames),
+				false => Wire::legacy(crate::container::Kind::Video).write(group, frames),
 			}
 		}
 
 		fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
-			Container::Legacy(crate::container::Kind::Video).decode(frame)
+			Wire::legacy(crate::container::Kind::Video).decode(frame)
 		}
 
 		fn end(&self, frame: &Frame) -> Option<Timestamp> {
-			Container::Legacy(crate::container::Kind::Video).end(frame)
+			Wire::legacy(crate::container::Kind::Video).end(frame)
 		}
 
 		fn kind(&self) -> Kind {
@@ -2108,10 +2206,10 @@ mod tests {
 
 		fn finish_group(
 			&self,
-			group: &mut moq_net::group::Producer,
+			group: &mut crate::container::Writer<'_>,
 			end: Option<Timestamp>,
 		) -> Result<(), Self::Error> {
-			Container::Legacy(crate::container::Kind::Video).finish_group(group, end)
+			Wire::legacy(crate::container::Kind::Video).finish_group(group, end)
 		}
 	}
 
@@ -2133,13 +2231,13 @@ mod tests {
 	#[tokio::test]
 	async fn reorder_raises_the_measured_jitter() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(16_000, false)).unwrap();
 		assert_eq!(producer.estimate().jitter, None, "PTS spacing alone is not flush delay");
 
-		producer.reorder(Timestamp::from_micros(48_000).unwrap());
+		producer.reorder(std::time::Duration::from_millis(48));
 		assert_eq!(
 			producer.estimate().jitter,
 			Some(std::time::Duration::from_millis(48)),
@@ -2181,7 +2279,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2208,7 +2306,7 @@ mod tests {
 	#[test]
 	fn discontinuity_moves_the_live_edge_off_stale_content() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		let stale = producer.track().largest().map(|largest| largest.group);
@@ -2227,7 +2325,7 @@ mod tests {
 		for (end, marker) in [(Some(25_000), 25_000), (None, 20_000)] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 
 			producer.write(frame(0, true)).unwrap();
 			assert_eq!(producer.live_edge(), None, "no group has ended yet");
@@ -2253,7 +2351,7 @@ mod tests {
 	async fn keyframe_closes_group_immediately() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap(); // first frame must be a keyframe
 		producer.write(frame(10_000, false)).unwrap();
@@ -2266,13 +2364,13 @@ mod tests {
 
 	/// `needs_keyframe` tracks whether a group is open, so an audio importer can mark only the first
 	/// frame of each group a keyframe (`keyframe: producer.needs_keyframe()`) and accumulate the rest
-	/// into that group until it cuts or seeks. Regression guard for the "one group (one QUIC stream)
+	/// into that group until it cuts. Regression guard for the "one group (one QUIC stream)
 	/// per audio packet" storm.
 	#[tokio::test]
 	async fn needs_keyframe_drives_audio_grouping() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// Drive grouping off `needs_keyframe`, as the audio importers do: the first frame of each
 		// group is a keyframe, the rest are not, so they accumulate into ONE group...
@@ -2312,7 +2410,7 @@ mod tests {
 	async fn cut_writes_a_duration_marker_at_the_callers_bound() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2333,7 +2431,7 @@ mod tests {
 	async fn audio_cut_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2363,7 +2461,7 @@ mod tests {
 	async fn loc_cut_writes_a_duration_marker_at_the_callers_bound() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Loc(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Video));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2384,7 +2482,7 @@ mod tests {
 	async fn loc_audio_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Loc(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2405,7 +2503,7 @@ mod tests {
 	async fn loc_data_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Loc(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer
@@ -2425,7 +2523,7 @@ mod tests {
 	async fn cut_closes_immediately() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2442,7 +2540,7 @@ mod tests {
 	#[test]
 	fn first_frame_must_be_keyframe() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		let err = producer.write(frame(0, false)).unwrap_err();
 		assert!(matches!(err, crate::Error::MissingKeyframe(_)));
@@ -2459,49 +2557,13 @@ mod tests {
 		starts
 	}
 
-	/// `seek(n)` opens the next group at start `n`.
-	#[tokio::test]
-	async fn seek_uses_explicit_start() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
-
-		producer.write(frame(0, true)).unwrap(); // start 0
-		producer.seek(42).unwrap();
-		producer.write(frame(10_000, true)).unwrap(); // start 42
-		let _finished = producer.finish().unwrap();
-
-		assert_eq!(collect_starts(consumer).await, vec![0, 42]);
-	}
-
-	/// A seek keys a group without restamping its frames, so a cut at the source's end, as an audio
-	/// importer makes, closes the group.
-	#[tokio::test]
-	async fn cut_at_the_source_end_of_a_moved_group() {
-		for frames in [&[0][..], &[0, 20_000, 40_000, 60_000, 80_000]] {
-			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
-
-			producer.seek(1_000_000).unwrap();
-			for (i, &timestamp) in frames.iter().enumerate() {
-				producer.write(frame(timestamp, i == 0)).unwrap();
-			}
-			let end = frames.last().unwrap() + 20_000;
-			producer.cut(Some(Timestamp::from_micros(end).unwrap())).unwrap();
-			let _finished = producer.finish().unwrap();
-
-			assert_eq!(collect_groups(consumer).await, vec![frames.len()]);
-		}
-	}
-
 	/// An overlapping splice moves a keyframe past the group a cut ended whole, so a later cut at
 	/// the source's end, below that moved frame, ends the group at the frame instead of refusing.
 	#[tokio::test]
 	async fn cut_at_the_source_end_below_a_moved_keyframe() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		for timestamp in [0, 20_000, 40_000, 60_000, 80_000] {
 			producer.write(frame(timestamp, true)).unwrap();
@@ -2526,7 +2588,7 @@ mod tests {
 	#[tokio::test]
 	async fn cut_below_a_later_frame_of_a_moved_group() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(40_000).unwrap())).unwrap();
@@ -2539,54 +2601,6 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 	}
 
-	/// A seek made before a decoder identity change keys the successor's first group.
-	#[tokio::test]
-	async fn a_seek_carries_across_a_new_identity() {
-		let (_broadcast, _catalog, mut tracks) = renditions(&["v"]);
-		let track = &mut tracks[0];
-		track.seek(42).unwrap();
-		let config = hang::catalog::VideoConfig::new("avc3.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
-		track.reconfigure(config).unwrap();
-		assert_ne!(track.name(), "v", "a new identity mints a new track");
-		let consumer = track.inner.subscribe(replay());
-		track.write(frame(10_000, true)).unwrap();
-		track.cut(None).unwrap();
-		drop(track.inner.clone().finish().unwrap());
-
-		assert_eq!(collect_starts(consumer).await, vec![42]);
-	}
-
-	/// `seek` is consumed on the next group creation; subsequent groups start at their keyframes.
-	#[tokio::test]
-	async fn seek_clears_pending_after_use() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data));
-
-		producer.seek(5).unwrap();
-		producer.write(frame(0, true)).unwrap(); // start 5
-		producer.write(frame(10_000, true)).unwrap(); // start 10000, its keyframe
-		let _finished = producer.finish().unwrap();
-
-		assert_eq!(collect_starts(consumer).await, vec![5, 10_000]);
-	}
-
-	/// A marker after a seek takes the seek's start, stamped past the groups before it even when
-	/// nothing says where their content ended.
-	#[tokio::test]
-	async fn discontinuity_after_a_seek_takes_its_start() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
-
-		producer.write(frame(0, true)).unwrap();
-		producer.seek(100_000).unwrap();
-		producer.discontinuity().unwrap();
-		let _finished = producer.finish().unwrap();
-
-		assert_eq!(collect_starts(consumer).await, vec![0, 100_000]);
-	}
-
 	/// Records the frames handed to each `write`, so tests can inspect the
 	/// durations the producer backfilled. Write-only.
 	#[derive(Clone, Default)]
@@ -2595,7 +2609,7 @@ mod tests {
 	impl super::Container for Recording {
 		type Error = crate::Error;
 
-		fn write(&self, _group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+		fn write(&self, _group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 			self.0.borrow_mut().push(frames.to_vec());
 			Ok(())
 		}
@@ -2683,7 +2697,7 @@ mod tests {
 	impl super::Container for Stamped {
 		type Error = crate::Error;
 
-		fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+		fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 			for frame in frames {
 				// A group's timestamps never decrease, as every real container stamps them.
 				let transport = match group.latest() {
@@ -2743,7 +2757,7 @@ mod tests {
 	async fn duration_marker_uses_cadence_not_batching_delay() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.burst(std::time::Duration::from_secs(1)).unwrap();
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2756,7 +2770,7 @@ mod tests {
 	async fn reordered_group_does_not_mark_the_decode_tail_with_the_presentation_end() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 120_000, 40_000, 80_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2777,7 +2791,7 @@ mod tests {
 	async fn duration_marker_follows_a_slower_cadence() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 16_000, 32_000, 65_000, 98_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2789,7 +2803,7 @@ mod tests {
 	async fn an_unknown_tail_at_the_previous_endpoint_uses_current_cadence() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		let mut first = frame(0, true);
 		first.duration = Some(Timestamp::from_micros(40_000).unwrap());
 		producer.write(first).unwrap();
@@ -2802,19 +2816,20 @@ mod tests {
 	async fn backwards_cut_is_rejected_before_flushing_or_closing() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let mut consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video))
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		producer.write(frame(20_000, true)).unwrap();
-		let mut group = consumer.recv_group().await.unwrap().unwrap();
 		assert!(producer.cut(Some(Timestamp::from_micros(10_000).unwrap())).is_err());
 		assert!(!producer.needs_keyframe());
+		// Still buffered, so the group its first frame creates doesn't exist yet.
 		assert!(
-			kio::clock::timeout(std::time::Duration::from_millis(1), group.read_frame())
+			kio::clock::timeout(std::time::Duration::from_millis(1), consumer.recv_group())
 				.await
 				.is_err()
 		);
 		producer.write(frame(30_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(35_000).unwrap())).unwrap();
+		let mut group = consumer.recv_group().await.unwrap().unwrap();
 		let mut timestamps = Vec::new();
 		while let Some(frame) = group.read_frame().await.unwrap() {
 			timestamps.push(
@@ -2831,7 +2846,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_rewound_keyframe_is_refused() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(20_000, true)).unwrap();
 		producer.write(frame(30_000, false)).unwrap();
 		let err = producer.write(frame(0, true)).unwrap_err();
@@ -2858,7 +2873,7 @@ mod tests {
 	async fn a_keyframe_overlapping_the_open_group_continues_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
@@ -2879,7 +2894,7 @@ mod tests {
 	async fn a_leading_picture_at_or_before_the_previous_group_is_dropped() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
@@ -2901,7 +2916,7 @@ mod tests {
 	async fn a_keyframe_overlapping_a_closed_group_is_dropped() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
@@ -2923,7 +2938,7 @@ mod tests {
 	async fn a_keyframe_at_the_previous_group_start_continues_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(120_000, true)).unwrap();
@@ -2935,7 +2950,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_frame_below_the_previous_group_start_is_refused() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(200_000, true)).unwrap();
@@ -2947,7 +2962,7 @@ mod tests {
 	async fn b_frames_within_a_group_are_accepted() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 66_000, 33_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2960,7 +2975,7 @@ mod tests {
 	async fn open_gop_leading_pictures_above_the_previous_group_are_accepted() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(33_000, false)).unwrap();
 		producer.write(frame(66_000, true)).unwrap();
@@ -2998,7 +3013,7 @@ mod tests {
 			.run(&stream, |frames| {
 				let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 				let mut consumer = track.subscribe(replay());
-				let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+				let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 				let mut accepted = Vec::new();
 				for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
 					if cut {
@@ -3088,7 +3103,7 @@ mod tests {
 	async fn duration_marker_resets_after_discontinuity() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(1_000_000, true)).unwrap();
 		producer.write(frame(1_010_000, false)).unwrap();
 		producer.discontinuity().unwrap();
@@ -3106,7 +3121,7 @@ mod tests {
 	async fn a_prompt_resume_after_a_discontinuity_is_not_a_rewind() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(1_000_000, true)).unwrap();
 		producer.write(frame(1_040_000, false)).unwrap();
 		producer.discontinuity().unwrap();
@@ -3114,8 +3129,7 @@ mod tests {
 		producer.write(frame(1_050_000, true)).unwrap();
 		let _finished = producer.finish().unwrap();
 
-		let mut consumer =
-			crate::container::Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = crate::container::Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
 		let mut timestamps = Vec::new();
 		while let Some(frame) = consumer.read_frame().await.unwrap() {
 			timestamps.push(frame.timestamp.as_micros().unwrap());
@@ -3146,16 +3160,21 @@ mod tests {
 	/// the copy then refuses, as the relay's subscription does.
 	fn copy(groups: &[Published], order: impl IntoIterator<Item = usize>) -> moq_net::Result<()> {
 		let copy = track_producer("copy", hang::container::track_info(hang::catalog::PRIORITY.video));
+		// Out of order, so through a fill handler, as a relay's copy takes what arrives.
+		let requests = copy.requests();
 		for index in order {
 			let (start, frames, end) = &groups[index];
-			let mut group = copy.create_group(moq_net::group::Info { start: *start })?;
-			for frame in frames {
-				group.write_frame(frame.timestamp, frame.payload.clone())?;
+			let (first, rest) = frames.split_first().expect("a group holds its first frame");
+			let mut group =
+				requests.create_group(moq_net::frame::Frame::new(first.timestamp, first.payload.clone()))?;
+			assert_eq!(group.start, *start, "a group is keyed by its first frame");
+			for frame in rest {
+				group.write_frame(moq_net::frame::Frame::new(frame.timestamp, frame.payload.clone()))?;
 			}
 			match end {
 				Some(end) => {
 					group.finish_at(*end)?;
-					copy.skip_groups(start + 1..*end);
+					requests.skip_groups(start + 1..*end);
 				}
 				None => drop(group.finish()?),
 			}
@@ -3172,7 +3191,7 @@ mod tests {
 		for (end, at) in [(Some(25_000), 25_000), (None, 20_000)] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 			producer.write(frame(0, true)).unwrap();
 			producer.write(frame(10_000, false)).unwrap();
 			producer.cut(end.map(|us| Timestamp::from_micros(us).unwrap())).unwrap();
@@ -3195,7 +3214,9 @@ mod tests {
 			for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
 				copy(&groups, order).unwrap_or_else(|err| panic!("cut({end:?}) in {order:?}: {err}"));
 			}
-			let inside = [groups[0].clone(), (at - 1, Vec::new(), None)];
+			let mut marker = groups[1].1[0].clone();
+			marker.timestamp = Timestamp::from_micros(at - 1).unwrap();
+			let inside = [groups[0].clone(), (at - 1, vec![marker], None)];
 			assert!(
 				copy(&inside, [0, 1]).is_err(),
 				"a marker inside the span arriving second"
@@ -3218,7 +3239,7 @@ mod tests {
 		for (kind, timestamps, below, end) in cases {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::Legacy(kind));
+			let mut producer = Producer::new(track, Wire::legacy(kind));
 			for (index, timestamp) in timestamps.iter().enumerate() {
 				producer.write(frame(*timestamp, index == 0)).unwrap();
 			}
@@ -3248,7 +3269,7 @@ mod tests {
 	async fn a_keyframe_below_an_estimated_end_starts_at_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.cut(None).unwrap();
@@ -3285,7 +3306,7 @@ mod tests {
 		] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Audio));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 			for i in 0..6 {
 				let frame = Frame {
 					duration: Some(Timestamp::from_micros(duration).unwrap()),
@@ -3309,7 +3330,7 @@ mod tests {
 	async fn a_frame_at_a_moved_keyframes_timestamp_moves_with_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.cut(None).unwrap();
@@ -3322,82 +3343,6 @@ mod tests {
 		assert_eq!(
 			media(collect_payloads(consumer).await),
 			[vec![100_000, 166_000], vec![232_000, 232_000, 233_000]]
-		);
-	}
-
-	/// A seek can't key a group at or below a frame the track holds, nor inside the span of a group
-	/// that ended whole, as the group it closes does when its last frame passes the seek: the group
-	/// starts at the first start past both instead, as a keyframe would. One that doesn't pass the
-	/// latest group's start is a rewind.
-	#[tokio::test]
-	async fn a_seek_inside_what_the_track_holds_starts_past_it() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
-		producer.write(frame(0, true)).unwrap();
-		producer.write(frame(66_000, false)).unwrap();
-		// The group ends whole one 66ms frame past its last, at 132ms, which holds the seek.
-		producer.seek(50_000).unwrap();
-		producer.write(frame(200_000, true)).unwrap();
-		producer.write(frame(233_000, false)).unwrap();
-		producer.seek(0).unwrap();
-		let rewind = producer.write(frame(300_000, true)).unwrap_err();
-		assert!(
-			matches!(&rewind, crate::Error::TimestampRewind(rewind) if rewind.floor.as_micros().unwrap() == 132_001),
-			"{rewind:?}"
-		);
-		let _finished = producer.finish().unwrap();
-
-		let groups = collect_published(consumer).await;
-		let spans: Vec<_> = groups.iter().map(|(start, _, end)| (*start, *end)).collect();
-		assert_eq!(spans, [(0, Some(132_000)), (132_000, Some(266_000))]);
-		copy(&groups, [1, 0]).unwrap();
-	}
-
-	/// A seek's start moved past the span of the group it closed takes a keyframe below that span's
-	/// End along, as `write` moves one, so the keyframe never presents below its own group's start.
-	#[tokio::test]
-	async fn a_seek_moved_past_a_span_takes_its_keyframe_along() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
-		producer.write(frame(0, true)).unwrap();
-		producer.write(frame(66_000, false)).unwrap();
-		// The group ends whole at 132ms, past the seek and the keyframe after it.
-		producer.seek(50_000).unwrap();
-		producer.write(frame(100_000, true)).unwrap();
-		// The picture its parameter sets precede goes with it.
-		producer.write(frame(100_000, false)).unwrap();
-		producer.write(frame(166_000, false)).unwrap();
-		let _finished = producer.finish().unwrap();
-
-		let groups = collect_published(consumer).await;
-		let spans: Vec<_> = groups.iter().map(|(start, _, end)| (*start, *end)).collect();
-		assert_eq!(spans[0], (0, Some(132_000)));
-		assert_eq!(spans[1].0, 132_000);
-		let timestamps: Vec<_> = groups[1]
-			.1
-			.iter()
-			.map(|frame| frame.timestamp.as_micros().unwrap())
-			.collect();
-		assert_eq!(timestamps[..3], [132_000, 132_000, 166_000]);
-		copy(&groups, [1, 0]).unwrap();
-	}
-
-	/// A seek below the latest group's start refuses the next keyframe even when that keyframe
-	/// overlaps the frames written and would otherwise be dropped.
-	#[tokio::test]
-	async fn a_seek_below_the_latest_start_refuses_an_overlapping_keyframe() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
-		producer.write(frame(100_000, true)).unwrap();
-		producer.write(frame(166_000, false)).unwrap();
-		producer.seek(90_000).unwrap();
-		// Past the group's start but below its newest frame, so dropped were the seek valid.
-		let rewind = producer.write(frame(150_000, true)).unwrap_err();
-		assert!(
-			matches!(&rewind, crate::Error::TimestampRewind(rewind) if rewind.timestamp.as_micros().unwrap() == 90_000),
-			"{rewind:?}"
 		);
 	}
 
@@ -3439,7 +3384,7 @@ mod tests {
 	async fn a_frame_published_below_a_moved_keyframe_reorders_its_group() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(100_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(232_000).unwrap())).unwrap();
@@ -3453,30 +3398,6 @@ mod tests {
 		assert_eq!(groups[1], vec![(232_000, 2), (220_000, 2)]);
 	}
 
-	/// A seek keys the next group itself, so the group it closes ends whole at the estimate from its
-	/// cadence only when that doesn't pass the seek's start, and at the start otherwise.
-	#[tokio::test]
-	async fn a_seek_caps_the_estimated_end_at_its_start() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
-		producer.write(frame(0, true)).unwrap();
-		producer.write(frame(66_000, false)).unwrap();
-		// One 66ms frame past the last is 132ms, past the seek.
-		producer.seek(100_000).unwrap();
-		producer.write(frame(100_000, true)).unwrap();
-		producer.write(frame(133_000, false)).unwrap();
-		// 166ms leaves a gap before the seek.
-		producer.seek(500_000).unwrap();
-		producer.write(frame(500_000, true)).unwrap();
-		let _finished = producer.finish().unwrap();
-
-		let groups = collect_published(consumer).await;
-		let spans: Vec<_> = groups.iter().map(|(start, _, end)| (*start, *end)).collect();
-		assert_eq!(spans[..2], [(0, Some(100_000)), (100_000, Some(166_000))]);
-		copy(&groups, [1, 0, 2]).unwrap();
-	}
-
 	/// An open GOP's leading pictures present after every frame of the group before theirs but
 	/// before their keyframe, so inside the span of that group, which ends whole at the keyframe.
 	/// That breaks nothing: each span holds no other group's start, and every frame of a group
@@ -3485,7 +3406,7 @@ mod tests {
 	async fn open_gop_spans_hold_no_other_start() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		// Decode order, in milliseconds: each keyframe's leading pictures reference the P-frame
 		// before it.
 		let decode_order = [

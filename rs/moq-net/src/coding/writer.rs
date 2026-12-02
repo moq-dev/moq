@@ -40,12 +40,20 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	}
 
 	/// Bill the frames announced through [`Self::frame`] to `meter`, each byte once the
-	/// transport delivered it.
+	/// transport delivered it, and the stream's first group with its first delivered frame.
 	/// A stream carrying several groups bills all of them to the first meter: a stream serves one
-	/// track, so they count alike.
+	/// track, so they count alike. Mark each later group with [`Self::group`].
 	pub(crate) fn bill(&mut self, meter: crate::stats::Meter) {
 		if self.billing.is_none() && meter.is_tracked() {
 			self.billing = Some(Box::new(Billing::new(meter)));
+		}
+	}
+
+	/// The next frame announced through [`Self::frame`] starts another group, which counts once
+	/// that frame is delivered.
+	pub(crate) fn group(&mut self) {
+		if let Some(billing) = &mut self.billing {
+			billing.delivery.group();
 		}
 	}
 
@@ -227,7 +235,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Abort the stream with the given error.
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
-	/// reset a second time and overwrite the reason with a plain [`Error::Cancel`].
+	/// reset a second time and overwrite the reason with a plain `Error::Stream(StreamError::Cancel)`.
 	pub fn abort(mut self, err: &Error) {
 		self.settle();
 		if let Some(mut stream) = self.stream.take() {
@@ -254,7 +262,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Consuming the writer is what removes that fallback, and waiting for the acknowledgement
 	/// is what makes the bytes safe.
 	///
-	/// A message still partly buffered resets the stream with [`Error::Cancel`] instead: a FIN
+	/// A message still partly buffered resets the stream with `Error::Stream(StreamError::Cancel)` instead: a FIN
 	/// would hand the peer a truncated message, and flushing the rest could wait forever on
 	/// credit the peer withholds.
 	#[cfg(test)]
@@ -273,8 +281,8 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		V: Clone,
 	{
 		if !self.is_flushed() {
-			self.abort(&Error::Cancel);
-			return Err(Error::Cancel);
+			self.abort(&Error::Stream(StreamError::Cancel));
+			return Err(Error::Stream(StreamError::Cancel));
 		}
 		self.settle();
 		let version = self.version.clone();
@@ -640,7 +648,7 @@ mod tests {
 		assert!(writer.poll_flush(&kio::Waiter::noop()).is_pending());
 		assert!(!writer.is_flushed());
 
-		assert!(matches!(writer.close().await, Err(Error::Cancel)));
+		assert!(matches!(writer.close().await, Err(Error::Stream(StreamError::Cancel))));
 		assert_eq!(log.resets(), vec![StreamError::Cancel.to_code()]);
 		assert!(
 			!log.trail()
@@ -805,9 +813,51 @@ mod tests {
 		assert!(writer.poll_flush(waiter).is_ready());
 		write_frame(&mut writer, 100, 100);
 		stream.ack(1 + 3 * 102 + 50);
-		writer.abort(&Error::Cancel);
+		writer.abort(&Error::Stream(StreamError::Cancel));
 		stream.ack(u64::MAX);
 		assert_eq!(billed(&registry), (300, 3));
+	}
+
+	/// The groups `registry` billed.
+	fn billed_groups(registry: &crate::stats::Registry) -> u64 {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.map(|(_, _, traffic)| traffic.groups)
+			.sum()
+	}
+
+	/// Each group a stream carries, as an IETF fetch stream carries several, counts with its
+	/// first delivered frame: never before it, and never for a group reset before one.
+	#[test]
+	fn egress_counts_each_group_with_its_first_delivered_frame() {
+		let stream = Acking::default();
+		let (mut writer, registry) = billing(&stream);
+		let waiter = &kio::Waiter::noop();
+
+		// Two frames of the first group, then one of the second.
+		write_frame(&mut writer, 100, 100);
+		write_frame(&mut writer, 100, 100);
+		writer.group();
+		write_frame(&mut writer, 100, 100);
+
+		stream.ack(1 + 50);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!(billed_groups(&registry), 0, "half a frame delivers no group");
+		stream.ack(1 + 2 * 102);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((200, 2), 1));
+		stream.ack(1 + 3 * 102);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
+
+		// A third group reset before its frame was acknowledged counts nothing.
+		writer.group();
+		write_frame(&mut writer, 100, 100);
+		writer.abort(&Error::Stream(StreamError::Cancel));
+		stream.ack(u64::MAX);
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
 	}
 
 	/// A transport that cannot see acknowledgments bills the bytes the stream took.

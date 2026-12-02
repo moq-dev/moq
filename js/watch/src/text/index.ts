@@ -4,5 +4,5 @@
  *
  * @module
  */
-export * from "./renderer";
-export * from "./source";
+export { Renderer, type RendererInput, type RendererProps } from "./renderer";
+export { renderable, Source, type SourceInput, type SourceOutput, type SourceProps } from "./source";

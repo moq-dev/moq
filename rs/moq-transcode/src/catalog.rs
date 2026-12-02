@@ -167,15 +167,8 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	// it can't be chosen yet, but it can still keep the transcoder waiting.
 	// A disabled rendition ranks last, so it is the source only when nothing enabled is,
 	// and the rungs inherit `enabled: false` rather than the ladder vanishing.
-	let candidates = video
-		.ranked()
-		// A rendition that itself lives in another broadcast can't be subscribed
-		// through this one; composing relative references is a follow-up.
-		.filter(|(_, config)| config.broadcast.is_none())
-		.filter_map(|(name, config)| Some((name, config, codec(config)?)));
-
 	let mut refused = None;
-	for (name, config, codec) in candidates {
+	for (name, config, codec) in candidates(video) {
 		match decoders.probe(codec, config).await {
 			true if dimensions(config).is_some() => return Ok((name.clone(), config.clone())),
 			// A publisher can advertise its codec before it knows its picture: a capture
@@ -202,6 +195,35 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 		Ok(()) if dimensions(config).is_some() => Ok((name.clone(), config.clone())),
 		Ok(()) => Err(Error::NoSource),
 	}
+}
+
+/// The renditions [`choose_source`] considers, best first, with the decoder each needs.
+fn candidates(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig, Codec)> {
+	video
+		.ranked()
+		// A rendition that itself lives in another broadcast can't be subscribed
+		// through this one; composing relative references is a follow-up.
+		.filter(|(_, config)| config.broadcast.is_none())
+		.filter_map(|(name, config)| Some((name, config, codec(config)?)))
+}
+
+/// The rungs `ladder` yields from `video`, decoding what [`choose_source`] picks
+/// on a host that decodes every supported codec. Empty until that rendition can be
+/// sized, and when it admits no rung.
+pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
+	let Some((name, source, _)) = candidates(video).next() else {
+		return Vec::new();
+	};
+	// A rendition that can't be sized, or whose frame rate the encoder refuses,
+	// starts no rung.
+	resolve_rungs(ladder, name, source)
+		.map(|resolved| {
+			resolved
+				.into_iter()
+				.map(|rung| crate::Rung::new(rung.short_side, rung.bitrate))
+				.collect()
+		})
+		.unwrap_or_default()
 }
 
 /// Re-pick the source rendition for a new snapshot, preferring the one already
@@ -273,7 +295,8 @@ fn is_supported_av1(av1: &AV1) -> bool {
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung that isn't strictly below the source.
+/// source aspect ratio and drop any rung larger than the source, at or above its
+/// known bitrate, or at its resolution with its bitrate unknown.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
@@ -449,10 +472,10 @@ impl Anchor {
 		// sub-microsecond change on to a producer that refuses it.
 		let same = match (snapshot.sync.clock, anchored) {
 			(None, None) => true,
-			(Some(a), Some(b)) => match (a.wall.scale(), b.wall.scale()) {
+			(Some(a), Some(b)) => match (a.wall().scale(), b.wall().scale()) {
 				(Some(a_scale), Some(b_scale)) => {
-					a.wall.value() as u128 * b_scale.as_u64() as u128
-						== b.wall.value() as u128 * a_scale.as_u64() as u128
+					a.wall().value() as u128 * b_scale.as_u64() as u128
+						== b.wall().value() as u128 * a_scale.as_u64() as u128
 				}
 				_ => a == b,
 			},
@@ -828,7 +851,10 @@ mod tests {
 	/// A transcode on openh264, so a probe is deterministic and never touches a hardware backend.
 	fn software() -> crate::Config {
 		crate::Config {
-			encoder: moq_video::encode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
 			..Default::default()
 		}
 	}
@@ -888,6 +914,102 @@ mod tests {
 		assert_eq!(names.mint(360), "video/360p.2");
 		assert_eq!(names.mint(360), "video/360p.3");
 		assert_eq!(names.mint(120), "video/120p.2");
+	}
+
+	/// [`Ladder::yields`] names exactly the rungs a transcode resolves on a host that
+	/// decodes everything: the choice of source and every filter on it.
+	#[tokio::test]
+	async fn yields_what_a_transcode_resolves() {
+		let ladder = crate::Config::default().ladder;
+		let mut dimensionless = source(1920, 1080, None);
+		dimensionless.coded_width = None;
+		let mut remote = source(1920, 1080, None);
+		remote.broadcast = Some(Relative::new("../other.hang").unwrap());
+		let mut vp9 = source(1920, 1080, None);
+		vp9.codec = VideoCodec::Unknown("vp09.00.10.08".to_string());
+		let mut disabled = source(1920, 1080, None);
+		disabled.enabled = false;
+		let mut unrated = source(1920, 1080, None);
+		unrated.framerate = Some(f64::NAN);
+		let capped = ladder.rungs()[2].bitrate.as_bps();
+
+		/// A case's name, its renditions, and the short sides it yields.
+		type Case = (&'static str, Vec<(&'static str, VideoConfig)>, Vec<u32>);
+		let cases: Vec<Case> = vec![
+			(
+				"landscape",
+				vec![("video", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			(
+				"portrait",
+				vec![("video", source(1080, 1920, None))],
+				vec![240, 360, 480, 720],
+			),
+			("narrow portrait", vec![("video", source(320, 1080, None))], vec![240]),
+			(
+				"equal, unknown rate",
+				vec![("video", source(1280, 720, None))],
+				vec![240, 360, 480],
+			),
+			(
+				"equal, lower rate",
+				vec![("video", source(1280, 720, Some(9_000_000)))],
+				vec![240, 360, 480, 720],
+			),
+			// At the 480p rung's own maximum, which it must undercut.
+			(
+				"bitrate-capped",
+				vec![("video", source(1920, 1080, Some(capped)))],
+				vec![240, 360],
+			),
+			("too small", vec![("video", source(320, 180, None))], vec![]),
+			(
+				"best first",
+				vec![("low", source(640, 360, None)), ("high", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			("unsized waits", vec![("video", dimensionless.clone())], vec![]),
+			(
+				"unsized ranks last",
+				vec![("low", source(640, 360, None)), ("unsized", dimensionless)],
+				vec![240],
+			),
+			(
+				"remote skipped",
+				vec![("low", source(640, 360, None)), ("remote", remote)],
+				vec![240],
+			),
+			(
+				"unsupported skipped",
+				vec![("low", source(640, 360, None)), ("vp9", vp9)],
+				vec![240],
+			),
+			(
+				"enabled first",
+				vec![("low", source(640, 360, None)), ("off", disabled)],
+				vec![240],
+			),
+			("unusable rate", vec![("video", unrated)], vec![]),
+			("empty", vec![], vec![]),
+		];
+		for (case, renditions, expected) in cases {
+			let mut video = Video::default();
+			for (name, config) in renditions {
+				video.renditions.insert(name.to_string(), config);
+			}
+			let yielded = ladder.yields(&video);
+			let resolved = match choose_source(&video, &mut decodes_all()).await {
+				Ok((name, config)) => resolve_rungs(&ladder, &name, &config)
+					.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
+					.unwrap_or_default(),
+				Err(_) => Vec::new(),
+			};
+			let pairs: Vec<_> = yielded.iter().map(|rung| (rung.short_side, rung.bitrate)).collect();
+			assert_eq!(pairs, resolved, "{case}");
+			let sides: Vec<_> = yielded.iter().map(|rung| rung.short_side).collect();
+			assert_eq!(sides, expected, "{case}");
+		}
 	}
 
 	#[tokio::test]
@@ -966,7 +1088,7 @@ mod tests {
 		video.insert("large", hevc(1920, 1080)).unwrap();
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		match choose_source(&video, &mut Decoders::new(config)).await {
 			Err(Error::Video(moq_video::Error::UnknownDecoder { name, codec, .. })) => {
 				assert_eq!(name, "missing");
@@ -987,7 +1109,7 @@ mod tests {
 
 		// Cached as refused without opening, the shape of a probe that failed once.
 		let mut decoders = Decoders::assume(&[]);
-		decoders.config.kind = moq_video::decode::Kind::Software;
+		decoders.config.backend = moq_video::decode::Backend::Software;
 		let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
 		assert_eq!(name, "avc");
 		assert!(decoders.probe(Codec::H264, &source(640, 360, None)).await);
@@ -1082,7 +1204,7 @@ mod tests {
 	#[tokio::test]
 	async fn each_codec_is_probed_once() {
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		let mut decoders = Decoders::new(config);
 
 		// Every catalog edit reshapes the rendition; the H.265 verdict stands.
@@ -1246,10 +1368,10 @@ mod tests {
 
 		// A minute in, the source's mapping is far from the one a fresh clock would advertise.
 		let ago = Duration::from_secs(60);
-		let _ = moq_net::time::Instant::now();
+		let _ = moq_net::clock::Instant::now();
 		tokio::time::advance(ago).await;
 		let clock = moq_mux::Clock::at(
-			moq_net::time::Instant::now().saturating_sub(ago),
+			moq_net::clock::Instant::now().saturating_sub(ago),
 			kio::clock::wall() - ago,
 		)
 		.unwrap();

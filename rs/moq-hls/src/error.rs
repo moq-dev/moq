@@ -187,10 +187,6 @@ pub enum Error {
 		/// The segment whose media cannot be recorded.
 		segment: u64,
 	},
-
-	/// This CPU lacks a feature the crate's cryptography requires, named in rind's message.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 }
 
 impl Error {
@@ -209,9 +205,8 @@ impl Error {
 	/// Whether the source denied access to a broadcast or track, which a server answers with `403`.
 	pub fn is_denied(&self) -> bool {
 		match self {
-			Self::Moq(moq_net::Error::Unauthorized) | Self::Mux(moq_mux::Error::Moq(moq_net::Error::Unauthorized)) => {
-				true
-			}
+			Self::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+			| Self::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => true,
 			Self::CatalogFailed { source } | Self::MediaFailed { source, .. } => source.is_denied(),
 			_ => false,
 		}
@@ -273,7 +268,9 @@ mod tests {
 	/// A denial stays one however the export wraps it.
 	#[test]
 	fn denial_survives_wrapping() {
-		let denied = Error::Mux(moq_mux::Error::Moq(moq_net::Error::Unauthorized));
+		let denied = Error::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(
+			moq_net::StreamError::Unauthorized,
+		)));
 		let wrapped = Error::CatalogFailed {
 			source: Box::new(Error::MediaFailed {
 				track: "video".into(),
@@ -281,7 +278,7 @@ mod tests {
 			}),
 		};
 		assert!(wrapped.is_denied());
-		assert!(!Error::Moq(moq_net::Error::NotFound).is_denied());
+		assert!(!Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)).is_denied());
 	}
 
 	#[tokio::test]
@@ -292,7 +289,7 @@ mod tests {
 		drop(listener);
 
 		// reqwest reads rustls's process default, as the importer installs it.
-		moq_crypto::provider::install_default().expect("supported CPU");
+		moq_crypto::provider::install_default();
 		let err: Error = reqwest::get(format!("http://user:pass@{address}/media.m3u8?jwt=secret"))
 			.await
 			.expect_err("dial a closed port")

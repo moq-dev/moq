@@ -332,6 +332,26 @@ func NewGroupConsumer(group *moq.GroupConsumer, rendition Rendition) (*GroupCons
 	return &GroupConsumer{inner: inner}, nil
 }
 
+// Resolve returns the broadcast serving rendition. The rendition's Broadcast reference, nil or
+// empty, names broadcast itself; anything else names a sibling relative to it (e.g. "./source").
+// Call it on a rendition that carries a reference before moq.BroadcastConsumer.SubscribeTrack or
+// FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
+// when nil. NewTrackConsumer, FetchGroup, audio.Subscribe, and video.Subscribe resolve it
+// themselves.
+//
+// Errors if broadcast came from a local producer rather than an origin, since a standalone
+// broadcast has no sibling to name.
+func Resolve(ctx context.Context, broadcast *moq.BroadcastConsumer, rendition Rendition) (*moq.BroadcastConsumer, error) {
+	if err := bridge.Rendition(rendition); err != nil {
+		return nil, err
+	}
+	inner, err := bridge.BroadcastConsumer(broadcast).Resolve(ctx, rendition)
+	if err != nil {
+		return nil, err
+	}
+	return bridge.NewBroadcastConsumer(inner).(*moq.BroadcastConsumer), nil
+}
+
 // VideoRendition selects the video rendition the catalog lists under id.
 func VideoRendition(id string, config Video) Rendition {
 	return RenditionVideo{Id: id, Config: config}
@@ -492,14 +512,6 @@ func (m *TrackProducer) Cut() error {
 	return m.inner.Cut()
 }
 
-// Seek draws a group boundary and starts the next group at start.
-//
-// Cut with an explicit start, for a publisher whose group starts have to be
-// deterministic: two encoders aligning per GOP so a consumer can fail over between them.
-func (m *TrackProducer) Seek(start uint64) error {
-	return m.inner.Seek(start)
-}
-
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
 // request for it while a request handler is live. The producer is unusable afterwards.
@@ -534,11 +546,6 @@ func (c *ContainerProducer) Write(payload []byte) error {
 // only needed when it doesn't; MKV, TS, and FLV ignore it.
 func (c *ContainerProducer) Cut() error {
 	return c.inner.Cut()
-}
-
-// Seek starts a new segment and starts its groups at start.
-func (c *ContainerProducer) Seek(start uint64) error {
-	return c.inner.Seek(start)
 }
 
 // Finish finishes every track this container publishes.

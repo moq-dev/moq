@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, channel::mpsc};
 use moq_net::stats::{Message, Registry, SessionInfo, Tier};
-use moq_net::{Error, Identity, Prefix, Prefixes, Timestamp, auth, origin, track};
+use moq_net::{Error, Identity, Prefix, Prefixes, auth, origin, track};
 use support::Kind;
 use support::harness::{MockConnectOptions, MockPair, connect_mock, now, spawn};
 
@@ -29,8 +29,8 @@ const FRAMES: u64 = 4;
 
 /// Close a session at both ends, as a dropped connection does.
 fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// `dialer` connects to `acceptor`, each publishing and subscribing everything, the way
@@ -237,10 +237,11 @@ impl Publisher {
 
 	/// Write group `key` in full.
 	fn group(&self, key: u64) {
-		let mut group = self.track.create_group(moq_net::group::Info { start: key }).unwrap();
+		let mut group = crate::support::LazyGroup::create(&self.track, key);
 		for frame in 0..FRAMES {
-			let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
-			group.write_frame(timestamp, tagged(self.name, key, frame)).unwrap();
+			group
+				.write_frame(group.at_start(), tagged(self.name, key, frame))
+				.unwrap();
 		}
 		group.finish().unwrap();
 	}
@@ -768,7 +769,7 @@ async fn tokened_uplink(dialer: &origin::Producer, acceptor: &origin::Producer) 
 }
 
 /// A grant of the `publish` prefixes, subscribing to everything and lapsing at `expires`.
-fn grant(publish: &[&str], expires: Option<kio::clock::Instant>) -> auth::Grant {
+fn grant(publish: &[&str], expires: Option<kio::clock::Wall>) -> auth::Grant {
 	let mut grant = auth::Grant::all();
 	grant.publish = (publish.iter())
 		.map(|prefix| Prefix::try_from(*prefix).unwrap())
@@ -803,12 +804,13 @@ async fn a_grant_union_crosses_the_scoped_boundary_each_way() {
 	// scope by every grant the acceptor issues, and floors certify only inside it.
 	uplink.server.auth().authorize(&grant(&["local"], None));
 	let wide_expires = kio::clock::now().saturating_add(Duration::from_secs(30));
+	let wide_wall = kio::clock::wall().saturating_add(Duration::from_secs(30));
 	kio::clock::sim::spawn(async move {
 		let mut held = Vec::new();
 		while let Some(request) = requests.next().await {
 			match request.token().as_ref() {
 				b"wide" => {
-					let issued = request.accept(grant(&[""], Some(wide_expires)));
+					let issued = request.accept(grant(&[""], Some(wide_wall)));
 					// Revoking a token's grant once it expires is the acceptor's job.
 					kio::clock::sim::spawn(async move {
 						kio::clock::sleep_until(wide_expires).await;
