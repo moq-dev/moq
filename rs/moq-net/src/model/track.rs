@@ -2637,36 +2637,32 @@ impl TrackState {
 	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
 	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
 	/// reaching it extends it down instead: that opens no gap. A proven copy never folds a gap,
-	/// so what it leaves unaccounted under the floor would hold a reader reaching there, such as
-	/// an oldest read, forever: its arrivals forget it instead, as they forget a run past their
-	/// bound, so the reader asks the source for it rather than wait on the live feed. Their
-	/// forgotten mark is a prefix, so only a run it reaches through accounted keys extends it.
+	/// so a run it left unaccounted under the floor would hold a reader reaching there, such as
+	/// an oldest read, forever: it accounts that run's keys alone instead, leaving the lowest
+	/// arrival where the feed began, so the floor stays put and the reader's fill settles them.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
-		let accounted = self.account_given(run.clone()).unwrap_or(run.end);
-		// The forgotten mark is a prefix, so it extends only over a run it already reaches
-		// through accounted keys: it never gives up a key under the floor the copy did not
-		// forget, which a feed widened later may still deliver.
-		let mark = self.arrivals.forgotten().unwrap_or(0);
-		if self.proven && run.start < accounted && self.arrivals.covers(mark..run.start) {
-			self.arrivals.forget_below(accounted);
-			self.cache.wakes().arrived(run.start..accounted);
-		}
+		self.account_given(run);
 	}
 
 	/// Account `run`, which the publisher accounted for without a group, in the arrivals as
-	/// [`Self::forget_drops`] says, returning the key the accounting starts from, if any.
-	fn account_given(&mut self, run: ops::Range<u64>) -> Option<u64> {
+	/// [`Self::forget_drops`] says.
+	fn account_given(&mut self, run: ops::Range<u64>) {
 		let floor = self.tail_floor();
 		let reaches = self.start == FeedStart::Unknown
 			&& self
 				.arrivals
 				.lowest()
 				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
-		let start = if reaches { run.start } else { run.start.max(floor) };
+		let under = self.proven && !reaches && run.start < floor;
+		let start = if reaches || under {
+			run.start
+		} else {
+			run.start.max(floor)
+		};
 		if start >= run.end {
-			return None;
+			return;
 		}
 		// The highest accounted run starting at or below the run's end touches it when it ends
 		// at or past its start; otherwise it is the run below.
@@ -2683,16 +2679,18 @@ impl TrackState {
 			.end()
 			.and_then(|end| end.tail.pending())
 			.map_or(now, |tail| tail.min(now));
-		self.arrivals.account(start..run.end, since);
+		// Only the keys under the floor leave the lowest arrival where it was.
+		let split = if under { floor.min(run.end) } else { start };
+		self.arrivals.account_below(start..split, since);
+		self.arrivals.account(split..run.end, since);
 		self.bill_arrivals();
 		self.cache.wakes().arrived(start..run.end);
-		Some(start)
 	}
 
 	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
 	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
 	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// Nothing below the tail's floor is accounted, since nothing waits on it.
+	/// Below the tail's floor it is accounted only as [`Self::forget_drops`] says.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
 		self.account_given(run.clone());
 		let now = self.cache.pool().now_wall();
@@ -41053,24 +41051,28 @@ mod test {
 		assert_eq!(fill.start().group..fill.end(), 0..2);
 	}
 
-	/// A forgotten skip below the start that the forgotten prefix does not reach gives up nothing
-	/// else: a key under it the copy never forgot, which a feed widened later may still deliver,
-	/// stays owed.
+	/// A forgotten skip under the start accounts its own keys and nothing else: a key under it
+	/// the copy never forgot, which a feed widened later may still deliver, stays owed, and the
+	/// lowest arrival, the floor's stand-in once the start clears, stays where the feed began.
 	#[test]
 	#[cfg(feature = "async")]
-	fn a_forgotten_skip_past_an_unforgotten_key_marks_nothing_forgotten() {
+	fn a_forgotten_skip_under_the_start_accounts_its_keys_alone() {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 		let mut producer = track_producer_pooled("test", pool.clone());
 		producer.received();
 		producer.proven();
 		producer.start_resolved(10).unwrap();
-		producer.skip_received(8..9);
-		write_group(&producer, 10);
-		elapse(&producer, Duration::from_secs(40));
+		// Reaching past the start, so the keys from it on are where the feed began.
+		producer.skip_received(8..11);
 		write_group(&producer, 11);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 12);
 		pool.sweep();
 		assert!(producer.state.read().drops.is_empty(), "the skip expired");
-		assert_eq!(producer.state.read().arrivals.forgotten(), None, "group 5 stays owed");
+		let state = producer.state.read();
+		assert!(state.arrivals.covers(8..11), "the skip's keys are accounted");
+		assert!(!state.arrivals.covers(5..6), "group 5 stays owed");
+		assert_eq!(state.arrivals.lowest(), Some(10), "the feed still began at 10");
 	}
 
 	/// A copy whose wire names every start forgets the skip below where its feed starts once
@@ -41112,9 +41114,53 @@ mod test {
 			["gap0..3", "g3"],
 			"the fill's answer settles the keys under the start"
 		);
-		// Forgetting them left the floor alone, so a start cleared later opens no gap under it.
+		// Accounting them left the floor alone, so a start cleared later opens no gap under it.
 		producer.start_at(None).unwrap();
 		assert_eq!(producer.state.read().tail_floor(), 2);
+	}
+
+	/// A forgotten skip under the start with unaccounted keys below it still settles a reader
+	/// starting inside it on the fill's answer: the copy accounts the skip's own keys, so the
+	/// live feed owes none of them.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_above_unaccounted_keys_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(8..10);
+		write_group(&producer, 10);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 11);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+
+		let from_eight = Subscription::default()
+			.with_range(8..)
+			.with_max(Duration::from_secs(3600));
+		let mut later = producer.subscribe(from_eight).ordered();
+		let waiter = kio::Waiter::noop();
+		let mut items = Vec::new();
+		for _ in 0..4 {
+			while let Some(Ok(Some(item))) = later.next_item().now_or_never() {
+				items.push(match item {
+					Item::Group(group) => format!("g{}", group.start),
+					Item::Gap { range, .. } => format!("gap{range:?}"),
+				});
+			}
+			match dynamic.poll_requested_fill(&waiter) {
+				Poll::Ready(Ok(fill)) => {
+					let groups = fill.start().group..fill.end();
+					fill.drop_groups(groups);
+				}
+				_ => break,
+			}
+		}
+		// Group 10 went with the pool's window too, and the fill found it gone.
+		assert_eq!(items, ["gap8..11", "g11"]);
 	}
 
 	/// A bounded read owes the keys its local floor keeps out until a skip accounts for them.

@@ -1727,10 +1727,10 @@ export class Producer {
 	// the gap below it too, given up early as a fold would. Nothing below the tail's floor is
 	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
 	// declared start the lowest arrival stands in for that floor, which a lower one still moves
-	// down, so a run reaching it extends it down instead: that opens no gap. A proven copy never
-	// folds a gap, so what it leaves unaccounted under the floor would hold a reader reaching there
-	// forever: its arrivals forget it instead, so the reader asks the source for it. Mirrors the
-	// Rust `TrackState::forget_drops`.
+	// down, so a run reaching it extends it down instead: that opens no gap. Mirrors the Rust
+	// `TrackState::forget_drops`, except that a proven copy accounts nothing under its floor either:
+	// a reader owes the live feed only what lies at or above it (see `owedRuns`), so it asks a fill
+	// for the rest rather than wait on the arrivals there.
 	#forgot(forgotten: readonly Run[]): void {
 		for (const run of forgotten) {
 			const floor = this.#tailFloor();
@@ -1738,14 +1738,6 @@ export class Producer {
 			const reaches =
 				this.#feedStart() === undefined && lowest !== undefined && run.start < lowest && lowest <= run.end;
 			let start = reaches ? run.start : max(run.start, floor);
-			const accounted = min(start, run.end);
-			// The forgotten mark is a prefix: it extends only over a run it reaches through accounted
-			// keys, so it never gives up a key the copy did not forget.
-			const mark = this.#arrivals.forgotten ?? 0n;
-			if (this.#proven && run.start < accounted && this.#arrivals.covers(mark, run.start)) {
-				this.#arrivals.forgetBelow(accounted);
-				this.#owe();
-			}
 			if (start >= run.end) continue;
 			// The highest run starting at or below the run's end touches it when it ends at or past
 			// its start; otherwise it is the run below.

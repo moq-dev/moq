@@ -185,6 +185,15 @@ impl Ledger {
 		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
 	}
 
+	/// [`Self::account`] `groups` without moving [`Self::lowest`]: keys under where the feed
+	/// began that its publisher accounted for, which a feed declaring no start must not take
+	/// for its beginning.
+	pub fn account_below(&mut self, groups: Range<u64>, now: Instant) {
+		let lowest = self.lowest;
+		self.account(groups, now);
+		self.lowest = lowest;
+	}
+
 	/// Account a live arrival, refreshing a cached incarnation even if its key was
 	/// accounted before. Its gap ages stay unchanged, but readers must revisit a refusal.
 	pub fn arrive(&mut self, key: u64, now: Instant) {
@@ -361,13 +370,6 @@ impl Ledger {
 	/// is still owed.
 	pub fn forgotten(&self) -> Option<u64> {
 		self.forgotten
-	}
-
-	/// Forget, on a proven ledger, whatever it was told below `end` and does not cover, as
-	/// shedding its lowest runs does: a key there is asked again rather than waited for.
-	pub fn forget_below(&mut self, end: u64) {
-		debug_assert!(self.proven, "only a proven ledger forgets what it never gives up on");
-		self.forgotten = Some(self.forgotten.map_or(end, |below| below.max(end)));
 	}
 
 	/// How long a gap is waited for once a later group opened it.
