@@ -9,7 +9,6 @@ import math
 import os
 import re
 import statistics
-import subprocess
 import time
 import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
@@ -144,6 +143,8 @@ def paired(directory, commit):
         return None
     if len(bases) != 1:
         raise ValueError(f"swole reports disagree on their paired base: {sorted(map(str, bases))}")
+    if commit is None:
+        raise ValueError(f"paired swole reports need the commit they measured in {directory / 'commit'}")
     cases = []
     for label, data in reports.items():
         if label in alone:
@@ -709,7 +710,10 @@ def main():
     args = parser.parse_args()
     if args.command == "rust":
         write(args.output, rust(args.directory))
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        # The commit the run measured, which the run records as it starts: the checkout
+        # converting it may have moved on since.
+        path = args.directory / "commit"
+        commit = path.read_text().strip() if path.exists() else None
         if (comparison := paired(args.directory, commit)) is not None:
             args.output.with_name("paired.json").write_text(json.dumps(comparison, indent=2) + "\n")
     elif args.command == "gate":

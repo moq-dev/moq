@@ -181,6 +181,8 @@ class NightlyTest(unittest.TestCase):
                 NIGHTLY_FAIL=fail,
                 BASH_ENV="/dev/null",
                 CARGO_TARGET_DIR=str(scratch / "target"),
+                # Stubs measure nothing, so they need not wait for another session's benchmark.
+                BENCH_LOCK_HELD="1",
             )
             for name in ("BENCH_BASE", "NEXTEST_PROFILE", "NIGHTLY_NO_JUNIT", "NIGHTLY_UNMATCHED", "NIGHTLY_FAIL_LIKE"):
                 env.pop(name, None)

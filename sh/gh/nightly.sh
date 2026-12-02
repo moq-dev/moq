@@ -43,12 +43,22 @@ if [[ -n $report ]]; then
     root=$(git rev-parse --show-toplevel)
     out=${BENCH_RESULTS:-$root/target/bench/nightly/$1}
     mkdir -p "$out"
-    rm -rf "$out/report.json" "$out/paired.json" "$out/unpaired" "$out/raw" "$out/swole"
+    rm -rf "$out/report.json" "$out/paired.json" "$out/unpaired" "$out/raw" "$out/swole" "$out/commit"
     mkdir -p "$out/raw" "$out/swole"
+    # The commit measured, for the report to label its times with however the checkout moves.
+    git -C "$root" rev-parse HEAD >"$out/commit"
 fi
 
 # shellcheck source=sh/checks.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
+
+# Timed under the host's benchmark lock, as `just bench` is, so another session's benchmark
+# never loads the host during a sample.
+if [[ $report == rust ]]; then
+    # shellcheck source=bench/lock.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/../../bench/lock.sh"
+    bench_lock "$0" "$@"
+fi
 
 # Time one label's benchmarks with swole, paired with the base when there is one, keeping
 # every measure in its report (see bench/README.md). When a pair fails, as when the base's
@@ -170,6 +180,10 @@ case "$1" in
             --bench openh264
         swole audio-capture -p moq-audio --features capture --bench capture
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
+        # One fixture for every process on both sides, so each verifies the same keys and
+        # tokens and none regenerates them.
+        VERIFY_FIXTURE=$(mktemp -d)/verify
+        export VERIFY_FIXTURE
         swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify --bench jwt
         ;;
     rust-uring)

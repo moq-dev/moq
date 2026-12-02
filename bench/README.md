@@ -36,9 +36,14 @@ nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p m
 ```
 
 `just bench` runs the same command under the benchmark lock, passing its
-arguments through; without Cargo selectors it builds every bench target. A
+arguments through. Without Cargo selectors, Cargo picks the default members' bench
+targets whose required features are on, which leaves out `moq-gst` (outside the
+default members), feature-gated targets such as moq-stats' `producer_tick`, and
+cases behind a feature such as moq-net's `fuzz`. The Nightly groups name every
+target and feature: `BENCH_BASE=<commit> just gh nightly <group>` pairs one group
+with a commit. A
 benchmark is named by its file, module, function, and argument, such as
-`rs/moq-net/benches/varint.rs::varint::encode[1]`; `--benchmarks <file>` times
+`rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07-wip]`; `--benchmarks <file>` times
 only those a file names, one a line, and `--report <file>` writes every measure
 as JSON. A paired run builds the base in a worktree under `~/.cache/swole`,
 kept warm for the next run, then takes samples of both sides in alternating
@@ -232,8 +237,9 @@ CPUs the run may use.
 
 `moq-uring`'s `worker_turns` target also measures QUIC request/reply on one
 worker, sweeping 1 or 16 connections against 64 B or 256 KiB replies. It
-prints rounds and counter deltas for turns, passes, enters and received
-datagrams, so counts per round can be compared alongside timing. The existing nightly `rust-shared` group runs these cases.
+records the worker's turns, passes, enters and received datagrams per round as
+swole counters (`worker_turns`, `worker_passes`, `worker_enters`,
+`worker_rx_datagrams`), which swole reports beside each time. The existing nightly `rust-shared` group runs these cases.
 
 ```bash
 nix develop --command just bench -- -p moq-uring --bench worker_turns
@@ -832,7 +838,7 @@ The table includes these measurements:
   nanoseconds per call at this commit (a self-timed benchmark's is the
   duration it returns, which kuic's `receive` and `receive_bursts` targets
   measure as the server's thread CPU), named `rust/<label>/<benchmark>`, such
-  as `rust/net/rs/moq-net/benches/varint.rs::varint::encode[1]`. The label is
+  as `rust/net/rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07-wip]`. The label is
   the group's swole run, so a workspace of its own (`qmux`, `auth`) stays
   apart. A label that times no benchmark at this commit fails its group. The
   paired comparison below assesses a change.

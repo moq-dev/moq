@@ -732,6 +732,8 @@ struct Control {
 	round: AtomicU64,
 	/// Workers done with the current round.
 	done: AtomicUsize,
+	/// Workers parked waiting for a round.
+	parked: AtomicUsize,
 }
 
 const STOP: u64 = u64::MAX;
@@ -746,10 +748,7 @@ impl Crew {
 				thread::spawn(move || {
 					let mut seen = 0;
 					loop {
-						seen = spin(|| {
-							let round = control.round.load(Ordering::Acquire);
-							(round != seen).then_some(round)
-						});
+						seen = next_round(&control, seen);
 						if seen == STOP {
 							return;
 						}
@@ -765,7 +764,14 @@ impl Crew {
 	/// Run one pass on every worker and wait for all of them.
 	fn run(&self) {
 		self.control.done.store(0, Ordering::Relaxed);
-		self.control.round.fetch_add(1, Ordering::Release);
+		// Sequentially consistent with a worker's `parked` and its recheck of `round`, so either
+		// it sees this round before parking or this sees it parked.
+		self.control.round.fetch_add(1, Ordering::SeqCst);
+		if self.control.parked.load(Ordering::SeqCst) > 0 {
+			for thread in &self.threads {
+				thread.thread().unpark();
+			}
+		}
 		let threads = self.threads.len();
 		spin(|| {
 			// A panicked worker never reports done, so fail instead of spinning forever.
@@ -777,13 +783,46 @@ impl Crew {
 
 impl Drop for Crew {
 	fn drop(&mut self) {
-		self.control.round.store(STOP, Ordering::Release);
+		self.control.round.store(STOP, Ordering::SeqCst);
+		for thread in &self.threads {
+			thread.thread().unpark();
+		}
 		for thread in self.threads.drain(..) {
 			let result = thread.join();
 			// Already unwinding from `run`'s check: a second panic would abort.
 			if !thread::panicking() {
 				result.expect("worker panicked");
 			}
+		}
+	}
+}
+
+/// Waits a worker spins before yielding, and then yields before parking.
+const SPINS: u32 = 1_000;
+const YIELDS: u32 = 10_000;
+
+/// Waits for the round after `seen`: spinning, then yielding, then parked once the round is
+/// long in coming, as between samples. A paired run keeps the other revision's crew alive beside
+/// the timed one, and a crew still yielding would compete with it for the CPUs.
+fn next_round(control: &Control, seen: u64) -> u64 {
+	let mut waits = 0u32;
+	loop {
+		let round = control.round.load(Ordering::SeqCst);
+		if round != seen {
+			return round;
+		}
+		if waits < SPINS {
+			waits += 1;
+			std::hint::spin_loop();
+		} else if waits < SPINS + YIELDS {
+			waits += 1;
+			thread::yield_now();
+		} else {
+			control.parked.fetch_add(1, Ordering::SeqCst);
+			if control.round.load(Ordering::SeqCst) == seen {
+				thread::park();
+			}
+			control.parked.fetch_sub(1, Ordering::SeqCst);
 		}
 	}
 }

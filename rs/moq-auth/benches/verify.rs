@@ -15,7 +15,7 @@
 //! Validity checks read a [`Manual`](kio::clock::Manual) clock, so every run decides the
 //! same way. Keys and tokens are generated once per process into a temporary directory, or
 //! into `VERIFY_FIXTURE` when set; point repeated runs at one directory so they verify
-//! identical signatures.
+//! identical signatures. The key `rotate` replaces lives in each process's own directory.
 //!
 //! Run with `cargo bench --manifest-path rs/moq-auth/Cargo.toml --bench verify`.
 
@@ -187,7 +187,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
 	RUNTIME.runtime.block_on(future)
 }
 
-/// Where `main` puts the fixture unless `VERIFY_FIXTURE` names a directory.
+/// This process's own directory: the fixture, unless `VERIFY_FIXTURE` names one, and the key
+/// `rotate` replaces, which processes sharing a fixture must not replace under each other.
 static TEMPORARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// The generated keys and tokens, built on first use.
@@ -476,7 +477,10 @@ fn crowd(crowd: Crowd) -> Clients {
 		),
 		// Tokens from both versions while the key is replaced and removed underneath them.
 		"rotate" => {
-			let live = root.join("rotate").join("live");
+			let live = TEMPORARY
+				.get()
+				.expect("main sets the temporary directory")
+				.join("rotate-live");
 			rotate_key(&live, 0);
 			(
 				Keys::Dir(live.clone()),
@@ -640,8 +644,8 @@ fn rotate_key(dir: &Path, version: usize) {
 			return;
 		}
 	};
-	let staged = dir.join(format!("{}-{version}.tmp", std::process::id()));
-	std::fs::copy(dir.parent().unwrap().join(source), &staged).unwrap();
+	let staged = dir.join(format!("{version}.tmp"));
+	std::fs::copy(fixture().join("rotate").join(source), &staged).unwrap();
 	std::fs::rename(&staged, &live).unwrap();
 }
 

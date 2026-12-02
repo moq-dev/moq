@@ -32,8 +32,7 @@
 //! Delivery uses expiry-only pools: history expires between rounds outside timing,
 //! so byte pressure cannot shed unread frames during a batch.
 //! `SESSION_EXPIRY_ONLY=1` advances the cache clock by a second instead of the 30s
-//! expiry window, retaining 30 rounds for profiling. It reports groups written and
-//! charged cache bytes every 10s during long runs.
+//! expiry window, retaining 30 rounds for profiling.
 //!
 //! `session_join_*` times a new viewer connecting, resolving a broadcast, and
 //! receiving its latest group, swept over what the relays already announce.
@@ -88,7 +87,7 @@ pub(crate) mod mock;
 mod schedule;
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 pub(crate) use harness::MockConnectOptions;
@@ -745,8 +744,6 @@ pub(crate) struct Room<B: Backend> {
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
 	cache_now: moq_net::clock::Instant,
-	/// Under `SESSION_EXPIRY_ONLY`, when rounds began and when the next cache sample is due.
-	report: Option<(Instant, Duration)>,
 }
 
 impl<B: Backend> Room<B> {
@@ -818,7 +815,6 @@ impl<B: Backend> Room<B> {
 				.collect(),
 			next: vec![0; shape.total()],
 			cache_now: moq_net::clock::Instant::now(),
-			report: None,
 		};
 		room.writing.resize_with(room.watched.len(), || None);
 		room.reading.resize_with(shape.viewers * shape.watch, || None);
@@ -851,9 +847,6 @@ impl<B: Backend> Room<B> {
 				blocked > blocked_before,
 				"the constrained fixture must exercise flow control"
 			);
-		}
-		if std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
-			room.report = Some((Instant::now(), Duration::from_secs(10)));
 		}
 		if shape.fetch && shape.relays == 1 {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
@@ -897,17 +890,6 @@ impl<B: Backend> Room<B> {
 			});
 		for pool in self.pools() {
 			pool.poll(self.cache_now, &kio::Waiter::noop());
-		}
-		if let Some((began, next)) = self.report
-			&& began.elapsed() >= next
-		{
-			eprintln!(
-				"cache sample: elapsed={:.1}s groups={} charged={}",
-				began.elapsed().as_secs_f64(),
-				self.groups,
-				self.pools().map(cache::Pool::used).sum::<u64>()
-			);
-			self.report = Some((began, next + Duration::from_secs(10)));
 		}
 	}
 

@@ -126,14 +126,17 @@ fn dials(case: Case) -> Dials {
 	)
 	.expect("endpoint");
 
-	// Handshakes into a socket nobody reads stay in flight for the run, until the 30s
-	// handshake timeout ends them.
+	// Handshakes into a socket nobody reads stay in flight until their handshake timeout,
+	// which outlasts any run: swole may keep a benchmark's process sampling past the default 30s.
 	let hole = UdpSocket::bind("[::1]:0").expect("bind");
 	let into_hole = hole.local_addr().expect("addr");
 	let config = Rc::new(dial_config());
+	let mut held = dial_config();
+	held.transport.handshake_timeout = std::time::Duration::from_secs(24 * 60 * 60);
+	let held = Rc::new(held);
 	let mut background: Vec<Dial<'static>> = (0..case.handshakes)
 		.map(|_| {
-			let (endpoint, config) = (endpoint.clone(), config.clone());
+			let (endpoint, config) = (endpoint.clone(), held.clone());
 			Box::pin(async move { endpoint.connect(&config, into_hole, "localhost").await }) as Dial<'static>
 		})
 		.collect();

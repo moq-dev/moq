@@ -31,7 +31,7 @@ If the swole bench-harness conversion ([moq-dev/moq#9854](https://github.com/moq
 2. Bridging the Rust micro-benchmarks (`relay_session_*`, `annexb-export-frames`, `container-export*`, and the supplemental target) across the harness switch using a baseline that actually contains each target:
    - For targets present on `origin/release`, pair `origin/release` against `#9854`'s pre-conversion parent under Criterion.
    - For flagged Nightly targets missing from `origin/release` (such as `relay_session_*` and `container-export-idle/*`), pair the original pre-regression Nightly baseline (`628ff8199d` / `b29b90be29`) against `#9854`'s pre-conversion parent under Criterion (same fixture and timing harness on both revisions).
-   - Then pair `#9854`'s merge commit against the final cut candidate under `swole`, and confirm with instruction counts (`just rs instructions`) across `#9854` that the harness conversion itself hides no regression.
+   - Then pair `#9854`'s merge commit against the final cut candidate under `swole`. The conversion step itself goes unmeasured: swole pairs benchmarks by exact name, and `#9854` renames every one, so neither timing nor instruction counts compare across it. Record that gap in `.github/release-perf.md`.
 
 Record `/proc/loadavg`, re-run every slower or larger case in alternating rounds with instruction counts (or heap profiles for RSS), fix accidental regressions, record accepted costs with the feature and PR each pays for in `.github/release-perf.md`, and confirm the Nightly paired regressions above are resolved or explained.
 
