@@ -281,8 +281,8 @@ pub enum Error {
 }
 
 impl Error {
-	/// The error for a rendition whose container this build does not recognize.
-	pub(crate) fn unsupported_container(container: &hang::catalog::UnknownContainer) -> Self {
+	/// The error for a rendition whose container this build does not support.
+	pub(crate) fn unsupported_container(container: &hang::catalog::Container) -> Self {
 		Self::UnsupportedContainer(container.kind().to_string())
 	}
 

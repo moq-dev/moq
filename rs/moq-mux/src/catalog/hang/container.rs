@@ -58,7 +58,7 @@ impl Wire {
 			hang::catalog::Container::Loc => Ok(Self::loc(kind)),
 			hang::catalog::Container::Raw => Ok(Self::raw(kind)),
 			hang::catalog::Container::Cts => Ok(Self::cts(kind)),
-			hang::catalog::Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
+			other => Err(crate::Error::unsupported_container(other)),
 		}
 	}
 

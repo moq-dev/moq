@@ -14,6 +14,7 @@ use serde_with::{base64::Base64, serde_as};
 /// rendition using a future container does not take down the rest of the catalog. Such a
 /// rendition must be ignored by consumers. A `kind` that is absent or not a string is malformed.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Container {
 	/// A QUIC varint timestamp prefix followed by the raw codec payload.
 	/// Timestamps are in microseconds.
@@ -40,6 +41,20 @@ pub enum Container {
 
 	/// A container this build does not recognize, preserved verbatim.
 	Unknown(UnknownContainer),
+}
+
+impl Container {
+	/// The `kind` as it appears on the wire.
+	pub fn kind(&self) -> &str {
+		match self {
+			Self::Legacy => "legacy",
+			Self::Cmaf { .. } => "cmaf",
+			Self::Loc => "loc",
+			Self::Raw => "raw",
+			Self::Cts => "cts",
+			Self::Unknown(unknown) => unknown.kind(),
+		}
+	}
 }
 
 /// The raw JSON of a container whose `kind` is not recognized.

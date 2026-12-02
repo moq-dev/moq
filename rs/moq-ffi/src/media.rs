@@ -86,8 +86,8 @@ impl MoqContainer {
 			hang::catalog::Container::Loc => Some(Self::Loc),
 			hang::catalog::Container::Raw => Some(Self::Raw),
 			hang::catalog::Container::Cts => Some(Self::Cts),
-			hang::catalog::Container::Unknown(unknown) => {
-				tracing::warn!(kind = unknown.kind(), "ignoring unknown container");
+			other => {
+				tracing::warn!(kind = other.kind(), "ignoring unknown container");
 				None
 			}
 		}
