@@ -222,7 +222,7 @@ group.finish()?;
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need moq-lite-07. A scale-less track you publish writes timestamp 0 on moq-lite-05/06.
+A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need moq-lite-07. A scale-less track you publish stamps each frame on moq-lite-05/06 with its group's key, and each datagram with its sequence (0 past `2^61 - 1`).
 
 ### Auto-trait changes
 

@@ -9301,9 +9301,9 @@ mod serve_group_test {
 		}
 	}
 
-	/// A scale-less track's frames carry no time: 0 as milliseconds on lite-05/06, which cannot
-	/// encode a scale-less track, whatever their key (one at 2^61 would overflow a zigzag delta),
-	/// and nothing on lite-07, where each frame takes its group's start. A timed track carries
+	/// A scale-less track's frames carry no time: their key as milliseconds on lite-05/06, which
+	/// cannot encode a scale-less track, or 0 from 2^61 (whose zigzag delta would overflow), and
+	/// nothing on lite-07, where each frame takes its group's start. A timed track carries
 	/// its own timestamps on every version from lite-05, and nothing before lite-05 carries one.
 	#[test]
 	fn a_scale_less_track_goes_out_untimed() {

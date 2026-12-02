@@ -396,7 +396,8 @@ impl Version {
 	///
 	/// Lite05 and Lite06 always carry one, and those published drafts treat a TRACK_INFO
 	/// `Timescale` of 0 as invalid, so their wire forces a scale-less track to declare
-	/// milliseconds. Its frames and datagrams then carry 0, which receivers drop.
+	/// milliseconds. Its frames and datagrams then carry their key (0 past `2^61 - 1`), which
+	/// receivers drop.
 	pub(crate) fn wire_timescale(self, timescale: Option<crate::Timescale>) -> Option<crate::Timescale> {
 		match self {
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 => None,

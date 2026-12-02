@@ -38,7 +38,7 @@ Rewrites:
   > ### A timed track never rewinds; moq-lite-05/06 copies arrive untimed (#5803, [#9028](https://github.com/moq-dev/moq/pull/9028), [#9954](https://github.com/moq-dev/moq/pull/9954))
   >
   > A group's key is its first frame's timestamp, so group order is media order: `append_group` at or below a group the track holds fails with `TimestampMismatch`, and `@moq/net` throws it the same way. A group received over moq-lite-07 or moq-transport is keyed and checked the same way; a moq-transport group's time is its Group ID.
-  > moq-lite-05/06 carry no media time: a track received over them arrives untimed (`timescale: None`), timed tracks included, its groups keyed by their wire sequence and each frame and datagram stamped `Timestamp::unscaled(key)`. `track::Info::legacy` is gone. A timed track still sends its real timestamps over them, and a scale-less one sends 0.
+  > moq-lite-05/06 carry no media time: a track received over them arrives untimed (`timescale: None`), timed tracks included, its groups keyed by their wire sequence and each frame and datagram stamped `Timestamp::unscaled(key)`. `track::Info::legacy` is gone. A timed track still sends its real timestamps over them, and a scale-less one stamps each frame with its group's key (0 past `2^61 - 1`).
   > Read media time from the payload (hang's legacy, LOC, and CMAF containers carry it), or connect over moq-lite-07 end to end: hang's `raw` and `cts` containers read the transport timestamp and need it.
   > A publisher whose timeline restarts, such as an HLS `EXT-X-DISCONTINUITY` that resets decode times, publishes a new broadcast instead.
 
