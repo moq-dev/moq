@@ -102,4 +102,3 @@ What the first pass learned:
   it.
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 finishing, then re-checks only what m2 landed after this pass before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
-
