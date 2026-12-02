@@ -1,7 +1,22 @@
-publishing smoke-js-web-4077-7228.hang (fake camera, vite) to https://cdn.moq.dev/anon
+publishing smoke-js-web-4425-20660.hang (fake camera, vite) to https://cdn.moq.dev/anon
 [page] negotiated protocol: moq-lite-06
 [page] announced: prefix=
 [page] announce: prefix=
+[page] announce: broadcast=smoke-js-web-4425-20660.hang active=true
+[page] announced: broadcast=moq-radio/my-music active=true
+[page] announced: broadcast=moq-radio/my-music/tags/block-tales active=true
+[page] announced: broadcast=moq-radio/my-music/tags/celeste active=true
+[page] announced: broadcast=moq-radio/my-music/tags/cover active=true
+[page] announced: broadcast=moq-radio/my-music/tags/deltarune active=true
+[page] announced: broadcast=moq-radio/my-music/tags/hollow-knight active=true
+[page] announced: broadcast=moq-radio/my-music/tags/metal active=true
+[page] announced: broadcast=moq-radio/my-music/tags/nerd active=true
+[page] announced: broadcast=moq-radio/my-music/tags/normal active=true
+[page] announced: broadcast=moq-radio/my-music/tags/rock active=true
+[page] announced: broadcast=moq-radio/my-music/tags/undertale active=true
+[page] announced: broadcast=moq-radio/my-music/tags/ut-dr active=true
+[page] announced: broadcast=moq-radio/my-music/tags/video-game active=true
+[page] announced: broadcast=moq-radio/my-music/tags/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/ibomb active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock/dawnfall active=true
@@ -18,16 +33,22 @@ publishing smoke-js-web-4077-7228.hang (fake camera, vite) to https://cdn.moq.de
 [page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/undertale active=true
 [page] announced: broadcast=moq-radio/test/ibomb/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/ibomb/vocaloid/mirror-modulation active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/block-tales active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/deltarune active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/undertale active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/ut-dr active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/vg active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/vocaloid active=true
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] announce: broadcast=smoke-js-web-4077-7228.hang active=true
-[page] track info: broadcast=smoke-js-web-4077-7228.hang track=catalog.json
-[page] track info: broadcast=smoke-js-web-4077-7228.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4077-7228.hang track=catalog.json
-[page] track info: broadcast=smoke-js-web-4077-7228.hang track=video
-[page] track info: broadcast=smoke-js-web-4077-7228.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4077-7228.hang track=video
-[page] subscribe update: broadcast=smoke-js-web-4077-7228.hang track=video
-[page] publish error: broadcast=smoke-js-web-4077-7228.hang track=video error=remote error: 1
+[page] track info: broadcast=smoke-js-web-4425-20660.hang track=catalog.json
+[page] track info: broadcast=smoke-js-web-4425-20660.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4425-20660.hang track=catalog.json
+[page] track info: broadcast=smoke-js-web-4425-20660.hang track=video
+[page] track info: broadcast=smoke-js-web-4425-20660.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4425-20660.hang track=video
+[page] subscribe update: broadcast=smoke-js-web-4425-20660.hang track=video
+[page] publish error: broadcast=smoke-js-web-4425-20660.hang track=video error=remote error: 1
 [page] datagram send stopped: sub=1 error=remote error: 1
-[page] publish error: broadcast=smoke-js-web-4077-7228.hang track=catalog.json error=remote error: 1
-[page] datagram send stopped: sub=0 error=remote error: 1
+[page] publish error: broadcast=smoke-js-web-4425-20660.hang track=catalog.json error=The stream was aborted by the remote server
+[page] datagram send stopped: sub=0 error=The stream was aborted by the remote server

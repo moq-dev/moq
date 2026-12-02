@@ -1,6 +1,20 @@
 [page] negotiated protocol: moq-lite-06
 [page] announced: prefix=
 [page] announce: prefix=
+[page] announced: broadcast=moq-radio/my-music active=true
+[page] announced: broadcast=moq-radio/my-music/tags/block-tales active=true
+[page] announced: broadcast=moq-radio/my-music/tags/celeste active=true
+[page] announced: broadcast=moq-radio/my-music/tags/cover active=true
+[page] announced: broadcast=moq-radio/my-music/tags/deltarune active=true
+[page] announced: broadcast=moq-radio/my-music/tags/hollow-knight active=true
+[page] announced: broadcast=moq-radio/my-music/tags/metal active=true
+[page] announced: broadcast=moq-radio/my-music/tags/nerd active=true
+[page] announced: broadcast=moq-radio/my-music/tags/normal active=true
+[page] announced: broadcast=moq-radio/my-music/tags/rock active=true
+[page] announced: broadcast=moq-radio/my-music/tags/undertale active=true
+[page] announced: broadcast=moq-radio/my-music/tags/ut-dr active=true
+[page] announced: broadcast=moq-radio/my-music/tags/video-game active=true
+[page] announced: broadcast=moq-radio/my-music/tags/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/ibomb active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock/dawnfall active=true
@@ -17,13 +31,19 @@
 [page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/undertale active=true
 [page] announced: broadcast=moq-radio/test/ibomb/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/ibomb/vocaloid/mirror-modulation active=true
-[page] announced: broadcast=smoke-rust-4077-18600.hang active=true
-[page] subscribe start: id=0 broadcast=smoke-rust-4077-18600.hang track=catalog.json
+[page] announced: broadcast=moq-radio/test/my-music-dev active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/block-tales active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/deltarune active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/undertale active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/ut-dr active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/vg active=true
+[page] announced: broadcast=moq-radio/test/my-music-dev/tags/vocaloid active=true
+[page] announced: broadcast=smoke-rust-4425-9614.hang active=true
+[page] subscribe start: id=0 broadcast=smoke-rust-4425-9614.hang track=catalog.json
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] subscribe ok: id=0 broadcast=smoke-rust-4077-18600.hang track=catalog.json
-[page] received catalog hang smoke-rust-4077-18600.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=1 broadcast=smoke-rust-4077-18600.hang track=0.avc3
-[page] subscribe ok: id=1 broadcast=smoke-rust-4077-18600.hang track=0.avc3
-[page] skipping slow groups: track=0.avc3 0 -> 1 count=1
-[page] subscribe update: id=1 broadcast=smoke-rust-4077-18600.hang track=0.avc3
-decoded 24 frames from smoke-rust-4077-18600.hang (vite)
+[page] subscribe ok: id=0 broadcast=smoke-rust-4425-9614.hang track=catalog.json
+[page] received catalog hang smoke-rust-4425-9614.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=1 broadcast=smoke-rust-4425-9614.hang track=0.avc3
+[page] subscribe ok: id=1 broadcast=smoke-rust-4425-9614.hang track=0.avc3
+[page] subscribe update: id=1 broadcast=smoke-rust-4425-9614.hang track=0.avc3
+decoded 20 frames from smoke-rust-4425-9614.hang (vite)
