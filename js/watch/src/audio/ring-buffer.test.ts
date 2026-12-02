@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { AudioRingBuffer } from "./ring-buffer";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 // Rings that play exactly what they hold: on a shared clock pinned to the playhead, nothing lags it,
 // so every hop holds.

@@ -10,14 +10,14 @@ import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Derived, Effect, Signal } from "@moq/signals";
-import type * as Audio from "./audio";
-import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast";
-import { formatDuration, parseDuration } from "./duration";
-import { checkName, Echo } from "./echo";
-import { Player } from "./player";
-import { type Delay, STRETCH, type Sync } from "./sync";
-import type * as Text from "./text";
-import type * as Video from "./video";
+import type * as Audio from "./audio/index.ts";
+import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
+import { formatDuration, parseDuration } from "./duration.ts";
+import { checkName, Echo } from "./echo.ts";
+import { Player } from "./player.ts";
+import { type Delay, STRETCH, type Sync } from "./sync.ts";
+import type * as Text from "./text/index.ts";
+import type * as Video from "./video/index.ts";
 
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
@@ -401,7 +401,7 @@ export default class MoqWatch extends HTMLElement {
 		this.signals.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
 		this.signals.run((effect) => {
 			const delay = effect.get(this.controls.delay);
-			this.#reflect(effect, "delay", delay instanceof Duration ? formatDuration(delay) : delay);
+			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
 		});
 		this.signals.run((effect) =>
 			this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))),
@@ -664,9 +664,9 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set delay(value: Delay) {
-		if (!(value instanceof Duration) && value !== "auto" && value !== "instant")
+		if (!Duration.is(value) && value !== "auto" && value !== "instant")
 			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
-		this.controls.delay.set(parseDelay(value instanceof Duration ? formatDuration(value) : value));
+		this.controls.delay.set(parseDelay(Duration.is(value) ? formatDuration(value) : value));
 		this.#accept("delay");
 	}
 
@@ -685,7 +685,7 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set lookahead(value: Duration) {
-		if (!(value instanceof Duration)) throw invalidAttribute("lookahead", value, "a Duration");
+		if (!Duration.is(value)) throw invalidAttribute("lookahead", value, "a Duration");
 		this.controls.lookahead.set(parseLookahead(formatDuration(value)));
 		this.#accept("lookahead");
 	}
@@ -703,7 +703,7 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set stretch(value: Duration) {
-		if (!(value instanceof Duration)) throw invalidAttribute("stretch", value, "a Duration");
+		if (!Duration.is(value)) throw invalidAttribute("stretch", value, "a Duration");
 		this.controls.stretch.set(parseStretch(formatDuration(value)));
 		this.#accept("stretch");
 	}

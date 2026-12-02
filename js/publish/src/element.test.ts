@@ -40,7 +40,7 @@ afterAll(() => {
 	globalThis.HTMLVideoElement = originalVideo;
 });
 
-const { default: MoqPublish } = await import("./element");
+const { default: MoqPublish } = await import("./element.ts");
 
 // Effects rerun in a later task, so each check waits one out.
 const settle = () => yieldNow();
