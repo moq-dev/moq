@@ -505,13 +505,23 @@ impl Backend for MediaCodec {
 		let qp = match (self.qp.min, self.qp.max) {
 			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
 			(Some(min), None) => format!(", QP floor {min} requested"),
-			(None, Some(max)) => format!(", QP ceiling {max} requested"),
+			(None, Some(max)) => format!(", QP ceiling {max} requested, no floor"),
 			(None, None) => String::new(),
 		};
 		Applied::unconfirmed(format!(
 			"low-latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
 		))
 	}
+}
+
+/// The quantizer floor to request: [`Qp::min`], or 0 under a ceiling alone.
+///
+/// A ceiling below the codec's own floor has to pull it down, and the NDK
+/// cannot read that floor before the codec is configured, so a ceiling alone
+/// asks for no lower bound rather than leave a floor above it. Under CBR the
+/// codec aims at the bitrate either way.
+fn requested_floor(qp: Qp) -> Option<u8> {
+	qp.min.or(qp.max.map(|_| 0))
 }
 
 /// The MIME type MediaCodec names `codec` by.
@@ -560,7 +570,7 @@ fn encoder_format(config: &Config, mime: &str) -> Result<MediaFormat, Error> {
 	format.set_i32(KEY_MAX_B_FRAMES, 0);
 	// Quantizer bounds are requests too: a codec may ignore them, and none
 	// reports whether it did.
-	if let Some(min) = config.qp.min {
+	if let Some(min) = requested_floor(config.qp) {
 		format.set_i32(KEY_VIDEO_QP_MIN, min.into());
 	}
 	if let Some(max) = config.qp.max {
@@ -796,8 +806,9 @@ mod tests {
 		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
 	}
 
-	/// The format asks for exactly the bounds the config sets, and for none
-	/// when it sets none, so the codec keeps its own.
+	/// The format asks for exactly the bounds the config sets, a floor of 0
+	/// under a ceiling alone, and none when it sets none, so the codec keeps
+	/// its own.
 	#[test]
 	fn the_qp_bounds_reach_the_format() {
 		for qp in [
@@ -811,7 +822,8 @@ mod tests {
 				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 			};
 			let format = encoder_format(&config, MIME_H264).unwrap();
-			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), qp.min.map(i32::from), "{qp:?}");
+			let floor = qp.min.or(qp.max.map(|_| 0));
+			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
 			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
 		}
 	}

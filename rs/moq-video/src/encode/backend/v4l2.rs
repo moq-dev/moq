@@ -630,23 +630,46 @@ impl Backend for V4l2 {
 	}
 }
 
-/// Ask the driver for the quantizer bounds `qp` sets, ceiling first so a
-/// floor above the driver's default ceiling is not refused for crossing it,
-/// and read back what it took: a driver clamps a value to its own range. Names
-/// the outcome for [`Applied`], empty when `qp` sets neither bound.
+/// Ask the driver for the quantizer bounds `qp` sets, and read back what it
+/// took: a driver clamps a value to its own range. Names the outcome for
+/// [`Applied`], empty when `qp` sets neither bound.
+///
+/// A ceiling below the driver's current floor pulls the floor down to it, and
+/// the floor goes first then, since a driver that keeps the floor at or below
+/// the ceiling refuses the ceiling otherwise. Any other ceiling goes first, so
+/// a floor above the driver's default ceiling is not refused for crossing it.
 fn set_qp(device: &Device, qp: Qp) -> String {
 	let bound = |id: u32, value: Option<u8>, name: &str| {
 		let value = value?;
+		if !device.has_control(id) {
+			return Some(format!(", no QP {name}"));
+		}
 		Some(match device.try_control(id, value.into()) {
 			true => match device.control(id) {
 				Ok(took) => format!(", QP {name} {took}"),
 				Err(_) => format!(", QP {name} {value} unconfirmed"),
 			},
-			false => format!(", no QP {name}"),
+			false => format!(", QP {name} {value} refused"),
 		})
 	};
-	let ceiling = bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling");
-	let floor = bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, qp.min, "floor");
+	// The driver's floor, read only when a ceiling might have to lower it.
+	let driver_floor = qp
+		.max
+		.and_then(|_| device.control(V4L2_CID_MPEG_VIDEO_H264_MIN_QP).ok());
+	let lowered = qp
+		.max
+		.filter(|&max| driver_floor.is_some_and(|floor| floor > i32::from(max)));
+	let min = qp.min.or(lowered);
+	let (floor, ceiling) = match lowered {
+		Some(_) => {
+			let floor = bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min, "floor");
+			(floor, bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling"))
+		}
+		None => {
+			let ceiling = bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling");
+			(bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min, "floor"), ceiling)
+		}
+	};
 	[floor, ceiling].into_iter().flatten().collect()
 }
 
