@@ -1070,11 +1070,20 @@ impl Window {
 
 	/// The first run of `range` that is in range.
 	pub fn clip(&self, range: ops::Range<u64>) -> Option<ops::Range<u64>> {
+		self.clip_in(range, &self.groups)
+	}
+
+	/// The first run of `range` in which a miss may ask for groups.
+	pub fn clip_missable(&self, range: ops::Range<u64>) -> Option<ops::Range<u64>> {
+		self.clip_in(range, &self.missable)
+	}
+
+	fn clip_in(&self, range: ops::Range<u64>, groups: &Cover) -> Option<ops::Range<u64>> {
 		let last = range.end.checked_sub(1).filter(|last| *last >= range.start)?;
 		if self.is_pending() {
 			return Some(range);
 		}
-		let run = self.groups.first(range.start, last)?;
+		let run = groups.first(range.start, last)?;
 		let end = match run.end().checked_add(1) {
 			Some(end) => end.min(range.end),
 			None => range.end,

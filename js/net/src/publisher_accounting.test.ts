@@ -56,6 +56,7 @@ type Case = {
 	expiry?: Duration;
 	// The time both readers start from, or the oldest key.
 	time?: number;
+	until?: number;
 	before: Step[];
 	after: Step[];
 	// Everything the ordered reader reads before `after` runs.
@@ -159,8 +160,8 @@ function parseGap(item: string | undefined) {
 	return match ? { start: match[1], end: match[2], kind: match[3] } : undefined;
 }
 
-function oldest(time?: number): Subscription {
-	const range = { start: BigInt(time ?? 0) };
+function oldest({ time, until }: Case): Subscription {
+	const range = { start: BigInt(time ?? 0), end: until === undefined ? undefined : BigInt(until) };
 	return everyRange(withMax({ ranges: [range], delay: { max: HOUR } }), { order: "ascending" });
 }
 
@@ -233,7 +234,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		}
 
 		const items: string[] = [];
-		const ordered = broadcast.track("text").subscribe(oldest(c.time)).ordered();
+		const ordered = broadcast.track("text").subscribe(oldest(c)).ordered();
 		cleanup.push(() => ordered.close());
 		const orderedTask = (async () => {
 			for (;;) {
@@ -249,7 +250,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 			}
 		})();
 		const arrivals: string[] = [];
-		const arrival = broadcast.track("text").subscribe(oldest(c.time));
+		const arrival = broadcast.track("text").subscribe(oldest(c));
 		cleanup.push(() => arrival.close());
 		const arrivalTask = (async () => {
 			for (;;) {
@@ -464,6 +465,25 @@ const cases: Case[] = [
 			{ links: 1, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
 			{ links: 2, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
 		],
+	},
+	// A time start inside a recorded drop names only the portion from the time on.
+	{
+		name: "time in a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 4000 }, { append: 5000 }],
+		after: ["finish"],
+		early: ["gap 2500..3000 not found", "group 4000", "group 5000"],
+		ordered: ["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
+	},
+	// A bounded range can be answered wholly by drops, with no group reaching the copy.
+	{
+		name: "bounded time in a recorded drop",
+		time: 2500,
+		until: 2900,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 4000 }, { append: 5000 }, "finish"],
+		after: [],
+		early: ["gap 2500..2901 not found", "end"],
+		ordered: ["gap 2500..2901 not found", "end"],
 	},
 	// A time start before every group starts at the first group.
 	{

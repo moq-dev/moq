@@ -671,3 +671,48 @@ async fn a_bounded_time_range_before_every_group() {
 	})
 	.await;
 }
+
+/// A time start inside a recorded drop names only the portion at and beyond the time.
+#[kio::test]
+async fn a_time_start_in_a_recorded_drop() {
+	check(Case {
+		name: "time in a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(0, 3000),
+			Step::Release,
+			Step::Append(4000),
+			Step::Append(5000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3000 not found", "group 4000", "group 5000"],
+		ordered: &["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
+	})
+	.await;
+}
+
+/// A bounded range can be answered wholly by drops, with no group reaching the copy.
+#[kio::test]
+async fn a_bounded_time_range_in_evicted_groups() {
+	// A warmed copy of a finished track still has to ask upstream to place the time.
+	check(Case {
+		name: "bounded time in evicted groups",
+		pool: two,
+		time: Some(2500),
+		until: Some(2900),
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+			Step::Finish,
+		],
+		after: &[],
+		early: &["gap 2500..2901 not found", "end"],
+		ordered: &["gap 2500..2901 not found", "end"],
+	})
+	.await;
+}

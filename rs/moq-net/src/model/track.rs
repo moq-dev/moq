@@ -2706,13 +2706,14 @@ impl TrackState {
 		Some(start)
 	}
 
-	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
-	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
-	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// Nothing below the tail's floor is accounted, since nothing waits on it.
+	/// Account `run`, which the upstream subscription dropped for itself alone: an ordered
+	/// read need not wait on those keys, and a reader still owed one asks for history.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
-		self.account_given(run.clone());
 		let now = self.cache.pool().now_wall();
+		// A lite-07 DROP accounts for exactly these keys. Keep the part below the current
+		// floor too: a pending time start can resolve below it and still owe a fill there.
+		self.arrivals.account(run.clone(), now);
+		self.bill_arrivals();
 		self.lost.expire(now, self.arrival_grace());
 		self.lost.dropped(run.clone(), now);
 		self.bill_lost();
@@ -2862,7 +2863,7 @@ impl TrackState {
 		}
 
 		// TODO once we have drop notifications, check if index == final_key.
-		if self.is_complete() {
+		if self.is_complete() && !self.awaits_time_answer(window) {
 			Poll::Ready(Ok(false))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
@@ -2911,8 +2912,9 @@ impl TrackState {
 		// Once nothing more is in range: an abort before the end settled cut the track
 		// off. One after it is a clean end (see `is_complete`), as is reaching the end.
 		let end = || match self.outcome.cut_off() {
-			Some(err) => Err(err.clone()),
-			None => Ok(None),
+			Some(err) => Poll::Ready(Err(err.clone())),
+			None if self.awaits_time_answer(window) => Poll::Pending,
+			None => Poll::Ready(Ok(None)),
 		};
 
 		// If the exclusive end is already at or below where we'd resume, no
@@ -2929,7 +2931,7 @@ impl TrackState {
 			&& cap <= next_key
 		{
 			if closed || self.final_key().is_some() {
-				return Poll::Ready(end());
+				return end();
 			}
 			return Poll::Pending;
 		}
@@ -2953,7 +2955,7 @@ impl TrackState {
 		// so an aborted track drains what finished first.
 		// This is the cursor the ordered reader uses.
 		if closed || self.is_complete() || self.final_key().is_some_and(|fin| next_key >= fin) {
-			return Poll::Ready(end());
+			return end();
 		}
 		Poll::Pending
 	}
@@ -4900,6 +4902,11 @@ impl TrackState {
 			Outcome::Aborted { end, .. } => end.as_ref().is_some_and(End::settled),
 			Outcome::Open | Outcome::Dropped { .. } => false,
 		}
+	}
+
+	/// An ended wire copy can still place time ranges through an upstream probe.
+	fn awaits_time_answer(&self, window: &Window) -> bool {
+		self.anchors == Anchors::Wire && window.asks().next().is_some() && self.fills.read().has_handlers()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
@@ -11702,8 +11709,11 @@ struct DropCursor {
 	/// The [`TrackState::drops_changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	seen: u64,
-	/// The window's groups as of [`Self::scanned`]'s revision, so a window that only grew
+	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew
 	/// since folds in what it gained rather than rescanning the span.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	missable: Option<Cover>,
+	/// The corresponding full window, whose keys a declared skip can settle.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	groups: Option<Cover>,
 	/// The budget and coverage of the last drift judged, which settle received stale runs
@@ -11718,6 +11728,7 @@ impl DropCursor {
 		Self {
 			scanned: None,
 			seen: 0,
+			missable: None,
 			groups: None,
 			drift: None,
 		}
@@ -11743,16 +11754,24 @@ impl DropCursor {
 		span: &ops::Range<u64>,
 	) -> Option<Vec<ops::Range<u64>>> {
 		let last = span.end.checked_sub(1).filter(|last| *last >= span.start);
-		let (groups, old) = (window.groups()?, self.groups.as_ref()?);
-		let mut grown: Vec<_> = match last {
-			// Losing a group of the span may leave a reported run no longer owed.
-			Some(last) if old.gained(groups, span.start, last).is_empty() => groups.gained(old, span.start, last),
-			Some(_) => return None,
-			None => Vec::new(),
+		// A skip proves there is no group below a time anchor, even outside its missable
+		// keys, so its scan also depends on the full window.
+		let mut grown = Vec::new();
+		if let Some(last) = last {
+			for (new, old) in [
+				(window.groups()?, self.groups.as_ref()?),
+				(window.missable_groups()?, self.missable.as_ref()?),
+			] {
+				if !old.gained(new, span.start, last).is_empty() {
+					return None;
+				}
+				grown.extend(
+					new.gained(old, span.start, last)
+						.into_iter()
+						.map(|run| *run.start()..run.end().saturating_add(1)),
+				);
+			}
 		}
-		.into_iter()
-		.map(|run| *run.start()..run.end().saturating_add(1))
-		.collect();
 		let settling = match (old_drift, &self.drift) {
 			(None, None) => None,
 			(Some((old_budget, old)), Some((budget, new))) if old_budget == budget => settling(old, new)?,
@@ -11800,6 +11819,7 @@ impl DropCursor {
 			_ => None,
 		};
 		self.scanned = Some(scan);
+		self.missable = window.missable_groups().cloned();
 		self.groups = window.groups().cloned();
 		let changed: Vec<ops::Range<u64>> = match grown {
 			Some(grown) => state.drops_changes.since(self.seen).chain(grown).collect(),
@@ -11874,7 +11894,13 @@ impl DropCursor {
 			};
 			// Only what this subscriber asked for is owed: the first run of its ranges in it,
 			// the rest of the range waiting its turn.
-			let Some(clipped) = window.clip(range.start.max(span.start)..range.end.min(span.end)) else {
+			let from = range.start.max(span.start);
+			let end = range.end.min(span.end);
+			let clipped = match pending.hole {
+				Hole::Skip => window.clip(from..end),
+				_ => window.clip_missable(from..end),
+			};
+			let Some(clipped) = clipped else {
 				continue;
 			};
 			if clipped.end < range.end {
@@ -12350,6 +12376,9 @@ impl Cursor {
 		let given_up = self.misses.as_ref().map(|misses| misses.given_up());
 		let coverage = self.coverage();
 		let state = self.state.read();
+		if state.awaits_time_answer(window) {
+			return None;
+		}
 		let budget = window.budget().clamped(state.max_age_bound());
 		let mut unproven = RangeSet::new();
 		let mut accounted = |gap: ops::Range<u64>| {
@@ -14662,7 +14691,7 @@ impl Subscriber {
 				polled
 			}
 			Inner::Resume(resume, logical) => {
-				let polled = resume.poll_peek_group(ordered, pick, self.parks, &mut logical.record.delivered, waiter);
+				let polled = resume.poll_peek_group(ordered, pick, self.parks, &mut logical.record, waiter);
 				polled.map(|res| res.map(|candidate| candidate.map(|candidate| Reserved::Resume(Box::new(candidate)))))
 			}
 		}
@@ -22747,6 +22776,28 @@ mod test {
 			None => panic!("the empty range holds back 66"),
 			Some(res) => panic!("not a group: {:?}", res.map(|item| item.is_some())),
 		}
+	}
+
+	/// An answer below the requested time may name a key the subscription then drops.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_ordered_read_passes_its_dropped_time_start() {
+		let mut producer = received_producer(Info::timed());
+		producer.anchored();
+		producer.proven();
+		producer.start_resolved(4000).unwrap();
+		write_group(&producer, 4000);
+		let mut ordered = producer.subscribe(from_time(2500)).ordered();
+		assert_eq!(held_next(&mut ordered), None, "waits for the time answer");
+		// The publisher can give up keys before the pending time range's START
+		// reaches the relay and lowers the feed's requested floor.
+		producer.request_start(Some(2500)).unwrap();
+		producer.drop_received(0..3000);
+		producer.start_resolved(0).unwrap();
+		producer.time_starts([(2500, Some(0))]);
+		producer.skip_received(3000..4000);
+		assert_eq!(held_next(&mut ordered), Some(Err(0..3000)));
+		assert_eq!(held_next(&mut ordered), Some(Ok(4000)));
 	}
 
 	/// A lite-07 copy that evicted the group containing a time start places it where its

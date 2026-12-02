@@ -64,6 +64,7 @@ use crate::{Error, Result, StreamError, group, stats, track};
 
 use super::delivered::Delivered;
 use super::idle::{Idle, Walk};
+use super::record::{Pending, Record};
 use super::skips::Skips;
 use super::subscription::{
 	Accounted, Budget, Containing, Cover, Holdings, Joining, Position, Resolved, Subscription, Unheld, Window,
@@ -1381,7 +1382,7 @@ impl Subscriber {
 		ordered: bool,
 		pick: track::Pick,
 		parks: bool,
-		delivered: &mut Delivered,
+		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Candidate>, Failure>> {
 		let walk = Walk::new(ordered);
@@ -1396,7 +1397,7 @@ impl Subscriber {
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
 			let polled = loop {
-				if let Some(result) = reader.poll_first(ordered, pick, parks, delivered, waiter) {
+				if let Some(result) = reader.poll_first(ordered, pick, parks, &mut record.delivered, waiter) {
 					break result;
 				}
 			};
@@ -1407,7 +1408,13 @@ impl Subscriber {
 			let window = reader.window();
 			let end = window.end().filter(|_| !window.is_pending());
 			if let (true, Poll::Ready(Ok(None)), Some(end)) = (ordered, &polled, end) {
-				delivered.forget_below(cap.map_or(end, |cap| cap.min(end)));
+				let end = cap.map_or(end, |cap| cap.min(end));
+				// Passing the end counts every key below it as handed out. Keep the
+				// serving copy's gaps first, as when an ordered read takes a group.
+				for (run, hole) in reader.take_drops_below(end, &record.delivered) {
+					record.pending.insert(run, Pending::own(hole));
+				}
+				record.delivered.forget_below(end);
 			}
 			polled
 		};
@@ -1863,7 +1870,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_skip(
 		&mut self,
-		record: &mut super::record::Record,
+		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.reader().poll_skip(record, waiter)
@@ -3108,11 +3115,7 @@ impl Reader {
 	/// poll, or every one once the bounds or the ranges take in more, or `record` forgot what
 	/// it reported.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn poll_skip(
-		&mut self,
-		record: &mut super::record::Record,
-		waiter: &kio::Waiter,
-	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
+	fn poll_skip(&mut self, record: &mut Record, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.window();
 		let (start, end) = self.groups;
 		let span = start..end.unwrap_or(u64::MAX).max(start);
@@ -15563,9 +15566,9 @@ mod test {
 			let preferences = track::Preferences::from(placed(vec![join]));
 			let mut sub = routes.consume().subscribe(preferences.clone());
 			// Peeked, not taken: the reader handed out nothing, so no boundary raises the join.
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
@@ -15604,9 +15607,9 @@ mod test {
 		};
 		let preferences = track::Preferences::from(ranges(5));
 		let mut sub = routes.consume().subscribe(preferences.clone());
-		let mut delivered = Delivered::default();
+		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -15659,9 +15662,9 @@ mod test {
 		};
 		let preferences = track::Preferences::from(ranges(5));
 		let mut sub = routes.consume().subscribe(preferences.clone());
-		let mut delivered = Delivered::default();
+		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -15712,9 +15715,9 @@ mod test {
 					.ordered(track::Order::Ascending),
 			);
 			let mut sub = routes.consume().subscribe(preferences.clone());
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
@@ -15742,7 +15745,7 @@ mod test {
 				true => {
 					routes.serve(b.consume());
 					assert!(matches!(
-						sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop()),
+						sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop()),
 						Poll::Ready(Ok(Some(_)))
 					));
 				}
@@ -15787,10 +15790,10 @@ mod test {
 					.ordered(track::Order::Ascending),
 			);
 			let mut sub = routes.consume().subscribe(preferences.clone());
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let mut next = |sub: &mut Subscriber| {
 				let Poll::Ready(Ok(Some(candidate))) =
-					sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+					sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 				else {
 					panic!("a group to reserve")
 				};

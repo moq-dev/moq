@@ -795,11 +795,13 @@ interface Asked {
 	live: boolean;
 	/** It starts at the oldest group, which places it at group 0 on a track with none yet. */
 	oldest: boolean;
+	/** The time from which a time range names its misses. */
+	time: bigint | undefined;
 }
 
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
-	return { joins: joinBudget(range), live, oldest: range.start === undefined };
+	return { joins: joinBudget(range), live, oldest: range.start === undefined, time: range.start?.time };
 }
 
 /**
@@ -1966,6 +1968,17 @@ export class Publisher {
 		// waits for where its whole feed starts. Mirrors the Rust `TrackRun::per_range`.
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
+		// A time range reaching back before the first group held names drops from its time.
+		// Start at a recorded drop there so the subscriber does not pass over it.
+		const historyStart = (ask: Asked | undefined, range: Resolved, from: bigint): bigint => {
+			const time = ask?.time;
+			if (time !== undefined && !range.floored && !perRange() && (range.end === undefined || time < range.end)) {
+				const first = hooks.nextSettledDrop(track, time, time + 1n);
+				if (first && first !== "pending" && first.reason !== "skip") return time;
+			}
+			return max(range.start, from);
+		};
+
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
 		// above it while it was held back. Before lite-07 the one start answers the subscription. On
 		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
@@ -1997,10 +2010,11 @@ export class Publisher {
 				// below where delivery starts: a relay serves first the groups it holds, before those the
 				// join is owed arrive. It moves delivery down to it. Any other range starts no earlier
 				// than delivery.
-				const budget = unstarted.get(id)?.joins;
+				const ask = unstarted.get(id);
+				const budget = ask?.joins;
 				if (budget === undefined && reaches && !range.floored) continue;
 				const start =
-					budget !== undefined ? hooks.joinStart(track, range.start, budget) : max(range.start, from);
+					budget !== undefined ? hooks.joinStart(track, range.start, budget) : historyStart(ask, range, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
@@ -2154,7 +2168,7 @@ export class Publisher {
 						const source = hooks.sourceStart(track);
 						if (source === "pending" && !finished) continue;
 						start = max(range.start, source === "pending" ? from : (source ?? from));
-					} else start = max(range.start, from);
+					} else start = historyStart(ask, range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
 					else lowerFrom(start);
 				}

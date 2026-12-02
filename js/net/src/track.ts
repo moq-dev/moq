@@ -1799,9 +1799,11 @@ export class Producer {
 			}
 		};
 		fillEdge = (producer) =>
-			!producer.#wire && producer.#state.info.peek()?.ietf !== undefined
-				? producer.#state.largest.peek()?.group
-				: undefined;
+			producer.#wire
+				? producer.#droppedThrough
+				: producer.#state.info.peek()?.ietf !== undefined
+					? producer.#state.largest.peek()?.group
+					: undefined;
 		hooks.receiveTrack = (producer, starts = {}) => {
 			// A new feed's answer says afresh where the live feed is.
 			producer.#wire = { starts, served: producer.#wire?.served };
@@ -2222,6 +2224,9 @@ export class Producer {
 		return runs;
 	}
 
+	// A scoped drop can expose a fillable hole even before any group arrives.
+	#droppedThrough?: bigint;
+
 	// The upstream subscription dropped `[start, end)` for itself: not delivered on it, which says
 	// nothing of whether the groups exist, so the track records no drop. A copy of one still
 	// arriving on it is given up for now, as `GroupProducer.abort` gives one up, unless it finished;
@@ -2235,6 +2240,7 @@ export class Producer {
 			if (entry.group.closed.peek() === undefined)
 				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
+		this.#droppedThrough = max(this.#droppedThrough ?? 0n, end - 1n);
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
 		// the feed for one looks again, rather than on its next change.
@@ -6922,7 +6928,10 @@ export class Subscriber {
 		hole: Hole & { own?: boolean; failed?: boolean },
 	): (Recv & { kind: "drop" }) | undefined {
 		const { start, end } = this.#cursor.peek();
-		for (const run of this.#window.runs(max(from, start), min(to, end ?? to))) {
+		const low = max(from, start);
+		const high = min(to, end ?? to);
+		const runs = hole.reason === "skip" ? this.#window.runs(low, high) : this.#window.missable(low, high);
+		for (const run of runs) {
 			const dropped = this.#reportRun(run.start, run.end, hole);
 			if (dropped) return dropped;
 		}

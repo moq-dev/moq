@@ -970,7 +970,10 @@ impl Misses {
 		// than the upstream's budget changes none. See `TrackState::unfed`. Only runs above the newest
 		// group need a look.
 		let unknown = self.unknown(state, drift);
-		let Some(newest) = state.newest_produced.max(bound).max(unknown) else {
+		// A subscription can account for a group without delivering it. A reader still
+		// owed it asks for history even if no group has arrived on the copy yet.
+		let dropped = state.lost.dropped.iter().next_back().map(|(run, _)| run.end - 1);
+		let Some(newest) = state.newest_produced.max(bound).max(unknown).max(dropped) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
