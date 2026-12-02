@@ -825,22 +825,26 @@ function narrower(a: number | undefined, b: number | undefined): number | undefi
 	return Math.min(a, b);
 }
 
+// A stream that reset OLD before the first START also follows the held Max Age rule.
+type QueuedHole = Hole & { unjudged?: true };
+type QueuedDrop = DropRun & QueuedHole;
+
 type StartAnswer =
 	| { kind: "legacy" }
 	| {
 			kind: "waiting";
 			first?: { group: group.Consumer; largest: track.Position | undefined };
-			skipped: Runs<DropRun>;
+			skipped: Runs<QueuedDrop>;
 	  }
 	| { kind: "started"; from: bigint }
-	| { kind: "unresolved"; served?: bigint; skipped: Runs<DropRun> }
-	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole][] }
+	| { kind: "unresolved"; served?: bigint; skipped: Runs<QueuedDrop> }
+	| { kind: "withheld"; from: bigint; held: [bigint, bigint, QueuedHole][] }
 	| { kind: "answered"; from: bigint };
 
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
-	const skipped = new Runs<DropRun>(sameHole);
+	const skipped = new Runs<QueuedDrop>((a, b) => sameHole(a, b) && a.unjudged === b.unjudged);
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
 }
 
@@ -1929,7 +1933,7 @@ export class Publisher {
 		let heldNarrowest: number | undefined;
 		// Hold `[start, end)` given up before delivery resolved, which the start names. Mirrors the Rust
 		// `TrackRun::hold_hole`.
-		const holdSkipped = (skipped: Runs<DropRun>, start: bigint, end: bigint, run: DropRun) => {
+		const holdSkipped = (skipped: Runs<QueuedDrop>, start: bigint, end: bigint, run: QueuedDrop) => {
 			if (hasRanges(this.version)) heldNarrowest = narrower(heldNarrowest, requested.narrowest());
 			skipped.set(start, end, run);
 		};
@@ -1951,7 +1955,7 @@ export class Publisher {
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
 		// SUBSCRIBE_START: one given up before delivery resolved, such as a group served meanwhile whose
 		// stream failed, is named once it does.
-		const sendHole = (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
+		const sendHole = (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (answer.kind === "unresolved") holdSkipped(answer.skipped, start, end, { ...hole, start, end });
 			else if (answer.kind === "withheld") {
 				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
@@ -2028,7 +2032,7 @@ export class Publisher {
 		// wait on it forever. Earlier drafts name a drop with no range, which a capped read could still
 		// serve, so they stop there. Mirrors the Rust `TrackRun::name_skipped`, whose bound also takes in
 		// the hop's cache ceiling, which a TypeScript publisher does not have.
-		const nameSkipped = async (start: bigint, skipped: Runs<DropRun>): Promise<boolean> => {
+		const nameSkipped = async (start: bigint, skipped: Runs<QueuedDrop>): Promise<boolean> => {
 			if (skipped.size === 0) return true;
 			const bound = hasRanges(this.version) ? serving.maxAge : undefined;
 			const finalStale = (stale: number) => bound !== undefined && stale >= bound;
@@ -2036,7 +2040,8 @@ export class Publisher {
 			for (let i = skipped.size - 1; i >= 0; i--) {
 				const range = skipped.all[i];
 				if (range.start >= reach) continue;
-				if (range.end < reach || (range.maxAge !== undefined && !finalStale(range.maxAge))) break;
+				if (range.end < reach || (!range.unjudged && range.maxAge !== undefined && !finalStale(range.maxAge)))
+					break;
 				reach = range.start;
 			}
 			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
@@ -2194,8 +2199,13 @@ export class Publisher {
 		// names the narrowest max age the live ranges ask, and asked as each held drop was given up
 		// (`heldNarrowest`), so only a reader no wider settles on it; with none it is a drop. Mirrors
 		// the Rust `TrackRun::hole`.
-		const holeMessage = (start: bigint, end: bigint, hole: Hole): SubscribeResponse =>
-			givenUp(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version);
+		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
+			const narrowest = narrower(requested.narrowest(), heldNarrowest);
+			if (hole.unjudged) {
+				return givenUp(start, end, { reason: "old" }, narrower(hole.maxAge, narrowest), this.version);
+			}
+			return givenUp(start, end, hole, narrowest, this.version);
+		};
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
 		// subscriber accounts for the starts inside it too: no other group starts there. The
@@ -2226,7 +2236,7 @@ export class Publisher {
 
 		// Forward a verdict the reader reached on `[start, end)`, which its record already took in, so
 		// nothing went out over it. A drop of a group held whole names its span.
-		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
+		const forward = async (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (!record || start >= end) return true;
 			if (hole.reason !== "skip") end = reach(end);
 			record.tell(start, end);
@@ -2346,7 +2356,7 @@ export class Publisher {
 		const drops = new Signal(0);
 		// Groups whose stream failed, with why, for the control stream to name, as runs: a group held
 		// whole names its span.
-		const pendingDrops: { start: bigint; end: bigint; hole: Hole }[] = [];
+		const pendingDrops: { start: bigint; end: bigint; hole: QueuedHole }[] = [];
 		// Lite-07: the starts inside whole groups' spans whose GROUP_END a reset may have cut, to name
 		// again as a skip. Mirrors the Rust `GroupOutcomes::cut`.
 		const pendingCuts: Run[] = [];
@@ -2798,13 +2808,17 @@ export class Publisher {
 						// one says so, and any other failure is dropped for this subscription alone.
 						const budget = group.staleUnder;
 						const code = toStreamCode(failed);
-						if (budget !== undefined)
-							pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
-						else if (code === StreamCode.Old)
-							pendingDrops.push({ start: group.start, end, hole: { reason: "old" } });
-						else if (code === StreamCode.Skip)
-							pendingDrops.push({ start: group.start, end, hole: skipHole() });
-						else pendingDrops.push({ start: group.start, end, hole: dropHole() });
+						let hole: QueuedHole;
+						if (budget !== undefined) hole = staleHole(budget);
+						else if (code === StreamCode.Old) {
+							// The control reader can widen the ranges before this event drains.
+							const maxAge = requested.narrowest();
+							if (maxAge === undefined) hole = dropHole();
+							else if (answer.kind === "unresolved" || answer.kind === "withheld")
+								hole = { ...staleHole(Math.min(maxAge, heldNarrowest ?? maxAge)), unjudged: true };
+							else hole = staleHole(maxAge);
+						} else hole = code === StreamCode.Skip ? skipHole() : dropHole();
+						pendingDrops.push({ start: group.start, end, hole });
 						drops.update((revision) => revision + 1);
 					}
 				})();

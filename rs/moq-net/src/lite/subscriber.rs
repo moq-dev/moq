@@ -628,7 +628,7 @@ impl TrackEntry {
 		hdr: &lite::Group,
 		version: Version,
 		received: Result<track::Received, Error>,
-		reading: Reading,
+		mut reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
 		let TrackTarget::Copy(Accepted { producer, framing }) = &self.target else {
@@ -667,6 +667,9 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
+		if version.has_skip() {
+			reading.writing(&group.handle());
+		}
 		Ok(Open::Group(Opened {
 			group: crate::recv::Group::new(group),
 			target: OpenedTarget::Copy(Box::new(producer.clone())),
@@ -7891,12 +7894,51 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
-	/// A SUBSCRIBE_DROP ends a group still arriving now: on lite-07, given up for now, as the
-	/// drop is the subscription's own (such as a reset that lost the GROUP header); before it,
-	/// stale.
+	/// A late DROP ends only the group being written by its own subscription.
+	#[kio::test]
+	async fn a_late_drop_leaves_an_independent_recovery_arriving() {
+		let (serve, mut serving, tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+		let mut live = TrackEntry::accepted(serving.serving.clone(), lite::Framing::default(), tail.clone());
+		let mut recovery = TrackEntry::accepted(
+			serving.serving.clone(),
+			lite::Framing::default(),
+			kio::Producer::new(Tail::proven()),
+		);
+		let open = |entry: &mut TrackEntry, subscribe, key| {
+			let hdr = lite::Group {
+				subscribe,
+				key,
+				frame_start: 0,
+			};
+			let Open::Group(opened) = entry
+				.open(&hdr, Version::Lite07, serve.subscriber.runtime.now())
+				.unwrap()
+			else {
+				panic!("the stream owns the group");
+			};
+			opened
+		};
+		let live = open(&mut live, 0, 1);
+		let mut recovery = open(&mut recovery, 1, 2);
+		serving
+			.apply_response(
+				&serve,
+				lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
+			)
+			.unwrap();
+		assert!(tail.read().covers(1..3));
+		assert!(live.group.handle().is_aborted());
+		recovery
+			.group
+			.write_frame(Frame::new(crate::Timestamp::from_millis(2).unwrap(), b"x".as_slice()))
+			.unwrap();
+		recovery.group.finish().unwrap();
+	}
+
+	/// Before lite-07 a SUBSCRIBE_DROP gives an arriving group up as stale.
 	#[kio::test]
 	async fn a_subscribe_drop_ends_an_arriving_group() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		for version in [Version::Lite05, Version::Lite06] {
 			let mut responses = Vec::new();
 			for resp in [
 				lite::SubscribeResponse::Start(start_answer(version, None)),
@@ -7966,12 +8008,8 @@ mod tests {
 			assert!(kio::Task::poll(&mut running, &kio::Waiter::noop()).is_pending());
 
 			let res = group.read_frame().now_or_never();
-			let expected = match version {
-				Version::Lite07 => crate::StreamError::Cancel,
-				_ => crate::StreamError::Old,
-			};
 			assert!(
-				matches!(&res, Some(Err(Error::Stream(err))) if *err == expected),
+				matches!(&res, Some(Err(Error::Stream(crate::StreamError::Old)))),
 				"{version:?}: {res:?}"
 			);
 			let _ = arriving.finish();
@@ -16479,15 +16517,21 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
-				if let Ok(mut tail) = active.tail.write() {
-					tail.account(groups.clone(), serve.subscriber.runtime.now());
-				}
+				let now = serve.subscriber.runtime.now();
 				match serve.subscriber.version.has_skip() {
 					true => {
-						self.serving.drop_received(groups.clone());
+						let writers = active
+							.tail
+							.write()
+							.map(|mut tail| tail.drop_groups(groups.clone(), now))
+							.unwrap_or_default();
+						self.serving.drop_received(groups.clone(), writers);
 						self.range_fills.refuse(groups, Refusal::Scoped);
 					}
 					false => {
+						if let Ok(mut tail) = active.tail.write() {
+							tail.account(groups.clone(), now);
+						}
 						self.serving.give_up(groups.clone(), track::Hole::superseded());
 						self.range_fills.refuse(groups, Refusal::Stale);
 					}

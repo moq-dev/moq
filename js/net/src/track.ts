@@ -4393,7 +4393,9 @@ export class Subscriber {
 		});
 		hooks.expireGroup(group, {
 			expired: () => this.#staleAt(group.start, this.#drift(), true, held),
-			budget: () => this.#drift().budget.at(group.start),
+			// Only the subscription's budget is named, even when the publisher's limit
+			// decided when to expire the group.
+			budget: () => this.#window.budget().at(group.start),
 			aged: (budget) => this.#agedPast(group.start, this.#drift(), budget, held),
 			changed: this.#expiryChanged(),
 		});
@@ -6933,12 +6935,13 @@ export class Subscriber {
 	#writeOff(group: GroupConsumer, drift: Drift, dispositions: Dispositions): (Recv & { kind: "drop" }) | undefined {
 		group.close();
 		const budget = drift.budget.at(group.start);
+		const named = this.#window.budget().at(group.start);
 		let dropped: (Recv & { kind: "drop" }) | undefined;
 		if (dispositions) {
-			dropped = this.#report(group.start, group.start + 1n, staleHole(budget));
+			dropped = this.#report(group.start, group.start + 1n, staleHole(named));
 		} else if (this.#dropsSeen) {
 			// A cursor #tryDrop reads reports it there.
-			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(budget));
+			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(named));
 		}
 		// Stale at the bound is final: settled as handed out, compacted the same way, as the
 		// Rust `retire_written_off` does, so nothing counts on this reader to hand it out once

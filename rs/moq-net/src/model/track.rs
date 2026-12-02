@@ -6270,27 +6270,21 @@ impl Writer<'_> {
 	/// no drop: one subscription's drop says nothing of what a fill or another route may still
 	/// deliver.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn drop_received(&self, groups: ops::Range<u64>) {
+	fn drop_received(&self, groups: ops::Range<u64>, mut writers: Vec<group::Handle>) {
 		if groups.is_empty() {
 			return;
 		}
 		let Ok(mut state) = TrackState::modify(self.0) else {
 			return;
 		};
-		let open: Vec<group::Handle> = state
-			.lookup
-			.range(groups.clone())
-			.filter(|(_, slot)| slot.visible && std::ptr::eq(slot.serving(), &slot.group))
-			.filter(|(_, slot)| !slot.group.is_aborted() && !slot.group.is_settled())
-			.map(|(_, slot)| slot.group.clone())
-			.collect();
+		writers.retain(|group| !state.lookup.get(&group.start).is_some_and(Slot::finished_whole));
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
 		deferred.wake();
 		// Ended with the track guard released.
-		for group in open {
+		for group in writers {
 			group.abort_dropped(Error::Stream(StreamError::Cancel));
 		}
 	}
@@ -6958,8 +6952,8 @@ impl Producer {
 	/// Account for `groups`, which the upstream subscription feeding this copy dropped for
 	/// itself alone; see [`Writer::drop_received`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn drop_received(&self, groups: ops::Range<u64>) {
-		self.writer().drop_received(groups);
+	pub(crate) fn drop_received(&self, groups: ops::Range<u64>, writers: Vec<group::Handle>) {
+		self.writer().drop_received(groups, writers);
 	}
 
 	/// The parts of `groups` recorded skipped, never to be produced: a cost in the skipped
@@ -17775,7 +17769,7 @@ mod test {
 					None
 				}
 				_ => {
-					producer.drop_received(0..1);
+					producer.drop_received(0..1, vec![live.handle()]);
 					Some(live)
 				}
 			};
@@ -33361,7 +33355,7 @@ mod test {
 
 			let victim = Producer::new(broadcast, "victim", Info::timed());
 			for key in 0..20_000u64 {
-				victim.drop_received(2 * key..2 * key + 1);
+				victim.drop_received(2 * key..2 * key + 1, Vec::new());
 				assert!(
 					pool.used() <= capacity,
 					"{expiry:?}: drop {key} left the pool at {} of {capacity}",
