@@ -2735,10 +2735,14 @@ test("lite draft-07: a finished track answers a live range and its withheld drop
 // An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START, names no
 // wider a max age than the narrowest the subscription asked while it was held: a widening since never
 // judged it. Mirrors the Rust `lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age`.
+const heldOldCases = [
+	[100, 1000, { old: { start: 1n, end: 2n, maxAge: 100 } }],
+	[NO_MAX_DELAY, 100, { drop: { start: 1n, end: 2n } }],
+] as const;
 for (const resolved of [true, false]) {
-	test(`lite draft-07: a held unjudged drop keeps the narrowest max age (resolved ${resolved})`, async () => {
+	test.each(heldOldCases)(`lite-07: held OLD %s (resolved ${resolved})`, async (max, nextMax, verdict) => {
 		const version = Version.DRAFT_07;
-		const sub = await servedSubscription({ version, ranges: [{ start: { live: { min: 0, max: 100 } } }] });
+		const sub = await servedSubscription({ version, ranges: [{ start: { live: { min: 0, max } } }] });
 		try {
 			hooks.receiveTrack(sub.track);
 			// Resolved, the drop waits for the first START, which the unknown edge holds back; unresolved,
@@ -2754,16 +2758,14 @@ for (const resolved of [true, false]) {
 			await new SubscribeUpdate({
 				priority: 0,
 				ranges: [],
-				retune: [[0n, { priority: 0, order: "descending", max: 1000 }]],
+				retune: [[0n, { priority: 0, order: "descending", max: nextMax }]],
 			}).encode(sub.client.writer, version);
 			while (sub.track.subscription.peek() === before) await sub.track.subscription.changed();
 			if (!resolved) hooks.startTrack(sub.track, { start: 0n });
 			sub.track.finishAt({ group: 2n, frame: 0 });
 			const start = await next.done;
 			if (!("start" in start)) throw new Error(`expected SUBSCRIBE_START, got ${Object.keys(start)}`);
-			const drop = await decodeSubscribeResponse(sub.client.reader, version);
-			if (!("old" in drop)) throw new Error(`expected SUBSCRIBE_OLD, got ${Object.keys(drop)}`);
-			expect([drop.old.start, drop.old.end, drop.old.maxAge]).toEqual([1n, 2n, 100]);
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject(verdict);
 		} finally {
 			await sub.close();
 		}
@@ -2815,7 +2817,8 @@ test.each([false, true])("lite draft-07: a queued OLD keeps its Max Age (started
 	}
 });
 
-test("lite draft-07: OLDs queued before the first START share its narrowest Max Age", async () => {
+test.each([false, true])("lite-07: queued OLDs share the pre-START minimum (judged %s)", async (judged) => {
+	using clock = manual();
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, ranges: [within(1000)] });
 	const retune = async (max: number) => {
@@ -2849,7 +2852,14 @@ test("lite draft-07: OLDs queued before the first START share its narrowest Max 
 		await parked;
 		await fail(first);
 		await retune(100);
-		await fail(second);
+		if (judged) {
+			sub.serve(3n);
+			await clock.advance(Duration.millis(100));
+			expect(toStreamCode(fromTransport(await second.reset))).toBe(StreamCode.Old);
+			await settle();
+		} else {
+			await fail(second);
+		}
 		await retune(1000);
 		sub.release();
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");

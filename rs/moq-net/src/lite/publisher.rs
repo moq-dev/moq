@@ -7245,6 +7245,15 @@ impl TrackRun {
 			self.track.untell(range.start..range.end.min(floor));
 			range.start = floor.min(range.end);
 		}
+		// A later update cannot attach a verdict to a group given up without a finite Max Age.
+		let hole = if self.ctx.version.has_ranges()
+			&& matches!(hole, Hole::Old { max_age: None, .. })
+			&& crate::track::max_of(self.track.subscription().narrowest()).is_none()
+		{
+			Hole::Drop
+		} else {
+			hole
+		};
 		match self.answer.is_unresolved() {
 			_ if range.is_empty() => {}
 			true => self.hold_hole(range, hole),
@@ -12347,7 +12356,12 @@ mod serve_group_test {
 	/// a widening since never judged it.
 	#[kio::test]
 	async fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
-		for resolved in [true, false] {
+		for (resolved, asked, retuned) in [
+			(true, Some(100), 1000),
+			(false, Some(100), 1000),
+			(true, None, 100),
+			(false, None, 100),
+		] {
 			let mut track = track::Producer::new(
 				Arc::new(broadcast::Info::default()),
 				"test",
@@ -12356,14 +12370,14 @@ mod serve_group_test {
 			track.received();
 			track.await_edge();
 			track.request_start(Some(0)).unwrap();
-			let live = |max: u64| lite::Range {
+			let live = |max: Option<u64>| lite::Range {
 				start: Some(lite::Anchor::Live {
 					min: Some(Duration::ZERO),
-					max: Some(Duration::from_millis(max)),
+					max: max.map(Duration::from_millis),
 				}),
 				..lite::Range::OPEN
 			};
-			let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(100)]);
+			let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(asked)]);
 			write_group(&mut track, 0, 0);
 			track.give_up(1..2, crate::track::Hole::superseded());
 			// Resolved, the drop waits for the first START, which the unknown edge holds back;
@@ -12381,7 +12395,7 @@ mod serve_group_test {
 				ranges: lite::Applied::Edit {
 					retired: Vec::new(),
 					added: Vec::new(),
-					retuned: vec![(0, live(1000))],
+					retuned: vec![(0, live(Some(retuned)))],
 				},
 				order: Order::Descending,
 			});
@@ -12392,12 +12406,13 @@ mod serve_group_test {
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let answered = responses(&mut writer, &log).await;
 			let drop = answered.iter().find_map(|msg| match msg {
-				lite::SubscribeResponse::Old(old) if old.groups == (1..2) => Some(old.max_age),
+				lite::SubscribeResponse::Old(old) if old.groups == (1..2) => Some(Some(old.max_age)),
+				lite::SubscribeResponse::Drop(drop) if drop.groups == (1..2) => Some(None),
 				_ => None,
 			});
 			assert_eq!(
 				drop,
-				Some(Duration::from_millis(100)),
+				Some(asked.map(Duration::from_millis)),
 				"resolved {resolved}: {answered:?}"
 			);
 		}
