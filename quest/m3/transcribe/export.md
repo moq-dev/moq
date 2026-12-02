@@ -2,10 +2,10 @@
 
 ## Goal
 
-The exporters write every text rendition, whatever its format, as the text
-the container carries: an HLS subtitles rendition and a DASH text adaptation
-set of WebVTT segments beside the media, a `wvtt` track in fMP4, and
-`S_TEXT/WEBVTT` or `S_TEXT/UTF8` (SRT) in Matroska. `moq export vtt` and
+The exporters write every text-native rendition (`vtt`, `ttml`, `utf8`,
+`transcript`) as the text the container carries: an HLS subtitles rendition and
+a DASH text adaptation set of WebVTT segments beside the media, a `wvtt` track
+in fMP4, and `S_TEXT/WEBVTT` or `S_TEXT/UTF8` (SRT) in Matroska. `moq export vtt` and
 `moq export subrip` write one text rendition as a sidecar file, as `moq export
 h264` does for a video one; SubRip takes its full name because `moq export
 srt` is already the SRT transport. A transcript exports only its final segments;
@@ -17,6 +17,12 @@ Decided 2026-11-23 (maintainer, `/quest-run`): ✅ every text format: WebVTT,
 SRT, and CEA-608/708 where the container carries it (rejected: WebVTT for
 transcripts only). This quest covers the text tracks; CEA-608/708 goes back
 into the video, which is [its own quest](/quest/m3/transcribe/caption-export.md).
+
+Decided 2026-12-02 (maintainer, `/quest-plan`): ✅ keep this quest limited to
+text-native formats (`vtt`, `ttml`, `utf8`, `transcript`) and skip `cea608` and
+`cea708` here (rejected: decoding `cea608` into WebVTT/SRT cues in Rust inside
+this quest). Why: imported video now retains its in-band A/53 SEI untouched for
+passthrough HLS/DASH/TS exports, avoiding a Rust 608/708-to-WebVTT decoder.
 
 No exporter writes any text rendition on main.
 `rs/moq-mux/src/container/fmp4/text.rs` only imports `wvtt` and `stpp`, and

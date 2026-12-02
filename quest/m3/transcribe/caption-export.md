@@ -3,10 +3,12 @@
 ## Goal
 
 Exporting to a container whose video carries captions in band (MPEG-TS, FLV,
-and fMP4, including HLS and DASH segments) writes the broadcast's
-`role: "caption"` text renditions back into the H.264 or H.265 video as
-CEA-608/708 `cc_data` in A/53 SEI, so a broadcast chain, an RTMP ingest, or a
-TV decoder downstream sees the captions it expects. The HLS playlist declares
+and fMP4, including HLS and DASH segments) writes a broadcast's
+`role: "caption"` text renditions into the H.264 or H.265 video as
+CEA-608/708 `cc_data` in A/53 SEI whenever the exported video does not already
+carry in-band captions (such as authored WebVTT/TTML, live transcripts, or
+transcoded video that dropped SEI), so a broadcast chain, RTMP ingest, or TV
+decoder downstream sees the captions it expects. The HLS playlist declares
 them with `CLOSED-CAPTIONS`, and the DASH manifest with its CEA-608
 accessibility descriptor.
 
@@ -17,13 +19,17 @@ text format, CEA-608/708 included where the container carries it (rejected:
 WebVTT for transcripts only). The text tracks themselves are
 [export](/quest/m3/transcribe/export.md)'s.
 
-The importer strips caption SEI from the video
-([caption import](/quest/m3/transcribe/caption-import.md)), so this is the
-only way captions reach a container that has no text track of its own.
-Encode from the cues [export](/quest/m3/transcribe/export.md) converts each
-format to, so an imported caption track, a WebVTT upload, and a live
-transcript's final segments all re-insert alike. Imported captions
-round-trip their text, rows, and timing, not every 608 style code.
+Decided 2026-12-02 (maintainer, `/quest-plan`): ✅ because
+[caption import](/quest/m3/transcribe/caption-import.md) now leaves A/53
+caption SEI untouched in imported video, passthrough exports keep their
+original in-band captions without re-injection, and this quest only injects SEI
+for captions missing from the exported video bitstream (authored captions, live
+transcripts, or transcoded video that dropped SEI). When injecting a
+`format: "cea608"` rendition (for example, into transcoded video), pack its raw
+2-byte pairs directly into `cc_data` triples without lossy cue conversion; for
+text-native formats (`vtt`, `ttml`, `utf8`, `transcript`), encode from the cues
+[export](/quest/m3/transcribe/export.md) converts each format to. Never
+double-inject when an access unit already carries A/53 `GA94` `cc_data`.
 
 Recommendation: write roll-up for a transcript and for `utf8`, whose text
 arrives as it is spoken, and pop-on for cue formats; give the first caption
@@ -51,14 +57,15 @@ to ride and is lost, as when a broadcast chain cuts mid-caption. The exporter
 reports the lost cues in its result rather than ending as if every caption
 was written.
 Do this in the exporter's codec layer (`rs/moq-mux/src/codec/h264/export.rs`,
-`rs/moq-mux/src/codec/h265/export.rs`), reusing the SEI writer
-[caption import](/quest/m3/transcribe/caption-import.md) adds to rewrite
-NALs. Matroska is left out, since its own text tracks carry the captions
+`rs/moq-mux/src/codec/h265/export.rs`), adding an SEI NAL writer (with
+emulation prevention) in `rs/moq-mux/src/codec/annexb.rs` and reusing the A/53
+`GA94` framing from [caption import](/quest/m3/transcribe/caption-import.md).
+Matroska is left out, since its own text tracks carry the captions
 ([export](/quest/m3/transcribe/export.md)).
 
 Public API: none beyond the exporters' output. Wire: none.
 
 ## Required
 
-- [Import CEA-608/708 captions as text tracks](/quest/m3/transcribe/caption-import.md) - the A/53 SEI framing and 608/708 codec this encodes with
-- [Export text renditions as WebVTT and SRT](/quest/m3/transcribe/export.md) - the cue conversion each text format goes through
+- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - the A/53 SEI framing and `cea608` text format this packs from
+- [Export text renditions as WebVTT and SRT](/quest/m3/transcribe/export.md) - the cue conversion each text-native format goes through

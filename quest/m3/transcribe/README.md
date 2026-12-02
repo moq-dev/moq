@@ -14,9 +14,11 @@ transcript's text, and an optional dubbing stage voices each translated
 rendition into a language-tagged audio rendition on demand.
 
 Captions a source carries in band reach players the same way: the importer
-takes CEA-608/708 out of the video and publishes them as text tracks, and the
-exporters write every text rendition, transcripts included, in the forms each
-container carries.
+extracts CEA-608/708 from the video (leaving the video SEI untouched for
+passthrough packagers) and publishes per-channel raw caption text tracks,
+`@moq/watch` renders them through its normal text track path, and the exporters
+write text-native renditions as WebVTT/SRT and inject CEA-608/708 SEI when
+exported video lacks those captions in band.
 
 Non-goals: pre-recorded-only Audio Intelligence (summarization, topic
 detection, sentiment analysis, intent recognition), voice cloning or
@@ -109,3 +111,38 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   (rejected: Aura-2 only; OpenAI only; ducked original audio mix;
   time-stretching before measuring lag; truncating active clips; waiting for
   final segments instead of streaming clause deltas).
+
+Decided 2026-12-02 (maintainer, `/quest-plan`, revising 2026-11-23's caption
+plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
+[moq-dev/moq#10361](https://github.com/moq-dev/moq/pull/10361)):
+
+- ✅ Keep A/53 caption SEI untouched in imported video (rejected: stripping
+  A/53 SEI from video, reversing 2026-11-23). Why: ~1.26 kbps overhead
+  ([moq-dev/moq#4934](https://github.com/moq-dev/moq/pull/4934)), avoids SEI
+  NAL rewriting, and lets passthrough HLS/DASH/TS packagers keep in-band
+  captions without frame-by-frame stitching.
+- ✅ Publish one raw `text` track per channel/service (`format: "cea608"` per
+  channel `CC1` to `CC4`, later `format: "cea708"` per service) instead of
+  decoding 608/708 to WebVTT at import or multiplexing all channels into one
+  `cc_data` track (rejected: import-time WebVTT conversion, which adds cue-end
+  latency and flattens roll-up/styling; one combined `cc_data` track, which
+  forces a sub-channel picker in every player; player-side H.264/H.265 SEI
+  parsing in `@moq/watch`).
+- ✅ Plan `cea608` end-to-end first
+  ([caption import](/quest/m3/transcribe/caption-import.md) and
+  [watch rendering](/quest/m3/transcribe/caption-watch.md)), with `cea708` as
+  a follow-up ([caption-708](/quest/m4/caption-708.md)) (rejected: extracting
+  both now while rendering only 608; planning both end-to-end upfront).
+- ✅ Keep MSF's `accessibility` field out of hang and `@moq/watch`, with no
+  hang or `@moq/watch` API changes (MSF itself can keep it in
+  `moq-msf`/`@moq/msf` if needed; rejected: adding `video.accessibility` to
+  hang or breaking `@moq/watch`'s `controls.text.target` / adding a `cea608`
+  attribute).
+- ✅ Align `cea608` track groups with video keyframes, opening a group only
+  when non-padding pairs arrive (rejected: cutting on 608 state resets;
+  synthesizing 608 screen-state snapshots at every group start).
+- ✅ Keep [export](/quest/m3/transcribe/export.md) (WebVTT/SRT/HLS sidecars)
+  text-native (`vtt`, `ttml`, `utf8`, `transcript`) and limit
+  [caption export](/quest/m3/transcribe/caption-export.md) to captions missing
+  from the exported video's SEI (rejected: decoding `cea608` to WebVTT/SRT in
+  Rust inside `export.md`).
