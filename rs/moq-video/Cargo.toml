@@ -332,6 +332,10 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+[[example]]
+name = "capture-watch"
+required-features = ["capture"]
+
 [[bench]]
 name = "openh264"
 harness = false
