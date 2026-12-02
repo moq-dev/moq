@@ -1376,6 +1376,27 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, group, alone]) sync.close();
 	});
 
+	it("keeps the upstream bound still while the delay hovers around its lowest step", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// B places the playhead 81ms behind A, so A holds 101ms, just past the 100ms step.
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5081));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(101));
+		let updates = 0;
+		const dispose = a.sync.out.budget.subscribe(() => updates++);
+		// B's arrivals creep 2ms sooner: A's delay falls to 99ms, under the step, and the bound holds.
+		b.video.received(Duration.millis(1040), at(5119));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(99));
+		expect(updates).toBe(0);
+		dispose();
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("keeps the upstream bound coarse past 10s, under a cap that allows it", async () => {
 		const group = new Sync({ cap: Duration.secs(30) });
 		const a = member(group, 1000);
@@ -1890,6 +1911,8 @@ describe("group", () => {
 		sync.track({ target: new Signal<Duration | undefined>(Duration.millis(30)) });
 		await flush();
 		expect(sync.out.error.peek()?.message).toContain("another copy");
+		// Refused like any other refusal: flagged, playing alone.
+		expect(sync.out.outOfSync.peek()).toBe(true);
 		expect(sync.grouped.peek()).toBe(false);
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(30));
 		sync.close();

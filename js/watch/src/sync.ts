@@ -806,7 +806,9 @@ export class Sync {
 		const ms = max.asMillis();
 		const step = this.#step;
 		// Rise at once past the current step; fall only once a whole step below the one under it.
-		if (step === undefined || ms > budgetStep(step) || ms <= budgetStep(step - 2)) this.#step = budgetLevel(ms);
+		// The fall threshold isn't clamped to the lowest step, so a delay hovering at it holds still too.
+		const fall = BUDGET_BASE * BUDGET_RATIO ** ((step ?? 0) - 2);
+		if (step === undefined || ms > budgetStep(step) || ms <= fall) this.#step = budgetLevel(ms);
 		out.budget.set(Duration.millis(budgetStep(this.#step ?? 0)).max(max));
 	}
 
@@ -868,7 +870,13 @@ export class Sync {
 		const out = this.#clock.out;
 		const group = effect.get(this.in.sync);
 		// A closed shared sync places no playhead: its members play alone, as if unlinked.
-		if (!group || !(#clock in group) || effect.get(group.#clock.closed)) return;
+		if (!group) return;
+		// Another copy's group refuses this member, which then plays alone, flagged like any refusal.
+		if (!(#clock in group)) {
+			effect.set(out.outOfSync, true, false);
+			return;
+		}
+		if (effect.get(group.#clock.closed)) return;
 
 		// Registered once per group, so it keeps its place in line and any margin it owes while its
 		// clock or refusal changes.
