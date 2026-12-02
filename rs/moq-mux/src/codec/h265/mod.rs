@@ -15,7 +15,7 @@ mod sps;
 pub use export::*;
 pub use import::*;
 pub use split::*;
-pub(crate) use sps::{Sps, VideoSignal};
+pub(crate) use sps::Sps;
 
 use bytes::{Buf, Bytes, BytesMut};
 
