@@ -5,7 +5,7 @@
 //! statics rather than a shared log, so the two can be exercised in one process
 //! without either having to know about the other.
 //!
-//! Reachable only through [`Kind::Named`](super::Kind), never through `Auto` /
+//! Reachable only through [`Backend::Named`](crate::decode::Backend::Named), never through `Auto` /
 //! `Hardware` / `Software`, so it can't be picked by accident.
 
 use std::collections::VecDeque;
@@ -222,7 +222,7 @@ impl Reorder {
 
 impl Backend for Reorder {
 	fn decode(&mut self, _access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
-		let nanos = u64::try_from(timestamp.as_nanos()?).map_err(|err| anyhow::anyhow!("probe: {err}"))?;
+		let nanos = u64::try_from(timestamp.as_nanos()?).map_err(|err| Error::Codec(format!("probe: {err}")))?;
 		let frame = frame(Timestamp::from_nanos(nanos)?)?;
 		let index = self.held.partition_point(|held| held.timestamp < frame.timestamp);
 		self.held.insert(index, frame);
@@ -254,7 +254,7 @@ impl Immediate {
 impl Backend for Immediate {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
 		if access_unit == CORRUPT {
-			return Err(anyhow::anyhow!("probe: corrupt access unit").into());
+			return Err(Error::Codec("probe: corrupt access unit".into()));
 		}
 		self.0.push_back(frame(timestamp)?);
 		Ok(())
@@ -289,8 +289,8 @@ impl Native {
 				unreachable!("the probe builds CPU pictures");
 			};
 			Frame::new(
-				Surface::PixelBuffer(crate::frame::apple::nv12_surface(&i420)),
 				frame.timestamp,
+				Surface::PixelBuffer(crate::frame::apple::nv12_surface(&i420)),
 			)
 		};
 		Ok(frame)
@@ -334,7 +334,7 @@ impl BlockingFlush {
 
 fn frame(timestamp: Timestamp) -> Result<Frame, Error> {
 	let i420 = I420::new(SIZE, vec![0x80u8; I420::len(SIZE)?])?;
-	Ok(Frame::new(Surface::I420(i420), timestamp))
+	Ok(Frame::new(timestamp, Surface::I420(i420)))
 }
 
 impl Backend for Probe {
@@ -396,7 +396,7 @@ impl Backend for Buffered {
 	fn flush(&mut self) -> Result<(), Error> {
 		self.ready.extend(self.held.take());
 		if self.name == FAILING_FLUSH_NAME {
-			return Err(anyhow::anyhow!("probe: flush failed").into());
+			return Err(Error::Codec("probe: flush failed".into()));
 		}
 		Ok(())
 	}

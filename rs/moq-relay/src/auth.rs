@@ -6,6 +6,7 @@
 mod caps;
 mod refresh;
 
+pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
 
 use std::collections::VecDeque;
@@ -263,7 +264,7 @@ impl axum::response::IntoResponse for Error {
 /// dialed path whenever the lease changes, so a re-check is compared field by field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Token {
+pub struct Granted {
 	/// The path the session dialed, which a grant without `root` is relative to.
 	pub(crate) path: String,
 	/// The root the session is scoped to: the grant's `root` alias, else the dialed path.
@@ -284,10 +285,10 @@ pub struct Token {
 	pub link: Option<moq_auth::Link>,
 }
 
-impl Token {
+impl Granted {
 	/// Reduce `grant` for a session that dialed `path`.
 	///
-	/// The token keeps the prefixes the grant yields, each covering its whole subtree.
+	/// It keeps the prefixes the grant yields, each covering its whole subtree.
 	///
 	/// The dialed path is a URL path, whose one leading `/` is syntax rather than a
 	/// segment. Fails with [`Error::Request`] if the rest of it is not a valid path,
@@ -317,13 +318,13 @@ impl Token {
 		})
 	}
 
-	/// Rebuild the token from a re-checked grant, relative to the same dialed path,
+	/// Rebuild from a re-checked grant, relative to the same dialed path,
 	/// so a grant that drops its `root` alias resolves back to what was dialed.
 	pub(crate) fn recheck(&self, grant: &Grant) -> Result<Self, Error> {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this token scopes: the same root and
+	/// Whether `other` still covers everything this scopes: the same root and
 	/// mounts, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
@@ -344,7 +345,7 @@ pub struct Lease {
 	refresh: Option<refresh::Refresh>,
 	source: Option<Source>,
 	consumer: lease::Consumer,
-	token: Token,
+	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
 	session: Option<moq_net::auth::Handle>,
 	/// When the grant runs out, enforced here whoever drives the lease: a fixed
@@ -371,26 +372,40 @@ impl Lease {
 	/// what the origin scopes by.
 	///
 	/// Fails on a grant [`Grant::validate`] refuses, or whose paths are too long; see
-	/// [`Token::new`]. Fails too if the grant caps a bitrate, which nothing here enforces.
+	/// [`Granted::new`]. Fails too if the grant caps a bitrate, which nothing here enforces.
 	pub fn new(path: &str, consumer: lease::Consumer) -> Result<Self, Error> {
 		let grant = consumer.grant();
 		grant.validate()?;
-		Self::granted(path, &grant, consumer, None)
+		Self::from_grant(path, &grant, consumer, None)
+	}
+
+	/// Hold a gateway session's grant and apply its caps to the supplied `limits`.
+	///
+	/// Each limit must be shared with the transport enforcing that direction. A cap
+	/// with no enforcer refuses admission or ends the lease on revalidation.
+	pub fn gateway(path: &str, consumer: lease::Consumer, limits: Limits) -> Result<Self, Error> {
+		let grant = consumer.grant();
+		grant.validate()?;
+		Self::from_grant(path, &grant, consumer, Some(Pacer::Gateway(limits)))
 	}
 
 	/// Hold `consumer` with its token built from `grant`, a snapshot of it. A later
 	/// update still reaches [`Self::ended`] as a change, which re-checks it.
 	///
 	/// A capped grant needs `pacer` to hold the connection to it, and is refused without.
-	fn granted(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
+	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
 		let caps = Caps::of(grant);
-		if caps.is_capped() && pacer.is_none() {
+		if !Pacer::supports(pacer.as_ref(), caps) {
 			return Err(Error::Forbidden(caps::UNENFORCED.into()));
+		}
+		let token = Granted::new(path, grant)?;
+		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
+			pacer.pace(caps);
 		}
 		Ok(Self {
 			refresh: None,
 			source: None,
-			token: Token::new(path, grant)?,
+			token,
 			expires: grant.deadline(),
 			consumer,
 			session: None,
@@ -421,7 +436,7 @@ impl Lease {
 
 	pub(crate) fn close_session(self, error: &moq_net::Error, bytes: Bytes) {
 		let reason = match error {
-			moq_net::Error::Cancel => "closed".to_string(),
+			moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),
 			error => error.to_string(),
 		};
 		self.close(reason, bytes);
@@ -435,7 +450,7 @@ impl Lease {
 
 	/// The scope the session holds: what it was admitted under, with the patterns of
 	/// the latest re-check that resized it.
-	pub fn token(&self) -> &Token {
+	pub fn granted(&self) -> &Granted {
 		&self.token
 	}
 
@@ -505,11 +520,13 @@ impl Lease {
 						}
 						let caps = Caps::of(&grant);
 						if caps != self.caps {
-							let Some(pacer) = &self.pacer else {
+							if !Pacer::supports(self.pacer.as_ref(), caps) {
 								return caps::UNENFORCED.into();
-							};
+							}
 							tracing::info!(%caps, "bitrate caps changed");
-							pacer.pace(caps);
+							if let Some(pacer) = &self.pacer {
+								pacer.pace(caps);
+							}
 							self.caps = caps;
 						}
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
@@ -605,7 +622,7 @@ pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
 		lease::Reason::Shutdown => moq_net::Error::GoingAway,
-		_ => moq_net::Error::Unauthorized,
+		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
 
@@ -672,7 +689,11 @@ impl Decider {
 				// exchange and a panic unwinds only the session being admitted.
 				Ok(Box::pin(async move {
 					Ok(match connection {
-						Some(connection) => client.attach(&connection, request).await?,
+						Some(connection) => {
+							// An attachment always carries the token it attaches.
+							let token = request.token.ok_or(Error::Refused(Default::default()))?;
+							client.attach(&connection, token).await?
+						}
 						None => client.connect(request).await?,
 					})
 				}))
@@ -805,7 +826,7 @@ impl Auth {
 		// Build the token from the grant the admission checked: re-reading it could
 		// pick up an update that skipped the check.
 		let (consumer, grant) = self.decide(request.clone()).await?;
-		let mut lease = Lease::granted(&request.path, &grant, consumer, pacer)?;
+		let mut lease = Lease::from_grant(&request.path, &grant, consumer, pacer)?;
 		lease.source = Some(Source {
 			auth: self.clone(),
 			request,
@@ -1322,7 +1343,7 @@ mod tests {
 		wildcard.label = Some("project/*".into());
 		producer.update(wildcard);
 		assert!(lease.ended().await.to_string().contains("invalid stats label"));
-		assert!(lease.token().label.is_empty(), "the label never applied");
+		assert!(lease.granted().label.is_empty(), "the label never applied");
 	}
 
 	#[test]
@@ -1447,6 +1468,36 @@ mod tests {
 		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);
 	}
 
+	#[kio::test]
+	async fn a_gateway_lease_only_admits_caps_its_transport_enforces() {
+		use futures::FutureExt;
+		use moq_net::bandwidth::{Cap, Limit, Rate};
+
+		let mut publish = Limit::default();
+		let limits = Limits {
+			publish: Some(publish.clone()),
+			..Limits::default()
+		};
+		let mut grant = Grant::new(Prefix::all(), Prefix::all());
+		grant.publish.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
+		let (producer, consumer) = lease::Producer::new(grant.clone());
+		let mut lease = Lease::gateway("/room", consumer, limits.clone()).unwrap();
+		assert_eq!(publish.get(), Some(Cap::new(Rate::from_bps(8000))));
+
+		grant.publish.rate = None;
+		producer.update(grant.clone());
+		assert!(lease.ended().now_or_never().is_none());
+		assert_eq!(publish.get(), None);
+
+		grant.subscribe.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
+		assert!(matches!(
+			Lease::gateway("/room", lease::Consumer::fixed(grant.clone()), limits),
+			Err(Error::Forbidden(_))
+		));
+		producer.update(grant);
+		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);
+	}
+
 	#[test]
 	fn exactly_one_source() {
 		assert!(config(None, &[]).validate(false).is_err());
@@ -1505,9 +1556,9 @@ mod tests {
 			("/lobby", "lobby", &[], &["chat"]),
 		] {
 			let lease = auth.admit(auth.request(moq_auth::Transport::Quic, path)).await.unwrap();
-			assert_eq!(lease.token().root, Path::new(root).unwrap(), "{path}");
-			assert_eq!(lease.token().publish.path, prefixes(publish), "{path}");
-			assert_eq!(lease.token().subscribe.path, prefixes(subscribe), "{path}");
+			assert_eq!(lease.granted().root, Path::new(root).unwrap(), "{path}");
+			assert_eq!(lease.granted().publish.path, prefixes(publish), "{path}");
+			assert_eq!(lease.granted().subscribe.path, prefixes(subscribe), "{path}");
 		}
 
 		// A path the rules don't reach is refused, never an outage the client retries.
@@ -1559,9 +1610,9 @@ mod tests {
 		});
 		for request in [anonymous, certificate] {
 			let lease = auth.admit(request).await.unwrap();
-			assert_eq!(lease.token().root, Path::from_static("anon/room"));
-			assert_eq!(lease.token().subscribe.path, prefixes(&[""]));
-			assert_eq!(lease.token().tier, Tier::default());
+			assert_eq!(lease.granted().root, Path::from_static("anon/room"));
+			assert_eq!(lease.granted().subscribe.path, prefixes(&[""]));
+			assert_eq!(lease.granted().tier, Tier::default());
 		}
 	}
 
@@ -1587,13 +1638,13 @@ mod tests {
 	/// at the listener root it verified against even when the client sent only its leaf.
 	#[test]
 	fn a_peer_reports_its_lineage_to_the_listener_root() {
-		let root_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let root_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut root_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
 		root_params.serial_number = Some(1u64.into());
 		root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
 		let root = root_params.self_signed(&root_key).unwrap();
 		let issuer = rcgen::Issuer::new(root_params, root_key);
-		let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut leaf = rcgen::CertificateParams::new(vec!["edge0.invalid".to_string()]).unwrap();
 		leaf.serial_number = Some(2u64.into());
 		let leaf = leaf.signed_by(&key, &issuer).unwrap();
@@ -1622,14 +1673,14 @@ mod tests {
 		// Dialed at or beneath the prefix, the grant is everything there.
 		for (path, root) in [("/anon", "anon"), ("/anon/room", "anon/room")] {
 			let lease = auth.admit(auth.request(moq_auth::Transport::Quic, path)).await.unwrap();
-			assert_eq!(lease.token().root, Path::new(root).unwrap(), "{path}");
-			assert_eq!(lease.token().publish, prefixes(&[""]).into(), "{path}");
-			assert_eq!(lease.token().subscribe, prefixes(&[""]).into(), "{path}");
+			assert_eq!(lease.granted().root, Path::new(root).unwrap(), "{path}");
+			assert_eq!(lease.granted().publish, prefixes(&[""]).into(), "{path}");
+			assert_eq!(lease.granted().subscribe, prefixes(&[""]).into(), "{path}");
 		}
 
 		// Dialed above it, the grant reaches only that prefix.
 		let lease = auth.admit(auth.request(moq_auth::Transport::Quic, "/")).await.unwrap();
-		assert_eq!(lease.token().publish, prefixes(&["anon"]).into());
+		assert_eq!(lease.granted().publish, prefixes(&["anon"]).into());
 
 		// A sibling, even one starting with the same bytes, is not reached.
 		for path in ["/anonymous", "/other"] {
@@ -1647,7 +1698,7 @@ mod tests {
 			.admit(everything.request(moq_auth::Transport::Quic, "/other/room"))
 			.await
 			.unwrap();
-		assert_eq!(lease.token().publish, prefixes(&[""]).into());
+		assert_eq!(lease.granted().publish, prefixes(&[""]).into());
 	}
 
 	/// The embedder's answer is the session's verdict; an answer that never comes,
@@ -1672,7 +1723,7 @@ mod tests {
 		};
 		let admit = async {
 			let lease = auth.admit(request()).await.expect("granted");
-			assert_eq!(lease.token().root, Path::from_static("anon/room"));
+			assert_eq!(lease.granted().root, Path::from_static("anon/room"));
 			assert!(matches!(auth.admit(request()).await, Err(Error::Refused(_))));
 			assert!(matches!(auth.admit(request()).await, Err(Error::Refused(_))));
 			assert!(matches!(auth.admit(request()).await, Err(Error::Unavailable(_))));
@@ -1755,7 +1806,7 @@ mod tests {
 		grant.root = Some("pid/room".into());
 		grant.tier = Some("gold".into());
 		grant.label = Some("project/key/123".into());
-		let token = Token::new("/vanity/room", &grant).unwrap();
+		let token = Granted::new("/vanity/room", &grant).unwrap();
 		assert_eq!(token.root, Path::from_static("pid/room"));
 		assert_eq!(token.publish.path, prefixes(&["alice"]));
 		assert_eq!(token.subscribe.path, prefixes(&[""]));
@@ -1763,7 +1814,7 @@ mod tests {
 		assert_eq!(token.label, Path::from_static("project/key/123"));
 
 		let all = prefixes(&["lobby/chat", "alice", ""]);
-		let token = Token::new("/", &Grant::new(all.clone(), Prefixes::new())).unwrap();
+		let token = Granted::new("/", &Grant::new(all.clone(), Prefixes::new())).unwrap();
 		assert_eq!(token.publish.path, all);
 		assert!(
 			token.label.is_empty(),
@@ -1795,25 +1846,28 @@ mod tests {
 	fn token_refuses_empty_segments() {
 		let all = || Grant::new(prefixes(&[""]), prefixes(&[""]));
 		// The dialed URL path's one leading `/` is syntax; any other empty segment is the client's.
-		assert_eq!(Token::new("/room", &all()).unwrap().root, Path::from_static("room"));
+		assert_eq!(Granted::new("/room", &all()).unwrap().root, Path::from_static("room"));
 		for dialed in ["/room/", "//room", "/room//cam"] {
-			assert!(matches!(Token::new(dialed, &all()), Err(Error::Request(_))), "{dialed}");
+			assert!(
+				matches!(Granted::new(dialed, &all()), Err(Error::Request(_))),
+				"{dialed}"
+			);
 		}
 
 		// A grant naming one is the auth server's.
 		let mut grant = all();
 		grant.root = Some("room/".into());
-		assert!(matches!(Token::new("/room", &grant), Err(Error::Forbidden(_))));
+		assert!(matches!(Granted::new("/room", &grant), Err(Error::Forbidden(_))));
 	}
 
 	#[test]
 	fn a_narrower_recheck_is_not_covered() {
-		let wide = Token::new("/room", &Grant::new(prefixes(&[""]), prefixes(&[""]))).unwrap();
-		let narrow = Token::new("/room", &Grant::new(prefixes(&["alice"]), prefixes(&[""]))).unwrap();
-		let moved = Token::new("/other", &Grant::new(prefixes(&[""]), prefixes(&[""]))).unwrap();
+		let wide = Granted::new("/room", &Grant::new(prefixes(&[""]), prefixes(&[""]))).unwrap();
+		let narrow = Granted::new("/room", &Grant::new(prefixes(&["alice"]), prefixes(&[""]))).unwrap();
+		let moved = Granted::new("/other", &Grant::new(prefixes(&[""]), prefixes(&[""]))).unwrap();
 		let mut mounted = Grant::new(prefixes(&[""]), prefixes(&[""]));
 		mounted.mounts.insert(".svc".into(), ".svc/room".into());
-		let mounted = Token::new("/room", &mounted).unwrap();
+		let mounted = Granted::new("/room", &mounted).unwrap();
 		assert_eq!(
 			mounted.mounts,
 			[(Path::from_static(".svc"), Path::from_static(".svc/room"))]
@@ -1834,7 +1888,7 @@ mod tests {
 		let grant = Grant::new(prefixes(&[""]), prefixes(&[""]));
 		let (producer, consumer) = lease::Producer::new(grant.clone());
 		let mut lease = Lease::new("/", consumer).unwrap();
-		assert_eq!(lease.token().link, None);
+		assert_eq!(lease.granted().link, None);
 
 		let mut peer = grant;
 		peer.link = Some(moq_auth::Link::Peer);
@@ -1856,7 +1910,7 @@ mod tests {
 		let everything = || Grant::new(prefixes(&[""]), prefixes(&[""]));
 		let mut aliased = everything();
 		aliased.root = Some("pid/room".into());
-		let token = Token::new("/vanity/room", &aliased).unwrap();
+		let token = Granted::new("/vanity/room", &aliased).unwrap();
 		assert_eq!(token.root, Path::from_static("pid/room"));
 
 		// The same alias still names the same root.

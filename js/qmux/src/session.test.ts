@@ -18,6 +18,8 @@ import type { WebSocketLike, WebSocketStreamLike } from "./web-socket-stream.ts"
 // holds).
 class FakePeer {
 	static last: FakePeer | undefined;
+	/** Leave the next sockets connecting until the test calls {@link open}. */
+	static deferOpen = false;
 
 	readonly url: string;
 	readonly opened: Promise<{
@@ -35,6 +37,7 @@ class FakePeer {
 	#unblockWrites: (() => void) | undefined;
 	#pongResolve?: () => void;
 	#writable: WritableStream<Uint8Array>;
+	#open: () => void;
 
 	/** Raw chunks the Session has written. */
 	sent: Uint8Array[] = [];
@@ -67,7 +70,10 @@ class FakePeer {
 			},
 		});
 		this.#writable = writable;
-		this.opened = Promise.resolve({ readable, writable, protocol, extensions: "" });
+		const opened = Promise.withResolvers<Awaited<FakePeer["opened"]>>();
+		this.opened = opened.promise;
+		this.#open = () => opened.resolve({ readable, writable, protocol, extensions: "" });
+		if (!FakePeer.deferOpen) this.#open();
 		const closed = Promise.withResolvers<{ closeCode?: number; reason?: string }>();
 		this.closed = closed.promise;
 		this.#closedResolve = closed.resolve;
@@ -103,6 +109,10 @@ class FakePeer {
 	}
 
 	// --- test controls ---
+	/** Finish connecting a socket created while {@link FakePeer.deferOpen} was set. */
+	open() {
+		this.#open();
+	}
 	/** Whether the session took the socket's writable, which it does as it starts. */
 	get started(): boolean {
 		return this.#writable.locked;
@@ -885,18 +895,18 @@ describe("Session integration (scripted peer)", () => {
 		const clock = new Manual();
 		const installed = clock.install();
 		try {
-			const { session, peer } = connect({ idleTimeout: Duration.millis(300) });
+			// Probes every 300 ms.
+			const { session, peer } = connect({ idleTimeout: Duration.secs(1) });
 			await started(peer);
 			await waitFor(() => peer.has("transport_parameters"));
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await settle();
 
-			// Our writes stall, but the peer keeps talking, so the session stays up and
-			// every keep-alive tick finds our send side silent.
+			// Our writes stall and the peer goes quiet for most of the idle window, so
+			// three keep-alives come due behind the stalled socket.
 			peer.blockWrites();
-			for (let i = 0; i < 40; i++) {
-				await clock.advance(Duration.millis(50));
-				peer.send({ type: "ping_response", sequence: 0n });
+			for (let i = 0; i < 10; i++) {
+				await clock.advance(Duration.millis(95));
 				await settle();
 			}
 			peer.unblockWrites();
@@ -911,28 +921,31 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("keep-alive turns stale after soft, live on the next frame, and closes after hard", async () => {
+	test("a silent peer draws a probe, turns stale at twice its interval, and only idles out", async () => {
 		const clock = new Manual();
 		const installed = clock.install();
 		try {
-			const { session, peer } = connect();
+			// Probes a peer unheard for 3 s, 3/10 of the idle timeout, and reports it stale at 6 s.
+			const { session, peer } = connect({ idleTimeout: Duration.secs(10) });
 			await started(peer);
 			await waitFor(() => peer.has("transport_parameters"));
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
-			session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(10) });
+			expect(session.probes).toBe(true);
 			const stale = session.staleChanged();
 
-			// A silent peer draws a QX_PING at half of soft, then turns stale at soft.
-			await clock.advance(Duration.secs(1));
+			await clock.advance(Duration.secs(3));
 			await settle();
 			expect(peer.count("ping_request")).toBe(1);
 			expect(session.stale).toBe(false);
-			await clock.advance(Duration.secs(1));
+			await clock.advance(Duration.millis(2_900));
+			await settle();
+			expect(session.stale).toBe(false);
+			await clock.advance(Duration.millis(100));
 			await settle();
 			expect(session.stale).toBe(true);
 			await stale;
-			// Still unheard, it pings every half of soft.
+			// Still unheard, it probes every interval.
 			expect(peer.count("ping_request")).toBe(2);
 
 			// Its answer turns it live again.
@@ -942,13 +955,27 @@ describe("Session integration (scripted peer)", () => {
 			expect(session.stale).toBe(false);
 			await live;
 
-			// Then it goes silent for good: the session closes once hard passes.
-			await clock.advance(Duration.millis(9_900));
+			// Then it goes silent for good: stale again, and the session closes only at the idle
+			// timeout, which our first probe after its answer restarted. An idle close sends no
+			// CONNECTION_CLOSE, so watch the session itself for an early end.
+			let ended = false;
+			session.closed.then(
+				() => {
+					ended = true;
+				},
+				() => {
+					ended = true;
+				},
+			);
+			await clock.advance(Duration.secs(6));
 			await settle();
 			expect(session.stale).toBe(true);
+			await clock.advance(Duration.millis(6_900));
+			await settle();
+			expect(ended).toBe(false);
 			await clock.advance(Duration.millis(200));
 			const err = await expectSessionFailure(session);
-			expect(err.message).toContain("keep-alive timeout");
+			expect(err.message).toContain("idle timeout");
 			// A wait started after the end settles at once rather than hanging.
 			let settled = false;
 			void session.staleChanged().then(() => {
@@ -961,26 +988,126 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("keep-alive is refused before ready, out of order, and past the idle timeout", async () => {
-		const { session, peer } = connect({ idleTimeout: Duration.secs(30) });
-		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-		expect(() => session.keepAlive(keepAlive)).toThrow("await ready");
-		await started(peer);
-		peer.send({ type: "transport_parameters", params: peerParams() });
-		await session.ready;
-		expect(() => session.keepAlive({ soft: Duration.secs(3), hard: Duration.secs(2) })).toThrow(RangeError);
-		expect(() => session.keepAlive({ soft: Duration.nanos(1), hard: Duration.secs(2) })).toThrow(RangeError);
-		expect(() => session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(31) })).toThrow(RangeError);
-		session.keepAlive(keepAlive);
-		session.close();
+	test("a probe answered late, but within the next interval, leaves the peer live", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			// Probes every 3 s, stale at 6 s unheard.
+			const { session, peer } = connect({ idleTimeout: Duration.secs(10) });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+
+			// Each answer arrives most of an interval after its probe, as a retransmitted TCP
+			// segment's does.
+			for (let i = 1; i <= 10; i++) {
+				await clock.advance(Duration.secs(3));
+				await settle();
+				expect(peer.count("ping_request")).toBe(i);
+				await clock.advance(Duration.millis(2_900));
+				await settle();
+				expect(session.stale).toBe(false);
+				peer.send({ type: "ping_response", sequence: BigInt(i - 1) });
+				await settle();
+			}
+			expect(session.stale).toBe(false);
+			expect(peer.has("connection_close")).toBe(false);
+			session.close();
+		} finally {
+			installed.close();
+		}
 	});
 
-	test("keep-alive is refused on qmux-00, which has no QX_PING", async () => {
-		const { session, peer } = accept({ protocol: "qmux-00.moq-lite-04" });
-		peer.send({ type: "transport_parameters", params: peerParams() });
-		await session.ready;
-		expect(() => session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(10) })).toThrow("qmux-00");
-		session.close();
+	test("a peer advertising a 1 ms idle timeout can't raise the probe rate", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = connect();
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 1n }) });
+			await session.ready;
+
+			let answered = 0;
+			for (let i = 0; i < 1_000; i++) {
+				await clock.advance(Duration.millis(10));
+				await flushMicrotasks();
+				// The peer answers every probe at once.
+				for (; answered < peer.count("ping_request"); answered++) {
+					peer.send({ type: "ping_response", sequence: BigInt(answered) });
+				}
+				await flushMicrotasks();
+				expect(session.stale).toBe(false);
+			}
+			expect(peer.has("connection_close")).toBe(false);
+			// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+			expect(peer.count("ping_request")).toBeLessThanOrEqual(34);
+			session.close();
+		} finally {
+			installed.close();
+		}
+	});
+
+	test("with neither side's idle timeout a quiet session sends nothing", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = connect({ idleTimeout: null });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			// The peer's is off too (zero on the wire).
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			await settle();
+			const before = peer.received().length;
+
+			await clock.advance(Duration.secs(300));
+			await settle();
+			expect(peer.received().length).toBe(before);
+			expect(session.stale).toBe(false);
+			expect(peer.has("connection_close")).toBe(false);
+			session.close();
+		} finally {
+			installed.close();
+		}
+	});
+
+	test("our idle timeout off still probes at 3/10 of the peer's", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = connect({ idleTimeout: null });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 10_000n }) });
+			await session.ready;
+
+			await clock.advance(Duration.secs(3));
+			await settle();
+			expect(peer.count("ping_request")).toBe(1);
+			session.close();
+		} finally {
+			installed.close();
+		}
+	});
+
+	test("qmux-00, which has no QX_PING, never probes or turns stale", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = accept({ protocol: "qmux-00.moq-lite-04" });
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			expect(session.probes).toBe(false);
+			await clock.advance(Duration.secs(100));
+			await settle();
+			expect(peer.has("ping_request")).toBe(false);
+			expect(session.stale).toBe(false);
+			session.close();
+		} finally {
+			installed.close();
+		}
 	});
 
 	test("malformed and unsupported config is refused before transport setup", () => {
@@ -1497,7 +1624,7 @@ describe("Session integration (scripted peer)", () => {
 			const clock = new Manual();
 			const installed = clock.install();
 			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(150) });
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_500) });
 				await started(peer);
 				await waitFor(() => peer.has("transport_parameters"));
 				// A successfully written keep-alive is send activity under QMux. Block the
@@ -1516,11 +1643,12 @@ describe("Session integration (scripted peer)", () => {
 					},
 				);
 
-				// Exactly at the deadline the session is still open; one tick past it closes.
-				await clock.advance(Duration.millis(150));
+				// Just short of the deadline the session is still open; the deadline closes it, as
+				// in Rust.
+				await clock.advance(Duration.millis(1_499));
 				await settle();
 				expect(settled).toBe(false);
-				await clock.advance(Duration.millis(50));
+				await clock.advance(Duration.millis(1));
 
 				const err = await expectSessionFailure(session);
 				expect(err.message).toContain("idle timeout");
@@ -1534,11 +1662,11 @@ describe("Session integration (scripted peer)", () => {
 			const clock = new Manual();
 			const installed = clock.install();
 			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(150) });
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_500) });
 				await started(peer);
 				await waitFor(() => peer.has("transport_parameters"));
 
-				await clock.advance(Duration.millis(200));
+				await clock.advance(Duration.millis(2_000));
 				const err = await expectSessionFailure(session);
 				expect(err.message).toContain("idle timeout");
 				expect(peer.has("ping_request")).toBe(false);
@@ -1547,18 +1675,42 @@ describe("Session integration (scripted peer)", () => {
 			}
 		});
 
+		test("the idle deadline starts when the socket opens", async () => {
+			// A WebSocket that takes longer to open than the idle timeout still gets the whole
+			// window to exchange parameters.
+			const clock = new Manual();
+			const installed = clock.install();
+			FakePeer.deferOpen = true;
+			try {
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
+				FakePeer.deferOpen = false;
+				await clock.advance(Duration.millis(2_000));
+				peer.open();
+				await started(peer);
+
+				await clock.advance(Duration.millis(1_199));
+				peer.send({ type: "transport_parameters", params: peerParams() });
+				await session.ready;
+				session.close();
+				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
+			} finally {
+				FakePeer.deferOpen = false;
+				installed.close();
+			}
+		});
+
 		test("outbound frame activity resets the idle timeout", async () => {
 			const clock = new Manual();
 			const installed = clock.install();
 			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(120) });
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
 				peer.send({ type: "transport_parameters", params: peerParams() });
 				await session.ready;
 
 				const writable = await session.createUnidirectionalStream();
 				const writer = writable.getWriter();
 				for (let i = 0; i < 6; i++) {
-					await clock.advance(Duration.millis(45));
+					await clock.advance(Duration.millis(450));
 					await writer.write(new Uint8Array([i]));
 					// The peer answers every other write, as a live peer responding to the
 					// keep-alive would. A send restarts the deadline only once per receive
@@ -1577,6 +1729,84 @@ describe("Session integration (scripted peer)", () => {
 			}
 		});
 
+		test("a one-way sender draws answers before its idle timeout", async () => {
+			// We send steadily and the peer never speaks unprompted, as a receiver with
+			// nothing to say does: only our keep-alive draws proof of life from it.
+			const clock = new Manual();
+			const installed = clock.install();
+			try {
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
+				peer.send({ type: "transport_parameters", params: peerParams() });
+				await session.ready;
+
+				const writable = await session.createUnidirectionalStream();
+				const writer = writable.getWriter();
+				let answered = 0;
+				for (let i = 0; i < 12; i++) {
+					await clock.advance(Duration.millis(450));
+					await writer.write(new Uint8Array([i]));
+					await settle();
+					const pings = peer.received().flatMap((f) => (f.type === "ping_request" ? [f.sequence] : []));
+					for (const sequence of pings.slice(answered)) {
+						peer.send({ type: "ping_response", sequence });
+					}
+					answered = pings.length;
+					await settle();
+				}
+
+				expect(answered).toBeGreaterThan(0);
+				expect(peer.has("connection_close")).toBe(false);
+				session.close();
+				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
+			} finally {
+				installed.close();
+			}
+		});
+
+		test("a negotiated idle timeout is probed in time for a slow answer", async () => {
+			// The peer negotiates 1 s, the floor, and says nothing unprompted, answering each probe
+			// 700 ms late. Our one write, the first send after the peer's last frame, comes 40 ms in
+			// and sets the deadline to 1040 ms: only a probe sent right at 3/10 of the timeout gets
+			// its answer back by then.
+			const clock = new Manual();
+			const installed = clock.install();
+			try {
+				const { session, peer } = connect({ idleTimeout: Duration.secs(4) });
+				peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 1_000n }) });
+				await session.ready;
+				const writer = (await session.createUnidirectionalStream()).getWriter();
+				await settle();
+				peer.send({ type: "max_data", max: 2_000_000n });
+				await settle();
+
+				const delay = 700;
+				const due: { sequence: bigint; at: number }[] = [];
+				let seen = 0;
+				let answered = 0;
+				for (let ms = 10; ms <= 2_000; ms += 10) {
+					await clock.advance(Duration.millis(10));
+					if (ms === 40) await writer.write(new Uint8Array([1]));
+					await settle();
+					const pings = peer.received().flatMap((f) => (f.type === "ping_request" ? [f.sequence] : []));
+					for (const sequence of pings.slice(seen)) due.push({ sequence, at: ms + delay });
+					seen = pings.length;
+					while (due.length > 0 && due[0].at <= ms) {
+						peer.send({ type: "ping_response", sequence: due[0].sequence });
+						due.shift();
+						answered++;
+					}
+					await settle();
+				}
+
+				expect(answered).toBeGreaterThan(0);
+				expect(peer.has("connection_close")).toBe(false);
+				session.close();
+				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
+			} finally {
+				installed.close();
+			}
+		});
+
 		test("a silent peer idle-closes even while our own writes land", async () => {
 			// The dead-peer case: nothing ever arrives again, but the socket still
 			// accepts everything we send. Our own keep-alive pings advance the send
@@ -1585,7 +1815,7 @@ describe("Session integration (scripted peer)", () => {
 			const clock = new Manual();
 			const installed = clock.install();
 			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(120) });
+				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
 				peer.send({ type: "transport_parameters", params: peerParams() });
 				await session.ready;
 
@@ -1593,7 +1823,7 @@ describe("Session integration (scripted peer)", () => {
 				const writer = writable.getWriter();
 				try {
 					for (let i = 0; i < 12; i++) {
-						await clock.advance(Duration.millis(45));
+						await clock.advance(Duration.millis(450));
 						await writer.write(new Uint8Array([i]));
 						await settle();
 					}
@@ -2391,11 +2621,68 @@ describe("Session integration (scripted peer)", () => {
 			const { session, peer } = accept({ protocol });
 			await started(peer);
 			peer.sendRaw(new Uint8Array());
-			await peer.barrier();
+			// qmux-00 has no QX_PING to fence with, so the parameters behind it are the fence.
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
 			expect(peer.has("connection_close")).toBe(false);
 			session.close();
 		});
+
+		test(`a repeated QX_TRANSPORT_PARAMETERS is a PROTOCOL_VIOLATION on ${protocol}`, async () => {
+			const { session, peer } = accept({ protocol });
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await expectSessionFailure(session);
+			await waitFor(() => sentCloseCode(peer) === TransportCode.PROTOCOL_VIOLATION);
+		});
 	}
+
+	test("a QX_PING on qmux-00 is a FRAME_ENCODING_ERROR", async () => {
+		const { session, peer } = accept({ protocol: "qmux-00" });
+		peer.send({ type: "transport_parameters", params: peerParams() });
+		await session.ready;
+		peer.send({ type: "ping_request", sequence: 0n });
+		await expectSessionFailure(session);
+		await waitFor(() => sentCloseCode(peer) === TransportCode.FRAME_ENCODING_ERROR);
+		expect(peer.has("ping_response")).toBe(false);
+	});
+
+	test("an older QX_PING request never replaces the answer to a newer one on qmux-01", async () => {
+		const { session, peer } = connect();
+		peer.send({ type: "transport_parameters", params: peerParams() });
+		await session.ready;
+		await waitFor(() => peer.has("transport_parameters"));
+
+		peer.blockWrites();
+		peer.send({ type: "ping_request", sequence: 5n });
+		peer.send({ type: "ping_request", sequence: 3n });
+		await settle();
+		peer.unblockWrites();
+		await waitFor(() => peer.has("ping_response"));
+		await settle();
+		const answered = peer
+			.received()
+			.filter((f): f is Frame.PingResponse => f.type === "ping_response")
+			.map((f) => f.sequence);
+		expect(answered).not.toContain(3n);
+		expect(answered).toContain(5n);
+		expect(peer.has("connection_close")).toBe(false);
+		session.close();
+	});
+
+	test("a close followed by trailing garbage still reports the peer's close", async () => {
+		const { session, peer } = connect();
+		peer.send({ type: "transport_parameters", params: peerParams() });
+		await session.ready;
+		const close = Frame.encode({ type: "application_close", code: VarInt.from(42), reason: "bye" }, "qmux-01");
+		const record = new Uint8Array(close.byteLength + 1);
+		record.set(close);
+		// 0x40 starts a two-byte frame type the record cuts short.
+		record[close.byteLength] = 0x40;
+		peer.sendRaw(record);
+		expect(await session.closed).toEqual({ closeCode: 42, reason: "bye" });
+	});
 
 	// Regression: a STREAM frame delivered by the read loop after the session has
 	// closed used to hit the already-closed incoming-stream controllers, and the
@@ -2723,7 +3010,7 @@ describe("Session integration (scripted peer)", () => {
 function accept(options?: { config?: Config; protocol?: string }): { session: Session; peer: FakePeer } {
 	const peer = new FakePeer("wss://example/test", { protocol: options?.protocol });
 	const session = Session.accept(peer as unknown as WebSocketStreamLike, {
-		// Idle timer off so a stray interval can't interfere with the test.
+		// Idle close off, and probes 9 s apart, so a stray timer can't interfere with the test.
 		config: { idleTimeout: null, ...options?.config },
 	});
 	return { session, peer };

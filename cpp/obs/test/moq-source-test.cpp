@@ -622,6 +622,19 @@ public:
 		}
 	}
 
+	// Write one keyframe then `deltas` delta frames in a single group, so the decoder
+	// holds a known tail once they are all decoded.
+	void WriteGroup(int deltas)
+	{
+		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
+		for (int i = 0; i <= deltas; i++) {
+			timestamp_us += 20'000;
+			TestOk(video->write_frame(
+				       moq::Frame{i == 0 ? TestH264Keyframe() : delta, Micros(timestamp_us)}),
+			       "write video");
+		}
+	}
+
 	// Keep writing until `done`, since a subscriber only sees what arrives after it subscribes.
 	bool WriteUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = std::chrono::seconds(10))
 	{
@@ -806,8 +819,17 @@ int main()
 		g_reorder_delay = 2;
 		Publisher publisher(relay, "obs/test", true, false);
 		void *source = createSource();
-		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
 		auto *ctx = static_cast<moq_source *>(source);
+		// Write only once the source reads the track, so it sees the whole group.
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			const auto &conn = ctx->connection;
+			return conn && conn->pending_video && conn->pending_video->consumer;
+		}));
+		// One group of four packets leaves exactly two held behind two output pictures. With
+		// no further input or boundary, the decoder cannot drain them before the test does.
+		publisher.WriteGroup(3);
+		CHECK(WaitFor([] { return g_output_frames >= 2; }));
 		std::shared_ptr<Track> held;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -817,7 +839,7 @@ int main()
 			const int frames = g_output_frames;
 			const auto *state = static_cast<DecodeState *>(held->video_decoder->codec_ctx->opaque);
 			const auto pending = state->held.size();
-			CHECK(pending > 0);
+			CHECK(pending == 2);
 			// The end and tail sit on a 90 kHz grid, which packets carry floored to nanoseconds.
 			const uint64_t end = static_cast<uint64_t>(state->last_pts) * 9 / 100'000 + 90'000;
 			const auto ticks = [](uint64_t value) {
@@ -1332,42 +1354,6 @@ int main()
 	}
 	report("an all-disabled section clears the playing rendition");
 
-	// A rendition's stream identity is part of what names it, for the active and the pending
-	// track alike: a sibling publisher restarting behind a stable catalog resubscribes.
-	{
-		TestRelay relay;
-		reset(relay.Url());
-		Publisher publisher(relay, "obs/test");
-		void *source = createSource();
-		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
-		auto snapshot = CatalogSnapshot(publisher);
-		auto *ctx = static_cast<moq_source *>(source);
-		{
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			const auto &conn = ctx->connection;
-			snapshot.video.begin()->second.identity = "01900000-0000-7000-8000-000000000001";
-			snapshot.audio.begin()->second.identity = "01900000-0000-7000-8000-000000000001";
-			moq_source_subscribe_video(ctx, conn, snapshot);
-			moq_source_subscribe_audio(ctx, conn, snapshot);
-			CHECK(conn->pending_video && conn->pending_audio);
-			const auto pending_video = conn->pending_video;
-			const auto pending_audio = conn->pending_audio;
-			// The same identity keeps the pending track.
-			moq_source_subscribe_video(ctx, conn, snapshot);
-			moq_source_subscribe_audio(ctx, conn, snapshot);
-			CHECK(conn->pending_video == pending_video && conn->pending_audio == pending_audio);
-			// Another identity replaces it.
-			snapshot.video.begin()->second.identity = "01900000-0000-7000-8000-000000000002";
-			snapshot.audio.begin()->second.identity = "01900000-0000-7000-8000-000000000002";
-			moq_source_subscribe_video(ctx, conn, snapshot);
-			moq_source_subscribe_audio(ctx, conn, snapshot);
-			CHECK(conn->pending_video && conn->pending_video != pending_video);
-			CHECK(conn->pending_audio && conn->pending_audio != pending_audio);
-		}
-		destroySource(source);
-	}
-	report("identity change resubscribes");
-
 	// A new rendition that has not delivered a frame cannot stop the old track.
 	{
 		TestRelay relay;
@@ -1588,13 +1574,11 @@ int main()
 		auto config = snapshot->video.begin()->second;
 		std::shared_ptr<moq::Route> hidden;
 		if (sibling) {
-			// A different stream than the one the rendition pins, hidden until announced.
+			// A sibling without the rendition's track, hidden until announced.
 			moq::RouteOptions options;
 			options.hidden = true;
-			options.identity = TestOk(moq::Identity::parse("obs-test-other"), "identity");
 			hidden = TestOk(relay.origin->route("obs/hidden", options), "unannounced sibling");
 			config.broadcast = "./hidden";
-			config.identity = "obs-test-pinned";
 		}
 		snapshot->video.clear();
 		snapshot->video.emplace("!unavailable", config);
@@ -1614,8 +1598,8 @@ int main()
 			// An unannounced sibling stays pending, without interrupting current playback.
 			const int frames = g_output_frames;
 			CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 3; }));
-			// A different stream is a real resolution failure.
-			TestOk(hidden->announce(), "announce mismatched sibling");
+			// A sibling without the track is a real subscription failure.
+			TestOk(hidden->announce(), "announce the sibling");
 		}
 		CHECK(WaitFor([] {
 			std::lock_guard<std::mutex> lock(g_candidate_mutex);
@@ -1630,7 +1614,7 @@ int main()
 		const int frames = g_output_frames;
 		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 3; }));
 		destroySource(source);
-		report(sibling ? "failed sibling resolution preserves playback"
+		report(sibling ? "failed sibling subscription preserves playback"
 			       : "rejected subscription preserves playback");
 	}
 

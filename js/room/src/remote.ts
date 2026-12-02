@@ -6,10 +6,20 @@
 
 import type { Duration } from "@moq/clock";
 import type * as Moq from "@moq/net";
-import { Effect, type Getter, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, type GetterInit, getter, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Watch from "@moq/watch";
 import { consume, type Preview, type UserInput } from "./metadata.ts";
 import { KIND, type Kind } from "./path.ts";
+
+/** Constructor options for {@link Member}. */
+export interface MemberProps {
+	/** `camera` or `screen`. */
+	kind: Kind;
+	/** Broadcast path relative to the connection root. */
+	path: Moq.Path.Valid;
+	/** Reconnecting connection whose origin supplies the broadcast. */
+	connection: Moq.Connection;
+}
 
 /** One watched broadcast (camera or screen) for a remote participant. */
 export class Member {
@@ -44,16 +54,16 @@ export class Member {
 	#metadata: ReturnType<typeof consume>;
 	#signals = new Effect();
 
-	constructor(kind: Kind, path: Moq.Path.Valid, connection: Moq.Connection) {
-		this.kind = kind;
-		this.path = path;
+	constructor(props: MemberProps) {
+		this.kind = props.kind;
+		this.path = props.path;
 
 		const player = new Watch.Player({
-			origin: connection.origin,
-			name: path,
+			origin: props.connection.origin,
+			name: props.path,
 			video: { canvas: this.canvas },
 			audio: { muted: this.muted, volume: this.volume },
-			viewer: { viewers: connection.viewers },
+			viewer: { viewers: props.connection.viewers },
 		});
 		this.#signals.cleanup(() => player.close());
 		this.video = { timestamp: player.renderer.out.timestamp, stats: player.video.out.stats };
@@ -77,6 +87,10 @@ export interface RemoteProps {
 	identity: Moq.Path.Valid;
 	/** Reconnecting connection whose origin supplies this participant's broadcasts. */
 	connection: Moq.Connection;
+	/** The live camera broadcast's path, watched while set. */
+	camera?: GetterInit<Moq.Path.Valid | undefined>;
+	/** The live screen broadcast's path, watched while set. */
+	screen?: GetterInit<Moq.Path.Valid | undefined>;
 }
 
 /**
@@ -108,16 +122,27 @@ export class Remote {
 	/** Published presence fields. */
 	readonly preview: Getter<Preview>;
 
-	#connection: Moq.Connection;
 	#signals = new Effect();
 
 	constructor(props: RemoteProps) {
 		this.identity = props.identity;
-		this.#connection = props.connection;
 		this.camera = this.#camera;
 		this.screen = this.#screen;
 		this.user = readonlys(this.#user);
 		this.preview = this.#preview;
+
+		for (const [kind, path, slot] of [
+			[KIND.camera, getter(props.camera), this.#camera],
+			[KIND.screen, getter(props.screen), this.#screen],
+		] as const) {
+			this.#signals.run((effect) => {
+				const current = effect.get(path);
+				if (current === undefined) return;
+				const member = new Member({ kind, path: current, connection: props.connection });
+				effect.cleanup(() => member.close());
+				effect.set(slot, member, undefined);
+			});
+		}
 
 		this.#signals.run((effect) => {
 			const member = effect.get(this.#camera) ?? effect.get(this.#screen);
@@ -137,31 +162,8 @@ export class Remote {
 		});
 	}
 
-	/** Attach a live camera or screen broadcast. */
-	attach(kind: Kind, path: Moq.Path.Valid): void {
-		const slot = kind === KIND.camera ? this.#camera : this.#screen;
-		slot.peek()?.close();
-		slot.set(new Member(kind, path, this.#connection));
-	}
-
-	/** Detach a camera or screen broadcast that went offline. */
-	detach(kind: Kind): void {
-		const slot = kind === KIND.camera ? this.#camera : this.#screen;
-		slot.peek()?.close();
-		slot.set(undefined);
-	}
-
-	/** True when neither camera nor screen is live. */
-	empty(): boolean {
-		return !this.#camera.peek() && !this.#screen.peek();
-	}
-
 	/** Release this participant's subscriptions and media resources. */
 	close() {
-		this.#camera.peek()?.close();
-		this.#screen.peek()?.close();
-		this.#camera.set(undefined);
-		this.#screen.set(undefined);
 		this.#signals.close();
 	}
 }

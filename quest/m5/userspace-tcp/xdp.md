@@ -1,8 +1,8 @@
-# [L] AF_XDP packet I/O in moq-sock
+# [L] AF_XDP packet I/O in kuic-sock
 
 ## Goal
 
-`moq-sock` can attach an XDP program to an interface that redirects TCP
+`kuic-sock` can attach an XDP program to an interface that redirects TCP
 packets for one port, IPv4 and IPv6, to an AF_XDP socket for each RX queue,
 and passes every other packet to the kernel. `moq-tokio` drives each socket's
 rings from a task. Detaching, whether on drop or when the process dies, leaves the

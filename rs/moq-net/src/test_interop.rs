@@ -7,7 +7,10 @@ use crate::{ietf, lite};
 // Runs `test/interop/<script>.ts` with a JSON argument, returning its stdout.
 pub(crate) fn bun(script: &str, input: serde_json::Value) -> Vec<u8> {
 	let output = std::process::Command::new("bun")
-		.arg(format!("{}/../../test/interop/{script}.ts", env!("CARGO_MANIFEST_DIR")))
+		.arg(
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join(format!("../../test/interop/{script}.ts")),
+		)
 		.arg(input.to_string())
 		.output()
 		.expect("Bun must be installed for the interop tests");
@@ -271,9 +274,9 @@ fn lite_values() -> Vec<u64> {
 	values
 }
 
-/// One GROUP header and its frames, as a publisher writes them: a zigzag timestamp delta on
-/// a timed track, the payload size, then the payload. The header names a frame start, which
-/// lite-06 and later carry.
+/// One GROUP header and its frames, as a publisher writes them: a timestamp delta on
+/// a timed track (unsigned from group start on lite-07, zigzag from 0 before), the payload
+/// size, then the payload. The header names a frame start, which lite-06 and later carry.
 fn lite_group(version: lite::Version, frames: impl IntoIterator<Item = (Option<i64>, usize)>) -> Vec<u8> {
 	let mut buf = Vec::new();
 	let w = &mut Encoder::new(&mut buf, version.into());
@@ -283,11 +286,21 @@ fn lite_group(version: lite::Version, frames: impl IntoIterator<Item = (Option<i
 		frame_start: if version.has_frame_bounds() { 200 } else { 0 },
 	};
 	header.encode(w, version).unwrap();
+	let length_first = version.has_length_first();
 	for (delta, size) in frames {
-		if let Some(delta) = delta {
-			w.varint(varint::zigzag(delta)).unwrap();
+		if length_first {
+			w.varint(size as u64 + 1).unwrap();
 		}
-		w.varint(size as u64).unwrap();
+		if let Some(delta) = delta {
+			let wire = match version.has_group_end() {
+				true => u64::try_from(delta).expect("lite-07 delta must be non-negative"),
+				false => varint::zigzag(delta),
+			};
+			w.varint(wire).unwrap();
+		}
+		if !length_first {
+			w.varint(size as u64).unwrap();
+		}
 		w.slice(&vec![0xAB; size]);
 	}
 	buf
@@ -331,7 +344,7 @@ fn lite_varint_interop() {
 
 		let datagram = lite::Datagram {
 			subscribe: (1 << 40) + 1,
-			sequence: 300,
+			sequence: Some(300),
 			timestamp: (1 << 50) + 5,
 			payload: bytes::Bytes::from_static(b"x"),
 		}
@@ -361,7 +374,7 @@ fn lite_varint_interop() {
 			[
 				(Some(0), 10),
 				(Some(33_333), 300),
-				(Some(-1_000), 20_000),
+				(Some(if version.has_group_end() { 1_000 } else { -1_000 }), 20_000),
 				(Some(1 << 40), 1),
 			],
 		);
@@ -389,7 +402,15 @@ fn lite_varint_interop() {
 		assert_eq!(echo.setup, setup, "{version}: SETUP");
 		assert_eq!(echo.datagram, datagram, "{version}: datagram");
 		assert_eq!(echo.track_info, track_info, "{version}: TRACK_INFO");
-		assert_eq!(echo.group, group, "{version}: group");
+		// Lite-06 receivers drop the timestamps, so JS writes the frames back with zero deltas.
+		let echoed = match version.has_group_end() {
+			true => group.clone(),
+			false => lite_group(
+				version,
+				[(Some(0), 10), (Some(0), 300), (Some(0), 20_000), (Some(0), 1)],
+			),
+		};
+		assert_eq!(echo.group, echoed, "{version}: group");
 		assert_eq!(echo.untimed_group, untimed_group, "{version}: untimed group");
 
 		match version {
@@ -693,7 +714,7 @@ fn ietf_track_status_interop() {
 		assert!(
 			matches!(
 				request::from_code(code, request::Kind::TrackStatus, version),
-				crate::Error::NotFound
+				crate::Error::Stream(crate::StreamError::NotFound)
 			),
 			"{version}: missing broadcast refused with {code}"
 		);

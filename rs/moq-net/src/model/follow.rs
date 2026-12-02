@@ -804,9 +804,16 @@ mod tests {
 		let mut announced = origin.consume().follow("live", None).unwrap();
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
-			async { requested(&claim).await.reject(Error::NotFound) }
+			async {
+				requested(&claim)
+					.await
+					.reject(Error::Stream(crate::StreamError::NotFound))
+			}
 		);
-		assert!(matches!(result.expect("the refusal answers"), Err(Error::NotFound)));
+		assert!(matches!(
+			result.expect("the refusal answers"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		none(&mut announced).await;
 		let again = kio::clock::timeout(Duration::from_secs(1), claim.requested()).await;
 		assert!(again.is_err(), "the refusing handler was asked again");
@@ -830,9 +837,16 @@ mod tests {
 		drop(exact);
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
-			async { requested(&dynamic).await.reject(Error::NotFound) }
+			async {
+				requested(&dynamic)
+					.await
+					.reject(Error::Stream(crate::StreamError::NotFound))
+			}
 		);
-		assert!(matches!(result.expect("the refusal answers"), Err(Error::NotFound)));
+		assert!(matches!(
+			result.expect("the refusal answers"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		none(&mut announced).await;
 		let again = kio::clock::timeout(Duration::from_secs(1), dynamic.requested()).await;
 		assert!(again.is_err(), "the refusing handler was asked again");
@@ -843,23 +857,15 @@ mod tests {
 		ended(&mut announced).await;
 	}
 
-	/// A path no pattern can spell is refused rather than followed through the whole scope,
-	/// where a route that never serves it could win its prefix.
-	#[test]
-	fn follow_refuses_a_path_no_pattern_can_spell() {
-		let origin = Hop::new(1).unwrap().produce();
-		assert!(matches!(
-			origin.consume().path_routes("camera*main"),
-			Err(Error::InvalidPath(_))
-		));
-	}
-
 	/// A path the consumer's scope can never cover fails at once instead of waiting forever.
 	#[test]
 	fn follow_refuses_a_path_outside_the_scope() {
 		let origin = Hop::new(1).unwrap().produce();
 		let scope = Prefixes::from(Prefix::try_from("pool/job/cam").unwrap());
 		let scoped = origin.consume().scope("", &scope).unwrap();
-		assert!(matches!(scoped.path_routes("pool/job"), Err(Error::Unauthorized)));
+		assert!(matches!(
+			scoped.path_routes("pool/job"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
 	}
 }

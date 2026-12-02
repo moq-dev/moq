@@ -9,7 +9,7 @@ use moq_relay::{Config, Relay};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -22,7 +22,7 @@ fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -56,7 +56,7 @@ struct Running {
 }
 
 async fn start(config: Config) -> Running {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let stats = relay.stats().registry().clone();
 	let origin = relay.cluster().origin.consume();
@@ -124,7 +124,7 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 		true => client().with_publisher(origin.consume()),
 		false => client().with_subscriber(origin),
 	};
-	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout");
 	if let Ok(session) = connected {
@@ -199,7 +199,7 @@ async fn lan_refusals_are_counted() {
 /// An auth server whose connection fails is `unavailable`, apart from a refusal.
 #[tokio::test]
 async fn unavailable_auth_server_is_counted() {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	// Listen to reserve the port on every OS, then hang up before answering HTTP.
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
@@ -255,7 +255,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	.unwrap()
 	.unwrap()
 	.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
 	kio::clock::timeout(TIMEOUT, async {
 		loop {
@@ -315,16 +315,19 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		.await
 		.unwrap()
 		.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [moq_net::Error::Cancel, moq_net::Error::App(42)]
-		.into_iter()
-		.enumerate()
+	for (index, error) in [
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
+		moq_net::Error::App(42),
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let connection = client()
 			.with_reconnect(false)
 			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
-		let session = connection.established().await.unwrap();
+		let session = connection.await.unwrap();
 		session.abort(error);
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
@@ -411,7 +414,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		assert_eq!(relay.refused("expired").await, 1);
 		assert_eq!(relay.refused("refused").await, 0);
 		let mut report = moq_net::stats::Report::default();
-		relay.stats.report(&mut report, moq_net::time::Instant::now());
+		relay.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.sessions.len(), 1);
 		let entry = &report.sessions[0];
 		assert_eq!(entry.tier.as_str(), tier.unwrap_or(""));
@@ -457,7 +460,7 @@ async fn web_peer(addr: SocketAddr, alpn: &str) -> moq_tokio::quic::web::Session
 async fn uri_setup_paths(io_uring: bool) {
 	use moq_tokio::quic::web::Error;
 
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let versions: Vec<moq_net::Version> = [
 		"moq-lite-05",
 		"moq-lite-06",

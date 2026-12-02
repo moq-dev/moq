@@ -2,6 +2,7 @@
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, Track } from "@moq/net";
+import { hooks } from "../src/internal.ts";
 
 type Order = "monotonic" | "reverse" | "mixed";
 const ORDERS: Order[] = ["monotonic", "reverse", "mixed"];
@@ -12,7 +13,7 @@ const APPENDS = 64;
 const REPS = 5;
 // Every retained group, however old: replay is the work being measured. Ascending, so a reader
 // drains its backlog oldest first whatever order it arrived in.
-const SUBSCRIPTION: Track.Subscription = { order: "ascending", ranges: [{ start: 0n }] };
+const SUBSCRIPTION: Track.Subscription = { ranges: [{ start: 0n, order: "ascending" }] };
 
 // The arrival order of sequences 0..count-1: ascending, descending, or a seeded shuffle.
 function arrivals(count: number, order: Order): number[] {
@@ -31,7 +32,7 @@ function arrivals(count: number, order: Order): number[] {
 
 // Write one finished group whose payload names its sequence, so delivery can be checked.
 function publish(track: Track.Producer, sequence: number): void {
-	const group = track.createGroup(BigInt(sequence));
+	const group = hooks.createEmpty(track, BigInt(sequence));
 	const payload = new Uint8Array(PAYLOAD);
 	new DataView(payload.buffer).setUint32(0, sequence);
 	group.writeFrame({ payload, timestamp: Time.Timestamp.unscaled(group.start) });

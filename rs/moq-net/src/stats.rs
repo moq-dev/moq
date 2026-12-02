@@ -47,21 +47,25 @@
 //! * `subscriptions_started` / `subscriptions_ended`: cumulative track-level
 //!   subscriptions opened/dropped (egress `track::Subscriber`, ingress
 //!   `track::Producer`).
-//! * `fetches`: cumulative one-shot group fetches *requested* by a calling
-//!   context, counted once per coalesced fetch at request time. A fetch that
-//!   resolves to `NotFound` still counts. Separate from `subscriptions_started`
-//!   and the viewer refcount; fetched payload still flows into `bytes` /
-//!   `frames` / `groups`.
+//! * `fetches`: cumulative group fetches *requested* by a calling context,
+//!   counted once per coalesced fetch at request time, a lite-07 subscription
+//!   naming every group it reads included. A fetch that resolves to `NotFound`
+//!   still counts. Separate from `subscriptions_started` and the viewer
+//!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
-//!   groups/frames are read (egress) or written (ingress) in the model. A
-//!   session's egress `bytes` / `frames` count only payload the peer
+//!   groups/frames are read (egress) or written (ingress) in the model. A group
+//!   counts with its first counted frame, once per handoff to a reader or wire
+//!   stream, so a group handed over and dropped before any frame counts nothing,
+//!   nor does an empty group or one a metadata read carries only headers of.
+//!   A session's egress `bytes` / `frames` / `groups` count only payload the peer
 //!   acknowledged, or that a reliable link such as qmux's took (see
 //!   [`SendStream::poll_acked`](crate::transport::poll::SendStream::poll_acked)),
 //!   never what a reset or a lost session discarded: a frame's bytes once an
 //!   offset past them is acknowledged, and the frame with its last byte. A
 //!   transport that cannot see acknowledgments counts the bytes the stream
 //!   took instead. An in-process reader counts on read,
-//!   unless it takes a [`Bill`] to count only what it delivers onward.
+//!   unless it takes a [`Bill`] to count only the frames and bytes it delivers
+//!   onward; its groups still count on read.
 //! * `datagrams`: cumulative datagrams of datagram tracks. A datagram belongs to
 //!   no group, so it bumps `bytes` but not `groups` or `frames`. A session counts
 //!   an egress datagram once the transport accepts it.
@@ -102,9 +106,6 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes_refused` ([`Presence`]): cumulative routes and claims that lite-07
-//!   sessions under the label forwarded and this node refused, each withdrawn while
-//!   the session stays open; [`Routes::refused`] splits it by reason.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -113,6 +114,10 @@
 //!   announcements, or subscriptions, any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
+//!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
 //!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -155,7 +160,7 @@
 //!
 //! # Cycles
 //!
-//! A [`Registry`] built with excluded patterns ([`Config::exclude`]) returns
+//! A [`Registry`] built with excluded prefixes ([`Config::exclude`]) returns
 //! empty handles (whose bumps no-op) for any path they match. The `moq-stats`
 //! publisher excludes its own top-level subtree this way, breaking the feedback
 //! loop where serving a stats broadcast would itself generate more stats
@@ -174,7 +179,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Pattern, Patterns, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -207,7 +212,7 @@ pub(crate) struct Counters {
 	announced_bytes: AtomicU64,
 	subscriptions_started: AtomicU64,
 	subscriptions_ended: AtomicU64,
-	// Cumulative one-shot group fetches requested by a calling context. Counted
+	// Cumulative group fetches requested by a calling context. Counted
 	// once per coalesced fetch, at request time rather than on resolution; does
 	// not touch `subscriptions_started` or the viewer refcount.
 	fetches: AtomicU64,
@@ -223,6 +228,19 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -289,6 +307,14 @@ impl Counters {
 			stale,
 		}
 	}
+
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
+	}
 }
 
 /// Payload-volume counters for content with the same delivery outcome.
@@ -311,9 +337,9 @@ pub struct Content {
 impl Content {
 	/// Fold another readout into this one, counter by counter.
 	pub(crate) fn add(&mut self, other: Self) {
-		self.bytes += other.bytes;
-		self.frames += other.frames;
-		self.groups += other.groups;
+		self.bytes = self.bytes.saturating_add(other.bytes);
+		self.frames = self.frames.saturating_add(other.frames);
+		self.groups = self.groups.saturating_add(other.groups);
 	}
 }
 
@@ -370,7 +396,6 @@ impl SessionCounters {
 			received_bytes,
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
-			routes_refused: routes.refused.total(),
 			routes,
 			..Presence::default()
 		};
@@ -528,7 +553,7 @@ pub struct Traffic {
 	pub subscriptions_started: u64,
 	/// Cumulative track-level subscriptions closed.
 	pub subscriptions_ended: u64,
-	/// Cumulative one-shot group fetches requested. Counted once per coalesced fetch
+	/// Cumulative group fetches requested. Counted once per coalesced fetch
 	/// when the fetch is issued, so one that resolves to `NotFound` still counts.
 	/// Separate from `subscriptions_started` and the viewer refcount. Fetched payload still
 	/// flows into `bytes`/`frames`/`groups`.
@@ -556,19 +581,19 @@ pub struct Traffic {
 impl Traffic {
 	/// Fold another readout into this one, counter by counter.
 	pub fn add(&mut self, other: Traffic) {
-		self.announces_started += other.announces_started;
-		self.announces_ended += other.announces_ended;
-		self.announced_bytes += other.announced_bytes;
-		self.broadcasts_started += other.broadcasts_started;
-		self.broadcasts_ended += other.broadcasts_ended;
-		self.subscriptions_started += other.subscriptions_started;
-		self.subscriptions_ended += other.subscriptions_ended;
-		self.fetches += other.fetches;
-		self.bytes += other.bytes;
-		self.frames += other.frames;
-		self.groups += other.groups;
-		self.datagrams += other.datagrams;
-		self.inflated += other.inflated;
+		self.announces_started = self.announces_started.saturating_add(other.announces_started);
+		self.announces_ended = self.announces_ended.saturating_add(other.announces_ended);
+		self.announced_bytes = self.announced_bytes.saturating_add(other.announced_bytes);
+		self.broadcasts_started = self.broadcasts_started.saturating_add(other.broadcasts_started);
+		self.broadcasts_ended = self.broadcasts_ended.saturating_add(other.broadcasts_ended);
+		self.subscriptions_started = self.subscriptions_started.saturating_add(other.subscriptions_started);
+		self.subscriptions_ended = self.subscriptions_ended.saturating_add(other.subscriptions_ended);
+		self.fetches = self.fetches.saturating_add(other.fetches);
+		self.bytes = self.bytes.saturating_add(other.bytes);
+		self.frames = self.frames.saturating_add(other.frames);
+		self.groups = self.groups.saturating_add(other.groups);
+		self.datagrams = self.datagrams.saturating_add(other.datagrams);
+		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
 	}
 
@@ -658,10 +683,6 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// Cumulative routes and claims a lite-07 session forwarded that this
-	/// node refused, withdrawing each and keeping the session: the total of
-	/// [`Routes::refused`].
-	pub routes_refused: u64,
 	/// What the label's lite-07 sessions did on the route layer.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
@@ -670,10 +691,18 @@ pub struct Presence {
 
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
-	pub const WIRE_FIELDS: usize = 9;
+	pub(crate) const WIRE_FIELDS: usize = 9;
+
+	/// Count the transport counters (`wire_*`, `credit_*`, `*_blocked_us`) from `start`'s
+	/// readings instead of from zero, leaving every other field as it is.
+	pub fn rebase_wire(&mut self, mut start: Presence) {
+		for (value, start) in self.wire_mut().into_iter().zip(start.wire_mut()) {
+			*value = value.saturating_sub(*start);
+		}
+	}
 
 	/// The fields summed from transports' [`crate::transport::Wire`] counters, in a fixed order.
-	pub fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
+	pub(crate) fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
 		[
 			&mut self.wire_tx,
 			&mut self.wire_rx,
@@ -691,23 +720,22 @@ impl Presence {
 	pub fn add(&mut self, other: Presence) {
 		self.sessions_refused.add(other.sessions_refused);
 		self.sessions_failed.add(other.sessions_failed);
-		self.requests += other.requests;
-		self.wire_tx += other.wire_tx;
-		self.wire_rx += other.wire_rx;
-		self.wire_lost += other.wire_lost;
-		self.cwnd_blocked_us += other.cwnd_blocked_us;
-		self.pacing_blocked_us += other.pacing_blocked_us;
-		self.credit_stalls += other.credit_stalls;
-		self.credit_stalled_us += other.credit_stalled_us;
-		self.credit_held_readers_us += other.credit_held_readers_us;
-		self.credit_held_evicted_us += other.credit_held_evicted_us;
-		self.sessions_started += other.sessions_started;
-		self.sessions_ended += other.sessions_ended;
-		self.sent_bytes += other.sent_bytes;
-		self.received_bytes += other.received_bytes;
+		self.requests = self.requests.saturating_add(other.requests);
+		self.wire_tx = self.wire_tx.saturating_add(other.wire_tx);
+		self.wire_rx = self.wire_rx.saturating_add(other.wire_rx);
+		self.wire_lost = self.wire_lost.saturating_add(other.wire_lost);
+		self.cwnd_blocked_us = self.cwnd_blocked_us.saturating_add(other.cwnd_blocked_us);
+		self.pacing_blocked_us = self.pacing_blocked_us.saturating_add(other.pacing_blocked_us);
+		self.credit_stalls = self.credit_stalls.saturating_add(other.credit_stalls);
+		self.credit_stalled_us = self.credit_stalled_us.saturating_add(other.credit_stalled_us);
+		self.credit_held_readers_us = self.credit_held_readers_us.saturating_add(other.credit_held_readers_us);
+		self.credit_held_evicted_us = self.credit_held_evicted_us.saturating_add(other.credit_held_evicted_us);
+		self.sessions_started = self.sessions_started.saturating_add(other.sessions_started);
+		self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
+		self.sent_bytes = self.sent_bytes.saturating_add(other.sent_bytes);
+		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused += other.routes_refused;
 		self.routes.add(other.routes);
 	}
 
@@ -976,9 +1004,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<kio::clock::Wall>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1006,16 +1050,16 @@ pub struct SessionEntry {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Patterns whose broadcasts are not tracked: a matching path gets an empty
-	/// handle whose bumps no-op. A publisher excludes its own stats subtree
-	/// (`.stats/**`) this way, breaking the stats-of-stats feedback loop. Empty
+	/// Prefixes whose broadcasts are not tracked: a path at or beneath one gets an
+	/// empty handle whose bumps no-op. A publisher excludes its own stats subtree
+	/// (`.stats`) this way, breaking the stats-of-stats feedback loop. Empty
 	/// (the default) tracks everything.
-	pub exclude: Patterns,
-	/// Patterns matched against a path relative to the counting session's root:
-	/// a match under that root is not tracked for that session. A relay that
-	/// presents each root's stats under the root excludes that subtree this way.
-	/// Empty (the default) excludes nothing.
-	pub exclude_rooted: Patterns,
+	pub exclude: Prefixes,
+	/// Prefixes matched against a path relative to the counting session's root:
+	/// a path at or beneath one under that root is not tracked for that session. A
+	/// relay that presents each root's stats under the root excludes that subtree
+	/// this way. Empty (the default) excludes nothing.
+	pub exclude_rooted: Prefixes,
 }
 
 impl Config {
@@ -1024,17 +1068,17 @@ impl Config {
 		Self::default()
 	}
 
-	/// Add a pattern to exclude from tracking. May be chained to exclude
-	/// several.
-	pub fn with_exclude(mut self, pattern: Pattern) -> Self {
-		self.exclude.insert(pattern);
+	/// Add a prefix to exclude from tracking, with its subtree. May be chained to
+	/// exclude several.
+	pub fn with_exclude(mut self, prefix: Prefix) -> Self {
+		self.exclude.insert(prefix);
 		self
 	}
 
-	/// Add a pattern to exclude under each session's root. May be chained to
+	/// Add a prefix to exclude under each session's root. May be chained to
 	/// exclude several. See [`Self::exclude_rooted`].
-	pub fn with_exclude_rooted(mut self, pattern: Pattern) -> Self {
-		self.exclude_rooted.insert(pattern);
+	pub fn with_exclude_rooted(mut self, prefix: Prefix) -> Self {
+		self.exclude_rooted.insert(prefix);
 		self
 	}
 }
@@ -1045,11 +1089,11 @@ impl Config {
 /// [`Registry::report`] to publish the counters as MoQ broadcasts.
 #[derive(Clone)]
 pub struct Registry {
-	/// Paths these patterns match get empty handles (bumps no-op); see
+	/// Paths at or beneath these get empty handles (bumps no-op); see
 	/// [`Config::exclude`].
-	exclude: Patterns,
+	exclude: Prefixes,
 	/// The same, relative to the counting session's root; see [`Config::exclude_rooted`].
-	exclude_rooted: Patterns,
+	exclude_rooted: Prefixes,
 	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
 	shared: Option<Arc<Shared>>,
 }
@@ -1129,8 +1173,8 @@ impl Registry {
 	/// Build a no-op registry: every handle is empty and all bumps are dropped.
 	pub fn disabled() -> Self {
 		Self {
-			exclude: Patterns::new(),
-			exclude_rooted: Patterns::new(),
+			exclude: Prefixes::new(),
+			exclude_rooted: Prefixes::new(),
 			shared: None,
 		}
 	}
@@ -1177,6 +1221,7 @@ impl Registry {
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
+			group: false,
 		}
 	}
 
@@ -1302,13 +1347,17 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: publisher_since,
+						subscriber: subscriber_since,
+					},
 					closed,
 				});
 				if closed {
@@ -1968,13 +2017,29 @@ impl Drop for SessionInner {
 
 /// Payload bump handle carried by the group and frame model handles. Cheap to
 /// clone (an `Option<Arc>` plus a `Side`); empty when the broadcast is untracked.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
 	traffic: Option<Arc<SessionTraffic>>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
+	/// Set while the group this meter was handed over with has not counted yet; its first
+	/// counted frame clears it. Only the handle given the group holds it: a clone never counts
+	/// the group, so it counts once per handoff.
+	group: bool,
+}
+
+impl Clone for Meter {
+	fn clone(&self) -> Self {
+		Self {
+			counters: self.counters.clone(),
+			traffic: self.traffic.clone(),
+			side: self.side,
+			delegated: self.delegated,
+			group: false,
+		}
+	}
 }
 
 impl Meter {
@@ -1982,40 +2047,51 @@ impl Meter {
 		self.counters.as_ref().map(|c| self.side.counters(c))
 	}
 
-	/// The counters `frames` and `bytes` bump, none once the payload is [delegated](Self::delegate).
-	fn payload(&self) -> Option<&Counters> {
-		match self.delegated {
-			true => None,
-			false => self.counters(),
-		}
-	}
-
-	/// Hand the payload counts to the caller: this meter stops counting `frames` and `bytes`,
-	/// and the returned one counts them for a wire writer as the transport delivers them.
-	/// The rest (`groups`, `inflated`, `stale`) stays here.
+	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
+	/// its group, and the returned one counts them for a wire writer as the transport delivers
+	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
+	/// `stale`) stays here.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
+		self.group = false;
 		Meter {
 			delegated: false,
 			..self.clone()
 		}
 	}
 
-	/// Bump `groups` once (a group delivered/consumed on this side).
-	pub(crate) fn group(&self) {
+	/// This meter for a group handed over to a reader or written by a producer: the group
+	/// counts with the first frame it counts.
+	pub(crate) fn with_group(mut self) -> Self {
+		self.group = true;
+		self
+	}
+
+	/// Bump `groups` once, for a group whose first frame a wire stream delivered.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn group(&self) {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
-	/// Bump `frames` by `n`.
-	pub(crate) fn frames(&self, n: u64) {
+	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
+	/// that counts its frames through a [`Bill`] still counts the group here, on its first read
+	/// frame, since a [`Bill`] sees no group boundary.
+	pub(crate) fn frames(&mut self, n: u64) {
 		if n == 0 {
 			return;
 		}
-		if let Some(counters) = self.payload() {
+		let group = std::mem::take(&mut self.group);
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		if !self.delegated {
 			counters.frames.fetch_add(n, Ordering::Relaxed);
+		}
+		if group {
+			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
@@ -2077,13 +2153,17 @@ impl Meter {
 /// The payload a wire stream carries, billed to a delegated [`Meter`] as the transport delivers
 /// it, so egress never counts bytes a reset or a lost session discarded.
 ///
-/// Offsets are the stream's. A frame's bytes count as they are delivered, and the frame once
-/// its last byte is.
+/// Offsets are the stream's. A frame's bytes count as they are delivered, the frame once its
+/// last byte is, and a group with its first frame on the stream, so a group reset before its
+/// first frame arrived counts nothing.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends.
-	frames: std::collections::VecDeque<(u64, u64)>,
+	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
+	/// and whether it is the first of its group on this stream.
+	frames: std::collections::VecDeque<(u64, u64, bool)>,
+	/// Whether the next frame is the first of a group.
+	opens: bool,
 	/// The stream offset billed through.
 	through: u64,
 }
@@ -2094,13 +2174,20 @@ impl Delivery {
 		Self {
 			meter,
 			frames: Default::default(),
+			opens: true,
 			through: 0,
 		}
 	}
 
+	/// The next frame starts another group on the stream.
+	pub(crate) fn group(&mut self) {
+		self.opens = true;
+	}
+
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
 	pub(crate) fn frame(&mut self, start: u64, size: u64) {
-		self.frames.push_back((start, start + size));
+		self.frames
+			.push_back((start, start + size, std::mem::take(&mut self.opens)));
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -2118,8 +2205,8 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(_, end)| end <= through)
-			.is_some_and(|&(_, end)| end > after)
+			.find(|&&(_, end, _)| end <= through)
+			.is_some_and(|&(_, end, _)| end > after)
 	}
 
 	/// Bill the payload before stream offset `through`, which never goes back.
@@ -2128,12 +2215,15 @@ impl Delivery {
 			return;
 		}
 		let (mut bytes, mut frames) = (0, 0);
-		while let Some(&(start, end)) = self.frames.front() {
+		while let Some(&(start, end, opens)) = self.frames.front() {
 			bytes += end.min(through).saturating_sub(start.max(self.through));
 			if end > through {
 				break;
 			}
 			frames += 1;
+			if opens {
+				self.meter.group();
+			}
 			self.frames.pop_front();
 		}
 		self.through = through;
@@ -2163,7 +2253,7 @@ impl Bill {
 	/// Count one frame of `bytes` payload as delivered.
 	pub fn deliver(&self, bytes: u64) {
 		if let Some(scope) = &self.0 {
-			let meter = scope.meter();
+			let mut meter = scope.meter();
 			meter.frames(1);
 			meter.bytes(bytes);
 		}
@@ -2247,6 +2337,7 @@ impl Scope {
 			traffic,
 			side: self.side,
 			delegated: self.billed,
+			group: false,
 		}
 	}
 
@@ -2304,8 +2395,15 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			if held.count == 0 {
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2452,11 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -2657,7 +2760,7 @@ mod tests {
 	}
 
 	fn test_stats() -> Registry {
-		Registry::new(Config::new().with_exclude(Pattern::subtree(".stats").unwrap()))
+		Registry::new(Config::new().with_exclude(".stats".parse().unwrap()))
 	}
 
 	#[test]
@@ -2761,7 +2864,7 @@ mod tests {
 
 		// Default-tier egress across two broadcasts; the snapshot sums them.
 		{
-			let m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
+			let mut m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
 			m.bytes(100);
 			m.frames(1);
 			m.group();
@@ -2817,7 +2920,7 @@ mod tests {
 
 	fn drain(stats: &Registry) -> Report {
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		report
 	}
 
@@ -2833,12 +2936,12 @@ mod tests {
 			.collect();
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8);
 		assert_eq!(report.sessions.len(), 1);
 		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 		assert_eq!(report.sessions.len(), 1);
 		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -2988,7 +3091,7 @@ mod tests {
 		];
 		assert_eq!(registry.snapshot().control(), expected);
 		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
+		registry.report(&mut Report::default(), crate::clock::Instant::now());
 		assert_eq!(registry.snapshot().control(), expected);
 		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 	}
@@ -3323,7 +3426,7 @@ mod tests {
 	/// and no other, and a session's rows stay under its root across a retag.
 	#[test]
 	fn rooted_exclusion_follows_the_session_root() {
-		let stats = Registry::new(Config::new().with_exclude_rooted(Pattern::subtree(".stats").unwrap()));
+		let stats = Registry::new(Config::new().with_exclude_rooted(".stats".parse().unwrap()));
 		let tier = Tier::default();
 		let path = crate::Path::from_static;
 		let rooted = stats
@@ -3385,12 +3488,12 @@ mod tests {
 		drop(session);
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 		meter.datagram(4);
 		drop(meter);
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 		assert!(report.sessions[0].closed);
 		assert_eq!(
@@ -3472,12 +3575,12 @@ mod tests {
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("root")));
 
-		let egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
+		let mut egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
 		egress.group();
 		egress.frames(3);
 		egress.bytes(100);
 
-		let ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
+		let mut ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
 		ingress.group();
 		ingress.frames(1);
 		ingress.bytes(7);
@@ -3580,7 +3683,7 @@ mod tests {
 		drop(request);
 		drop(clone);
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 			let tier = Tier::new(crate::Path::new(label).unwrap());
 			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -3602,7 +3705,7 @@ mod tests {
 				bytes
 			);
 		}
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		let totals = stats.snapshot().sessions();
 		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);
@@ -3667,6 +3770,48 @@ mod tests {
 			r.announced_bytes,
 			path_len * 2,
 			"path length recorded on open and close"
+		);
+	}
+
+	#[kio::test]
+	async fn announced_holds_the_start_while_any_guard_does() {
+		let stats = test_stats();
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+		let announced = |stats: &Registry| {
+			let report = drain(stats);
+			let row = report
+				.traffic
+				.iter()
+				.find(|row| row.path.as_str() == "demo/bbb")
+				.expect("the held entry is reported");
+			assert_eq!(row.announced.publisher, None, "egress never announced");
+			let held = row.subscriber.announces_started > row.subscriber.announces_ended;
+			assert_eq!(row.announced.subscriber.is_some(), held, "a start exactly while held");
+			row.announced.subscriber
+		};
+
+		let first = scope.announce();
+		let start = kio::clock::wall();
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		// A second route overlapping the first keeps the start, after the first ends too.
+		let second = scope.announce();
+		assert_eq!(announced(&stats), Some(start));
+		drop(first);
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
+
+		drop(second);
+		assert_eq!(announced(&stats), None, "nothing held, nothing announced");
+
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		let _third = scope.announce();
+		assert_eq!(
+			announced(&stats),
+			Some(kio::clock::wall()),
+			"announced again after a gap starts over"
 		);
 	}
 

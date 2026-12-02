@@ -183,20 +183,20 @@ impl Pace {
 
 	/// How many more bytes a writer `partial` bytes into an uncommitted frame may take
 	/// before it is more than `window` past the fastest reader, or `None` once nothing holds
-	/// it back: that reader fell off, or the writer is past the window with no reader
-	/// (`wanted` false), so it reads on and sheds.
+	/// it back: that reader fell off, or the writer is past the window with no reader owed
+	/// the group (`owed` false, asked only then), so it reads on and sheds.
 	///
 	/// Measured from where readers got even before one holds the group, since the first to
 	/// arrive starts there.
-	pub fn room(&self, partial: u64, window: u64, wanted: bool) -> Option<u64> {
+	pub fn room(&self, partial: u64, window: u64, owed: impl FnOnce() -> bool) -> Option<u64> {
 		let read = self.read.load(Ordering::SeqCst);
 		if read < self.front.load(Ordering::SeqCst) {
 			return None;
 		}
 		let lead = self.written().saturating_add(partial).saturating_sub(read);
 		match window.checked_sub(lead) {
-			None if !wanted => None,
-			room => Some(room.unwrap_or(0)),
+			Some(room) => Some(room),
+			None => owed().then_some(0),
 		}
 	}
 
@@ -217,6 +217,7 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+	use crate::frame::Frame;
 	use std::sync::Arc;
 	use std::task::Poll;
 
@@ -253,7 +254,7 @@ mod tests {
 		let payload = Bytes::from(vec![0u8; MB]);
 		for _ in 0..frames {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), payload.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), payload.clone()))
 				.unwrap();
 		}
 		group
@@ -287,7 +288,10 @@ mod tests {
 		);
 
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from(vec![0u8; MB]),
+			))
 			.unwrap();
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending, "past the window");
 		assert!(!flag.woken());
@@ -427,6 +431,155 @@ mod tests {
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
 	}
 
+	/// A group its track has not handed out yet is owed to the subscribers whose ranges admit
+	/// it, so its writer keeps to the window until one picks it up, however late. Once that
+	/// reader leaves, or the last subscriber admitting it does first, nobody is owed the rest.
+	#[test]
+	fn a_group_not_yet_handed_out_waits_for_its_subscribers() {
+		let (flag, waiter) = flag();
+		let window = MB as u64;
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::default(),
+		);
+		let subscriber = track.subscribe(None);
+		let fill = |start| {
+			let mut group = track.create_empty(group::Info { start }).unwrap();
+			for _ in 0..2 {
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
+					.unwrap();
+			}
+			group
+		};
+
+		let group = fill(0);
+		assert_eq!(
+			group.poll_paced(&waiter, 0, window),
+			Poll::Pending,
+			"owed, not yet picked up"
+		);
+		assert_eq!(group.room(0, window), Some(0), "owed, so shaped to no room");
+		let reader = group.consume();
+		assert_eq!(
+			group.poll_paced(&waiter, 0, window),
+			Poll::Pending,
+			"a reader that took nothing"
+		);
+		drop(reader);
+		assert!(flag.woken(), "the reader leaving wakes the writer");
+		assert_eq!(group.poll_paced(&waiter, 0, window), Poll::Ready(()), "the reader left");
+		assert_eq!(group.room(0, window), None);
+
+		let group = fill(1);
+		assert_eq!(group.poll_paced(&waiter, 0, window), Poll::Pending);
+		drop(subscriber);
+		assert!(flag.woken(), "the last subscriber leaving wakes the writer");
+		assert_eq!(
+			group.poll_paced(&waiter, 0, window),
+			Poll::Ready(()),
+			"nobody to hand it to"
+		);
+	}
+
+	/// A group no subscriber's ranges or cap admit is owed to nobody, however many stay
+	/// attached: one narrowing away from a late group mid-ingest, while the other's ranges
+	/// never held it, lets its writer read on rather than wait for it to expire.
+	#[test]
+	fn a_group_every_subscriber_passes_over_reads_on() {
+		use crate::model::subscription::Subscription;
+
+		let (flag, waiter) = flag();
+		let window = MB as u64;
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::default(),
+		);
+		let fill = |start| {
+			let mut group = track.create_empty(group::Info { start }).unwrap();
+			for _ in 0..2 {
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
+					.unwrap();
+			}
+			group
+		};
+		let _newest = fill(5);
+		let mut narrowing = track.subscribe(Subscription::default().with_range(3..));
+		let _elsewhere = track.subscribe(Subscription::default().with_range(5..=5));
+
+		let late = fill(3);
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Pending,
+			"owed to the subscriber whose ranges hold it"
+		);
+		narrowing.update(Subscription::default().with_range(5..)).unwrap();
+		assert!(flag.woken(), "narrowing away wakes the writer");
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Ready(()),
+			"no subscriber's ranges hold it"
+		);
+		assert_eq!(late.room(0, window), None);
+
+		// A local cap passes a group over the same way.
+		let next = fill(6);
+		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Pending);
+		let _narrowing = narrowing.with_range(..6);
+		assert!(flag.woken(), "capping below it wakes the writer");
+		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Ready(()), "past the cap");
+	}
+
+	/// A key-order reader passes every group below where it reads next, so one landing there
+	/// late is owed to nobody else and reads on.
+	#[test]
+	fn a_group_below_an_ordered_reader_reads_on() {
+		use crate::model::subscription::Subscription;
+
+		let (_flag, waiter) = flag();
+		let window = MB as u64;
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::default(),
+		);
+		let fill = |start| {
+			let mut group = track.create_empty(group::Info { start }).unwrap();
+			for _ in 0..2 {
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
+					.unwrap();
+			}
+			group
+		};
+		let _newest = fill(5);
+		let mut ordered = track.subscribe(Subscription::default().with_range(3..)).ordered();
+		let read = ordered.poll_next_group(&waiter);
+		assert!(
+			matches!(&read, Poll::Ready(Ok(Some(group))) if group.start == 5),
+			"reads the newest first"
+		);
+
+		let late = fill(3);
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Ready(()),
+			"below where it reads next"
+		);
+	}
+
 	/// A local writer waits for a reader before it writes, then for room in the window, and
 	/// a reader arriving or reading wakes it.
 	#[test]
@@ -441,7 +594,10 @@ mod tests {
 
 		for _ in 0..17 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "past the window");
@@ -451,7 +607,7 @@ mod tests {
 
 		drop(reader);
 		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "the reader left");
-		group.handle().abort(Error::Cancel).unwrap();
+		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(
 			group.poll_ready(&waiter, &small),
 			Poll::Ready(()),
@@ -469,12 +625,18 @@ mod tests {
 		let mut group = group::Info { start: 0 }.produce_untimed();
 		let mut reader = group.consume();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from(vec![0u8; MB]),
+			))
 			.unwrap();
 		read(&mut reader);
 		for _ in 0..8 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(
@@ -527,7 +689,10 @@ mod tests {
 		// A local writer never waits, so it sheds the front past the 32 MB tail.
 		for _ in 0..40 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
@@ -543,7 +708,10 @@ mod tests {
 		assert!(reader.poll_read_frame(&kio::Waiter::noop()).is_pending());
 		for _ in 0..17 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		// Each commit wakes the parked reader, which polls again and reports the edge.
@@ -571,7 +739,7 @@ mod tests {
 		let group = written(17);
 		let _reader = group.consume();
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending);
-		group.handle().abort(Error::Cancel).unwrap();
+		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(flag.woken());
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
 	}

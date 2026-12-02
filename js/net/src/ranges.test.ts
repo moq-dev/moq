@@ -19,38 +19,59 @@ function rng(seed: number): (below: number) => number {
 }
 
 // Each change reports exactly whether the union moved, and the union matches a full fold of what
-// is held: time ranges, live joins by lag, and ranges from the oldest group.
+// is held: time ranges, live joins by lag, and ranges from the oldest group, each at a policy.
+//
+// Each round draws how many policies are asked and how many ranges are held, since one policy
+// reports a class's own changes while several refold over them, and few held ranges collide more.
+// The seed catches every hand-made off-by-one in `Ranges` by step 5,000 of these 10,000 (most
+// within 1,000), where a single round over all policies at a steady ~24 held missed a third of them
+// in twice the steps.
 test("the incremental union matches a full fold", () => {
 	const random = rng(0x72616e67);
 	const int = (below: number) => Math.floor(random(below));
 	const start = (): Start | undefined => {
 		const kind = int(10);
 		if (kind === 0) return undefined;
-		if (kind === 1) return { live: { min: Duration.millis(int(3)), max: Duration.millis(int(3)) } };
+		if (kind <= 2) return { live: { min: Duration.millis(int(3)), max: Duration.millis(int(3)) } };
 		return BigInt(int(12));
 	};
 	const keys = (ranges: readonly Range[]) => ranges.map(rangeKey);
-	const ranges = new Ranges();
-	const held: Range[] = [];
-	for (let step = 0; step < 50_000; step++) {
-		const grow = held.length < 24 ? 0.65 : 0.35;
-		const before = keys(union(held));
-		let changed: boolean;
-		if (held.length === 0 || random(1) < grow) {
-			const range: Range = {};
-			const from = start();
-			if (from !== undefined) range.start = from;
-			if (random(1) < 0.6) range.end = BigInt(int(12));
-			held.push(range);
-			changed = ranges.add(range);
-		} else {
-			const index = int(held.length);
-			const [range] = held.splice(index, 1);
-			changed = ranges.remove(range);
+	for (let round = 0; round < 50; round++) {
+		const policies = [0, 1, 2].flatMap((priority) => [
+			{ priority, ascending: false },
+			{ priority, ascending: true },
+		]);
+		for (let i = policies.length - 1; i > 0; i--) {
+			const j = int(i + 1);
+			[policies[i], policies[j]] = [policies[j], policies[i]];
 		}
-		const after = keys(union(held));
-		expect(keys(ranges.union())).toEqual(after);
-		expect(changed).toBe(!Bun.deepEquals(before, after));
+		policies.length = 1 + int(policies.length);
+		const cap = 1 + int(16);
+		const ranges = new Ranges();
+		const held: Range[] = [];
+		let before: string[] = [];
+		for (let step = 0; step < 200; step++) {
+			let changed: boolean;
+			if (held.length === 0 || random(1) < (held.length < cap ? 0.65 : 0.35)) {
+				const range: Range = {};
+				const from = start();
+				if (from !== undefined) range.start = from;
+				if (random(1) < 0.6) range.end = BigInt(int(12));
+				const { priority, ascending } = policies[int(policies.length)];
+				if (priority !== 0) range.priority = priority;
+				if (ascending) range.order = "ascending";
+				held.push(range);
+				changed = ranges.add(range);
+			} else {
+				const [range] = held.splice(int(held.length), 1);
+				changed = ranges.remove(range);
+			}
+			const after = keys(union(held));
+			// Read the union only some steps, so a change also lands on one never read.
+			if (random(1) < 0.5) expect(keys(ranges.union())).toEqual(after);
+			expect(changed).toBe(!Bun.deepEquals(before, after));
+			before = after;
+		}
 	}
 });
 
@@ -66,6 +87,39 @@ test("a live join covers nothing but itself", () => {
 	// A join with an end is a range of its own too, apart from the same lag without one.
 	const bounded = { ...two, end: 9n };
 	expect(union([two, bounded]).map(rangeKey)).toEqual([two, bounded].map(rangeKey));
+});
+
+// A range folds only into ranges at a policy covering its own: a higher priority, or the same one in
+// its order or newest first. Mirrors the Rust `a_range_folds_only_into_a_covering_policy`.
+test("a range folds only into a covering policy", () => {
+	const at = (range: Range, priority: number, order: "ascending" | "descending"): Range => {
+		const out: Range = { ...range };
+		if (priority !== 0) out.priority = priority;
+		if (order === "ascending") out.order = order;
+		return out;
+	};
+	const wide = { start: 0n };
+	const narrow = { start: 5n, end: 9n };
+	// A higher priority covers a lower one in either order.
+	expect(union([at(wide, 2, "ascending"), at(narrow, 1, "descending")])).toEqual([at(wide, 2, "ascending")]);
+	// Newest first covers oldest first at one priority, never the other way around.
+	expect(union([at(wide, 1, "descending"), at(narrow, 1, "ascending")])).toEqual([at(wide, 1, "descending")]);
+	expect(union([at(wide, 1, "ascending"), at(narrow, 1, "descending")])).toEqual([
+		at(wide, 1, "ascending"),
+		at(narrow, 1, "descending"),
+	]);
+	// A lower priority never covers a higher one, and both stay asked.
+	expect(union([at(wide, 0, "descending"), at(narrow, 3, "ascending")])).toEqual([
+		at(wide, 0, "descending"),
+		at(narrow, 3, "ascending"),
+	]);
+	// Changing one range's policy moves the union by that range alone.
+	const ranges = new Ranges();
+	expect(ranges.add(at(wide, 0, "descending"))).toBe(true);
+	expect(ranges.add(at(narrow, 0, "descending"))).toBe(false);
+	expect(ranges.add(at(narrow, 3, "descending"))).toBe(true);
+	expect(ranges.remove(at(narrow, 0, "descending"))).toBe(false);
+	expect(ranges.union()).toEqual([at(wide, 0, "descending"), at(narrow, 3, "descending")]);
 });
 
 // A range from the oldest group with an end takes in every one ending before it, so only the furthest

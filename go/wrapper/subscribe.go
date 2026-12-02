@@ -37,6 +37,26 @@ func (b *BroadcastConsumer) SubscribeTrack(
 	return &TrackConsumer{inner: inner}, nil
 }
 
+// SubscribeMeta subscribes to a track's metadata: its groups and each frame's header,
+// without the payload. It is a subscription of its own beside any SubscribeTrack of the same
+// track; to read the payload after all, subscribe to the track from the group reached.
+// subscription works as in SubscribeTrack.
+func (b *BroadcastConsumer) SubscribeMeta(
+	ctx context.Context,
+	name string,
+	subscription *Subscription,
+) (*MetaConsumer, error) {
+	sub, err := subscriptionFFI(subscription)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := b.inner.SubscribeMeta(ctx, name, sub)
+	if err != nil {
+		return nil, err
+	}
+	return &MetaConsumer{inner: inner}, nil
+}
+
 // FetchGroup fetches one complete group by track name and group start
 // without holding a live subscription.
 func (b *BroadcastConsumer) FetchGroup(
@@ -50,29 +70,6 @@ func (b *BroadcastConsumer) FetchGroup(
 		return nil, err
 	}
 	return &GroupConsumer{inner: inner}, nil
-}
-
-// Resolve returns the broadcast serving a catalog rendition, built with
-// media.VideoRendition or media.AudioRendition. The rendition's Broadcast reference, nil or
-// empty, names this broadcast; anything else names a sibling relative to it (e.g. "./source").
-// Its Identity is the stream the reference names: a broadcast proven to serve another one
-// errors instead of resolving, while a route over a wire that carries no identity cannot prove
-// one, so there it is best effort. Call it on a rendition that carries a reference before SubscribeTrack or
-// FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
-// when nil. The rendition-based media.NewTrackConsumer, media.FetchGroup, audio.Subscribe, and
-// video.Subscribe resolve it themselves.
-//
-// Errors if this broadcast came from a local producer rather than an origin, since a
-// standalone broadcast has no sibling to name.
-func (b *BroadcastConsumer) Resolve(ctx context.Context, rendition ffi.MoqRendition) (*BroadcastConsumer, error) {
-	if err := bridge.Rendition(rendition); err != nil {
-		return nil, err
-	}
-	inner, err := b.inner.Resolve(ctx, rendition)
-	if err != nil {
-		return nil, err
-	}
-	return &BroadcastConsumer{inner: inner}, nil
 }
 
 // GroupConsumer is a stream of raw frames within a single group.
@@ -138,7 +135,9 @@ func (t *TrackConsumer) group(ctx context.Context, next func(context.Context) (*
 
 // ReadFrame reads the first raw frame of the next group, or (nil, nil)
 // when the track ends. Convenient for one-frame-per-group tracks. Completed
-// empty groups are skipped; a nil frame is track EOF, not an empty group.
+// empty groups are skipped, and so are failed ones; a nil frame is track EOF,
+// not an empty group. An error means the track itself ended with one, or
+// [ErrAlreadyCommitted] once this track was read with RecvGroup.
 func (t *TrackConsumer) ReadFrame(ctx context.Context) (*Frame, error) {
 	return bridge.Call(ctx, nil, t.inner.ReadFrame)
 }
@@ -187,54 +186,73 @@ func (t *TrackConsumer) Cancel() {
 	t.inner.Cancel()
 }
 
-// VideoDecodedFrame is one decoded video frame. It owns the decoder's surface
-// until Close, which returns it to the decoder: holding many frames stalls
-// decoding. It stays valid after its video.Consumer is cancelled.
-type VideoDecodedFrame struct {
-	inner *ffi.MoqVideoDecodedFrame
+// MetaConsumer is a metadata subscription: a stream of groups from a track, each a stream of
+// frame headers without their payloads.
+type MetaConsumer struct {
+	inner *ffi.MoqMetaConsumer
 }
 
-// Timestamp is the presentation timestamp.
-func (f *VideoDecodedFrame) Timestamp() Timestamp {
-	return f.inner.Timestamp()
-}
-
-// Width is the decoded width in pixels.
-func (f *VideoDecodedFrame) Width() uint32 {
-	return f.inner.Width()
-}
-
-// Height is the decoded height in pixels.
-func (f *VideoDecodedFrame) Height() uint32 {
-	return f.inner.Height()
-}
-
-// Pixels converts the frame to tightly packed pixels in format.
-func (f *VideoDecodedFrame) Pixels(format *VideoPixelFormat) ([]byte, error) {
-	return f.inner.Pixels(format)
-}
-
-// Surface borrows the decoder's surface, or returns nil when the frame is in CPU
-// memory. Only a video.Consumer with DecoderOutput.Surface set produces one,
-// and it stays valid until Close.
-func (f *VideoDecodedFrame) Surface() VideoSurface {
-	if surface := f.inner.Surface(); surface != nil {
-		return *surface
+// RecvGroup returns the next group in arrival order, as TrackConsumer.RecvGroup does, or
+// (nil, nil) when the track ends.
+func (m *MetaConsumer) RecvGroup(ctx context.Context) (*MetaGroup, error) {
+	res, err := bridge.CallHandle(ctx, nil, func(ctx context.Context) (*ffi.MoqMetaGroup, error) {
+		res, err := m.inner.RecvGroup(ctx)
+		if err != nil || res == nil {
+			return nil, err
+		}
+		return *res, nil
+	})
+	if err != nil || res == nil {
+		return nil, err
 	}
-	return nil
+	return &MetaGroup{inner: res}, nil
 }
 
-type (
-	// VideoSurface is a decoded frame's platform surface: VideoSurfacePixelBuffer on macOS and
-	// iOS, or VideoSurfaceUnknown for a kind this version cannot name yet.
-	VideoSurface = ffi.MoqVideoSurface
-	// VideoSurfacePixelBuffer is an Apple CVPixelBufferRef (IOSurface-backed NV12), as the address in Pointer.
-	VideoSurfacePixelBuffer = ffi.MoqVideoSurfacePixelBuffer
-	// VideoSurfaceUnknown is a surface kind this version of the package cannot name yet.
-	VideoSurfaceUnknown = ffi.MoqVideoSurfaceUnknown
-)
+// Info returns the publisher-side track properties learned during subscription.
+func (m *MetaConsumer) Info() TrackInfo {
+	return trackInfoFromFFI(m.inner.Info())
+}
 
-// Close releases the frame's surface back to the decoder.
-func (f *VideoDecodedFrame) Close() {
-	f.inner.Destroy()
+// Update changes this subscriber's delivery preferences, as TrackConsumer.Update does.
+func (m *MetaConsumer) Update(subscription Subscription) error {
+	sub, err := subscription.ffi()
+	if err != nil {
+		return err
+	}
+	return m.inner.Update(sub)
+}
+
+// GroupsAsArrived ranges over groups in arrival order, as RecvGroup returns them.
+func (m *MetaConsumer) GroupsAsArrived(ctx context.Context) iter.Seq2[*MetaGroup, error] {
+	return bridge.Seq(ctx, m.inner.Cancel, m.RecvGroup)
+}
+
+// Cancel stops the stream.
+func (m *MetaConsumer) Cancel() {
+	m.inner.Cancel()
+}
+
+// MetaGroup is a stream of frame headers within a single group of a metadata subscription.
+type MetaGroup struct {
+	inner *ffi.MoqMetaGroup
+}
+
+// Start is this group's start within the track.
+func (g *MetaGroup) Start() uint64 {
+	return g.inner.Start()
+}
+
+// NextHeader returns the next frame's header, or (nil, nil) when the group ends.
+func (g *MetaGroup) NextHeader(ctx context.Context) (*FrameHeader, error) {
+	return bridge.Call(ctx, nil, g.inner.NextHeader)
+}
+
+// All ranges over frame headers until the group ends or the loop breaks.
+func (g *MetaGroup) All(ctx context.Context) iter.Seq2[*FrameHeader, error] {
+	return bridge.Seq(ctx, g.inner.Cancel, g.NextHeader)
+}
+
+// Cancel stops the stream.
+func (g *MetaGroup) Cancel() {
+	g.inner.Cancel()
 }

@@ -2,7 +2,7 @@
 //! `RecvMeta::parse`, the receive control-message walk, plus its seeds.
 //!
 //! The walk is the unsafe code a received datagram reaches: it steps through the kernel's control
-//! buffer by the lengths written in it and reads each payload as a C struct. Inputs use moq-sock's
+//! buffer by the lengths written in it and reads each payload as a C struct. Inputs use kuic-sock's
 //! format ([`Control`]): well-formed control messages laid out as the kernel lays them, optionally
 //! followed by a malformed header and arbitrary bytes. The walk must read exactly what a byte-level
 //! reference model reads from the well-formed messages, whether or not the malformed tail follows.
@@ -15,7 +15,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use moq_sock::udp::fuzz::{Control, Message};
+use kuic_sock::udp::fuzz::{Control, Message};
 
 use super::{Ecn, RecvMeta, Wall};
 
@@ -129,7 +129,7 @@ pub struct Seed {
 	pub data: Vec<u8>,
 }
 
-/// The starting corpus, moq-sock's receive sets and malformed ends.
+/// The starting corpus, kuic-sock's receive sets and malformed ends.
 pub fn seeds() -> Vec<Seed> {
 	Control::seeds()
 		.into_iter()
@@ -171,7 +171,9 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "reads the regression files, which Miri's isolation refuses")]
 	fn regressions() {
-		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+		let root =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/regressions");
 
 		for (name, target) in TARGETS {
 			// Nothing has failed yet for this target; `fuzz/README.md` says what to drop in here

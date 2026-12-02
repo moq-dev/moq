@@ -35,7 +35,6 @@ function maxLengthPrefixedPayload(available: bigint): bigint {
 	for (const max of VARINT_MAX) {
 		const width = BigInt(VarInt.from(max).size());
 		if (available < width) break;
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 		const candidate = available - width < max ? available - width : max;
 		// Skip a candidate this width cannot describe: a narrower varint means a
 		// smaller width already covered it, exactly.
@@ -710,6 +709,8 @@ export function decodeRecord(buffer: Uint8Array): Any[] {
 		const [frame, remaining] = result;
 		if (frame !== null) {
 			frames.push(frame);
+			// The peer closed: whatever follows, malformed or not, must not hide why.
+			if (frame.type === "application_close" || frame.type === "connection_close") break;
 		}
 		buffer = remaining;
 	}

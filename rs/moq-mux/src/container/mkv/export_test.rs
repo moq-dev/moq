@@ -956,7 +956,7 @@ async fn a_moved_rendition_continues_on_its_new_track() {
 }
 
 /// Add a Legacy AAC rendition to `live`.
-fn add_aac(live: &mut Live) -> crate::container::Producer<crate::catalog::hang::Container> {
+fn add_aac(live: &mut Live) -> crate::container::Producer<crate::catalog::hang::Wire> {
 	live.add_track(".aac", |catalog, name| {
 		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));

@@ -7,7 +7,7 @@ import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, TooFarBehind } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { textFrame } from "./mock.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Request as TrackRequest } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
@@ -69,7 +69,7 @@ test("a staged track resolves its subscribers at commit, with what was written",
 
 	const staged = hooks.stageRequest(request, { timescale: Timescale.MILLI });
 	// The staged track has no timescale until commit, so the group is created at its key.
-	const group = staged.producer.createGroup(0n);
+	const group = hooks.createEmpty(staged.producer, 0n);
 	group.writeFrame(textFrame("hello", Timestamp.fromMillis(0)));
 	group.finish();
 	const pending = Symbol("pending");
@@ -91,7 +91,7 @@ test("a replacement producer starts over", async () => {
 	const firstRequest = await firstPull;
 	if (!firstRequest) throw new Error("expected first request");
 	const first = firstRequest.accept({ timescale: Timescale.MILLI });
-	const group = first.createGroup(8n);
+	const group = hooks.createEmpty(first, 8n);
 	group.writeFrame(textFrame("a", Timestamp.fromMillis(1000)));
 	group.finish();
 	firstSubscriber.close();
@@ -380,10 +380,10 @@ test("a request exposes the aggregate subscription options", async () => {
 test("requested selects the highest current priority", async () => {
 	const consumer = new TestConsumer();
 
-	const first = consumer.track("first").subscribe({ priority: 1 });
-	consumer.track("second").subscribe({ priority: 5 });
+	const first = consumer.track("first").subscribe(everyRange({}, { priority: 1 }));
+	consumer.track("second").subscribe(everyRange({}, { priority: 5 }));
 	const updated = first.subscription.changed();
-	first.update({ priority: 9 });
+	first.update(everyRange({}, { priority: 9 }));
 	await updated;
 
 	expect((await wireOf(consumer).requested())?.name).toBe("first");
@@ -513,7 +513,7 @@ test("a late subscriber replays the cached window", async () => {
 	expect(await late.readString()).toBe("later");
 });
 
-test("a read throws Evicted at a shed front, then resyncs to the next group", async () => {
+test("a read skips a group whose front was shed, as it does any failed group", async () => {
 	const broadcast = new BroadcastProducer();
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const sub = broadcast
@@ -531,9 +531,7 @@ test("a read throws Evicted at a shed front, then resyncs to the next group", as
 	g1.writeFrame({ payload: new TextEncoder().encode("ok"), timestamp: Timestamp.fromMillis(1) });
 	g1.finish();
 
-	// The reader hits the shed front in group 0, then the next
-	// read resyncs from group 1.
-	await expect(sub.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
+	// The reader hits the shed front in group 0, a gap it reads past to group 1.
 	expect(await sub.readString()).toBe("ok");
 });
 
@@ -742,7 +740,7 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 		failed.writeFrame(textFrame("unread"));
 		const group = await wireOf(broadcast).fetchGroup("video", 0n);
 		// The publisher cuts the live group before the caller reads it.
-		failed.abort(new Error("cut"));
+		hooks.abortGroup(failed, new Error("cut"));
 		await yieldNow();
 		expect(group.closed.peek()).toBeInstanceOf(Error);
 

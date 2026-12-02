@@ -95,7 +95,7 @@ impl Producer {
 				continue;
 			}
 			let current = kio::Producer::new(Current::Pending);
-			let owner = match source.follow(Some(&reference.broadcast), reference.identity.as_ref()) {
+			let owner = match source.follow(Some(&reference.broadcast)) {
 				Ok(identities) => Some(self.context.spawner.spawn(FollowIdentities {
 					identities,
 					current: current.clone(),
@@ -266,7 +266,7 @@ impl kio::Task for FollowIdentities {
 				}
 				Ok(None) => Current::Offline,
 				// An authorization refusal is final: the include stays out and its URLs answer 403.
-				Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized)) => {
+				Err(err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => {
 					tracing::debug!(%err, "include refused");
 					if let Ok(mut state) = self.current.write() {
 						*state = Current::Failed(err.into());

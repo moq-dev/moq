@@ -135,7 +135,8 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01-wip\.json$)' \
     tools='cargo jq cc' compiles='check fix' fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
-# fails here rather than in the nightly native lanes. The flake pins its
+# fails here rather than in the nightly native lanes. A local check narrows it
+# to the selected crates that name a platform; `just ci` lints them all. The flake pins its
 # toolchain and the zig that compiles its build scripts' C, so a change there
 # lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
@@ -242,7 +243,7 @@ module gh '' \
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
 # runs in `gh check` instead. Nightly's full gate runs them whatever changed.
-module tooling '^(sh/|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
@@ -270,10 +271,13 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# A verify-* skill's Coverage table against the Rust it names, so a rename
+# The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
+module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
+    tools='cargo jq'
+# A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
-    tools='python3'
+module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
+    tools='python3 bun uv'
 module toml '' \
     tools='taplo' fix
 module nix '' \
@@ -498,7 +502,11 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:coverage_tables) run python3 sh/coverage-tables.py ;;
+        check:opus_license) run sh/opus-license.sh ;;
+        check:coverage_tables)
+            run uv run --no-project python sh/js/install.py frozen
+            run python3 sh/coverage-tables.py js/room/verify/README.md
+            ;;
         check:python)
             files '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"

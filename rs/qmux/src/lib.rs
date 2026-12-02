@@ -2,7 +2,7 @@
 //!
 //! Runs QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix
 //! sockets. Speaks draft-02 by default, negotiating down to draft-01 or draft-00. The
-//! streams are QUIC's: [`moq_quic`]'s state machine drives them, with each record handed to
+//! streams are QUIC's: [`kuic`]'s state machine drives them, with each record handed to
 //! the transport counting as acknowledged.
 //!
 //! # Layout
@@ -21,7 +21,7 @@
 //! | Module | Entry point |
 //! | --- | --- |
 //! | [`tcp`] | [`tcp::connect`], [`tcp::accept`] |
-//! | `uds` (Unix only) | `uds::connect`, `uds::accept` |
+//! | `unix` (Unix only) | `unix::connect`, `unix::accept` |
 //! | [`tls`] | [`tls::Client`], [`tls::Server`] |
 //! | [`ws`] | [`ws::Client`], [`ws::Server`], [`ws::Upgraded`] |
 //! | [`transport`] | [`transport::Transport`] |
@@ -52,7 +52,7 @@ pub mod tcp;
 
 /// Unix domain socket transport.
 #[cfg(unix)]
-pub mod uds;
+pub mod unix;
 
 /// TLS over TCP transport.
 pub mod tls;
@@ -64,8 +64,8 @@ pub use config::{Config, Protocol};
 pub use driver::Driver;
 pub use error::Error;
 pub use error::WebSocketError;
-pub use moq_quic::connection::mux::Version;
-pub use moq_quic::{Limits, LimitsError};
+pub use kuic::connection::mux::Version;
+pub use kuic::{Limits, LimitsError};
 pub use session::{RecvStream, SendGroup, SendStream, Session};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use socket::TcpStats;

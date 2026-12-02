@@ -7,7 +7,7 @@ import 'package:moq/media.dart' as moq_media;
 import 'package:moq/json.dart' as moq_json;
 import 'package:moq/moq.dart';
 import 'package:moq/video.dart' as moq_video;
-import 'package:test/test.dart';
+import 'package:test/test.dart' hide Retry;
 
 const timeout = Duration(seconds: 10);
 
@@ -18,6 +18,36 @@ Future<AnnounceEvent> nextRoute(AnnounceConsumer announced) async {
   return event;
 }
 
+/// A server on a free local port with a generated certificate.
+Future<Server> listen({
+  List<String>? versions,
+  OriginProducer? publish,
+  OriginProducer? consume,
+}) => Server.listen(
+  options: ListenOptions(
+    bind: '127.0.0.1:0',
+    tlsGenerate: const ['localhost'],
+    versions: versions,
+    publish: publish,
+    consume: consume,
+  ),
+).timeout(timeout);
+
+/// Accept the next session [server] receives.
+Future<Session> accept(Server server) async =>
+    (await server.requests().first.timeout(timeout)).accept().timeout(timeout);
+
+/// A one-shot client to [server] that trusts its generated certificate.
+Future<Moq> connect(Server server, {List<String>? versions}) => Moq.connect(
+  'https://${server.localAddr}',
+  options: ConnectOptions(
+    tls: ClientTls(insecure: true),
+    bind: '127.0.0.1:0',
+    versions: versions,
+    once: true,
+  ),
+).timeout(timeout);
+
 void main() {
   test('datagram-only requests have independent priority demand', () async {
     final broadcast = BroadcastProducer();
@@ -25,33 +55,30 @@ void main() {
     final requests = broadcast.requests().datagrams();
     final consumer = broadcast.consume().datagrams(name: 'events');
     consumer.setPriority(priority: 12);
-    final request = await requests.requested().timeout(timeout);
+    final request = (await requests.requested().timeout(timeout))!;
     expect(request.name(), 'events');
     expect(request.priority(), 12);
     final producer = request.accept(info: null);
     expect(producer.priority(), 12);
     expect(stream.demand().wanted(), isFalse);
-    producer.insert(
+    producer.write(
       datagram: Datagram(
-        sequence: 7,
         timestamp: Timestamp.unscaled(7),
         payload: utf8.encode('seven'),
       ),
     );
     final datagram = await consumer.recv().timeout(timeout);
-    expect(datagram?.sequence, 7);
     expect(datagram?.timestamp.scale, isNull);
     expect(datagram?.timestamp.value, 7);
     expect(datagram?.payload, utf8.encode('seven'));
-    // An unscaled timestamp names the sequence an append writes at.
-    expect(
-      producer.append(
+    // A scale-less datagram's key is its bare unscaled timestamp.
+    producer.write(
+      datagram: Datagram(
         timestamp: Timestamp.unscaled(9),
         payload: utf8.encode('nine'),
       ),
-      9,
     );
-    expect((await consumer.recv().timeout(timeout))?.sequence, 9);
+    expect((await consumer.recv().timeout(timeout))?.timestamp.value, 9);
     consumer.cancel();
     expect(await producer.priorityChanged(last: 12).timeout(timeout), isNull);
     producer.finish();
@@ -112,7 +139,7 @@ void main() {
       final reader = await moq_media.CatalogConsumer.subscribe(
         broadcast: consumer,
         delay: delay,
-      ).timeout(timeout);
+      );
       final read = <String>[];
       var last = 0;
       while (read.isEmpty || read.last != '2') {
@@ -132,6 +159,51 @@ void main() {
       reader.cancel();
       expect(read, expected, reason: '$delay delay');
     }
+    broadcast.close();
+  });
+
+  test('a metadata subscription reads frame headers', () async {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(
+      name: 'video',
+      info: TrackInfo(maxAge: Duration.zero, timescale: 1000000),
+    );
+    final MetaConsumer meta = await broadcast
+        .consume()
+        .subscribeMeta(name: 'video', subscription: null)
+        .timeout(timeout);
+    expect(meta.info().timescale, 1000000);
+
+    final group = track.appendGroup(
+      frame: Frame(
+        payload: utf8.encode('key'),
+        timestamp: Timestamp(value: 0, scale: 1000000),
+      ),
+    );
+    group.writeFrame(
+      frame: Frame(
+        payload: Uint8List(0),
+        timestamp: Timestamp(value: 1, scale: 1000000),
+      ),
+    );
+    group.finish();
+    track.finish();
+
+    final MetaGroup read = (await meta.recvGroup().timeout(timeout))!;
+    expect(read.start(), 0);
+    final headers = <(int, int, int?)>[];
+    while (true) {
+      final FrameHeader? header = await read.nextHeader().timeout(timeout);
+      if (header == null) break;
+      headers.add((
+        header.size,
+        header.timestamp.value,
+        header.timestamp.scale,
+      ));
+    }
+    expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
+    expect(await meta.recvGroup().timeout(timeout), isNull);
+    meta.cancel();
     broadcast.close();
   });
 
@@ -157,7 +229,7 @@ void main() {
         .timeout(timeout);
     track.dispose();
 
-    final request = await requests.requestedTrack().timeout(timeout);
+    final request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'status');
     final next = request.accept(info: null);
     next.writeFrame(
@@ -199,9 +271,24 @@ void main() {
         isA<ProtocolMoqException>().having(
           (error) => error.details.kind,
           'kind',
-          MoqProtocolKind.timestampMismatch,
+          ProtocolKind.timestampMismatch,
         ),
       ),
+    );
+    track.finish();
+    broadcast.close();
+  });
+
+  test('a group finishes at its known end', () {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(name: 'ends', info: null);
+    Frame at(int key) =>
+        Frame(payload: Uint8List(0), timestamp: Timestamp.unscaled(key));
+    track.appendGroup(frame: at(10)).finishAt(end: 20);
+    // An end below the group's start is refused.
+    expect(
+      () => track.appendGroup(frame: at(30)).finishAt(end: 25),
+      throwsA(isA<MoqException>()),
     );
     track.finish();
     broadcast.close();
@@ -315,9 +402,6 @@ void main() {
       );
       for (var ms = 0; ms < 3; ms++) {
         final group = track.appendGroup(
-          start: Duration(milliseconds: ms).toTimestamp(),
-        );
-        group.writeFrame(
           frame: Frame(
             payload: utf8.encode('x'),
             timestamp: Duration(milliseconds: ms).toTimestamp(),
@@ -329,8 +413,7 @@ void main() {
       final consumer = track.consume(
         subscription: Subscription(
           delay: Delay(max: const Duration(seconds: 10)),
-          ranges: [Range(start: Timestamp.unscaled(0))],
-          order: Order.ascending,
+          ranges: [Range(start: Timestamp.unscaled(0), order: Order.ascending)],
         ),
       );
       final starts = <int>[];
@@ -345,30 +428,10 @@ void main() {
 
   test('both sides read the grant their peer gave them', () async {
     const version = ['moq-lite-07-wip'];
-    final server = MoqServer(
-      config: MoqServerConfig(
-        bind: '127.0.0.1:0',
-        versions: version,
-        tls: MoqServerTls(generate: ['localhost']),
-        quic: MoqQuicConfig(),
-      ),
-    );
-    final address = await server.listen().timeout(timeout);
-    final accepted = () async {
-      final request = await server.accept().timeout(timeout);
-      if (request == null) throw StateError('server closed before accept');
-      return request.accept().timeout(timeout);
-    }();
+    final server = await listen(versions: version);
+    final accepted = accept(server);
 
-    final client = await Moq.connect(
-      'https://$address',
-      options: ConnectOptions(
-        tls: ClientTls(insecure: true),
-        bind: '127.0.0.1:0',
-        versions: version,
-        once: true,
-      ),
-    ).timeout(timeout);
+    final client = await connect(server, versions: version);
     final serverSession = await accepted;
 
     // Generated records compare by identity, so compare the fields.
@@ -395,7 +458,7 @@ void main() {
     expect(serverSession.tokens(), isNull);
 
     // A peer that verifies no tokens of its own refuses another one.
-    client.tokens().set_(tokens: ['extra']);
+    client.tokens().set(tokens: ['extra']);
     await expectLater(
       client.tokens().answered().timeout(timeout),
       throwsA(isA<UnsupportedMoqException>()),
@@ -404,38 +467,21 @@ void main() {
 
     // The client drains first: cancelling the server session would fail its shutdown.
     await client.close();
+    // Closing again is the same close, and the session handle is released.
+    expect(identical(client.close(), client.close()), isTrue);
+    expect(() => client.session.state(), throwsStateError);
     serverSession.cancel(code: 0);
-    server.cancel();
+    server.close();
   });
 
   test(
     'a credential is answered, names a route and a claim, and cancels',
     () async {
       const version = ['moq-lite-07-wip'];
-      final server = MoqServer(
-        config: MoqServerConfig(
-          bind: '127.0.0.1:0',
-          versions: version,
-          tls: MoqServerTls(generate: ['localhost']),
-          quic: MoqQuicConfig(),
-        ),
-      );
-      final address = await server.listen().timeout(timeout);
-      final accepted = () async {
-        final request = await server.accept().timeout(timeout);
-        if (request == null) throw StateError('server closed before accept');
-        return request.accept().timeout(timeout);
-      }();
+      final server = await listen(versions: version);
+      final accepted = accept(server);
 
-      final client = await Moq.connect(
-        'https://$address',
-        options: ConnectOptions(
-          tls: ClientTls(insecure: true),
-          bind: '127.0.0.1:0',
-          versions: version,
-          once: true,
-        ),
-      ).timeout(timeout);
+      final client = await connect(server, versions: version);
       final serverSession = await accepted;
 
       expect(() => client.credential(''), throwsA(isA<ConfigMoqException>()));
@@ -474,40 +520,19 @@ void main() {
 
       await client.close();
       serverSession.cancel(code: 0);
-      server.cancel();
+      server.close();
     },
   );
 
   test('an announced identity pins request and follow', () async {
     // moq-lite-06 carries no identity, so the session mints one for the route.
     const version = ['moq-lite-06'];
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
-    final server = MoqServer(
-      config: MoqServerConfig(
-        bind: '127.0.0.1:0',
-        versions: version,
-        tls: MoqServerTls(generate: ['localhost']),
-        quic: MoqQuicConfig(),
-        publish: origin,
-      ),
-    );
-    final address = await server.listen().timeout(timeout);
-    final accepted = () async {
-      final request = await server.accept().timeout(timeout);
-      if (request == null) throw StateError('server closed before accept');
-      return request.accept().timeout(timeout);
-    }();
+    final origin = OriginProducer(config: OriginConfig());
+    final server = await listen(versions: version, publish: origin);
+    final accepted = accept(server);
     final route = origin.route(path: 'live', options: RouteOptions());
 
-    final client = await Moq.connect(
-      'https://$address',
-      options: ConnectOptions(
-        tls: ClientTls(insecure: true),
-        bind: '127.0.0.1:0',
-        versions: version,
-        once: true,
-      ),
-    ).timeout(timeout);
+    final client = await connect(server, versions: version);
     final serverSession = await accepted;
 
     final announced = client.announced();
@@ -533,37 +558,24 @@ void main() {
     await client.close();
     serverSession.cancel(code: 0);
     route.cancel();
-    server.cancel();
+    server.close();
   });
 
   test('connects, announces, subscribes, and delivers a frame', () async {
-    final relay = MoqOriginProducer(config: MoqOriginConfig());
-    final server = MoqServer(
-      config: MoqServerConfig(
-        bind: '127.0.0.1:0',
-        tls: MoqServerTls(generate: ['localhost']),
-        quic: MoqQuicConfig(),
-        publish: relay,
-        consume: relay,
-      ),
-    );
-    final address = await server.listen().timeout(timeout);
+    final relay = OriginProducer(config: OriginConfig());
+    final server = await listen(publish: relay, consume: relay);
 
-    final accepted = () async {
-      final request = await server.accept().timeout(timeout);
-      if (request == null) throw StateError('server closed before accept');
-      return request.accept().timeout(timeout);
-    }();
+    final accepted = accept(server);
 
     final client = await Moq.connect(
-      'https://$address',
+      'https://${server.localAddr}',
       options: ConnectOptions(
         tls: ClientTls(insecure: true),
         bind: '127.0.0.1:0',
       ),
-    ).timeout(timeout);
+    );
     final serverSession = await accepted;
-    expect(client.allocator(), isA<MoqAllocator>());
+    expect(client.allocator(), isA<Allocator>());
 
     final viewers = client.viewers();
     expect(viewers, isA<Viewers>());
@@ -607,9 +619,8 @@ void main() {
     final demand = track.demand();
     while (!await demand.wantedChanged().timeout(timeout)) {}
 
-    final producer = track.appendGroup(start: Duration.zero.toTimestamp());
-    producer.writeFrame(
-      frame: MoqFrame(
+    final producer = track.appendGroup(
+      frame: Frame(
         payload: utf8.encode('dart round trip'),
         timestamp: Duration.zero.toTimestamp(),
       ),
@@ -623,15 +634,17 @@ void main() {
 
     await client.close();
     serverSession.cancel(code: 0);
-    server.cancel();
+    server.close();
   });
 
   test('Server.listen serves a broadcast to a connected client', () async {
+    final origin = OriginProducer(config: OriginConfig());
     final server = await Server.listen(
-      options: const ListenOptions(
+      options: ListenOptions(
         bind: '127.0.0.1:0',
-        tlsGenerate: ['localhost'],
-        versions: ['moq-lite-07-wip'],
+        tlsGenerate: const ['localhost'],
+        versions: const ['moq-lite-07-wip'],
+        publish: origin,
       ),
     ).timeout(timeout);
     expect(server.certFingerprints(), isNotEmpty);
@@ -656,7 +669,6 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          keepAlive: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),
@@ -670,13 +682,16 @@ void main() {
         ),
         websocket: WebSocketConfig(enabled: false, delay: Duration.zero),
       ),
-    ).timeout(timeout);
+    );
     final serverSession = await accepted;
 
     final announcement = client.announced().updates().firstWhere(
       (event) => event is AnnounceEventPresent,
     );
-    final route = server.route('live', options: RouteOptions(hidden: true));
+    final route = origin.route(
+      path: 'live',
+      options: RouteOptions(hidden: true),
+    );
     final broadcast = route.broadcast();
     final track = broadcast.publishTrack(name: 'events', info: null);
     route.announce();
@@ -690,6 +705,40 @@ void main() {
     broadcast.close();
     broadcast.close(); // a second close is a no-op
     route.dispose();
+    server.close();
+  });
+
+  test('a server without origins isolates its sessions', () async {
+    final server = await listen();
+    // Connect returns only once the server accepts, so accept alongside it.
+    final aliceAccepted = accept(server);
+    final alice = await connect(server);
+    final aliceRoute = alice.route('alice');
+    final aliceSession = await aliceAccepted;
+    final aliceListing = aliceSession.consume().announced(
+      config: AnnounceConfig(),
+    );
+    final present = await nextRoute(aliceListing) as AnnounceEventPresent;
+    expect(present.announce.prefix, 'alice');
+
+    // A shared origin would list alice first: it sorts first and is already there.
+    final bobAccepted = accept(server);
+    final bob = await connect(server);
+    final bobRoute = bob.route('bob');
+    final bobSession = await bobAccepted;
+    final bobListing = bobSession.consume().announced(config: AnnounceConfig());
+    final first = await nextRoute(bobListing) as AnnounceEventPresent;
+    expect(first.announce.prefix, 'bob');
+
+    for (final listing in [aliceListing, bobListing]) {
+      listing.cancel();
+    }
+    aliceRoute.cancel();
+    bobRoute.cancel();
+    await alice.close();
+    await bob.close();
+    aliceSession.cancel(code: 0);
+    bobSession.cancel(code: 0);
     server.close();
   });
 
@@ -846,7 +895,7 @@ void main() {
   });
 
   test('a broadcast is reachable only while announced', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
+    final origin = OriginProducer(config: OriginConfig());
     final route = origin.route(
       path: 'live',
       options: RouteOptions(hidden: true),
@@ -860,7 +909,7 @@ void main() {
     );
 
     route.announce();
-    final announced = consumer.announced(config: MoqAnnounceConfig());
+    final announced = consumer.announced(config: AnnounceConfig());
     final first = await nextRoute(announced);
     expect(first, isA<AnnounceEventPresent>());
     expect((first as AnnounceEventPresent).announce.prefix, 'live');
@@ -897,8 +946,8 @@ void main() {
   });
 
   test('closing the broadcast retracts its route', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
-    final announced = origin.consume().announced(config: MoqAnnounceConfig());
+    final origin = OriginProducer(config: OriginConfig());
+    final announced = origin.consume().announced(config: AnnounceConfig());
     final route = origin.route(path: 'live', options: RouteOptions());
     expect(await nextRoute(announced), isA<AnnounceEventPresent>());
     route.broadcast().close();
@@ -910,7 +959,7 @@ void main() {
   });
 
   test('a closed route leaves its replacement alone', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
+    final origin = OriginProducer(config: OriginConfig());
     final stale = origin.route(path: 'live', options: RouteOptions());
     stale.broadcast().close();
 
@@ -925,9 +974,9 @@ void main() {
   });
 
   test('a new route restarts followers but stays listed', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
+    final origin = OriginProducer(config: OriginConfig());
     final consumer = origin.consume();
-    final announced = consumer.announced(config: MoqAnnounceConfig());
+    final announced = consumer.announced(config: AnnounceConfig());
     final following = consumer.follow(path: 'identity');
     final first = origin.route(path: 'identity', options: RouteOptions());
 
@@ -944,11 +993,12 @@ void main() {
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
 
-    // The takeover was not listed, so the next event is the path going absent.
+    // The takeover was not listed, so the next event is the path going absent, and
+    // the absence retracts the identity it listed.
     first.withdraw();
     second.withdraw();
     final absent = await nextRoute(announced) as AnnounceEventAbsent;
-    expect(absent.announce.route.identity, camera);
+    expect(absent.announce.route.identity, first.identity());
 
     expect(
       () => Identity.parse(text: ''),
@@ -967,7 +1017,7 @@ void main() {
   test(
     'a follower reports the path going offline and the next broadcast',
     () async {
-      final origin = MoqOriginProducer(config: MoqOriginConfig());
+      final origin = OriginProducer(config: OriginConfig());
       final following = origin.consume().follow(path: 'offline');
       final route = origin.route(path: 'offline', options: RouteOptions());
       (await following.available().timeout(timeout))!.dispose();
@@ -985,11 +1035,12 @@ void main() {
     },
   );
 
-  test('announced pattern reports captures', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
+  test('announced lists a prefix and refuses a wildcard', () async {
+    final origin = OriginProducer(config: OriginConfig());
     final announced = origin.consume().announced(
-      config: MoqAnnounceConfig(prefix: 'room', filter: '*/chat'),
+      config: AnnounceConfig(prefix: 'room/alice'),
     );
+    final other = origin.route(path: 'room/bob/chat', options: RouteOptions());
     final route = origin.route(
       path: 'room/alice/chat',
       options: RouteOptions(),
@@ -997,12 +1048,17 @@ void main() {
 
     final update = await nextRoute(announced) as AnnounceEventPresent;
     expect(update.announce.prefix, 'room/alice/chat');
-    expect(update.announce.captures, ['alice']);
+    expect(
+      () =>
+          origin.consume().announced(config: AnnounceConfig(prefix: 'room/*')),
+      throwsA(isA<InvalidPrefixMoqException>()),
+    );
+    other.dispose();
     route.dispose();
   });
 
   test('dynamic serves a request under a prefix', () async {
-    final origin = MoqOriginProducer(config: MoqOriginConfig());
+    final origin = OriginProducer(config: OriginConfig());
     final dynamic = origin.claim(prefix: 'live', options: RouteOptions());
     final pending = origin.consume().request(path: 'live/cam');
     final request = (await dynamic.requested().timeout(timeout))!;
@@ -1026,7 +1082,7 @@ void main() {
   });
 
   test('JSON tracks take over a raw track', () async {
-    final broadcast = MoqBroadcastProducer();
+    final broadcast = BroadcastProducer();
     final producer = moq_json.SnapshotProducer(
       broadcast: broadcast,
       track: broadcast.publishTrack(
@@ -1082,7 +1138,7 @@ void main() {
         .subscribeTrack(name: 'mic', subscription: null)
         .timeout(timeout);
     audio.dispose();
-    var request = await requests.requestedTrack().timeout(timeout);
+    var request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'mic');
     final served = moq_audio.Producer.requested(
       catalog: catalog,
@@ -1110,11 +1166,11 @@ void main() {
           ),
           output: moq_video.EncoderOutput(
             codec: moq_video.Codec.h264(),
-            kind: moq_video.SoftwareEncoder(),
+            backend: moq_video.SoftwareEncoder(),
           ),
           track: track,
         );
-    final video = moq_video.Producer(
+    final video = await moq_video.Producer.open(
       catalog: catalog,
       options: camera('camera'),
     );
@@ -1123,20 +1179,20 @@ void main() {
         .subscribeTrack(name: 'camera', subscription: null)
         .timeout(timeout);
     video.dispose();
-    request = await requests.requestedTrack().timeout(timeout);
+    request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'camera');
-    final next = moq_video.Producer.requested(
+    final next = await moq_video.Producer.requested(
       catalog: catalog,
       request: request,
       options: camera(null),
     );
-    next.write(
+    await next.write(
       frame: moq_video.Frame(
         timestamp: Timestamp(value: 0, scale: 1000000),
         data: Uint8List(320 * 240 * 4)..fillRange(0, 320 * 240 * 4, 0x80),
       ),
     );
-    next.finish();
+    await next.finish();
     expect(await late.readFrame().timeout(timeout), isNotNull);
     late.cancel();
     requests.cancel();
@@ -1144,7 +1200,7 @@ void main() {
   });
 
   test('JSON release serves a reader that joined late', () async {
-    final broadcast = MoqBroadcastProducer();
+    final broadcast = BroadcastProducer();
     final requests = broadcast.requests();
     final info = MoqTrackInfo(timescale: 1000000, refresh: MoqTrackRefresh());
     final producer = moq_json.StreamProducer(
@@ -1162,7 +1218,7 @@ void main() {
     );
     producer.dispose();
 
-    final request = await requests.requestedTrack().timeout(timeout);
+    final request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'events');
     final next = moq_json.StreamProducer(
       broadcast: broadcast,
@@ -1180,7 +1236,7 @@ void main() {
   });
 
   test('JSON window yields pushes and pops in order', () async {
-    final broadcast = MoqBroadcastProducer();
+    final broadcast = BroadcastProducer();
     final producer = moq_json.WindowProducer(
       track: broadcast.publishTrack(
         name: 'log',
@@ -1235,7 +1291,7 @@ void main() {
 
   test('decoded video frame owns its picture', () async {
     final broadcast = BroadcastProducer();
-    final video = moq_video.Producer(
+    final video = await moq_video.Producer.open(
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
       options: moq_video.ProducerOptions(
         input: moq_video.EncoderInput(
@@ -1247,7 +1303,7 @@ void main() {
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
 
-          kind: moq_video.SoftwareEncoder(),
+          backend: moq_video.SoftwareEncoder(),
         ),
         track: 'camera',
       ),
@@ -1255,9 +1311,9 @@ void main() {
 
     // Seed the track so a subscriber joining below lands on encoded media.
     final rgba = Uint8List(320 * 240 * 4)..fillRange(0, 320 * 240 * 4, 0x80);
-    video.cut();
+    await video.cut();
     for (var i = 0; i < 10; i++) {
-      video.write(
+      await video.write(
         frame: moq_video.Frame(
           timestamp: Timestamp(value: i * 3003, scale: 90000),
           data: rgba,
@@ -1269,7 +1325,7 @@ void main() {
     final catalogs = await moq_media.CatalogConsumer.subscribe(
       broadcast: consumer,
       delay: Duration.zero,
-    ).timeout(timeout);
+    );
     final catalog = await catalogs.next().timeout(timeout);
     final decoder = await moq_video.Consumer.subscribe(
       broadcast: consumer,
@@ -1280,7 +1336,7 @@ void main() {
 
     // Keep the encoder fed so the decoder sees frames after it joined.
     for (var i = 10; i < 40; i++) {
-      video.write(
+      await video.write(
         frame: moq_video.Frame(
           timestamp: Timestamp(value: i * 3003, scale: 90000),
           data: rgba,
@@ -1305,8 +1361,46 @@ void main() {
     expect(frame.surface(), isNull);
     frame.dispose();
 
-    video.finish();
+    await video.finish();
     catalogs.cancel();
+    broadcast.close();
+  });
+
+  // A failed call carries its retry verdict and shutdown flag: a write after the finish finds
+  // the producer closed.
+  test('a video write after its finish is closed', () async {
+    final broadcast = BroadcastProducer();
+    final video = await moq_video.Producer.open(
+      catalog: moq_media.CatalogProducer(broadcast: broadcast),
+      options: moq_video.ProducerOptions(
+        input: moq_video.EncoderInput(
+          format: moq_video.PixelFormat.rgba(),
+          width: 320,
+          height: 240,
+          framerate: moq_video.FrameRate(numerator: 30, denominator: 1),
+        ),
+        output: moq_video.EncoderOutput(
+          codec: moq_video.Codec.h264(),
+          backend: moq_video.SoftwareEncoder(),
+        ),
+        track: 'camera',
+      ),
+    );
+    moq_video.Frame picture(int i) => moq_video.Frame(
+      timestamp: Timestamp(value: i, scale: 30),
+      data: Uint8List(320 * 240 * 4),
+    );
+
+    await video.write(frame: picture(0));
+    await video.finish();
+    await expectLater(
+      video.write(frame: picture(1)),
+      throwsA(
+        isA<ClosedMoqException>()
+            .having((error) => error.retry, 'retry', Retry.same)
+            .having((error) => error.isShutdown, 'isShutdown', isTrue),
+      ),
+    );
     broadcast.close();
   });
 
@@ -1330,7 +1424,7 @@ void main() {
     final catalogs = await moq_media.CatalogConsumer.subscribe(
       broadcast: consumer,
       delay: Duration.zero,
-    ).timeout(timeout);
+    );
     final rendition = (await catalogs.next().timeout(timeout))!.audio['mic']!;
 
     // No max delay: a zero one skips a group once its successor is a warmup old by the

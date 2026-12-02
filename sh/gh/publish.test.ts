@@ -47,18 +47,25 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	expect(Object.keys(winget.on)).toEqual(["workflow_dispatch"]);
 	expect(winget.jobs.publish.environment).toBe("${{ github.ref_type == 'tag' && 'publish' || '' }}");
 
+	// Kotlin publishes from the tag's push run: the coordinator's event, never a
+	// Nightly's, sets the call's publish input. A dispatch names a tag and runs
+	// on `release`, a ref the `publish` Environment admits.
 	const shared = await read("release-shared-ffi");
-	const lib = shared.jobs["kotlin-lib"];
-	expect(lib.uses).toBe("./.github/workflows/release-kt-lib.yml");
-	expect(lib.needs).toEqual(["kotlin"]);
-	expect(lib.if).toContain("github.ref_type == 'tag'");
-	expect(lib.if).toContain("needs.kotlin.result == 'success'");
-	expect(lib.with).toEqual({ "dry-run": false });
+	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true, publish: "${{ github.event_name == 'push' }}" });
+	const ffi = await read("release-kt-ffi");
+	expect(Object.keys(ffi.on).sort()).toEqual(["workflow_call", "workflow_dispatch"]);
+	expect(ffi.jobs.package.environment).toBe("${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}");
+	expect(ffi.jobs.publish.environment).toBe("publish");
+	expect(ffi.jobs.publish.if).toBe("needs.source.outputs.publish == 'true'");
 	const kt = await read("release-kt-lib");
-	expect(kt.on.workflow_run).toBeUndefined();
-	// The call inherits its caller's event, which can be a Nightly dispatched
-	// on the tag; its non-dry input, not the event, lets it publish.
-	expect(kt.jobs.publish.if).toContain("toJSON(inputs.dry-run) == 'false'");
+	// Only `release`'s push or dispatch runs it: no caller can lend it another
+	// event, and its staging job publishes only from `release`.
+	expect(Object.keys(kt.on).sort()).toEqual(["push", "workflow_dispatch"]);
+	expect(kt.jobs.package.if).toStartWith("github.ref == 'refs/heads/release' &&");
+	// Every maven.moq.dev writer shares one queue, so none drops another's version.
+	for (const job of [ffi.jobs.publish, kt.jobs.publish]) {
+		expect((job as { concurrency?: { group?: string } }).concurrency?.group).toBe("maven-moq-dev");
+	}
 });
 
 test("release dispatches name a release ref", async () => {

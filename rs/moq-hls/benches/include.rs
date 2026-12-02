@@ -72,7 +72,7 @@ fn include(c: &mut Criterion) {
 				catalogs.push(publish_catalog(route.broadcast(), &root));
 				route.announce().unwrap();
 				publications.push(route);
-				let server = Server::new(origin.consume(), Default::default()).unwrap();
+				let server = Server::new(origin.consume(), Default::default());
 				let broadcaster = server.broadcaster("room/live").await.unwrap();
 				kio::clock::timeout(Duration::from_secs(5), async {
 					while broadcaster.master_playlist(None).matches("#EXT-X-STREAM-INF:").count() != count * renditions

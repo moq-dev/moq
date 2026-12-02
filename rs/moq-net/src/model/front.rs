@@ -29,11 +29,10 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet},
-	sync::Arc,
 	time::Duration,
 };
 
-use crate::{Error, time::Instant, track};
+use crate::{Error, clock::Instant, track};
 
 /// A route the table selected for the front: the entry id, whether it is a
 /// broadcast published on this origin, and whether its identity was carried rather
@@ -65,10 +64,13 @@ pub(super) struct Refusal {
 #[derive(Clone, Debug)]
 pub(super) enum Event {
 	/// The routes covering the path were re-read: the best route, if
-	/// any, and whether the serving source has begun closing.
+	/// any, whether the serving source has begun closing, and whether another identity than
+	/// the front's wins the path among every route a reader of its horizon sees. The front
+	/// never splices onto that identity and new requests take a fresh front.
 	Selected {
 		best: Option<Candidate>,
 		serving_closing: bool,
+		superseded: bool,
 	},
 	/// The request through `route` resolved with a source (registered under the
 	/// given id by the driver) or was refused.
@@ -77,12 +79,12 @@ pub(super) enum Event {
 	SourceClosed { source: u64 },
 	/// The front's broadcast handed out a new logical track to serve. It has no
 	/// reader until [`Event::Wanted`] says so.
-	TrackAssigned { track: Arc<str>, now: Instant },
+	TrackAssigned { track: track::Key, now: Instant },
 	/// A source answered a track query: its copy's metadata, or a refusal.
 	/// `closing` is whether the source has begun closing, in which case a
 	/// refusal is not held against it: it is on its way out.
 	TrackInfo {
-		track: Arc<str>,
+		track: track::Key,
 		source: u64,
 		closing: bool,
 		result: Result<track::Info, Error>,
@@ -93,22 +95,22 @@ pub(super) enum Event {
 	/// whether it produced anything since it was spliced in; a copy that died
 	/// without delivering refused the track.
 	TrackEnded {
-		track: Arc<str>,
+		track: track::Key,
 		source: u64,
 		closing: bool,
 		result: Result<(), Error>,
 		delivered: bool,
 	},
 	/// A reader arrived on the track.
-	Wanted { track: Arc<str> },
+	Wanted { track: track::Key },
 	/// The last reader left the track. A finished track is read until nothing holds it,
 	/// such as a fetch still reading a group, which keeps moving off a dying route.
-	Unwanted { track: Arc<str>, now: Instant },
+	Unwanted { track: track::Key, now: Instant },
 	/// The armed deadline passed.
 	Deadline { now: Instant },
 	/// The driver let go of a track the machine asked it to [`Action::Forget`].
 	/// Not fed when a reader arrived first: [`Event::Wanted`] follows instead.
-	Forgotten { track: Arc<str> },
+	Forgotten { track: track::Key },
 	/// A consumer took hold of the front's broadcast: a request joined it, or the
 	/// driver declined an [`Action::Retire`] because one did.
 	Held,
@@ -136,29 +138,29 @@ pub(super) enum Action {
 	Resolve,
 	/// Ask `source` for its copy of `track`; feed the answer back as
 	/// [`Event::TrackInfo`].
-	Query { track: Arc<str>, source: u64 },
+	Query { track: track::Key, source: u64 },
 	/// Splice `source`'s copy of `track` in: each reader resumes on it where it stopped.
-	Splice { track: Arc<str>, source: u64 },
+	Splice { track: track::Key, source: u64 },
 	/// Drop the source copy of `track`: nobody reads it, and a returning reader gets a
 	/// fresh one.
-	Park { track: Arc<str> },
+	Park { track: track::Key },
 	/// Remove `track` from the broadcast and drop everything behind it, unless a reader
 	/// arrived meanwhile: it went unread for the linger, or the source is local.
 	/// Feed back [`Event::Forgotten`] once it is gone.
-	Forget { track: Arc<str> },
+	Forget { track: track::Key },
 	/// Ask `source` for its copy of the finished `track`, for the reads still holding it:
 	/// a group read on it continues from that copy if its own route dies. Nothing to do
 	/// when nothing holds the track; else feed the answer back as [`Event::TrackInfo`].
-	Reroute { track: Arc<str>, source: u64 },
+	Reroute { track: track::Key, source: u64 },
 	/// No source will replace the copy of the finished `track` any more: a group read on it
 	/// fails once its own route does, rather than wait for one.
-	Conclude { track: Arc<str> },
+	Conclude { track: track::Key },
 	/// The logical track completed.
-	Finish { track: Arc<str> },
+	Finish { track: track::Key },
 	/// The logical track failed for good, with the Retry Interval of the upstream refusal it
 	/// carries, if any.
 	Abort {
-		track: Arc<str>,
+		track: track::Key,
 		err: Error,
 		retry: Option<Duration>,
 	},
@@ -242,17 +244,20 @@ pub(super) struct Front {
 	serving_closing: bool,
 	/// The route an upstream request is in flight through.
 	upstream: Option<Candidate>,
+	/// Whether the front's identity lost its path, as of the last selection.
+	/// See [`Event::Selected`].
+	superseded: bool,
 	/// Routes excluded from selection: their source ended while still advertised.
 	excluded: HashSet<u64>,
 	/// The excluded routes that are claims, while the table still shows them.
 	orphans: HashSet<u64>,
 	/// Whether the parked requesters were resolved (the first source attached).
 	resolved: bool,
-	tracks: BTreeMap<Arc<str>, Track>,
-	parked: BTreeSet<(Instant, Arc<str>)>,
+	tracks: BTreeMap<track::Key, Track>,
+	parked: BTreeSet<(Instant, track::Key)>,
 	/// Immutable track metadata, fixed by the first copy of each track until it is
 	/// forgotten. Every source of the broadcast must serve the same content.
-	info: BTreeMap<Arc<str>, track::Info>,
+	info: BTreeMap<track::Key, track::Info>,
 	/// How long an unread track stays before it is forgotten.
 	linger: Duration,
 	/// The deadline last armed, so a step only re-arms on change.
@@ -273,6 +278,7 @@ impl Front {
 			serving: None,
 			serving_closing: false,
 			upstream: None,
+			superseded: false,
 			excluded: HashSet::new(),
 			orphans: HashSet::new(),
 			resolved: false,
@@ -324,7 +330,7 @@ impl Front {
 
 	/// Why `track`'s serving copy died, while its re-splice is still awaited. A track the
 	/// front ends meanwhile ends with this rather than the front's end.
-	pub(super) fn lost(&self, track: &str) -> Option<Error> {
+	pub(super) fn lost(&self, track: &track::Key) -> Option<Error> {
 		let track = self.tracks.get(track)?;
 		track.lost.clone().or_else(|| track.closed.clone())
 	}
@@ -354,7 +360,11 @@ impl Front {
 		};
 		let before = touched.as_ref().and_then(|name| self.parked_at(name));
 		match event {
-			Event::Selected { best, serving_closing } => self.selected(best, serving_closing, &mut actions),
+			Event::Selected {
+				best,
+				serving_closing,
+				superseded,
+			} => self.selected(best, serving_closing, superseded, &mut actions),
 			Event::Resolved { route, result } => self.resolved(route, result, &mut actions),
 			Event::SourceClosed { source } => self.source_closed(source, &mut actions),
 			// A fresh logical track, even under a name served before: an earlier
@@ -405,7 +415,7 @@ impl Front {
 			}
 			Event::Unheld => self.held = false,
 			// Ended here, not by a source: nothing failed.
-			Event::Retired => self.end(Error::Cancel, &mut actions),
+			Event::Retired => self.end(Error::Stream(crate::StreamError::Cancel), &mut actions),
 			Event::Closed => self.end(Error::Closed, &mut actions),
 		}
 		if let Some(name) = touched {
@@ -440,18 +450,29 @@ impl Front {
 		!self.held && self.tracks.is_empty() && (self.serving.is_some() || self.upstream.is_some())
 	}
 
-	fn selected(&mut self, best: Option<Candidate>, serving_closing: bool, actions: &mut Vec<Action>) {
+	fn selected(
+		&mut self,
+		best: Option<Candidate>,
+		serving_closing: bool,
+		superseded: bool,
+		actions: &mut Vec<Action>,
+	) {
 		if self.serving.is_some() {
 			self.serving_closing = serving_closing;
 		}
+		self.superseded = superseded;
 		let serving_route = self.serving.map(|(_, serving)| serving.route);
 		match best {
 			// The serving route is still the best one. The table moved, which is the
 			// evidence a track it lost waits for: ask it again, as for a track that waited
 			// on a switch given up on, however that switch ended (a refused request clears
-			// `upstream` before it reselects).
+			// `upstream` before it reselects). Unless another identity won the path: the
+			// route's refusal is then final, and its requester resolves the winner anew.
 			Some(candidate) if Some(candidate.route) == serving_route => {
 				self.upstream = None;
+				if self.claim_lost() {
+					self.refuse_stranded(actions);
+				}
 				self.unstrand(actions);
 				self.redispatch_idle(actions);
 			}
@@ -584,7 +605,7 @@ impl Front {
 
 	fn track_info(
 		&mut self,
-		name: Arc<str>,
+		name: track::Key,
 		source: u64,
 		closing: bool,
 		result: Result<track::Info, (Error, Option<Duration>)>,
@@ -592,6 +613,9 @@ impl Front {
 	) {
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
 		let strands = self.strands();
+		let claim_lost = self.claim_lost();
+		// A replacement already pending reroutes the finished track once it attaches.
+		let concludes = claim_lost && self.upstream.is_none();
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
@@ -615,8 +639,9 @@ impl Front {
 				}
 				Err(_) if closing => {}
 				// The route lost it: ask again once the table moves, as for an open track. A
-				// local or minted route's word is the verdict, as it is there.
-				Err(err) if err.unroutable() && strands => track.stranded = Some(source),
+				// local or minted route's word is the verdict, as it is there, and a claim that
+				// lost the path has the last word unless a replacement is on its way.
+				Err(err) if err.unroutable() && strands && !concludes => track.stranded = Some(source),
 				Err(_) => {
 					track.ended = Some(Ended::Concluded);
 					actions.push(Action::Conclude { track: name });
@@ -658,7 +683,7 @@ impl Front {
 
 	fn track_ended(
 		&mut self,
-		name: Arc<str>,
+		name: track::Key,
 		source: u64,
 		closing: bool,
 		result: Result<(), Error>,
@@ -679,7 +704,7 @@ impl Front {
 		// one anew, since finishing lets go of a query in flight: the group reads still
 		// holding the track continue from it, as after a later source change.
 		let reroute = serving.filter(|serving| track.state != (TrackState::Spliced { source: *serving }));
-		let finish = |name: Arc<str>, actions: &mut Vec<Action>| {
+		let finish = |name: track::Key, actions: &mut Vec<Action>| {
 			actions.push(Action::Finish { track: name.clone() });
 			if let Some(source) = reroute {
 				actions.push(Action::Reroute { track: name, source });
@@ -780,13 +805,14 @@ impl Front {
 	/// source or, when the serving source itself refused, abort the track.
 	fn refuse(
 		&mut self,
-		name: Arc<str>,
+		name: track::Key,
 		source: u64,
 		closing: bool,
 		refusal: (Error, Option<Duration>),
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
+		let claim_lost = self.claim_lost();
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
 		let track = self.tracks.get_mut(&name).expect("refusing a known track");
 		track.state = TrackState::Idle;
@@ -800,7 +826,10 @@ impl Front {
 		// A route that lost the content says nothing of the track: wait for another of its
 		// identity, keeping a draining copy meanwhile. A replaced source's loss leaves the
 		// track to the serving one, whose own answer stands.
-		if refusal.0.unroutable() && strands {
+		// Unless the claim's identity lost the path: a claim's refusal is final, and nothing
+		// else of the identity answers for it. A track that delivered still waits, as
+		// [`Self::refuse_stranded`] leaves it.
+		if refusal.0.unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
 			if let Some(draining) = track.draining {
 				track.state = TrackState::Spliced { source: draining };
 			} else if !serving {
@@ -809,6 +838,8 @@ impl Front {
 			}
 			if serving {
 				track.stranded = Some(source);
+				// Kept for the track's end, should the route's identity lose the path.
+				track.refusal = Some(refusal);
 			}
 			return;
 		}
@@ -829,7 +860,7 @@ impl Front {
 	/// A copy of `name` failed: while a switch to another route is under way, the
 	/// track waits for it, and [`Self::attach`] asks the new source, since the failure
 	/// may be the route the switch leaves; otherwise the serving source is asked again.
-	fn fail_over(&mut self, name: Arc<str>, actions: &mut Vec<Action>) {
+	fn fail_over(&mut self, name: track::Key, actions: &mut Vec<Action>) {
 		if self.upstream.is_none() {
 			self.redispatch(name, actions);
 		}
@@ -837,7 +868,7 @@ impl Front {
 
 	/// [`Self::redispatch`] every idle track.
 	fn redispatch_idle(&mut self, actions: &mut Vec<Action>) {
-		let idle: Vec<Arc<str>> = (self.tracks.iter())
+		let idle: Vec<track::Key> = (self.tracks.iter())
 			.filter(|(_, track)| track.state == TrackState::Idle)
 			.map(|(name, _)| name.clone())
 			.collect();
@@ -849,7 +880,7 @@ impl Front {
 	/// Splice `name` from the serving source if it can serve it, or abort the
 	/// track once the serving source has refused it: refusals are never
 	/// retried, and no other source will be asked while this one serves.
-	fn redispatch(&mut self, name: Arc<str>, actions: &mut Vec<Action>) {
+	fn redispatch(&mut self, name: track::Key, actions: &mut Vec<Action>) {
 		let Some((source, _)) = self.serving else {
 			return;
 		};
@@ -858,7 +889,10 @@ impl Front {
 			return;
 		}
 		if track.refused.contains(&source) {
-			let (err, retry) = track.refusal.clone().unwrap_or((Error::NotFound, None));
+			let (err, retry) = track
+				.refusal
+				.clone()
+				.unwrap_or((Error::Stream(crate::StreamError::NotFound), None));
 			track.ended = Some(Ended::Aborted);
 			actions.push(Action::Abort {
 				track: name,
@@ -881,6 +915,39 @@ impl Front {
 	fn strands(&self) -> bool {
 		self.serving
 			.is_some_and(|(_, candidate)| candidate.carried && !candidate.local)
+	}
+
+	/// Whether the serving source is a claim whose identity lost the path: its refusal is
+	/// final, since the draft never retries a claim's refusal on another route, and the
+	/// winner's requesters resolve it on a front of their own.
+	fn claim_lost(&self) -> bool {
+		self.superseded && self.serving.is_some_and(|(_, candidate)| candidate.claim)
+	}
+
+	/// End every track the serving claim refused as unroutable, now that its identity lost
+	/// the path: the refusal stands, as a route's answer does when nothing can overtake it.
+	/// One still read from a draining copy reads on, and ends when that runs out. A track that
+	/// delivered from the identity before its route lost it, or finished, is asked once more
+	/// by [`Self::unstrand`], and ends on that answer.
+	fn refuse_stranded(&mut self, actions: &mut Vec<Action>) {
+		let Some((source, _)) = self.serving else {
+			return;
+		};
+		let mut idle = Vec::new();
+		for (name, track) in &mut self.tracks {
+			if track.stranded != Some(source) || track.lost.is_some() || track.ended.is_some() {
+				continue;
+			}
+			track.stranded = None;
+			track.refused.insert(source);
+			track.refusal.get_or_insert((Error::Unroutable, None));
+			if track.state == TrackState::Idle {
+				idle.push(name.clone());
+			}
+		}
+		for name in idle {
+			self.redispatch(name, actions);
+		}
 	}
 
 	/// Ask the serving source again for every track it lost as unroutable. One still read from
@@ -924,7 +991,7 @@ impl Front {
 		}
 	}
 
-	fn wanted(&mut self, name: Arc<str>, actions: &mut Vec<Action>) {
+	fn wanted(&mut self, name: track::Key, actions: &mut Vec<Action>) {
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
@@ -935,7 +1002,7 @@ impl Front {
 		self.redispatch(name, actions);
 	}
 
-	fn unwanted(&mut self, name: Arc<str>, now: Instant, actions: &mut Vec<Action>) {
+	fn unwanted(&mut self, name: track::Key, now: Instant, actions: &mut Vec<Action>) {
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
@@ -986,7 +1053,7 @@ impl Front {
 		}
 	}
 
-	fn parked_at(&self, name: &str) -> Option<Instant> {
+	fn parked_at(&self, name: &track::Key) -> Option<Instant> {
 		match self.tracks.get(name)?.state {
 			TrackState::Parked { since } => Some(since.saturating_add(self.linger)),
 			_ => None,
@@ -1037,8 +1104,8 @@ mod tests {
 		track::Info::timed()
 	}
 
-	fn name(s: &str) -> Arc<str> {
-		Arc::from(s)
+	fn name(s: &str) -> track::Key {
+		track::Key::from(s)
 	}
 
 	/// Actions compare by their debug form: `Error` has no equality.
@@ -1069,6 +1136,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(candidate),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: candidate.route }],
 		);
@@ -1134,6 +1202,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::End { err: Error::Unroutable }],
 		);
@@ -1148,6 +1217,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[],
 		);
@@ -1160,6 +1230,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }],
 		);
@@ -1189,6 +1260,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::TrackInfo {
@@ -1211,12 +1283,14 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		// The table moved back before the request landed.
 		assert_actions(
 			front.step(Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[],
 		);
@@ -1250,6 +1324,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(3)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 3 }],
 		);
@@ -1274,6 +1349,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::End { err: Error::Unroutable }],
 		);
@@ -1287,6 +1363,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::End { err: Error::Unroutable }],
 		);
@@ -1319,6 +1396,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[],
 		);
@@ -1344,6 +1422,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(claim(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }],
 		);
@@ -1370,7 +1449,7 @@ mod tests {
 				source: 200,
 			}],
 		);
-		assert!(front.lost("video").is_none());
+		assert!(front.lost(&name("video")).is_none());
 	}
 
 	/// The session that serves the claim next frames the track differently: its verdict
@@ -1381,6 +1460,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(claim(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -1414,11 +1494,12 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::End { err: Error::Unroutable }],
 		);
 		assert_eq!(
-			front.lost("video").map(|err| err.to_string()),
+			front.lost(&name("video")).map(|err| err.to_string()),
 			Some(Error::Session(crate::SessionError::Cancel).to_string())
 		);
 	}
@@ -1431,9 +1512,15 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(claim(2)),
 			serving_closing: false,
+			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
-		assert!(front.lost("video").is_none());
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
+		assert!(front.lost(&name("video")).is_none());
 	}
 
 	/// The closed source answers a query it was asked before its close, and the copy it
@@ -1447,6 +1534,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[],
 		);
@@ -1474,13 +1562,14 @@ mod tests {
 			&[],
 		);
 		assert_eq!(
-			front.lost("video").map(|err| err.to_string()),
+			front.lost(&name("video")).map(|err| err.to_string()),
 			Some(Error::Session(crate::SessionError::Cancel).to_string())
 		);
 		assert_actions(
 			front.step(Event::Selected {
 				best: Some(claim(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }],
 		);
@@ -1505,6 +1594,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(claim(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }],
 		);
@@ -1539,8 +1629,13 @@ mod tests {
 	#[test]
 	fn a_late_copy_dying_while_asking_yields_to_a_broadcast_refusal() {
 		let mut front = late_copy_died_while_asking();
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
-		assert!(front.lost("video").is_none());
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
+		assert!(front.lost(&name("video")).is_none());
 	}
 
 	/// The late copy dies while the next route is asked, whose source then refuses the
@@ -1578,7 +1673,7 @@ mod tests {
 		front.step(Event::Resolved {
 			route,
 			result: Err(Refusal {
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				standing: true,
 			}),
 		})
@@ -1591,8 +1686,14 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(1)),
 			serving_closing: false,
+			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 1), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 1),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.ended());
 	}
 
@@ -1605,8 +1706,14 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 	}
 
 	/// A better route refusing ends the front even while another source serves: its read
@@ -1617,8 +1724,14 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.excluded_routes().is_empty());
 	}
 
@@ -1628,6 +1741,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(1)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::Resolved {
@@ -1656,12 +1770,12 @@ mod tests {
 				track: name("audio"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[Action::Abort {
 				track: name("audio"),
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				retry: None,
 			}],
 		);
@@ -1681,7 +1795,7 @@ mod tests {
 				track: name("audio"),
 				source: 100,
 				closing: true,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[],
@@ -1692,6 +1806,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		let actions = front.step(Event::Resolved {
 			route: 2,
@@ -1700,7 +1815,7 @@ mod tests {
 		assert!(
 			actions
 				.iter()
-				.any(|action| matches!(action, Action::Query { track, source: 200 } if track.as_ref() == "audio"))
+				.any(|action| matches!(action, Action::Query { track, source: 200 } if *track.name == *"audio"))
 		);
 	}
 
@@ -1760,6 +1875,7 @@ mod tests {
 			replaced.step(Event::Selected {
 				best: Some(local(2)),
 				serving_closing: false,
+				superseded: false,
 			});
 			replaced.step(Event::Resolved {
 				route: 2,
@@ -1770,7 +1886,7 @@ mod tests {
 					track: name("video"),
 					source: 200,
 					closing: false,
-					result: Err(Error::NotFound),
+					result: Err(Error::Stream(crate::StreamError::NotFound)),
 					retry: None,
 				}),
 				&[Action::Abort {
@@ -1784,11 +1900,12 @@ mod tests {
 				front.step(Event::Selected {
 					best: None,
 					serving_closing: false,
+					superseded: false,
 				}),
 				&[Action::End { err: Error::Unroutable }],
 			);
 			assert_eq!(
-				front.lost("video").map(|err| err.to_string()),
+				front.lost(&name("video")).map(|err| err.to_string()),
 				Some(reset().to_string())
 			);
 		}
@@ -1806,20 +1923,20 @@ mod tests {
 			result: Err(Error::Dropped),
 			delivered: true,
 		});
-		assert!(matches!(front.lost("video"), Some(Error::Dropped)));
+		assert!(matches!(front.lost(&name("video")), Some(Error::Dropped)));
 		// A reader leaving abandons the recovery, so its loss is not reported later.
 		let mut parked = front.clone();
 		parked.step(Event::Unwanted {
 			track: name("video"),
 			now: Instant::now(),
 		});
-		assert!(parked.lost("video").is_none());
+		assert!(parked.lost(&name("video")).is_none());
 		assert_actions(
 			front.step(Event::TrackInfo {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[Action::Abort {
@@ -1837,7 +1954,7 @@ mod tests {
 				Error::from(crate::StreamError::FrameTooLarge),
 				Error::from(crate::StreamError::MalformedTrack),
 				Error::App(7),
-				Error::NotFound,
+				Error::Stream(crate::StreamError::NotFound),
 				Error::Unsupported,
 			] {
 				let mut front = serving(candidate, 100);
@@ -1883,6 +2000,7 @@ mod tests {
 			let same = Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			};
 			assert_actions(front.step(same.clone()), &query);
 			// Refused the same way: still waiting, and a reader returning asks nothing.
@@ -1899,6 +2017,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			});
 			assert_actions(
 				front.step(Event::Resolved {
@@ -1929,10 +2048,14 @@ mod tests {
 				front.step(Event::Selected {
 					best: None,
 					serving_closing: false,
+					superseded: false,
 				}),
 				&[Action::End { err: Error::Unroutable }],
 			);
-			assert_eq!(front.lost("video").map(|err| err.to_string()), Some(err.to_string()));
+			assert_eq!(
+				front.lost(&name("video")).map(|err| err.to_string()),
+				Some(err.to_string())
+			);
 
 			// A minted identity has no other route, and a local publisher's word is the track's
 			// verdict with no news in flight to overtake it: either refusal ends the track, as
@@ -1973,6 +2096,183 @@ mod tests {
 		}
 	}
 
+	/// A claim whose identity another one now wins the path from refuses nothing it could later
+	/// answer: a track it refused unroutable ends with the refusal, whether the loss of the path
+	/// is learned after the refusal or before it, rather than ask the claim again. A track it
+	/// delivered, then lost, still waits for the table, and so does any other route's refusal,
+	/// since another route of the identity may continue it.
+	#[test]
+	fn a_superseded_claims_refusal_ends_the_track() {
+		let selected = |best, superseded| Event::Selected {
+			best: Some(best),
+			serving_closing: false,
+			superseded,
+		};
+		let refused = || Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::from(crate::StreamError::Unroutable)),
+			retry: None,
+		};
+		let abort = [Action::Abort {
+			track: name("video"),
+			err: Error::from(crate::StreamError::Unroutable),
+			retry: None,
+		}];
+
+		// Refused while it still wins, then the table moves to another identity's win.
+		let mut front = querying(claim(1), 100);
+		assert_actions(front.step(refused()), &[]);
+		assert_actions(front.step(selected(claim(1), true)), &abort);
+		assert!(!front.ended(), "the front keeps serving its other tracks");
+		assert_actions(front.step(selected(claim(1), true)), &[]);
+
+		// Refused after the loss was learned.
+		let mut front = querying(claim(1), 100);
+		front.step(selected(claim(1), true));
+		assert_actions(front.step(refused()), &abort);
+
+		// The identity winning again leaves a refusal to wait for the table, as before.
+		let mut front = querying(claim(1), 100);
+		front.step(selected(claim(1), true));
+		front.step(selected(claim(1), false));
+		assert_actions(front.step(refused()), &[]);
+
+		// A route that is no claim leaves it to another route of the identity, the loss learned
+		// either way round.
+		let mut front = querying(remote(1), 100);
+		assert_actions(front.step(refused()), &[]);
+		assert_actions(
+			front.step(selected(remote(1), true)),
+			&[Action::Query {
+				track: name("video"),
+				source: 100,
+			}],
+		);
+		let mut front = querying(remote(1), 100);
+		front.step(selected(remote(1), true));
+		assert_actions(front.step(refused()), &[]);
+
+		// A copy that delivered and lost its claim waits for another route of the identity,
+		// and a refusal after the loss was learned does not end it either.
+		let mut front = serving(claim(1), 100);
+		front.step(selected(claim(1), true));
+		let lost = || Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::Unroutable),
+			delivered: true,
+		};
+		assert_actions(front.step(lost()), &[]);
+		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
+		front.step(selected(claim(2), true));
+		assert_actions(
+			front.step(Event::Resolved {
+				route: 2,
+				result: Ok(200),
+			}),
+			&[
+				Action::Detach {
+					source: 100,
+					drain: false,
+				},
+				Action::Query {
+					track: name("video"),
+					source: 200,
+				},
+			],
+		);
+		// The replacement's refusal leaves it eligible for another route of the identity.
+		assert_actions(
+			front.step(Event::TrackInfo {
+				track: name("video"),
+				source: 200,
+				closing: false,
+				result: Err(Error::Unroutable),
+				retry: None,
+			}),
+			&[],
+		);
+
+		// A finished track's refused reroute concludes it, rather than ask again.
+		let mut front = serving(claim(1), 100);
+		front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(()),
+			delivered: true,
+		});
+		front.step(selected(claim(1), true));
+		let refused = || Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::from(crate::StreamError::Unroutable)),
+			retry: None,
+		};
+		assert_actions(front.step(refused()), &[Action::Conclude { track: name("video") }]);
+
+		// Unless a replacement is already on its way, which reroutes it once it attaches.
+		let mut front = serving(claim(1), 100);
+		front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(()),
+			delivered: true,
+		});
+		front.step(selected(claim(2), true));
+		assert_actions(front.step(refused()), &[]);
+	}
+
+	/// A track still read from a draining copy reads on after the loss of the path, and ends
+	/// with that copy's verdict rather than wait for an answer that will not come.
+	#[test]
+	fn a_superseded_identity_lets_a_draining_copy_run_out() {
+		let mut front = serving(claim(1), 100);
+		front.step(Event::Selected {
+			best: Some(claim(2)),
+			serving_closing: false,
+			superseded: false,
+		});
+		front.step(Event::Resolved {
+			route: 2,
+			result: Ok(200),
+		});
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 200,
+			closing: false,
+			result: Err(Error::from(crate::StreamError::Unroutable)),
+			retry: None,
+		});
+		assert_actions(
+			front.step(Event::Selected {
+				best: Some(claim(2)),
+				serving_closing: false,
+				superseded: true,
+			}),
+			&[],
+		);
+		assert_actions(
+			front.step(Event::TrackEnded {
+				track: name("video"),
+				source: 100,
+				closing: false,
+				result: Err(Error::App(7)),
+				delivered: true,
+			}),
+			&[Action::Abort {
+				track: name("video"),
+				err: Error::App(7),
+				retry: None,
+			}],
+		);
+	}
+
 	/// The table moving toward a route that has yet to answer is no news for a stranded track:
 	/// it waits for that answer, or asks its own route again once that route wins back.
 	#[test]
@@ -1990,6 +2290,7 @@ mod tests {
 			let cheaper = Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			};
 			assert_actions(front.step(cheaper.clone()), &[Action::Request { route: 2 }]);
 			assert_actions(front.step(cheaper), &[]);
@@ -2021,6 +2322,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Query {
 				track: name("video"),
@@ -2039,6 +2341,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			});
 			front.step(Event::Resolved {
 				route: 2,
@@ -2063,6 +2366,7 @@ mod tests {
 		let moved = Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		};
 		assert_actions(front.step(moved), &query);
 		assert_actions(
@@ -2114,6 +2418,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -2123,7 +2428,7 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		};
 		assert_actions(front.step(refused), &[]);
@@ -2137,7 +2442,7 @@ mod tests {
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				retry: None,
 			}],
 		);
@@ -2151,6 +2456,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -2177,6 +2483,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Query {
 				track: name("video"),
@@ -2233,6 +2540,7 @@ mod tests {
 				front.step(Event::Selected {
 					best: Some(remote(2)),
 					serving_closing: false,
+					superseded: false,
 				}),
 				&[Action::Request { route: 2 }],
 			);
@@ -2253,7 +2561,7 @@ mod tests {
 			assert!(
 				actions
 					.iter()
-					.any(|action| matches!(action, Action::Query { track, source: 200 } if track.as_ref() == "video")),
+					.any(|action| matches!(action, Action::Query { track, source: 200 } if *track.name == *"video")),
 				"{err}: {actions:?}"
 			);
 			assert!(
@@ -2284,6 +2592,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(3)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 3 }],
 		);
@@ -2330,6 +2639,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::TrackEnded {
 			track: name("video"),
@@ -2342,6 +2652,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Query {
 				track: name("video"),
@@ -2358,6 +2669,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::TrackEnded {
@@ -2373,7 +2685,7 @@ mod tests {
 			front.step(Event::Resolved {
 				route: 2,
 				result: Err(Refusal {
-					err: Error::NotFound,
+					err: Error::Stream(crate::StreamError::NotFound),
 					standing: false,
 				}),
 			}),
@@ -2383,6 +2695,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Query {
 				track: name("video"),
@@ -2447,6 +2760,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			});
 			front.step(Event::Resolved {
 				route: 2,
@@ -2565,7 +2879,12 @@ mod tests {
 			&[Action::Forget { track: name("video") }],
 		);
 		assert_actions(front.step(Event::Forgotten { track: name("video") }), &[Action::Retire]);
-		assert_actions(front.step(Event::Retired), &[Action::End { err: Error::Cancel }]);
+		assert_actions(
+			front.step(Event::Retired),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Cancel),
+			}],
+		);
 		assert!(front.ended());
 	}
 
@@ -2608,6 +2927,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }, Action::Retire],
 		);
@@ -2617,6 +2937,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(1)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(front.step(Event::Unheld), &[Action::Retire]);
 	}
@@ -2636,7 +2957,12 @@ mod tests {
 		assert_actions(front.step(Event::Held), &[]);
 		assert!(!front.ended());
 		assert_actions(front.step(Event::Unheld), &[Action::Retire]);
-		assert_actions(front.step(Event::Retired), &[Action::End { err: Error::Cancel }]);
+		assert_actions(
+			front.step(Event::Retired),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Cancel),
+			}],
+		);
 	}
 
 	/// A finished track stays for readers still draining it and for the linger
@@ -2675,6 +3001,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::Resolved {
@@ -2736,7 +3063,11 @@ mod tests {
 	/// nothing is rerouted again. A parked one keeps its linger either way.
 	#[test]
 	fn a_finished_track_splices_only_a_matching_copy_from_the_serving_source() {
-		for refusal in [None, Some(Ok(track::Info::default())), Some(Err(Error::NotFound))] {
+		for refusal in [
+			None,
+			Some(Ok(track::Info::default())),
+			Some(Err(Error::Stream(crate::StreamError::NotFound))),
+		] {
 			let mut front = serving(remote(1), 100);
 			front.step(Event::TrackEnded {
 				track: name("video"),
@@ -2753,6 +3084,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			});
 			front.step(Event::Resolved {
 				route: 2,
@@ -2769,12 +3101,16 @@ mod tests {
 			// From a source the front no longer serves from, a closing one's refusal, or a
 			// lost route's.
 			assert_actions(front.step(answer(100, false, Ok(info()))), &[]);
-			assert_actions(front.step(answer(200, true, Err(Error::NotFound))), &[]);
+			assert_actions(
+				front.step(answer(200, true, Err(Error::Stream(crate::StreamError::NotFound)))),
+				&[],
+			);
 			assert_actions(front.step(answer(200, false, Err(Error::Unroutable))), &[]);
 			// The lost route is asked again once the table moves, and only then.
 			let moved = || Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			};
 			assert_actions(
 				front.step(moved()),
@@ -2795,6 +3131,7 @@ mod tests {
 					front.step(Event::Selected {
 						best: Some(remote(1)),
 						serving_closing: false,
+						superseded: false,
 					});
 					assert_actions(
 						front.step(Event::Resolved {
@@ -2835,6 +3172,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(local(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -2948,7 +3286,7 @@ mod tests {
 			&[Action::Forget { track: name("audio") }],
 		);
 		assert_actions(front.step(Event::Forgotten { track: name("audio") }), &[]);
-		assert!(front.tracks.contains_key("video"));
+		assert!(front.tracks.contains_key(&name("video")));
 	}
 
 	/// A track whose reader left before the front saw it is never spliced, and is
@@ -2980,6 +3318,7 @@ mod tests {
 				front.step(Event::Selected {
 					best: Some(remote(2)),
 					serving_closing: closing,
+					superseded: false,
 				}),
 				&[Action::Request { route: 2 }],
 			);
@@ -3004,6 +3343,7 @@ mod tests {
 			front.step(Event::Selected {
 				best: Some(remote(2)),
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::Request { route: 2 }],
 		);
@@ -3061,15 +3401,18 @@ mod tests {
 			Event::Selected {
 				best: Some(remote(1)),
 				serving_closing: false,
+				superseded: false,
 			},
 			// A claim, which its source closing leaves excluded but waited on.
 			Event::Selected {
 				best: Some(claim(2)),
 				serving_closing: false,
+				superseded: false,
 			},
 			Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			},
 			Event::Resolved {
 				route: 1,
@@ -3082,7 +3425,7 @@ mod tests {
 			Event::Resolved {
 				route: 2,
 				result: Err(Refusal {
-					err: Error::NotFound,
+					err: Error::Stream(crate::StreamError::NotFound),
 					standing: true,
 				}),
 			},
@@ -3108,7 +3451,7 @@ mod tests {
 				track: name("v"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			},
 			Event::TrackEnded {
@@ -3218,6 +3561,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -3227,12 +3571,13 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		front.step(Event::Selected {
 			best: Some(remote(3)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::Resolved {
@@ -3261,6 +3606,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -3270,7 +3616,7 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		let t0 = Instant::now();
@@ -3289,6 +3635,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(3)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 3,
@@ -3299,7 +3646,7 @@ mod tests {
 			track: name("video"),
 			source: 300,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		assert_ne!(
@@ -3317,6 +3664,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -3345,6 +3693,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		front.step(Event::Resolved {
 			route: 2,
@@ -3356,11 +3705,13 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(1)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::Selected {
 				best: None,
 				serving_closing: false,
+				superseded: false,
 			}),
 			&[Action::End { err: Error::Unroutable }],
 		);
@@ -3376,6 +3727,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::TrackEnded {
@@ -3399,6 +3751,7 @@ mod tests {
 		front.step(Event::Selected {
 			best: Some(remote(2)),
 			serving_closing: false,
+			superseded: false,
 		});
 		assert_actions(
 			front.step(Event::Resolved {

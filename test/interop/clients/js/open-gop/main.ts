@@ -90,20 +90,38 @@ window.runRecovery = async (packets) => {
 		const demand = track.demand();
 		while (!demand.refresh.peek() && !failed) await Promise.race([demand.refresh.changed(), inputDone]);
 		// Every group is written before the decoder reads past the first, so none may go stale.
+		// A group starts at its first frame, and each is appended. One following the previous recorded
+		// group skips the keys between; any other drops them not found first, as the recorded gap lost
+		// them without saying they were never produced.
 		let group: Moq.Group.Producer | undefined;
+		let recorded: number | undefined;
+		// Held only to drop the recorded gaps, which no fill can bring back.
+		const requests = track.requests();
+		// A group's transport times never decrease, so a leading picture rides at the newest so far
+		// while its payload keeps its own presentation time, as `Container.Legacy.Producer` does.
+		let newest = 0;
 		for (const packet of packets) {
-			if (group?.start !== BigInt(packet.group)) {
-				group?.finish();
-				group = track.createGroup(BigInt(packet.group));
-			}
+			newest = recorded === packet.group ? Math.max(newest, packet.timestamp) : packet.timestamp;
 			const timestamp = Duration.micros(packet.timestamp);
 			const payload = Uint8Array.from(atob(packet.data), (c) => c.charCodeAt(0));
-			group.writeFrame({
+			const frame = {
 				payload: Container.Legacy.encodeFrame(payload, timestamp),
-				timestamp: Moq.Time.Timestamp.fromMicros(packet.timestamp),
-			});
+				timestamp: Moq.Time.Timestamp.fromMicros(newest),
+			};
+			if (group && recorded === packet.group) {
+				group.writeFrame(frame);
+				continue;
+			}
+			group?.finish();
+			const start = BigInt(packet.timestamp);
+			if (recorded === undefined || packet.group !== recorded + 1)
+				requests.dropGroups((track.largest()?.group ?? -1n) + 1n, start);
+			group = track.appendGroup(frame);
+			if (group.start !== start) throw new Error(`group ${packet.group} starts at ${group.start}, not ${start}`);
+			recorded = packet.group;
 		}
 		group?.finish();
+		requests.close();
 		track.finish();
 		track.close();
 		await inputDone;

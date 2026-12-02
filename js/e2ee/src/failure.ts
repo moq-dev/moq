@@ -5,7 +5,7 @@
  * - `identity`: an integer is outside the profile bounds, a `bytes` field exceeds 65535, an epoch is
  *   not canonical UUIDv7 text, or a physical name does not parse.
  * - `exhausted`: the next AEAD operation would exceed `2^24` uses of that key or `2^36` plaintext bytes.
- * - `reuse`: encrypting at a sequence this generation already allocated, or producing a track it already claimed.
+ * - `reuse`: encrypting at a timestamp or group this generation already allocated, or producing a track it already claimed.
  * - `oversize`: plaintext plus tag exceeds the transport payload limit, or a ciphertext is shorter
  *   than the tag or larger than that limit.
  * - `authentication`: AEAD open failed, including relocation across any identity field, or a

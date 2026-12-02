@@ -46,18 +46,21 @@ for (const scope of [
 			);
 			let notifications = 0;
 			const streams = Array.from({ length: observerCount }, (_, index) =>
-				scope === "full-name" || scope === "overlap-only"
-					? origin.consume().routes(Path.Pattern.parse("**/*.chat"))
-					: (scope === "producer-scopes"
-							? origin.scope(Path.empty(), Path.Prefixes.parse([`room/0/tag-${index}`]))
-							: scope === "rooted-producers"
-								? origin.scope(Path.from("room"), Path.Prefixes.parse([`0/tag-${index}`]))
-								: origin
-						).routes(
-							scope === "distinct-scopes" ? Path.Pattern.parse(`room/**/tag-${index}`) : undefined,
-							// These scopes only lie beneath the touched route, so they measure the covering view.
-							{ covering: scope !== "unscoped" },
-						),
+				scope === "full-name"
+					? origin.consume().routes(touched)
+					: scope === "overlap-only"
+						? // Beneath the touched route without covering, so it lists nothing.
+							origin.consume().routes(Path.from(`room/0/${index}.chat`))
+						: (scope === "producer-scopes"
+								? origin.scope(Path.empty(), Path.Prefixes.parse([`room/0/tag-${index}`]))
+								: scope === "rooted-producers"
+									? origin.scope(Path.from("room"), Path.Prefixes.parse([`0/tag-${index}`]))
+									: origin
+							).routes(
+								scope === "distinct-scopes" ? Path.from(`room/0/tag-${index}`) : undefined,
+								// These scopes only lie beneath the touched route, so they measure the covering view.
+								{ covering: scope !== "unscoped" },
+							),
 			);
 			const readers = streams.map(async (stream) => {
 				for await (const event of stream) {
@@ -439,5 +442,61 @@ for (const routeCount of routeCounts) {
 		);
 		for (const route of routes) route.close();
 		origin.close();
+	}
+}
+
+// One announce and its withdrawal reach every listing, however many routes the origin holds.
+console.log("listing,routes,observers,announce_and_withdraw_us");
+for (const scope of ["unscoped", "producer-scopes", "wide-scopes"] as const) {
+	for (const routeCount of [128, 1_000, 10_000]) {
+		for (const observerCount of observerCounts) {
+			const origin = new Producer();
+			const routes = Array.from({ length: routeCount }, (_, index) => origin.route(Path.from(`room/${index}`)));
+			// Each producer scope reaches the touched subtree and one held route of its own, or 127
+			// of them in a wide scope.
+			const members = scope === "wide-scopes" ? 127 : 1;
+			const listings = Array.from({ length: observerCount }, (_, index) =>
+				(scope === "unscoped"
+					? origin
+					: origin.scope(
+							Path.empty(),
+							Path.Prefixes.parse([
+								"new",
+								...Array.from(
+									{ length: members },
+									(_, k) => `room/${(index * members + k) % routeCount}`,
+								),
+							]),
+						)
+				).announced(),
+			);
+			// Past each listing's initial set.
+			const initial = scope === "unscoped" ? routeCount : members;
+			for (const listing of listings) {
+				for (let index = 0; index < initial; index++) await listing.next();
+			}
+			const announces = routeCount >= 10_000 ? 32 : 256;
+			const start = performance.now();
+			for (let index = 0; index < announces; index++) {
+				const path = Path.from(`new/${index}`);
+				const route = origin.route(path);
+				for (const listing of listings) {
+					const event = await listing.next();
+					if (event?.kind !== "present" || event.prefix !== path)
+						throw new Error("listing missed an announce");
+				}
+				route.close();
+				for (const listing of listings) {
+					if ((await listing.next())?.kind !== "absent") throw new Error("listing missed a withdrawal");
+					checksum++;
+				}
+			}
+			console.log(
+				`${scope},${routeCount},${observerCount},${(((performance.now() - start) * 1000) / announces).toFixed(1)}`,
+			);
+			for (const listing of listings) listing.close();
+			for (const route of routes) route.close();
+			origin.close();
+		}
 	}
 }

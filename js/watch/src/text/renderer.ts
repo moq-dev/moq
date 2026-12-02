@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import { Error as NetError } from "@moq/net";
+import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
 import { subscribeMedia } from "../media";
@@ -267,7 +267,7 @@ export class Renderer {
 		const [_enabled, container, track, config, broadcast] = values;
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
-		const active = broadcast.relativeBroadcast(effect, config.broadcast, config.identity);
+		const active = broadcast.relativeBroadcast(effect, config.broadcast);
 		if (!active) return;
 
 		// A new track gets its own chance to complain about its clock.
@@ -319,7 +319,7 @@ export class Renderer {
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
-				track: Catalog.track(track, config),
+				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
 				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
 			});

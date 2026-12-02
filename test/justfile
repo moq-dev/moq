@@ -25,8 +25,8 @@ harness_browser_tests := '''
     ./open-gop.browser.ts
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
-    ./signals-dom.browser.ts
     ./source-selection.browser.ts
+    ./ui-dom.browser.ts
     ./tone.test.ts
     ./src/contract.test.ts
     ./src/resume.test.ts
@@ -47,6 +47,7 @@ default:
 harness:
     ./lib/harness.test.sh
     python3 lib/pulse.test.py
+    python3 lib/growth.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
     python3 ../rs/moq-gst/smoke.test.py
@@ -102,7 +103,7 @@ wire-compat *args:
 ietf-conformance *args:
     ./ietf-conformance/run.sh "$@"
 
-# moq-quic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
+# kuic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
 # Narrow it with e.g. `--peers quic-go --cases handshake --roles server`.
 [positional-arguments]
 quic-interop *args:
@@ -268,6 +269,14 @@ ts-controls:
 drain *args:
     ./drain/run.sh {{ args }}
 
+# One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
+# --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
+# warm-up. See steady/README.md.
+
+# Memory growth on one steady broadcast.
+steady *args:
+    ./steady/run.sh {{ args }}
+
 # A browser tab reads 300 live tracks of mixed priority through a Rust relay over WebTransport,
 # past its ~100-stream cap: the top priority gets every group and nothing hangs. Runs lite-07 and
 # lite-06 in Chromium and Firefox; `--version` and `--engine` pick one. See stream-credit/README.md.
@@ -332,6 +341,10 @@ route-proof:
 # Check random lite-07 meshes against the route rules from a fresh replayable seed.
 route-sweep:
     bash ../sh/local.sh bash route-sweep.sh
+
+# Print the route benchmarks' tables: the multicast bake-off, warmth, and node layers.
+route-bench:
+    bash ../sh/local.sh bash route-bench.sh
 
 # Race a lite-07 relay's session tasks in seeded orders from a fresh replayable seed.
 route-race:

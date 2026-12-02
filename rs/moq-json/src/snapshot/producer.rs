@@ -1,5 +1,6 @@
 //! Publishing a JSON value over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -335,8 +336,8 @@ struct Inner<T> {
 	/// Watches for a joiner wanting a group past the largest written.
 	refresh: Refresh,
 
-	/// The newest timestamp written, which a refresh restates the value at. An update may carry an
-	/// older timestamp than its group's first frame, and a new group may not start before that one.
+	/// The newest timestamp written, which a refresh restates the value at. A group's timestamps
+	/// never decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
 
@@ -523,10 +524,11 @@ impl Track {
 	/// Write a snapshot as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], refused
-	/// before the previous group closes.
+	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], and a
+	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
+	/// group closes, leaving no group behind.
 	fn write_snapshot(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let mut group = self.inner.append_group(timestamp)?;
+		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -535,15 +537,7 @@ impl Track {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = previous.finish()
 		{
-			let _ = group.abort(err.clone());
-			return Err(err.into());
-		}
-
-		if let Err(err) = group.write_frame(timestamp, payload) {
-			// `append_group` already published this group, and a rejected frame (too large) doesn't
-			// close the track. Dropping the handle does NOT close the group, so leaving it would strand
-			// any subscriber that advanced into it with nothing to read and no end.
-			let _ = group.finish();
+			group.abort();
 			return Err(err.into());
 		}
 
@@ -563,7 +557,7 @@ impl Track {
 			.group
 			.as_mut()
 			.expect("the encoder only emits a delta after a snapshot opened a group");
-		group.write_frame(crate::frame_time(group, timestamp), payload)?;
+		group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload))?;
 		Ok(())
 	}
 
@@ -597,8 +591,10 @@ mod tests {
 			.create_track("test", moq_net::track::Info::default())
 			.unwrap();
 		// Oldest first, as published.
-		let mut groups =
-			track.subscribe(moq_net::track::Subscription::default().with_order(moq_net::track::Order::Ascending));
+		let mut groups = track.subscribe(
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::default().with_order(moq_net::track::Order::Ascending)]),
+		);
 		let mut producer = Producer::<Value>::new(track, Config::default().with_deltas(true));
 		producer
 			.update(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
@@ -610,7 +606,9 @@ mod tests {
 			.produce()
 			.create_track("other", moq_net::track::Info::default())
 			.unwrap();
-		let aborted = other.append_group(moq_net::Timestamp::unscaled(1)).unwrap();
+		let aborted = other
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
+			.unwrap();
 		other.abort(moq_net::Error::GroupTooLarge).unwrap();
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();
@@ -632,15 +630,10 @@ mod tests {
 				}
 			};
 			read += 1;
-			// The first group finished; the one the failed write published carries the abort.
-			match read {
-				1 => assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}"),
-				_ => assert!(
-					matches!(ended, Poll::Ready(Err(moq_net::Error::GroupTooLarge))),
-					"{ended:?}"
-				),
-			}
+			assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}");
 		}
-		assert_eq!(read, 2);
+		// The first group finished; the one the failed write published was given up before the
+		// reader took it, so it is never handed out.
+		assert_eq!(read, 1);
 	}
 }

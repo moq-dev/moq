@@ -35,6 +35,7 @@ checks that what the fault owned was released.
 | `bursts_cross_a_flapping_peer` | The same bursts, with the peer link cut as the second burst is written and restored once the edge withdraws the route | how long the link was down before the withdrawal, and the reads and FETCHes the flap failed | the route comes back and every group still arrives within 10s of being written, or of the route's return when it arrives after it; only a failure the flap caused is retried, on the restored route, so a hang on the dead one past the relays' idle timeout or a withdrawal with the link up still fails |
 | `bursts_cross_a_transport_peer` | The same bursts, with the relays peering over `moq-transport-22`, so the edge recovers gaps with IETF FETCHes | as `bursts_cross_a_cluster` | as `bursts_cross_a_cluster`: a group the origin still holds is served, never refused |
 | `lite_subscriber_max_age_skips_bufferbloat` | moq-lite-06 media at 5.12Mb/s crosses a 64kb/s link behind a finite 500ms queue, with no random loss | the propagated 100ms budget and forced queue overflow | superseded groups are skipped and the newest catalog snapshot survives its budget |
+| `a_stale_peer_link_drains_its_routes_until_heard` | The peer link between an edge and the origin, probed every 500ms by the edge's `[limits.peer.quic] ping_interval`, is cut inside the 10s idle timeout, then restored | how long after the cut the route drained, and after the restore it recovered | a lite-07 subscriber of the edge sees the route drain within half the idle timeout, never end, and stop draining once the link returns |
 | `no_publisher_never_delivers` | none: the negative control | - | with nothing publishing, nothing is announced and no broadcast resolves |
 
 A moq publisher is never blocked by a slow reader: `write_frame` is synchronous
@@ -74,7 +75,7 @@ connection and those keep serving a relay whose accept loop is gone.
 
 A dropped runtime sends no `CONNECTION_CLOSE`, exactly like a killed process, so
 the clients discover the loss through the QUIC idle timeout. The drills set that
-to two seconds (and the keep-alive well inside it), which is what keeps a crash
+to two seconds (and the PING interval well inside it), which is what keeps a crash
 bounded rather than fast.
 
 The replacement relay binds a fresh ephemeral port, never the dead one's: in
@@ -155,7 +156,7 @@ instead use a fixed delay and finite rate-limit queue, with no random loss,
 jitter, or reordering: the forced overflow drops datagrams. Their overflow,
 credit, and per-group completion assertions establish that congestion acted
 without requiring a random impairment to be drawn. The [QUIC flow-control
-tests](../../rs/moq-quic/src/tests/mod.rs) separately drop the first
+tests](../../rs/kuic/src/tests/mod.rs) separately drop the first
 `MAX_STREAMS`, `MAX_STREAM_DATA`, and `MAX_DATA` grants, prove the sender stays
 blocked, and require retransmitted grants to restore progress.
 
@@ -202,13 +203,14 @@ mutation uses `impaired`, where that fault is armed.
 | `reconnect-stops-after-session-loss` | redialing after an established session is lost | `relay_killed_mid_group_aborts_then_resumes::loopback` |
 | `relay-withdraws-lost-publisher` | withdrawing a publisher's announcements when its session is lost | `interrupted_publisher_republishes_new_content::loopback` |
 | `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
-| `fetch-never-sent` | sending a FETCH for an uncached group, at the subscriber and at the edge relay | `bursts_cross_a_cluster::loopback` |
+| `fills-never-asked` | asking upstream for a group a fill owes, which on lite-07 joins the subscription's ranges | `bursts_cross_a_cluster::loopback` |
 | `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::loopback` |
+| `stale-session-never-demoted` | ranking a stale session's routes as draining | `a_stale_peer_link_drains_its_routes_until_heard` |
 
-The `quic-` mutations break one of QUIC's rules in moq-quic while data still
-arrives, and require moq-quic's rule checker (`moq_quic::sim::Rules` and the
+The `quic-` mutations break one of QUIC's rules in kuic while data still
+arrives, and require kuic's rule checker (`kuic::sim::Rules` and the
 congestion window check in its test `Pair`) to fail the test that shows it.
-Their `# package:` and `# target:` headers point the script at moq-quic's unit
+Their `# package:` and `# target:` headers point the script at kuic's unit
 tests instead of the relay drills.
 
 | Mutation | Breaks | Test that must fail |

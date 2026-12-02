@@ -122,7 +122,7 @@ struct SessionController {
 	shutdown: watch::Sender<bool>,
 	join: tokio::task::JoinHandle<()>,
 	/// The reconnecting connection, held so [`stop`](Self::stop) can end it and wait for it to close.
-	connection: moq_tokio::Connection,
+	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before `gst-launch` exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -143,7 +143,7 @@ impl SessionController {
 	/// Run `session` as this element's session task, reporting its error on the bus.
 	fn spawn<F, Fut>(
 		client: moq_tokio::Client,
-		connection: moq_tokio::Connection,
+		connection: moq_tokio::Connecting,
 		element: glib::WeakRef<super::MoqSrc>,
 		session: F,
 	) -> Self
@@ -157,7 +157,7 @@ impl SessionController {
 		let join = RUNTIME.spawn(STREAMING.scope(element.clone(), async move {
 			let result = task.await;
 			// A session that ends on its own releases the transport now rather than at stop.
-			task_connection.abort(moq_net::Error::Cancel);
+			task_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			// Stopping cuts the session short, which is not a failure.
 			if let Err(err) = result
 				&& !*shutdown_rx.borrow()
@@ -214,8 +214,9 @@ impl SessionController {
 			if !own && let Err(err) = join.await {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
-			connection.abort(moq_net::Error::Cancel);
-			let _ = connection.closed().await;
+			let monitor = connection.monitor();
+			connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
 	}
@@ -229,7 +230,7 @@ fn connect_config(settings: &ResolvedSettings) -> moq_tokio::connect::Config {
 /// Start the reconnecting dial and the origin its announcements land in.
 fn connect(
 	settings: &ResolvedSettings,
-) -> Result<(moq_tokio::Client, moq_tokio::Connection, moq_net::origin::Consumer)> {
+) -> Result<(moq_tokio::Client, moq_tokio::Connecting, moq_net::origin::Consumer)> {
 	let config = connect_config(settings);
 
 	// The origin and the connection loop are both spawned tasks.
@@ -420,7 +421,6 @@ struct Shape {
 	container: hang::catalog::Container,
 	track: String,
 	broadcast: Option<moq_net::path::Relative>,
-	identity: Option<moq_net::Identity>,
 	warmup: Duration,
 }
 
@@ -430,7 +430,6 @@ impl PartialEq for Shape {
 			&& self.container == other.container
 			&& self.track == other.track
 			&& self.broadcast == other.broadcast
-			&& self.identity == other.identity
 	}
 }
 
@@ -842,16 +841,16 @@ impl Session {
 	/// fires.
 	async fn run(
 		&self,
-		connection: &moq_tokio::Connection,
+		connecting: &moq_tokio::Connecting,
 		origin: &moq_net::origin::Consumer,
 		path: &str,
 	) -> Result<()> {
 		// Stop closes the connection only after the session ends, so the dial races shutdown here.
 		let mut shutdown = self.shutdown.clone();
-		tokio::select! {
-			established = kio::wait(|waiter| connection.poll_established(waiter)) => established?,
+		let connection = tokio::select! {
+			established = kio::wait(|waiter| connecting.poll_established(waiter)) => established?,
 			_ = shutdown.changed() => return Ok(()),
-		}
+		};
 
 		// A temporary disconnect keeps the origin alive; only a terminal failure closes the loop.
 		let lost = async {
@@ -989,7 +988,7 @@ impl Session {
 				// The guard stops us polling a closed catalog track (which would spin the loop
 				// returning None) while the followers drain.
 				next = catalog_consumer.next(), if !catalog_closed => match next {
-					Ok(Some(catalog)) => reconcile(&catalog, &source, &playback, &mut followers, &mut tasks, &emptied, cancel),
+					Ok(Some(catalog)) => reconcile(&catalog.value, &source, &playback, &mut followers, &mut tasks, &emptied, cancel),
 					// Catalog track closed. Don't stop the followers: let each reader reach its natural
 					// end, and just stop reconciling while they drain.
 					//
@@ -1083,7 +1082,6 @@ fn reconcile(
 				container: container.clone(),
 				track: reference.track(name).to_string(),
 				broadcast: reference.broadcast().cloned(),
-				identity: reference.identity().cloned(),
 				warmup: warmup.unwrap_or_default(),
 			};
 			desired.insert((kind, name.clone()), shape);
@@ -1169,10 +1167,9 @@ fn reconcile(
 	});
 	for (path, plan) in plans {
 		// Follow without waiting: an unavailable sibling must not park the catalog loop and hold
-		// up every other rendition. The follower resolves its identities under the run. Every
-		// identity is followed, and each rendition checks the identity it names.
+		// up every other rendition. The follower resolves its identities under the run.
 		let shape = plan.renditions.values().next().expect("a plan names a rendition");
-		let identities = match source.follow(shape.broadcast.as_ref(), None) {
+		let identities = match source.follow(shape.broadcast.as_ref()) {
 			Ok(identities) => identities,
 			Err(err) => {
 				gst::warning!(CAT, "ignoring the renditions of {path}: {err:?}");
@@ -1187,7 +1184,6 @@ fn reconcile(
 			renditions: HashMap::new(),
 			readers: tokio::task::JoinSet::new(),
 			current: None,
-			resumable: HashMap::new(),
 			finished: Finished::default(),
 			started: 0,
 			starts: 0,
@@ -1257,11 +1253,8 @@ struct Follower {
 	path: moq_net::Path,
 	renditions: HashMap<Rendition, Entry>,
 	readers: tokio::task::JoinSet<(Rendition, u64, Exit)>,
-	/// The identity last started.
+	/// The identity last started, which a return resumes.
 	current: Option<Current>,
-	/// The number and timeline of each identity a return would resume: the current one and each
-	/// a rendition pins, by identity.
-	resumable: HashMap<moq_net::Identity, (u64, Arc<Timeline>)>,
 	/// Shared with the readers.
 	finished: Finished,
 	/// How many identities started, numbering each.
@@ -1279,7 +1272,7 @@ struct Follower {
 struct Current {
 	/// Released at its end, so an offline sibling holds none of its state.
 	identity: Option<moq_net::broadcast::Consumer>,
-	/// Its route's identity, which [`Follower::resumable`] keeps it by.
+	/// Its route's identity, which a return is recognized by.
 	id: Option<moq_net::Identity>,
 	/// Shared by every rendition reading the identity, so their first frames fix one mapping for
 	/// all of them.
@@ -1509,8 +1502,13 @@ impl Follower {
 
 		// An identity served again keeps its timeline and the tracks it finished.
 		let id = identity.info().identity.clone();
-		let (serial, timeline) = match id.as_ref().and_then(|id| self.resumable.get(id)) {
-			Some((serial, timeline)) => (*serial, timeline.clone()),
+		let resumed = self
+			.current
+			.as_ref()
+			.filter(|current| id.is_some() && current.id == id)
+			.map(|current| (current.serial, current.timeline.clone()));
+		let (serial, timeline) = match resumed {
+			Some(resumed) => resumed,
 			None => {
 				self.started += 1;
 				// The first identity is the one the run started alongside. A later one's
@@ -1522,9 +1520,6 @@ impl Follower {
 				(self.started, timeline)
 			}
 		};
-		if let Some(id) = &id {
-			self.resumable.insert(id.clone(), (serial, timeline.clone()));
-		}
 		self.starts += 1;
 		self.current = Some(Current {
 			identity: Some(identity),
@@ -1538,25 +1533,13 @@ impl Follower {
 		self.play();
 	}
 
-	/// Drop the state no return can resume: an identity neither current nor pinned by a rendition,
-	/// and the records of a retired pad.
+	/// Drop the state no return can resume: the records of an identity other than the current
+	/// one, and of a retired pad.
 	fn forget(&mut self) {
-		let pinned: HashSet<&moq_net::Identity> = self
-			.renditions
-			.values()
-			.filter_map(|entry| entry.shape.identity.as_ref())
-			.chain(self.current.as_ref().and_then(|current| current.id.as_ref()))
-			.collect();
-		self.resumable.retain(|identity, _| pinned.contains(identity));
-		let serials: HashSet<u64> = self
-			.resumable
-			.values()
-			.map(|(serial, _)| *serial)
-			.chain(self.current.as_ref().map(|current| current.serial))
-			.collect();
+		let current = self.current.as_ref().map(|current| current.serial);
 		let pads = &self.playback.session.pads;
 		self.finished
-			.retain(|rendition, serial| pads.is_listed(rendition) && serials.contains(&serial));
+			.retain(|rendition, serial| pads.is_listed(rendition) && Some(serial) == current);
 	}
 
 	/// The identity ended: release it and idle until the next one.
@@ -1590,10 +1573,7 @@ impl Follower {
 			return;
 		};
 		for (rendition, entry) in &mut self.renditions {
-			if matches!(entry.reading, Reading::Idle)
-				&& only(rendition)
-				&& serves(identity, entry.shape.identity.as_ref())
-			{
+			if matches!(entry.reading, Reading::Idle) && only(rendition) {
 				self.next_id += 1;
 				let (cancel, cancelled) = watch::channel(false);
 				let live = Arc::new(AtomicBool::new(false));
@@ -1641,16 +1621,6 @@ impl Follower {
 			// plan coalesced.
 			self.play();
 		}
-	}
-}
-
-/// Whether `identity` may serve a rendition naming `id`. A broadcast not
-/// resolved through an origin has none to compare, and a minted one proves nothing, so only a
-/// known mismatch refuses it.
-fn serves(identity: &moq_net::broadcast::Consumer, id: Option<&moq_net::Identity>) -> bool {
-	match (id, &identity.info().identity) {
-		(Some(expected), Some(actual)) if !actual.is_minted() => expected == actual,
-		_ => true,
 	}
 }
 
@@ -1735,7 +1705,7 @@ impl Reader {
 				}
 			}
 		};
-		let container = match moq_mux::catalog::hang::Container::new(
+		let container = match moq_mux::catalog::hang::Wire::new(
 			&shape.container,
 			match kind {
 				TrackKind::Video => moq_mux::container::Kind::Video,
@@ -1771,7 +1741,7 @@ impl Reader {
 struct Play {
 	element: glib::WeakRef<super::MoqSrc>,
 	shape: Shape,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	identity: moq_net::broadcast::Consumer,
 	attached: Attached,
 	timeline: Arc<Timeline>,
@@ -1825,8 +1795,7 @@ impl Play {
 				return;
 			};
 			match read {
-				Ok(Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. })) => {}
-				Ok(Some(moq_mux::container::Read::Frame { frame, group })) => {
+				Ok(Some(moq_mux::container::Read::Frame { frame, group, .. })) => {
 					// A frame yields to a cancel, so a backlog never keeps a stopped reader playing.
 					if cancel.has_changed().unwrap_or(true) {
 						return;
@@ -1900,6 +1869,8 @@ impl Play {
 						Err(_) => return,
 					}
 				}
+				// Gaps, ends, and read kinds added later carry no buffer.
+				Ok(Some(_)) => {}
 				// Recorded before the actor takes the next play, so a reshape on this identity
 				// does not replay it, even when the identity closed before the end was read: the
 				// same identity announced again would hand a new subscription its last group.
@@ -1925,7 +1896,7 @@ impl Play {
 /// Whether `track` holds nothing but its end, polled until one parks without waking itself. Past
 /// one stop marker, any item still unread, or a failure, is not the end, so a publisher's input
 /// never keeps this going.
-fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>) -> bool {
+fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>) -> bool {
 	/// Records a wake of the poll that called it.
 	struct Woken(AtomicBool);
 
@@ -2553,6 +2524,7 @@ mod tests {
 		gst::init().unwrap();
 		let frame = moq_mux::container::Frame {
 			timestamp: Timestamp::from_scale(1 << 60, 1).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::new(),
 			keyframe: true,
 			duration: None,
@@ -2627,8 +2599,8 @@ mod session_tests {
 		for err in [
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::WrongSize,
-			moq_net::Error::NotFound,
-			moq_net::Error::Unauthorized,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
@@ -2638,7 +2610,7 @@ mod session_tests {
 		}
 		for err in [
 			moq_net::Error::Closed,
-			moq_net::Error::Cancel,
+			moq_net::Error::Stream(moq_net::StreamError::Cancel),
 			moq_net::Error::Unroutable,
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
@@ -2799,7 +2771,7 @@ mod session_tests {
 									.unwrap();
 								moq_mux::container::Producer::new(
 									track,
-									moq_mux::catalog::hang::Container::new(container, kind).unwrap(),
+									moq_mux::catalog::hang::Wire::new(container, kind).unwrap(),
 								)
 							})
 							.collect();
@@ -2826,6 +2798,7 @@ mod session_tests {
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
 								.write(moq_mux::container::Frame {
+									decode: None,
 									timestamp: moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
 										.unwrap(),
 									payload: bytes::Bytes::from_static(&[0xf8]),
@@ -3127,7 +3100,6 @@ mod session_tests {
 			container: Container::Legacy,
 			track: "audio".into(),
 			broadcast: None,
-			identity: None,
 			warmup,
 		};
 		assert!(shape(Duration::from_millis(300)) == shape(Duration::from_millis(600)));
@@ -3371,12 +3343,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3516,12 +3489,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0 || i == HEAD,
 					duration: None,
@@ -3659,12 +3633,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		for i in 0..FRAMES {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3717,9 +3692,10 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-		let container = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let keyframe = moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from(vec![0; 64]),
 			keyframe: true,
 			duration: None,
@@ -3773,7 +3749,7 @@ mod session_tests {
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
 		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Cancel);
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -3883,35 +3859,31 @@ mod session_tests {
 		assert!(super::connect(&unreachable()).is_ok());
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&kio::Waiter::noop()).is_ready()
+	fn is_closed(monitor: &moq_tokio::connection::Monitor) -> bool {
+		matches!(monitor.state().phase, moq_tokio::connection::Phase::Closed { .. })
 	}
 
-	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::Connection) {
+	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::connection::Monitor) {
 		let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
-		let connection = session.connection.clone();
-		(session, connection)
+		let monitor = session.connection.monitor();
+		(session, monitor)
 	}
 
 	/// A session following `room` on `origin` in place of a relay's, beside a dial for stop to end.
 	fn serve(
 		element: &super::super::MoqSrc,
 		origin: &moq_net::origin::Producer,
-	) -> (SessionController, moq_tokio::Connection) {
+	) -> (SessionController, moq_tokio::connection::Monitor) {
 		let (client, connection, _) = super::connect(&unreachable()).unwrap();
+		let monitor = connection.monitor();
 		let weak = element.downgrade();
 		let origin = origin.consume();
-		let session = SessionController::spawn(
-			client,
-			connection.clone(),
-			element.downgrade(),
-			move |shutdown| async move {
-				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_path(&origin, "room", std::future::pending())
-					.await
-			},
-		);
-		(session, connection)
+		let session = SessionController::spawn(client, connection, element.downgrade(), move |shutdown| async move {
+			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
+				.follow_path(&origin, "room", std::future::pending())
+				.await
+		});
+		(session, monitor)
 	}
 
 	/// An origin on the element's runtime, standing in for a relay's.
@@ -3926,9 +3898,9 @@ mod session_tests {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		/// Taken by [`Self::finish_video`] or an abort.
-		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Container>>,
+		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire>>,
 		/// The video track once [`Self::finish_video`] finished it.
-		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container>>,
+		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 		/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
 		clock: gst::Clock,
 		/// The `clock` time of timestamp zero.
@@ -3979,7 +3951,7 @@ mod session_tests {
 			}
 			let video = moq_mux::container::Producer::new(
 				video,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			);
 			Self {
 				route: None,
@@ -4019,6 +3991,7 @@ mod session_tests {
 			let elapsed = (self.clock.time() - self.start).useconds();
 			moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(elapsed).unwrap(),
+				decode: None,
 				payload: bytes::Bytes::from(vec![tag; 64]),
 				keyframe: true,
 				duration: None,
@@ -4056,7 +4029,7 @@ mod session_tests {
 			.as_ref()
 			.unwrap()
 			.connection
-			.clone();
+			.monitor();
 		element.set_state(gst::State::Ready).expect("stop the source");
 		assert!(is_closed(&connection));
 	}
@@ -4156,7 +4129,6 @@ mod session_tests {
 				container: Container::Legacy,
 				track: "video".into(),
 				broadcast: None,
-				identity: None,
 				warmup: Duration::ZERO,
 			},
 			identity,
@@ -4207,7 +4179,6 @@ mod session_tests {
 				container: Container::Legacy,
 				track: "video".into(),
 				broadcast: None,
-				identity: None,
 				warmup: Duration::ZERO,
 			},
 			identity,
@@ -4427,19 +4398,10 @@ mod session_tests {
 			.expect("the announcement never arrived");
 	}
 
-	/// Block until someone reads the publisher's video, or until nobody does once `wanted` is false.
-	fn await_demand(publisher: &Publisher, wanted: bool) {
-		let mut demand = publisher.video.as_ref().unwrap().demand();
-		let changed = async { while demand.wanted_changed().await.expect("the track closed") != wanted {} };
-		super::RUNTIME
-			.block_on(async { kio::clock::timeout(Duration::from_secs(10), changed).await })
-			.expect("the demand never changed");
-	}
-
 	/// The announcements of the routes covering `path` on `origin`.
 	fn watch(origin: &moq_net::origin::Producer, path: &str) -> moq_net::origin::Routes {
-		let path = moq_net::Pattern::literal(path).unwrap();
-		origin.consume().filter(&path).unwrap().routes()
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		origin.consume().scope("", &prefix).unwrap().routes()
 	}
 
 	/// Follow `room` on `origin` past its start.
@@ -4547,17 +4509,16 @@ mod session_tests {
 		});
 		let mut new = Publisher::new(&origin, Default::default(), video_rendition());
 		recorder.written(&mut new, 2);
-		pending.reject(moq_net::Error::Unauthorized);
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		recorder.written(&mut new, 3);
 		stop(session);
 		recorder.assert_one_pad_held();
 	}
 
-	/// A `room` whose video rendition references the `cam` sibling, naming `identity` when given.
-	fn referencing(origin: &moq_net::origin::Producer, identity: Option<moq_net::Identity>) -> Publisher {
+	/// A `room` whose video rendition references the `cam` sibling.
+	fn referencing(origin: &moq_net::origin::Producer) -> Publisher {
 		let mut config = video_rendition();
 		config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
-		config.identity = identity;
 		Publisher::new(origin, Default::default(), config)
 	}
 
@@ -4569,7 +4530,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let _room = referencing(&origin, None);
+		let _room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		let mut first = Publisher::sibling(&origin, Default::default());
@@ -4614,7 +4575,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		// A replacement starts a timeline of its own, which its first frame on `first` fixes.
@@ -4680,7 +4641,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let _room = referencing(&origin, None);
+		let _room = referencing(&origin);
 		let session = follow(&element, &origin);
 		let mut follow = watch(&origin, "cam");
 
@@ -4741,7 +4702,7 @@ mod session_tests {
 		let element = element();
 		for cancelled in [false, true] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
-			let legacy = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+			let legacy = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 			let producer = moq_mux::container::Producer::new(
 				broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
 				legacy(),
@@ -4766,7 +4727,6 @@ mod session_tests {
 					container: Container::Legacy,
 					track: "video".into(),
 					broadcast: None,
-					identity: None,
 					warmup: Duration::ZERO,
 				},
 				track,
@@ -4796,7 +4756,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let _room = referencing(&origin, None);
+		let _room = referencing(&origin);
 		// [`follow`], keeping the pads to wait on.
 		let pads = Pads::default();
 		let session = {
@@ -4826,7 +4786,11 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first.video.take().unwrap().abort(moq_net::Error::Cancel);
+		first
+			.video
+			.take()
+			.unwrap()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {
@@ -4845,7 +4809,7 @@ mod session_tests {
 				.broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		));
 		first.route.as_ref().unwrap().announce().unwrap();
 		assert_eq!(
@@ -4865,7 +4829,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let (_shutdown, shutdown) = watch::channel(false);
 		let (_cancel, mut cancelled) = watch::channel(false);
 		let run = {
@@ -4913,7 +4877,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		let mut first = Publisher::sibling(&origin, Default::default());
@@ -4966,7 +4930,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let _room = referencing(&origin, None);
+		let _room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		let mut first = Publisher::sibling(&origin, Default::default());
@@ -4998,7 +4962,7 @@ mod session_tests {
 					.unwrap();
 				let mut track = moq_mux::container::Consumer::new(
 					subscriber,
-					moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 				);
 				while track.read().await.unwrap().is_some() {}
 			};
@@ -5017,7 +4981,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let _audio = ["audio", "again"].map(|name| {
 			room.broadcast
 				.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -5074,32 +5038,22 @@ mod session_tests {
 		drop(first);
 	}
 
-	/// A publisher handoff after a sibling track finished, the catalog naming the new identity's
-	/// identity, plays that identity on the same pad.
+	/// A publisher handoff after a sibling track finished plays the new identity on the same pad.
 	#[test]
 	fn an_identity_handoff_after_a_sibling_finish_plays_the_new_identity() {
 		let _pad_ids = pad_ids();
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let (old, new) = (moq_net::Identity::random(), moq_net::Identity::random());
-		let mut room = referencing(&origin, Some(old.clone()));
+		let _room = referencing(&origin);
 		let session = follow(&element, &origin);
 
-		let mut first = Publisher::sibling(&origin, Some(old));
+		let mut first = Publisher::sibling(&origin, Default::default());
 		let pad = recorder.written(&mut first, 1);
 		first.finish_video();
 		await_finished(&first);
 
-		let mut second = Publisher::sibling(&origin, Some(new.clone()));
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("video")
-			.unwrap()
-			.identity = Some(new);
+		let mut second = Publisher::sibling(&origin, Default::default());
 		assert_eq!(
 			recorder.written(&mut second, 2),
 			pad,
@@ -5111,93 +5065,6 @@ mod session_tests {
 		drop(first);
 	}
 
-	/// An identity a rendition pins that wins its path back from another resumes its state: the
-	/// track it finished replays on no pad, pinned or not.
-	#[test]
-	fn a_pinned_identity_winning_its_path_back_does_not_replay_its_finish() {
-		let _pad_ids = pad_ids();
-		let element = element();
-		let recorder = Recorder::attach(&element);
-		let origin = origin();
-		let (pinned, other, next) = (
-			moq_net::Identity::random(),
-			moq_net::Identity::random(),
-			moq_net::Identity::random(),
-		);
-		let mut room = referencing(&origin, Some(pinned.clone()));
-		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
-			let mut again = guard.video.renditions["video"].clone();
-			again.track = Some("video".into());
-			again.identity = None;
-			guard.video.renditions.insert("again".into(), again);
-		}
-		let session = follow(&element, &origin);
-
-		// Each rendition plays the first identity on a pad of its own. Written once, so a second
-		// copy on either pad can only be a replay.
-		let mut first = Publisher::sibling(&origin, Some(pinned));
-		first.write(1);
-		let played = recorder.wait("1 never reached both renditions", |seen| {
-			let pads = reached(seen, 1);
-			(pads.len() == 2).then_some(pads)
-		});
-		first.finish_video();
-		await_finished(&first);
-
-		// Another identity wins the path, which only the unpinned rendition plays, then leaves it
-		// to the pinned one.
-		let mut second = Publisher::sibling(&origin, Some(other));
-		let unpinned = recorder.written(&mut second, 2);
-		let pad = played.into_iter().find(|pad| *pad != unpinned).unwrap();
-		let mut follow = watch(&origin, "cam");
-		await_event(&mut follow, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::Start,
-					..
-				}
-			)
-		});
-		drop(second);
-		await_event(&mut follow, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::Restart | moq_net::origin::RouteKind::Start,
-					..
-				}
-			)
-		});
-
-		let mut third = Publisher::sibling(&origin, Some(next.clone()));
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("video")
-			.unwrap()
-			.identity = Some(next);
-		third.write(3);
-		recorder.wait("the next identity never reached the pinned pad", |seen| {
-			reached(seen, 3).contains(&pad).then_some(())
-		});
-		stop(session);
-
-		// Neither pad replays the first identity's track on its return.
-		let seen = recorder.seen();
-		for pad in [&pad, &unpinned] {
-			assert_eq!(
-				recorder.count(|seen| *seen == Seen::Buffer(pad.clone(), 1)),
-				1,
-				"{seen:?}"
-			);
-		}
-		drop(first);
-	}
-
 	/// A rendition delisted while its sibling is offline ends its idle pad, and the sibling's next
 	/// identity plays nothing on it.
 	#[test]
@@ -5206,7 +5073,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		let mut first = Publisher::sibling(&origin, Default::default());
@@ -5277,7 +5144,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let mut room = referencing(&origin, None);
+		let mut room = referencing(&origin);
 		let session = follow(&element, &origin);
 
 		let mut first = Publisher::sibling(&origin, Default::default());
@@ -5344,7 +5211,7 @@ mod session_tests {
 		let element = element();
 		let recorder = Recorder::attach(&element);
 		let origin = origin();
-		let _room = referencing(&origin, None);
+		let _room = referencing(&origin);
 		let mut old = Publisher::sibling(&origin, None);
 		let session = follow(&element, &origin);
 		let pad = recorder.written(&mut old, 1);
@@ -5372,71 +5239,6 @@ mod session_tests {
 		sibling_restart();
 	}
 
-	/// A reference naming its sibling's identity never reads the identity replacing it: the pad
-	/// idles, and plays again once the named identity serves the path again.
-	#[test]
-	fn a_sibling_restart_idles_a_reference_naming_the_old_identity() {
-		let _pad_ids = pad_ids();
-		let element = element();
-		let recorder = Recorder::attach(&element);
-		let origin = origin();
-		let named = moq_net::Identity::random();
-		let _room = referencing(&origin, Some(named.clone()));
-		let mut old = Publisher::sibling(&origin, Some(named));
-		let session = follow(&element, &origin);
-		await_demand(&old, true);
-		let pad = recorder.written(&mut old, 1);
-
-		// The reference lets the old identity go once another wins its path, and only then
-		// does the new one leave, so the return is a resume rather than a missed restart.
-		let mut follow = watch(&origin, "cam");
-		await_event(&mut follow, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::Start,
-					..
-				}
-			)
-		});
-		let mut new = Publisher::sibling(&origin, Default::default());
-		await_event(&mut follow, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::Restart,
-					..
-				}
-			)
-		});
-		await_demand(&old, false);
-		new.write(2);
-		drop(new);
-		await_event(&mut follow, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::Restart,
-					..
-				}
-			)
-		});
-
-		await_demand(&old, true);
-		assert_eq!(
-			recorder.written(&mut old, 3),
-			pad,
-			"the named identity moved to another pad"
-		);
-		stop(session);
-		assert!(
-			!recorder.seen().contains(&Seen::Buffer(pad, 2)),
-			"another identity played: {:?}",
-			recorder.seen()
-		);
-		recorder.assert_one_pad_held();
-	}
-
 	/// A rendition the catalog moves to another track, in its broadcast and then in a sibling one,
 	/// plays on from it on the same pad, and nothing more from the track it left gets through.
 	#[test]
@@ -5457,7 +5259,7 @@ mod session_tests {
 			.unwrap();
 		let moved = moq_mux::container::Producer::new(
 			moved,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog
@@ -5893,7 +5695,9 @@ mod session_tests {
 		assert!(
 			matches!(
 				err.downcast_ref::<moq_mux::Error>(),
-				Some(moq_mux::Error::Moq(moq_net::Error::NotFound))
+				Some(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotFound
+				)))
 			),
 			"{err:?}"
 		);
@@ -5958,7 +5762,7 @@ mod session_tests {
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 									Admit::Refuse => {
-										request.reject(moq_net::SessionError::Unauthorized).await.unwrap();
+										request.reject(moq_net::SessionError::Unauthorized);
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 								}
@@ -6000,14 +5804,14 @@ mod session_tests {
 	}
 
 	/// `moqsrc` playing `room` from `url`, its first video pad linked by name to a synced sink
-	/// that drops anything more than 100ms late, on a test clock that moves only when the test
-	/// moves it.
+	/// that drops anything more than 100ms late, posting a QoS message for each drop, on a test
+	/// clock that moves only when the test moves it.
 	fn pipeline(url: &url::Url) -> (gst::Pipeline, gst::Element) {
 		register();
 		let first = NEXT_VIDEO_PAD_ID.load(Ordering::Relaxed);
 		let pipeline = gst::parse::launch(&format!(
 			"moqsrc name=src url={url} broadcast=room \
-			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000"
+			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000 qos=true"
 		))
 		.unwrap()
 		.downcast::<gst::Pipeline>()
@@ -6028,6 +5832,12 @@ mod session_tests {
 			.unwrap()
 	}
 
+	/// What the sink did with a buffer the test clock released.
+	enum Outcome {
+		Rendered { tagged: bool, pts: Option<gst::ClockTime> },
+		Dropped { pts: Option<gst::ClockTime> },
+	}
+
 	/// Keep writing `tag` until the sink renders it, then check it renders every frame after.
 	/// A sink renders a late frame when nothing rendered for a second, so one frame proves
 	/// nothing about lateness.
@@ -6040,9 +5850,39 @@ mod session_tests {
 		const FRAMES: usize = 10;
 		let clock = test_clock(sink);
 		publisher.follow(clock.upcast_ref());
-		// Release the clock wait the next buffer starts, then report whether the sample it
-		// rendered carries `tag`, and its pts. A test clock releases no wait on its own.
-		let pull = |timeout: Duration| {
+
+		// A test clock holds every wait, even a late one, until the test releases it, and the
+		// sink then renders the buffer or drops it as late. Each release waits for that outcome:
+		// a sample awaited for a fixed time is missed whenever the host is slow, which pairs every
+		// later release with the sample before its own.
+		let (outcome, outcomes) = std::sync::mpsc::channel();
+		let rendering = outcome.clone();
+		sink.set_property("emit-signals", true);
+		let samples = sink.connect("new-sample", false, move |args| {
+			let sink = args[0].get::<gst::Element>().unwrap();
+			let sample = sink.emit_by_name::<Option<gst::Sample>>("pull-sample", &[]).unwrap();
+			let buffer = sample.buffer().unwrap();
+			let tagged = buffer.map_readable().unwrap()[0] == tag;
+			let _ = rendering.send(Outcome::Rendered {
+				tagged,
+				pts: buffer.pts(),
+			});
+			Some(gst::FlowReturn::Ok.to_value())
+		});
+		let bus = sink.parent().and_downcast::<gst::Pipeline>().unwrap().bus().unwrap();
+		let dropping = sink.clone();
+		bus.set_sync_handler(move |_, message| {
+			if let gst::MessageView::Qos(qos) = message.view()
+				&& qos.src() == Some(dropping.upcast_ref())
+			{
+				let (_, _, _, pts, _) = qos.get();
+				let _ = outcome.send(Outcome::Dropped { pts });
+			}
+			gst::BusSyncReply::Pass
+		});
+
+		// Release the clock wait the next buffer starts, then report what the sink did with it.
+		let release = |timeout: Duration| {
 			let (waiting, _) = clock.timed_wait_for_multiple_pending_ids(1, timeout.as_millis() as u32);
 			if !waiting {
 				return None;
@@ -6051,17 +5891,17 @@ mod session_tests {
 				clock.set_time(due);
 			}
 			clock.process_next_clock_id().unwrap();
-			let sample =
-				sink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&(timeout.as_nanos() as u64)])?;
-			let buffer = sample.buffer()?;
-			Some((buffer.map_readable().unwrap()[0] == tag, buffer.pts()))
+			let outcome = outcomes
+				.recv_timeout(Duration::from_secs(10))
+				.expect("the sink neither rendered nor dropped a released buffer");
+			Some(outcome)
 		};
 
 		let mut reached = false;
 		for _ in 0..200 {
 			publisher.write(tag);
-			while let Some((tagged, _)) = pull(Duration::from_millis(50)) {
-				reached |= tagged;
+			while let Some(outcome) = release(Duration::from_millis(50)) {
+				reached |= matches!(outcome, Outcome::Rendered { tagged: true, .. });
 			}
 			if reached {
 				break;
@@ -6071,13 +5911,23 @@ mod session_tests {
 
 		for frame in 0..FRAMES {
 			clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
-			let pts = publisher.write(tag);
-			// Earlier frames still arriving render before it. The bound is reached only when the sink
-			// dropped the frame as late.
-			let on_time =
-				std::iter::from_fn(|| pull(Duration::from_secs(10))).any(|(tagged, at)| tagged && at == Some(pts));
-			assert!(on_time, "the sink dropped {tag} as late: {frame} of {FRAMES} rendered");
+			let pts = Some(publisher.write(tag));
+			// Earlier frames still arriving reach the sink before it, rendered or dropped.
+			loop {
+				match release(Duration::from_secs(10)) {
+					None => panic!("{tag} never reached the sink: {frame} of {FRAMES} rendered"),
+					Some(Outcome::Rendered { tagged: true, pts: at }) if at == pts => break,
+					Some(Outcome::Dropped { pts: at }) if at == pts => {
+						panic!("the sink dropped {tag} as late: {frame} of {FRAMES} rendered")
+					}
+					Some(_) => {}
+				}
+			}
 		}
+
+		bus.unset_sync_handler();
+		sink.disconnect(samples);
+		sink.set_property("emit-signals", false);
 	}
 
 	/// The pipeline played on one video pad with nothing on the bus.
@@ -6375,6 +6225,7 @@ mod session_tests {
 				.with_reconnect(false)
 				.connect(relay.url.clone())
 		};
+		let session = super::RUNTIME.block_on(session.into_future()).unwrap();
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut old, 1);
 

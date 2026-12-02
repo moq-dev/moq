@@ -7,7 +7,7 @@ import type { Instant } from "@moq/clock";
 import { type Getter, Once, race, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { stored } from "./flate/group.ts";
-import type { Frame } from "./group.ts";
+import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { Queue } from "./queue.ts";
 import type { Timestamp } from "./time.ts";
@@ -36,7 +36,7 @@ export interface Info {
 export class Chunked implements Frame {
 	readonly size: number;
 	readonly timestamp: Timestamp;
-	arrived?: Instant;
+	created?: Instant;
 	// Bytes written so far, which a streaming reader waits on.
 	readonly written = new Signal(0);
 	// Settled once every byte is written (`null`), or with the failure that cut the frame short.
@@ -150,7 +150,7 @@ export function evicted(): Error {
 export interface Ops {
 	written(): number;
 	write(chunk: Uint8Array): void;
-	finish(): void;
+	finish(): GroupProducer;
 	abort(error: Error): void;
 }
 
@@ -182,6 +182,7 @@ export class Producer {
 
 	static {
 		makeProducer = (info, ops) => new Producer(info, ops);
+		hooks.abortFrame = (frame, error) => frame.#fail(error);
 	}
 
 	/** Bytes still needed to complete the frame. */
@@ -196,17 +197,24 @@ export class Producer {
 		if (chunk.byteLength > 0) this.#ops.write(chunk);
 	}
 
-	/** Commit the frame once every declared byte is written. */
-	finish(): void {
+	/** Commit the frame once every declared byte is written, returning its group to write the rest. */
+	finish(): GroupProducer {
 		if (this.#done) throw new Error("frame is closed");
 		if (this.remaining !== 0) throw new RangeError(`frame is ${this.remaining} bytes short of its declared size`);
 		this.#done = true;
-		this.#ops.finish();
+		return this.#ops.finish();
 	}
 
-	/** Fail the frame and its group with `error`. A no-op once the frame finished or aborted. */
+	/**
+	 * Give the frame and its group up for now, as {@link GroupProducer.abort} does. A no-op once the
+	 * frame finished or aborted. Mirrors the Rust `frame::Producer::abort`.
+	 */
 	// fallow-ignore-next-line unused-class-member
-	abort(error: Error): void {
+	abort(): void {
+		this.#fail(new StreamError(StreamCode.Cancel, { message: "frame aborted" }));
+	}
+
+	#fail(error: Error): void {
 		if (this.#done) return;
 		this.#done = true;
 		this.#ops.abort(error);
@@ -275,8 +283,8 @@ export class Consumer {
 	}
 
 	/** When the frame's last byte landed in this node's group; `undefined` until then. */
-	get arrived(): Instant | undefined {
-		return this.#frame.arrived;
+	get created(): Instant | undefined {
+		return this.#frame.created;
 	}
 
 	#poll(): Uint8Array | undefined | typeof WAIT {

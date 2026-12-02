@@ -465,7 +465,7 @@ impl Kind {
 /// neither audio nor video.
 ///
 /// The parsed track is heap-allocated so that embedding `Wire`
-/// in other enums (e.g. [`catalog::hang::Container`](crate::catalog::hang::Container))
+/// in other enums (e.g. [`catalog::hang::Wire`](crate::catalog::hang::Wire))
 /// doesn't bloat unrelated variants.
 pub struct Wire {
 	trak: Box<mp4_atom::Trak>,
@@ -539,7 +539,11 @@ impl Container for Wire {
 
 	type Error = Error;
 
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> std::result::Result<(), Self::Error> {
+	fn write(
+		&self,
+		group: &mut crate::container::Writer<'_>,
+		frames: &[Frame],
+	) -> std::result::Result<(), Self::Error> {
 		let timescale = self.timescale()?;
 		if group.timescale() != Some(timescale) {
 			return Err(Error::TimescaleMismatch {
@@ -661,6 +665,7 @@ pub(crate) fn decode(data: Bytes, timestamp: Option<Timestamp>, track: Track) ->
 		frames.push(Frame {
 			// Placeholder until the earliest PTS is known.
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload,
 			keyframe,
 			duration,
@@ -684,7 +689,7 @@ pub(crate) fn decode(data: Bytes, timestamp: Option<Timestamp>, track: Track) ->
 	Ok(frames)
 }
 
-fn encode(group: &mut moq_net::group::Producer, frames: &[Frame], info: FragmentInfo) -> Result<()> {
+fn encode(group: &mut crate::container::Writer<'_>, frames: &[Frame], info: FragmentInfo) -> Result<()> {
 	// The fragment may carry several samples; the net frame's timestamp is the
 	// fragment's earliest presentation time, which `decode` anchors its samples to.
 	// It is rounded to the track's ticks the same way the samples are, so the two agree.
@@ -1629,6 +1634,7 @@ fn first_traf(fragment: &Bytes) -> mp4_atom::Traf {
 
 #[cfg(test)]
 mod tests {
+	use crate::container::test_util::Lazy;
 	#[test]
 	fn received_metadata_is_bounded() {
 		let mut bounded = true;
@@ -1930,6 +1936,7 @@ mod tests {
 		let timescale = moq_net::Timescale::MICRO;
 		let input = vec![Frame {
 			timestamp: ts(0),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(ts(33_333)),
@@ -1950,6 +1957,7 @@ mod tests {
 		let over = u64::from(u32::MAX) + 1;
 		let frame = Frame {
 			timestamp: Timestamp::from_scale(0, timescale.as_u64()).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(Timestamp::from_scale(over, timescale.as_u64()).unwrap()),
@@ -1973,6 +1981,7 @@ mod tests {
 		let timescale = moq_net::Timescale::SECOND;
 		let frame = Frame {
 			timestamp: Timestamp::from_secs(0).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(Timestamp::from_millis(33).unwrap()),
@@ -1997,6 +2006,7 @@ mod tests {
 		let output_scale = moq_net::Timescale::MILLI;
 		let frame = Frame {
 			timestamp: Timestamp::new(0, input_scale).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(Timestamp::new(1, input_scale).unwrap()),
@@ -2017,6 +2027,7 @@ mod tests {
 		let timescale = moq_net::Timescale::new(u64::from(u32::MAX)).unwrap();
 		let frame = Frame {
 			timestamp: Timestamp::from_secs(1 << 40).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -2032,18 +2043,21 @@ mod tests {
 		let input = vec![
 			Frame {
 				timestamp: ts(0),
+				decode: None,
 				payload: Bytes::from_static(&[0x00]),
 				keyframe: true,
 				duration: Some(ts(33_000)),
 			},
 			Frame {
 				timestamp: ts(99_000),
+				decode: None,
 				payload: Bytes::from_static(&[0x01]),
 				keyframe: false,
 				duration: Some(ts(33_000)),
 			},
 			Frame {
 				timestamp: ts(33_000),
+				decode: None,
 				payload: Bytes::from_static(&[0x02]),
 				keyframe: false,
 				duration: Some(ts(33_000)),
@@ -2070,6 +2084,7 @@ mod tests {
 		let input: Vec<Frame> = (0..3)
 			.map(|i| Frame {
 				timestamp: Timestamp::new(i * 960, timescale).unwrap(),
+				decode: None,
 				payload: Bytes::from_static(&[0x00]),
 				keyframe: i == 0,
 				duration: Some(Timestamp::new(960, timescale).unwrap()),
@@ -2150,6 +2165,7 @@ mod tests {
 	fn sample(micros: u64) -> Frame {
 		Frame {
 			timestamp: ts(micros),
+			decode: None,
 			payload: Bytes::from_static(&[0xAB]),
 			keyframe: false,
 			duration: Some(ts(33_000)),
@@ -2186,9 +2202,9 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let info = moq_net::track::Info::default().with_timescale(timescale);
 		let track = broadcast.create_track("video", info).unwrap();
-		let mut group = track.append_group(Timestamp::from_micros(0).unwrap()).unwrap();
+		let mut group = Lazy::new(&track);
 		let input = [sample(100_000), sample(33_000), sample(66_000)];
-		wire.write(&mut group, &input).unwrap();
+		wire.write(&mut group.writer(), &input).unwrap();
 
 		let frame = group.consume().read_frame().await.unwrap().unwrap();
 		assert_eq!(frame.timestamp.as_micros().unwrap(), 33_000);
@@ -2237,9 +2253,9 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		let track = broadcast.create_track("video", info).unwrap();
-		let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+		let mut group = Lazy::new(&track);
 
-		let err = wire.write(&mut group, &[sample(0)]).unwrap_err();
+		let err = wire.write(&mut group.writer(), &[sample(0)]).unwrap_err();
 		assert!(matches!(err, Error::TimescaleMismatch { .. }), "got {err:?}");
 	}
 
@@ -2286,6 +2302,7 @@ mod tests {
 		let timescale = moq_net::Timescale::new(90_000).unwrap();
 		let frames = vec![Frame {
 			timestamp: ts(0),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,

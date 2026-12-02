@@ -41,7 +41,7 @@ use kio::clock::Instant;
 /// Microseconds from the moq epoch (2020) to `wall`, negative before it.
 fn moq_micros(wall: Wall) -> i128 {
 	let since = |from: Wall, to: Wall| to.saturating_duration_since(from).as_micros() as i128;
-	since(Wall::MOQ_EPOCH, wall) - since(wall, Wall::MOQ_EPOCH)
+	since(moq_net::clock::EPOCH, wall) - since(wall, moq_net::clock::EPOCH)
 }
 
 /// The host's wall clock, or `None` while it reads before the moq epoch (2020): unset.
@@ -94,7 +94,8 @@ pub struct Clock {
 	/// The ambient clock captured where this one was created, read wherever it is read.
 	source: kio::clock::Clock,
 	timeline: Arc<Mutex<Timeline>>,
-	/// `None` when the host's wall clock was unset at construction.
+	/// `None` when the broadcast has no wall mapping: the host's wall clock was unset at construction, or
+	/// the source advertised none.
 	wall: Option<hang::catalog::Clock>,
 }
 
@@ -248,6 +249,15 @@ impl Clock {
 		self.mapped(zero, unmappable)
 	}
 
+	/// This clock without its wall mapping: the same timeline, for a broadcast whose source
+	/// advertises no `sync.clock`, so none is invented.
+	pub(crate) fn unmapped(&self) -> Self {
+		Self {
+			wall: None,
+			..self.clone()
+		}
+	}
+
 	/// A catalog root `clock` in [`TIMESCALE`](Self::TIMESCALE), the units [`wall`](Self::wall)
 	/// reports, so equal mappings compare equal.
 	///
@@ -255,11 +265,11 @@ impl Clock {
 	pub(crate) fn exact(wall: hang::catalog::Clock) -> crate::Result<hang::catalog::Clock> {
 		let unmappable = |why: &str| crate::Error::UnmappableTimestamp(format!("root clock {wall:?} {why}"));
 		let scale = wall
-			.wall
+			.wall()
 			.scale()
 			.ok_or_else(|| unmappable("has no timescale"))?
 			.as_u64() as u128;
-		let scaled = wall.wall.value() as u128 * Self::TIMESCALE.as_u64() as u128;
+		let scaled = wall.wall().value() as u128 * Self::TIMESCALE.as_u64() as u128;
 		if !scaled.is_multiple_of(scale) {
 			return Err(unmappable("is no whole microsecond"));
 		}
@@ -284,7 +294,7 @@ impl Clock {
 	fn mapped(&self, zero: hang::catalog::Clock, unmappable: impl Fn(&str) -> crate::Error) -> crate::Result<Self> {
 		let now = set(self.source.wall()).ok_or_else(|| unmappable("needs the host wall clock, which is unset"))?;
 		// Saturating would stamp everything early by the skew without saying so.
-		let zero_micros = zero.wall.as_micros().map_err(|_| unmappable("has no timescale"))?;
+		let zero_micros = zero.wall().as_micros().map_err(|_| unmappable("has no timescale"))?;
 		let reading =
 			u64::try_from(moq_micros(now) - zero_micros as i128).map_err(|_| unmappable("puts PTS zero after now"))?;
 		Ok(Self {
@@ -298,13 +308,13 @@ impl Clock {
 	///
 	/// Pure in the stored mapping, like [`wall_clock`](Self::wall_clock), and refused without one.
 	pub(crate) fn reading(&self, wall: Wall) -> crate::Result<i128> {
-		Ok(moq_micros(wall) - self.mapping()?.wall.as_micros()? as i128)
+		Ok(moq_micros(wall) - self.mapping()?.wall().as_micros()? as i128)
 	}
 
-	/// The wall mapping, refused when the host's wall clock was unset.
+	/// The wall mapping, refused when the broadcast has none.
 	fn mapping(&self) -> crate::Result<hang::catalog::Clock> {
 		self.wall
-			.ok_or_else(|| crate::Error::UnmappableTimestamp("the host wall clock was unset".to_string()))
+			.ok_or_else(|| crate::Error::UnmappableTimestamp("the broadcast has no wall mapping".to_string()))
 	}
 
 	/// The current timestamp on this clock.
@@ -347,7 +357,8 @@ impl Clock {
 		Self::TIMESCALE
 	}
 
-	/// The catalog root section advertising this clock, or `None` if the host's wall clock was unset.
+	/// The catalog root section advertising this clock, or `None` if the broadcast has no wall mapping:
+	/// the host's wall clock was unset, or the source advertised none.
 	pub fn wall(&self) -> Option<hang::catalog::Clock> {
 		self.wall
 	}
@@ -385,7 +396,7 @@ mod tests {
 	}
 
 	fn moq_epoch() -> Wall {
-		Wall::MOQ_EPOCH
+		moq_net::clock::EPOCH
 	}
 
 	fn us(v: u64) -> moq_net::Timestamp {
@@ -539,24 +550,27 @@ mod tests {
 	fn section_advertises_wall_in_clock_timescale() {
 		// PTS zero at exactly the moq epoch advertises 0.
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
-		assert_eq!(clock.wall().unwrap().wall.value(), 0);
-		assert_eq!(clock.wall().unwrap().wall.scale(), Some(Clock::TIMESCALE));
+		assert_eq!(clock.wall().unwrap().wall().value(), 0);
+		assert_eq!(clock.wall().unwrap().wall().scale(), Some(Clock::TIMESCALE));
 
 		// A second later is a second's worth of clock units.
 		let clock = Clock::at(epoch(), moq_epoch() + Duration::from_secs(1)).unwrap();
-		assert_eq!(clock.wall().unwrap().wall.value(), 1_000_000);
+		assert_eq!(clock.wall().unwrap().wall().value(), 1_000_000);
 	}
 
 	#[test]
 	fn unrepresentable_walls_are_refused() {
 		// One micro past the JSON-safe integer range: browsers would read a different number.
-		let far = Wall::MOQ_EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
+		let far = moq_net::clock::EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
 		assert!(Clock::at(epoch(), far).is_err());
 
 		// Before 2020 cannot be named on the wire; saturating to the epoch would lie.
 		assert!(Clock::at(epoch(), Wall::UNIX_EPOCH).is_err());
 		assert!(Clock::at(epoch(), moq_epoch() - Duration::from_micros(1)).is_err());
-		assert_eq!(Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall.value(), 0);
+		assert_eq!(
+			Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall().value(),
+			0
+		);
 	}
 
 	#[test]

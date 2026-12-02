@@ -198,10 +198,6 @@ pub enum Error {
 	/// mapping, or a catalog root `clock` would change or clear the producer's fixed clock.
 	#[error("timestamp cannot be mapped onto the broadcast clock: {0}")]
 	UnmappableTimestamp(String),
-	/// Tried to set an application catalog section whose name collides with a
-	/// reserved media section (`video`/`audio`).
-	#[error("reserved catalog section: {0}")]
-	ReservedSection(String),
 
 	/// A rendition declared a container `kind` this build does not recognize, so its
 	/// frames cannot be parsed. Such a rendition must be ignored, not guessed at.
@@ -217,20 +213,6 @@ pub enum Error {
 	/// [`Source::subscribe_track`](crate::Source::subscribe_track) reports.
 	#[error("broadcast reference escapes the root: {0}")]
 	EscapingBroadcast(String),
-
-	/// A reference's `identity` names another stream than the one serving its broadcast.
-	///
-	/// The served identity is the one the source resolved first for that path, so a later
-	/// reference cannot move it; the reference fails instead of reading other content.
-	#[error("broadcast {path} serves identity {actual}, not the referenced {expected}")]
-	IdentityMismatch {
-		/// The broadcast's path, relative to the origin root.
-		path: String,
-		/// The identity the reference names.
-		expected: moq_net::Identity,
-		/// The identity the resolved broadcast serves.
-		actual: moq_net::Identity,
-	},
 
 	/// A rendition tried to lower jitter already advertised to subscribers.
 	#[error("catalog jitter cannot decrease for a published rendition")]

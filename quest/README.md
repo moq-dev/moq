@@ -7,18 +7,58 @@ grouped into milestones ordered by priority.
 
 ## Plan
 
-m0 holds urgent work of any type: release-line maintenance, broken CI and
-Nightly, and any fix that cannot wait for its milestone, breaking or not.
+m0 holds what blocks every release: broken CI and Nightly, the regressions
+and flakes they find, and any fix that cannot wait for its milestone, breaking
+or not. Porting a fix onto `release` is release work, not a blocker: the fix
+lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
+it never holds the backport it describes.
 m1 holds this cycle's additive work: improvements and fixes that need no
 semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
 would need one if it landed right after the cut. The
-[release cut](/quest/m3/release/cut.md) waits on m2, its m0 cut blockers, and
-the pre-cut release reviews (not m1). m3 and m4
+[release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
+the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
+names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
 gated on the outside world, or speculative work with no named consumer.
+
+Decided 2026-12-01 (maintainer, `/quest-plan` of
+[landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
+every release: the cut, a release-plz patch, and a backport (rejected: only the
+cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
+regression or flake that a Nightly batch or a release check finds is filed in
+m0, and a maintainer accepts it by deleting its quest with the decision
+recorded. Work that can only run after a release, such as archiving a mirror
+once a package publishes, joins m3 or waits under `## Parked`, so it never holds
+the release it waits on. The `release` branch's merge queue (to be renamed
+`stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
+into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
+`quest land` is to file a red Nightly batch suite or release check in m0, as
+kixel-ai/quest's
+[m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
+and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
+quests plan (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
+replacing the `kixel.quest release` check moq had planned, which let backports
+pass).
+
+Until the `0.22.0` cut (decided 2026-11-28, maintainer, /quest-run), m0 to m2
+focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
+only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
+needs it, directly or transitively, or when it makes a semver-breaking API or
+wire change, which cannot ship in a patch. m0 holds the cut's operational
+blockers: green Nightly, Interop, and Video runs, the flakes that turn them
+red, and the cut's other m0 `Required` entries. m2 holds the breaking changes
+and the non-breaking work the cut or lite-07 finalization requires; a quest
+stays in m2 only for a reason of its own, since the cut waiting on m2 is not
+one. m1 holds only in-flight work open PRs claimed before the decision: a
+claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
+moves to m3 once the claim ends. The one exception was liveness knobs, which
+the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer).
+Every other quest, additive API included,
+joins m3 and ships later in a patch version. (Rejected: moving only m1;
+keeping all of m0 as an ops bucket.)
 
 The `m9` lab milestone (created 2026-11-12 as `lab`, renamed `m9` 2026-11-13)
 was deleted on 2026-11-26 (maintainer, pre-cut audit): almost all of its quests
@@ -42,7 +82,9 @@ A change is breaking when it is an API break or a wire change, as
 [Releases](/RELEASE.md#releases) defines them. The test is whether it would need a breaking
 release if it landed right after the cut, so a change to lite-07-wip or to a
 `main`-only API the cut would publish counts. A non-urgent fix that breaks
-joins m2; when a non-breaking fix exists, the fix joins m1 and the break m2.
+joins m2; when a non-breaking fix exists, the fix joins m1 and the break m2;
+until the `0.22.0` cut, the fix joins m3 unless the cut or lite-07
+finalization needs it, which puts it in m2.
 An epic joins the milestone its outcome needs, children included.
 
 Decided 2026-11-05 (maintainer, milestone re-cut): milestones split by kind of
@@ -62,15 +104,16 @@ The next cut performs a re-split, and each cut that ends a cycle shifts the
 milestones (decided 2026-10-19, rule replaced 2026-11-05 and 2026-11-09). The
 [release cut](/quest/m3/release/cut.md) does both:
 
-- The next cut moves remaining release-execution quests to a release epic in
-  m0, where the on-demand additive and API cuts recur, and sorts m3's
-  other quests by kind: additive into m1, API breaks into m2, wire changes
+- The next cut moves remaining release-execution quests to m1's release
+  epic, where the on-demand additive and API cuts recur (decided 2026-12-01:
+  not m0, since anything in m0 blocks every release, and not m3, which the
+  wire cut requires whole), and sorts m3's other quests by kind: additive into m1, API breaks into m2, wire changes
   stay in m3. m4 keeps its quests as later work of higher priority, m5 starts
   empty as later work of lower priority, and today's m5 moves to m6, the
   deferred bucket. m1 is then additive work, m2 API breaks, and m3 wire
   changes.
 - Each later cut that ends a cycle moves remaining release-execution quests
-  to m0, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
+  to m1's release epic, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
   leaves m5 empty and m6 the deferred bucket.
 
 Ordering holds the phases: m1 work ranks first, and while `phase` in

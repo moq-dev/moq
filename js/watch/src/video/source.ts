@@ -1,5 +1,5 @@
 import * as Catalog from "@moq/hang/catalog";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import type { Broadcast } from "../broadcast";
 import { SupportProbe } from "../support-probe";
@@ -39,18 +39,21 @@ export type SourceInput = {
 	rate: Getter<number | undefined>;
 };
 
+/** Constructor options for {@link Source}. */
+export type SourceProps = Inputs<SourceInput>;
+
 /** Signals the source derives. */
 export type SourceOutput = {
-	catalog: Signal<Catalog.Video | undefined>;
-	available: Signal<Record<string, Catalog.VideoConfig>>;
+	catalog: Getter<Catalog.Video | undefined>;
+	available: Getter<Record<string, Catalog.VideoConfig>>;
 
 	// Why no rendition can be chosen, or undefined while healthy or still probing. A
 	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 
 	// The name of the active rendition.
-	track: Signal<string | undefined>;
-	config: Signal<Catalog.VideoConfig | undefined>;
+	track: Getter<string | undefined>;
+	config: Getter<Catalog.VideoConfig | undefined>;
 
 	/**
 	 * The receive rate, in bits per second, at which selection settles on the best rendition
@@ -59,7 +62,7 @@ export type SourceOutput = {
 	 *
 	 * @internal Feeds the player's viewer claim.
 	 */
-	ceiling: Signal<number | undefined>;
+	ceiling: Getter<number | undefined>;
 };
 
 // Automatic selection spends at most this share of the receive rate, to avoid oscillation.
@@ -239,7 +242,7 @@ export class Source {
 	// Renditions the WebCodecs decoder cannot play are filtered out.
 	#probe = new SupportProbe<Catalog.VideoConfig>("video", { supported, key: decoderConfigKey });
 
-	readonly #out: SourceOutput = {
+	readonly #out = {
 		catalog: new Signal<Catalog.Video | undefined>(undefined),
 		available: new Signal<Record<string, Catalog.VideoConfig>>({}),
 		error: this.#probe.error,
@@ -248,7 +251,7 @@ export class Source {
 		ceiling: new Signal<number | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<SourceOutput> = this.#out;
 	/** Whether rendition support is still being resolved. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
 
@@ -257,7 +260,7 @@ export class Source {
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<SourceInput>) {
+	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
 			target: getter(props?.target),

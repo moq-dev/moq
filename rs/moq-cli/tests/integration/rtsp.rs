@@ -23,7 +23,8 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 
 /// Start `moq import rtsp`, publishing `camera` from `rtsp` to the relay at `url`.
 fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
-	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_moq"));
+	let mut command =
+		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
 	// The guard on host timers is for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
@@ -128,7 +129,7 @@ async fn finished(child: &mut Child, mut catalogs: hang::catalog::Consumer) {
 
 #[tokio::test]
 async fn every_rtsp_session_is_a_fresh_broadcast() {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.expect("test relay");
 	let ready = fixture.relay.ready();
 	tokio::spawn(fixture.relay.run());
@@ -155,7 +156,6 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 

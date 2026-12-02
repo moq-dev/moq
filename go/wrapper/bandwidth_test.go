@@ -25,8 +25,6 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	// Dial returns while connecting; the rates need the live session's estimate.
-	waitConnects(t, ctx, client.Session(), 1)
 	// Grant assertions use a live QUIC estimate, but need no traffic or probing.
 	bandwidth := client.Session().Allocator()
 	broadcast, err := moq.NewBroadcastProducer()
@@ -104,7 +102,6 @@ func TestViewersWatchUpdateAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	waitConnects(t, ctx, client.Session(), 1)
 
 	viewers := client.Session().Viewers()
 	first, err := viewers.Watch(4_000_000)

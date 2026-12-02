@@ -67,8 +67,12 @@ test("nightly fuzzing restores and saves minimized target-specific corpora", asy
 	expect(run).toBeGreaterThan(restore);
 	expect(minimize).toBeGreaterThan(run);
 	expect(save).toBeGreaterThan(minimize);
+	// A concrete path: a glob over rs/* restores a renamed crate's directory and breaks the workspace.
+	const locate = steps.findIndex((step: Step) => step.id === "corpus");
+	expect(locate).toBeGreaterThan(0);
+	expect(restore).toBeGreaterThan(locate);
 	const cached = steps[restore].with;
-	expect(cached.path).toBe("rs/*/fuzz/corpus/${{ matrix.target }}");
+	expect(cached.path).toBe("${{ steps.corpus.outputs.path }}");
 	expect(cached.key).toContain("${{ matrix.target }}");
 	expect(cached.key).toContain("${{ github.run_id }}-${{ github.run_attempt }}");
 	expect(cached.key).toStartWith(cached["restore-keys"].trim());

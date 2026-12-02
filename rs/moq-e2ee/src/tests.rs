@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -5,7 +6,6 @@ use std::task::{Context, Poll, Wake, Waker};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use moq_net::Timestamp;
 use rind::{aead, hmac};
 use serde_json::Value;
 
@@ -345,8 +345,7 @@ fn consume(generation: &Producer) -> Consumer {
 /// oldest first.
 fn subscribe_all() -> moq_net::track::Subscription {
 	moq_net::track::Subscription::default()
-		.with_ranges([moq_net::track::Range::ALL])
-		.with_order(moq_net::track::Order::Ascending)
+		.with_ranges([moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending)])
 }
 
 /// A track whose superseded groups stay fresh, so [`subscribe_all`] reads every group.
@@ -413,13 +412,9 @@ fn datagram_pair(semantic: &str) -> DatagramPair {
 
 impl DatagramPair {
 	/// Send `payload` raw, the way a relay could.
-	fn inject(&mut self, sequence: u64, timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) {
+	fn inject(&mut self, timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) {
 		self.net
-			.insert(moq_net::datagram::Datagram {
-				sequence,
-				timestamp,
-				payload: payload.into(),
-			})
+			.write(moq_net::datagram::Datagram::new(timestamp, payload.into()))
 			.unwrap();
 	}
 }
@@ -449,9 +444,9 @@ fn recv_datagram(consumer: &mut datagram::Consumer) -> Event {
 	}
 }
 
-fn datagram_ciphertext(generation: &Consumer, semantic: &str, sequence: u64, plaintext: &[u8]) -> Bytes {
+fn datagram_ciphertext(generation: &Consumer, semantic: &str, timestamp: u64, plaintext: &[u8]) -> Bytes {
 	let mut key = generation.key(semantic, Domain::Datagram).unwrap();
-	key.protect(sequence, 0, plaintext, MAX_DATAGRAM_PAYLOAD).unwrap()
+	key.protect(timestamp, 0, plaintext, MAX_DATAGRAM_PAYLOAD).unwrap()
 }
 
 #[test]
@@ -464,9 +459,8 @@ fn path_is_opaque() {
 #[test]
 fn grouped_roundtrip() {
 	let mut pair = pair("video");
-	let mut group = pair.producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
+	let mut group = pair.producer.append_group(ms(1), b"frame-zero").unwrap();
 	assert_eq!(group.start(), 1);
-	group.write_frame(ms(1), b"frame-zero").unwrap();
 	group.write_frame(ms(2), b"frame-one").unwrap();
 	assert_eq!(group.next_frame(), 2);
 	group.finish().unwrap();
@@ -484,11 +478,10 @@ fn grouped_roundtrip() {
 #[test]
 fn datagram_roundtrip() {
 	let mut pair = datagram_pair("audio");
-	assert_eq!(pair.producer.append(ms(5), b"opus").unwrap(), 0);
+	pair.producer.write(ms(5), b"opus").unwrap();
 	assert_eq!(pair.producer.invocations(), 1);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 0);
 			assert_eq!(d.timestamp, ms(5));
 			assert_eq!(&d.plaintext[..], b"opus");
 		}
@@ -499,30 +492,22 @@ fn datagram_roundtrip() {
 #[test]
 fn group_starts_only_rise() {
 	let mut pair = pair("video");
-	assert_eq!(
-		pair.producer
-			.append_group(Timestamp::from_millis(0).unwrap())
-			.unwrap()
-			.start(),
-		0
-	);
-	assert_eq!(pair.producer.create_group(5).unwrap().start(), 5);
-	assert_eq!(
-		pair.producer
-			.append_group(Timestamp::from_millis(6).unwrap())
-			.unwrap()
-			.start(),
-		6
-	);
+	assert_eq!(pair.producer.append_group(ms(0), b"").unwrap().start(), 0);
+	assert_eq!(pair.producer.append_group(ms(5), b"").unwrap().start(), 5);
+	assert_eq!(pair.producer.append_group(ms(6), b"").unwrap().start(), 6);
 	for start in [6, 3] {
 		assert_eq!(
-			pair.producer.create_group(start).map(|_| ()).unwrap_err().to_string(),
+			pair.producer
+				.append_group(ms(start), b"")
+				.map(|_| ())
+				.unwrap_err()
+				.to_string(),
 			"reuse"
 		);
 	}
 	assert_eq!(
 		pair.producer
-			.create_group(MAX_U53 + 1)
+			.append_group(ms(MAX_U53 + 1), b"")
 			.map(|_| ())
 			.unwrap_err()
 			.to_string(),
@@ -531,38 +516,37 @@ fn group_starts_only_rise() {
 }
 
 #[test]
-fn datagram_sequences_allocate_monotonically() {
+fn datagram_timestamps_only_rise() {
 	let mut pair = datagram_pair("audio");
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 0);
-	pair.producer.insert(5, ms(1), b"x").unwrap();
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 6);
-	for sequence in [6, 3] {
+	pair.producer.write(ms(0), b"x").unwrap();
+	pair.producer.write(ms(5), b"x").unwrap();
+	pair.producer.write(ms(6), b"x").unwrap();
+	for timestamp in [6, 3] {
 		assert_eq!(
-			pair.producer.insert(sequence, ms(1), b"x").unwrap_err().to_string(),
+			pair.producer.write(ms(timestamp), b"x").unwrap_err().to_string(),
 			"reuse"
 		);
 	}
 	assert_eq!(
-		pair.producer.insert(MAX_U53 + 1, ms(1), b"x").unwrap_err().to_string(),
+		pair.producer.write(ms(MAX_U53 + 1), b"x").unwrap_err().to_string(),
 		"identity"
 	);
 	assert_eq!(pair.producer.invocations(), 3, "refused before encryption");
 }
 
 #[test]
-fn oversize_datagram_keeps_the_sequence() {
+fn oversize_datagram_keeps_the_timestamp() {
 	let mut pair = datagram_pair("audio");
 	let big = vec![0u8; MAX_DATAGRAM_PLAINTEXT + 1];
-	assert_eq!(pair.producer.append(ms(1), &big).unwrap_err().to_string(), "oversize");
+	assert_eq!(pair.producer.write(ms(1), &big).unwrap_err().to_string(), "oversize");
 	assert_eq!(pair.producer.invocations(), 0);
 	let max = vec![0u8; MAX_DATAGRAM_PLAINTEXT];
-	assert_eq!(pair.producer.append(ms(1), &max).unwrap(), 0);
+	pair.producer.write(ms(1), &max).unwrap();
 }
 
-/// On a scale-less datagram track the unscaled timestamp names the sequence, so `append`
-/// writes there and `insert` refuses a sequence the timestamp doesn't name.
+/// A scale-less datagram track keys its datagrams by their bare unscaled timestamp.
 #[test]
-fn scale_less_datagrams_write_at_their_unscaled_sequence() {
+fn scale_less_datagrams_write_at_their_unscaled_key() {
 	let generation = test_generation();
 	let net = moq_net::broadcast::Info::new()
 		.produce()
@@ -574,15 +558,15 @@ fn scale_less_datagrams_write_at_their_unscaled_sequence() {
 	let mut producer = generation.produce_datagrams(net.clone(), "events").unwrap();
 	let mut consumer = consume(&generation).consume_datagrams(net.consume(), "events").unwrap();
 	let unscaled = moq_net::Timestamp::unscaled;
-	assert_eq!(producer.append(unscaled(5), b"five").unwrap(), 5);
-	let err = producer.insert(6, unscaled(7), b"x").unwrap_err();
+	producer.write(unscaled(5), b"five").unwrap();
+	let err = producer.write(ms(7), b"x").unwrap_err();
 	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
-	assert_eq!(producer.invocations(), 1, "a refused timestamp spends no sequence");
-	producer.insert(6, unscaled(6), b"six").unwrap();
-	for (sequence, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
+	assert_eq!(producer.invocations(), 1, "a refused timestamp spends no key");
+	producer.write(unscaled(6), b"six").unwrap();
+	for (key, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
 		match recv_datagram(&mut consumer) {
 			Event::Datagram(d) => {
-				assert_eq!((d.sequence, d.timestamp), (sequence, unscaled(sequence)));
+				assert_eq!(d.timestamp, unscaled(key));
 				assert_eq!(&d.plaintext[..], payload);
 			}
 			other => panic!("{other:?}"),
@@ -591,16 +575,16 @@ fn scale_less_datagrams_write_at_their_unscaled_sequence() {
 }
 
 #[test]
-fn refused_datagram_timestamp_keeps_the_sequence() {
+fn refused_datagram_timestamp_keeps_the_key() {
 	let mut pair = datagram_pair("audio");
 	// (2^61-1) seconds overflows conversion to the milli-scale track.
 	let huge = moq_net::Timestamp::from_secs((1 << 61) - 1).unwrap();
 	for timestamp in [moq_net::Timestamp::unscaled(0), huge] {
-		let err = pair.producer.append(timestamp, b"x").unwrap_err();
+		let err = pair.producer.write(timestamp, b"x").unwrap_err();
 		assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
 	}
 	assert_eq!(pair.producer.invocations(), 0);
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 0);
+	pair.producer.write(ms(0), b"x").unwrap();
 }
 
 #[test]
@@ -619,14 +603,13 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 	let mut datagram_reader = consuming.consume_datagrams(net_datagrams.consume(), "audio").unwrap();
 
 	// The same plaintext at the same identity in each kind: group 0 frame 0, and datagram 0.
-	let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-	group.write_frame(ms(1), b"same").unwrap();
+	let group = track.append_group(ms(0), b"same").unwrap();
 	group.finish().unwrap();
-	assert_eq!(datagrams.append(ms(1), b"same").unwrap(), 0);
+	datagrams.write(ms(0), b"same").unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut track_reader)).plaintext, &b"same"[..]);
 	match recv_datagram(&mut datagram_reader) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 0);
+			assert_eq!(d.timestamp, ms(0));
 			assert_eq!(&d.plaintext[..], b"same");
 		}
 		other => panic!("{other:?}"),
@@ -643,9 +626,11 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 
 	let forged = net_track(&name);
 	let mut reader = consuming.consume(forged.subscribe(subscribe_all()), "audio").unwrap();
-	let mut group = forged.create_group(moq_net::group::Info { start: 0 }).unwrap();
-	group.write_frame(ms(1), sealed).unwrap();
-	group.finish().unwrap();
+	forged
+		.append_group(Frame::new(ms(0), sealed))
+		.unwrap()
+		.finish()
+		.unwrap();
 	assert_eq!(
 		recv_group(&mut reader)
 			.poll_read_frame(&kio::Waiter::noop())
@@ -655,14 +640,8 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 
 	let mut forged = datagram_track(name.as_str());
 	let mut reader = consuming.consume_datagrams(forged.consume(), "audio").unwrap();
-	forged
-		.insert(moq_net::datagram::Datagram {
-			sequence: 0,
-			timestamp: ms(1),
-			payload: frame,
-		})
-		.unwrap();
-	assert_eq!(recv_datagram(&mut reader), Event::Authentication { sequence: 0 });
+	forged.write(moq_net::datagram::Datagram::new(ms(0), frame)).unwrap();
+	assert_eq!(recv_datagram(&mut reader), Event::Authentication { timestamp: 0 });
 }
 
 #[test]
@@ -672,63 +651,49 @@ fn reproduced_track_resumes_above_its_marks() {
 	let net = net_track(&name);
 	let mut producer = generation.produce(net.clone(), "video").unwrap();
 	assert_eq!(producer.name(), name.as_str());
-	producer.create_group(4).unwrap();
+	producer.append_group(ms(4), b"").unwrap();
 	drop(producer);
 
 	// A clone of the generation reopening the name, on any output, resumes above its marks.
 	let mut again = generation.clone().produce(net_track(&name), "video").unwrap();
 	for start in [0, 4] {
-		assert_eq!(again.create_group(start).map(|_| ()).unwrap_err().to_string(), "reuse");
+		assert_eq!(
+			again.append_group(ms(start), b"").map(|_| ()).unwrap_err().to_string(),
+			"reuse"
+		);
 	}
-	assert_eq!(
-		again.append_group(Timestamp::from_millis(5).unwrap()).unwrap().start(),
-		5
-	);
+	assert_eq!(again.append_group(ms(5), b"").unwrap().start(), 5);
 	// Two live producers of the name share one start namespace.
 	let mut other = generation.produce(net_track(&name), "video").unwrap();
 	assert_eq!(
-		other
-			.append_group(Timestamp::from_millis(5).unwrap())
-			.map(|_| ())
-			.unwrap_err()
-			.to_string(),
+		other.append_group(ms(5), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
+	assert_eq!(other.append_group(ms(6), b"").unwrap().start(), 6);
 	assert_eq!(
-		other.append_group(Timestamp::from_millis(6).unwrap()).unwrap().start(),
-		6
-	);
-	assert_eq!(
-		again
-			.append_group(Timestamp::from_millis(6).unwrap())
-			.map(|_| ())
-			.unwrap_err()
-			.to_string(),
+		again.append_group(ms(6), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
 
-	// A datagram track of the name has sequences of its own, and resumes above them too.
+	// A datagram track of the name has timestamps of its own, and resumes above them too.
 	let datagrams = || {
 		generation
 			.produce_datagrams(datagram_track(name.as_str()), "video")
 			.unwrap()
 	};
 	let mut first = datagrams();
-	assert_eq!(first.append(ms(1), b"x").unwrap(), 0);
+	first.write(ms(0), b"x").unwrap();
 	drop(first);
 	let mut second = datagrams();
-	assert_eq!(second.insert(0, ms(1), b"x").unwrap_err().to_string(), "reuse");
-	assert_eq!(second.append(ms(1), b"x").unwrap(), 1);
+	assert_eq!(second.write(ms(0), b"x").unwrap_err().to_string(), "reuse");
+	second.write(ms(1), b"x").unwrap();
 
 	// A new epoch is a new publisher instance.
 	let fresh = generation.credential().produce();
 	let mut fresh = fresh
 		.produce(net_track(&fresh.name("video").unwrap()), "video")
 		.unwrap();
-	assert_eq!(
-		fresh.append_group(Timestamp::from_millis(0).unwrap()).unwrap().start(),
-		0
-	);
+	assert_eq!(fresh.append_group(ms(0), b"").unwrap().start(), 0);
 	// Consuming never claims.
 	consume(&generation)
 		.consume(net.subscribe(subscribe_all()), "video")
@@ -751,7 +716,7 @@ fn refused_track_is_aborted() {
 	);
 	assert!(matches!(
 		net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Cancel))
+		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 	));
 }
 
@@ -791,18 +756,20 @@ fn broadcast_speaks_semantic_names() {
 	assert_eq!(video.name(), physical.as_str());
 
 	let mut reader = resolve(&protected.consumer.subscribe("video", subscribe_all()).unwrap()).unwrap();
-	let mut group = video.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"frame").unwrap();
+	let group = video.append_group(ms(1), b"frame").unwrap();
 	group.finish().unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut reader)).plaintext, &b"frame"[..]);
 
 	// The relay's view holds only the physical name.
 	assert!(protected.raw.track(physical.as_str()).is_ok());
-	assert!(matches!(protected.raw.track("video"), Err(moq_net::Error::NotFound)));
+	assert!(matches!(
+		protected.raw.track("video"),
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+	));
 	// A track nobody created fails like any missing track.
 	assert!(matches!(
 		protected.consumer.subscribe("audio", subscribe_all()),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 }
 
@@ -820,8 +787,7 @@ fn reserved_track_serves_on_demand() {
 
 	let mut audio = request.accept(timed());
 	let mut reader = resolve(&subscribing).unwrap();
-	let mut group = audio.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"opus").unwrap();
+	let _group = audio.append_group(ms(1), b"opus").unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut reader)).plaintext, &b"opus"[..]);
 }
 
@@ -830,54 +796,41 @@ fn broadcast_claims_span_outputs() {
 	let generation = test_generation();
 	let first = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation.clone());
 	let mut video = first.create_track("video", timed()).unwrap().expect("a free name");
-	video.create_group(2).unwrap();
+	video.append_group(ms(2), b"").unwrap();
 	let mut audio = first
 		.reserve_track("audio")
 		.unwrap()
 		.expect("a free name")
 		.accept(timed());
-	audio.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+	audio.append_group(ms(0), b"").unwrap();
 	let mut voice = first
 		.create_datagrams("voice", timed_datagrams())
 		.unwrap()
 		.expect("a free name");
-	voice.append(ms(1), b"opus").unwrap();
+	voice.write(ms(1), b"opus").unwrap();
 
 	// A clone of the generation on another output resumes each name above its marks.
 	let second = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation);
 	let mut video = second.create_track("video", timed()).unwrap().expect("a free name");
 	assert_eq!(
-		video
-			.append_group(Timestamp::from_millis(2).unwrap())
-			.map(|_| ())
-			.unwrap_err()
-			.to_string(),
+		video.append_group(ms(2), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
-	assert_eq!(
-		video.append_group(Timestamp::from_millis(3).unwrap()).unwrap().start(),
-		3
-	);
+	assert_eq!(video.append_group(ms(3), b"").unwrap().start(), 3);
 	let request = second.reserve_track("audio").unwrap().expect("a free name");
 	assert_eq!(request.name(), "audio");
 	let mut audio = request.accept(timed());
 	assert_eq!(
-		audio
-			.append_group(Timestamp::from_millis(0).unwrap())
-			.map(|_| ())
-			.unwrap_err()
-			.to_string(),
+		audio.append_group(ms(0), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
-	assert_eq!(
-		audio.append_group(Timestamp::from_millis(1).unwrap()).unwrap().start(),
-		1
-	);
+	assert_eq!(audio.append_group(ms(1), b"").unwrap().start(), 1);
 	let mut voice = second
 		.create_datagrams("voice", timed_datagrams())
 		.unwrap()
 		.expect("a free name");
-	assert_eq!(voice.append(ms(1), b"opus").unwrap(), 1);
+	assert_eq!(voice.write(ms(1), b"opus").unwrap_err().to_string(), "reuse");
+	voice.write(ms(2), b"opus").unwrap();
 }
 
 #[test]
@@ -923,8 +876,7 @@ fn requests_serve_undeclared_names() {
 	let mut track = request.accept(timed());
 	assert_eq!(protected.producer.generation().claims(), 1);
 	let mut reader = resolve(&subscribing).unwrap();
-	let mut group = track.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"42").unwrap();
+	let group = track.append_group(ms(1), b"42").unwrap();
 	group.finish().unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut reader)).plaintext, &b"42"[..]);
 
@@ -950,7 +902,7 @@ fn requests_refuse_names_the_generation_did_not_issue() {
 		assert!(
 			matches!(
 				subscribing.poll_ok(&kio::Waiter::noop()),
-				Poll::Ready(Err(moq_net::Error::NotFound))
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 			),
 			"{name:?} was not answered as missing"
 		);
@@ -971,7 +923,7 @@ fn requests_refuse_names_the_generation_did_not_issue() {
 	for subscribing in &burst {
 		assert!(matches!(
 			subscribing.poll_ok(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::NotFound))
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 		));
 	}
 	// Not accepted, so not claimed either.
@@ -991,7 +943,7 @@ fn requests_claim_only_accepted_names() {
 		let request = requested(&mut requests);
 		assert_eq!(request.name(), format!("unknown/{i}"));
 		if i % 2 == 0 {
-			request.reject(moq_net::Error::NotFound);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		} else {
 			drop(request);
 		}
@@ -1009,22 +961,15 @@ fn requests_claim_only_accepted_names() {
 		.create_track("video", timed())
 		.unwrap()
 		.expect("a free name")
-		.create_group(5)
+		.append_group(ms(5), b"")
 		.unwrap();
 	let mut video = request.accept(timed());
 	assert_eq!(generation.claims(), 1);
 	assert_eq!(
-		video
-			.append_group(Timestamp::from_millis(5).unwrap())
-			.map(|_| ())
-			.unwrap_err()
-			.to_string(),
+		video.append_group(ms(5), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
-	assert_eq!(
-		video.append_group(Timestamp::from_millis(6).unwrap()).unwrap().start(),
-		6
-	);
+	assert_eq!(video.append_group(ms(6), b"").unwrap().start(), 6);
 }
 
 #[test]
@@ -1036,7 +981,7 @@ fn requests_serve_a_dropped_name_above_its_marks() {
 	let _ = subscribing.poll_ok(&kio::Waiter::noop());
 	let mut track = requested(&mut requests).accept(timed());
 	let reader = resolve(&subscribing).unwrap();
-	track.create_group(3).unwrap();
+	track.append_group(ms(3), b"").unwrap();
 	// The handler drops the idle track.
 	drop(reader);
 	drop(subscribing);
@@ -1047,11 +992,13 @@ fn requests_serve_a_dropped_name_above_its_marks() {
 	let request = requested(&mut requests);
 	assert_eq!(request.name(), "presence");
 	let mut track = request.accept(timed());
-	assert_eq!(track.create_group(3).map(|_| ()).unwrap_err().to_string(), "reuse");
 	assert_eq!(
-		track.append_group(Timestamp::from_millis(4).unwrap()).unwrap().start(),
-		4
+		track.append_group(ms(3), b"").map(|_| ()).unwrap_err().to_string(),
+		"reuse"
 	);
+	// Held, since a group dropped unfinished is given up for now.
+	let group = track.append_group(ms(4), b"").unwrap();
+	assert_eq!(group.start(), 4);
 	let mut reader = resolve(&subscribing).unwrap();
 	assert_eq!(recv_group(&mut reader).start(), 4);
 }
@@ -1062,7 +1009,7 @@ fn datagram_requests_serve_issued_names() {
 	// Without a handler, a datagram track nobody created is missing.
 	assert!(matches!(
 		protected.consumer.datagrams("presence"),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 	let requests = protected.producer.requests();
 	let mut datagrams = requests.datagrams();
@@ -1074,7 +1021,7 @@ fn datagram_requests_serve_issued_names() {
 	assert!(datagrams.poll_requested(&waiter).is_pending());
 	assert!(matches!(
 		forged.poll_recv(&waiter),
-		Poll::Ready(Err(moq_net::Error::NotFound))
+		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 
 	let mut reader = protected.consumer.datagrams("presence").unwrap();
@@ -1085,7 +1032,7 @@ fn datagram_requests_serve_issued_names() {
 	assert_eq!(generation.claims(), 0);
 	let mut presence = request.accept(timed_datagrams());
 	assert_eq!(generation.claims(), 1);
-	assert_eq!(presence.append(ms(1), b"here").unwrap(), 0);
+	presence.write(ms(1), b"here").unwrap();
 	match recv_datagram(&mut reader) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"here"),
 		other => panic!("{other:?}"),
@@ -1127,7 +1074,7 @@ fn lister_lists_physical_names() {
 	));
 	assert!(matches!(
 		lister.remove(Kind::Track, "stats/viewers"),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 
 	// A datagram track of the same semantic name lists under the same physical name.
@@ -1155,8 +1102,7 @@ fn new_epoch_authenticates_old_does_not() {
 
 	let net = net_track(&new.name("video").unwrap());
 	let mut producer = new.produce(net.clone(), "video").unwrap();
-	let mut group = producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"fresh").unwrap();
+	let group = producer.append_group(ms(1), b"fresh").unwrap();
 	group.finish().unwrap();
 
 	let mut consumer = consume(&new).consume(net.subscribe(subscribe_all()), "video").unwrap();
@@ -1233,8 +1179,7 @@ fn failed_opens_spend_the_key() {
 #[test]
 fn grouped_authentication_ends_track() {
 	let mut pair = pair("video");
-	let mut group = pair.producer.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-	group.write_frame(ms(1), b"ok").unwrap();
+	let group = pair.producer.append_group(ms(0), b"ok").unwrap();
 	group.finish().unwrap();
 
 	// Tamper with a second group by writing ciphertext directly.
@@ -1242,9 +1187,11 @@ fn grouped_authentication_ends_track() {
 	let mut key = pair.generation.key(semantic, Domain::Group).unwrap();
 	let mut payload = key.protect(1, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap().to_vec();
 	payload[0] ^= 1;
-	let mut bad = pair.net.create_group(moq_net::group::Info { start: 1 }).unwrap();
-	bad.write_frame(ms(2), payload).unwrap();
-	bad.finish().unwrap();
+	pair.net
+		.append_group(Frame::new(ms(1), payload))
+		.unwrap()
+		.finish()
+		.unwrap();
 
 	let waiter = kio::Waiter::noop();
 	let mut first = recv_group(&mut pair.consumer);
@@ -1309,16 +1256,19 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 	// One authentic frame, then silence. The group and the track stay open.
 	let semantic = pair.semantic.as_str();
 	let mut key = pair.generation.key(semantic, Domain::Group).unwrap();
-	let mut open = pair.net.create_group(moq_net::group::Info { start: 0 }).unwrap();
-	let open_demand = open.demand();
-	open.write_frame(ms(1), key.protect(0, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap())
+	let open = pair
+		.net
+		.append_group(Frame::new(
+			ms(0),
+			key.protect(0, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap(),
+		))
 		.unwrap();
+	let open_demand = open.demand();
 
 	let mut payload = key.protect(1, 0, b"nope", MAX_GROUPED_PAYLOAD).unwrap().to_vec();
 	payload[0] ^= 1;
-	let mut bad = pair.net.create_group(moq_net::group::Info { start: 1 }).unwrap();
+	let bad = pair.net.append_group(Frame::new(ms(1), payload)).unwrap();
 	let bad_demand = bad.demand();
-	bad.write_frame(ms(2), payload).unwrap();
 
 	let mut good = recv_group(&mut pair.consumer);
 	assert_eq!(read_frame(&mut good).plaintext, &b"ok"[..]);
@@ -1382,8 +1332,7 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 fn a_held_group_keeps_demand_after_the_track_drops() {
 	let mut pair = pair("video");
 	let demand = pair.net.demand();
-	let mut open = pair.producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	open.write_frame(ms(1), b"ok").unwrap();
+	let mut open = pair.producer.append_group(ms(1), b"ok").unwrap();
 
 	let mut group = recv_group(&mut pair.consumer);
 	drop(pair.consumer);
@@ -1402,14 +1351,17 @@ fn a_held_group_keeps_demand_after_the_track_drops() {
 fn bad_datagram_is_event() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
-	pair.producer.append(ms(1), b"one").unwrap();
-	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 1, b"two").to_vec();
+	pair.producer.write(ms(1), b"one").unwrap();
+	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 2, b"two").to_vec();
 	forged[0] ^= 1;
-	pair.inject(1, ms(2), forged);
-	pair.producer.insert(2, ms(3), b"three").unwrap();
+	pair.inject(ms(2), forged);
+	pair.producer.write(ms(3), b"three").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { sequence: 1 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"three"),
 		other => panic!("{other:?}"),
@@ -1421,22 +1373,22 @@ fn unsealable_datagram_is_dropped_with_its_code() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
 	let sealed = datagram_ciphertext(&pair.generation, &semantic, 0, b"x");
-	pair.inject(1, ms(1), vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]);
-	pair.inject(2, ms(2), sealed.slice(..3));
-	pair.inject(MAX_U53 + 1, ms(3), sealed.clone());
-	pair.inject(MAX_U53 + 2, ms(3), sealed.slice(..3));
-	pair.producer.insert(MAX_U53, ms(4), b"last").unwrap();
+	pair.inject(ms(1), vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]);
+	pair.inject(ms(2), sealed.slice(..3));
+	pair.inject(ms(MAX_U53 + 1), sealed.clone());
+	pair.inject(ms(MAX_U53 + 2), sealed.slice(..3));
+	pair.producer.write(ms(MAX_U53), b"last").unwrap();
 
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { sequence: 1 });
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { sequence: 2 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { timestamp: 1 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { timestamp: 2 });
 	assert_eq!(
 		recv_datagram(&mut pair.consumer),
-		Event::Identity { sequence: MAX_U53 + 1 }
+		Event::Identity { timestamp: MAX_U53 + 1 }
 	);
 	// Identity is checked before size, as in every core.
 	assert_eq!(
 		recv_datagram(&mut pair.consumer),
-		Event::Identity { sequence: MAX_U53 + 2 }
+		Event::Identity { timestamp: MAX_U53 + 2 }
 	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"last"),
@@ -1448,7 +1400,7 @@ fn unsealable_datagram_is_dropped_with_its_code() {
 fn resubscribing_shares_a_keys_budget() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.as_str();
-	pair.producer.append(ms(1), b"one").unwrap();
+	pair.producer.write(ms(1), b"one").unwrap();
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
 	drop(pair.consumer);
 	let claim = pair.generation.keys(semantic, Domain::Datagram).unwrap();
@@ -1456,7 +1408,7 @@ fn resubscribing_shares_a_keys_budget() {
 	claim.key.lock().unwrap().set_usage(MAX_INVOCATIONS, 0);
 
 	let mut again = pair.generation.consume_datagrams(pair.net.consume(), semantic).unwrap();
-	pair.producer.append(ms(2), b"two").unwrap();
+	pair.producer.write(ms(2), b"two").unwrap();
 	assert!(matches!(
 		again.poll_recv(&kio::Waiter::noop()),
 		Poll::Ready(Err(Error::Exhausted))
@@ -1467,17 +1419,20 @@ fn resubscribing_shares_a_keys_budget() {
 fn forged_datagram_does_not_burn_identity() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
-	pair.producer.append(ms(1), b"one").unwrap();
-	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 1, b"two").to_vec();
+	pair.producer.write(ms(1), b"one").unwrap();
+	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 2, b"two").to_vec();
 	forged[0] ^= 1;
-	pair.inject(1, ms(2), forged);
-	pair.producer.insert(1, ms(2), b"two").unwrap();
+	pair.inject(ms(2), forged);
+	pair.producer.write(ms(2), b"two").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { sequence: 1 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 1);
+			assert_eq!(d.timestamp, ms(2));
 			assert_eq!(&d.plaintext[..], b"two");
 		}
 		other => panic!("forged must not burn the identity, got {other:?}"),
@@ -1489,20 +1444,20 @@ fn duplicate_datagram_is_bounded() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
 	let replay = datagram_ciphertext(&pair.generation, &semantic, 0, b"once");
-	pair.inject(0, ms(1), replay.clone());
-	pair.inject(0, ms(1), replay.clone());
+	pair.inject(ms(0), replay.clone());
+	pair.inject(ms(0), replay.clone());
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Duplicate { sequence: 0 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Duplicate { timestamp: 0 });
 
 	// Once the window slides past it, the same ciphertext opens again.
-	for sequence in 1..=DATAGRAM_WINDOW {
-		let sealed = datagram_ciphertext(&pair.generation, &semantic, sequence, b"x");
-		pair.inject(sequence, ms(sequence), sealed);
+	for timestamp in 1..=DATAGRAM_WINDOW {
+		let sealed = datagram_ciphertext(&pair.generation, &semantic, timestamp, b"x");
+		pair.inject(ms(timestamp), sealed);
 		assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
 	}
-	pair.inject(0, ms(1), replay);
+	pair.inject(ms(0), replay);
 	match recv_datagram(&mut pair.consumer) {
-		Event::Datagram(d) => assert_eq!(d.sequence, 0),
+		Event::Datagram(d) => assert_eq!(d.timestamp, ms(0)),
 		other => panic!("{other:?}"),
 	}
 }
@@ -1510,8 +1465,7 @@ fn duplicate_datagram_is_bounded() {
 #[test]
 fn cancellation_ends_consumer() {
 	let mut pair = pair("video");
-	let mut group = pair.producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"x").unwrap();
+	let group = pair.producer.append_group(ms(1), b"x").unwrap();
 	group.finish().unwrap();
 	pair.producer.finish().unwrap();
 	let waiter = kio::Waiter::noop();
@@ -1535,51 +1489,68 @@ fn secrets_stay_out_of_debug() {
 #[test]
 fn failed_group_write_does_not_burn_nonce() {
 	let mut pair = pair("video");
-	let mut group = pair.producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
 	// (2^61-1) seconds overflows conversion to the milli-scale track.
 	let huge = moq_net::Timestamp::from_secs((1 << 61) - 1).unwrap();
-	assert!(group.write_frame(huge, b"bad").is_err());
-	assert_eq!(group.invocations(), 0);
 	let big = vec![0u8; MAX_GROUPED_PLAINTEXT + 1];
+	assert!(pair.producer.append_group(huge, b"bad").is_err());
+	assert_eq!(
+		pair.producer
+			.append_group(ms(1), &big)
+			.map(|_| ())
+			.unwrap_err()
+			.to_string(),
+		"oversize"
+	);
+	let mut group = pair.producer.append_group(ms(1), b"zero").unwrap();
+	assert_eq!(
+		group.invocations(),
+		1,
+		"only the frame that opened the group spent an identity"
+	);
+	assert!(group.write_frame(huge, b"bad").is_err());
 	assert_eq!(group.write_frame(ms(1), &big).unwrap_err().to_string(), "oversize");
-	assert_eq!(group.invocations(), 0);
-	group.write_frame(ms(1), b"ok").unwrap();
 	assert_eq!(group.invocations(), 1);
-	assert_eq!(group.next_frame(), 1);
+	group.write_frame(ms(1), b"ok").unwrap();
+	assert_eq!(group.invocations(), 2);
+	assert_eq!(group.next_frame(), 2);
 	group.finish().unwrap();
 
 	let mut group = recv_group(&mut pair.consumer);
+	assert_eq!(read_frame(&mut group).plaintext, &b"zero"[..]);
 	assert_eq!(read_frame(&mut group).plaintext, &b"ok"[..]);
 }
 
 #[test]
 fn failed_net_write_after_encryption_aborts_the_group() {
 	let mut pair = pair("video");
-	let mut first = pair.producer.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-	first.write_frame(ms(10), b"start").unwrap();
-	first.finish().unwrap();
+	let mut group = pair.producer.append_group(ms(0), b"start").unwrap();
+	let mut aborted = recv_group(&mut pair.consumer);
 
-	// The net track refuses a first frame that rewinds past the one before it, only after
-	// the frame was encrypted, so the group can no longer line its transport index up with
-	// the nonce.
-	let mut group = pair.producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
+	// The net group refuses a frame that rewinds past the one before it, only after the frame
+	// was encrypted, so the group can no longer line its transport index up with the nonce.
+	group.write_frame(ms(10), b"later").unwrap();
 	let err = group.write_frame(ms(5), b"rewind").unwrap_err();
 	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
-	// The track's grouped key: one frame in each group.
-	assert_eq!(group.invocations(), 2);
+	assert_eq!(group.invocations(), 3);
 	let after = group.write_frame(ms(20), b"after").unwrap_err();
 	assert_eq!(after.to_string(), err.to_string());
-	assert_eq!(group.invocations(), 2);
+	assert_eq!(group.invocations(), 3);
 	assert_eq!(group.finish().unwrap_err().to_string(), err.to_string());
 
-	// Subscribers see the group end with the failure instead of waiting on it.
-	let mut start = recv_group(&mut pair.consumer);
-	assert_eq!(read_frame(&mut start).plaintext, &b"start"[..]);
-	let mut aborted = recv_group(&mut pair.consumer);
-	assert!(matches!(
-		aborted.poll_read_frame(&kio::Waiter::noop()),
-		Poll::Ready(Err(Error::Net(moq_net::Error::TimestampMismatch)))
-	));
+	// A subscriber reading the group sees it given up instead of waiting on it.
+	let ended = loop {
+		match aborted.poll_read_frame(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(_))) => continue,
+			other => break other,
+		}
+	};
+	assert!(
+		matches!(
+			ended,
+			Poll::Ready(Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel))))
+		),
+		"{ended:?}"
+	);
 }
 
 #[test]
@@ -1592,8 +1563,7 @@ fn resumed_group_opens_at_transport_index() {
 	let mut subscriber = net.subscribe(subscribe_all());
 	let mut producer = generation.produce(net, "video").unwrap();
 
-	let mut group = producer.append_group(Timestamp::from_millis(1).unwrap()).unwrap();
-	group.write_frame(ms(1), b"zero").unwrap();
+	let mut group = producer.append_group(ms(1), b"zero").unwrap();
 	group.write_frame(ms(2), b"one").unwrap();
 	group.finish().unwrap();
 

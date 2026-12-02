@@ -50,10 +50,10 @@ impl Version {
 	}
 
 	/// Whether a copy received over this version resolves relative and time range anchors
-	/// as its publisher would: the start resolves from the budget, the answer reports the
-	/// largest, and frames carry media time. Added in lite-07; an earlier copy refuses them.
+	/// as its publisher would: the start resolves from the budget and the answer reports the
+	/// largest. Added in lite-07; an earlier copy refuses them.
 	pub(crate) fn resolves_anchors(self) -> bool {
-		self.resolves_start() && self.has_largest() && self.has_media_time()
+		self.resolves_start() && self.has_largest()
 	}
 
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
@@ -218,11 +218,11 @@ impl Version {
 		)
 	}
 
-	/// Whether a copy's fills stop at the start its publisher resolved from the budget.
-	/// Lite-06 resolves the start but drops media time, so nothing judges a group below that
-	/// start against a reader's budget.
+	/// Whether a copy's fills stop at the start its publisher resolved from the budget (lite-06)
+	/// or pinned to the live edge (lite-05). Their copies are scale-less, so nothing judges a
+	/// group below that start against a reader's budget.
 	pub(crate) fn fills_from_start(self) -> bool {
-		self.resolves_start() && !self.has_media_time()
+		self.has_track_stream() && !self.has_largest()
 	}
 
 	/// Whether subscription completion waits for the subscriber's FIN, which it sends once
@@ -269,21 +269,10 @@ impl Version {
 	}
 
 	/// Whether a Group or Fetch Stream ends a finished group with GROUP_END, its end counted
-	/// from the stream's highest timestamp, and a closed one with a bare FIN, and counts its
-	/// first FRAME's timestamp from the group's start. Added in lite-07; earlier versions end
-	/// every group with a bare FIN and count the first timestamp from 0.
+	/// from the stream's last timestamp, and a closed one with a bare FIN, and counts its
+	/// first FRAME's unsigned timestamp delta from the group's start. Added in lite-07; earlier
+	/// versions end every group with a bare FIN and zigzag-encode signed deltas from 0.
 	pub(crate) fn has_group_end(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
-	/// Whether SUBSCRIBE_DROP's Error Code is a stream error code, ending a dropped group's
-	/// reader as a reset keeping its header would. Added in lite-07; earlier versions carry
-	/// an application-specific code there.
-	#[cfg(feature = "async")]
-	pub(crate) fn has_drop_code(self) -> bool {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
@@ -311,8 +300,9 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_DROP distinguishes keys declared never produced (`SKIP`) from
-	/// groups that existed. Added in lite-07; earlier versions carry no skip code.
+	/// Whether a subscription gives groups up as SUBSCRIBE_DROP, SUBSCRIBE_SKIP (keys declared
+	/// never produced), or SUBSCRIBE_OLD (stale under a `Max Age`), each scoped as its own. Added
+	/// in lite-07; earlier versions carry only a drop, which reads as stale.
 	pub(crate) fn has_skip(self) -> bool {
 		!matches!(
 			self,
@@ -373,17 +363,6 @@ impl Version {
 		)
 	}
 
-	/// Whether received frame timestamps are the publisher's media time. A released Lite05/06
-	/// publisher may stamp an untimed track's payloads with their send time, which a receiver
-	/// cannot tell from it, so it passes them through as the track's time without checking
-	/// them for a rewind.
-	pub(crate) fn has_media_time(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
 	/// Whether discovery streams end their initial set with SYNCED rather than a count.
 	pub(crate) fn has_synced(self) -> bool {
 		!matches!(
@@ -417,8 +396,7 @@ impl Version {
 	///
 	/// Lite05 and Lite06 always carry one, and those published drafts treat a TRACK_INFO
 	/// `Timescale` of 0 as invalid, so their wire forces a scale-less track to declare
-	/// milliseconds. Its frames then carry their group's key, and its datagrams their
-	/// sequence, never a clock.
+	/// milliseconds. Its frames and datagrams then carry 0, which receivers drop.
 	pub(crate) fn wire_timescale(self, timescale: Option<crate::Timescale>) -> Option<crate::Timescale> {
 		match self {
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 => None,

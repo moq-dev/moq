@@ -15,11 +15,11 @@ import (
 // scale, so a tick such as 90 kHz survives a read and republish exactly.
 //
 // A scale-less track has no time, so there Scale is nil and Value is the frame's group key
-// (a datagram's sequence); build one with Unscaled. The zero Timestamp is Unscaled(0).
+// (a datagram's key); build one with Unscaled. The zero Timestamp is Unscaled(0).
 // Scale is a pointer, so == compares its address: compare two with reflect.DeepEqual.
 type Timestamp = ffi.MoqTimestamp
 
-// Unscaled is the scale-less timestamp at group key key, or a datagram's sequence.
+// Unscaled is the scale-less timestamp at group key key, or a datagram's key.
 func Unscaled(key uint64) Timestamp {
 	return Timestamp{Value: key}
 }
@@ -64,8 +64,13 @@ func TimestampToDuration(t Timestamp) (time.Duration, error) {
 // and receive. On a scale-less track the timestamp is Unscaled at the frame's group key.
 type Frame = ffi.MoqFrame
 
-// Datagram is a best-effort track datagram as received: sequence number, timestamp
-// (Unscaled at the sequence on a scale-less track), and payload.
+// FrameHeader is a frame's header without its payload, as a metadata subscription reads it:
+// the declared payload Size in bytes (0 for an empty frame) and its Timestamp (Unscaled at
+// the frame's group key on a scale-less track).
+type FrameHeader = ffi.MoqFrameHeader
+
+// Datagram is a best-effort track datagram: its timestamp key (a bare Unscaled key on a
+// scale-less track) and payload.
 type Datagram = ffi.MoqDatagram
 
 // DatagramInfo fixes a datagram track's publisher priority and optional timestamp scale.
@@ -111,18 +116,15 @@ func delayFromFFI(d ffi.MoqDelay) Delay {
 	return out
 }
 
-// Subscription holds subscriber-side delivery preferences: priority, the Delay (where a range
-// with no start begins and how late a non-latest group may fall before it is skipped), the
-// ranges of the track to deliver (nil for one Range with no start, while an empty non-nil
-// slice asks for nothing), and the order the publisher sends pending groups in (nil for
-// newest first).
+// Subscription holds subscriber-side delivery preferences: the Delay (where a range with no
+// start begins and how late a non-latest group may fall before it is skipped) and the ranges
+// of the track to deliver, each with its own priority and order (nil for one Range with no
+// start at priority 0, newest first, while an empty non-nil slice asks for nothing).
 //
 // The zero Subscription is moq-net's defaults, the same as DefaultSubscription.
 type Subscription struct {
-	Priority int8
-	Delay    Delay
-	Ranges   []Range
-	Order    *Order
+	Delay  Delay
+	Ranges []Range
 }
 
 // DefaultSubscription returns moq-net's defaults, whose zero Delay (no Min, a zero Max) starts
@@ -133,7 +135,7 @@ func DefaultSubscription() Subscription {
 	if d.Ranges != nil {
 		ranges = *d.Ranges
 	}
-	return Subscription{Priority: d.Priority, Delay: delayFromFFI(d.Delay), Ranges: ranges, Order: d.Order}
+	return Subscription{Delay: delayFromFFI(d.Delay), Ranges: ranges}
 }
 
 func (s Subscription) ffi() (ffi.MoqSubscription, error) {
@@ -143,10 +145,8 @@ func (s Subscription) ffi() (ffi.MoqSubscription, error) {
 	}
 	delay, err := s.Delay.ffi()
 	return ffi.MoqSubscription{
-		Priority: s.Priority,
-		Delay:    delay,
-		Ranges:   ranges,
-		Order:    s.Order,
+		Delay:  delay,
+		Ranges: ranges,
 	}, err
 }
 

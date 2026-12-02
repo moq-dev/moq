@@ -115,7 +115,7 @@ impl EgressSource {
 	/// which takes the receiver via [`Self::take_writes`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
-		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?;
+		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
 		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
 
@@ -215,7 +215,7 @@ async fn follow_catalog(mut consumer: moq_mux::catalog::Consumer<()>, tx: watch:
 		tokio::select! {
 			next = consumer.next() => match next {
 				Ok(Some(catalog)) => {
-					tx.send_replace(catalog);
+					tx.send_replace(catalog.value);
 				}
 				Ok(None) => return Ok(()),
 				Err(err) => {
@@ -312,7 +312,6 @@ impl Rendition {
 		};
 		Target {
 			path: source.resolve_reference(config.broadcast()),
-			identity: config.identity().cloned(),
 			track: config.track(name).to_string(),
 		}
 	}
@@ -324,11 +323,11 @@ impl Rendition {
 
 		match &self {
 			Self::Audio(name, config) => {
-				let track = subscribe_live(&source, config.broadcast(), config.identity(), config.track(name)).await?;
+				let track = subscribe_live(&source, config.broadcast(), config.track(name)).await?;
 				codec::Track::opus(track, config)
 			}
 			Self::Video(name, config) => {
-				let track = subscribe_live(&source, config.broadcast(), config.identity(), config.track(name)).await?;
+				let track = subscribe_live(&source, config.broadcast(), config.track(name)).await?;
 				codec::Track::video(track, config)
 			}
 		}
@@ -341,14 +340,13 @@ impl Rendition {
 const MAX_DELAY: Duration = Duration::from_millis(100);
 
 /// Subscribe to a rendition's track with the [`MAX_DELAY`] budget, resolving its
-/// cross-broadcast reference (the catalog `broadcast` field) and `identity`.
+/// cross-broadcast reference (the catalog `broadcast` field).
 async fn subscribe_live(
 	source: &moq_mux::Source,
 	rel: Option<&moq_net::path::Relative>,
-	identity: Option<&moq_net::Identity>,
 	name: &str,
 ) -> Result<moq_net::track::Subscriber> {
-	let broadcast = source.resolve(rel, identity).await?;
+	let broadcast = source.resolve(rel).await?;
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
 			min: Some(MAX_DELAY),
@@ -368,12 +366,11 @@ fn pick_audio<'a>(
 	})
 }
 
-/// The track a rendition reads: its broadcast's path, the publisher identity that broadcast
-/// must be, and the track's name there. A catalog update that changes it moves the rendition.
+/// The track a rendition reads: its broadcast's path and the track's name there. A catalog
+/// update that changes it moves the rendition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
 	path: Option<moq_net::Path>,
-	identity: Option<moq_net::Identity>,
 	track: String,
 }
 
@@ -647,7 +644,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -853,7 +850,7 @@ mod tests {
 		catalog: &mut moq_mux::catalog::Producer,
 		name: &str,
 		height: u32,
-	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.coded_width = Some(height * 16 / 9);
 		config.coded_height = Some(height);
@@ -866,7 +863,7 @@ mod tests {
 		catalog: &mut moq_mux::catalog::Producer,
 		name: &str,
 		mut config: VideoConfig,
-	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		config.container = hang::catalog::Container::Legacy;
 		catalog
 			.modify(catalog.next_timestamp())
@@ -877,13 +874,14 @@ mod tests {
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		moq_mux::container::Producer::new(
 			broadcast.create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		)
 	}
 
 	fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe,
 			duration: None,
@@ -981,7 +979,7 @@ mod tests {
 			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 			moq_mux::container::Producer::new(
 				broadcast.create_track(name, info).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			)
 		};
 		let mut a = track(&mut live.broadcast().clone(), "a");
@@ -1461,8 +1459,8 @@ mod tests {
 		let bill = subscriber.bill();
 
 		let now = kio::clock::now().into_std();
-		let mut server = crate::session::rtc_config().unwrap().build(now);
-		let mut client = crate::session::rtc_config().unwrap().build(now);
+		let mut server = crate::session::rtc_config().build(now);
+		let mut client = crate::session::rtc_config().build(now);
 		let mut offer = server.sdp_api();
 		let mid = offer.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
 		let (offer, pending) = offer.apply().unwrap();

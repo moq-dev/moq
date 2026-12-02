@@ -81,6 +81,16 @@ pub struct Config {
 	pub cmaf: bool,
 }
 
+// The playlist URL may carry credentials in its userinfo or a signed query.
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Config")
+			.field("playlist", &crate::error::redact(&self.playlist).as_str())
+			.field("cmaf", &self.cmaf)
+			.finish()
+	}
+}
+
 impl Config {
 	/// Create an import configuration for `playlist`.
 	pub fn new(playlist: Url) -> Self {
@@ -230,7 +240,7 @@ impl Fetcher {
 
 		// reqwest reads rustls's process default and panics without one, so install rind's
 		// unless the host already chose a provider.
-		moq_crypto::provider::install_default()?;
+		moq_crypto::provider::install_default();
 
 		let client = Client::builder()
 			.user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
@@ -2498,6 +2508,7 @@ mod tests {
 		for (index, &micros) in stamps.iter().enumerate() {
 			let frame = moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+				decode: None,
 				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
 				payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
 				keyframe: true,
@@ -3039,6 +3050,7 @@ video.m3u8
 		let published_early = match consumer.poll_next(&kio::Waiter::noop()) {
 			Poll::Pending => false,
 			Poll::Ready(Ok(Some(snapshot))) => {
+				let snapshot = snapshot.value;
 				assert!(
 					!snapshot.video.renditions.is_empty() && !snapshot.audio.renditions.is_empty(),
 					"first catalog listed video {} and audio {}",
@@ -3056,7 +3068,7 @@ video.m3u8
 
 		if !published_early {
 			let snapshot = match consumer.poll_next(&kio::Waiter::noop()) {
-				Poll::Ready(Ok(Some(snapshot))) => snapshot,
+				Poll::Ready(Ok(Some(snapshot))) => snapshot.value,
 				other => panic!("expected the first catalog, got {other:?}"),
 			};
 			assert!(!snapshot.video.renditions.is_empty(), "video rendition missing");

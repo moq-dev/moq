@@ -248,7 +248,7 @@ async fn read_exact(recv: &mut RecvStream, want: usize) -> Result<Bytes, Error> 
 }
 
 /// What `send` answers about the bytes below `offset`, without waiting.
-fn acked(send: &SendStream, offset: &moq_quic::send::Offset) -> Poll<Result<(), Error>> {
+fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Error>> {
 	send.poll_acked(&kio::Waiter::noop(), offset)
 }
 
@@ -286,6 +286,102 @@ async fn bytes_count_as_sent_once_the_link_takes_them() {
 		assert!(
 			matches!(acked(&send, &held), Poll::Ready(Err(_))),
 			"{version:?}: the reset discarded the rest"
+		);
+	}
+}
+
+/// A byte stream whose flush a test holds, as a TLS or WebSocket buffer holds what it was
+/// handed until the socket takes it.
+struct Gated {
+	inner: Stream<DuplexStream>,
+	gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+	closed: std::sync::atomic::AtomicBool,
+	flush: Mutex<Option<std::task::Waker>>,
+}
+
+impl Gate {
+	fn set(&self, closed: bool) {
+		self.closed.store(closed, std::sync::atomic::Ordering::Release);
+		if let Some(waker) = self.flush.lock().unwrap().take() {
+			waker.wake();
+		}
+	}
+}
+
+impl Transport for Gated {
+	fn bind(&mut self, config: &Config) {
+		self.inner.bind(config);
+	}
+
+	fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
+		self.inner.poll_recv(waiter)
+	}
+
+	fn poll_ready(&mut self, _waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn send(&mut self, record: Bytes) -> Result<(), Error> {
+		self.inner.send(record)
+	}
+
+	fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		if self.gate.closed.load(std::sync::atomic::Ordering::Acquire) {
+			*self.gate.flush.lock().unwrap() = Some(waiter.waker().clone());
+			return Poll::Pending;
+		}
+		self.inner.poll_flush(waiter)
+	}
+
+	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.inner.poll_close(waiter)
+	}
+}
+
+/// What the transport only buffered is not yet sent: a stream's bytes and its finish count as
+/// acknowledged once a flush pushed them out, not when the transport took them.
+#[tokio::test(start_paused = true)]
+async fn bytes_count_as_sent_once_flushed() {
+	for &version in Version::ALL {
+		let gate = Arc::new(Gate::default());
+		let (client, server) = tokio::io::duplex(PIPE);
+		let client = Session::connect(
+			Gated {
+				inner: Stream::new(client),
+				gate: gate.clone(),
+			},
+			config(version),
+		);
+		let server = Session::accept(Stream::new(server), config(version));
+		let (client, server) = tokio::join!(client, server);
+		let client = spawn(client.expect("client handshake"));
+		let _server = spawn(server.expect("server handshake"));
+
+		gate.set(true);
+		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+		write_all(&mut send, payload(100, 1)).await;
+		send.finish().unwrap();
+		let end = send.offset();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert!(acked(&send, &end).is_pending(), "{version:?}: only buffered");
+		let mut closed = std::pin::pin!(send.closed());
+		assert!(
+			futures_poll_once(&mut closed).await.is_none(),
+			"{version:?}: FIN only buffered"
+		);
+
+		gate.set(false);
+		kio::clock::timeout(Duration::from_secs(1), closed)
+			.await
+			.expect("the flush acknowledged the FIN")
+			.unwrap();
+		assert!(
+			matches!(acked(&send, &end), Poll::Ready(Ok(()))),
+			"{version:?}: flushed"
 		);
 	}
 }
@@ -360,17 +456,17 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
 	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	let mut limits = moq_quic::Limits::default();
+	let mut limits = kuic::Limits::default();
 	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-	limits.receive_rate = Some(moq_quic::Rate::Unlimited);
-	limits.send_rate = Some(moq_quic::Rate::Unlimited);
+	limits.receive_rate = Some(kuic::Rate::Unlimited);
+	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
 	assert_eq!(
 		poll::Session::receive_window(&server).unwrap().connection,
 		std::num::NonZeroU64::new(16 << 20)
 	);
 
-	limits.send_rate = Some(moq_quic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
 	limits.send_rate = None;
 	limits.receive_window = std::num::NonZeroU64::new(1024);
@@ -579,34 +675,13 @@ async fn datagrams_need_records() {
 	));
 }
 
-/// A keep-alive that would expire before the first Pong could return is refused.
-#[tokio::test]
-async fn websocket_keep_alive_needs_room_for_a_pong() {
-	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-
-	use crate::transport::WsTransport;
-	use crate::ws::KeepAlive;
-
-	for (interval, timeout) in [(0, 30), (5, 5), (5, 1)] {
-		let (socket, _peer) = tokio::io::duplex(PIPE);
-		let ws = WebSocketStream::from_raw_socket(socket, Role::Client, None).await;
-		let keep_alive = KeepAlive::new(Duration::from_secs(interval), Duration::from_secs(timeout));
-		let result = WsTransport::new(ws, Address::Uri).with_keep_alive(keep_alive);
-		assert!(
-			matches!(result, Err(Error::InvalidConfig(_))),
-			"{interval}s / {timeout}s"
-		);
-	}
-}
-
-/// A sender that never runs out of output still sends its WebSocket keep-alive Pings, so
-/// a peer that has no keep-alive and sends nothing back does not let it time out.
+/// A sender that never runs out of output still sends its WebSocket Pings, so
+/// a peer that pings nothing and sends nothing back does not let it time out.
 #[tokio::test(start_paused = true)]
-async fn websocket_keep_alive_runs_during_continuous_output() {
+async fn websocket_ping_runs_during_continuous_output() {
 	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
-	use crate::transport::WsTransport;
-	use crate::ws::KeepAlive;
+	use crate::transport::{Ping, WsTransport};
 
 	// The sender's direction drains at 4 KiB per millisecond, far below what it queues
 	let (a, a_relay) = tokio::io::duplex(PIPE);
@@ -630,9 +705,10 @@ async fn websocket_keep_alive_runs_during_continuous_output() {
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
 	config.idle_timeout = None;
-	let a = WsTransport::new(a, Address::Uri)
-		.with_keep_alive(KeepAlive::new(Duration::from_millis(10), Duration::from_millis(500)))
-		.unwrap();
+	let a = WsTransport::new(a, Address::Uri).with_ping(Ping {
+		interval: Duration::from_millis(10),
+		timeout: Duration::from_millis(500),
+	});
 	let b = WsTransport::new(b, Address::Uri);
 	let sender = spawn(Session::new(a, Side::Client, config.clone()).unwrap());
 	let _receiver = spawn(Session::new(b, Side::Server, config).unwrap());
@@ -665,7 +741,7 @@ async fn an_application_close_is_delivered() {
 
 		for err in [server.closed().await, watcher.closed().await] {
 			assert!(
-				matches!(&err, Error::ConnectionClosed { code: 42, reason } if reason == "bye"),
+				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
 				"{version:?}: got {err:?}"
 			);
 		}
@@ -684,7 +760,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 	client.close(42, "bye");
 	assert!(matches!(
 		server.closed().await,
-		Error::ConnectionClosed { code: 42, .. }
+		Error::ApplicationClosed { code: 42, .. }
 	));
 
 	let mut data = BytesMut::new();
@@ -696,7 +772,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 		}
 	};
 	assert_eq!(&data[..], b"tail");
-	assert!(matches!(err, Error::ConnectionClosed { code: 42, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 	drop(send);
 }
 
@@ -711,10 +787,13 @@ async fn a_local_close_ends_parked_waits() {
 	assert!(futures_poll_once(&mut reading).await.is_none());
 
 	server.close(42, "bye");
-	assert!(matches!(accepting.await, Err(Error::ConnectionClosed { code: 42, .. })));
+	assert!(matches!(
+		accepting.await,
+		Err(Error::ApplicationClosed { code: 42, .. })
+	));
 	let read = reading.await;
 	assert!(
-		matches!(read, Err(Error::ConnectionClosed { code: 42, .. })),
+		matches!(read, Err(Error::ApplicationClosed { code: 42, .. })),
 		"got {read:?}"
 	);
 }
@@ -724,7 +803,7 @@ async fn dropping_the_last_handle_closes_the_session() {
 	let (client, server) = pair(config(Version::QMux01), config(Version::QMux01)).await;
 	drop(client);
 	let err = server.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 0, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 0, .. }), "got {err:?}");
 }
 
 /// A close stuck behind a peer that stopped reading gives up after [`CLOSE_TIMEOUT`]
@@ -743,7 +822,7 @@ async fn a_close_behind_a_stalled_peer_is_bounded() {
 	let start = kio::clock::now();
 	client.close(5, "stalled");
 	let err = client.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 5, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 5, .. }), "got {err:?}");
 	assert!(
 		start.elapsed() <= CLOSE_TIMEOUT + Duration::from_millis(10),
 		"took {:?}",
@@ -1020,6 +1099,61 @@ async fn a_session_without_a_socket_counts_no_wire_bytes() {
 	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
 }
 
+/// Socket statistics that report a fixed round trip and note when they are dropped, as
+/// `TcpStats` closes its duplicate descriptor.
+struct Dropped {
+	dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::SocketStats for Dropped {
+	fn rtt(&self) -> Option<Duration> {
+		Some(Duration::from_millis(42))
+	}
+}
+
+impl Drop for Dropped {
+	fn drop(&mut self) {
+		self.dropped.store(true, std::sync::atomic::Ordering::Release);
+	}
+}
+
+/// A session handle kept past its driver holds no socket statistics, which would keep the
+/// connection's descriptor open, yet still reports what they last measured.
+#[tokio::test(start_paused = true)]
+async fn a_finished_driver_releases_the_socket_stats() {
+	for finish in ["close", "drop"] {
+		let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let stats = Arc::new(Dropped {
+			dropped: dropped.clone(),
+		}) as crate::SharedSocketStats;
+		let (client, server) = tokio::io::duplex(PIPE);
+		let client = Session::connect(Stream::new(client).with_socket_stats(stats), config(Version::QMux02));
+		let server = Session::accept(Stream::new(server), config(Version::QMux02));
+		let (client, server) = tokio::join!(client, server);
+		let (client, driver) = client.expect("client handshake");
+		let _server = spawn(server.expect("server handshake"));
+		let clone = client.clone();
+
+		match finish {
+			"close" => {
+				let driver = tokio::spawn(driver);
+				client.close(0, "done");
+				driver.await.unwrap();
+			}
+			_ => drop(driver),
+		}
+		assert!(
+			dropped.load(std::sync::atomic::Ordering::Acquire),
+			"{finish}: still held"
+		);
+		assert_eq!(
+			moq_net::transport::Metrics::rtt(&clone.metrics()),
+			Some(Duration::from_millis(42)),
+			"{finish}"
+		);
+	}
+}
+
 /// A local close keeps reading the peer until it finishes, since closing a TCP socket with
 /// unread data can reset it and discard our CONNECTION_CLOSE.
 #[tokio::test(start_paused = true)]
@@ -1037,7 +1171,7 @@ async fn an_application_close_drains_the_peer() {
 		raw.shutdown().await.unwrap();
 		let err = session.closed().await;
 		assert!(
-			matches!(err, Error::ConnectionClosed { code: 42, .. }),
+			matches!(err, Error::ApplicationClosed { code: 42, .. }),
 			"{version:?}: got {err:?}"
 		);
 	}

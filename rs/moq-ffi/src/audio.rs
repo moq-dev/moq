@@ -237,16 +237,20 @@ pub enum MoqAudioRead {
 	},
 }
 
-impl From<moq_audio::decode::Read> for MoqAudioRead {
-	fn from(read: moq_audio::decode::Read) -> Self {
-		match read {
+impl MoqAudioRead {
+	/// The binding's read for `read`, or `None` for a kind this binding predates.
+	fn new(read: moq_audio::decode::Read) -> Option<Self> {
+		Some(match read {
 			moq_audio::decode::Read::Frame(frame) => Self::Frame { frame: frame.into() },
-			moq_audio::decode::Read::Gap { timestamp, duration } => Self::Gap {
+			moq_audio::decode::Read::Gap {
+				timestamp, duration, ..
+			} => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
-			moq_audio::decode::Read::End { end } => Self::End { end: end.into() },
-		}
+			moq_audio::decode::Read::End { end, .. } => Self::End { end: end.into() },
+			_ => return None,
+		})
 	}
 }
 
@@ -389,7 +393,7 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 	type Error = moq_audio::Error;
 
 	fn try_from(f: MoqAudioFrame) -> Result<Self, Self::Error> {
-		Ok(Self::new(f.data.into(), f.timestamp.try_into()?))
+		Ok(Self::new(f.timestamp.try_into()?, f.data.into()))
 	}
 }
 
@@ -402,8 +406,8 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 /// passed at publish time.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -623,9 +627,14 @@ struct ConsumerInner {
 
 impl ConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqAudioRead>, MoqError> {
-		let read = self.consumer.read().await;
-		self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
-		Ok(read?.map(MoqAudioRead::from))
+		loop {
+			let read = self.consumer.read().await;
+			self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
+			let Some(read) = read? else { return Ok(None) };
+			if let Some(read) = MoqAudioRead::new(read) {
+				return Ok(Some(read));
+			}
+		}
 	}
 }
 
@@ -722,11 +731,8 @@ impl MoqAudioConsumer {
 		// Reject malformed or unknown codec names before resolving the broadcast reference.
 		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
-		let identity = catalog_audio.identity.clone();
 		let cfg = audio_config(catalog_audio)?;
-		let resolved = broadcast
-			.resolve_inner(reference.as_deref(), identity.as_deref())
-			.await?;
+		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		let mut config = moq_audio::decode::Options::default();
 		config.output.format = output.format.into();
@@ -783,7 +789,6 @@ mod tests {
 		MoqAudio {
 			label: None,
 			broadcast: None,
-			identity: None,
 			track: None,
 			codec: codec.to_string(),
 			description: None,

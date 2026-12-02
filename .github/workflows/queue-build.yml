@@ -8,11 +8,9 @@ name: Queue build
 #
 # main's copy runs against every group's tree, and its local action comes from
 # that tree, so a PR that moves or deletes .github/actions/rust-cache fails its
-# own group: keep the old path until a later PR stops using it here.
-#
-# The caller grants `checks: write` beside `contents: read`: a called workflow
-# can only lower its caller's token, and GitHub refuses to start a run whose
-# report job asks for more.
+# own group: keep the old path until a later PR stops using it here. The same
+# holds for the recipes it runs, including on `release`, which has main's
+# recipes only as of the last cut.
 on:
   workflow_call:
 
@@ -21,19 +19,21 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: CI
     # A caller's own event decides this, so a caller run for any other event
     # still gets no runner.
     if: github.event_name == 'merge_group'
     runs-on: [self-hosted, moq-queue]
     # A merge group is one PR at build concurrency 1; `just ci` takes about 5-15
-    # minutes. Backstop a hang below the queue's 90-minute response window, so
-    # on a free runner the report below still drops the group before it
-    # expires; time waiting for a runner counts against that window too.
-    timeout-minutes: 80
+    # minutes. Backstop a hang below the queue's response window (90 minutes on
+    # `main`, 180 on `release`, set in each branch's ruleset), so on a free
+    # runner the failed build still drops the group before it expires; time
+    # waiting for a runner counts against that window too. A `release` group
+    # checks every module and then diffs the published API.
+    timeout-minutes: ${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}
     env:
-      # The diff the dispatcher selects from: the group's base, as the host gate
-      # passed its own BASE.
+      # The group's base: the diff `main`'s dispatcher selects from, as the host
+      # gate passed its own BASE, and the API baseline on `release`.
       BASE: ${{ github.event.merge_group.base_sha }}
       # A failure goes to the fixer whatever else fails, so stop at the first
       # failed module (moq-dev/moq#7466).
@@ -57,12 +57,31 @@ jobs:
         uses: ./.github/actions/rust-cache
 
       - name: Check
+        if: github.event.merge_group.base_ref != 'refs/heads/release'
         # A cancel or timeout signals only the step's own process, so exec
         # makes that just (nix develop execs it too), which passes the TERM to
         # the dispatcher; it then prints what each unfinished lane waits on.
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just ci "$BASE"
+
+      # A `release` group, a backport or a release-plz PR (the cut merges by the
+      # maintainer's bypass; see RELEASE.md), runs every module: it publishes
+      # with no Nightly behind it to catch what a diff selection skips.
+      - name: Gate
+        if: github.event.merge_group.base_ref == 'refs/heads/release'
+        run: |
+          rm -rf target/cargo-timings
+          exec nix develop --command just gate
+
+      # A backport ships as a patch, so it must keep every published API.
+      - name: API diff
+        if: github.event.merge_group.base_ref == 'refs/heads/release'
+        env:
+          API_DIFF_BASE: ${{ github.event.merge_group.base_sha }}
+          # Lists and downloads the libmoq and moq-ffi release assets.
+          GH_TOKEN: ${{ github.token }}
+        run: exec nix develop --command just api-diff --deny
 
       - name: Upload build timings
         if: ${{ !cancelled() }}
@@ -72,31 +91,3 @@ jobs:
           path: target/cargo-timings/cargo-timing-*.html
           if-no-files-found: ignore
           retention-days: 14
-
-  # The required `Queue` context, reported on the same runners. A reusable
-  # workflow's jobs report as `Queue build / <job>`, so this job posts `Queue`
-  # as a check run, which GitHub attributes to GitHub Actions as main's ruleset
-  # requires. It runs even when the build fails or is cancelled, so the group
-  # drops at once instead of at the queue's timeout. It checks nothing out and
-  # runs no code from the group.
-  report:
-    name: Report Queue
-    needs: build
-    if: always() && github.event_name == 'merge_group'
-    runs-on: [self-hosted, moq-queue]
-    timeout-minutes: 5
-    permissions:
-      checks: write
-    steps:
-      - name: Report the build's result as Queue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-          RESULT: ${{ needs.build.result }}
-        run: |
-          conclusion=failure
-          [[ "$RESULT" == success ]] && conclusion=success
-          gh api "repos/$REPO/check-runs" -f name=Queue -f head_sha="$SHA" -f status=completed -f conclusion="$conclusion" \
-            -f 'output[title]=Queue' -f "output[summary]=The queue build ended $RESULT." --silent
-          [[ "$RESULT" == success ]] || { echo "::error::the queue build ended $RESULT" >&2; exit 1; }

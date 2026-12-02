@@ -8,8 +8,9 @@
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
  * the relay wants 300 streams to the tab at once. Tiers of subscriber priority decide who gets
  * them. Exits 0 when the top tier received every group whole, every subscription ended cleanly
- * soon after the publisher finished, the lower tiers lost frames in priority order, and every
- * group the relay reset to make room came back whole when the tab fetched it; 1 otherwise.
+ * soon after the publisher finished, the lower tiers lost frames in priority order, some group
+ * the relay reset to make room stopped early, and each came back whole when the tab fetched it
+ * (a moq-lite-05/06 copy refuses fetches, so those groups stay lost); 1 otherwise.
  *
  * @module
  */
@@ -87,6 +88,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const plan: Plan = {
 	url: relay,
 	version,
+	// A moq-lite-05/06 copy serves live media alone and refuses every fetch.
+	fetch: version !== "moq-lite-05" && version !== "moq-lite-06",
 	broadcast: broadcastName,
 	tracks: TIERS.flatMap((tier) =>
 		Array.from({ length: tier.count }, (_, i) => ({
@@ -174,12 +177,11 @@ try {
 					open.delete(i);
 					continue;
 				}
-				const group = track.appendGroup(Moq.Time.Timestamp.unscaled(BigInt(sequence)));
-				open.set(i, { group, sequence });
-				group.writeFrame({
+				const group = track.appendGroup({
 					payload: new TextEncoder().encode(payload(plan.tracks[i], sequence, 0)),
-					timestamp: Moq.Time.Timestamp.unscaled(group.start),
+					timestamp: Moq.Time.Timestamp.unscaled(BigInt(sequence)),
 				});
+				open.set(i, { group, sequence });
 			} else if (current) {
 				current.group.writeFrame({
 					payload: new TextEncoder().encode(payload(plan.tracks[i], current.sequence, 1)),
@@ -231,8 +233,8 @@ if (report) {
 function judge(report: Report) {
 	if (report.version !== version) failures.push(`the tab negotiated ${report.version}, not ${version}`);
 	if (report.closed) failures.push(`the tab's session closed with ${report.closed}`);
-	// Groups that stopped early for any reason but going stale, each fetched again.
-	let fetched = 0;
+	// Groups that stopped early for any reason but going stale, each fetched again when the wire can.
+	let stopped = 0;
 
 	// Frames read per tier, the measure of who the streams went to: a live-edge reader's group
 	// goes stale as its successor starts, so most of its groups end early by design.
@@ -256,9 +258,9 @@ function judge(report: Report) {
 			// The top tier asks for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
 				fail(`group ${group.sequence} stopped after ${group.frames.length} frames: ${group.error}`);
+			if (group.stopped) stopped++;
 			// A group the relay reset to make room is still whole upstream, so a fetch returns it.
 			if (group.fetched === undefined) continue;
-			fetched++;
 			if (JSON.stringify(group.fetched) !== JSON.stringify(expected))
 				fail(`group ${group.sequence} stopped (${group.error}) and fetched ${JSON.stringify(group.fetched)}`);
 		}
@@ -284,8 +286,8 @@ function judge(report: Report) {
 	if (!(high >= mid && mid > low)) failures.push(`frames read did not follow priority: ${share.join(", ")}`);
 	// The relay makes room for a higher-priority group by resetting a lower one's stream, which
 	// gives that group up: the tab sees it stop early, not go stale, and fetches it.
-	log(`${fetched} groups stopped early and were fetched`);
-	if (fetched === 0) failures.push("no group stopped early: the relay never reset a stream to make room");
+	log(`${stopped} groups stopped early${plan.fetch ? " and were fetched" : ""}`);
+	if (stopped === 0) failures.push("no group stopped early: the relay never reset a stream to make room");
 
 	// The relay's own account, independent of what the tab reported: the tab's session is a
 	// WebTransport one negotiated on this version.

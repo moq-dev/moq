@@ -18,7 +18,7 @@ use std::{
 	task::{Poll, ready},
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashlink::LinkedHashMap;
@@ -83,8 +83,11 @@ pub enum TracksEvent {
 		/// The track's kind and properties.
 		info: Listed,
 	},
-	/// Every track this hop listed when the listing began, and still lists, has been
-	/// reported. Sent once; later events are live.
+	/// Every track this hop listed once its listing was complete, and still lists, has been
+	/// reported: at once without a [`Lister`], else once it [`synced`](Lister::synced), as a
+	/// relay's copy does on its moq-lite upstream's SYNCED. A copy of a moq-transport upstream
+	/// syncs at once with the tracks this hop already knows, since that upstream never signals a
+	/// complete list. Sent once; later events are live.
 	Synced,
 	/// A track is no longer listed, unfinished: its producer dropped or aborted before
 	/// declaring its end, or the route or handler that listed it withdrew. A handler may still
@@ -119,7 +122,7 @@ struct Entry {
 
 /// Who holds a listing, such as a session serving a peer: at most one listing of each
 /// broadcast at a time. A newer listing by the same owner ends the older with
-/// [`Error::Cancel`], so an owner's listings cost one queue per broadcast however many
+/// `Error::Stream(StreamError::Cancel)`, so an owner's listings cost one queue per broadcast however many
 /// paths or requests reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
@@ -168,19 +171,19 @@ impl ListingState {
 			queue.pending.insert(key.clone(), Pending::Add(entry.info.clone()));
 		}
 		if self.synced() {
-			queue.sync = SyncPhase::Counting(queue.pending.len());
+			queue.sync();
 		}
 		let queue = kio::Shared::new(queue);
 		let key = self.readers.insert(queue.clone());
 		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key)) {
-			self.readers.remove(older).lock().end = Some(Err(Error::Cancel));
+			self.readers.remove(older).lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
 		}
 		(queue, key)
 	}
 
 	fn release(&mut self, key: usize, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
 		// A replaced or ended reader already left, and its key may be another's now.
-		if !self.readers.get(key).is_some_and(|current| current.same_channel(queue)) {
+		if !self.readers.get(key).is_some_and(|current| current.is_clone(queue)) {
 			return;
 		}
 		self.readers.remove(key);
@@ -287,7 +290,7 @@ impl ListingState {
 
 	fn answer_remove(&mut self, key: &Key, finished: bool) -> Result<(), Error> {
 		let Some(entry) = self.live.get_mut(key).filter(|entry| entry.answered) else {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		};
 		entry.answered = false;
 		if entry.own.is_none() {
@@ -447,9 +450,10 @@ enum SyncPhase {
 	/// The listing has not synced.
 	#[default]
 	Waiting,
-	/// The listing synced: SYNCED goes out after this many more events, or once the queue
-	/// drains if that comes first.
-	Counting(usize),
+	/// The listing synced: SYNCED goes out once the reader has read these changes, which were
+	/// queued when it synced and so lead the queue. A change queued later joins none of them,
+	/// so it never postpones SYNCED.
+	Owed(HashSet<Key>),
 	/// SYNCED went out.
 	Sent,
 }
@@ -458,13 +462,7 @@ impl Queue {
 	fn add(&mut self, key: Key, info: Listed) {
 		match self.pending.get_mut(&key) {
 			Some(pending) => match *pending {
-				Pending::Remove { finished } => {
-					*pending = Pending::Readd { finished, info };
-					// The readd's extra event must not use up the count owed to changes queued behind it.
-					if let SyncPhase::Counting(left) = &mut self.sync {
-						*left += 1;
-					}
-				}
+				Pending::Remove { finished } => *pending = Pending::Readd { finished, info },
 				// A name is listed once at a time, so only its removal can be pending.
 				_ => debug_assert!(false, "a listed track was listed again"),
 			},
@@ -479,13 +477,7 @@ impl Queue {
 			// Never read: the two cancel.
 			Some(Pending::Add(_)) => {
 				self.pending.remove(key);
-			}
-			// Read, then re-added unread: the reader sees only the last removal, one event fewer.
-			Some(pending @ Pending::Readd { .. }) => {
-				*pending = Pending::Remove { finished };
-				if let SyncPhase::Counting(left) = &mut self.sync {
-					*left = left.saturating_sub(1);
-				}
+				self.dequeued(key);
 			}
 			Some(pending) => *pending = Pending::Remove { finished },
 			None => {
@@ -494,34 +486,29 @@ impl Queue {
 		}
 	}
 
-	/// The events the pending changes take to read.
-	fn events(&self) -> usize {
-		self.pending
-			.values()
-			.map(|pending| match pending {
-				Pending::Readd { .. } => 2,
-				_ => 1,
-			})
-			.sum()
+	/// The change queued under `key` left the queue, so SYNCED no longer waits on it.
+	fn dequeued(&mut self, key: &Key) {
+		if let SyncPhase::Owed(owed) = &mut self.sync {
+			owed.remove(key);
+		}
 	}
 
-	/// The listing synced: SYNCED goes out once what is queued now has been read, or
-	/// earlier if the queue drains first.
+	/// The listing synced: SYNCED goes out once what is queued now has been read.
 	fn sync(&mut self) {
 		if let SyncPhase::Waiting = self.sync {
-			self.sync = SyncPhase::Counting(self.events());
+			self.sync = SyncPhase::Owed(self.pending.keys().cloned().collect());
 		}
 	}
 
 	/// The listing's answer restarted before this reader was told it synced.
 	fn unsync(&mut self) {
-		if let SyncPhase::Counting(_) = self.sync {
+		if let SyncPhase::Owed(_) = self.sync {
 			self.sync = SyncPhase::Waiting;
 		}
 	}
 
 	fn is_ready(&self) -> bool {
-		self.end.is_some() || !self.pending.is_empty() || matches!(self.sync, SyncPhase::Counting(_))
+		self.end.is_some() || !self.pending.is_empty() || matches!(self.sync, SyncPhase::Owed(_))
 	}
 
 	fn next(&mut self) -> Result<Option<TracksEvent>, Error> {
@@ -542,21 +529,25 @@ impl Queue {
 			}
 			None => {}
 		}
-		if let SyncPhase::Counting(left) = self.sync
-			&& (left == 0 || self.pending.is_empty())
+		if let SyncPhase::Owed(owed) = &self.sync
+			&& owed.is_empty()
 		{
 			self.sync = SyncPhase::Sent;
 			return Ok(Some(TracksEvent::Synced));
 		}
 		let (key, pending) = self.pending.pop_front().expect("a ready queue has a pending change");
-		if let SyncPhase::Counting(left) = &mut self.sync {
-			*left -= 1;
-		}
 		Ok(Some(match pending {
-			Pending::Add(info) => TracksEvent::Added { name: key.1, info },
-			Pending::Remove { finished } => removal(key, finished),
+			// Its add stays queued in place, so SYNCED still waits on it if it did.
 			Pending::Readd { finished, info } => {
 				self.pending.insert_front(key.clone(), Pending::Add(info));
+				removal(key, finished)
+			}
+			Pending::Add(info) => {
+				self.dequeued(&key);
+				TracksEvent::Added { name: key.1, info }
+			}
+			Pending::Remove { finished } => {
+				self.dequeued(&key);
 				removal(key, finished)
 			}
 		}))
@@ -573,7 +564,7 @@ fn removal((kind, name): Key, finished: bool) -> TracksEvent {
 
 /// The tracks a broadcast lists, from [`Consumer::tracks`].
 ///
-/// Reports every track listed when it was created, then [`TracksEvent::Synced`], then
+/// Reports every track listed once the listing is complete, then [`TracksEvent::Synced`], then
 /// each change as it happens, until the broadcast ends: a clean end comes after each
 /// track that left before it, and a track still listed then ends unfinished. Listing a broadcast never
 /// requests a track: subscribe to each listed one through [`Consumer::track`].
@@ -622,7 +613,7 @@ impl Consumer {
 	}
 
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
-	/// [`Error::Cancel`].
+	/// `Error::Stream(StreamError::Cancel)`.
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
@@ -704,13 +695,13 @@ impl Lister {
 	}
 
 	/// Stop listing a track that left unfinished, reported as [`TracksEvent::Removed`].
-	/// Fails with [`Error::NotFound`] if this answer does not list that kind and name.
+	/// Fails with `Error::Stream(StreamError::NotFound)` if this answer does not list that kind and name.
 	pub fn remove(&self, kind: Kind, name: impl Into<Arc<str>>) -> Result<(), Error> {
 		self.unlist((kind, name.into()), false)
 	}
 
 	/// Stop listing a track that finished, reported as [`TracksEvent::Finished`]. Fails with
-	/// [`Error::NotFound`] if this answer does not list that kind and name.
+	/// `Error::Stream(StreamError::NotFound)` if this answer does not list that kind and name.
 	pub fn finish(&self, kind: Kind, name: impl Into<Arc<str>>) -> Result<(), Error> {
 		self.unlist((kind, name.into()), true)
 	}
@@ -738,7 +729,8 @@ impl Lister {
 
 	/// End every current reader as if the broadcast ended, and withdraw the answer, as
 	/// when the publisher behind the handler ends its broadcast first. A later reader
-	/// asks again.
+	/// asks again. An origin's front reading this broadcast keeps its own readers on the
+	/// last answer until the broadcast closes, so end it too.
 	pub fn end(&self) {
 		self.detach(Ok(()));
 	}
@@ -771,6 +763,7 @@ impl Drop for Lister {
 mod tests {
 	use super::super::Info;
 	use super::*;
+	use crate::frame::Frame;
 
 	/// An event as `+name`, `-name`, `~name` (finished), or `synced`, a datagram track's name
 	/// prefixed `d:`.
@@ -868,6 +861,103 @@ mod tests {
 		assert_eq!(events, ["-a", "+a", "+b", "synced"]);
 	}
 
+	/// Re-adds of tracks the reader saw, queued after SYNCED was owed, never postpone it.
+	#[test]
+	fn readds_after_sync_never_postpone_synced() {
+		let key = |name: &str| (Kind::Track, Arc::from(name));
+		let info = || Listed::Track(track::Info::default());
+		let mut queue = Queue::default();
+		queue.sync();
+		let mut events = Vec::new();
+		// An order that kept a re-add ahead of a counted SYNCED forever.
+		for name in ["a", "b", "a", "a", "b", "b", "a", "a"] {
+			if events.iter().any(|event| event == "synced") {
+				break;
+			}
+			queue.remove(&key(name), false);
+			queue.add(key(name), info());
+			events.push(show(queue.next().unwrap().unwrap()));
+		}
+		assert_eq!(events, ["synced"]);
+	}
+
+	/// Under random churn and reads, the reader's view stays consistent, SYNCED follows every
+	/// track listed throughout since the sync within two reads per change then queued, and a
+	/// drained reader sees exactly the live set.
+	#[test]
+	fn random_churn_keeps_synced_complete_and_prompt() {
+		use rand::{RngExt, SeedableRng};
+		use std::collections::BTreeSet;
+
+		let key = |name: &str| (Kind::Track, Arc::from(name));
+		let info = || Listed::Track(track::Info::default());
+		for seed in 0..256u64 {
+			let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+			let mut queue = Queue::default();
+			let mut live = BTreeSet::new();
+			let mut seen = BTreeSet::new();
+			// Tracks listed throughout since the sync, and the reads SYNCED may still take.
+			let mut owed: Option<(BTreeSet<String>, usize)> = None;
+			let mut sent = false;
+			let read = |queue: &mut Queue,
+			            seen: &mut BTreeSet<String>,
+			            owed: &mut Option<(BTreeSet<String>, usize)>,
+			            sent: &mut bool| {
+				let event = show(queue.next().unwrap().unwrap());
+				if event == "synced" {
+					let (throughout, _) = owed.take().expect("SYNCED before the listing synced");
+					assert!(
+						throughout.is_subset(seen),
+						"seed {seed}: {throughout:?} unseen at SYNCED"
+					);
+					*sent = true;
+					return;
+				}
+				if let Some((_, left)) = owed {
+					*left = left
+						.checked_sub(1)
+						.unwrap_or_else(|| panic!("seed {seed}: SYNCED postponed"));
+				}
+				let name = event[1..].to_string();
+				match &event[..1] {
+					"+" => assert!(seen.insert(name), "seed {seed}: added twice"),
+					_ => assert!(seen.remove(&name), "seed {seed}: removed unseen"),
+				}
+			};
+			for _ in 0..200 {
+				match rng.random_range(0..10) {
+					0..5 => {
+						let name = format!("t{}", rng.random_range(0..6));
+						if live.remove(&name) {
+							queue.remove(&key(&name), false);
+							if let Some((throughout, _)) = &mut owed {
+								throughout.remove(&name);
+							}
+						} else {
+							queue.add(key(&name), info());
+							live.insert(name);
+						}
+					}
+					5 if owed.is_none() && !sent => {
+						queue.sync();
+						owed = Some((live.clone(), 2 * queue.pending.len()));
+					}
+					_ if queue.is_ready() => read(&mut queue, &mut seen, &mut owed, &mut sent),
+					_ => {}
+				}
+			}
+			if !sent {
+				queue.sync();
+				owed.get_or_insert_with(|| (live.clone(), 2 * queue.pending.len()));
+			}
+			while queue.is_ready() {
+				read(&mut queue, &mut seen, &mut owed, &mut sent);
+			}
+			assert!(sent, "seed {seed}: never synced");
+			assert_eq!(seen, live, "seed {seed}: drained view differs");
+		}
+	}
+
 	#[test]
 	fn tracks_present_arrive_before_synced() {
 		let broadcast = Info::new().produce();
@@ -911,7 +1001,7 @@ mod tests {
 		let clone = early.clone();
 		early.finish();
 		drop(clone);
-		late.abort(Error::Cancel);
+		late.abort(Error::Stream(crate::StreamError::Cancel));
 		drop(gone);
 		assert_eq!(drain(&mut tracks), ["~d:early", "-d:late", "-d:gone"]);
 
@@ -944,7 +1034,10 @@ mod tests {
 		lister.synced();
 		assert_eq!(drain(&mut tracks), ["+b", "+d:b"]);
 		lister.finish(Kind::Datagrams, "b").unwrap();
-		assert!(matches!(lister.remove(Kind::Datagrams, "b"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.remove(Kind::Datagrams, "b"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		lister.remove(Kind::Track, "b").unwrap();
 		assert_eq!(drain(&mut tracks), ["~d:b", "-b"]);
 	}
@@ -1063,7 +1156,7 @@ mod tests {
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		assert_eq!(drain(&mut tracks), ["+a", "+b", "synced"]);
 		drop(a);
-		b.abort(Error::Cancel).unwrap();
+		b.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["-a", "-b"]);
 	}
 
@@ -1081,7 +1174,7 @@ mod tests {
 		drop(a);
 		drop(b);
 		let c = c.finish().unwrap();
-		c.abort(Error::Cancel).unwrap();
+		c.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["~a", "-b", "-c"]);
 	}
 
@@ -1113,7 +1206,10 @@ mod tests {
 		lister.finish(Kind::Track, "up").unwrap();
 		lister.remove(Kind::Track, "gone").unwrap();
 		assert_eq!(drain(&mut tracks), ["~up", "-gone"]);
-		assert!(matches!(lister.finish(Kind::Track, "up"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.finish(Kind::Track, "up"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 
 	/// A clean end reports each track that left before it, and how, but not one the reader
@@ -1157,8 +1253,11 @@ mod tests {
 			lister.finish(Kind::Track, "up").unwrap();
 			match abort {
 				true => {
-					lister.abort(Error::Cancel);
-					assert_eq!(drain(&mut tracks), [format!("error: {}", Error::Cancel)]);
+					lister.abort(Error::Stream(crate::StreamError::Cancel));
+					assert_eq!(
+						drain(&mut tracks),
+						[format!("error: {}", Error::Stream(crate::StreamError::Cancel))]
+					);
 				}
 				false => {
 					lister.end();
@@ -1201,8 +1300,10 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["synced"]);
 		let request = broadcast.reserve_unlisted_track("a").unwrap();
 		let a = request.accept(None);
-		let mut group = a.append_group(crate::Timestamp::unscaled(0)).unwrap();
-		group.write_frame(crate::Timestamp::unscaled(0), vec![7]).unwrap();
+		let mut group = a.append_empty(crate::Timestamp::unscaled(0)).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::unscaled(0), vec![7]))
+			.unwrap();
 		group.finish().unwrap();
 
 		let waiter = kio::Waiter::noop();
@@ -1230,10 +1331,10 @@ mod tests {
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
 		assert!(!handle.is_closed());
-		handle.abort(Error::Cancel);
+		handle.abort(Error::Stream(crate::StreamError::Cancel));
 		assert!(handle.is_closed());
 		assert_eq!(drain(&mut tracks), ["-a"]);
-		assert!(a.append_group(crate::Timestamp::unscaled(0)).is_err());
+		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
 		let _again = broadcast.create_track("a", None).unwrap();
 		assert_eq!(drain(&mut tracks), ["+a"]);
 	}
@@ -1250,7 +1351,7 @@ mod tests {
 		drop(a);
 		assert!(handle.is_closed());
 		assert_eq!(drain(&mut tracks), ["-a"]);
-		handle.abort(Error::Cancel);
+		handle.abort(Error::Stream(crate::StreamError::Cancel));
 		assert_eq!(drain(&mut tracks), NONE);
 	}
 
@@ -1276,7 +1377,7 @@ mod tests {
 		// Listing asks the handler for nothing.
 		dynamic.assert_no_request();
 
-		let _resolved = consumer.resolve_track("x", None).unwrap();
+		let _resolved = consumer.resolve_track(&"x".into(), None).unwrap();
 		let _x = dynamic.assert_request().accept(None);
 		assert_eq!(drain(&mut tracks), NONE);
 	}
@@ -1306,8 +1407,9 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["synced", "+c", "+d", "+e"]);
 	}
 
+	/// A track removed before it was read owes SYNCED nothing, and a later change follows it.
 	#[test]
-	fn a_removal_of_a_seen_track_may_precede_synced() {
+	fn a_cancelled_track_owes_synced_nothing() {
 		let broadcast = Info::new().produce();
 		let a = broadcast.create_track("a", None).unwrap();
 		let _b = broadcast.create_track("b", None).unwrap();
@@ -1316,7 +1418,7 @@ mod tests {
 		assert_eq!(next(&mut tracks).as_deref(), Some("+a"));
 		drop(a);
 		drop(c);
-		assert_eq!(drain(&mut tracks), ["+b", "-a", "synced"]);
+		assert_eq!(drain(&mut tracks), ["+b", "synced", "-a"]);
 	}
 
 	#[test]
@@ -1368,7 +1470,10 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["+up", "synced"]);
 
 		lister.remove(Kind::Track, "up").unwrap();
-		assert!(matches!(lister.remove(Kind::Track, "up"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.remove(Kind::Track, "up"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		assert_eq!(drain(&mut tracks), ["-up"]);
 
 		assert!(lister.poll_unwanted(&waiter).is_pending());
@@ -1398,8 +1503,11 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		lister.add("up", track::Info::default()).unwrap();
-		lister.abort(Error::NotFound);
-		assert_eq!(drain(&mut tracks), [format!("error: {}", Error::NotFound)]);
+		lister.abort(Error::Stream(crate::StreamError::NotFound));
+		assert_eq!(
+			drain(&mut tracks),
+			[format!("error: {}", Error::Stream(crate::StreamError::NotFound))]
+		);
 		assert!(
 			matches!(lister.poll_unwanted(&waiter), Poll::Ready(Ok(()))),
 			"a failed reader is not demand"
@@ -1441,7 +1549,10 @@ mod tests {
 		let mut elsewhere = other.consume().tracks_as(owner).unwrap();
 		let mut stranger = broadcast.consume().tracks_as(Owner::new()).unwrap();
 		let mut newer = broadcast.consume().tracks_as(owner).unwrap();
-		assert_eq!(drain(&mut older), [format!("error: {}", Error::Cancel)]);
+		assert_eq!(
+			drain(&mut older),
+			[format!("error: {}", Error::Stream(crate::StreamError::Cancel))]
+		);
 		assert_eq!(drain(&mut newer), ["+a", "synced"]);
 		assert_eq!(
 			drain(&mut elsewhere),

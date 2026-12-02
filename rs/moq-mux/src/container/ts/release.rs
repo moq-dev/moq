@@ -163,6 +163,7 @@ impl Spread {
 		self.sent += due;
 		Some(Frame {
 			timestamp,
+			decode: None,
 			duration: None,
 			payload: self.frame.payload.slice(from..to),
 			keyframe: self.frame.keyframe && from == 0,
@@ -270,7 +271,7 @@ impl Release {
 			match catalog.poll_next(waiter) {
 				Poll::Ready(Ok(Some(snapshot))) => {
 					self.cataloged = true;
-					self.update_catalog(&snapshot)?
+					self.update_catalog(&snapshot.value)?
 				}
 				Poll::Ready(Ok(None)) => self.catalog = None,
 				Poll::Ready(Err(err)) => self.leave(err)?,

@@ -20,9 +20,13 @@ import { Duration } from "@moq/clock";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
 
-// Append the group after the newest on a scale-less track: its start is the next key.
-function appendNext(track: Moq.Track.Producer): Moq.Group.Producer {
-	return track.appendGroup(Moq.Time.Timestamp.unscaled((track.largest()?.group ?? -1n) + 1n));
+// Append the group after the newest on a scale-less track, opened with the first of `payloads`
+// and holding the rest: its start is the next key.
+function appendNext(track: Moq.Track.Producer, [first, ...rest]: Uint8Array[]): Moq.Group.Producer {
+	const timestamp = Moq.Time.Timestamp.unscaled((track.largest()?.group ?? -1n) + 1n);
+	const group = track.appendGroup({ payload: first, timestamp });
+	for (const payload of rest) group.writeFrame({ payload, timestamp });
+	return group;
 }
 
 install();
@@ -43,14 +47,27 @@ const cached = mode === "cached";
 const history = mode === "history";
 const late = mode === "late";
 const fetch = mode === "fetch";
+const meta = mode === "meta";
 if (
 	!url ||
 	!path ||
 	!["publish", "subscribe"].includes(role) ||
-	![undefined, "drop", "join", "compress", "datagram", "status", "cached", "history", "late", "fetch"].includes(mode)
+	![
+		undefined,
+		"drop",
+		"join",
+		"compress",
+		"datagram",
+		"status",
+		"cached",
+		"history",
+		"late",
+		"fetch",
+		"meta",
+	].includes(mode)
 ) {
 	throw new Error(
-		"usage: tail.ts publish|subscribe URL BROADCAST [VERSION [drop|join|compress|datagram|status|cached|history|late|fetch]]",
+		"usage: tail.ts publish|subscribe URL BROADCAST [VERSION [drop|join|compress|datagram|status|cached|history|late|fetch|meta]]",
 	);
 }
 
@@ -71,14 +88,11 @@ function frames(sequence: number): Uint8Array[] {
 function write(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	for (let sequence = 0; sequence < GROUPS; sequence++) {
-		const group = appendNext(track);
 		if (drop && sequence === 1) {
-			group.abort(new Error("cut"));
+			appendNext(track, frames(sequence).slice(0, 1)).abort();
 			continue;
 		}
-		for (const payload of frames(sequence))
-			group.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(group.start) });
-		group.finish();
+		appendNext(track, frames(sequence)).finish();
 	}
 	track.finish();
 }
@@ -89,11 +103,13 @@ function write(track: Moq.Track.Producer) {
  */
 function serveHistory(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
-	const live = track.createGroup(BigInt(GROUPS - 1));
-	for (const payload of frames(GROUPS - 1))
-		live.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(live.start) });
-	live.finish();
+	const timestamp = Moq.Time.Timestamp.unscaled(BigInt(GROUPS - 1));
+	const [first, ...rest] = frames(GROUPS - 1);
+	// Opened first, so the groups below the live one stay owed to it rather than skipped.
 	const requests = track.requests();
+	const live = requests.createGroup({ payload: first, timestamp });
+	for (const payload of rest) live.writeFrame({ payload, timestamp });
+	live.finish();
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			for (let sequence = fill.wanted(); sequence !== undefined; sequence = fill.wanted()) {
@@ -132,7 +148,7 @@ try {
 		const broadcastPublication = origin.route(Moq.Path.from(path), { hidden: true });
 		const broadcast = broadcastPublication.broadcast;
 		if (datagram) {
-			// Untimed: each datagram's timestamp is unscaled at its sequence, which the OBJECT_DATAGRAM carries as its group ID.
+			// Untimed: each datagram's timestamp is unscaled at its bare key, which the OBJECT_DATAGRAM carries as its group ID.
 			const track = broadcast.createDatagrams("tail");
 			if (!track) throw new Error("the track already exists");
 			broadcastPublication.announce();
@@ -142,7 +158,10 @@ try {
 				while (track.priority.peek() === undefined) await track.priority.changed();
 				for (let sequence = 0; sequence < GROUPS; sequence++) {
 					assert.equal((await commands.next()).value, `datagram ${sequence}`, "missing datagram command");
-					track.append(Moq.Time.Timestamp.unscaled(BigInt(sequence)), new Uint8Array(900).fill(sequence));
+					track.write({
+						timestamp: Moq.Time.Timestamp.unscaled(BigInt(sequence)),
+						payload: new Uint8Array(900).fill(sequence),
+					});
 				}
 				const ack = await commands.next();
 				assert.equal(ack.value, "clean end", "reader did not acknowledge a clean end");
@@ -165,9 +184,7 @@ try {
 			if (history) serveHistory(track);
 			let head: Moq.Group.Producer | undefined;
 			if (late) {
-				head = appendNext(track);
-				for (const payload of frames(0).slice(0, LATE_HEAD))
-					head.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(head.start) });
+				head = appendNext(track, frames(0).slice(0, LATE_HEAD));
 			}
 			broadcastPublication.announce();
 			const lines = createInterface({ input: process.stdin });
@@ -177,12 +194,7 @@ try {
 				for (const payload of frames(0).slice(LATE_HEAD))
 					head.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(head.start) });
 				head.finish();
-				for (let sequence = 1; sequence < LATE_GROUPS; sequence++) {
-					const group = appendNext(track);
-					for (const payload of frames(sequence))
-						group.writeFrame({ payload, timestamp: Moq.Time.Timestamp.unscaled(group.start) });
-					group.finish();
-				}
+				for (let sequence = 1; sequence < LATE_GROUPS; sequence++) appendNext(track, frames(sequence)).finish();
 				track.finish();
 				track.close();
 			} else if (!status && !cached && !history) {
@@ -215,14 +227,13 @@ try {
 				for (let sequence = 0; sequence < GROUPS; sequence++) {
 					const frame = await track.recv();
 					assert(frame, "missing datagram");
-					assert.equal(frame.sequence, BigInt(sequence), "wrong datagram sequence");
 					assert.equal(frame.payload.byteLength, 900, "truncated datagram");
 					assert(
 						frame.payload.every((byte) => byte === sequence),
 						"corrupt datagram",
 					);
-					// An untimed datagram's timestamp is unscaled at its sequence.
-					assert.equal(frame.timestamp.key, BigInt(sequence), "datagram timestamp is not its sequence");
+					// An untimed datagram's timestamp is its bare key.
+					assert.equal(frame.timestamp.value, sequence, "datagram timestamp is not its key");
 					process.stdout.write(`datagram ${sequence}\n`);
 				}
 				console.error("datagram clean groups=0,1,2,3 bytes=3600");
@@ -240,7 +251,39 @@ try {
 				await request.active.changed();
 				broadcast = request.active.peek();
 			}
-			if (fetch) {
+			if (meta) {
+				// A metadata subscription: every group, each frame's declared size, no payload.
+				const track = broadcast.meta("tail").subscribe({ ranges: [{ start: 0n }] });
+				try {
+					const seen: number[] = [];
+					for (;;) {
+						const group = await track.recvGroup();
+						if (!group) break;
+						try {
+							assert(group.start < GROUPS, `unexpected group ${group.start}`);
+							for (const [index, want] of frames(Number(group.start)).entries()) {
+								const header = await group.nextHeader();
+								assert(header, "short group");
+								assert.equal(
+									header.size,
+									want.length,
+									`wrong size of frame ${index} in group ${group.start}`,
+								);
+							}
+							assert.equal(await group.nextHeader(), undefined, "extra frame");
+							seen.push(Number(group.start));
+						} finally {
+							group.close();
+						}
+					}
+					seen.sort((a, b) => a - b);
+					assert.deepEqual(seen, [0, 1, 2, 3]);
+					assert.deepEqual(await track.finished(), { group: BigInt(GROUPS), frame: 0 });
+					console.error("tail meta clean end=4 groups=0,1,2,3 frames=4");
+				} finally {
+					track.close();
+				}
+			} else if (fetch) {
 				const group = await broadcast.track("tail").fetchGroup(1n);
 				try {
 					await read(group);

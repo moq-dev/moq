@@ -42,7 +42,19 @@ Agent's choices, for the implementer to revisit:
   moq-tokio `Server` whose `server::Config::sim` binds it on a
   `quic::driver::sim::Host`, peers dial through `cluster::Options::sim`, and
   clients through `client::Config::sim`, all on one `Network`.
-- No turmoil or madsim: `kio::clock::sim` and `moq_quic::sim` already give a
+- No turmoil or madsim: `kio::clock::sim` and `kuic::sim` already give a
   seeded scheduler and network with no shims.
+- Run with [exact replay](/quest/m4/kio-sim-exact-replay.md), so std hash
+  order and tokio's `select!` order replay from the seed too, with each case
+  and each proptest shrink step in its own fresh process.
+- Keep host time out of the run: the QUIC fixture's certificate takes its
+  validity from `now_utc()` (`rs/moq-tokio/src/tls.rs`), which can change the
+  certificate's length and so the datagram sizes the simulated links
+  schedule. Use fixed certificate material and simulated TLS time.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Exact replay](/quest/m4/kio-sim-exact-replay.md) - a failing seed
+  replays exactly only once hash and `select!` order follow it

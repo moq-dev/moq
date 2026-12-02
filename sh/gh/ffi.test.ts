@@ -69,7 +69,11 @@ test("Dart reuses the shared libraries and builds only what they lack", async ()
 	const nightly = await read("nightly");
 	// Nightly dry-runs Dart through the coordinator; a second call would upload the same artifacts again.
 	expect(nightly.jobs["release-dart-ffi"]).toBeUndefined();
-	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({ contents: "write", "id-token": "write" });
+	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({
+		actions: "read",
+		contents: "write",
+		"id-token": "write",
+	});
 });
 
 test("wrapper gates preserve trusted tag inputs and inspect only their publisher", async () => {
@@ -96,7 +100,7 @@ test("wrapper gates preserve trusted tag inputs and inspect only their publisher
 });
 
 // The tag patterns the `release tags` ruleset protects (infra/README.md).
-const PROTECTED = /^moq-(relay|cli|boy|c|gst|ffi|dart)-v$/;
+const PROTECTED = /^(moq-(relay|cli|gst|ffi|dart)|libmoq|c|cpp)-v$/;
 
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
 	for (const [file, job] of [

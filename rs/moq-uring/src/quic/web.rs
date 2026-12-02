@@ -681,7 +681,7 @@ impl Session {
 		Poll::Ready(self.map_err(err))
 	}
 	/// Return connection-level QUIC statistics.
-	pub fn stats(&self) -> moq_quic::connection::Stats {
+	pub fn stats(&self) -> kuic::connection::Stats {
 		self.conn.stats()
 	}
 	/// The QUIC connection carrying this session.
@@ -779,8 +779,10 @@ impl moq_net::transport::poll::Session for Session {
 	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
 		Some(Self::receive_window(self))
 	}
+	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
+	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
-		self.conn.reset_stream_at()
+		self.web.is_none() && self.conn.reset_stream_at()
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
@@ -788,14 +790,9 @@ impl moq_net::transport::poll::Session for Session {
 		quic.receive_window = limits.receive_window;
 		Self::set_limits(self, quic).map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
-	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(
-		&self,
-		keep_alive: moq_net::transport::KeepAlive,
-	) -> Result<(), moq_net::transport::KeepAliveError> {
-		self.conn
-			.set_keep_alive(super::KeepAlive::new(keep_alive.soft, keep_alive.hard))
-			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
+	/// QUIC probes a quiet peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
 	}
 	fn poll_liveness(
 		&self,

@@ -175,14 +175,14 @@ async fn every_backend_matches_independent_reference() {
 			)
 			.await
 			.unwrap();
-		let wire = moq_mux::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = moq_mux::catalog::hang::Wire::try_from(&config).unwrap();
 		let mut encoded = moq_mux::container::Consumer::new(track, wire);
 		let mut packets = Vec::new();
 		while let Some(read) = encoded.read().await.unwrap() {
 			match read {
 				moq_mux::container::Read::Frame { frame, .. } => packets.push(frame.payload),
 				moq_mux::container::Read::End { .. } => {}
-				moq_mux::container::Read::Gap { .. } => panic!("fixture has no gap"),
+				other => panic!("fixture has only frames and ends: {other:?}"),
 			}
 		}
 		let mut backends: Vec<Box<dyn Backend>> = Vec::new();

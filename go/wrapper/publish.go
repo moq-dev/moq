@@ -73,16 +73,18 @@ type BroadcastRequests struct {
 	inner *ffi.MoqBroadcastRequests
 }
 
-// RequestedTrack waits for the next subscriber-requested track.
+// RequestedTrack waits for the next subscriber-requested track, returning (nil, nil) once
+// the broadcast closes.
 func (d *BroadcastRequests) RequestedTrack(ctx context.Context) (*TrackRequest, error) {
-	inner, err := bridge.CallHandle(ctx, nil, d.inner.RequestedTrack)
-	if err != nil {
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedTrack)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &TrackRequest{inner: inner}, nil
+	return &TrackRequest{inner: *inner}, nil
 }
 
-// All ranges over subscriber-requested tracks until the dynamic source ends.
+// All ranges over subscriber-requested tracks until the broadcast closes, a call errors, or
+// the loop breaks.
 func (d *BroadcastRequests) All(ctx context.Context) iter.Seq2[*TrackRequest, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedTrack)
 }
@@ -200,30 +202,16 @@ func (t *TrackProducer) Requests() (*TrackRequests, error) {
 	return &TrackRequests{inner: inner}, nil
 }
 
-// AppendGroup starts the next group at start, converted to the track's timescale
-// (on a scale-less track, Unscaled at the group's key); write frames into it, then
-// Finish. A start at or before a group the track holds is refused.
-func (t *TrackProducer) AppendGroup(start Timestamp) (*GroupProducer, error) {
-	inner, err := t.inner.AppendGroup(start)
+// AppendGroup starts the next group with frame as its first frame, starting at the
+// frame's timestamp converted to the track's timescale (on a scale-less track, Unscaled
+// at the group's key); write more frames into it, then Finish. A start at or before a
+// group the track holds is refused.
+func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.AppendGroup(frame)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupProducer{inner: inner}, nil
-}
-
-// CreateGroup creates a group with an explicit start.
-func (t *TrackProducer) CreateGroup(start uint64) (*GroupProducer, error) {
-	inner, err := t.inner.CreateGroup(start)
-	if err != nil {
-		return nil, err
-	}
-	return &GroupProducer{inner: inner}, nil
-}
-
-// SkipGroups declares that groups start up to the exclusive end will never be
-// produced, so readers move past them. Creating a group there then fails.
-func (t *TrackProducer) SkipGroups(start, end uint64) error {
-	return t.inner.SkipGroups(start, end)
 }
 
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
@@ -320,9 +308,18 @@ func (g *GroupProducer) FinishAt(end uint64) error {
 	return g.inner.FinishAt(end)
 }
 
-// Abort terminates the group with an application error code.
-func (g *GroupProducer) Abort(errorCode uint16) error {
-	return g.inner.Abort(errorCode)
+// Abort gives up this copy of the group for now: its readers end with a cancel, and a
+// reader still owed it asks the track's requests for it again. A finished group only
+// releases this handle. Use Skip for a group that will never exist.
+func (g *GroupProducer) Abort() error {
+	return g.inner.Abort()
+}
+
+// Skip gives up the group for good: it will never be produced. Its readers end with a
+// skip, and creating it again fails. A finished group was produced after all, so it fails
+// with Closed.
+func (g *GroupProducer) Skip() error {
+	return g.inner.Skip()
 }
 
 // TrackRequests yields the fills readers of one track need: runs of groups the cache lacks.
@@ -330,18 +327,50 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill.
+// RequestedFill waits for the next fill, failing with the track's cause once it is aborted.
+// (nil, nil) is for a track no reader can ask a fill of again, which this handler never sees
+// yet: it holds the track open, so a finished or released track keeps asking while readers do.
+// Cancel it to stop serving.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
-	inner, err := bridge.CallHandle(ctx, nil, d.inner.RequestedFill)
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
+	if err != nil || inner == nil {
+		return nil, err
+	}
+	return &Fill{inner: *inner}, nil
+}
+
+// All ranges over fills until the track ends, a call errors, or the loop breaks.
+func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
+	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
+}
+
+// CreateGroup creates a group at its first frame's timestamp, below the newest group or
+// not, for out-of-order or replayed tracks. A group below it the track never produced
+// stays owed while this handle (or another) lives, so a reader waits on it; once the
+// last one is cancelled or released, those groups are skipped. A group already skipped
+// is refused.
+func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := d.inner.CreateGroup(frame)
 	if err != nil {
 		return nil, err
 	}
-	return &Fill{inner: inner}, nil
+	return &GroupProducer{inner: inner}, nil
 }
 
-// All ranges over fills until the dynamic source ends.
-func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
-	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
+// SkipGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will never be produced, so readers move past them. A skip is final: creating a
+// group there then fails, while a group already finished keeps what it is and one still
+// being written ends skipped.
+func (d *TrackRequests) SkipGroups(start, end uint64) error {
+	return d.inner.SkipGroups(start, end)
+}
+
+// DropGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will not be produced: each drops as not found, so readers move past it. Unlike
+// a skip it says nothing of whether a group ever existed, and a drop is not final:
+// CreateGroup may create one again. A group already written keeps what it is.
+func (d *TrackRequests) DropGroups(start, end uint64) error {
+	return d.inner.DropGroups(start, end)
 }
 
 // Cancel stops current and future requested-fill waits.
@@ -398,7 +427,8 @@ func (f *Fill) WantedChanged(ctx context.Context) (*uint64, error) {
 }
 
 // Accept inserts group start and returns a producer for it. The first group
-// starts at Start's frame, so its frames keep their indices.
+// starts at Start's frame, so its frames keep their indices. On a timed track,
+// frame 0 must be stamped at start, the group's name, or its write fails.
 func (f *Fill) Accept(start uint64) (*GroupProducer, error) {
 	inner, err := f.inner.Accept(start)
 	if err != nil {

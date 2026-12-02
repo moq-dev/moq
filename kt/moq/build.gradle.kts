@@ -15,10 +15,12 @@
 // dependency substitution below, so tests run against freshly-built bindings.
 // release-kt-lib.yml publishes only once those bindings match a released tag.
 //
-// Publishing uses com.vanniktech.maven.publish; CI runs
-// `:moq:publishAndReleaseToMavenCentral`. Credentials come from env vars set by
-// release-kt-lib.yml (ORG_GRADLE_PROJECT_*). Signing is only wired up when a key
-// is present (see mavenPublishing below), so keyless local and fork-PR builds work.
+// Publishing uses com.vanniktech.maven.publish for the POM, javadoc, and
+// signatures; release-kt-ffi.yml and release-kt-lib.yml stage it with
+// publishToMavenLocal and upload it to maven.moq.dev with infra/maven/upload.py.
+// The signing key comes from env vars (ORG_GRADLE_PROJECT_*). Signing is only
+// wired up when a key is present (see mavenPublishing below), so keyless local
+// and fork-PR builds work.
 
 import com.android.build.api.dsl.LibraryExtension
 import com.vanniktech.maven.publish.JavadocJar
@@ -144,7 +146,8 @@ if (androidEnabled) {
         namespace = "dev.moq"
         compileSdk = 35
         defaultConfig {
-            minSdk = 24
+            // dev.moq:moq-ffi's floor: its MediaCodec video codec needs API 26.
+            minSdk = 26
         }
         compileOptions {
             sourceCompatibility = JavaVersion.VERSION_17
@@ -159,12 +162,10 @@ if (androidEnabled) {
 }
 
 mavenPublishing {
-    // Bundle the Dokka-generated KDoc HTML as the javadoc jar. Without this the
-    // KMP default is an empty javadoc jar, so javadoc.io (which mirrors whatever
-    // Maven Central holds) would serve a docless page.
+    // Bundle the Dokka-generated KDoc HTML as the javadoc jar, rather than the
+    // KMP default's empty one, so an IDE shows the KDoc.
     configure(KotlinMultiplatform(javadocJar = JavadocJar.Dokka("dokkaGeneratePublicationHtml")))
 
-    publishToMavenCentral(automaticRelease = true)
     // Only sign when a key is actually configured. signAllPublications() registers a
     // *required* sign task, so calling it unconditionally makes publishToMavenLocal
     // fail ("no configured signatory") on fork-PR dry-runs, which run without secrets.

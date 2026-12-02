@@ -32,9 +32,6 @@
 //! An SPS that allows reordering, or that this cannot read, passes unchanged.
 
 use bytes::Bytes;
-use h264_reader::nal::sps::{PicOrderCntType, SeqParameterSet};
-use h264_reader::nal::{Nal, RefNal, UnitType};
-use h264_reader::rbsp::BitRead;
 use moq_mux::codec::annexb;
 
 /// `nal_unit_type` of a sequence parameter set.
@@ -123,9 +120,9 @@ impl Sequences {
 								true
 							}
 							// openh264 outputs by `profile_idc` alone.
-							None => matches!(u8::from(parsed.profile_idc), BASELINE | SCALABLE_BASELINE),
+							None => matches!(parsed.profile_idc, BASELINE | SCALABLE_BASELINE),
 						};
-						self.sps[usize::from(parsed.seq_parameter_set_id.id())] = Some(output);
+						self.sps[usize::from(parsed.seq_parameter_set_id)] = Some(output);
 					}
 				}
 				PPS => {
@@ -166,44 +163,41 @@ impl Sequences {
 
 /// A PPS NAL unit's own ID and the ID of the SPS it uses.
 fn pps_ids(nal: &[u8]) -> Option<(u8, u8)> {
-	let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
-	let pps = u8::try_from(bits.read_ue("pic_parameter_set_id").ok()?).ok()?;
-	let sps = u8::try_from(bits.read_ue("seq_parameter_set_id").ok()?)
-		.ok()
-		.filter(|&id| id < 32)?;
+	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
+	let pps = bits.read_ue().ok()?;
+	let sps = bits.read_ue_max(31).ok()?;
 	Some((pps, sps))
 }
 
 /// The `pic_parameter_set_id` of a slice NAL unit.
 fn slice_pps(nal: &[u8]) -> Option<u8> {
-	let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
-	bits.read_ue("first_mb_in_slice").ok()?;
-	bits.read_ue("slice_type").ok()?;
-	u8::try_from(bits.read_ue("pic_parameter_set_id").ok()?).ok()
+	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
+	// first_mb_in_slice, then slice_type.
+	bits.read_ue::<u32>().ok()?;
+	bits.read_ue::<u32>().ok()?;
+	bits.read_ue().ok()
 }
 
 /// Parses an SPS NAL unit, or `None` when it is malformed.
-fn parse_sps(nal: &[u8]) -> Option<SeqParameterSet> {
-	let parsed = RefNal::new(nal, &[], true);
-	if parsed.header().ok()?.nal_unit_type() != UnitType::SeqParameterSet {
+fn parse_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
+	// The forbidden zero bit set makes no NAL unit openh264 would take.
+	if nal.first()? & 0x80 != 0 {
 		return None;
 	}
-	SeqParameterSet::from_bits(parsed.rbsp_bits()).ok()
+	kodecs_h264::Sps::parse(nal).ok()
 }
 
 /// Returns the SPS NAL unit `nal` relabelled, when it is one of a Main or High
 /// stream whose pictures come out in decoding order.
-fn relabel_sps(nal: &[u8], sps: &SeqParameterSet) -> Option<Vec<u8>> {
-	let reorder = sps
-		.vui_parameters
-		.as_ref()
-		.and_then(|vui| vui.bitstream_restrictions.as_ref())
-		.map(|restrictions| restrictions.max_num_reorder_frames);
-	if !matches!(sps.pic_order_cnt, PicOrderCntType::TypeTwo) && reorder != Some(0) {
+fn relabel_sps(nal: &[u8], sps: &kodecs_h264::Sps) -> Option<Vec<u8>> {
+	let vui = &sps.vui_parameters;
+	let reorder =
+		(sps.vui_parameters_present_flag && vui.bitstream_restriction_flag).then_some(vui.max_num_reorder_frames);
+	if sps.pic_order_cnt_type != 2 && reorder != Some(0) {
 		return None;
 	}
 
-	match u8::from(sps.profile_idc) {
+	match sps.profile_idc {
 		// The profile is the first payload byte, which is never an emulation
 		// prevention byte, so the rest stays as it is.
 		HIGH => {
@@ -213,10 +207,10 @@ fn relabel_sps(nal: &[u8], sps: &SeqParameterSet) -> Option<Vec<u8>> {
 		}
 		MAIN => {
 			let (&header, payload) = nal.split_first()?;
-			let rbsp = main_as_high(&unescape(payload))?;
+			let rbsp = main_as_high(&kodecs_h264::unescape(payload))?;
 			let mut out = Vec::with_capacity(rbsp.len() + 4);
 			out.push(header);
-			escape(&rbsp, &mut out);
+			kodecs_h264::escape(&rbsp, &mut out);
 			Some(out)
 		}
 		_ => None,
@@ -288,35 +282,6 @@ impl BitWriter {
 	}
 }
 
-/// Removes the emulation prevention bytes from a NAL unit's payload (7.4.1).
-fn unescape(payload: &[u8]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(payload.len());
-	let mut zeros = 0;
-	for &byte in payload {
-		if zeros >= 2 && byte == 3 {
-			zeros = 0;
-			continue;
-		}
-		zeros = if byte == 0 { zeros + 1 } else { 0 };
-		out.push(byte);
-	}
-	out
-}
-
-/// Appends `rbsp` to `out` with emulation prevention bytes, so no start code
-/// prefix appears inside the NAL unit (7.4.1).
-fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-	let mut zeros = 0;
-	for &byte in rbsp {
-		if zeros >= 2 && byte <= 3 {
-			out.push(3);
-			zeros = 0;
-		}
-		zeros = if byte == 0 { zeros + 1 } else { 0 };
-		out.push(byte);
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -339,35 +304,19 @@ mod tests {
 		relabel_sps(nal, &parse_sps(nal)?)
 	}
 
-	fn parse(nal: &[u8]) -> SeqParameterSet {
-		SeqParameterSet::from_bits(RefNal::new(nal, &[], true).rbsp_bits()).expect("a valid SPS")
-	}
-
-	/// Escaping undoes unescaping, including at a run of zeros.
-	#[test]
-	fn emulation_prevention_round_trips() {
-		let payload = [
-			0x4d, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x03,
-		];
-		let rbsp = unescape(&payload);
-		assert_eq!(rbsp, [0x4d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03]);
-		let mut escaped = Vec::new();
-		escape(&rbsp, &mut escaped);
-		assert_eq!(escaped, payload);
+	fn parse(nal: &[u8]) -> kodecs_h264::Sps {
+		kodecs_h264::Sps::parse(nal).expect("a valid SPS")
 	}
 
 	/// A Main SPS comes back as Scalable Baseline in High syntax, and says
 	/// everything else it said before.
 	#[test]
 	fn a_main_sps_gains_the_high_syntax() {
-		let before = parse(VAAPI_MAIN);
-		assert_eq!(u8::from(before.profile_idc), MAIN);
+		let mut before = parse(VAAPI_MAIN);
+		assert_eq!(before.profile_idc, MAIN);
 		let after = parse(&sps(VAAPI_MAIN).expect("relabelled"));
-		assert_eq!(u8::from(after.profile_idc), SCALABLE_BASELINE);
-		assert_eq!(
-			format!("{after:?}"),
-			format!("{before:?}").replacen("ProfileIdc(77)", "ProfileIdc(83)", 1)
-		);
+		before.profile_idc = SCALABLE_BASELINE;
+		assert_eq!(after, before);
 	}
 
 	/// A High SPS changes in its profile byte alone.
@@ -430,7 +379,7 @@ mod tests {
 			assert_eq!(before.len(), after.len());
 			for (before, after) in before.iter().zip(&after) {
 				match before[0] & 0x1f {
-					SPS => assert_eq!(u8::from(parse(after).profile_idc), SCALABLE_BASELINE),
+					SPS => assert_eq!(parse(after).profile_idc, SCALABLE_BASELINE),
 					_ => assert_eq!(before, after),
 				}
 			}

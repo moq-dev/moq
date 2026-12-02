@@ -90,13 +90,13 @@ struct Relay {
 /// carries identities, for a client that opts in with `--connect-version`. Its generated
 /// certificate is trusted blindly, since nothing but loopback reaches it.
 async fn relay() -> Relay {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
-		.chain(moq_net::Versions::all().iter().copied())
+		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let relay = moq_relay::Relay::load(config).await.expect("test relay");
@@ -111,7 +111,8 @@ async fn relay() -> Relay {
 const LITE_07: &str = "moq-lite-07-wip";
 
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
-	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_moq"));
+	let mut command =
+		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
 	// The guard on host timers is for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
@@ -539,7 +540,7 @@ async fn the_same_identity_within_the_follow_continues() {
 		.with_publisher(origin.consume())
 		.with_reconnect(false);
 	let url: url::Url = relay.url.parse().unwrap();
-	let connection = client.connect(url.clone()).established().await.unwrap();
+	let connection = client.connect(url.clone()).await.unwrap();
 	let mut export = export_with(&relay, &lite07, &["--follow", "4s"]);
 	let output = export.output.clone();
 
@@ -565,13 +566,13 @@ async fn the_same_identity_within_the_follow_continues() {
 	let old = relay.origin.request("demo", None).await.unwrap();
 	assert_eq!(old.info().identity.as_ref(), Some(&identity));
 	let clock = catalog.snapshot().sync.clock;
-	connection.abort(moq_net::Error::Cancel);
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	connection.closed().await.unwrap();
 	kio::clock::timeout(TIMEOUT, old.closed())
 		.await
 		.expect("the relay observes the lost publication");
 	let mark = output.lock().unwrap().len().next_multiple_of(188);
-	let connection = client.connect(url).established().await.unwrap();
+	let connection = client.connect(url).await.unwrap();
 	let back = kio::clock::timeout(TIMEOUT, relay.origin.follow("demo", None).unwrap().available())
 		.await
 		.expect("the relay observes the returning publication")
@@ -873,7 +874,7 @@ fn redundant_import(relay: &Relay, feed: &tokio::sync::mpsc::UnboundedSender<Chi
 		LITE_07,
 		"--quic-idle-timeout",
 		"2s",
-		"--quic-keep-alive",
+		"--quic-ping-interval",
 		"500ms",
 	];
 	let mut child = moq(relay, &global)
@@ -1085,8 +1086,8 @@ async fn next_identity(announced: &mut moq_net::origin::Routes) -> moq_net::Iden
 #[ignore = "real-time process test: just rs cli-export"]
 async fn a_passthrough_export_ends_with_its_redundant_importer() {
 	let relay = relay().await;
-	let demo = moq_net::Pattern::literal("demo").unwrap();
-	let mut announced = relay.origin.filter(&demo).unwrap().routes();
+	let demo = moq_net::Prefixes::from(moq_net::Prefix::try_from("demo").unwrap());
+	let mut announced = relay.origin.scope("", &demo).unwrap().routes();
 	let (feed, feeding) = redundant_feed();
 	let mut first = redundant_import(&relay, &feed, &["--passthrough"]);
 	let incumbent = next_identity(&mut announced).await;
@@ -1147,11 +1148,12 @@ async fn repair_refuses_a_locked_recording() {
 
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
-	let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_moq"))
-		.env_remove("KIO_DENY_HOST_TIMERS")
-		.args(["repair", "mp4"])
-		.arg(path)
-		.output();
+	let output =
+		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"))
+			.env_remove("KIO_DENY_HOST_TIMERS")
+			.args(["repair", "mp4"])
+			.arg(path)
+			.output();
 	kio::clock::timeout(TIMEOUT, output)
 		.await
 		.expect("repair never exited")

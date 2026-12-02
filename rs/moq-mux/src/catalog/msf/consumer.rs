@@ -36,9 +36,10 @@ impl<E: CatalogExt> Consumer<E> {
 	}
 
 	/// Get the next catalog update, converted to a [`Catalog<E>`](crate::catalog::hang::Catalog),
-	/// or `None` once the track ends with no further updates.
+	/// and the timestamp of the frame carrying it, or `None` once the track ends with no further
+	/// updates.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Catalog<E>>>> {
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
@@ -64,7 +65,7 @@ impl<E: CatalogExt> Consumer<E> {
 					};
 					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
 					catalog.check_renditions()?;
-					return Poll::Ready(Ok(Some(catalog)));
+					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
 				}
 				None => self.group = None,
 			}

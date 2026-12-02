@@ -25,9 +25,9 @@
 //! (resolving the broadcast name from a verified token), skip the routers and
 //! call [`whip::accept`] (ingest) / [`whep::accept`] (egress) from your own
 //! handler. Return the [`Response::answer`] in your HTTP response, then run
-//! [`Response::run`] to drive the media session for its lifetime. The routers and
-//! the `axum` re-export sit behind the default `server` feature, so such an
-//! embedder can drop them with `default-features = false`.
+//! [`Response::run`] to drive the media session for its lifetime. The routers sit
+//! behind the default `server` feature, so such an embedder can drop them and axum
+//! with `default-features = false`.
 //!
 //! ## Runtime
 //!
@@ -108,7 +108,8 @@ mod tests {
 			.await
 			.expect("output catalog timed out")
 			.expect("read output catalog")
-			.expect("output catalog ended");
+			.expect("output catalog ended")
+			.value;
 		let (track_name, config) = catalog.audio.renditions.iter().next().expect("output Opus rendition");
 		let track = broadcast
 			.track(track_name)
@@ -248,9 +249,7 @@ mod tests {
 
 		let local = udp.local_addr().unwrap();
 		let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
-		let mut rtc = crate::session::rtc_config()
-			.unwrap()
-			.build(kio::clock::now().into_std());
+		let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
 		for addr in socket.locals() {
 			rtc.add_local_candidate(str0m::Candidate::host(*addr, "udp").unwrap());
 		}

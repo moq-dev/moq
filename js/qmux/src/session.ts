@@ -1,14 +1,4 @@
-import {
-	Duration,
-	Elapsed,
-	Instant,
-	type Interval,
-	interval,
-	MissedTickBehavior,
-	now,
-	sleepUntil,
-	timeout,
-} from "@moq/clock";
+import { Duration, Elapsed, Instant, now, sleepUntil, timeout } from "@moq/clock";
 import { Credit, StreamLimit, Window } from "./credit.ts";
 import {
 	resetCode,
@@ -69,23 +59,16 @@ export interface Config {
 	maxDatagramFrameSize?: bigint | null;
 }
 
-/** How long a peer may go unheard: stale after `soft`, closed after `hard`. See {@link Session.keepAlive}. */
-export interface KeepAlive {
-	/** How long the peer may go unheard before it counts as stale. A QX_PING goes out every half of it while it stays unheard. */
-	soft: Duration;
-	/** How long the peer may go unheard before the session closes. */
-	hard: Duration;
-}
+/**
+ * The smallest idle timeout a session runs with, whatever the peer advertises.
+ *
+ * QMux has no probe timeout to floor it at, as QUIC does at three of them, so a peer advertising
+ * a tiny idle timeout would otherwise set our probe rate. Rust's kuic floors at the same value.
+ */
+const MIN_IDLE_TIMEOUT = Duration.secs(1);
 
-/** A keep-alive in force. */
-interface Liveness {
-	config: KeepAlive;
-	stale: boolean;
-	/** When this keep-alive last sent a QX_PING. */
-	pinged: Instant;
-	/** Ends the keep-alive's timer, when the session ends or another keep-alive replaces it. */
-	stop: AbortController;
-}
+/** How many probe intervals the peer may go unheard before it counts as stale. */
+const STALE_INTERVALS = 2;
 
 const DEFAULT_CONFIG: Required<Config> = {
 	maxStreams: 100n,
@@ -776,18 +759,21 @@ export class Session implements WebTransport {
 
 	// QMux01 idle-timeout tracking (engaged once we've received the peer's params).
 	#lastRecvAt = now();
-	#lastSendAt = now();
-	// Deadline bookkeeping for #idleActivityAt: the newest receive observed, the
-	// send last allowed to restart the deadline, and whether a send may restart it.
-	#recvSeen = Instant.ZERO;
+	// The send that last restarted the idle deadline, and whether the next send may, which
+	// each receive allows once; see #idleActivityAt.
 	#sendResetAt = Instant.ZERO;
 	#sendCredit = true;
 	#nextPingSeq = 0;
+	// When the last keep-alive QX_PING went out.
+	#lastPingAt = Instant.ZERO;
 	// Highest sequence seen in a received QX_PING request (draft-02 requires them
-	// to strictly increase). Undefined until the first request arrives.
+	// to strictly increase), which the response always answers. Undefined until the
+	// first request arrives.
 	#lastPingRecv?: bigint;
-	#idleTimer?: Interval;
-	#liveness?: Liveness;
+	// Stops the idle loop, which a restart or the session's end replaces.
+	#idleStop?: AbortController;
+	// The peer went unheard for STALE_INTERVALS probe intervals; see {@link stale}.
+	#stale = false;
 	// Settles on the next change to `stale`, or the session's end; see {@link staleChanged}.
 	#staleChanged = Promise.withResolvers<void>();
 
@@ -1010,7 +996,10 @@ export class Session implements WebTransport {
 		this.#scheduler = new SendScheduler(sink, {
 			first: params,
 			onActivity: () => {
-				this.#lastSendAt = now();
+				if (this.#sendCredit) {
+					this.#sendResetAt = now();
+					this.#sendCredit = false;
+				}
 			},
 			// A failed write leaves the session unable to send anything, even if the
 			// socket hasn't reported closing yet.
@@ -1028,8 +1017,10 @@ export class Session implements WebTransport {
 		this.#connCredit = new Credit(0n);
 		this.#bidiStreamCredit = new Credit(0n);
 		this.#uniStreamCredit = new Credit(0n);
-		// Our own idle deadline applies until the peer's parameters arrive.
-		this.#startIdleTimerIfEnabled();
+		// Our own idle deadline applies until the peer's parameters arrive, counted from the
+		// open rather than construction, so a slow WebSocket open doesn't eat the window.
+		this.#lastRecvAt = now();
+		this.#startIdleTimer();
 		// The handshake deadline also covers qmux-00 and a disabled idle timeout, so
 		// a peer that never sends its parameters can't hold `ready` forever.
 		const handshake = this.#config.handshakeTimeout;
@@ -1043,8 +1034,9 @@ export class Session implements WebTransport {
 
 	#onData(data: Uint8Array) {
 		this.#lastRecvAt = now();
-		if (this.#liveness?.stale) {
-			this.#liveness.stale = false;
+		this.#sendCredit = true;
+		if (this.#stale) {
+			this.#stale = false;
 			this.#notifyStale();
 		}
 		// The WebSocket binding makes an empty message a no-op on every version, unlike an
@@ -1101,6 +1093,10 @@ export class Session implements WebTransport {
 				throw new Error("QX_TRANSPORT_PARAMETERS must be the first frame");
 			}
 		}
+		// Draft-00 has no QX_PING.
+		if (!usesRecords(this.#version) && (frame.type === "ping_request" || frame.type === "ping_response")) {
+			throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "QX_PING on qmux-00");
+		}
 
 		if (frame.type === "stream") {
 			this.#handleStreamFrame(frame);
@@ -1152,15 +1148,17 @@ export class Session implements WebTransport {
 			}
 			pushDatagram(this.#datagrams, frame.data);
 		} else if (frame.type === "ping_request") {
-			// Draft-02: request sequence numbers must strictly increase.
-			if (this.#version === "qmux-02") {
-				if (this.#lastPingRecv !== undefined && frame.sequence <= this.#lastPingRecv) {
-					throw new Error("QX_PING request sequence must strictly increase");
-				}
-				this.#lastPingRecv = frame.sequence;
+			// One response answers every request up to its sequence, so an older request
+			// never replaces the answer to a newer one still queued.
+			let answer = frame.sequence;
+			const last = this.#lastPingRecv;
+			if (last !== undefined && answer <= last) {
+				// Draft-02: request sequence numbers must strictly increase.
+				if (this.#version === "qmux-02") throw new Error("QX_PING request sequence must strictly increase");
+				answer = last;
 			}
-			// Respond to ping requests
-			this.#sendPriorityFrame({ type: "ping_response", sequence: frame.sequence });
+			this.#lastPingRecv = answer;
+			this.#sendPriorityFrame({ type: "ping_response", sequence: answer });
 		} else if (frame.type === "ping_response") {
 			// Draft-02: a response must echo a sequence we actually sent (0..nextPingSeq).
 			if (this.#version === "qmux-02" && frame.sequence >= BigInt(this.#nextPingSeq)) {
@@ -1179,7 +1177,7 @@ export class Session implements WebTransport {
 	}
 
 	#handleTransportParameters(params: TransportParams) {
-		if (this.#paramsReceived) return;
+		if (this.#paramsReceived) throw new Error("duplicate QX_TRANSPORT_PARAMETERS");
 		// Record-framed drafts: an advertised max_record_size MUST NOT go below the
 		// default minimum. Omitted values decode to the default, so only an explicit
 		// smaller value trips this (TRANSPORT_PARAMETER_ERROR).
@@ -1229,45 +1227,28 @@ export class Session implements WebTransport {
 			stream.send.credit.increaseMax(sendLimit);
 		}
 
-		// The peer's limit may be shorter than ours.
-		this.#startIdleTimerIfEnabled();
+		// The peer's limit may be shorter than ours, and probing starts now.
+		this.#startIdleTimer();
 		this.#readyResolve();
 	}
 
 	/**
-	 * Probe a quiet peer and report it {@link stale} before closing on it.
-	 *
-	 * A QX_PING goes out each half of `soft` the peer stays unheard, {@link stale} turns true once
-	 * all of `soft` passes, and the session closes once `hard` does. Any frame the peer sends counts
-	 * as hearing it, so a busy session sends no probe. Replaces any keep-alive already running.
-	 *
-	 * Throws before {@link ready} resolves, on qmux-00, which has no QX_PING, on a `soft` under
-	 * 2 ns or longer than `hard`, and on a `hard` longer than the negotiated idle timeout, which
-	 * stays in force as a backstop.
+	 * Whether this session can probe a quiet peer and so report it {@link stale}: true once the
+	 * WebSocket opens on qmux-01 or later, false on qmux-00, which has no QX_PING. With neither
+	 * side's idle timeout it never probes, and the peer stays live.
 	 */
-	keepAlive(config: KeepAlive): void {
-		if (this.#closed) throw this.#closed;
-		if (!this.#paramsReceived) throw new Error("keep-alive needs the peer's transport parameters; await ready");
-		if (!usesRecords(this.#version)) throw new Error("qmux-00 has no QX_PING to probe the peer with");
-		// Mirrors Rust, where half of a 1 ns `soft` rounds to a zero probe interval.
-		if (config.soft.lt(Duration.nanos(2)) || config.soft.gt(config.hard)) {
-			throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
-		}
-		const idle = this.#effectiveIdleTimeoutMs();
-		if (idle !== 0n && config.hard.gt(Duration.millis(Number(idle)))) {
-			throw new RangeError(`keep-alive hard limit ${config.hard} is longer than the idle timeout ${idle}ms`);
-		}
-		const previous = this.#liveness;
-		previous?.stop.abort();
-		const liveness: Liveness = { config, stale: false, pinged: Instant.ZERO, stop: new AbortController() };
-		this.#liveness = liveness;
-		if (previous?.stale) this.#notifyStale();
-		void this.#keepAliveLoop(liveness);
+	get probes(): boolean {
+		return usesRecords(this.#version);
 	}
 
-	/** Whether the peer went unheard for the {@link keepAlive}'s `soft` limit. */
+	/**
+	 * Whether the peer went unheard for twice the probe interval; the next frame it sends makes
+	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout, so one late
+	 * or lost probe doesn't turn it stale. Only the idle timeout closes the session. Always false
+	 * when {@link probes} is, and when neither side has an idle timeout, since nothing probes.
+	 */
 	get stale(): boolean {
-		return this.#liveness?.stale ?? false;
+		return this.#stale;
 	}
 
 	/** Settles once {@link stale} changes, or the session ends. */
@@ -1280,39 +1261,6 @@ export class Session implements WebTransport {
 		const changed = this.#staleChanged;
 		this.#staleChanged = Promise.withResolvers();
 		changed.resolve();
-	}
-
-	// Sleeps until the keep-alive's next deadline, reading when the peer was last heard on each
-	// wake: hearing only moves the deadlines later, so a sleep never needs cutting short.
-	async #keepAliveLoop(liveness: Liveness) {
-		const { soft, hard } = liveness.config;
-		const half = soft.div(2);
-		for (;;) {
-			if (this.#closed || this.#liveness !== liveness) return;
-			const at = now();
-			const heard = this.#lastRecvAt;
-			if (at.since(heard).ge(hard)) {
-				this.#end({ clean: false, cause: new Error("keep-alive timeout") });
-				return;
-			}
-			if (!liveness.stale && at.since(heard).ge(soft)) {
-				liveness.stale = true;
-				this.#notifyStale();
-			}
-			let probe = heard.max(liveness.pinged).saturatingAdd(half);
-			if (at.ge(probe)) {
-				this.#ping();
-				liveness.pinged = at;
-				probe = at.saturatingAdd(half);
-			}
-			let next = probe.min(heard.saturatingAdd(hard));
-			if (!liveness.stale) next = next.min(heard.saturatingAdd(soft));
-			try {
-				await sleepUntil(next, { signal: liveness.stop.signal, ref: false });
-			} catch {
-				return; // Replaced, or the session ended.
-			}
-		}
 	}
 
 	/** Send a QX_PING request. */
@@ -1331,12 +1279,12 @@ export class Session implements WebTransport {
 		}
 	}
 
-	/** Effective idle timeout in ms, or 0 if disabled.
+	/** Negotiated idle timeout in ms, or 0 if disabled.
 	 *
-	 * Per RFC 9000 §10.1, the effective value is `min(our, peer)` of the non-zero advertised values
+	 * Per RFC 9000 §10.1, the negotiated value is `min(our, peer)` of the non-zero advertised values
 	 * (or the single non-zero one). If both are zero, idle timeouts are disabled.
 	 */
-	#effectiveIdleTimeoutMs(): bigint {
+	#negotiatedIdleTimeoutMs(): bigint {
 		if (!usesRecords(this.#version)) return 0n;
 		const a = this.#ourParams.maxIdleTimeout;
 		const b = this.#peerParams.maxIdleTimeout;
@@ -1347,35 +1295,80 @@ export class Session implements WebTransport {
 		return a < b ? a : b;
 	}
 
-	#startIdleTimerIfEnabled() {
-		this.#idleTimer?.close();
-		this.#idleTimer = undefined;
-		const timeoutMs = this.#effectiveIdleTimeoutMs();
-		if (timeoutMs === 0n) return;
-		// Poll at a fraction of the timeout - frequent enough to trigger pings on time
-		// but not so frequent it burns CPU on otherwise-quiet sessions.
-		const timeout = Duration.millis(Number(timeoutMs));
-		const timer = interval(Duration.millis(Math.max(50, Number(timeoutMs) / 6)));
-		timer.setMissedTickBehavior(MissedTickBehavior.Delay);
-		this.#idleTimer = timer;
-		void this.#idleLoop(timer, timeout);
+	/** The idle timeout this session runs with, floored at {@link MIN_IDLE_TIMEOUT}, or undefined if disabled. */
+	#idleTimeout(): Duration | undefined {
+		const ms = this.#negotiatedIdleTimeoutMs();
+		if (ms === 0n) return undefined;
+		return Duration.millis(Number(ms)).max(MIN_IDLE_TIMEOUT);
 	}
 
-	async #idleLoop(timer: Interval, timeout: Duration) {
-		// The first tick is immediate; the first check belongs one period in.
-		let first = true;
+	/**
+	 * How long the peer may go unheard before a probe, or undefined until the peer's parameters
+	 * arrive on a draft that carries QX_PING: 3/10 of the idle timeout, so a lost probe has room
+	 * for another before either side times out, as QUIC derives its PING interval. With neither
+	 * side's idle timeout nothing probes, so a server that sleeps between messages stays asleep.
+	 */
+	#probeInterval(): Duration | undefined {
+		if (!this.#paramsReceived || !this.probes) return undefined;
+		return this.#idleTimeout()?.mul(3).div(10);
+	}
+
+	#startIdleTimer() {
+		this.#idleStop?.abort();
+		this.#idleStop = undefined;
+		const timeout = this.#idleTimeout();
+		const probe = this.#probeInterval();
+		if (timeout === undefined && probe === undefined) return;
+		const stop = new AbortController();
+		this.#idleStop = stop;
+		void this.#idleLoop(timeout, probe, stop.signal);
+	}
+
+	// Sleeps until the idle deadline, the next probe, or the peer turning stale, whichever is
+	// first, reading the activity on each wake: it only moves them later, so a sleep never needs
+	// cutting short.
+	async #idleLoop(timeout: Duration | undefined, probe: Duration | undefined, stop: AbortSignal) {
 		for (;;) {
+			if (this.#closed || stop.aborted) return;
+			const at = now();
+			let next: Instant | undefined;
+			if (timeout !== undefined) {
+				const expiry = this.#idleActivityAt().saturatingAdd(timeout);
+				if (at.ge(expiry)) {
+					// No frames have been sent or received within the negotiated limit. Abnormal:
+					// without a rejection this is indistinguishable from a graceful close(), which
+					// also settles with closeCode 0.
+					this.#end({ clean: false, cause: new Error("idle timeout") });
+					return;
+				}
+				next = expiry;
+			}
+			if (probe !== undefined) {
+				// Probe the peer once it has been unheard for the interval, whatever we sent
+				// meanwhile, so even a one-way sender draws an answer before the deadline.
+				let probeAt = this.#lastRecvAt.max(this.#lastPingAt).saturatingAdd(probe);
+				if (at.ge(probeAt)) {
+					this.#ping();
+					this.#lastPingAt = at;
+					probeAt = at.saturatingAdd(probe);
+				}
+				next = next === undefined ? probeAt : next.min(probeAt);
+				if (!this.#stale) {
+					const staleAt = this.#lastRecvAt.saturatingAdd(probe.mul(STALE_INTERVALS));
+					if (at.ge(staleAt)) {
+						this.#stale = true;
+						this.#notifyStale();
+					} else {
+						next = next.min(staleAt);
+					}
+				}
+			}
+			if (next === undefined) return;
 			try {
-				await timer.tick();
+				await sleepUntil(next, { signal: stop });
 			} catch {
-				return; // #end closed the timer.
+				return; // Restarted, or the session ended.
 			}
-			if (this.#closed) {
-				timer.close();
-				return;
-			}
-			if (!first) this.#idleTick(timeout);
-			first = false;
 		}
 	}
 
@@ -1385,39 +1378,16 @@ export class Session implements WebTransport {
 	 * A received frame always restarts the timer: it is the only direct proof the
 	 * peer is still there. A send restarts it too, but at most once per receive
 	 * (RFC 9000 §10.1). That proviso is what keeps the deadline reachable: our own
-	 * keep-alive pings advance `#lastSendAt`, so counting every send would let them
-	 * restart the very deadline they exist to test, and a peer that goes silent
-	 * while its socket still accepts our writes would never be reclaimed.
+	 * keep-alive pings are sends, so counting every send would let them restart the
+	 * very deadline they exist to test, and a peer that goes silent while its socket
+	 * still accepts our writes would never be reclaimed.
 	 *
 	 * Crediting the first send after each receive is what still lets a mostly
 	 * one-way sender stay open - its peer answers the keep-alive, and each answer
 	 * re-arms the credit.
 	 */
 	#idleActivityAt(): Instant {
-		if (this.#lastRecvAt.gt(this.#recvSeen)) {
-			this.#recvSeen = this.#lastRecvAt;
-			this.#sendCredit = true;
-		}
-		if (this.#sendCredit && this.#lastSendAt.gt(this.#sendResetAt)) {
-			this.#sendResetAt = this.#lastSendAt;
-			this.#sendCredit = false;
-		}
-		return this.#recvSeen.max(this.#sendResetAt);
-	}
-
-	#idleTick(timeout: Duration) {
-		const at = now();
-		if (at.since(this.#idleActivityAt()).gt(timeout)) {
-			// No frames have been sent or received within the negotiated limit. Abnormal:
-			// without a rejection this is indistinguishable from a graceful close(), which
-			// also settles with closeCode 0.
-			this.#end({ clean: false, cause: new Error("idle timeout") });
-			return;
-		}
-		// Keep-alive: nudge the peer when our outbound side has been silent for a third
-		// of the timeout. Any frame counts as activity, so this only fires when truly idle.
-		// Nothing to keep alive before the peer has spoken at all.
-		if (this.#paramsReceived && at.since(this.#lastSendAt).gt(timeout.div(3))) this.#ping();
+		return this.#lastRecvAt.max(this.#sendResetAt);
 	}
 
 	/** Encode the next window update owed to the peer, or undefined once none is.
@@ -1696,7 +1666,6 @@ export class Session implements WebTransport {
 	#maxStreamPayload(id: Stream.Id, offset: bigint): bigint {
 		const peerMax = Frame.maxStreamPayload(this.#version, this.#sendFrameBudget(), id, offset);
 		const compatibilityMax = BigInt(Frame.MAX_FRAME_PAYLOAD);
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 		const max = peerMax < compatibilityMax ? peerMax : compatibilityMax;
 		// Unreachable with a conforming peer: max_record_size is validated against
 		// the draft-01 minimum on arrival. Guard anyway - a zero budget would make
@@ -1744,7 +1713,6 @@ export class Session implements WebTransport {
 			// apply the compatibility ceiling for released receivers.
 			const start = send.offset;
 			const payloadMax = this.#maxStreamPayload(id, start);
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
 
 			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));
@@ -1980,9 +1948,8 @@ export class Session implements WebTransport {
 		if (end.clean) this.#closedResolve({ closeCode: end.code, reason: end.reason });
 		else this.#closedReject(new SessionError(error.message, { cause: error }));
 
-		this.#idleTimer?.close();
-		this.#idleTimer = undefined;
-		this.#liveness?.stop.abort();
+		this.#idleStop?.abort();
+		this.#idleStop = undefined;
 		this.#notifyStale();
 
 		// A clean end ends the incoming readables; an abort errors them with its cause.

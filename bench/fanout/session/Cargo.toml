@@ -12,8 +12,14 @@ publish = false
 bytes = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["rt", "time"] }
-kio = { git = "https://github.com/kixel-ai/kio", rev = "866ef062d86cf4bd81e1f6766baaf95e3f687671" }
+kio = { path = "../../../rs/kio" }
 moq-net = { path = "../../../rs/moq-net", features = ["async"] }
+
+# `bench/fanout.py rewrite` turns one on for a revision whose moq-net predates one-`Frame`
+# writes, so the harness still measures it.
+[features]
+write-pair = []
+write-split = []
 
 [profile.release]
 codegen-units = 1

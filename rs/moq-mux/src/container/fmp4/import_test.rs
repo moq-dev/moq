@@ -207,14 +207,84 @@ fn in_band_entries_without_parameter_sets_keep_visual_dimensions() {
 	}
 }
 
+/// An H.264 sample entry whose size disagrees with its SPS publishes the SPS's, which is what a
+/// decoder outputs.
+#[test]
+fn h264_size_comes_from_the_sps() {
+	let avcc = mp4_atom::Avcc::new(
+		crate::codec::h264::fixtures::SPS_FIELD,
+		crate::codec::h264::fixtures::PPS,
+	)
+	.unwrap();
+	let config = video_config(mp4_atom::Codec::Avc1(mp4_atom::Avc1 {
+		avcc,
+		visual: mp4_atom::Visual {
+			width: 320,
+			height: 239,
+			..Default::default()
+		},
+		..Default::default()
+	}));
+	assert_eq!((config.coded_width, config.coded_height), (Some(320), Some(240)));
+}
+
+/// An avc3 picture resizes in band, so its entry's size stays the ceiling unless the SPS exceeds it.
+#[test]
+fn avc3_size_keeps_the_entry_ceiling() {
+	for ((width, height), expected) in [((640, 480), (640, 480)), ((320, 239), (320, 240))] {
+		let avcc = mp4_atom::Avcc::new(
+			crate::codec::h264::fixtures::SPS_FIELD,
+			crate::codec::h264::fixtures::PPS,
+		)
+		.unwrap();
+		let config = video_config(mp4_atom::Codec::Avc3(mp4_atom::Avc3 {
+			avcc,
+			visual: mp4_atom::Visual {
+				width,
+				height,
+				..Default::default()
+			},
+			..Default::default()
+		}));
+		let expected = (Some(expected.0), Some(expected.1));
+		assert_eq!((config.coded_width, config.coded_height), expected);
+	}
+}
+
+/// An avcC whose first SPS is malformed takes its size and field coding from the next SPS that
+/// parses, not from the sample entry.
+#[test]
+fn h264_size_comes_from_the_first_parseable_sps() {
+	let mut avcc = mp4_atom::Avcc::new(
+		crate::codec::h264::fixtures::SPS_FIELD,
+		crate::codec::h264::fixtures::PPS,
+	)
+	.unwrap();
+	// A header and profile bytes with no seq_parameter_set_id or anything after it.
+	avcc.sequence_parameter_sets.insert(0, vec![0x67, 0xf4, 0x00, 0x15]);
+	let config = video_config(mp4_atom::Codec::Avc1(mp4_atom::Avc1 {
+		avcc,
+		visual: mp4_atom::Visual {
+			width: 320,
+			height: 239,
+			..Default::default()
+		},
+		..Default::default()
+	}));
+	assert_eq!((config.coded_width, config.coded_height), (Some(320), Some(240)));
+	assert!(config.interlaced);
+}
+
 // Exercise every visual sample-entry path, including initializers with no in-band headers yet.
 fn aspect_entries(anamorphic: bool) -> Vec<mp4_atom::Codec> {
 	use crate::codec::{h264, h265};
+	// An H.264 entry takes its size from the SPS, so the square-pixel one is 4:3 (320x240) like
+	// the other entries' 1440x1080.
 	let avcc = mp4_atom::Avcc::new(
 		if anamorphic {
 			h264::fixtures::SPS_ANAMORPHIC
 		} else {
-			h264::fixtures::SPS_IPB
+			h264::fixtures::SPS_FIELD
 		},
 		h264::fixtures::PPS,
 	)
@@ -714,8 +784,8 @@ async fn published(
 	let video = snapshot.video.renditions.iter().next().unwrap();
 	let audio = snapshot.audio.renditions.iter().next().unwrap();
 	let containers = [
-		(video.0, crate::catalog::hang::Container::try_from(video.1).unwrap()),
-		(audio.0, crate::catalog::hang::Container::try_from(audio.1).unwrap()),
+		(video.0, crate::catalog::hang::Wire::try_from(video.1).unwrap()),
+		(audio.0, crate::catalog::hang::Wire::try_from(audio.1).unwrap()),
 	];
 
 	let mut out = [Vec::new(), Vec::new()];
@@ -1379,7 +1449,7 @@ async fn video_drops_the_samples_before_its_edit() {
 	}
 }
 
-/// A video track joined mid-GOP, at the start or after a `seek`, publishes nothing before its next
+/// A video track joined mid-GOP, at the start or after a `rejoin`, publishes nothing before its next
 /// sync sample, passthrough or unwrapped, even when that sample sits inside a fragment, so no group
 /// opens on a frame its decoder cannot use.
 #[tokio::test]
@@ -1401,7 +1471,7 @@ async fn video_joined_mid_gop_starts_at_a_sync_sample() {
 		),
 		video_fragment(video_id, 5 * tick, tick, &[(0, 0, 0xF), (0, non_sync, 0x10)]),
 	];
-	let after_seek = [
+	let after_rejoin = [
 		video_fragment(video_id, 7 * tick, tick, &[(0, non_sync, 0x11)]),
 		video_fragment(video_id, 8 * tick, tick, &[(0, non_sync, 0x12), (0, 0, 0x13)]),
 	];
@@ -1421,9 +1491,8 @@ async fn video_joined_mid_gop_starts_at_a_sync_sample() {
 		for fragment in &fragments {
 			fmp4.decode(fragment).unwrap();
 		}
-		// Past every start the tracks hold, in either's timescale: group starts strictly increase.
-		fmp4.seek(1_000_000).unwrap();
-		for fragment in &after_seek {
+		fmp4.rejoin().unwrap();
+		for fragment in &after_rejoin {
 			fmp4.decode(fragment).unwrap();
 		}
 		let _finished = fmp4.finish().unwrap();
@@ -1554,47 +1623,11 @@ async fn audio_runs_in_one_moof_share_a_group() {
 	}
 }
 
-/// A sync sample whose group key doesn't pass a seek's start continues the open group, keeping a
-/// leading picture that presents at or before the newest sample, as only the groups before it
-/// bound the group's samples, passthrough or unwrapped.
-#[tokio::test]
-async fn video_continuing_a_seeked_group_keeps_its_leading_pictures() {
-	let (_, (video_id, video_scale), _) = bbb_init();
-	let tick = video_scale.as_u64() / 24;
-	let non_sync = 0x0001_0000;
-	let init = bbb_init_with_edits(video_id, vec![media_edit(0)]);
-	// Presents 0, 6, 2; then a sync sample at 7 and a leading picture at 4.
-	let fragments: [(u64, &[(u64, u32)]); 2] = [
-		(0, &[(0, 0), (5, non_sync), (0, non_sync)]),
-		(3, &[(4, 0), (0, non_sync)]),
-	];
-	for passthrough in [false, true] {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-		fmp4.decode(&init).unwrap();
-		fmp4.seek(10_000_000).unwrap();
-		for (dts, samples) in fragments {
-			let entries: Vec<_> = samples.iter().map(|&(cts, flags)| (cts * tick, flags, 0xA)).collect();
-			fmp4.decode(&video_fragment(video_id, dts * tick, tick, &entries))
-				.unwrap();
-		}
-		let _finished = fmp4.finish().unwrap();
-		let [video, _] = published(&consumer, &catalog).await;
-		let presented: Vec<u64> = video
-			.iter()
-			.map(|(timestamp, _, _)| (timestamp * u128::from(video_scale.as_u64())).div_ceil(1_000_000) as u64 / tick)
-			.collect();
-		assert_eq!(presented, [0, 6, 2, 7, 4], "passthrough {passthrough}");
-		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
-		assert_eq!(starts(&consumer, &name).await.len(), 1, "passthrough {passthrough}");
-	}
-}
-
 /// A sync-led fragment that continues the open group keeps a leading picture below the group's
-/// start but past the groups before it, passthrough or unwrapped: only a fragment that opens a
-/// group is a restart when it dips below the latest group's start.
+/// start but past the groups before it when unwrapped: only a fragment that opens a group is a
+/// restart when it dips below the latest group's start. Passed through, the fragment is stamped at
+/// its earliest presentation time, which would take its group's timestamps backwards, so it is
+/// refused.
 #[tokio::test]
 async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 	let (_, (video_id, video_scale), _) = bbb_init();
@@ -1614,10 +1647,16 @@ async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
 		fmp4.decode(&init).unwrap();
-		for (dts, samples) in fragments {
+		for (index, (dts, samples)) in fragments.into_iter().enumerate() {
 			let entries: Vec<_> = samples.iter().map(|&(cts, flags)| (cts * tick, flags, 0xA)).collect();
-			fmp4.decode(&video_fragment(video_id, dts * tick, tick, &entries))
-				.unwrap();
+			let result = fmp4.decode(&video_fragment(video_id, dts * tick, tick, &entries));
+			match passthrough && index == 2 {
+				true => assert!(result.is_err(), "a passed-through fragment below its group's latest"),
+				false => result.unwrap(),
+			}
+		}
+		if passthrough {
+			continue;
 		}
 		let _finished = fmp4.finish().unwrap();
 		let [video, _] = published(&consumer, &catalog).await;
@@ -1847,73 +1886,6 @@ fn test_vp9_catalog() {
 	assert_eq!(mvex.trex[0].track_id, moov.trak[0].tkhd.track_id);
 }
 
-/// `Import::seek(n)` starts the next group at sequence `n`; subsequent fragments
-/// auto-increment from there.
-#[tokio::test]
-async fn test_seek_sets_initial_sequence() {
-	for passthrough in [false, true] {
-		test_seek_sets_initial_sequence_in(passthrough).await;
-	}
-}
-
-async fn test_seek_sets_initial_sequence_in(passthrough: bool) {
-	use mp4_atom::{Any, DecodeMaybe};
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let broadcast_consumer = broadcast.consume();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-
-	let data = include_bytes!("test_data/bbb.mp4");
-
-	// Walk the file atom-by-atom so we can seek before any fragments are processed.
-	// Init atoms (ftyp/moov) come first; everything after is moof/mdat pairs.
-	let mut init_buf = bytes::BytesMut::new();
-	let mut frag_buf = bytes::BytesMut::new();
-	let mut cursor = std::io::Cursor::new(&data[..]);
-	let mut init_done = false;
-	let mut position = 0;
-	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap_or(None) {
-		let end = cursor.position() as usize;
-		let bytes = &data[position..end];
-		match atom {
-			Any::Ftyp(_) | Any::Styp(_) | Any::Moov(_) => init_buf.extend_from_slice(bytes),
-			_ => {
-				init_done = true;
-				frag_buf.extend_from_slice(bytes);
-			}
-		}
-		position = end;
-		if init_done && frag_buf.len() > 1024 {
-			break;
-		}
-	}
-
-	// Decode init so the tracks exist, then seek, then decode the fragments.
-	fmp4.decode(&init_buf).unwrap();
-
-	let snap = catalog.snapshot();
-	let video_name = snap.video.renditions.keys().next().expect("video track").clone();
-	let mut video_track = broadcast_consumer
-		.track(&video_name)
-		.unwrap()
-		.subscribe(None)
-		.await
-		.expect("video track should exist");
-
-	fmp4.seek(100).unwrap();
-	// Trailing partial fragments may error; ignore.
-	let _ = fmp4.decode(&frag_buf);
-	let _finished = fmp4.finish().unwrap();
-
-	let starts = drain_group_starts(&mut video_track);
-	assert!(!starts.is_empty(), "expected at least one group");
-	assert_eq!(starts[0], 100, "first group should land at the seeked start");
-	for win in starts.windows(2) {
-		assert!(win[1] > win[0], "subsequent groups start later, at their keyframes");
-	}
-}
-
 /// E2E test: publish via the fMP4 importer, subscribe to the MSF catalog track,
 /// and verify the resulting `hang::Catalog` matches what the hang catalog would
 /// have produced.
@@ -1947,7 +1919,8 @@ async fn test_msf_catalog_roundtrip() {
 		.next()
 		.await
 		.expect("MSF catalog should decode")
-		.expect("MSF catalog should be present");
+		.expect("MSF catalog should be present")
+		.value;
 
 	// Same expectations as `test_bbb_catalog`, ensuring hang -> MSF -> hang preserves
 	// codec, geometry, and CMAF init data.
@@ -2008,6 +1981,7 @@ fn info(track_id: u32, timescale: moq_net::Timescale, sequence_number: u32) -> s
 fn sample(timestamp_us: u64, keyframe: bool, duration_us: Option<u64>) -> crate::container::Frame {
 	crate::container::Frame {
 		timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: bytes::Bytes::from_static(&[0xDE, 0xAD]),
 		keyframe,
 		duration: duration_us.map(|d| moq_net::Timestamp::from_micros(d).unwrap()),
@@ -3151,44 +3125,6 @@ async fn import_refuses_a_restart() {
 	);
 }
 
-/// Skipping sequences (an HLS media-sequence gap) is not a new timeline: a rewound decode time
-/// after a seek is still refused. A signalled discontinuity skips the import's own comparison,
-/// but the track still refuses a group that starts before the one before it.
-#[tokio::test]
-async fn seek_keeps_the_decode_time_until_a_discontinuity() {
-	for passthrough in [false, true] {
-		seek_keeps_the_decode_time_until_a_discontinuity_in(passthrough).await;
-	}
-}
-
-async fn seek_keeps_the_decode_time_until_a_discontinuity_in(passthrough: bool) {
-	let (init, _, _) = bbb_init();
-	for discontinuity in [false, true] {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-		let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-		fmp4.decode(&init).unwrap();
-		fmp4.decode(&live_session(5_000_000, 5)).unwrap();
-		if discontinuity {
-			fmp4.discontinuity().unwrap();
-		}
-		fmp4.seek(100).unwrap();
-		let err = fmp4.decode(&live_session(0, 5)).unwrap_err();
-		if discontinuity {
-			// Passthrough and unwrapped tracks both refuse a rewound group themselves.
-			assert!(matches!(err, crate::Error::TimestampRewind(_)), "{err:?}");
-		} else {
-			assert!(
-				matches!(
-					err,
-					crate::Error::Cmaf(crate::container::fmp4::Error::NonMonotonicDecodeTime { .. })
-				),
-				"{err:?}"
-			);
-		}
-	}
-}
-
 /// The catalog is first published at the first fragment, carrying the clock that fragment
 /// anchors, rather than at the moov on a provisional clock a copy-once reader would keep.
 #[tokio::test]
@@ -3499,10 +3435,8 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 		.subscribe(moq_net::track::Subscription::default())
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 250_000);
 	assert_eq!(
@@ -3627,33 +3561,13 @@ async fn webvtt_kind_and_lone_cr_terminators() {
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
 	assert_eq!(config.role, hang::catalog::TextRole::Caption);
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(
 		&frame.payload[..],
 		b"WEBVTT\nKind: captions\n\n00:00:00.250 --> 00:00:01.500\nHello\nworld\n\n"
 	);
-}
-
-/// Text closes a group per cue, so a segment seek must not rewind onto a cue group already written.
-#[test]
-fn webvtt_seek_after_several_cues_does_not_reuse_a_group() {
-	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"hello"));
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-	let mut importer = super::Import::new(broadcast, catalog.reserve());
-	importer.decode(&webvtt_init("WEBVTT")).unwrap();
-	importer.seek(100).unwrap();
-	importer
-		.decode(&webvtt_fragment(0, &[cue.clone(), cue.clone(), cue.clone()], 1000))
-		.unwrap();
-	// Segment 101 was missed; groups 100..=102 already hold the three cues.
-	importer.seek(102).unwrap();
-	importer.decode(&webvtt_fragment(4000, &[cue], 1000)).unwrap();
-	let _finished = importer.finish().unwrap();
 }
 
 /// A text fragment may not start inside the decode span of the previous fragment's samples.
@@ -3738,10 +3652,8 @@ async fn webvtt_sub_millisecond_cue_stays_positive() {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(&frame.payload[..], b"WEBVTT\n\n00:00:00.250 --> 00:00:00.251\nhi\n\n");
 }
@@ -3756,10 +3668,8 @@ async fn imported_webvtt(payload: Vec<u8>) -> bytes::Bytes {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	reader.read_frame().await.unwrap().unwrap().payload
 }
 
@@ -3859,10 +3769,8 @@ async fn imported_ttml(
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	(config.clone(), reader.read_frame().await.unwrap().unwrap())
 }
 
@@ -3952,10 +3860,8 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_011);
 	let payload = std::str::from_utf8(&frame.payload).unwrap();

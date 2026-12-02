@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -46,22 +45,13 @@ impl Log {
 
 	/// Install this as the process-wide tracing subscriber.
 	///
-	/// `RUST_LOG` overrides the configured level. Logs go to stderr, or to
+	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
+	/// takes only levels and `target=level` directives, and errors on anything else.
+	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
 	pub fn init(&self) -> crate::Result<()> {
-		let filter = EnvFilter::builder()
-			.with_default_directive(self.level().into()) // Default to our -q/-v args
-			.from_env_lossy() // Allow overriding with RUST_LOG
-			.add_directive("h2=warn".parse()?)
-			.add_directive("moq_quic=info".parse()?)
-			.add_directive("moq_tokio::quic::driver=info".parse()?)
-			.add_directive("tungstenite=info".parse()?)
-			.add_directive("rustls=info".parse()?)
-			.add_directive("tracing::span=off".parse()?)
-			.add_directive("tracing::span::active=off".parse()?)
-			.add_directive("tokio=info".parse()?)
-			.add_directive("runtime=info".parse()?);
+		let filter = self.filter()?;
 
 		let registry = tracing_subscriber::registry();
 
@@ -89,7 +79,71 @@ impl Log {
 
 		Ok(())
 	}
+
+	/// `RUST_LOG`, else the configured level, under [`CAPS`].
+	#[cfg(feature = "env-filter")]
+	fn filter(&self) -> crate::Result<tracing_subscriber::EnvFilter> {
+		let mut filter = tracing_subscriber::EnvFilter::builder()
+			.with_default_directive(self.level().into())
+			.from_env_lossy();
+		for (target, level) in CAPS {
+			filter = filter.add_directive(format!("{target}={level}").parse()?);
+		}
+		Ok(filter)
+	}
+
+	/// `RUST_LOG`, else the configured level, under [`CAPS`].
+	#[cfg(not(feature = "env-filter"))]
+	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
+		targets(std::env::var("RUST_LOG").ok().as_deref(), self.level())
+	}
 }
+
+/// The `Targets` filter for a `RUST_LOG` value, else `level`, under [`CAPS`].
+///
+/// Empty directives, such as a trailing comma leaves, are skipped: `Targets` would read
+/// one as a global `error`. A span or field filter is an error: `Targets` would read
+/// some forms as a target name that matches nothing.
+#[cfg_attr(
+	feature = "env-filter",
+	allow(dead_code, reason = "only the build without env-filter logs through it")
+)]
+fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_subscriber::filter::Targets> {
+	use tracing_subscriber::filter::Targets;
+
+	let directives: Vec<&str> = rust_log
+		.unwrap_or_default()
+		.split(',')
+		.map(str::trim)
+		.filter(|directive| !directive.is_empty())
+		.collect();
+	if let Some(directive) = directives.iter().find(|directive| directive.contains(['[', '{'])) {
+		return Err(crate::Error::Directive(format!(
+			"{directive}: span and field filters need the moq-tokio `env-filter` feature"
+		)));
+	}
+	let targets = match directives.is_empty() {
+		true => Targets::new().with_default(level),
+		false => directives.join(",").parse::<Targets>()?,
+	};
+	Ok(CAPS
+		.into_iter()
+		.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
+}
+
+/// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
+const CAPS: [(&str, LevelFilter); 9] = [
+	("h2", LevelFilter::WARN),
+	// `kuic::`, not `kuic`: targets match by prefix, and `kuic` would also cap `kuic_sock`.
+	("kuic::", LevelFilter::INFO),
+	("moq_tokio::quic::driver", LevelFilter::INFO),
+	("tungstenite", LevelFilter::INFO),
+	("rustls", LevelFilter::INFO),
+	("tracing::span", LevelFilter::OFF),
+	("tracing::span::active", LevelFilter::OFF),
+	("tokio", LevelFilter::INFO),
+	("runtime", LevelFilter::INFO),
+];
 
 /// A URL rendered without its credentials, for logging.
 ///
@@ -141,8 +195,47 @@ impl std::fmt::Display for RedactedUrl<'_> {
 
 #[cfg(test)]
 mod tests {
-	use super::RedactedUrl;
+	use super::{RedactedUrl, targets};
+	use tracing::level_filters::LevelFilter;
 	use url::Url;
+
+	#[test]
+	fn targets_fall_back_to_the_level_and_keep_the_caps() {
+		for rust_log in [None, Some(""), Some(" , ")] {
+			let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
+			assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
+			assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
+			assert!(
+				!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
+			assert!(
+				filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn targets_take_rust_log_over_the_level() {
+		// The trailing comma must not add a global `error` that hides `info`.
+		let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
+		assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
+		assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
+		assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
+	}
+
+	#[test]
+	fn targets_refuse_what_they_cannot_apply() {
+		for rust_log in [
+			"info,moq_net[session]=debug",
+			"moq_net::client[{version}]=debug",
+			"moq_net::client[{version}]",
+			"moq_net=loud",
+		] {
+			assert!(targets(Some(rust_log), LevelFilter::INFO).is_err(), "{rust_log}");
+		}
+	}
 
 	fn redact(url: &str) -> String {
 		RedactedUrl::new(&Url::parse(url).unwrap()).to_string()

@@ -11,13 +11,13 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use moq_net::transport::{self as net, Address, poll};
-use moq_quic::stream::{Dir, Id as StreamId};
-use moq_quic::{
+use kuic::stream::{Dir, Id as StreamId};
+use kuic::{
 	Side, VarInt,
 	connection::{Error as ConnectionError, mux},
 	recv, send,
 };
+use moq_net::transport::{self as net, Address, poll};
 
 use crate::transport::Transport;
 use crate::{Config, Driver, Error, SharedSocketStats};
@@ -27,12 +27,21 @@ pub(crate) struct Inner {
 	state: Mutex<State>,
 	/// Updated by the driver, so stats never take the lock.
 	pub(crate) wire: net::Wire,
-	pub(crate) socket_stats: Option<SharedSocketStats>,
 	address: Address,
+}
+
+/// The connection underneath a session, for its metrics
+pub(crate) enum Socket {
+	/// Read through while the driver runs
+	Live(SharedSocketStats),
+	/// Released once the driver ended, so a session handle kept alive holds no descriptor;
+	/// what it last reported, if anything
+	Released { rtt: Option<Duration>, rate: Option<u64> },
 }
 
 pub(crate) struct State {
 	pub(crate) conn: mux::Connection,
+	pub(crate) socket: Socket,
 
 	/// The terminal error, set exactly once. Handles report it in place of the connection's
 	/// own reason once it is set, since it can say more (the transport's I/O error, say).
@@ -180,14 +189,18 @@ impl Session {
 	pub(crate) fn new<T: Transport>(mut transport: T, side: Side, config: Config) -> Result<(Self, Driver<T>), Error> {
 		let conn = mux::Connection::new(config.to_mux()?, side, kio::clock::now());
 		transport.bind(&config);
+		let socket = match transport.socket_stats() {
+			Some(stats) => Socket::Live(stats),
+			None => Socket::Released { rtt: None, rate: None },
+		};
 		let inner = Arc::new(Inner {
 			state: Mutex::new(State {
 				conn,
+				socket,
 				closed: None,
 				closed_waiters: kio::WaiterList::new(),
 			}),
 			wire: net::Wire::new(),
-			socket_stats: transport.socket_stats(),
 			address: transport.address(),
 		});
 		let session = Self {
@@ -232,16 +245,16 @@ impl Session {
 	/// as to widen a session once its peer is known.
 	///
 	/// Refuses, changing nothing, a rate cap (QMux never paces, so only
-	/// [`Rate::Unlimited`](moq_quic::Rate::Unlimited) is accepted), a receive window below
+	/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), a receive window below
 	/// moq-net's [`MIN_RECEIVE_WINDOW`](net::MIN_RECEIVE_WINDOW), and limits a peer would refuse.
 	/// A window only grows at once: credit already granted cannot be taken back.
-	pub fn set_limits(&self, limits: moq_quic::Limits) -> Result<(), Error> {
+	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), Error> {
 		crate::config::check_limits(&limits)?;
-		let capped = |rate: Option<moq_quic::Rate>| matches!(rate, Some(moq_quic::Rate::BytesPerSecond(_)));
+		let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
 		if capped(limits.receive_rate) || capped(limits.send_rate) {
 			return Err(Error::InvalidConfig("qmux does not pace, so it takes no rate cap"));
 		}
-		// moq-quic wakes the driver for any MAX_DATA or MAX_STREAMS this owes the peer.
+		// kuic wakes the driver for any MAX_DATA or MAX_STREAMS this owes the peer.
 		self.inner.lock().conn.set_limits(limits)?;
 		Ok(())
 	}
@@ -344,6 +357,8 @@ impl poll::Session for Session {
 		match state.conn.datagrams().send(payload, to_quic(options)) {
 			Ok(()) => {}
 			Err(send::Error::TooLarge) => return Err(Error::DatagramTooLarge),
+			// Closing: the close goes out, but nothing more may follow it.
+			Err(send::Error::ConnectionLost) => return Err(state.lost()),
 			Err(_) => return Err(Error::DatagramsUnsupported),
 		}
 		Ok(())
@@ -383,10 +398,13 @@ impl poll::Session for Session {
 		let state = self.inner.lock();
 		// The kernel's view of the socket underneath beats a QX_PING sample: it is there
 		// from the first byte and costs no traffic.
-		let socket = self.inner.socket_stats.as_ref();
+		let (rtt, rate) = match &state.socket {
+			Socket::Live(stats) => (stats.rtt(), stats.estimated_send_rate()),
+			Socket::Released { rtt, rate } => (*rtt, *rate),
+		};
 		Metrics {
-			rtt: socket.and_then(|stats| stats.rtt()).or(state.conn.rtt()),
-			rate: socket.and_then(|stats| stats.estimated_send_rate()),
+			rtt: rtt.or(state.conn.rtt()),
+			rate,
 			evicted: state.conn.credit_stats().evicted,
 		}
 	}
@@ -409,23 +427,14 @@ impl poll::Session for Session {
 	}
 
 	fn set_limits(&self, limits: net::Limits) -> Result<(), net::LimitsError> {
-		let mut quic = moq_quic::Limits::default();
+		let mut quic = kuic::Limits::default();
 		quic.receive_window = limits.receive_window;
 		Session::set_limits(self, quic).map_err(|err| net::LimitsError::Refused(err.to_string()))
 	}
 
-	/// QX_PING probes the peer, so draft-00, which has none, refuses it.
-	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), net::KeepAliveError> {
-		let keep_alive = moq_quic::KeepAlive::new(keep_alive.soft, keep_alive.hard);
-		let mut inner = self.inner.lock();
-		if !inner.conn.version().uses_records() {
-			return Err(net::KeepAliveError::Unsupported);
-		}
-		// moq-quic wakes the driver to read the new deadline.
-		inner
-			.conn
-			.set_keep_alive(keep_alive)
-			.map_err(|err| net::KeepAliveError::Refused(err.to_string()))
+	/// QX_PING probes the peer, so draft-00, which has none, doesn't.
+	fn probes(&self) -> bool {
+		self.inner.lock().conn.probes()
 	}
 
 	fn poll_liveness(
@@ -457,8 +466,8 @@ impl net::Metrics for Metrics {
 		self.rtt
 	}
 
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.rate
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.rate.map(moq_net::bandwidth::Rate::from_bps)
 	}
 
 	fn streams_evicted(&self) -> Option<u64> {
@@ -732,12 +741,12 @@ impl RecvStream {
 
 	/// Take the connection's lease, which [`RecvLease`] wraps once this returns: the borrow of
 	/// `self` it holds cannot start inside a poll that may return `Pending`.
-	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<moq_quic::recv::Lease, Error>> {
+	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<kuic::recv::Lease, Error>> {
 		if let Some(err) = self.end.error() {
 			return Poll::Ready(Err(err));
 		}
 		let mut state = self.inner.lock();
-		// moq-quic wakes the driver for any credit the lease frees, and the reader of any stream
+		// kuic wakes the driver for any credit the lease frees, and the reader of any stream
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
 		match ready!(result) {
@@ -801,7 +810,7 @@ impl poll::RecvStream for RecvStream {
 		let mut state = self.inner.lock();
 		match ready!(state.conn.recv_stream(self.id).poll_received_reset(waiter)) {
 			Ok(code) => {
-				// Observing it freed the stream, and moq-quic wakes the driver for any credit
+				// Observing it freed the stream, and kuic wakes the driver for any credit
 				// that owes the peer.
 				self.end = RecvEnd::Reset(code.into_inner());
 				Poll::Ready(Error::StreamReset(code.into_inner()))
@@ -841,15 +850,15 @@ impl std::fmt::Debug for RecvStream {
 pub struct RecvLease<'a> {
 	stream: &'a mut RecvStream,
 	/// Taken only to hand it back.
-	lease: Option<moq_quic::recv::Lease>,
+	lease: Option<kuic::recv::Lease>,
 }
 
 impl RecvLease<'_> {
-	fn lease(&self) -> &moq_quic::recv::Lease {
+	fn lease(&self) -> &kuic::recv::Lease {
 		self.lease.as_ref().expect("only taken to hand it back")
 	}
 
-	fn lease_mut(&mut self) -> &mut moq_quic::recv::Lease {
+	fn lease_mut(&mut self) -> &mut kuic::recv::Lease {
 		self.lease.as_mut().expect("only taken to hand it back")
 	}
 }
@@ -888,7 +897,7 @@ impl poll::Lease for RecvLease<'_> {
 	fn release(mut self) {
 		let lease = self.lease.take().expect("only taken to hand it back");
 		let mut state = self.stream.inner.lock();
-		// moq-quic wakes the driver for the credit this returns.
+		// kuic wakes the driver for the credit this returns.
 		state.conn.recv_stream(self.stream.id).release(lease);
 	}
 }
@@ -899,7 +908,7 @@ impl Drop for RecvLease<'_> {
 			return;
 		};
 		let mut state = self.stream.inner.lock();
-		// moq-quic wakes the driver if the window was stuck on this lease.
+		// kuic wakes the driver if the window was stuck on this lease.
 		state.conn.recv_stream(self.stream.id).restore(lease);
 	}
 }

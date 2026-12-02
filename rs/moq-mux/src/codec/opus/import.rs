@@ -1,6 +1,7 @@
 use super::Config;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
+use crate::import::track::Written;
 
 /// Opus importer.
 ///
@@ -10,12 +11,11 @@ use crate::container::Frame;
 ///
 /// Every Opus packet is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
-/// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
-/// [`import::Track`](crate::import::Track) facade passes that through, so boundaries are the
-/// caller's either way: [`Join`](crate::container::Join) says when a group (one QUIC stream)
-/// holds its 100 ms. Opus' packet loss concealment handles drops.
+/// until the caller [`cut`](Self::cut)s. The
+/// [`import::Track`](crate::import::Track) facade cuts once a group (one QUIC stream) holds 100 ms,
+/// as [`Join`](crate::container::Join) says. Opus' packet loss concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -32,7 +32,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let track = reserved.audio(track, wire, config)?;
 		Ok(Self { track })
 	}
@@ -53,7 +53,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
 	}
 
@@ -66,6 +66,15 @@ impl Import {
 	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
+	}
+
+	/// Close the current group at `end`, or without declaring an end when none is known, so the
+	/// producer doesn't extrapolate one from the gap before the last frame.
+	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		match end {
+			Some(end) => self.track.cut(Some(end)),
+			None => self.track.cut_unended(),
+		}
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -82,33 +91,37 @@ impl Import {
 		Ok(())
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one Opus packet, stamping `pts` or a wall clock when absent.
 	///
 	/// Opus is independently decodable, so the packet is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		self.write(frame.into_bytes(), pts).map(|_| ())
+	}
+
+	/// The timestamp a packet at `pts` is written at: `pts`, or the broadcast clock's reading.
+	pub(crate) fn timestamp(&self, pts: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
+		self.track.timestamp(pts)
+	}
+
+	/// [`decode`](Self::decode), returning the packet's timestamp and how long it plays, if known.
+	pub(crate) fn write(&mut self, payload: bytes::Bytes, pts: Option<moq_net::Timestamp>) -> crate::Result<Written> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
 		// instead of opening one group (one QUIC stream) per packet.
 		let keyframe = self.track.needs_keyframe();
-		let payload = frame.into_bytes();
 		// The packet states its own duration, so a pause's marker lands where its audio stops.
 		let duration = super::packet_samples(&payload)
 			.and_then(|samples| moq_net::Timestamp::from_scale(samples.into(), 48_000).ok());
 		self.track.write(Frame {
 			timestamp,
+			decode: None,
 			payload,
 			keyframe,
 			duration,
 		})?;
-		Ok(())
+		Ok(Written { timestamp, duration })
 	}
 }
 
@@ -208,7 +221,7 @@ mod tests {
 			.unwrap();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
@@ -241,7 +254,7 @@ mod tests {
 				)]),
 			);
 		let config: hang::catalog::AudioConfig = crate::codec::opus::Config::new(48_000, 2).into();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let mut import = super::Import::new(track, catalog.reserve(), config).unwrap();
 
 		// Two 20 ms CELT packets, then a pause.

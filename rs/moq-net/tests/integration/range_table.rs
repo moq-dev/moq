@@ -8,6 +8,8 @@
 //! supplies the groups the first never delivered and the tail of one it delivered only the head of.
 
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -83,6 +85,7 @@ impl Ask {
 				.map(|range| Range {
 					start: start(range),
 					end: range.get("end").map(|end| end.as_u64().expect("a time")),
+					..Default::default()
 				})
 				.collect(),
 			None => vec![Range::ALL],
@@ -92,8 +95,8 @@ impl Ask {
 
 	fn subscription(&self) -> Subscription {
 		Subscription::default()
-			.with_order(Order::Ascending)
 			.with_ranges(self.ranges.clone())
+			.ordered(Order::Ascending)
 	}
 }
 
@@ -185,6 +188,9 @@ async fn link(from: &origin::Producer, to: &origin::Producer, cost: Option<u64>)
 struct Source {
 	origin: origin::Producer,
 	track: track::Producer,
+	// Held by a publisher that creates while it writes, so it may still create a group below
+	// the newest one; dropped once it wrote every group, which skips the starts between.
+	writer: std::sync::Mutex<Option<track::Requests>>,
 	_route: origin::Route,
 	// The groups the case leaves unfinished, held so they stay open.
 	open: std::sync::Mutex<Vec<moq_net::group::Producer>>,
@@ -204,6 +210,7 @@ impl Source {
 		route.announce().unwrap();
 		Self {
 			origin,
+			writer: std::sync::Mutex::new(Some(track.requests())),
 			track,
 			_route: route,
 			open: Default::default(),
@@ -224,24 +231,28 @@ impl Source {
 			if let Some(live) = last.take() {
 				self.write_tail(case, live);
 			}
+			let at = Timestamp::from_millis(start).unwrap();
 			let mut group = match case.append {
-				true => self.track.append_group(Timestamp::from_millis(start).unwrap()).unwrap(),
-				false => self.track.create_group(moq_net::group::Info { start }).unwrap(),
+				true => self.track.append_group(Frame::new(at, &b"x"[..])).unwrap(),
+				false => (self.writer.lock().unwrap().as_ref().unwrap())
+					.create_group(Frame::new(at, &b"x"[..]))
+					.unwrap(),
 			};
-			for frame in 0..case.frames.div_ceil(2) {
+			for frame in 1..case.frames.div_ceil(2) {
 				group
-					.write_frame(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..]))
 					.unwrap();
 			}
 			last = Some((start, group));
 		}
+		self.writer.lock().unwrap().take();
 		last
 	}
 
 	fn write_tail(&self, case: &Case, (start, mut group): (u64, moq_net::group::Producer)) {
 		for frame in case.frames.div_ceil(2)..case.frames {
 			group
-				.write_frame(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		match case.span {
@@ -467,8 +478,12 @@ async fn run(case: &Case, mode: Mode) -> Result<bool, String> {
 			// dies and the live group goes on.
 			_links.push(link(&relay_b, &front, Some(1_000)).await);
 			settle().await;
-			a_to_front.server.abort(moq_net::Error::Cancel);
-			a_to_front.client.abort(moq_net::Error::Cancel);
+			a_to_front
+				.server
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			a_to_front
+				.client
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			if let Some(live) = live {
 				source.write_tail(case, live);
 			}
@@ -637,6 +652,7 @@ async fn chain_serves_a_placed_range_before_older_history() {
 	let held = Range {
 		start: Start::Time(5000),
 		end: Some(6000),
+		..Default::default()
 	};
 	let chain = Chain::new(&source, &[Ask { ranges: vec![held] }]).await;
 
@@ -644,11 +660,12 @@ async fn chain_serves_a_placed_range_before_older_history() {
 	let older = Range {
 		start: Start::Time(1000),
 		end: Some(2000),
+		..Default::default()
 	};
 	let read = Ask {
 		ranges: vec![older, held],
 	};
-	let subscription = read.subscription().with_order(Order::Descending);
+	let subscription = read.subscription().ordered(Order::Descending);
 	let mut reader = kio::clock::timeout(ARRIVAL, chain.remote.track("data").unwrap().subscribe(subscription))
 		.await
 		.expect("the subscribe answers")

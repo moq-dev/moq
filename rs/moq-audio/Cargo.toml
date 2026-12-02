@@ -12,10 +12,6 @@ rust-version.workspace = true
 keywords = ["quic", "http3", "webtransport", "media", "audio"]
 categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 
-# Conformance tests are included from codec-specific test modules.
-[package.metadata.cargo-shear]
-ignored-paths = ["src/decode/conformance.rs"]
-
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at
 # build time, the one system build dependency in this crate. macOS and Windows
@@ -60,19 +56,19 @@ pulseaudio = ["cpal?/pulseaudio"]
 [dependencies]
 bytes = { workspace = true }
 # Pure-Rust cross-platform audio I/O. Optional: only the `capture` and
-# `playback` features need it. Encode stays on moq-opus, so a build
+# `playback` features need it. Encode stays on kodecs-opus, so a build
 # without either pulls no new dependency.
 cpal = { version = "0.18", optional = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
-moq-mux = { workspace = true, features = ["async"] }
-moq-net = { workspace = true }
 # Pure-Rust transpilation of libopus 1.3.1 (our fork of unsafe-libopus, with
 # SILK concealment fixed): no CMake toolchain and no C linker hackery, which
 # keeps cross-compiling the bindings simple. Trade-off: ~20% slower than the C
 # version with intrinsics enabled, but for the 20 ms Opus frames moq-audio
 # publishes that's still well under any real-time budget.
-moq-opus = { workspace = true }
+kodecs-opus = { workspace = true }
+moq-mux = { workspace = true, features = ["async"] }
+moq-net = { workspace = true }
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.
@@ -131,6 +127,7 @@ objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCSharea
 
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
+kio = { workspace = true, features = ["sim"] }
 # An HLS-only viewer starting an on-demand capture.
 moq-hls = { workspace = true, features = ["async"] }
 # Reads the jitter conformance corpus at doc/concept/audio-jitter/.

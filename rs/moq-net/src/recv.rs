@@ -26,9 +26,23 @@ impl Group {
 		self.handle.frame_count()
 	}
 
-	/// Whether the parent track compresses, readable while a frame holds the writer.
+	/// Whether frames arrive as compressed slices, readable while a frame holds the writer.
 	pub fn compressed(&self) -> bool {
 		self.handle.compressed()
+	}
+
+	/// Whether this is a metadata copy, whose frames arrive as their headers alone.
+	pub fn is_meta(&self) -> bool {
+		self.handle.is_meta()
+	}
+
+	/// Write a metadata copy's next frame header, as [`group::Producer::write_header`].
+	#[cfg(feature = "async")]
+	pub fn write_header(&mut self, header: frame::Header) -> Result<(), Error> {
+		self.writer
+			.as_mut()
+			.expect("group writer is available between frames")
+			.write_header(header)
 	}
 
 	/// The relay state of the group, readable while a frame holds the writer.
@@ -55,13 +69,12 @@ impl Group {
 		self.handle.set_end_object(fields)
 	}
 
-	/// Move the writer and cancellation cleanup into its next frame.
+	/// Move the writer into its next frame.
 	pub fn create_object(&mut self, frame: frame::Header) -> Result<frame::Producer, Error> {
 		self.writer
 			.take()
 			.expect("group writer is available between frames")
 			.create_object(frame)
-			.map(frame::Producer::cancel_on_drop)
 	}
 
 	/// Poll until the writer may admit the frame `header` opens, its payload and metadata,
@@ -72,7 +85,16 @@ impl Group {
 		self.writer
 			.as_ref()
 			.expect("group writer is available between frames")
-			.poll_paced(waiter, header.info.size.saturating_add(metadata), window)
+			.poll_paced(waiter, self.payload(header).saturating_add(metadata), window)
+	}
+
+	/// The payload bytes the frame `header` opens stores: none on a metadata copy, whatever
+	/// size it declares.
+	pub fn payload(&self, header: &frame::Header) -> u64 {
+		match self.is_meta() {
+			true => 0,
+			false => header.info.size,
+		}
 	}
 
 	/// How many more bytes the writer may take, a frame's included, before
@@ -150,6 +172,13 @@ impl Group {
 	/// Abort with the receive error instead of cancellation.
 	pub fn abort(mut self, err: Error) -> Result<(), Error> {
 		self.armed = false;
+		self.handle.abort_received(err)
+	}
+
+	/// Abort with an error this side decided rather than the peer's, such as the transport
+	/// evicting the stream under receive pressure.
+	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+		self.armed = false;
 		self.handle.abort(err)
 	}
 }
@@ -171,7 +200,7 @@ impl DerefMut for Group {
 impl Drop for Group {
 	fn drop(&mut self) {
 		if self.armed {
-			let _ = self.handle.abort(Error::Cancel);
+			let _ = self.handle.abort(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
@@ -198,7 +227,7 @@ mod tests {
 		drop(receiving);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::Cancel))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 	}
 	#[test]

@@ -26,7 +26,7 @@ func (b *BroadcastConsumer) Datagrams(name string) (*DatagramConsumer, error) {
 	return &DatagramConsumer{inner: inner}, nil
 }
 
-// DatagramProducer writes datagrams with an independent sequence counter and no cache.
+// DatagramProducer writes datagrams keyed by their timestamp, with no cache.
 type DatagramProducer struct{ inner *ffi.MoqDatagramProducer }
 
 // Name is the datagram track's name within its broadcast.
@@ -35,15 +35,10 @@ func (p *DatagramProducer) Name() (string, error) { return p.inner.Name() }
 // Info returns the track's fixed publisher properties.
 func (p *DatagramProducer) Info() (DatagramInfo, error) { return p.inner.Info() }
 
-// Append sends a datagram and returns its sequence; keep payloads below the path MTU.
-// The timestamp must match the track: on a scale-less track it is Unscaled at the
-// sequence to write.
-func (p *DatagramProducer) Append(timestamp Timestamp, payload []byte) (uint64, error) {
-	return p.inner.Append(timestamp, payload)
-}
-
-// Insert sends a datagram at its explicit sequence; appends continue past the highest one.
-func (p *DatagramProducer) Insert(datagram Datagram) error { return p.inner.Insert(datagram) }
+// Write sends a datagram keyed by its timestamp; keep payloads below the path MTU.
+// The timestamp must match the track: on a scale-less track it is a bare Unscaled key.
+// The same timestamp must always carry the same payload.
+func (p *DatagramProducer) Write(datagram Datagram) error { return p.inner.Write(datagram) }
 
 // Consume creates a local reader starting with the next datagram written.
 func (p *DatagramProducer) Consume() (*DatagramConsumer, error) {
@@ -110,16 +105,18 @@ func (r *BroadcastRequests) Datagrams() (*DatagramRequests, error) {
 // DatagramRequests serves on-demand datagram tracks through their own queue.
 type DatagramRequests struct{ inner *ffi.MoqDatagramRequests }
 
-// Requested waits for the next datagram track requested by a consumer.
+// Requested waits for the next datagram track requested by a consumer, returning (nil, nil)
+// once the broadcast closes.
 func (r *DatagramRequests) Requested(ctx context.Context) (*DatagramRequest, error) {
-	inner, err := bridge.CallHandle(ctx, nil, r.inner.Requested)
-	if err != nil {
+	inner, err := bridge.Call(ctx, nil, r.inner.Requested)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &DatagramRequest{inner: inner}, nil
+	return &DatagramRequest{inner: *inner}, nil
 }
 
-// All ranges over on-demand datagram requests.
+// All ranges over on-demand datagram requests until the broadcast closes, a call errors, or
+// the loop breaks.
 func (r *DatagramRequests) All(ctx context.Context) iter.Seq2[*DatagramRequest, error] {
 	return bridge.Seq(ctx, r.inner.Cancel, r.Requested)
 }

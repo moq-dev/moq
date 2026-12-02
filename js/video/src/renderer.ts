@@ -1,5 +1,6 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { Canvas2D } from "./canvas2d.ts";
+import type { Dimensions, Presentation } from "./presentation.ts";
 import { Gpu, probe } from "./webgpu.ts";
 
 /**
@@ -21,19 +22,9 @@ export type RendererInput = {
 	/** The frame to draw. Borrowed: the renderer clones what it keeps. */
 	frame: Getter<VideoFrame | undefined>;
 	/** The canvas size in pixels. Undefined leaves the canvas size alone. */
-	display: Getter<{ width: number; height: number } | undefined>;
+	display: Getter<Dimensions | undefined>;
 	/** How to draw the frame: deinterlaced if needed, then rotated clockwise, then optionally mirrored. */
-	presentation: Getter<
-		| {
-				/** Clockwise rotation in degrees, rounded to the nearest quarter-turn. Defaults to 0. */
-				rotation?: number;
-				/** Mirror the rotated picture horizontally. Defaults to false. */
-				flip?: boolean;
-				/** The frame weaves two fields, so blend adjacent lines to hide the combing. Defaults to false. */
-				interlaced?: boolean;
-		  }
-		| undefined
-	>;
+	presentation: Getter<Presentation | undefined>;
 	/** Which graphics API to draw with. Defaults to `"auto"`. */
 	backend: Getter<Backend>;
 };
@@ -44,7 +35,7 @@ export type RendererProps = Inputs<RendererInput>;
 /** Signals the renderer writes. */
 export type RendererOutput = {
 	/** The most recently painted frame, owned by the renderer and closed when replaced. */
-	frame: Signal<VideoFrame | undefined>;
+	frame: Getter<VideoFrame | undefined>;
 	/**
 	 * Why drawing stopped, or undefined while healthy. Branch on its `name`:
 	 *
@@ -52,7 +43,7 @@ export type RendererOutput = {
 	 * - `"InvalidStateError"`: the canvas cannot be drawn to anymore, because the GPU went away with
 	 *   no replacement or the canvas already holds another kind of context. Pass a fresh canvas to recover.
 	 */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 };
 
 type Surface = Gpu | Canvas2D;
@@ -68,12 +59,12 @@ export class Renderer {
 	/** Inputs wired into the renderer. */
 	readonly in: Readonlys<RendererInput>;
 
-	readonly #out: RendererOutput = {
+	readonly #out = {
 		frame: new Signal<VideoFrame | undefined>(undefined),
 		error: new Signal<Error | undefined>(undefined),
 	};
 	/** The painted frame and error state. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<RendererOutput> = this.#out;
 
 	#surface = new Signal<Surface | undefined>(undefined);
 	#signals = new Effect();

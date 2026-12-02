@@ -34,12 +34,7 @@ async fn main() -> anyhow::Result<()> {
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
-	let session = client
-		.clone()
-		.with_subscriber(origin)
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_subscriber(origin).connect(url).await?;
 
 	let broadcast = consumer
 		.follow(&args[2], None)?
@@ -50,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, CatalogFormat::Hang).await?;
 	// A lazy publisher (the browser) may add audio in a later catalog update.
 	let renditions: Vec<_> = loop {
-		let catalog = catalogs.next().await?.context("catalog ended without audio")?;
+		let catalog = catalogs.next().await?.context("catalog ended without audio")?.value;
 		let renditions: Vec<_> = catalog
 			.audio
 			.enabled()
@@ -90,9 +85,7 @@ async fn decode(
 	let mut log = create("txt")?;
 	let mut pcm = create("pcm")?;
 
-	let rendition = source
-		.resolve(audio.broadcast.as_ref(), audio.identity.as_ref())
-		.await?;
+	let rendition = source.resolve(audio.broadcast.as_ref()).await?;
 	let mut options = moq_audio::decode::Options::new();
 	options.output.format = moq_audio::Format::F32;
 	// How far the read may fall behind live before it skips. A gap fails the run, which a reader
@@ -130,11 +123,14 @@ async fn decode(
 		let frame = match read {
 			moq_audio::decode::Read::Frame(frame) => frame,
 			// moq-audio reports a hole it saw directly; tone.py checks the timestamps too.
-			moq_audio::decode::Read::Gap { timestamp, duration } => anyhow::bail!(
+			moq_audio::decode::Read::Gap {
+				timestamp, duration, ..
+			} => anyhow::bail!(
 				"{name}: audio gap after {decoded} samples, at {}us for {duration:?}",
 				timestamp.as_micros()?
 			),
 			moq_audio::decode::Read::End { .. } => anyhow::bail!("{name}: audio track ended early"),
+			other => anyhow::bail!("{name}: unexpected audio read {other:?}"),
 		};
 		let samples = frame.data.len() as u64 / (4 * channels as u64);
 		writeln!(log, "{} {samples}", frame.timestamp.as_micros()?)?;

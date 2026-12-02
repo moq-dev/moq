@@ -6,6 +6,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast";
 import { defined } from "../defined.test-util.ts";
 import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync";
@@ -1628,7 +1629,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		ring,
 		// The priority the publisher sees: the highest of the decoder's subscriptions to the track.
 		get priority() {
-			return track.subscription.peek()?.priority;
+			return track.subscription.peek()?.ranges?.[0]?.priority ?? 0;
 		},
 		get burst() {
 			return burst;
@@ -1666,7 +1667,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 					held.push(frame * FRAME);
 					if (held.length < burst) continue;
 					for (const timestamp of held) {
-						const group = track.createGroup(sequence++);
+						const group = hooks.createEmpty(track, sequence++);
 						group.writeFrame(legacyFrame(Duration.millis(timestamp)));
 						group.finish();
 					}

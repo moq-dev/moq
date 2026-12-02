@@ -8,10 +8,18 @@ import { Path } from "@moq/net";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
+import { ZodMiniOptional } from "zod/mini";
 import { ZodMiniPrefault } from "zod/mini";
 import { ZodMiniRecord } from "zod/mini";
 import { ZodMiniString } from "zod/mini";
 import { infer } from "zod/mini";
+
+export type Announced = infer<typeof AnnouncedSchema>;
+
+export const AnnouncedSchema: ZodMiniPrefault<ZodMiniObject<{
+	publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+	subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+}, $strip>>;
 
 export type Bucket = infer<typeof BucketSchema>;
 
@@ -55,7 +63,6 @@ export const BucketFrameSchema: ZodMiniObject<{
 					drain: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
 			}, $strip>>;
-			routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 			sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -79,6 +86,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 			wire_tx: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>>>;
 		paths: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+			announced: ZodMiniPrefault<ZodMiniObject<{
+				publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+				subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+			}, $strip>>;
 			publisher: ZodMiniPrefault<ZodMiniObject<{
 				announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 				announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -175,7 +186,6 @@ export const BucketFrameSchema: ZodMiniObject<{
 					drain: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
 			}, $strip>>;
-			routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 			sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -262,7 +272,6 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -286,6 +295,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 		wire_tx: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>>>;
 	paths: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -382,7 +395,6 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -479,6 +491,10 @@ export type PrefixFrame = infer<typeof PrefixFrameSchema>;
 
 export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
 	children: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -541,6 +557,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -606,6 +626,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 
 export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 	children: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -668,6 +692,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -770,7 +798,6 @@ export const PresenceFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPr
 			drain: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
-	routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 	sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -829,7 +856,6 @@ export const PresenceSchema: ZodMiniPrefault<ZodMiniObject<{
 			drain: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
-	routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 	sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -976,7 +1002,6 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -1077,7 +1102,6 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -1148,6 +1172,10 @@ export const TrafficSchema: ZodMiniPrefault<ZodMiniObject<{
 export type Usage = infer<typeof UsageSchema>;
 
 export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
+	announced: ZodMiniPrefault<ZodMiniObject<{
+		publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+		subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+	}, $strip>>;
 	publisher: ZodMiniPrefault<ZodMiniObject<{
 		announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
