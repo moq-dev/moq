@@ -224,7 +224,43 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   also measures a handshake and a packet seal and open with real TLS, since
   kuic's benches run on `fuzz::Plaintext`.
 
-The remaining children run in order:
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
+outside review proposed the split): the protocol lands as a stack of smaller
+PRs, so multipath arrives stable and secure even if it takes longer.
+
+- ✅ Seven prerequisite quests ahead of
+  [the protocol](/quest/m3/quic-multipath/core.md), each rebuilt fresh from
+  `main` with PR 9897's head `540565525` as the reference, not cherry-picked
+  (rejected: splitting out only the crypto, frame, and endpoint pieces;
+  keeping one PR). PR 9897 stays the final PR and keeps only the many-path
+  route, the path state machine, the public API, and their tests.
+- ✅ The one-path hot-path splits land ahead of the protocol, so its 1%
+  check measures what the many-path route really costs the one-path route
+  (rejected: leaving them in PR 9897, where their 2% to 3% savings hide
+  that cost).
+- ✅ Every piece and the final PR get an independent adversarial review by a
+  second frontier model (gemini-4-neon at its highest effort, run through
+  T3's Antigravity provider until `quest review` can seat it), beside the
+  counted `/quest-review`. The PR fixes or declines each finding in one line
+  under `## Outside review` before it is marked ready (rejected: only the
+  security-sensitive pieces; the counted review alone).
+
+Every piece meets the measurement above with multipath off, adds no public
+API that PR 9897 does not already settle, and sends the same bytes as
+`main` unless its quest says otherwise. Code a piece adds ahead of its
+caller is either used by that piece's own tests or deferred to the PR that
+calls it.
+
+The remaining children, in merge order (their `Required` links say what
+waits for what, so tls-bench, frames, and hot-path can start at once):
+[real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
+[per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
+[the frame codecs](/quest/m3/quic-multipath/frames.md),
+[per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
+[the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
+[the hot-path splits](/quest/m3/quic-multipath/hot-path.md),
+[per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
