@@ -1,18 +1,21 @@
 import { Consumer, Producer } from "../dist/generation-internal.js";
 import { Credential, type Generation } from "../dist/index.js";
 
-// @ts-expect-error A credential binds a consuming generation to an epoch.
+// @ts-expect-error A credential binds a consuming generation.
 new Consumer();
-// @ts-expect-error A credential mints a producing generation and its epoch.
+// @ts-expect-error A credential makes a producing generation.
 new Producer();
 // @ts-expect-error The internal factory is not a package export, including type-only namespaces.
 export type Factory = typeof Generation.makeProducer;
 
-const credential = new Credential({ context: new Uint8Array(), kid: 1, secret: new Uint8Array(32) });
-const producer: Generation.Producer = credential.produce();
-const consumer: Generation.Consumer = credential.consume(producer.epoch);
+const config = { context: new Uint8Array(), kid: 1, secret: new Uint8Array(32) };
+const credential = new Credential({ profile: "moq-e2ee-01", ...config });
+const producer: Generation.Producer = credential.produce("meeting.hang");
+const consumer: Generation.Consumer = credential.consume("meeting.hang", producer.instance);
 void consumer.name("test");
 // @ts-expect-error Construction stays private even with valid arguments.
-new Consumer(credential, producer.epoch);
+new Consumer(credential, "meeting.hang", producer.instance);
 // @ts-expect-error Construction stays private even with valid arguments.
-new Producer(credential);
+new Producer(credential, "meeting.hang", producer.instance);
+// @ts-expect-error A credential names a profile this package implements.
+new Credential({ profile: "moq-e2ee-00", ...config });

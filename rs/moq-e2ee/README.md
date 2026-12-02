@@ -3,19 +3,22 @@
 # moq-e2ee
 
 End-to-end encryption for [Media over QUIC](https://moq.dev) groups, datagrams,
-and track names. Profile `moq-e2ee-01-wip` from
+and track names. Profile `moq-e2ee-01` from
 [draft-lcurley-moq-e2ee](https://datatracker.ietf.org/doc/draft-lcurley-moq-e2ee/).
 
-Relays forward ciphertext. Content keys never enter `moq-net`.
+Relays forward ciphertext. Content keys never enter `moq-net`, and nothing on the wire says a
+track is encrypted.
 
-Unpublished and experimental: the format is changing, and the crate publishes once it is finished.
+Experimental: see [MIGRATE.md](MIGRATE.md) for each breaking change.
 
 ## Shape
 
-The application distributes a `Credential { context, kid, secret }` over its own
-authenticated channel. `credential.produce()` mints a fresh epoch and returns a
-`generation::Producer`, which derives opaque track names and keys for that instance alone.
-It accepts no explicit epoch; its clones share permanent track claims.
+The application distributes a `Credential` (its profile, `context`, `kid`, and `secret`) over
+its own authenticated channel. `credential.produce(broadcast, instance)` binds it to the
+semantic broadcast name and the publisher's `moq_net::Identity`, minting one when given none,
+and returns a `generation::Producer`, which derives opaque track names and keys. Every group has
+a key of its own and every run of `2^16` datagram timestamps shares one, so a broadcast never
+runs a key out.
 
 The application names tracks by their semantic names. `broadcast::Producer` wraps the
 `moq-net` broadcast and creates each track under its physical name, so only physical names
@@ -24,32 +27,38 @@ learns only its length rounded up to 16 bytes. A track served on demand is reser
 `reserve_track` and accepted once its demand shows a subscriber.
 
 ```rust
-let credential = Credential::new(credential::Config { context, kid, secret })?;
-let generation = credential.produce();
-// The route serves the generation's epoch as its identity, so subscribers find the key.
-let options = RouteOptions::hidden().with_identity(generation.epoch().identity(), 0);
+let credential = Credential::new(credential::Config::new(Profile::E2ee01, context, kid, secret))?;
+let generation = credential.produce("meeting.hang", None)?;
+// The route announces the generation's instance, so subscribers bind the same one.
+let options = RouteOptions::hidden().with_identity(generation.instance().clone(), 0);
 let route = origin.route(&credential.path("meeting.hang")?, options)?;
 let protected = broadcast::Producer::new(route.broadcast().clone(), generation.clone());
 let video = protected.create_track("video", None)?.context("video already exists")?;
 route.announce()?;
 ```
 
-A subscriber follows `credential.path(semantic)` with `origin.follow(path, None)`. It takes
-each instance's epoch from the broadcast it resolved, `Epoch::of(&broadcast)` (or from the
-application's channel on a wire that carries no identity, older than lite-07), so the key always matches the identity
-it reads. It binds the epoch with `credential.consume(epoch)` and wraps the broadcast in a
-`broadcast::Consumer`. Its `subscribe(semantic, subscription)` opens the track a decrypted
-catalog names. A consuming generation cannot produce. Nothing survives a publisher instance: a restart mints a new epoch.
-A cloned process image (a `fork` without `exec`, a restored VM snapshot or checkpoint, or a
-producing generation copied to another process) is a new instance too: each copy must call
-`produce()` itself, since copies of one generation reuse its nonces.
+A subscriber follows `credential.path(broadcast)` with `origin.follow(path, None)`, binds the
+identity of the route it resolved with `credential.consume(broadcast, identity)`, and wraps the
+broadcast in a `broadcast::Consumer`. On a wire that carries no identity (older than lite-07, or
+MoQ Transport) the session mints one, which names no publisher and is refused: the application
+hands the instance over on its own channel. `track(semantic)?.subscribe(subscription)` opens
+the track a decrypted catalog names.
+
+An application that holds a single track under a name both ends agree on protects it with
+`generation.produce(track, semantic)` and reads it with `generation.consume(subscriber,
+semantic)`, whatever the track's wire name.
+
+A stable instance promises that its group starts and datagram timestamps never go back, across
+restarts too, since each names a key and nonce. A cloned process image (a `fork` without `exec`,
+or a restored VM snapshot or checkpoint) that keeps the instance breaks that promise: it must
+produce under a fresh one.
 
 ## Processing
 
 AES-128-GCM is inline and synchronous. `cargo bench -p moq-e2ee --bench protect` measures the whole
-protected write path, including the `moq-net` group: a 1 KiB grouped frame and a
-160-byte Opus-sized datagram each cost a few microseconds on one core, so encryption
-is a tiny fraction of real time and there is no async pump.
+protected write path, including the `moq-net` group: a 1 KiB grouped frame, its key derivation
+included, and a 160-byte Opus-sized datagram each cost a few microseconds or less on one core,
+so encryption is a tiny fraction of real time and there is no async pump.
 
 Memory is bounded: a producer retains no ciphertext, and a consumer keeps the 1024 greatest
 timestamps it opened as its duplicate window.

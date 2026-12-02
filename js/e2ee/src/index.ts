@@ -1,30 +1,38 @@
 /**
  * End-to-end encryption for MoQ groups, datagrams, and track names.
  *
- * Implements profile `moq-e2ee-01-wip` from
+ * Implements profile `moq-e2ee-01` from
  * [draft-lcurley-moq-e2ee](https://datatracker.ietf.org/doc/draft-lcurley-moq-e2ee/). Relays
- * forward ciphertext; content keys never enter `@moq/net`. Mirrors the Rust `moq-e2ee` crate.
+ * forward ciphertext; content keys never enter `@moq/net`, and nothing on the wire says a track is
+ * encrypted. Mirrors the Rust `moq-e2ee` crate.
  *
- * A {@link Credential} is what the application distributes out of band. Each publisher instance
- * calls {@link Credential.produce} to mint a {@link Generation.Producer} and wraps its `@moq/net`
- * broadcast in a {@link Broadcast.Producer}, creating its route under the generation's epoch as
- * its instance. Subscribers follow the path, read each instance's epoch with {@link Epoch.of} from
- * the broadcast it resolved, bind a {@link Generation.Consumer} with
- * {@link Credential.consume}, and wrap the broadcast in a {@link Broadcast.Consumer}. Both sides name tracks by their semantic names; only the
- * derived physical names reach `@moq/net`.
+ * A {@link Credential} is what the application distributes out of band. A publisher binds it to a
+ * semantic broadcast name and its instance with {@link Credential.produce}, announces its route at
+ * {@link Credential.path} under the generation's `instance`, and wraps its `@moq/net` broadcast in
+ * a {@link Broadcast.Producer}. A subscriber follows the path, binds the identity of the route it
+ * resolved with {@link Credential.consume}, and wraps the broadcast in a
+ * {@link Broadcast.Consumer}. Both sides name tracks by their semantic names; only the derived
+ * physical names reach `@moq/net`.
+ *
+ * An application that holds a single track under a name both ends agree on protects it with
+ * `generation.produce` and reads it with `generation.consume`, without a broadcast wrapper
+ * choosing its name.
+ *
+ * Every group has a key of its own and every run of `2^16` datagram timestamps shares one, so a
+ * broadcast never runs a key out.
  *
  * ```ts
- * const credential = new Credential({ context, kid, secret });
- * const generation = credential.produce();
+ * const credential = new Credential({ profile: "moq-e2ee-01", context, kid, secret });
+ * const generation = credential.produce("meeting.hang");
  * const route = origin.route(await credential.path("meeting.hang"), {
  *   hidden: true,
- *   identity: { id: Epoch.identity(generation.epoch), epoch: 0n },
+ *   identity: { id: generation.instance, epoch: 0n },
  * });
  * const video = await new Broadcast.Producer(route.broadcast, generation).createTrack("video", { timescale });
  * route.announce();
  *
- * const group = await video.appendGroup({ timestamp, plaintext: keyframe });
- * await group.writeFrame(later, frame);
+ * const group = await video.appendGroup({ timestamp, payload: keyframe });
+ * await group.writeFrame({ timestamp: later, payload: frame });
  * group.finish();
  * video.finish();
  * video.close();
@@ -38,16 +46,15 @@
 
 export * as Broadcast from "./broadcast.ts";
 export { Credential } from "./credential.ts";
-/** Protected datagram track producers, consumers, and read events. */
+/** Protected datagram track producers and consumers. */
 export * as Datagram from "./datagram.ts";
 export type { Name } from "./derive.ts";
-/** Generation epochs: the UUIDv7 text a publisher instance announces as its route's identity. */
-export * as Epoch from "./epoch.ts";
 export { type Code, Failure } from "./failure.ts";
-/** Producing generations mint an epoch; consuming generations bind a discovered one. Types only: a {@link Credential} makes them. */
+/** Producing and consuming generations. Types only: a {@link Credential} makes them. */
 export type * as Generation from "./generation.ts";
-/** Grouped-frame producer and consumer for one group identity. */
+/** Grouped-frame producer and consumer for one protected group. */
 export * as Group from "./group.ts";
 export { MAX_DATAGRAM_PLAINTEXT, MAX_GROUPED_PLAINTEXT, SECRET_LEN } from "./limits.ts";
-/** Grouped-frame writers and readers for one physical track. */
+export type { Profile } from "./profile.ts";
+/** Grouped-frame writers and readers for one protected track. */
 export * as Track from "./track.ts";

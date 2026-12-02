@@ -373,12 +373,8 @@ impl Server {
 		let require_protocol = self.require_protocol;
 		let session = self.session.clone();
 
-		#[expect(
-			clippy::result_large_err,
-			reason = "tungstenite's handshake callback fixes the error type"
-		)]
 		let callback = move |req: &server::Request,
-		               mut response: server::Response|
+		                     mut response: server::Response|
 		      -> Result<server::Response, server::ErrorResponse> {
 			let header_protocols: Vec<&str> = req
 				.headers()

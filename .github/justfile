@@ -148,7 +148,7 @@ central-check rust2 repo:
 release *args:
     sh/gh/release.sh "$@"
 
-# Post a failed run to Discord, or check cron and publishing alert coverage.
+# Post a failed run to Discord, file a failed publish as an issue, or check alert coverage.
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"

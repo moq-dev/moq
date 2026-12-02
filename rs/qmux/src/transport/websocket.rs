@@ -30,25 +30,29 @@ impl<T> WsStream for T where
 /// Draft-00 negotiates no idle timeout and has no QX_PING, and WebSocket has none of its own:
 /// when the peer's host crashes or its network drops without a TCP FIN, the socket stays open
 /// until OS-level TCP keepalive probes, typically hours later. So a draft-00 session pings on the
-/// session's PING interval and closes once its idle timeout passes without a frame. Later drafts
-/// keep the peer alive and close on its silence in-band.
+/// session's PING interval and closes once its idle timeout passes without a frame. Without an
+/// idle timeout it still pings at an explicit PING interval, as QUIC does, so a proxy's own idle
+/// limit doesn't close it. Later drafts keep the peer alive and close on its silence in-band.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ping {
 	/// How often to send a Ping frame to the peer
 	pub(crate) interval: Duration,
-	/// Close the session if no frame is received from the peer within this window
-	pub(crate) timeout: Duration,
+	/// Close the session if no frame is received from the peer within this window, if set
+	pub(crate) timeout: Option<Duration>,
 }
 
 impl Ping {
-	/// The Ping a session under `config` runs: draft-00 with an idle timeout only
+	/// The Ping a session under `config` runs: draft-00 with an idle timeout or a PING interval only
 	pub(super) fn for_session(config: &Config) -> Option<Self> {
 		if config.version != Version::QMux00 {
 			return None;
 		}
-		let timeout = config.idle_timeout?;
+		let timeout = config.idle_timeout;
+		if timeout.is_none() && config.limits.ping_interval.is_none() {
+			return None;
+		}
 		Some(Self {
-			interval: kuic::transport::ping_interval(config.limits.ping_interval, Some(timeout)),
+			interval: kuic::transport::ping_interval(config.limits.ping_interval, timeout),
 			timeout,
 		})
 	}
@@ -142,7 +146,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			let mut ping = kio::clock::interval_at(kio::clock::now().saturating_add(config.interval), config.interval);
 			ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 			self.ping = Some(ping);
-			self.deadline = Some((kio::clock::sleep(config.timeout), config.timeout));
+			self.deadline = config.timeout.map(|timeout| (kio::clock::sleep(timeout), timeout));
 		}
 	}
 

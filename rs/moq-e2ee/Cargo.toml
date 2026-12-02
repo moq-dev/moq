@@ -5,13 +5,9 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-# Above crates.io's 0.0.25, so publishing the finished format needs no jump.
 version = "0.0.26"
 edition = "2024"
 rust-version.workspace = true
-
-# Unpublished until its finished format lands: quest/m3/e2ee-format.md.
-publish = false
 
 keywords = ["quic", "webtransport", "encryption", "live"]
 categories = ["cryptography", "multimedia", "network-programming"]
@@ -27,7 +23,6 @@ kio = { workspace = true }
 moq-net = { workspace = true }
 rind = { workspace = true }
 thiserror = { workspace = true }
-uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
