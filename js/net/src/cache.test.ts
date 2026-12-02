@@ -209,6 +209,50 @@ test("a forgotten run is asked only by a reader that never judged it", async () 
 	});
 });
 
+// A copy whose wire names every start forgets the skip below where its feed starts once the pool's
+// expiry window passes. A reader from the oldest group then asks a fill for the keys under the
+// start, and the upstream's answer settles them: the live feed never delivers there. Mirrors Rust
+// `a_forgotten_skip_below_the_start_settles_on_the_fill_answer`.
+test("a forgotten skip below the start settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 2n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 0n, 2n);
+		hooks.createEmpty(producer, 2n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 3n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		expect(later.tryNextItem()).toBeUndefined();
+		const first = await requests.requestedFill();
+		// The fills it asks find nothing upstream, below the start or since evicted.
+		const items: string[] = [];
+		for (
+			let fill = first;
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		}
+		expect(items[0]).toBe("gap 0..2");
+		expect(items.at(-1)).toBe("group 3");
+
+		later.close();
+		requests.close();
+	});
+});
+
 // A failed fill answer's drop accounts nothing the feed owes, even once the pool forgets it: the gap
 // stays owed until the feed delivers it or the tail's grace passes, as Rust records no drop for it.
 test("a forgotten failed fill answer leaves its gap owed", async () => {

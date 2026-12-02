@@ -2633,10 +2633,12 @@ impl TrackState {
 	/// is still owed, and the arrivals' own bound covers what that adds. Otherwise a reclaim
 	/// never adds a run to the arrivals, so forgetting a flood of fragments costs nothing there:
 	/// a run touching no accounted one takes the gap below it too, given up early as a fold
-	/// would. Nothing below the tail's floor is accounted, since nothing waits on it and
-	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
-	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
-	/// reaching it extends it down instead: that opens no gap.
+	/// would. A declared start fixes the tail's floor, so a run below it is accounted too: the
+	/// tail waits on nothing there, while a reader reaching below the start, such as an oldest
+	/// read whose fill asks the history under it, is owed the source's answer for it rather
+	/// than a wait on a live feed that never delivers there. Without a declared start the lowest
+	/// arrival stands in for that floor, which accounting below it would lower onto gaps nobody
+	/// waited for, so only a run reaching it extends it down: that opens no gap.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
@@ -2647,12 +2649,14 @@ impl TrackState {
 	/// [`Self::forget_drops`] says, returning the key the accounting starts from, if any.
 	fn account_given(&mut self, run: ops::Range<u64>) -> Option<u64> {
 		let floor = self.tail_floor();
-		let reaches = self.start == FeedStart::Unknown
-			&& self
-				.arrivals
-				.lowest()
-				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
-		let start = if reaches { run.start } else { run.start.max(floor) };
+		let reaches = self
+			.arrivals
+			.lowest()
+			.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
+		let start = match self.start {
+			FeedStart::Unknown if !reaches => run.start.max(floor),
+			_ => run.start,
+		};
 		if start >= run.end {
 			return None;
 		}
@@ -2661,7 +2665,7 @@ impl TrackState {
 		let start = match self.arrivals.end_below(run.end) {
 			Some(end) if end >= start => start,
 			_ if self.proven => start,
-			below => below.map_or(floor, |end| end.max(floor)),
+			below => below.map_or(floor, |end| end.max(floor)).min(start),
 		};
 		let now = self.cache.pool().now_wall();
 		// Only a first run takes this as the age of the gap below it, which nothing opened yet:
@@ -41039,6 +41043,47 @@ mod test {
 		};
 		// With group 0, which expired too.
 		assert_eq!(fill.start().group..fill.end(), 0..2);
+	}
+
+	/// A copy whose wire names every start forgets the skip below where its feed starts once
+	/// the pool's expiry window passes. A reader from the oldest group then asks a fill for the
+	/// keys under the start, and the upstream's answer settles them: the live feed never
+	/// delivers there, so the copy waits on nothing more for them.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(2).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(0..2);
+		write_group(&producer, 2);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 3);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+
+		let mut later = producer.subscribe(patient()).ordered();
+		assert!(later.next_item().now_or_never().is_none(), "the keys under 3 are owed");
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the reader asks a fill for the keys under the start");
+		};
+		assert_eq!(fill.start().group..fill.end(), 0..3);
+		fill.drop_groups(0..3);
+		let items: Vec<_> = std::iter::from_fn(|| match later.next_item().now_or_never() {
+			Some(Ok(Some(Item::Group(group)))) => Some(format!("g{}", group.start)),
+			Some(Ok(Some(Item::Gap { range, .. }))) => Some(format!("gap{range:?}")),
+			_ => None,
+		})
+		.collect();
+		assert_eq!(
+			items,
+			["gap0..3", "g3"],
+			"the fill's answer settles the keys under the start"
+		);
 	}
 
 	/// A bounded read owes the keys its local floor keeps out until a skip accounts for them.
