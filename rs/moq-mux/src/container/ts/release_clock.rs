@@ -98,7 +98,7 @@ impl Clock {
 			}
 			self.probe_bytes += frame.payload.len() as u64;
 			if self.pid().is_none() && (self.probe_bytes > GROUP_BYTES_MAX || self.input.len() >= GROUP_OBJECTS_MAX) {
-				return Err(unsupported!("too much MPEG-TS data before the PCR PID is known").into());
+				return Err(unknown_pcr_pid("a group's worth of packets passed"));
 			}
 		}
 		let probe_loss = std::mem::take(&mut self.probe_loss);
@@ -178,6 +178,9 @@ impl Clock {
 	pub(super) fn finish(&mut self) -> crate::Result<()> {
 		if self.pending.is_empty() && self.input.is_empty() {
 			return Ok(());
+		}
+		if self.pid().is_none() {
+			return Err(unknown_pcr_pid("the track ended"));
 		}
 		if self.last.is_none() {
 			return Err(unsupported!("no PCR found in the MPEG-TS track").into());
@@ -383,6 +386,15 @@ impl Clock {
 			}
 		}
 	}
+}
+
+/// The catalog declares no `pcrPid` and the delivered packets carry no PMT naming one.
+fn unknown_pcr_pid(when: &str) -> crate::Error {
+	unsupported!(
+		"{when} without a PAT and PMT naming the MPEG-TS PCR PID, and the catalog declares no `pcrPid`; \
+		 import with `--pcr-pid` to declare it"
+	)
+	.into()
 }
 
 fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {

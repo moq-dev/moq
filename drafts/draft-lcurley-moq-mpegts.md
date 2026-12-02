@@ -232,7 +232,7 @@ type Passthrough = {
 One broadcast carries at most one multiplex.
 `randomAccess` MUST be written by publishers (consumers default absent to `false`).
 `muxRate` ({{field-mux-rate}}) gives the track's multiplex rate.
-`pcrPid` overrides the PID used to pace the multiplex. When present it is in the range 1 to 8190. When absent, use the `PCR_PID` of the first PAT program's PMT.
+`pcrPid` overrides the PID used to pace the multiplex. When present it is in the range 1 to 8190. When absent, use the `PCR_PID` of the first PAT program's PMT. A publisher whose groups do not each repeat the PAT and PMT SHOULD write `pcrPid`; a consumer that has neither MUST fail rather than guess a clock.
 A publisher MUST NOT also list the `passthrough` track as a Hang rendition, in `mpegts.tracks`, or in `mpegts.si`. Consumers MUST refuse a Hang catalog that does. See {{passthrough-msfts}} for listing the track in an MSF catalog.
 
 ## Objects {#passthrough-objects}

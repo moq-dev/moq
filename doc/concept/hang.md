@@ -170,7 +170,8 @@ it:
 ```
 
 Each object contains only whole 188-byte packets in input order. Exporters pace
-by the PCRs on `pcrPid`, or the first program's PMT clock when omitted. This
+by the PCRs on `pcrPid`, or the first program's PMT clock when omitted, and
+fail when they receive neither. This
 also works across `moq-transport` hops, where objects inherit their group's
 timestamp. `randomAccess` describes the published group starts. `muxRate` gives
 the measured constant multiplex rate in bits per second when known.

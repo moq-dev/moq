@@ -674,6 +674,25 @@ async fn a_departure_before_the_first_pcr_preserves_the_retryable_error() {
 	}
 }
 
+/// A short capture whose delivered groups carry no PAT and PMT, from a publisher that declared no
+/// `pcrPid`, fails with an error naming the override rather than guessing a clock.
+#[tokio::test(start_paused = true)]
+async fn a_capture_without_a_pmt_or_declared_pcr_pid_fails_naming_the_override() {
+	let mut objects = clock_run(100, 0x1fff);
+	for object in &mut objects {
+		object.pcr_pid = None;
+	}
+	let republished = republish(objects, |_, _| Duration::ZERO);
+	let source = crate::source::announced(&republished.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, Duration::ZERO).await.unwrap();
+	let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
+		panic!("expected the release to fail without a clock PID");
+	};
+	let message = err.to_string();
+	assert!(message.contains("`pcrPid`") && message.contains("--pcr-pid"), "{message}");
+	assert!(!super::follower::left(&err), "{err:?}");
+}
+
 /// Each object goes out across its PCR interval, a UDP datagram's worth at a time, not in one
 /// burst: only one whose successor is more than 100 ms on, or the last, is written whole.
 #[tokio::test(start_paused = true)]

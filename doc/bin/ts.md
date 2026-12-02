@@ -149,9 +149,12 @@ nothing else past the adaptation field, so a scrambled multiplex groups and
 paces like its clear twin. It takes the whole stream, SPTS or MPTS: it never
 extracts a program, so it refuses `--program`. To carry programs separately,
 import each as its own SPTS into its own broadcast. 192- and 204-byte packets
-are refused rather than reframed. On import, `--pcr-pid` selects and advertises
-an alternate clock PID for exporters. Without an override, the exporter waits
-for the first program's PAT and PMT to discover the clock PID.
+are refused rather than reframed. On import, `--pcr-pid` selects an alternate
+clock PID and advertises it to exporters as the catalog's `pcrPid`. Without
+one, an exporter reads the clock PID from the first program's PAT and PMT in
+the groups it receives. A short capture whose delivered groups never repeat
+them needs `--pcr-pid`: an exporter with neither fails, naming the override,
+once the track ends or a group's worth of packets passes without them.
 
 Each object is a run of whole 188-byte packets that ends at the next PCR on the clock PID or at
 the next group start, stamped with the PCR time of its first byte. A group
