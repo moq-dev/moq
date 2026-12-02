@@ -30,6 +30,13 @@ test("each copy recognizes the other's values and only them", () => {
 	for (const value of [Other.Instant.ZERO, Other.Wall.UNIX_EPOCH, 5, null, undefined, {}, "1ms"]) {
 		expect(Clock.Duration.is(value)).toBe(false);
 	}
+	// Like a cross-origin window, which throws on reading its own properties.
+	const guarded = new Proxy(Object.create(null), {
+		get: () => {
+			throw new Error("read");
+		},
+	});
+	expect(Clock.Duration.is(guarded)).toBe(false);
 	expect(Clock.Instant.is(Other.Duration.ZERO)).toBe(false);
 	expect(Clock.Wall.is(Other.Instant.ZERO)).toBe(false);
 });

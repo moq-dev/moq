@@ -18,8 +18,12 @@ const NANOS: unique symbol = Symbol.for("@moq/clock/nanos");
 /** @internal Which class a value is, read by the `is` guards. */
 const KIND: unique symbol = Symbol.for("@moq/clock/kind");
 
+// Read through the prototype, as `instanceof` does: a cross-origin `WindowProxy` throws on reading
+// its own properties but reports a null prototype.
 function kindOf(value: unknown): unknown {
-	return typeof value === "object" && value !== null ? (value as { [KIND]?: unknown })[KIND] : undefined;
+	if (typeof value !== "object" || value === null) return undefined;
+	const proto: { [KIND]?: unknown } | null = Object.getPrototypeOf(value);
+	return proto?.[KIND];
 }
 
 // Package-private bridges for backends that count in plain numbers.
