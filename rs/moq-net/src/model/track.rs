@@ -44354,8 +44354,8 @@ mod test {
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_fetch_asks_a_group_its_feed_dropped() {
-		for scoped in [false, true] {
-			let (producer, _pool) = pooled_producer(1 << 40);
+		for (scoped, pending) in [(false, false), (true, false), (true, true)] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
 			producer.received();
 			let dynamic = producer.requests();
 			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
@@ -44365,10 +44365,8 @@ mod test {
 			group.finish().unwrap();
 			producer.report_largest(Position::group(2), false);
 			producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
-			if scoped {
-				producer.drop_received(1..2);
-			} else {
-				producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+			if pending {
+				producer.request_start(None).unwrap();
 			}
 			let mut fetch = producer.subscribe(Subscription {
 				history: true,
@@ -44379,11 +44377,18 @@ mod test {
 					..Default::default()
 				}])
 			});
+			assert_eq!(read_now(&mut fetch, false), None, "the feed still brings it");
+			assert!(dynamic.requested_fill().now_or_never().is_none());
+			if scoped {
+				producer.drop_received(1..2);
+			} else {
+				producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+			}
 			assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
 			let fill = dynamic
 				.requested_fill()
 				.now_or_never()
-				.expect("the dropped group is asked")
+				.unwrap_or_else(|| panic!("the dropped group is asked: scoped {scoped}, pending {pending}"))
 				.unwrap();
 			assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
 		}

@@ -1049,7 +1049,7 @@ let apart: (producer: Producer, sink: TrackState, history: boolean) => void;
 let feedFloor: (producer: Producer) => bigint | undefined;
 let owedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
 // What the live ranges can still deliver, even below their aggregate START when demand widened.
-let unsettledFeedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run>;
+let unsettledFeedRuns: (producer: Producer, start: bigint, end: bigint) => IterableIterator<Run>;
 // Whether a wire subscription feeds the producer, so it owes every group it has not accounted for.
 let wireFed: (producer: Producer) => boolean;
 let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint; folds?: Instant } | undefined;
@@ -5218,10 +5218,16 @@ export class Subscriber {
 			const budget = drift.budget;
 			const coverage = this.#coverage();
 			this.#reopen(producer, fills, budget, coverage);
-			// A terminating live tail can settle directly on its drops. A history read
-			// or an ongoing feed can still fill the keys the subscription gave up.
-			const scoped =
-				this.#state.end.peek() === undefined || this.#window.end() !== undefined ? scopedDrops(producer) : [];
+			let scoped = scopedDrops(producer);
+			const declared = this.#state.end.peek();
+			// Keep filling the dropped keys for bounded reads and while the feed
+			// still owes groups. An accounted tail can finish before its FIN arrives.
+			if (scoped.length && this.#window.end() === undefined && declared) {
+				const owesGroups =
+					declared.tail === "pending" &&
+					!unsettledFeedRuns(producer, this.#window.floor() ?? 0n, finalKey(declared.at)).next().done;
+				if (!owesGroups) scoped = [];
+			}
 			const timeline = this.#state.timeline;
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
 			const floor = fillFloor(producer, this.#window.start());

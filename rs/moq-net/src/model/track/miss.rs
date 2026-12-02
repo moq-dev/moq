@@ -956,7 +956,8 @@ impl Misses {
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A fetch still judges the
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
-		// upstream range waiting past the live edge holds back none of them.
+		// upstream range waiting past the live edge holds back none of them. A group the
+		// subscription already dropped can also be filled.
 		let unresolved = match (&state.start, &state.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) => return asks,
@@ -994,7 +995,10 @@ impl Misses {
 				.into_iter()
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
-				set.remove(run.start..=run.end - 1);
+				let run = run.start.max(fed.start)..run.end.min(fed.end);
+				for covered in state.lost.not_dropped(&run) {
+					set.remove(covered.start..=covered.end - 1);
+				}
 			}
 			set
 		};

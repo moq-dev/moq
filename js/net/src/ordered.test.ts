@@ -786,19 +786,25 @@ test("a capped read asks a stale run again before passing a time start", async (
 	requests.close();
 });
 
-test("an open-ended read fills only the keys its feed dropped before delivering any group", async () => {
-	const producer = anchoredTrack();
-	const requests = producer.requests();
-	hooks.startTrack(producer, { start: 2n });
-	const ordered = producer.subscribe({ ranges: [{ start: 2n }] }).ordered();
-	hooks.timeStarts(producer, [[2n, 2n]]);
-	hooks.loseTrackGroups(producer, 4n, 5n);
-	expect(items(ordered)).toEqual([]);
-	const fill = await requests.requestedFill();
-	expect([fill?.start, fill?.end]).toEqual([4n, 5n]);
-	ordered.close();
-	requests.close();
-});
+test.each(["live", "pending tail"])(
+	"%s: an open-ended read fills only the keys its feed dropped before delivering any group",
+	async (feed) => {
+		const producer = anchoredTrack();
+		const requests = producer.requests();
+		hooks.startTrack(producer, { start: 2n });
+		const ordered = producer.subscribe({ ranges: [{ start: 2n }] }).ordered();
+		hooks.timeStarts(producer, [[2n, 2n]]);
+		if (feed === "pending tail") hooks.endTrack(producer, { group: 7n, frame: 0 });
+		hooks.loseTrackGroups(producer, 4n, 5n);
+		expect(items(ordered)).toEqual([]);
+		// Check the fill queued by this read without waiting for another group.
+		const requested = requests.requestedFill();
+		requests.close();
+		ordered.close();
+		const fill = await requested;
+		expect([fill?.start, fill?.end]).toEqual([4n, 5n]);
+	},
+);
 
 test("a new feed does not recover drops from the subscription it replaced", async () => {
 	const producer = anchoredTrack();
