@@ -84,7 +84,7 @@ TLC broke a rule when the code lacked any of these:
 
 - `Record::told`: serve a group once however many upstream ranges cover it (`SentOnce`).
 - `apply_response`: record a stale verdict under the Max Age the wire names, never the relay's own or widest reader's budget (`NoPoison`).
-- `held_narrowest`: a group given up before the first SUBSCRIBE_START names no wider Max Age than any asked while it was held (`ShedNoWider`).
+- `held_narrowest`: a group given up before the first SUBSCRIBE_START names no wider Max Age than the narrowest asked when it was given up (`ShedNoWider`).
 - `Recovery`: a reader wider than a stale record, or owed a dropped group, gets the group on the relay's own request (`QuietIsSettled`).
 - Priority comes only from ranges that have not expired the group (`EffectivePolicy`).
 - A group is OLD only once every covering range expired it (`JudgedWidest`).
@@ -94,4 +94,4 @@ TLC broke a rule when the code lacked any of these:
 
 SubscribeAccounting.tla also leaves out probe ranges (`Kind::Probe`), relay head fetches (`fetches_from`, a free choice here), `shed_edge` (stood in by `Evict`), the ledger's `MAX_RUNS` cap, `Steer` and preempt choice, SUBSCRIBE_END (`drop_unserved`), the Subscribe Stream's FIN and cancellation, session close, versions before lite-07, relays forwarding drops, datagrams, copy readers (`poll_drop`), FETCH, `FrameIngest::try_drain_end`, `Open::Duplicate`, and lite-05/06 keying (`Rekey`).
 
-SubscribeDedup.tla also leaves out time starts, lags, placed joins, probes, retunes, readers judging staleness on their own clock, `settles`' extra conditions, `max_age_bound`, fills riding the subscription (`FillAsk::merge`), relay chains, and the Subscribe Stream's FIN.
+SubscribeDedup.tla also leaves out time starts, lags, placed joins, probes, retunes, readers judging staleness on their own clock, `settles`' extra conditions, `max_age_bound`, fills riding the subscription (`FillAsk::merge`), relay chains, the Subscribe Stream's FIN, and readers rejoining: each reader joins at most once, so a recovery's refusal never clears for it as `forget_answered` clears it for a later request.

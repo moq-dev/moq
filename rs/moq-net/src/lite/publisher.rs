@@ -5740,7 +5740,7 @@ struct Ranges {
 	/// How many of `states` still wait, so a pass with none waiting costs nothing.
 	waiting: usize,
 	delivery: Delivery,
-	/// The narrowest max age the subscription asked while drops given up were held, for
+	/// The narrowest max age the subscription asked as each drop it holds was given up, for
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
 	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
 	held_narrowest: Duration,
@@ -7264,7 +7264,7 @@ impl TrackRun {
 
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
-	/// ask, and asked while it was held (see [`Ranges::held_narrowest`]), so only a reader no
+	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
 	/// wider settles on it.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let held = match &self.answer {
@@ -12195,8 +12195,8 @@ mod serve_group_test {
 	}
 
 	/// An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START,
-	/// names no wider a max age than the narrowest the subscription asked while it was held: a
-	/// widening since never judged it.
+	/// names no wider a max age than the narrowest the subscription asked when it was given up:
+	/// a widening since never judged it.
 	#[kio::test]
 	async fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
 		for resolved in [true, false] {
