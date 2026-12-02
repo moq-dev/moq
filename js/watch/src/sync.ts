@@ -209,6 +209,11 @@ export class Clock {
 	// Written only by the group's verdict on this member.
 	readonly lock = new Signal<number | undefined>(undefined);
 
+	// The delay this would hold with no group playhead to follow: the group's fixed delay while one
+	// applies, else its own resolved delay. What it holds before the group places it, and what a
+	// lasting step in its path delay is measured against.
+	readonly need = new Signal<Duration>(Duration.ZERO);
+
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
 
@@ -612,9 +617,10 @@ export class Sync {
 	readonly video = new Signal<boolean>(true);
 
 	/**
-	 * Whether a group's delay applies: linked to an open shared sync and in step with it. The latency
-	 * controls show the delay then but don't set it; refused, out of step, or once the group closes,
-	 * the member plays alone at its own, which they set again.
+	 * Whether a group's delay applies: linked to an open shared sync that takes it, and not out of
+	 * step, which includes before its first frame. The latency controls show the delay then but don't
+	 * set it; refused, out of step, or once the group closes, the member plays alone at its own, which
+	 * they set again.
 	 * @internal
 	 */
 	readonly grouped: Getter<boolean>;
@@ -645,7 +651,7 @@ export class Sync {
 	#runGrouped(effect: Effect): void {
 		const group = effect.get(this.in.sync);
 		const open = group !== undefined && !effect.get(group.#clock.closed);
-		this.#grouped.set(open && !effect.get(this.out.outOfSync));
+		this.#grouped.set(open && !effect.get(this.out.error) && !effect.get(this.out.outOfSync));
 	}
 
 	/**
@@ -726,23 +732,26 @@ export class Sync {
 		this.#target.set(target.min(DELAY_MAX));
 	}
 
-	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
-	// plays from one clock. A member in step with its group holds the group's playhead instead.
+	// The need and the delay behind the reference. A fixed delay is taken literally and "auto" holds
+	// the deepest track's target, so every track plays from one clock. While a group's delay applies,
+	// as before its first frame, its mode replaces the member's own, so the member joins the live edge
+	// as far behind as it will play. In step with the group, the delay is whatever puts the reference
+	// at its playhead.
 	#runDelay(effect: Effect): void {
-		const lock = effect.get(this.#clock.lock);
-		const reference = lock === undefined ? undefined : effect.get(this.#clock.out.reference);
-		const mode = effect.get(this.in.delay);
+		const clock = this.#clock;
+		let mode = effect.get(this.in.delay);
+		const group = effect.get(this.grouped) ? effect.get(this.in.sync) : undefined;
+		if (group) mode = effect.get(group.in.delay);
+		let need = Duration.ZERO;
+		if (Duration.is(mode)) need = mode;
+		else if (mode === "auto") need = effect.get(this.#target);
+		clock.need.set(need);
 
-		let delay = Duration.ZERO;
-		if (lock !== undefined && reference !== undefined) {
-			delay = Duration.millis(Math.max(0, lock - reference));
-		} else if (Duration.is(mode)) {
-			delay = mode;
-		} else if (mode === "auto") {
-			delay = effect.get(this.#target);
-		}
-
-		this.#clock.out.delay.set(delay);
+		const lock = effect.get(clock.lock);
+		const reference = lock === undefined ? undefined : effect.get(clock.out.reference);
+		clock.out.delay.set(
+			lock !== undefined && reference !== undefined ? Duration.millis(Math.max(0, lock - reference)) : need,
+		);
 	}
 
 	// Why the group refuses this member, if it does. Kept while the reason holds, so a change

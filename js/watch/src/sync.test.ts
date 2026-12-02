@@ -1285,6 +1285,30 @@ describe("group", () => {
 		for (const sync of [a, b.sync, c.sync]) sync.close();
 	});
 
+	it("holds the group's delay from before its first frame, so it joins the live edge that far behind", async () => {
+		// A fixed group delay replaces the member's own, received anything or not.
+		const fixed = new Sync({ delay: Duration.secs(2) });
+		const a = member(fixed, 1000);
+		await flush();
+		expect(a.sync.grouped.peek()).toBe(true);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.secs(2));
+
+		// The member's own fixed delay doesn't apply under an "auto" group: its measured target does.
+		const auto = new Sync();
+		const b = new Sync({ sync: auto, clock: zero(1000), delay: Duration.secs(2) });
+		b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		expect(b.grouped.peek()).toBe(true);
+		expect(b.out.delay.peek()).toEqual(Duration.millis(20));
+
+		// Once its group closes, its own applies again.
+		auto.close();
+		await flush();
+		expect(b.out.delay.peek()).toEqual(Duration.secs(2));
+
+		for (const sync of [a.sync, fixed, b]) sync.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();
