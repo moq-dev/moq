@@ -26,12 +26,16 @@ class TargetsTest(unittest.TestCase):
     def test_base_only_targets_and_features(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            git = lambda *args: subprocess.run(["git", "-C", directory, *args], check=True, capture_output=True)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", directory, *args], check=True, capture_output=True)
+
             git("init", "-q")
             write(root, "Cargo.toml", '[workspace]\nmembers = ["rs/*"]\nexclude = ["rs/gone"]\n')
             write(root, "rs/a/Cargo.toml", '[package]\nname = "a"\n[[bench]]\nname = "kept"\n')
             write(root, "rs/a/verify/Cargo.toml", '[package]\nname = "v"\n[[bench]]\nname = "nested"\n')
-            write(root, "rs/b/Cargo.toml", '[package]\nname = "b"\n[[bench]]\nname = "removed"\nrequired-features = ["x"]\n')
+            removed = '[package]\nname = "b"\n[[bench]]\nname = "removed"\nrequired-features = ["x"]\n'
+            write(root, "rs/b/Cargo.toml", removed)
             git("add", "-A")
             git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
             (root / "rs/b/Cargo.toml").unlink()
