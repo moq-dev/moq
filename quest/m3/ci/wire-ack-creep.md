@@ -2,11 +2,11 @@
 
 ## Goal
 
-The 11-29 Nightly's confirmed `kuic/wire` `wire_ack/packets_2048/ranges_16` +11.8% and `ranges_128` +13.2% (`f101d7908e` to `3be969a376`, on `ubuntu-24.04-arm`) is either fixed at its cause or has a measured, accepted reason recorded in this epic's README, and Nightly's `Rust shared bench targets` stops flagging these cells.
+The 11-29 Nightly's confirmed `kuic/wire` `wire_ack/packets_2048/ranges_16` +11.8% and `ranges_128` +13.2% (`f101d7908e` to `3be969a376`, on `ubuntu-24.04-arm`) is either fixed at its cause or has a measured, accepted reason recorded in [the scheduled CI epic's README](/quest/m0/nightly/README.md), where the `wire_ack` bisect lives, and Nightly's `Rust shared bench targets` stops flagging these cells.
 
 ## Plan
 
-The 11-27 step (`4fba5df` to `f7a41c3ea5`) is accepted in this epic's README: [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709)'s per-packet ECN and ACK_FREQUENCY bookkeeping, counted in instructions and cycles on x86_64.
+The 11-27 step (`4fba5df` to `f7a41c3ea5`) is accepted in [the scheduled CI epic's README](/quest/m0/nightly/README.md): [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709)'s per-packet ECN and ACK_FREQUENCY bookkeeping, counted in instructions and cycles on x86_64.
 
 What is known about 11-29, all measured on x86_64: user instructions across the timed `deliver` call moved +0.02% (`ranges_16`) and +1.7% (`ranges_128`, from [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)), and user cycles on a pinned core held flat. The paired executables are aarch64, and the 11-29 one has 6.6 KB more `.text`, so aarch64 code layout is the leading hypothesis, not a finding.
 

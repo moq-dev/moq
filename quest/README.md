@@ -7,9 +7,10 @@ grouped into milestones ordered by priority.
 
 ## Plan
 
-m0 holds what blocks every release: broken CI and Nightly, the regressions
-and flakes they find in suites the release checks run, and any fix that cannot wait for its milestone, breaking
-or not. Porting a fix onto `release` is release work, not a blocker: the fix
+m0 holds what blocks every release: broken release checks, the regressions
+and flakes a release check or a Nightly batch finds in a suite the release
+checks run (signal-only suites file in m3, below), and any fix that cannot
+wait for its milestone, breaking or not. Porting a fix onto `release` is release work, not a blocker: the fix
 lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
 it never holds the backport it describes.
 m1 holds this cycle's additive work: improvements and fixes that need no
@@ -144,12 +145,15 @@ The [release execution](/quest/m3/release/README.md) starts once m2 is done.
 It publishes artifacts before downstream adoption and rollout can complete.
 Critical fixes continue to reach the existing release through backports.
 
-Test flakes join the open `test-flakes-N` epic without asking (decided
-2026-11-05, maintainer): a test that fails intermittently in CI or the merge
-queue becomes its child, or a child of a fresh one carrying the last epic's
-rules from git history when none is open. That epic lives in m3 since
-2026-12-01 (maintainer, `/quest-import` of
+Test flakes are planned without asking (decided 2026-11-05, maintainer), and
+where one goes depends on what found it. A flake a release check or a Nightly
+batch finds in a suite the release checks run (Gate, a `Tests` lane, or
+another member [release checks](/quest/m0/release-checks.md) lists) is filed
+in m0, as above, moving its quest there if the open epic already holds it.
+Every other flake, such as one `main`'s merge queue, a local run, or a
+signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
+of a fresh one carrying the last epic's rules from git history when none is
+open. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
-test-flakes-5 moved there; a flake in a suite the release checks run is filed
-in m0, as above. Skills that plan follow-ups plan a reported flake
+test-flakes-5 moved there. Skills that plan follow-ups plan a reported flake
 without asking whether or where; the planning PR's review is the check.
