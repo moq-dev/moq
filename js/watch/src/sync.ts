@@ -72,7 +72,8 @@ export type SyncInput = {
 	 * that can't stay in step within the cap, plays alone on this sync and reads
 	 * {@link SyncOutput.outOfSync}. A member set to `"instant"` or a nonzero lookahead is refused with
 	 * {@link SyncOutput.error}, since a shared timeline can honor neither, and so is every member of a
-	 * shared sync that plays tracks of its own or is a member itself, as another player's `sync`.
+	 * shared sync that plays tracks of its own or is a member itself, as another player's `sync`, or
+	 * comes from another copy of this package.
 	 */
 	sync: Getter<Sync | undefined>;
 
@@ -715,7 +716,7 @@ export class Sync {
 	// so the delay never pairs a lock's absence with a stale reading of whether the group applies.
 	#applies(effect: Effect): Sync | undefined {
 		const group = effect.get(this.in.sync);
-		if (!group || effect.get(group.#clock.closed)) return undefined;
+		if (!group || !(#clock in group) || effect.get(group.#clock.closed)) return undefined;
 		if (effect.get(this.out.error) || effect.get(this.out.outOfSync)) return undefined;
 		return group;
 	}
@@ -852,7 +853,11 @@ export class Sync {
 	// elsewhere in the group doesn't report it again.
 	#runRefusal(effect: Effect): void {
 		const group = effect.get(this.in.sync);
-		const reason = group && !effect.get(group.#clock.closed) ? this.#refused(effect, group) : undefined;
+		let reason: string | undefined;
+		// Another copy of this package, as a second bundle's, shares none of this copy's state.
+		if (group && !(#clock in group))
+			reason = "Watch.Sync: a group from another copy of @moq/watch can't take this member";
+		else if (group && !effect.get(group.#clock.closed)) reason = this.#refused(effect, group);
 		if (reason === this.#reason) return;
 		this.#reason = reason;
 		this.#clock.out.error.set(reason === undefined ? undefined : new Error(reason));
@@ -864,7 +869,7 @@ export class Sync {
 		const out = this.#clock.out;
 		const group = effect.get(this.in.sync);
 		// A closed shared sync places no playhead: its members play alone, as if unlinked.
-		if (!group || effect.get(group.#clock.closed)) return;
+		if (!group || !(#clock in group) || effect.get(group.#clock.closed)) return;
 
 		// Registered once per group, so it keeps its place in line and any margin it owes while its
 		// clock or refusal changes.

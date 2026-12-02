@@ -1805,6 +1805,18 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("refuses a group from another copy of the package, and plays alone at its own delay", async () => {
+		// A second bundled copy's Sync: the same shape, none of this copy's private state.
+		const foreign = Object.create(Sync.prototype) as Sync;
+		const sync = new Sync({ sync: foreign, clock: zero(1000) });
+		sync.track({ target: new Signal<Duration | undefined>(Duration.millis(30)) });
+		await flush();
+		expect(sync.out.error.peek()?.message).toContain("another copy");
+		expect(sync.grouped.peek()).toBe(false);
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(30));
+		sync.close();
+	});
+
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.
