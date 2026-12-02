@@ -54,7 +54,15 @@ test("optional null measurements mean unavailable rather than measured zero", ()
 	expect(
 		wire(
 			Stats.SnapshotSchema.parse({
-				transport: { rtt: null, rate: null, lostBytes: null, lostPackets: null, sentBytes: null, uptime: null, age: null },
+				transport: {
+					rtt: null,
+					rate: null,
+					lostBytes: null,
+					lostPackets: null,
+					sentBytes: null,
+					uptime: null,
+					age: null,
+				},
 				renditions: { hd: { bitrate: null } },
 			}),
 		),
