@@ -66,9 +66,9 @@ macOS uses `kern.ipc.maxsockbuf`; Windows sizes each socket directly.
 On a NIC with more than one transmit queue, such as a cloud VM's virtio-net,
 Linux picks each packet's queue by the CPU that sends it (XPS). The shared
 runtime sends a connection's packets from whichever worker polls it, so they
-leave on different queues, arrive out of order, and QUIC declares them lost:
-retransmits, a lower sending rate, and late groups. Clear the maps so the
-kernel picks a queue per flow instead:
+leave on different queues and arrive out of order, often farther than QUIC
+tolerates, so it declares them lost: retransmits, a lower sending rate, and
+late groups. Clear the maps so the kernel picks a queue per flow instead:
 
 ```bash
 for map in /sys/class/net/eth0/queues/tx-*/xps_cpus; do echo 0 | sudo tee "$map"; done
