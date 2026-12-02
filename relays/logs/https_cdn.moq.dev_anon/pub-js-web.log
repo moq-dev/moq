@@ -1,21 +1,34 @@
-publishing smoke-js-web-4260-19645.hang (fake camera, vite) to https://cdn.moq.dev/anon
+publishing smoke-js-web-4068-19221.hang (fake camera, vite) to https://cdn.moq.dev/anon
 [page] negotiated protocol: moq-lite-06
 [page] announced: prefix=
 [page] announce: prefix=
 [page] announced: broadcast=moq-radio/test/ibomb active=true
+[page] announced: broadcast=moq-radio/test/ibomb/rock active=true
+[page] announced: broadcast=moq-radio/test/ibomb/rock/dawnfall active=true
+[page] announced: broadcast=moq-radio/test/ibomb/rock/ox-send active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/block-tales active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/mostlymisinging-season-1 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/mostlymisinging-season-2 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/ch3-4 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/ch5 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/toby-fox-trevor-alan-gomes-deltarune-piano-collections-vol-1 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/toby-fox-trevor-alan-gomes-deltarune-piano-collections-vol-2 active=true
+[page] announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/undertale active=true
+[page] announced: broadcast=moq-radio/test/ibomb/vocaloid active=true
+[page] announced: broadcast=moq-radio/test/ibomb/vocaloid/mirror-modulation active=true
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] announced: broadcast=vs-b0db6a25407d10eeb4cf7956d40cac23 active=true
-[page] announced: broadcast=vs-db66c701ce6fc42e0104445db5c7f533 active=true
-[page] announce: broadcast=smoke-js-web-4260-19645.hang active=true
-[page] track info: broadcast=smoke-js-web-4260-19645.hang track=catalog.json
-[page] track info: broadcast=smoke-js-web-4260-19645.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4260-19645.hang track=catalog.json
-[page] track info: broadcast=smoke-js-web-4260-19645.hang track=video
-[page] track info: broadcast=smoke-js-web-4260-19645.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4260-19645.hang track=video
-[page] subscribe update: broadcast=smoke-js-web-4260-19645.hang track=video
-[page] subscribe update: broadcast=smoke-js-web-4260-19645.hang track=video
-[page] publish error: broadcast=smoke-js-web-4260-19645.hang track=catalog.json error=remote error: 1
-[page] datagram send stopped: sub=0 error=remote error: 1
-[page] publish error: broadcast=smoke-js-web-4260-19645.hang track=video error=remote error: 1
+[page] announce: broadcast=smoke-js-web-4068-19221.hang active=true
+[page] track info: broadcast=smoke-js-web-4068-19221.hang track=catalog.json
+[page] track info: broadcast=smoke-js-web-4068-19221.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4068-19221.hang track=catalog.json
+[page] track info: broadcast=smoke-js-web-4068-19221.hang track=video
+[page] track info: broadcast=smoke-js-web-4068-19221.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4068-19221.hang track=video
+[page] subscribe update: broadcast=smoke-js-web-4068-19221.hang track=video
+[page] subscribe update: broadcast=smoke-js-web-4068-19221.hang track=video
+[page] publish error: broadcast=smoke-js-web-4068-19221.hang track=video error=remote error: 1
 [page] datagram send stopped: sub=1 error=remote error: 1
+[page] publish error: broadcast=smoke-js-web-4068-19221.hang track=catalog.json error=The stream was aborted by the remote server
+[page] datagram send stopped: sub=0 error=The stream was aborted by the remote server
