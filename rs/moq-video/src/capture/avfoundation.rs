@@ -36,7 +36,8 @@ use objc2_foundation::{
 };
 
 use super::surface::surface_frame;
-use super::{Camera, Config, FrameChannel, Stream};
+use super::watch::Publisher;
+use super::{Camera, CameraKind, Config, FrameChannel, Stream, Watch};
 use crate::Error;
 
 /// How long `open` waits for the first frame before assuming the camera never
@@ -61,8 +62,65 @@ pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
 		.map(|device| Camera {
 			id: unsafe { device.uniqueID() }.to_string(),
 			name: unsafe { device.localizedName() }.to_string(),
+			kind: kind(&device),
 		})
 		.collect())
+}
+
+/// What kind of camera `device` is, from its device type and how it is attached.
+///
+/// The device type names a Continuity Camera or Desk View only for an app that
+/// opts in through its Info.plist, so the transport type, which every device
+/// reports, decides the rest.
+fn kind(device: &AVCaptureDevice) -> Option<CameraKind> {
+	use objc2_av_foundation::{AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera};
+	let device_type = unsafe { device.deviceType() };
+	// SAFETY: both are framework-provided static strings.
+	let phone = unsafe { [AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera] };
+	if phone.iter().any(|phone| **phone == *device_type) {
+		return Some(CameraKind::Phone);
+	}
+	transport(unsafe { device.transportType() })
+}
+
+/// A camera's kind by its CoreAudio-style transport type, a four-character code.
+fn transport(code: i32) -> Option<CameraKind> {
+	match &code.to_be_bytes() {
+		b"bltn" => Some(CameraKind::BuiltIn),
+		b"virt" => Some(CameraKind::Virtual),
+		// Continuity Capture, wired or wireless.
+		b"ccwd" | b"ccwl" => Some(CameraKind::Phone),
+		b"usb " | b"thun" | b"pci " | b"1394" | b"blue" | b"hdmi" | b"dprt" | b"airp" | b"eavb" => {
+			Some(CameraKind::External)
+		}
+		_ => None,
+	}
+}
+
+/// Follow the cameras through AVFoundation's connect and disconnect notifications.
+pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
+	super::appkit::main_run_loop("following cameras")?;
+	let publisher = std::sync::Arc::new(Publisher::new());
+	publisher.publish(cameras()?);
+	let center = NSNotificationCenter::defaultCenter();
+	let mut observers = super::appkit::Observers::default();
+	// SAFETY: both are framework-provided static strings.
+	let names = unsafe {
+		[
+			objc2_av_foundation::AVCaptureDeviceWasConnectedNotification,
+			AVCaptureDeviceWasDisconnectedNotification,
+		]
+	};
+	for name in names {
+		let publisher = publisher.clone();
+		observers.observe(&center, name, move || match cameras() {
+			Ok(cameras) => {
+				publisher.publish(cameras);
+			}
+			Err(error) => publisher.fail(error),
+		});
+	}
+	Ok(Watch::new(&publisher, Box::new(observers)))
 }
 
 /// Open the default (or requested) camera and stream its frames.

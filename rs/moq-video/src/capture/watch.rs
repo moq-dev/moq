@@ -1,0 +1,311 @@
+//! Following a list as it changes: [`Watch`], and the [`Publisher`] a backend
+//! feeds it through.
+
+use std::task::Poll;
+use std::time::Duration;
+
+use kio::clock::Instant;
+
+use super::{Camera, Desktop};
+use crate::Error;
+
+/// How a [`Watch::desktop`] learns that windows changed on macOS. Windows and
+/// X11 report every change as an event, so they ignore it.
+///
+/// Either way, listing windows on macOS needs the Screen Recording permission,
+/// as any capture there does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WindowEvents {
+	/// Lists again every [`RELIST`] while the watch is held, and wakes it only
+	/// on a difference. Needs no permission beyond Screen Recording, but costs
+	/// one listing per second, and a change shows up to a second late.
+	#[default]
+	Relist,
+	/// Observes each app's windows through the Accessibility API, so a change
+	/// shows at once and nothing runs while nothing changes. Opening the watch
+	/// fails with [`Error::Unsupported`] naming the permission unless this
+	/// process has been granted Accessibility in System Settings.
+	Accessibility,
+}
+
+/// How often [`WindowEvents::Relist`] lists again on macOS.
+pub const RELIST: Duration = Duration::from_secs(1);
+
+/// The least time between two lists a [`Watch`] hands out, so one drag of a
+/// window, which reports a move per frame, wakes the caller a few times a
+/// second rather than every frame.
+pub(super) const PACE: Duration = Duration::from_millis(100);
+
+/// Follows a list that changes: the cameras ([`Watch::cameras`]) or what is on
+/// screen ([`Watch::desktop`]).
+///
+/// [`next`](Self::next) returns the whole current list, at once the first time
+/// and then each time it differs, so a caller redraws from what it gets rather
+/// than applying changes. An item keeps its id across a change for as long as
+/// it is listed. The watch learns of changes from the system rather than by
+/// listing on a timer, except where [`WindowEvents::Relist`] says otherwise,
+/// and stops when dropped.
+pub struct Watch<T> {
+	latest: kio::Consumer<Latest<T>>,
+	/// The version [`next`](Self::next) last returned.
+	seen: Option<u64>,
+	_backend: Box<dyn std::any::Any + Send>,
+}
+
+impl<T> std::fmt::Debug for Watch<T> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Watch")
+			.field("seen", &self.seen)
+			.finish_non_exhaustive()
+	}
+}
+
+impl Watch<Vec<Camera>> {
+	/// Follow the cameras as they are plugged in and out.
+	///
+	/// macOS hears of changes from AVFoundation, Windows from device interface
+	/// notifications, and Linux from `/dev` (and, with the `pipewire` feature,
+	/// from the PipeWire registry). Listing opens no camera.
+	pub async fn cameras() -> Result<Self, Error> {
+		super::watch_cameras().await
+	}
+}
+
+impl Watch<Desktop> {
+	/// Follow what is on screen: displays connected or rearranged, windows
+	/// opened, closed, retitled, moved, resized, minimized, or restored, and the
+	/// apps that own them.
+	///
+	/// `events` picks how macOS learns of window changes. On a Wayland session
+	/// the system picker owns windows and displays ([`Source::Portal`](super::Source)),
+	/// so this fails with [`Error::Unsupported`], even with XWayland running.
+	pub async fn desktop(events: WindowEvents) -> Result<Self, Error> {
+		super::watch_desktop(events).await
+	}
+}
+
+impl<T: Clone> Watch<T> {
+	/// Build a watch reading what `publisher` publishes, kept running by `backend`.
+	pub(super) fn new(publisher: &Publisher<T>, backend: Box<dyn std::any::Any + Send>) -> Self {
+		Self {
+			latest: publisher.producer.consume(),
+			seen: None,
+			_backend: backend,
+		}
+	}
+
+	/// The current list, at once on the first call, then each time it differs
+	/// from what this returned last.
+	///
+	/// An error is final: the system stopped reporting changes (for example the
+	/// X server went away), so open a new watch to keep following.
+	pub async fn next(&mut self) -> Result<T, Error> {
+		kio::wait(|waiter| self.poll_next(waiter)).await
+	}
+
+	/// [`next`](Self::next), polled.
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<T, Error>> {
+		let seen = self.seen;
+		let ready = self.latest.poll(waiter, |latest| match (&latest.error, &latest.value) {
+			(Some(error), _) => Poll::Ready(Err(error.clone())),
+			(None, Some(value)) if seen != Some(latest.version) => Poll::Ready(Ok((latest.version, value.clone()))),
+			_ => Poll::Pending,
+		});
+		match ready {
+			Poll::Pending => Poll::Pending,
+			Poll::Ready(Ok(Ok((version, value)))) => {
+				self.seen = Some(version);
+				Poll::Ready(Ok(value))
+			}
+			Poll::Ready(Ok(Err(error))) => Poll::Ready(Err(error)),
+			// The backend stops only by failing, which the arm above returns,
+			// so a close without an error is a bug in it; say so rather than hang.
+			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::codec(anyhow::anyhow!(
+				"capture watch ended without an error"
+			)))),
+		}
+	}
+}
+
+/// What a [`Watch`] reads.
+struct Latest<T> {
+	/// Bumped each time `value` changes.
+	version: u64,
+	/// `None` until the first list.
+	value: Option<T>,
+	/// Set once, when the backend fails; final.
+	error: Option<Error>,
+}
+
+/// The backend's side of a [`Watch`]: publishes each list, waking the watch
+/// only when it differs from the last.
+pub(super) struct Publisher<T> {
+	producer: kio::Producer<Latest<T>>,
+}
+
+impl<T: PartialEq> Publisher<T> {
+	pub fn new() -> Self {
+		Self {
+			producer: kio::Producer::new(Latest {
+				version: 0,
+				value: None,
+				error: None,
+			}),
+		}
+	}
+
+	/// Publish the current list, returning whether it differed from the last.
+	pub fn publish(&self, value: T) -> bool {
+		let Ok(mut latest) = self.producer.write() else {
+			return false;
+		};
+		if latest.error.is_some() || latest.value.as_ref() == Some(&value) {
+			return false;
+		}
+		latest.version += 1;
+		latest.value = Some(value);
+		true
+	}
+
+	/// End the watch with `error`. The first failure is the one reported.
+	pub fn fail(&self, error: Error) {
+		let Ok(mut latest) = self.producer.write() else {
+			return;
+		};
+		if latest.error.is_none() {
+			latest.error = Some(error);
+		}
+	}
+}
+
+/// Paces a backend's listings: a change lists at once unless the last list
+/// was under [`PACE`] ago, in which case it waits out the rest, so changes
+/// that arrive together share one list.
+#[derive(Debug, Default)]
+pub(super) struct Pace {
+	/// When the last list ran.
+	last: Option<Instant>,
+	/// Whether a change arrived since then.
+	dirty: bool,
+}
+
+impl Pace {
+	/// Note that something changed.
+	pub fn changed(&mut self) {
+		self.dirty = true;
+	}
+
+	/// When to list next, or `None` while nothing changed.
+	pub fn deadline(&self) -> Option<Instant> {
+		self.dirty
+			.then(|| self.last.map_or(Instant::ZERO, |last| last.saturating_add(PACE)))
+	}
+
+	/// Whether to list at `now`, marking the list as run if so.
+	pub fn due(&mut self, now: Instant) -> bool {
+		if !self.deadline().is_some_and(|deadline| now >= deadline) {
+			return false;
+		}
+		self.dirty = false;
+		self.last = Some(now);
+		true
+	}
+
+	/// How long a blocking wait may last before the next list is due: `None`
+	/// to wait for an event, zero when one is due now.
+	pub fn timeout(&self, now: Instant) -> Option<Duration> {
+		self.deadline().map(|deadline| deadline.saturating_duration_since(now))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn watch(publisher: &Publisher<Vec<u32>>) -> Watch<Vec<u32>> {
+		Watch::new(publisher, Box::new(()))
+	}
+
+	fn now(watch: &mut Watch<Vec<u32>>) -> Poll<Result<Vec<u32>, Error>> {
+		watch.poll_next(&kio::Waiter::noop())
+	}
+
+	#[test]
+	fn the_first_list_returns_at_once_and_later_ones_only_when_they_differ() {
+		let publisher = Publisher::new();
+		let mut watch = watch(&publisher);
+		assert!(now(&mut watch).is_pending(), "nothing listed yet");
+		assert!(publisher.publish(vec![1, 2]));
+		assert!(matches!(now(&mut watch), Poll::Ready(Ok(list)) if list == [1, 2]));
+		assert!(now(&mut watch).is_pending());
+		assert!(!publisher.publish(vec![1, 2]), "the same list wakes nobody");
+		assert!(now(&mut watch).is_pending());
+		assert!(publisher.publish(vec![2]));
+		assert!(publisher.publish(vec![3]));
+		// Two changes before a read hand back only the newest.
+		assert!(matches!(now(&mut watch), Poll::Ready(Ok(list)) if list == [3]));
+		assert!(now(&mut watch).is_pending());
+	}
+
+	#[test]
+	fn a_second_watch_starts_from_the_current_list() {
+		let publisher = Publisher::new();
+		let mut first = watch(&publisher);
+		publisher.publish(vec![1]);
+		assert!(now(&mut first).is_ready());
+		let mut second = watch(&publisher);
+		assert!(matches!(now(&mut second), Poll::Ready(Ok(list)) if list == [1]));
+	}
+
+	#[test]
+	fn a_failure_is_final_and_wins_over_a_pending_list() {
+		let publisher = Publisher::new();
+		let mut watch = watch(&publisher);
+		publisher.publish(vec![1]);
+		publisher.fail(Error::SourceUnavailable("first".into()));
+		publisher.fail(Error::SourceUnavailable("second".into()));
+		assert!(!publisher.publish(vec![2]));
+		for _ in 0..2 {
+			assert!(
+				matches!(now(&mut watch), Poll::Ready(Err(Error::SourceUnavailable(message))) if message == "first")
+			);
+		}
+	}
+
+	#[test]
+	fn a_backend_that_stops_without_failing_ends_the_watch() {
+		let publisher = Publisher::new();
+		let mut watch = watch(&publisher);
+		publisher.publish(vec![1]);
+		assert!(now(&mut watch).is_ready());
+		drop(publisher);
+		assert!(matches!(now(&mut watch), Poll::Ready(Err(_))));
+	}
+
+	#[test]
+	fn pace_lists_a_lone_change_at_once_and_coalesces_a_burst() {
+		let start = Instant::now();
+		let mut pace = Pace::default();
+		assert_eq!(pace.deadline(), None);
+		assert!(!pace.due(start));
+		pace.changed();
+		assert!(pace.due(start), "a lone change lists at once");
+		assert_eq!(pace.timeout(start), None);
+		// A drag reports a move every few milliseconds.
+		for step in 1..=24 {
+			let at = start.saturating_add(Duration::from_millis(4 * step));
+			pace.changed();
+			assert!(!pace.due(at), "{step}");
+			assert_eq!(pace.timeout(at), Some(PACE - Duration::from_millis(4 * step)));
+		}
+		let next = start.saturating_add(PACE);
+		assert!(pace.due(next), "the burst lists once its pace is up");
+		assert!(!pace.due(next.saturating_add(PACE)), "and nothing changed since");
+		// A change long after lists at once again.
+		let later = next.saturating_add(Duration::from_secs(5));
+		pace.changed();
+		assert_eq!(pace.timeout(later), Some(Duration::ZERO));
+		assert!(pace.due(later));
+	}
+}

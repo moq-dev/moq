@@ -239,7 +239,27 @@ zune-jpeg = { version = "0.5", optional = true }
 [target.'cfg(target_os="macos")'.dependencies]
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
+# `proc_pidpath`, naming an app without a bundle identifier by its executable.
+libc = { workspace = true }
 objc2 = { workspace = true }
+# App icons (NSWorkspace) and app launch and quit notifications.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSRunningApplication",
+    "NSWorkspace",
+    "objc2-core-graphics",
+] }
+# AXObserver, for following windows with the Accessibility permission.
+objc2-application-services = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AXError",
+    "AXUIElement",
+    "HIServices",
+    "libc",
+] }
 objc2-av-foundation = { workspace = true }
 objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
 objc2-foundation = { workspace = true }
