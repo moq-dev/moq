@@ -13,8 +13,9 @@ has, so a paired run reports their removal; swole builds on each side only those
 import fnmatch
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 
