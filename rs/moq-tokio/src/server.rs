@@ -1451,7 +1451,7 @@ impl Request {
 	/// Assign the Node ID this peer's routes are attributed to; see
 	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
 	/// never from something coarser.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
 	}
@@ -1648,16 +1648,18 @@ impl Request {
 		self.handshake.requests()
 	}
 
-	/// The identity the peer declared in its SETUP (moq-lite-05+).
+	/// Returns the Node ID the peer declared for itself; see
+	/// [`moq_net::server::Handshake::declared_node`].
 	///
 	/// A peer declares this when it attaches a publish or subscribe origin:
 	/// its Hop ID, or from moq-lite-07 its Node ID.
-	/// Older versions and peers without one return `None`.
+	/// Older versions and peers without one return `None`. It is not the id the session
+	/// assigns the peer ([`moq_net::Session::peer_node`]).
 	///
 	/// Self-declared, so treat it as a correlation hint rather than an
 	/// authenticated identity: authorize on the token or client certificate.
-	pub fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	pub fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	/// The implementation the client advertised in its SETUP, such as

@@ -212,7 +212,7 @@ impl Server {
 		session: Transport,
 		version: lite::Version,
 		client_setup: Option<lite::AcceptedSetup>,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let (publish, subscribe) = self.stat_tagged_origins();
@@ -249,7 +249,7 @@ impl Server {
 			setup_stream: None,
 			publish,
 			subscribe,
-			peer_node,
+			peer_node: Some(peer_node.into()),
 			version,
 			our_setup,
 			peer_setup: client_setup,
@@ -263,6 +263,7 @@ impl Server {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -318,7 +319,7 @@ impl Server {
 			origin,
 			token,
 			peer_implementation,
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			auth: crate::auth::Link::new(version.has_auth()),
 			inner: Some(RequestInner {
@@ -397,7 +398,7 @@ impl Server {
 			origin: None,
 			token: None,
 			peer_implementation: None,
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			// Lite 01/02 carry no AUTH.
 			auth: crate::auth::Link::new(false),
@@ -432,7 +433,7 @@ impl Server {
 			origin: options.declared.cluster.hop.filter(|h| *h != crate::Hop::UNKNOWN),
 			token: options.token.clone(),
 			peer_implementation: options.implementation.clone(),
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			// moq-transport carries no AUTH: a token rides the requests that name it.
 			auth: crate::auth::Link::ietf(),
@@ -808,10 +809,11 @@ pub struct Handshake {
 	origin: Option<crate::Hop>,
 	token: Option<setup::Token>,
 	peer_implementation: Option<String>,
-	/// The identity this session's routes are attributed to for split horizon when the
-	/// peer declares none on the wire; it never enters a hop chain. Fresh per request unless the caller overrides it
+	/// The node id this end assigns the peer: what its routes are attributed to, and the
+	/// identity split horizon uses when the peer declares none on the wire; it never enters
+	/// a hop chain. Fresh per request unless the caller overrides it
 	/// ([`Handshake::with_peer_node`]).
-	assigned_hop: crate::Hop,
+	assigned_node: crate::NodeId,
 	/// The session's auth handle, available before [`Handshake::ok`] so the caller can
 	/// take the peer's token requests before any arrive.
 	auth: crate::auth::Link,
@@ -863,7 +865,7 @@ impl PausedIetf {
 		self,
 		server: Server,
 		runtime: Deadlines,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let Self {
@@ -886,7 +888,7 @@ impl PausedIetf {
 			client: false,
 			publish,
 			subscribe,
-			peer_node,
+			peer_node: Some(peer_node.into()),
 			cost: server.cost,
 			version,
 			path: None,
@@ -908,6 +910,7 @@ impl PausedIetf {
 			None,
 			crate::driver::Protocol::Ietf(protocol),
 			crate::session::Handles {
+				peer_node,
 				stats: server.stats.clone(),
 				goaway,
 				auth,
@@ -940,7 +943,7 @@ impl PausedNegotiated {
 		self,
 		server: Server,
 		runtime: Deadlines,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<NegotiatedReply, Error> {
 		let Self {
@@ -992,7 +995,7 @@ struct NegotiatedStart {
 	session: Transport,
 	stream: Stream<Transport, Version>,
 	version: lite::Version,
-	peer_node: Option<crate::Hop>,
+	peer_node: crate::NodeId,
 	auth: crate::auth::Link,
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
@@ -1025,7 +1028,7 @@ impl NegotiatedStart {
 			setup_stream: Some(stream),
 			publish,
 			subscribe,
-			peer_node,
+			peer_node: Some(peer_node.into()),
 			version,
 			our_setup: lite::Setup::default(),
 			peer_setup: None,
@@ -1039,6 +1042,7 @@ impl NegotiatedStart {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: server.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -1077,17 +1081,22 @@ impl Handshake {
 		self.role
 	}
 
-	/// The identity the peer declared for itself, when the negotiated protocol carries one.
+	/// Returns the Node ID the peer declared for itself, when the negotiated protocol
+	/// carries one.
 	///
 	/// A moq-lite-05+ endpoint declares this when it attaches a publish or subscribe
 	/// origin: its Hop ID, or from moq-lite-07 its Node ID. A moq-transport endpoint
 	/// declares its Hop ID via the MoQ Cluster extension. Older versions and endpoints
 	/// without one return `None`. [`origin::Producer::is_own`] tells whether it is ours.
 	///
-	/// Self-declared, so treat it as a correlation hint rather than an
-	/// authenticated identity: authorize on the token or client certificate.
-	pub fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.origin.and_then(|hop| std::num::NonZeroU64::new(hop.id()))
+	/// This is not the id the session assigns the peer, which
+	/// [`Session::peer_node`] and every route's [`origin::RouteInfo::peer_node`] report:
+	/// that one comes from [`Self::with_peer_node`], or is random, and the two differ
+	/// unless the caller pins the declared id. Self-declared, so treat it as a
+	/// correlation hint rather than an authenticated identity: authorize on the token or
+	/// client certificate.
+	pub fn declared_node(&self) -> Option<crate::NodeId> {
+		self.origin.and_then(|hop| crate::NodeId::new(hop.id()))
 	}
 
 	/// The implementation the client advertised in its SETUP, such as `moq-net-rs/0.3.10`.
@@ -1143,22 +1152,26 @@ impl Handshake {
 		self.configure(|server| server.subscribe = Some(subscribe))
 	}
 
-	/// Assign the hop id this peer's routes are attributed to, overriding the fresh
+	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-session default.
 	///
 	/// Only for a peer whose identity the server has actually established, such as one
 	/// authenticated by mTLS or a token ([`crate::Client::with_peer_node`] is the
 	/// dialing-side equivalent). An identity the peer declares on the wire still wins
-	/// for split horizon, but the routes the session lands report this one from
-	/// [`origin::RouteInfo::entered_from`] on every version.
+	/// for split horizon. The session reports the assigned id from
+	/// [`Session::peer_node`], and so does [`origin::RouteInfo::peer_node`] on every
+	/// version for each route the session lands, when the subscriber origin is a
+	/// [`origin::Link::Peer`] or [`origin::Link::Upstream`] handle. On the default
+	/// [`origin::Link::Local`] origin the session's routes count as entering here and
+	/// report `None`.
 	///
 	/// Two sessions given the same origin are treated as one endpoint: routes learned
 	/// from either are kept off both, and content arriving on either is interchangeable
 	/// with the other's. That is the point when they really are one peer reconnecting or
 	/// running redundant links, and a bug otherwise. Derive it from the authenticated
 	/// identity, never from something coarser like the remote address.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
-		self.assigned_hop = crate::Hop::from(node);
+	pub fn with_peer_node(mut self, node: crate::NodeId) -> Self {
+		self.assigned_node = node;
 		self
 	}
 
@@ -1311,7 +1324,7 @@ impl Answer {
 			if let Err(err) = open_window(&server, &paused) {
 				return Poll::Ready(Some(Err(err)));
 			}
-			let peer_node = Some(self.handshake.assigned_hop);
+			let peer_node = self.handshake.assigned_node;
 			let auth = self.handshake.auth.clone();
 			let started = match paused {
 				PausedHandshake::LiteBare { session, version } => {
@@ -2232,7 +2245,7 @@ mod tests {
 		let hop = Hop::new(42).unwrap();
 		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, Some(hop))]);
 		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.peer_node(), Some(std::num::NonZeroU64::new(42).unwrap()));
+		assert_eq!(request.declared_node(), crate::NodeId::new(42));
 	}
 
 	#[kio::test]
@@ -2250,7 +2263,7 @@ mod tests {
 			origin: None,
 			token: None,
 			peer_implementation: None,
-			assigned_hop: Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			auth: crate::auth::Link::ietf(),
 			timer: Timer::new(None),
 			inner: Some(RequestInner {
@@ -2276,7 +2289,7 @@ mod tests {
 				}),
 			}),
 		};
-		let assigned = request.assigned_hop;
+		let assigned = Hop::from(request.assigned_node);
 
 		let mut echoed_hops = crate::Hops::new();
 		echoed_hops.push(crate::Hop::UNKNOWN).unwrap();

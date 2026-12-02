@@ -849,8 +849,8 @@ impl crate::incoming::Incoming for Request {
 		self.handshake.role()
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {

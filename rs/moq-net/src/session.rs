@@ -208,6 +208,8 @@ pub struct Session {
 	closed: kio::Consumer<Option<Ended>>,
 	stats: kio::Shared<StatsState>,
 	version: Version,
+	/// The node id this end assigned the peer; see [`Self::peer_node`].
+	peer_node: crate::NodeId,
 	/// What the peer's SETUP advertised, once it arrives.
 	peer_implementation: kio::Consumer<Option<Option<String>>>,
 	// Weak, so the sampler runs only while a caller holds a consumer.
@@ -246,6 +248,7 @@ impl std::fmt::Debug for Session {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Session")
 			.field("version", &self.version())
+			.field("peer_node", &self.peer_node)
 			.finish_non_exhaustive()
 	}
 }
@@ -254,6 +257,20 @@ impl Session {
 	/// Returns the negotiated protocol version.
 	pub fn version(&self) -> Version {
 		self.version
+	}
+
+	/// Returns the node id this end assigned the peer, which every route the session lands
+	/// on a [`Link::Peer`](crate::origin::Link::Peer) or
+	/// [`Link::Upstream`](crate::origin::Link::Upstream) origin reports from
+	/// [`RouteInfo::peer_node`](crate::origin::RouteInfo::peer_node).
+	///
+	/// It is the node passed to [`Client::with_peer_node`](crate::Client::with_peer_node) or
+	/// [`server::Handshake::with_peer_node`](crate::server::Handshake::with_peer_node), else
+	/// a fresh random one for this session. It is never the id the peer declares
+	/// ([`server::Handshake::declared_node`](crate::server::Handshake::declared_node)), so it
+	/// is the same on every protocol version.
+	pub fn peer_node(&self) -> crate::NodeId {
+		self.peer_node
 	}
 
 	/// The implementation the peer advertised in its SETUP, such as `moq-net-rs/0.3.10`.
@@ -545,6 +562,8 @@ impl Session {
 
 /// The handles a protocol driver shares with its [`Session`].
 pub(super) struct Handles {
+	/// The node id the session assigned its peer.
+	pub peer_node: crate::NodeId,
 	pub stats: crate::stats::Session,
 	pub goaway: goaway::Handle,
 	pub auth: auth::Link,
@@ -576,6 +595,7 @@ impl Session {
 		handles: Handles,
 	) -> (Self, crate::Driver) {
 		let Handles {
+			peer_node,
 			goaway,
 			auth,
 			credential,
@@ -655,6 +675,7 @@ impl Session {
 			closed: closed_consumer,
 			stats,
 			version,
+			peer_node,
 			peer_implementation: peer_implementation.consume(),
 			send_bandwidth,
 			recv_bandwidth,

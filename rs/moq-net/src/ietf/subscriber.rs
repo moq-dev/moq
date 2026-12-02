@@ -1182,7 +1182,7 @@ pub(super) struct Subscriber {
 	// The id the session assigned the peer: a fresh one per dialed or accepted session,
 	// unless the caller pinned one with `with_peer_node`, or `Hop::UNKNOWN` (0) when none
 	// was assigned. Every route this session lands is attributed to it
-	// (`RouteInfo::entered_from`), whatever the peer declares. It also names this link
+	// (`RouteInfo::peer_node`), whatever the peer declares. It also names this link
 	// for split-horizon (`Route.via`) when the peer declares none of its own (see
 	// `session_route`): base moq-transport carries no hop ids, so a peer only has an
 	// identity if it negotiated the MoQ Cluster extension.

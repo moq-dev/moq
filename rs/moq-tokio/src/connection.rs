@@ -930,6 +930,8 @@ pub struct Connection {
 	recv_bandwidth: moq_net::bandwidth::Weak,
 	/// Divides `recv_bandwidth`, and every session the loop dials sends its viewers' target.
 	viewers: moq_net::bandwidth::Viewers,
+	/// The node id every session of the loop assigns the peer.
+	peer_node: moq_net::NodeId,
 }
 
 impl std::fmt::Debug for Connection {
@@ -996,6 +998,12 @@ impl Connecting {
 	/// Observe the first dial's progress, and the connection's after it.
 	pub fn monitor(&self) -> Monitor {
 		self.connection.monitor()
+	}
+
+	/// Returns the node id every session of the connection assigns the peer; see
+	/// [`Connection::peer_node`].
+	pub fn peer_node(&self) -> moq_net::NodeId {
+		self.connection.peer_node()
 	}
 
 	/// See [`Connection::allocator`].
@@ -1136,10 +1144,8 @@ impl Connection {
 		// Every session of one connection reaches the same peer, so they share one hop: a
 		// route one learned is then never another's to announce, such as a successor's
 		// grant check judging what its draining predecessor learned.
-		let client = match client.peer_node {
-			Some(_) => client,
-			None => client.with_peer_node(random_hop()),
-		};
+		let peer_node = client.peer_node.unwrap_or_else(moq_net::NodeId::random);
+		let client = client.with_peer_node(peer_node);
 
 		let closed: CloseGuard = Default::default();
 		let task_closed = closed.clone();
@@ -1188,6 +1194,7 @@ impl Connection {
 			recv_bandwidth,
 			bandwidth,
 			viewers,
+			peer_node,
 		}
 	}
 
@@ -1531,6 +1538,17 @@ impl Connection {
 		self.state.read().connects
 	}
 
+	/// Returns the node id every session of this connection assigns the peer, the same
+	/// across reconnects; see [`moq_net::Session::peer_node`].
+	///
+	/// It is the node from [`Client::with_peer_node`], else one drawn at random for this
+	/// connection. Routes the peer announces report it from
+	/// [`moq_net::origin::RouteInfo::peer_node`] when the subscriber origin is a
+	/// [`moq_net::origin::Link::Peer`] or [`moq_net::origin::Link::Upstream`] handle.
+	pub fn peer_node(&self) -> moq_net::NodeId {
+		self.peer_node
+	}
+
 	/// The negotiated MoQ version of the live session, or `None` while disconnected.
 	///
 	/// The [`moq_net::Session::version`] counterpart; `Option` because a reconnecting handle can be
@@ -1652,12 +1670,6 @@ type Probe = dyn Future<Output = crate::Result<std::pin::Pin<Box<Handshake>>>> +
 
 /// The address a probe dials, and the probe in flight.
 type Probing = (url::Url, std::pin::Pin<Box<Probe>>);
-
-/// A random non-zero hop id within 2^53, which older `@moq/lite` clients still decode.
-fn random_hop() -> std::num::NonZeroU64 {
-	use rand::RngExt as _;
-	std::num::NonZeroU64::MIN.saturating_add(kio::clock::rng().random_range(0..(1u64 << 53) - 1))
-}
 
 /// The live session left the WebSocket fallback: stop probing, and give QUIC its head start
 /// on the next race, since the outage that lost the last one may be over.

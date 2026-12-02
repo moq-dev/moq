@@ -134,6 +134,7 @@ mod ietf;
 mod ledger;
 mod lite;
 mod model;
+mod node;
 pub mod path;
 #[cfg(feature = "async")]
 mod priority;
@@ -172,6 +173,7 @@ pub use driver::Driver;
 pub use error::*;
 pub use identity::{Identity, InvalidIdentity};
 pub use model::*;
+pub use node::NodeId;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};
 #[cfg(feature = "async")]
 pub use reconnect::Reconnect;

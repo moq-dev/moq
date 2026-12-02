@@ -1520,7 +1520,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 			.expect("timed out waiting for the announce")
 			.expect("origin closed");
 		assert_eq!(update.prefix.as_str(), name);
-		(update.route.entered_from(), (session, broadcast))
+		(update.route.peer_node(), (session, broadcast))
 	};
 
 	// The public listener never asks for the certificate, so the same client is
@@ -1538,7 +1538,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 /// The peer the relay records a broadcast announced over a certificate session as
 /// entering from, admitted by `moq auth serve` with the peer link role when requested,
 /// or `None` when it entered here.
-async fn mtls_route_source(mtls_peer: bool) -> Option<u64> {
+async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1584,7 +1584,7 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<u64> {
 		.expect("origin closed");
 	assert_eq!(update.prefix.as_str(), "forwarded");
 	relay.abort();
-	update.route.entered_from()
+	update.route.peer_node()
 }
 
 fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {

@@ -103,7 +103,7 @@ pub(super) struct Shared {
 	// `Hop::UNKNOWN` (0), the reserved "no identity" value. The assigned id stays
 	// local and is never written into a hop chain.
 	//
-	// Every route this session lands is attributed to it (`RouteInfo::entered_from`),
+	// Every route this session lands is attributed to it (`RouteInfo::peer_node`),
 	// whatever the peer declares, so the answer is the same on every version.
 	session_origin: crate::Hop,
 	subscribes: Lock<HashMap<u64, TrackEntry>>,

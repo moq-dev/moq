@@ -64,7 +64,7 @@ async fn dial_as(
 		.with_publisher(dialer_origin.consume().with_hidden(true))
 		.with_subscriber(dialer_origin);
 	if let Some(node) = peer_node {
-		client = client.with_peer_node(node);
+		client = client.with_peer_node(node.into());
 	}
 	let server = Server::new()
 		.with_versions(version.into())
@@ -137,8 +137,9 @@ async fn learned_hop(dialer: &origin::Producer, path: &str) -> u64 {
 
 	event
 		.route
-		.entered_from()
+		.peer_node()
 		.unwrap_or_else(|| panic!("{path}: a route learned from the peer looks local"))
+		.get()
 }
 
 fn hop(id: u64) -> NonZeroU64 {
@@ -149,7 +150,7 @@ fn hop(id: u64) -> NonZeroU64 {
 /// and the same id on lite-06, whose AnnounceOk names the edge, as on lite-07 and on
 /// moq-transport with the Cluster extension.
 #[kio::test]
-async fn entered_from_is_the_assigned_id_on_every_version() {
+async fn peer_node_is_the_assigned_id_on_every_version() {
 	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
 		let version: Version = version.parse().unwrap();
 		let dialer = produce(hop(1));
@@ -215,8 +216,9 @@ async fn split_horizon(version: &str, [publisher_hop, subscriber_hop]: [NonZeroU
 	assert_eq!(subscriber_saw.prefix.as_str(), "room");
 	let subscriber_hop = subscriber_saw
 		.route
-		.entered_from()
-		.expect("the forwarded route looks local");
+		.peer_node()
+		.expect("the forwarded route looks local")
+		.get();
 	assert_ne!(subscriber_hop, publisher_hop, "each dial gets its own hop");
 	assert_ne!(subscriber_hop, 0);
 

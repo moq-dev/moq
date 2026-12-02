@@ -21,7 +21,7 @@ pub struct Client {
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
 	cost: Option<u64>,
-	peer_node: Option<std::num::NonZeroU64>,
+	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
 	extensions: setup::Extensions,
 	auth: Option<crate::auth::Handle>,
@@ -253,12 +253,15 @@ impl Client {
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-dial default.
 	///
-	/// A dialed session whose peer declares no Node ID gets a random one for that
-	/// connection, the same way an accepted session does. That keeps a route
-	/// learned from the peer off the session that learned it, and keeps a
-	/// SUBSCRIBE that arrives on it from being routed back to it. An identity the
-	/// peer declares on the wire still wins for that, but the routes the session
-	/// lands report this one from [`origin::RouteInfo::entered_from`] on every version.
+	/// Every dialed session assigns its peer a Node ID, a random one for that connection
+	/// unless pinned here, the same way an accepted session does. It keeps a route learned
+	/// from the peer off the session that learned it, and keeps a SUBSCRIBE that arrives
+	/// on it from being routed back to it; an identity the peer declares on the wire still
+	/// wins for that. The session reports the assigned id from [`Session::peer_node`], and
+	/// so does [`origin::RouteInfo::peer_node`] on every version for each route the session
+	/// lands, when the subscriber origin is a [`origin::Link::Peer`] or
+	/// [`origin::Link::Upstream`] handle. On the default [`origin::Link::Local`] origin the
+	/// session's routes count as entering here and report `None`.
 	///
 	/// Pass an id only for a peer whose identity the caller has actually
 	/// established. Two dials given the same node are treated as one endpoint:
@@ -267,18 +270,18 @@ impl Client {
 	/// really are one peer reconnecting or running redundant links, and a bug
 	/// otherwise. Derive it from the authenticated identity, never from something
 	/// coarser like the remote address.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: crate::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self
 	}
 
-	/// The hop this connection attributes the peer to when the peer declares none.
+	/// The node id this connection assigns the peer.
 	///
 	/// A caller-supplied id is stable across dials of this client. Otherwise each
 	/// connection gets a fresh one, matching the per-session default an accepted
 	/// session already has.
-	fn assigned_hop(&self) -> crate::Hop {
-		self.peer_node.map_or_else(crate::Hop::random, crate::Hop::from)
+	fn assigned_node(&self) -> crate::NodeId {
+		self.peer_node.unwrap_or_else(crate::NodeId::random)
 	}
 
 	/// The new session's side of its auth handle: the one from [`with_auth`](Self::with_auth),
@@ -321,9 +324,9 @@ impl Client {
 		runtime: Deadlines,
 		session: Transport,
 		version: lite::Version,
-		peer_node: crate::Hop,
+		peer_node: crate::NodeId,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.origins(peer_node);
+		let (publish, subscribe) = self.origins(peer_node.into());
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -361,7 +364,7 @@ impl Client {
 			setup_stream: None,
 			publish,
 			subscribe,
-			peer_node: Some(peer_node),
+			peer_node: Some(peer_node.into()),
 			version,
 			our_setup,
 			peer_setup: None,
@@ -375,6 +378,7 @@ impl Client {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -416,8 +420,8 @@ impl Client {
 	/// Start the session the transport's ALPN picks, or begin negotiating moq-lite on a bidi
 	/// SETUP when it picks none.
 	fn start(&self, runtime: Deadlines, session: Transport) -> Result<Connect, Error> {
-		let peer_node = self.assigned_hop();
-		let (publish, subscribe) = self.origins(peer_node);
+		let peer_node = self.assigned_node();
+		let (publish, subscribe) = self.origins(peer_node.into());
 
 		let supported = match session.protocol() {
 			Some(alpn @ (ALPN_23 | ALPN_22 | ALPN_20 | ALPN_18)) => {
@@ -443,7 +447,7 @@ impl Client {
 					client: true,
 					publish,
 					subscribe,
-					peer_node: Some(peer_node),
+					peer_node: Some(peer_node.into()),
 					cost: self.cost,
 					version: draft,
 					path: self.setup_path(session.address()),
@@ -466,6 +470,7 @@ impl Client {
 					None,
 					crate::driver::Protocol::Ietf(protocol),
 					crate::session::Handles {
+						peer_node,
 						stats: self.stats.clone(),
 						goaway,
 						auth,
@@ -552,7 +557,7 @@ impl Client {
 			setup_stream: Some(stream),
 			publish,
 			subscribe,
-			peer_node: Some(peer_node),
+			peer_node: Some(peer_node.into()),
 			version,
 			// Lite 01/02 continue on the bidi SETUP stream and have no Setup Stream.
 			our_setup: lite::Setup::default(),
@@ -568,6 +573,7 @@ impl Client {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -587,7 +593,7 @@ impl Client {
 struct Negotiation {
 	runtime: Deadlines,
 	session: Transport,
-	peer_node: crate::Hop,
+	peer_node: crate::NodeId,
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
 	/// The versions offered in the client SETUP.
