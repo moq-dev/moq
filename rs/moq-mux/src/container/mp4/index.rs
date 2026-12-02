@@ -740,8 +740,9 @@ fn run_length<T, V>(entries: &[T], at: &mut (usize, u32), entry: impl Fn(&T) -> 
 
 /// A regular MP4 track's sample tables, walked one sample at a time in decode order.
 ///
-/// The chunks must hold exactly the samples the sizes list, and every chunk the track's one
-/// sample description, so a walk only meets samples the tables agree on.
+/// The chunks must hold exactly the samples the sizes list, the durations cover every one of
+/// them, and every chunk name the track's one sample description, so a walk only meets samples
+/// the tables agree on.
 pub(super) struct Table {
 	sizes: mp4_atom::StszSamples,
 	/// Each chunk's file offset.
@@ -822,6 +823,9 @@ impl Table {
 			let samples = left.min(u64::from(entry.sample_count));
 			end += i128::from(samples) * i128::from(entry.sample_delta);
 			left -= samples;
+		}
+		if left > 0 {
+			return Err(Error::InvalidSampleTable("the durations list fewer samples than the sizes").into());
 		}
 		let end = i64::try_from(end).map_err(|_| Error::PtsOverflow)?;
 
@@ -974,6 +978,9 @@ impl Declared {
 			.map_err(|_| Error::TooManyFileSamples(listed as u64))?;
 		while let Some(raw) = self.next(Some(layout))? {
 			if let Presented::Ended = presenter.present(raw, &mut samples)? {
+				// The samples past the end present nothing, but are checked to lie within the file
+				// all the same.
+				while self.next(Some(layout))?.is_some() {}
 				break;
 			}
 		}
@@ -1326,6 +1333,26 @@ pub(super) mod tests {
 	fn b_frames_before_the_edit_end_are_kept() {
 		let tracks = index(b_frames_cut_by_an_edit()).unwrap();
 		assert_eq!(pts(&tracks[0].samples), [0, 120, 40, 80]);
+	}
+
+	/// Durations that run out before the sizes do are refused, and a sample past the edit's end
+	/// must still lie within an `mdat`, though it presents nothing.
+	#[test]
+	fn tables_are_checked_past_what_presents() {
+		let mut short = stbl(3);
+		short.stts.entries[0].sample_count = 1;
+		assert!(matches!(
+			index_plain(3, &moov(short, Vec::new())),
+			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
+		));
+
+		let trimmed = moov(stbl(3), vec![edit(200, Some(0))]);
+		assert_eq!(pts(&index_plain(3, &trimmed).unwrap()), [0, 100]);
+		// The third sample, past the end, lies where the `moov` does.
+		assert!(matches!(
+			index_plain(2, &trimmed),
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+		));
 	}
 
 	/// Chunk offsets in 64 bits place the samples as 32-bit ones do, and each chunk's samples
