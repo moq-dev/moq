@@ -28,17 +28,19 @@ Releases are cut separately; bump only when asked. Every published MoQ package
 shares one minor across ecosystems. The first shared cut is `0.22.0`; every
 later API or wire cut advances the minor together, including unchanged
 packages, and an additive cut publishes patches under the current minor. Patch
-versions stay independent per package, including Rust: the shared minor is no
-release-plz `version_group`.
+versions stay independent per package, including Rust: release-plz has no
+`version_group`, which would republish a group whose members' dependencies
+differ on every release.
 
-`kio`, `kio-macros`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` keep
-their own version lines, since a generic crate's version should move with its
-own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
-Crates that ship as one library share a minor through a release-plz
-`version_group` in `.release-plz.toml`: `kuic`, `kuic-sock`, and `kongest` form
-`kuic`; `kio` and `kio-macros` form `kio`. A member's own change bumps the whole
-group, but a dependency-only bump patches just the dependent, so patches can
-drift; `just version` rejects a group whose minors differ.
+`kio`, `kio-macros`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` are
+off the shared minor, since a generic crate's version should move with its own
+changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
+Exempt crates that ship as one library form a group in `version.json` that
+shares its own minor, with independent patches: `kuic`, `kuic-sock`, and
+`kongest` form `kuic`; `kio` and `kio-macros` form `kio`. When one member breaks,
+set the whole group's next minor on `main` before the cut (`release-plz
+set-version kuic@0.2.0 kuic-sock@0.2.0 kongest@0.2.0`); `just version` rejects a
+group whose minors differ.
 moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 Dart's `moq` wrapper keeps its own 0.x version too, since Dart is
 experimental: no interop client runs it and nobody has loaded it on iOS. An
@@ -56,7 +58,7 @@ resolving unrelated dependencies. It also advances Python, Dart, and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
 `release-plz set-version`; disposable changelogs keep published history intact.
-The recipe records the shared minor and named exemptions in `version.json`,
+The recipe records the shared minor, named exemptions, and groups in `version.json`,
 which also holds the cycle's `phase` (see [Releases](#releases)); the check
 accepts `null`, `additive`, `api`, or `wire`, and `null` disables the phase's
 API-diff enforcement.

@@ -10,8 +10,6 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import tomllib
-
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
@@ -171,23 +169,23 @@ def lock_version(root, package):
     return matches[0][1]
 
 
-def check_groups(root):
-    """Each release-plz version_group bumps together for its own changes, but a
-    dependency-only bump patches just the dependent, so only the minor is shared."""
-    path = root / ".release-plz.toml"
-    groups = {}
-    for p in tomllib.loads(path.read_text()).get("package", []) if path.exists() else []:
-        if "version_group" in p:
-            groups.setdefault(p["version_group"], []).append(p["name"])
+def check_groups(config, metadata):
+    """Each named group of exempt Rust crates shares one minor; patches stay independent."""
+    groups = config.get("groups", {})
+    if unknown := set(groups) - {"rust"}:
+        raise ValueError(f"version groups support only rust, got {sorted(unknown)}")
+    groups = groups.get("rust", {})
     if not groups:
         return
-    versions = {p["name"]: p["version"] for p in cargo_metadata(root)["packages"]}
+    exempt = set(config["exemptions"].get("rust", []))
+    versions = {p["name"]: p["version"] for p in metadata["packages"]}
     errors = []
     for group, names in sorted(groups.items()):
-        if missing := [n for n in names if n not in versions]:
+        if missing := sorted(set(names) - set(versions)):
             errors.append(f"version group {group}: names missing crates {missing}")
-            continue
-        if len({version(versions[n])[:2] for n in names}) != 1:
+        elif shared := sorted(set(names) - exempt):
+            errors.append(f"version group {group}: {shared} must be exempt from the shared minor")
+        elif len({".".join(versions[n].split(".")[:2]) for n in names}) != 1:
             found = ", ".join(f"{n} {versions[n]}" for n in names)
             errors.append(f"version group {group}: members must share a minor, found {found}")
     if errors:
@@ -202,14 +200,16 @@ PHASES = (None, "additive", "api", "wire")
 def check(root, config):
     if config["phase"] not in PHASES:
         raise ValueError(f"invalid phase {config['phase']!r}: expected one of {PHASES}")
-    check_groups(root)
     minor = config["minor"]
+    metadata = cargo_metadata(root) if config.get("groups") or minor is not None else None
+    if config.get("groups"):
+        check_groups(config, metadata)
     if minor is None:
         print("shared version: disabled until the release cut runs just version")
         return
     if not re.fullmatch(r"0\.[1-9][0-9]*", minor):
         raise ValueError(f"invalid shared minor: {minor!r}")
-    inventory = packages(root)
+    inventory = packages(root, metadata)
     selected = eligible(inventory, config["exemptions"])
     errors = []
     for p in selected:

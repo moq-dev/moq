@@ -5,5 +5,11 @@
 		"rust": ["kio", "kio-macros", "kongest", "kuic", "kuic-sock", "qmux"],
 		"npm": ["@moq/qmux"],
 		"dart": ["moq"]
+	},
+	"groups": {
+		"rust": {
+			"kio": ["kio", "kio-macros"],
+			"kuic": ["kongest", "kuic", "kuic-sock"]
+		}
 	}
 }

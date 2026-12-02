@@ -274,8 +274,7 @@ class Versions(unittest.TestCase):
     def test_release_plz_keeps_manual_cut_despite_breaking_commits(self):
         # update is the version/changelog engine used by release-pr. Local
         # registry manifests exercise it without credentials, publishing, or a forge.
-        # The workspace settings only: release-plz rejects overrides for absent crates.
-        self.write(".release-plz.toml", (ROOT / ".release-plz.toml").read_text().split("[[package]]")[0])
+        self.write(".release-plz.toml", (ROOT / ".release-plz.toml").read_text())
         # A breaking bump from this baseline would be 0.20.0, so a recomputed
         # version cannot accidentally satisfy the hand-set 0.22.0 assertion.
         self.write("rs/shared/Cargo.toml", (self.root / "rs/shared/Cargo.toml").read_text().replace("0.21.3", "0.19.3"))
@@ -316,55 +315,23 @@ class Versions(unittest.TestCase):
             tomllib.loads((self.root / "rs/binary/Cargo.toml").read_text())["package"]["version"], "0.22.0"
         )
 
-    def test_release_plz_moves_each_version_group_together(self):
-        # The real config's groups, on a fresh workspace: a break in one member bumps all.
-        config = (ROOT / ".release-plz.toml").read_text()
-        groups = {}
-        for p in tomllib.loads(config)["package"]:
-            if "version_group" in p:
-                groups.setdefault(p["version_group"], []).append(p["name"])
-        self.assertIn(["kongest", "kuic", "kuic-sock"], [sorted(g) for g in groups.values()])
-        shutil.rmtree(self.root / "rs")
-        self.write("Cargo.toml", '[workspace]\nmembers = ["rs/*"]\nresolver = "2"\n')
-        self.write(".release-plz.toml", config)
-        for members in groups.values():
-            for name in members:
-                self.crate(name, "0.1.0", 'license = "MIT"\ndescription = "fixture"\n')
-                self.write(f"rs/{name}/CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n")
+    def test_groups_share_a_minor_with_independent_patches(self):
+        self.crate("grouped", "0.6.2")
         self.call("cargo", "generate-lockfile", "--offline")
-        self.commit("chore: release baseline")
-        for members in groups.values():
-            for name in members:
-                self.call("git", "tag", f"{name}-v0.1.0")
-        registry = self.root / ".tmp/registry"
-        shutil.copytree(self.root / "rs", registry / "rs")
-        shutil.copy(self.root / "Cargo.toml", registry / "Cargo.toml")
-        # Break only the last member of each group.
-        for members in groups.values():
-            self.write(f"rs/{members[-1]}/src/lib.rs", "pub fn replacement() {}\n")
-        self.commit("feat!: break one member of each group")
-        self.call(
-            "release-plz",
-            "update",
-            "--registry-manifest-path",
-            str(registry / "Cargo.toml"),
-            "--repo-url",
-            "https://github.com/moq-dev/moq",
-        )
-        for group, members in groups.items():
-            versions = {
-                tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())["package"]["version"]
-                for name in members
-            }
-            self.assertEqual(versions, {"0.2.0"}, group)
-        self.assertIn("each share a minor", self.check().stdout)
-        # A dependency-only patch keeps the minor; a member left on another minor fails.
-        name = next(iter(groups.values()))[0]
-        manifest = self.root / f"rs/{name}/Cargo.toml"
-        manifest.write_text(manifest.read_text().replace('version = "0.2.0"', 'version = "0.2.1"'))
-        self.check()
-        manifest.write_text(manifest.read_text().replace('version = "0.2.1"', 'version = "0.3.0"'))
+        groups = {"rust": {"pair": ["independent", "grouped"]}}
+        exemptions = {"rust": ["independent", "grouped"]}
+        self.write("version.json", json.dumps({**self.config, "exemptions": exemptions, "groups": groups}))
+        self.assertIn("pair each share a minor", self.check().stdout)
+        self.crate("grouped", "0.7.0")
         self.assertIn("must share a minor", self.check(ok=False).stderr)
+        # Members must be exempt and present; groups are Rust-only.
+        for groups, error in (
+            (groups, "must be exempt"),
+            ({"rust": {"pair": ["independent", "missing"]}}, "missing crates"),
+            ({"npm": {"pair": ["@moq/qmux"]}}, "only rust"),
+        ):
+            self.write("version.json", json.dumps({**self.config, "groups": groups}))
+            self.assertIn(error, self.check(ok=False).stderr)
 
 
 if __name__ == "__main__":
