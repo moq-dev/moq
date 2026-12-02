@@ -35,41 +35,67 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
   and `mkv` for raw caption tracks) and keep on-demand `moq-hls` stateless:
   `moq-hls` declares passthrough in-band SEI channels in HLS/DASH manifests and
   uses [export](/quest/m3/transcribe/export.md)'s WebVTT sidecar subtitles for
-  transcripts, authored text tracks, and transcoded/AV1/VP9 renditions
-  (rejected: injecting stateful 608 SEI inside on-demand `moq-hls` video
-  segments, which couples video segment listing and edge identity to sparse
-  caption silence and cross-segment roll-up state).
+  authored and transcribed text-native tracks across all variants (rejected:
+  injecting stateful 608 SEI inside stateless on-demand `moq-hls` segments).
+  Explicit scope boundary: because [export](/quest/m3/transcribe/export.md)
+  stays text-native and `moq-hls` does not inject SEI, imported raw
+  `cea608`/`cea708` captions are carried in `moq-hls` only on passthrough
+  H.264/H.265 variants (non-passthrough transcoded, AV1, or VP9 variants carry
+  only WebVTT sidecars until a future 608-to-WebVTT sidecar decoder is added).
+- ✅ Read raw channel/service identity from the typed `TextConfig.channel`
+  field (`"CC1"` to `"CC4"`, `"SERVICE1"` to `"SERVICE63"`) added by
+  [caption import](/quest/m3/transcribe/caption-import.md), keeping `label`
+  strictly for display.
+- ✅ Match passthrough H.264/H.265 video renditions to catalog `cea608` tracks
+  by `video.broadcast == text.broadcast` (rejected: adding a source video track
+  reference field on `TextConfig`, accepting the rare multi-H.264-track ingest
+  limitation such as Enhanced RTMP with two H.264 tracks where only one carries
+  captions).
 
-### Channel ownership and deduplication (push exporters)
+### Channel ownership, field bandwidth, and deduplication (push exporters)
 
-- **Deterministic upfront channel ownership (no startup sniffing):** resolve
-  channel assignment from the catalog before the first access unit, so a live
-  push export starting during silence never stalls waiting to prove a channel
-  absent:
-  - Every `format: "cea608"` rendition in the catalog (including channels
-    opened upfront from source declarations such as MPEG-TS PMT ATSC Caption
-    Service Descriptor `0x86` in
-    [caption import](/quest/m3/transcribe/caption-import.md)) reserves its own
-    original channel (`CC1` to `CC4`, as signalled by its control codes /
-    label) upfront. Likewise, every `format: "cea708"` rendition in the catalog
-    reserves its own original DTVCC service number (`1..=63`) upfront.
-  - Text-native `role: "caption"` renditions (`vtt`, `ttml`, `utf8`,
-    `transcript`) are assigned only to the remaining unoccupied 608 channels
-    (`CC1`, `CC3`, `CC2`, `CC4`) and unoccupied 708 services (`1..=63`) in
-    catalog order, so a generated transcript never takes a channel or service
-    owned by a catalog raw caption track even during initial silence.
-  - **Undeclared late in-band collision:** if an external source without a
-    cataloged `cea608`/`cea708` track or PMT declaration begins emitting
-    in-band data mid-stream on a channel already advertised for a text-native
-    rendition, keep that advertised channel dedicated to its assigned
-    text-native rendition (dropping only the uncataloged colliding channel from
-    that AU's `cc_data` and logging once) so two streams never splice or swap
-    identity under the advertised language and name.
-- **Per-channel/service preservation and original-PTS deduplication:** on each
-  H.264/H.265 access unit, inspect existing valid non-padding in-band `cc_data`
-  per channel and service, preserve non-colliding in-band channels intact, and
-  merge missing channels into the same A/53 `cc_data` payload within the frame
-  rate's `cc_count` budget:
+- **Upfront channel reservation and safe passthrough defaults:**
+  - Every `format: "cea608"` rendition in the catalog reserves its own typed
+    `TextConfig.channel` (`CC1` to `CC4`) and its corresponding Line 21 field
+    (Field 1 for `CC1`/`CC2`; Field 2 for `CC3`/`CC4`) upfront, even during
+    startup silence before any frames arrive. Likewise, every
+    `format: "cea708"` rendition reserves its typed `TextConfig.channel`
+    (`SERVICE1` to `SERVICE63`) upfront.
+  - **Passthrough safety for lazily opened 608 and unextracted 708:** because
+    containers without digital PMT declarations (fMP4, FLV, MKV, and TS with
+    analog or absent `0x86`) open `cea608` tracks lazily on first data, and
+    `m3` has no `cea708` extractor yet ([caption-708](/quest/m4/caption-708.md)
+    lives in `m4`):
+    - On passthrough H.264/H.265 video (where the exported video may already
+      carry uncataloged in-band captions), reserve Field 1 (`CC1`) by default
+      and assign text-native 608 copies only to a field that has free 608
+      capacity (starting at Field 2 `CC3` when free).
+    - Never drop or overwrite existing valid non-padding in-band source
+      captions. If an undeclared in-band 608 channel appears on a field already
+      used by an injected text-native rendition, stop injecting the colliding
+      608 copy (sending an `EDM` clear if switching off an active injected
+      channel and logging once) while keeping the source's in-band captions
+      intact and preserving any 708 copy.
+    - For CEA-708 in `m3` (before `caption-708` parses per-service ownership),
+      preserve existing in-band DTVCC (`cc_type` 2 and 3) untouched and skip
+      708 injection on video that already carries DTVCC so ATSC Service 1 is
+      never overwritten.
+- **Per-field CEA-608 bandwidth (distinct from DTVCC `cc_count`):**
+  - CEA-608 carries at most one 2-byte pair per Line 21 field per 29.97 fps
+    frame (~1 pair/frame on Field 1 and ~1 pair/frame on Field 2), NOT the
+    larger DTVCC `cc_count` budget. Never append a second active 608 triple for
+    the same field onto a frame that already carries a valid pair on that
+    field.
+  - Merge injected 608 pairs only into empty or padding slots (`cc_valid == 0`
+    or `0x80 0x80`) of the matching field, queuing overflow pairs for later
+    frames. When both Field 1 and Field 2 are already occupied on a passthrough
+    feed (for example, `CC1` on Field 1 and `CC3` on Field 2), omit the 608
+    copy for an additional text-native rendition rather than growing an
+    unbounded queue on a full field, keeping the 708 copy where supported.
+- **Original-PTS deduplication for raw tracks:** on each H.264/H.265 access
+  unit, inspect existing valid non-padding in-band `cc_data` per channel and
+  service, preserve existing in-band channels intact, and merge missing
+  channels within per-field 608 and DTVCC `cc_count` limits:
   - For a raw `format: "cea608"` (or `cea708`) track, deduplicate against the
     video's in-band `cc_data` at the pair's **original PTS** first (keeping a
     bounded record of which channels each recently emitted video AU already
@@ -78,27 +104,25 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
     still needs insertion and the output video has no access unit at that exact
     original PTS (for example, a 60 fps source transcoded to 30 fps with SEI
     dropped), schedule it onto the first eligible output access unit in order
-    within the `cc_count` budget.
-  - For a text-native rendition assigned to an unoccupied channel, its encoded
-    pairs merge alongside any preserved in-band channels.
-- **Preserve raw `cea608` channels and sticky context:** keep each raw
-  `format: "cea608"` rendition on its original channel (`CC1` to `CC4`) rather
-  than reassigning it in catalog order (or rewrite channel bits and parity if
-  remapping is ever requested). When merging two channels that share a field
-  (Field 1: `CC1` + `CC2`; Field 2: `CC3` + `CC4`) by PTS, re-emit a
-  channel-select control code whenever the active channel on that field
-  switches so text pairs never inherit the other channel's sticky context.
+    within the field's 608 budget.
+  - Keep each raw `format: "cea608"` rendition on its original
+    `TextConfig.channel` (`CC1` to `CC4`) rather than reassigning it in catalog
+    order (or rewrite channel bits and parity if remapping is ever requested).
+    When merging two channels that share a field (Field 1: `CC1` + `CC2`;
+    Field 2: `CC3` + `CC4`), re-emit a channel-select control code whenever the
+    active channel on that field switches so text pairs never inherit the other
+    channel's sticky context.
 
 ### Cue encoding, pacing, and push container call sites
 
 Recommendation: for text-native formats (`vtt`, `ttml`, `utf8`, `transcript`),
 encode from the cues [export](/quest/m3/transcribe/export.md) converts each
 format to, writing roll-up for a transcript and for `utf8`, whose text arrives
-as it is spoken, and pop-on for cue formats; assign the unoccupied channels in
-catalog order, carrying the language in MPEG-TS's caption service descriptor
-(`0x86`). Pace the `cc_data` triples at the frame rate's budget (A/53's
-`cc_count`), and queue text that exceeds it rather than drop it, which roll-up
-absorbs by delaying its words.
+as it is spoken, and pop-on for cue formats; assign unoccupied 608 fields and
+708 services per the rules above, carrying the language in MPEG-TS's caption
+service descriptor (`0x86`). Pace DTVCC triples at the frame rate's `cc_count`
+budget and 608 pairs at the per-field 608 rate, queuing text that exceeds the
+budget rather than dropping it, which roll-up absorbs by delaying its words.
 
 For text-native cues, insert an SEI NAL into the access unit at the captions'
 presentation time, or, when a cue arrives after that frame went out, into the
@@ -118,11 +142,11 @@ to ride and is lost, as when a broadcast chain cuts mid-caption. The exporter
 reports the lost cues in its result rather than ending as if every caption
 was written.
 
-Keep the SEI NAL writer (with emulation prevention) and A/53 `GA94` packer in
-the codec layer (`rs/moq-mux/src/codec/annexb.rs` and the shared A/53 helper
-from [caption import](/quest/m3/transcribe/caption-import.md)), and invoke it
-before framing each H.264/H.265 access unit in the push container exporters:
-`rs/moq-mux/src/container/fmp4/export.rs`,
+This quest adds the SEI NAL writer (with emulation-prevention escaping) in
+`rs/moq-mux/src/codec/annexb.rs` and the A/53 `GA94` `cc_data` packer in the
+codec layer (since [caption import](/quest/m3/transcribe/caption-import.md) is
+read-only), and invokes it before framing each H.264/H.265 access unit in the
+push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 `rs/moq-mux/src/container/ts/export.rs`,
 `rs/moq-mux/src/container/flv/export.rs`, and
 `rs/moq-mux/src/container/mkv/export.rs`. For Matroska H.264/H.265, apply the
@@ -131,38 +155,48 @@ missing from that channel in the video (even when the video already carries
 other in-band channels), while text-native renditions stay on Matroska's own
 `S_TEXT` tracks via [export](/quest/m3/transcribe/export.md).
 
-### On-demand HLS and DASH manifest declarations (`moq-hls`)
+### On-demand HLS and DASH manifest declarations (`moq-hls` and `moq-transcode`)
 
 `moq-hls` does not inject SEI into on-demand segments (`fmp4::Muxer::fragment`):
 passthrough H.264/H.265 renditions keep their original in-band SEI intact, and
-authored/transcribed captions are served as WebVTT sidecars through
-[export](/quest/m3/transcribe/export.md). Derive HLS and DASH in-band caption
-declarations solely from the H.264 and H.265 renditions that share the same
-owning broadcast as the catalog `cea608` track
-(`video.broadcast == text.broadcast`, matching both direct imports where both
-are `None` and derivative catalogs from `moq-transcode`/`moq-transcribe` where
-source video and captions reference the source broadcast while transcoded rungs
-live locally with `broadcast: None`), never advertising in-band captions on
-AV1, VP9, or transcoded renditions that dropped SEI:
+authored/transcribed text-native captions are served as WebVTT sidecars through
+[export](/quest/m3/transcribe/export.md).
 
-- In HLS (RFC 8216 §4.3.4.2), emit `EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS` (with
-  `INSTREAM-ID`, `LANGUAGE`, `NAME`) and reference that `CLOSED-CAPTIONS` group
-  only on the H.264/H.265 `EXT-X-STREAM-INF` variants that carry those
-  passthrough channels. In a mixed playlist containing uncaptioned variants
-  (such as AV1, VP9, or transcoded renditions without SEI), **omit** the
-  `CLOSED-CAPTIONS` attribute on those uncaptioned variants (never mix a
-  caption group reference with `CLOSED-CAPTIONS=NONE`); emit
-  `CLOSED-CAPTIONS=NONE` only when no variant in the playlist carries closed
-  captions.
-- In DASH (MPEG-DASH MPD schema), place `Accessibility`
-  (`urn:scte:dash:cc:cea-608:2015`) elements on `AdaptationSet` (never directly
-  under `Representation`), splitting video `AdaptationSet`s whenever same-codec
-  representations carry different caption channel sets and omitting caption
-  `Accessibility` on AV1, VP9, or uncaptioned transcoded adaptation sets.
+- **Forward source text tracks in `moq-transcode`:** update
+  `rs/moq-transcode/src/catalog.rs` to forward source `text` rendition
+  references (`config.broadcast = Some(rel)`) alongside `video` and `audio` so
+  derivative catalogs preserve source caption tracks and passthrough
+  declarations work on transcoded ladders.
+- **Per-rendition passthrough matching:** match H.264 and H.265 renditions to
+  catalog `cea608` tracks via `video.broadcast == text.broadcast` (matching
+  both direct imports where both are `None` and derivative catalogs where
+  source video and captions reference the source broadcast while transcoded
+  rungs live locally with `broadcast: None`). Never advertise in-band captions
+  on AV1, VP9, or transcoded renditions that dropped SEI.
+- **HLS (RFC 8216 §4.3.4.2):** emit `EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS` using
+  `INSTREAM-ID` from `TextConfig.channel`, `LANGUAGE` from `TextConfig.lang`,
+  and `NAME` from `TextConfig.label`, and reference that `CLOSED-CAPTIONS`
+  group only on the matching passthrough H.264/H.265 `EXT-X-STREAM-INF`
+  variants. In a mixed playlist containing uncaptioned variants (such as AV1,
+  VP9, or transcoded rungs), **omit** `CLOSED-CAPTIONS` on those uncaptioned
+  variants (never mix a group reference with `CLOSED-CAPTIONS=NONE`). Also
+  **omit** `CLOSED-CAPTIONS=NONE` when an H.264/H.265 source may discover
+  undeclared channels after a silent intro (documenting that late-discovered
+  channels require a master playlist reload); emit `CLOSED-CAPTIONS=NONE` only
+  when no variant in the playlist can carry closed captions (e.g. AV1/VP9-only).
+- **DASH (MPEG-DASH MPD schema):** place `Accessibility`
+  (`urn:scte:dash:cc:cea-608:2015`, built from `TextConfig.channel` and `lang`)
+  on `AdaptationSet` (never directly under `Representation`). Keep same-codec
+  representations in one `AdaptationSet` (declaring `Accessibility` only when
+  every representation in the set carries those channels), or when a same-codec
+  ladder mixes captioned passthrough and uncaptioned transcoded
+  representations, link the split `AdaptationSet`s with
+  `urn:mpeg:dash:adaptation-set-switching:2016` `SupplementalProperty` so ABR
+  switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
 
 Public API: none beyond the exporters' output. Wire: none.
 
 ## Required
 
-- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - the A/53 SEI framing and `cea608` text format this packs from
+- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - defines `format: "cea608"`, `TextConfig.channel`, and the read-only A/53 parser
 - [Export text renditions as WebVTT and SRT](/quest/m3/transcribe/export.md) - the cue conversion each text-native format goes through

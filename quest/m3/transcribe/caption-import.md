@@ -2,12 +2,13 @@
 
 ## Goal
 
-Define the `cea608` hang text format and have the container importers (`fmp4`,
-`ts`, `flv`, `mkv`) extract A/53 `GA94` CEA-608 `cc_data` from H.264 and H.265
-video SEI into per-channel `role: "caption"` catalog text tracks (`CC1` to
-`CC4`) in presentation order, while leaving the video bitstream's SEI untouched
-so passthrough HLS, DASH, and MPEG-TS packagers keep in-band captions without
-re-stitching.
+Define the `cea608` hang text format and optional typed `TextConfig.channel`
+field, and have the container importers (`fmp4`, `ts`, `flv`, `mkv`, with
+per-broadcast deduplication for multi-variant HLS import) extract A/53 `GA94`
+CEA-608 `cc_data` from H.264 and H.265 video SEI into per-channel
+`role: "caption"` catalog text tracks (`CC1` to `CC4`) in presentation order,
+while leaving the video bitstream's SEI untouched so passthrough HLS, DASH, and
+MPEG-TS packagers keep in-band captions without re-stitching.
 
 ## Plan
 
@@ -34,6 +35,13 @@ SEI-stripping and WebVTT-decoding plan after
   WebVTT at import, which adds live cue-end latency and flattens
   roll-up/styling; one combined `cc_data` track per broadcast, which forces a
   sub-channel picker in every player).
+- ✅ Add an optional typed `channel` field on `TextConfig` (`"CC1"` to `"CC4"`
+  for `cea608`, `"SERVICE1"` to `"SERVICE63"` for `cea708`, matching HLS
+  `INSTREAM-ID` and DASH SCTE-214-1) so raw 2-byte pairs preserve Field 1 vs
+  Field 2 identity even when `label` is a human display name like `"English"`
+  and exporters know channel identity during startup silence (rejected:
+  carrying 3-byte `cc_data` triples on the wire without a catalog channel
+  field; encoding channel inside `format` or overloading `label`).
 - ✅ Align caption track groups with the video track's keyframes, opening a
   group only when non-padding pairs arrive (rejected: cutting on 608 state
   resets such as EOC/EDM; synthesizing screen-state snapshots at every group
@@ -43,20 +51,26 @@ SEI-stripping and WebVTT-decoding plan after
 - ✅ Plan `cea608` end-to-end first, with `cea708` following in
   [caption-708](/quest/m4/caption-708.md) (rejected: extracting both now while
   rendering only 608; planning both end-to-end upfront).
-- ✅ Keep MSF's `accessibility` field out of hang and `@moq/watch`, with no
-  hang, `moq-mux`, CLI, or `@moq/watch` API changes for it (MSF itself can keep
-  `accessibility` in `moq-msf`/`@moq/msf` if needed).
+- ✅ Keep MSF's `accessibility` field out of hang `VideoConfig` and
+  `@moq/watch`, with no `VideoConfig`, `moq-mux`, CLI, or `@moq/watch` API
+  changes for it (MSF itself can keep `accessibility` in `moq-msf`/`@moq/msf`
+  if needed).
 
-### Wire format (`cea608`)
+### Wire format (`cea608` and `TextConfig.channel`)
 
 Add `"cea608"` to `TextFormat` (`TextFormat::Cea608`, additive on
-`#[non_exhaustive]` in `rs/hang/src/catalog/text/format.rs`), update the docs
-and schema comments in `js/hang/src/catalog/text.ts`, and specify it in
+`#[non_exhaustive]` in `rs/hang/src/catalog/text/format.rs`), add an optional
+typed `channel` field to `TextConfig` (`rs/hang/src/catalog/text/mod.rs` and
+`js/hang/src/catalog/text.ts`, additive on `#[non_exhaustive]`, omitted when
+absent, carrying `"CC1"` to `"CC4"` for `cea608` and `"SERVICE1"` to
+`"SERVICE63"` for `cea708`, with unknown values preserved verbatim on
+republish), update `js/hang/src/catalog/text.ts` docs, and specify both in
 `drafts/draft-lcurley-moq-hang.md` and `doc/concept/hang.md`:
 
 - Each frame payload holds one or more raw 2-byte CEA-608 pairs (`2 * N` bytes,
-  `N >= 1`) belonging to that track's single channel, with odd parity bits
-  preserved as transmitted, stamped at the access unit's presentation time.
+  `N >= 1`) belonging to that track's single channel (`TextConfig.channel`),
+  with odd parity bits preserved as transmitted, stamped at the access unit's
+  presentation time.
 - Padding pairs (`cc_valid == 0`, raw `0x80 0x80` null with parity, or masked
   `0x00 0x00`) are omitted so silent spans emit no frames.
 - Groups align with the video track's keyframes: the group cut happens at the
@@ -71,7 +85,7 @@ and schema comments in `js/hang/src/catalog/text.ts`, and specify it in
   sequence, matching in-band SEI on HLS/DASH). A consumer resets decoder state
   on track switch, group sequence gap, or discontinuity.
 
-### Importer extraction (`moq-mux`)
+### Importer extraction (`moq-mux` and `moq-hls`)
 
 Put the A/53 SEI extractor and 608 channel demuxer in a shared codec helper
 (e.g. `rs/moq-mux/src/codec/cea608.rs`) and call it from every container
@@ -81,6 +95,13 @@ Single-track codec importers (`import/track.rs`, used by `moq-ffi` and raw
 codec streams) hold no broadcast handle and stay out of scope so no `moq-mux`
 or FFI public API changes.
 
+- **Multi-variant import deduplication:** `rs/moq-hls/src/import.rs` builds one
+  `fmp4::Import` per video variant sharing a single broadcast and catalog.
+  Deduplicate caption extraction per broadcast/catalog (for example, extract
+  from one designated active H.264/H.265 variant, handing off if that variant
+  is evicted, or route through one shared per-broadcast caption publisher) so a
+  multi-variant HLS ladder publishes one track per channel rather than
+  duplicates per variant.
 - Perform a read-only walk over Annex-B or length-prefixed SEI NALs using
   `rbsp_bytes` and `sei_messages` (`rs/moq-mux/src/codec/annexb.rs`), mirroring
   `rs/moq-mux/src/codec/color.rs` and leaving the video payload unmodified.
@@ -100,31 +121,36 @@ or FFI public API changes.
     interleaved caption control codes per CEA-608) so program metadata never
     opens or leaks into `CC3`/`CC4`.
   - Drop Text-mode (`T1` to `T4`, entered by `RTD`/`TR`) pairs until a
-    caption-mode command (`RCL`, `RU2`/`RU3`/`RU4`, `RDC`, `EOC`, `EDM`, `ENM`,
-    or PAC) re-enters caption mode.
+    caption-mode command strictly limited to `RCL`, `RU2`, `RU3`, `RU4`, or
+    `RDC` re-enters caption mode (`EDM`, `ENM`, `PAC`, and `EOC` are valid in
+    or do not exit Text mode and must not re-enter caption mode).
   - Drop pairs that arrive before the first caption-mode channel-select control
-    code on that field, and track the sticky channel bit (`b1 & 0x08`) on
-    caption-mode control codes to route pairs to `CC1`/`CC2` or `CC3`/`CC4`.
+    code on that field, and update the active sticky data-channel bit
+    (`b1 & 0x08`) on **every** CEA-608 control-code pair (`b1 & 0x7f` in
+    `0x10..=0x1F`: PACs, mid-row codes, special/extended characters, and
+    miscellaneous control codes) to route pairs to `CC1`/`CC2` or `CC3`/`CC4`.
   - Ignore `cc_type` 2 and 3 (CEA-708 DTVCC, covered by
     [caption-708](/quest/m4/caption-708.md)). Triples with `cc_valid == 0` are
     padding, and bad parity bytes pass through untouched so real feeds' noise
     is not an error; structurally malformed `cc_data` fails the import like any
     malformed input.
-- Open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
-  `label: "CC1"` to `"CC4"`) upfront when the container carries an explicit
-  caption declaration (such as the MPEG-TS PMT ATSC Caption Service Descriptor
-  `0x86`, populating `lang` with the BCP-47 mapping shared with
-  [import-lang-iso639](/quest/m3/import-lang-iso639.md)), leaving its group
-  unopened until non-padding caption data arrives so downstream exporters know
-  channel ownership before the first spoken line. When no container declaration
-  is present (such as fMP4, FLV, MKV, or a TS stream without descriptor `0x86`),
-  lazily open the channel's track when it first carries non-padding
-  caption-mode data.
+- Lazily open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
+  `channel: "CC1"` to `"CC4"`, default `label: "CC1"` to `"CC4"`) when a
+  channel first carries non-padding caption-mode data.
+- **Analog MPEG-TS PMT caption service descriptors (`0x86`):** an analog
+  (`digital_cc == 0`) ATSC `0x86` entry identifies only the Line 21 field
+  (Field 1 or Field 2), not `CC1` vs `CC2` (or `CC3` vs `CC4`). Treat analog
+  `0x86` entries as field-level language metadata rather than guessing `CC1` or
+  `CC3` upfront: once the caption stream identifies the exact channel on that
+  field, attach the field's declared `lang` (mapped to BCP-47 via the mapping
+  shared with [import-lang-iso639](/quest/m3/import-lang-iso639.md)).
 
-Public API: additive `TextFormat::Cea608` variant (`#[non_exhaustive]` in
-`rs/hang`) and the new `cea608` text renditions in an import's catalog. No
-`moq-mux`, CLI, or FFI API changes. Wire: new `"cea608"` value for
-`TextConfig.format` in `drafts/draft-lcurley-moq-hang.md`.
+Public API: additive `TextFormat::Cea608` variant and optional
+`TextConfig.channel` field (`#[non_exhaustive]` in `rs/hang`, optional schema
+field in `js/hang`), plus the new `cea608` text renditions in an import's
+catalog. No `VideoConfig`, `moq-mux`, CLI, or FFI API changes. Wire: new
+`"cea608"` value for `TextConfig.format` and optional `TextConfig.channel`
+field in `drafts/draft-lcurley-moq-hang.md`.
 
 ## Related
 

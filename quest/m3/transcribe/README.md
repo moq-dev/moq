@@ -137,10 +137,16 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
   a follow-up ([caption-708](/quest/m4/caption-708.md)) (rejected: extracting
   both now while rendering only 608; planning both end-to-end upfront).
 - ✅ Keep MSF's `accessibility` field out of hang and `@moq/watch`, with no
-  hang or `@moq/watch` API changes (MSF itself can keep it in
-  `moq-msf`/`@moq/msf` if needed; rejected: adding `video.accessibility` to
-  hang or breaking `@moq/watch`'s `controls.text.target` / adding a `cea608`
-  attribute).
+  hang `VideoConfig`, `moq-mux`, CLI, or `@moq/watch` API changes for it (MSF
+  itself can keep `accessibility` in `moq-msf`/`@moq/msf` if needed; rejected:
+  adding `video.accessibility` to hang or breaking `@moq/watch`'s
+  `controls.text.target` / adding a `cea608` attribute). Add an optional typed
+  `channel` field on hang `TextConfig` (`"CC1"` to `"CC4"` for `cea608`,
+  `"SERVICE1"` to `"SERVICE63"` for `cea708`, keeping `label` strictly for
+  display; rejected: carrying 3-byte `cc_data` triples on the wire without a
+  catalog channel field), and match passthrough video renditions by
+  `video.broadcast == text.broadcast` (rejected: adding a source video track
+  reference field on `TextConfig`).
 - ✅ Align `cea608` track groups with video keyframes, opening a group only
   when non-padding pairs arrive (rejected: cutting on 608 state resets;
   synthesizing 608 screen-state snapshots at every group start).
@@ -149,6 +155,7 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
   [caption export](/quest/m3/transcribe/caption-export.md)'s SEI re-injection
   to push container exporters (`ts`, `flv`, `fmp4`, `mkv`) for captions missing
   from the exported video's SEI, and keep on-demand `moq-hls` stateless via
-  passthrough in-band SEI manifest declarations plus WebVTT sidecars (rejected:
+  passthrough in-band SEI manifest declarations (for H.264/H.265 passthrough
+  variants) plus WebVTT sidecars for authored/transcribed text tracks (rejected:
   decoding `cea608` to WebVTT/SRT in Rust inside `export.md`; injecting
   stateful 608 SEI inside stateless on-demand `moq-hls` segments).
