@@ -879,6 +879,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h265"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c2a8e545899bd7204ed9ec56ea8170a156446a89e2af7dac00f098d1644ba5"
+dependencies = [
+ "kodecs-h264",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-nvenc"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1014,6 +1024,7 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-h265",
  "memchr",
  "moq-json",
  "moq-loc",
@@ -1070,6 +1081,7 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-h265",
  "kodecs-nvenc",
  "libc",
  "libloading 0.9.1",
