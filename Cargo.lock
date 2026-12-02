@@ -4597,7 +4597,6 @@ dependencies = [
  "rind-rustls",
  "rustls",
  "socket2 0.6.5",
- "swole",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

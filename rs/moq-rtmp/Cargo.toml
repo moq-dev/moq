@@ -45,7 +45,6 @@ kio = { path = "../kio", features = ["sim"] }
 # `rustls::ServerConfig`.
 moq-tokio = { path = "../moq-tokio" }
 rind-rustls = { workspace = true }
-swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }

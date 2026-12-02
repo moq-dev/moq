@@ -207,7 +207,11 @@ impl Media {
 			.iter()
 			.enumerate()
 			.flat_map(|(track, groups)| {
-				let evict = if self.is_video(track) { keep.evict(groups.len()) } else { 0 };
+				let evict = if self.is_video(track) {
+					keep.evict(groups.len())
+				} else {
+					0
+				};
 				groups[evict..].iter()
 			})
 			.sum()
