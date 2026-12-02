@@ -96,9 +96,9 @@ Two ways to serve `rtmps://`:
 ### Forwarding a publish
 
 `Publish::forward` tees an accepted publish: it publishes into the origin like
-`accept` and relays every message the client sends (audio, video, script data
-such as captions, enhanced-RTMP multitrack) to a remote server unchanged, with
-its timestamp. It takes the remote publish still being opened and starts it once
+`accept` and relays the client's audio, video, and script data messages (captions
+and enhanced-RTMP multitrack included) to a remote server unchanged, with their
+timestamps. It takes the remote publish still being opened and starts it once
 the broadcast path is reserved: the client hears it succeeded only once the
 remote agreed, is rejected when the remote refuses, and a client that leaves
 first drops the dial unfinished:
@@ -107,6 +107,13 @@ first drops the dial unfinished:
 let dial = async {
     let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
     remote.forward(remote_stream_key).await
+};
+// One deadline over the whole dial. The refusal sent to the client when it fails
+// runs after it, under its own 5 second budget.
+let dial = async {
+    kio::clock::timeout(Duration::from_secs(5), dial)
+        .await
+        .map_err(|_| anyhow::anyhow!("the remote did not accept in time"))?
 };
 publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
 ```

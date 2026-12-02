@@ -783,6 +783,8 @@ impl<S: Stream> Publish<S> {
 				self.stream.write_all(&packet.bytes).await?;
 			}
 		}
+		// A buffering transport such as TLS sends nothing until flushed.
+		self.stream.flush().await?;
 		tracing::debug!(peer = %self.peer, %reason, "rtmp publish rejected");
 		Ok(())
 	}
@@ -1032,6 +1034,8 @@ impl<S: Stream> Play<S> {
 				self.stream.write_all(&packet.bytes).await?;
 			}
 		}
+		// A buffering transport such as TLS sends nothing until flushed.
+		self.stream.flush().await?;
 		tracing::debug!(peer = %self.peer, %reason, "rtmp play rejected");
 		Ok(())
 	}
@@ -2394,8 +2398,10 @@ mod tests {
 		};
 
 		let (dialing, mut dropped) = tokio::sync::oneshot::channel::<()>();
+		let (polled, started) = tokio::sync::oneshot::channel::<()>();
 		let dial = async move {
 			let _dialing = dialing;
+			polled.send(()).unwrap();
 			std::future::pending::<Result<Forward<tokio::io::DuplexStream>>>().await
 		};
 		let consumer = origin.consume();
@@ -2403,6 +2409,7 @@ mod tests {
 		let (forwarded, ()) = tokio::join!(
 			kio::clock::timeout(REQUEST_TIMEOUT, publish.forward(cam0(&origin), dial)),
 			async {
+				started.await.expect("the dial was never polled");
 				// The route stays hidden while the remote has yet to accept.
 				let wait = kio::clock::timeout(Duration::from_secs(1), announced.next()).await;
 				assert!(wait.is_err(), "announced before the remote accepted: {wait:?}");

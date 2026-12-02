@@ -36,8 +36,8 @@
 //!
 //! The two roles combine into a tee: [`Client::forward`] opens a publish at a remote
 //! server, and [`Publish::forward`] accepts a client's publish into an origin while
-//! relaying every message it sends (media, script data, enhanced-RTMP multitrack) to that
-//! remote as received. Nothing is transcoded, so the remote must take the client's
+//! relaying its audio, video, and script data messages (enhanced-RTMP multitrack
+//! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
 //! codecs and framing.
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
