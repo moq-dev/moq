@@ -35,9 +35,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		const mode = effect.get(watch.controls.delay);
 		for (const { preset, chip } of buttons) {
 			const active =
-				preset.value === "auto"
-					? mode === "auto"
-					: mode instanceof Duration && mode.asMillis() === preset.value;
+				preset.value === "auto" ? mode === "auto" : Duration.is(mode) && mode.asMillis() === preset.value;
 			chip.classList.toggle("chip--active", active);
 		}
 	});
