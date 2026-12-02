@@ -460,6 +460,11 @@ pub enum Error {
 		"more than {MAX_PENDING_BYTES} bytes of media precede the moov; read the file through a seekable mp4::Reader"
 	)]
 	MediaBeforeMoov,
+
+	/// Audio in a fragmented MP4 resumes so far behind the video that the keyframe it follows is
+	/// past the 16 an import keeps for it, so the group it belongs to is unknown.
+	#[error("audio resumes behind the 16 video keyframes an import keeps for it")]
+	AudioBehindKeyframes,
 }
 
 impl Error {
