@@ -8721,7 +8721,7 @@ mod tests {
 	async fn only_a_local_eviction_frees_a_fetched_copy() {
 		for version in [Version::Lite05, Version::Lite06] {
 			for evicted in [false, true] {
-				// Frame 0 of group 4, stamped 0 as a scale-less track's are, then part of frame 1's
+				// Frame 0 of group 4, stamped 0, then part of frame 1's
 				// payload, so the stream ends mid-frame.
 				let mut script = Vec::new();
 				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());

@@ -414,8 +414,9 @@ doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
 moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
-out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
-without a timescale, each frame at its group's start.
+out as milliseconds, each frame stamped with its group's key (0 past `2^61 - 1`),
+which keeps a released reader's frames in group order; the work-in-progress 07
+carries it without a timescale, each frame at its group's start.
 
 A group starts at its first frame's timestamp and is created with that frame,
 so no group is empty, and moq-lite 07 sends frame 0 with no timestamp of its own.

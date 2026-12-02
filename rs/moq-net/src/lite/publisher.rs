@@ -4851,6 +4851,10 @@ struct Stamp {
 	timescale: Option<crate::Timescale>,
 }
 
+/// The first key lite-05/06 cannot stamp a scale-less frame with: its zigzag delta from 0 would
+/// pass `2^62 - 1`.
+const LEGACY_STAMP_LIMIT: u64 = 1 << 61;
+
 impl Stamp {
 	/// How `version` stamps a track's frames with `timescale`, or `None` when they carry no
 	/// timestamps: before lite-05, and on a scale-less lite-07 track, whose frames each take
@@ -4865,13 +4869,17 @@ impl Stamp {
 	}
 
 	/// A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no
-	/// time: on lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key
-	/// would overflow a zigzag delta and receivers drop it; a lite-07 datagram's goes out bare.
+	/// time, only its key (a frame's group start, a datagram's sequence). On lite-05/06, which
+	/// declare it milliseconds, the key goes out as the stamp, so a released reader still orders
+	/// frames by group as their publisher did, or 0 for a key whose zigzag delta would overflow;
+	/// this version's receivers drop it either way. A lite-07 datagram's goes out bare.
 	fn wire(self, timestamp: crate::Timestamp) -> Result<u64, Error> {
 		if timestamp.scale().is_none() {
+			let key = timestamp.value();
 			return Ok(match self.timescale {
+				Some(_) if key < LEGACY_STAMP_LIMIT => key,
 				Some(_) => 0,
-				None => timestamp.value(),
+				None => key,
 			});
 		}
 		// A timed timestamp on a track declared scale-less: the model never writes one.
@@ -9305,8 +9313,12 @@ mod serve_group_test {
 			assert_eq!(stamp.wire(stamped).unwrap(), stamped.value(), "{version}");
 		}
 		let stamp = Stamp::new(Version::Lite06, None).unwrap();
-		assert_eq!(stamp.wire(Timestamp::unscaled(1 << 61)).unwrap(), 0);
-		let mut clock = lite::Clock::new(Version::Lite06, 1 << 61, 0);
+		let widest = LEGACY_STAMP_LIMIT - 1;
+		assert_eq!(stamp.wire(Timestamp::unscaled(widest)).unwrap(), widest);
+		let mut clock = lite::Clock::new(Version::Lite06, widest, 0);
+		assert!(clock.encode_delta(widest).unwrap().is_some());
+		assert_eq!(stamp.wire(Timestamp::unscaled(LEGACY_STAMP_LIMIT)).unwrap(), 0);
+		let mut clock = lite::Clock::new(Version::Lite06, LEGACY_STAMP_LIMIT, 0);
 		assert_eq!(clock.encode_delta(0).unwrap(), Some(0));
 		assert_eq!(stamp.timescale, Some(crate::Timescale::MILLI));
 		assert!(Stamp::new(Version::Lite07, None).is_none());
@@ -9770,7 +9782,7 @@ mod serve_group_test {
 		hex: String,
 	}
 
-	/// Lite-05/06 stamp a scale-less frame at 0, never a clock or its key: the Group Stream
+	/// Lite-05/06 stamp a scale-less frame with its group's key, never a clock: the Group Stream
 	/// matches the shared fixture byte for byte.
 	#[kio::test]
 	async fn a_scale_less_group_stream_matches_the_shared_fixture() {

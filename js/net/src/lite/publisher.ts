@@ -189,7 +189,7 @@ interface Stamp {
  * How `version` stamps a track with `info`, or undefined when its frames carry no timestamps:
  * before lite-05, and on a scale-less lite-07 track, whose frame's time is its group's start (its
  * datagrams go out bare). Lite-05/06 declare milliseconds for a scale-less track, whose frames
- * carry 0.
+ * carry their key.
  */
 function stamping(version: Version, info: { timescale?: Timescale | null }): Stamp | undefined {
 	const wire = wireTimescale(version, info.timescale);
@@ -197,14 +197,22 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
 	return { timescale: wire };
 }
 
+/** The first key lite-05/06 cannot stamp a scale-less frame with: its zigzag delta from 0 would pass `2^62 - 1`. */
+const LEGACY_STAMP_LIMIT = 1n << 61n;
+
 /**
- * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no time: on
- * lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key would overflow a
- * zigzag delta and receivers drop it; a lite-07 datagram's goes out bare. Mirrors the Rust
- * `Stamp::wire`.
+ * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no time,
+ * only its key (a frame's group start, a datagram's sequence). On lite-05/06, which declare it
+ * milliseconds, the key goes out as the stamp, so a released reader still orders frames by group
+ * as their publisher did, or 0 for a key whose zigzag delta would overflow; this version's
+ * receivers drop it either way. A lite-07 datagram's goes out bare. Mirrors the Rust `Stamp::wire`.
  */
 function wireTime(timestamp: Timestamp, stamp: Stamp): bigint {
-	if (timestamp.scale === undefined) return stamp.timescale === undefined ? BigInt(timestamp.value) : 0n;
+	if (timestamp.scale === undefined) {
+		const key = BigInt(timestamp.value);
+		if (stamp.timescale === undefined || key < LEGACY_STAMP_LIMIT) return key;
+		return 0n;
+	}
 	// A timed timestamp on a track declared scale-less: the model never writes one.
 	if (stamp.timescale === undefined) throw new TimestampMismatch();
 	return BigInt(floorAt(timestamp, stamp.timescale));

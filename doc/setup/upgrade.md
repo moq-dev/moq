@@ -130,7 +130,8 @@ These land with the next breaking release.
   receive.** Tracks from moq-lite before 05, and moq-transport tracks without
   `TIMESCALE` arrive untimed instead of
   stamped with their arrival time. moq-lite 05 and 06 can't encode absence, so
-  an untimed track goes out there declared in milliseconds with every frame stamped 0,
+  an untimed track goes out there declared in milliseconds with every frame stamped
+  with its group's key (0 past `2^61 - 1`),
   and their receivers drop every timestamp: a track received over moq-lite 05
   or 06 arrives untimed, timed ones included; see [untimed tracks](/concept/moq-lite#subscriptions). A new subscriber with no
   start on an untimed track starts at the latest group.

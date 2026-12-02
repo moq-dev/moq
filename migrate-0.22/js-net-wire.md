@@ -419,7 +419,7 @@ moq-lite-05 and 06 number groups by sequence and carry no trusted media time, si
 
 What the other side sees:
 
-- A lite-05/06 subscriber of a 0.22 relay gets real timestamps for a timed track (local, or received over lite-07 or a timed moq-transport track). An untimed track, which lite-05/06 cannot declare, goes out declared in milliseconds with every frame stamped 0. That includes every track the relay received over moq-lite-01 to 06 or over moq-transport without a timescale, which a released relay forwarded with their original or arrival-stamped times.
+- A lite-05/06 subscriber of a 0.22 relay gets real timestamps for a timed track (local, or received over lite-07 or a timed moq-transport track). An untimed track, which lite-05/06 cannot declare, goes out declared in milliseconds with every frame stamped with its group's key (0 past `2^61 - 1`), so frames still order by group. That includes every track the relay received over moq-lite-01 to 06 or over moq-transport without a timescale, which a released relay forwarded with their original or arrival-stamped times.
 - A raw track that relies on the transport timestamp (raw `moq-ffi` tracks, hang's `raw` and `cts` containers) loses it across any lite-05/06 hop. Containers that carry their own time in the payload (legacy, LOC, CMAF) are unaffected. To keep transport time, connect publishers and every relay hop with moq-lite-07, which is opt-in (`moq-lite-07-wip`).
 - An untimed subscriber with the default zero max delay starts at the newest group and skips each superseded one; ask for a nonzero max age to replay or ride out reordering.
 
