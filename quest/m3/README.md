@@ -94,7 +94,7 @@ would stall behind it.
   [m1 README](/quest/m1/README.md) lists them.
 - ✅ [cli-packaging](/quest/m3/cli-packaging.md)'s blockers,
   [capture-alsa-link](/quest/m3/capture-alsa-link.md) and the
-  [cpal wait](/quest/m3/cpal-alsa-runtime.md), moved here from m5 (rejected:
+  [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md), moved here from m5 (rejected:
   moving cli-packaging and nixpkgs-cli to m5, which waits for the cut).
 - m3 is not gated, unlike m4 and m5, because it holds the
   [release cut](/quest/m3/release/cut.md) and its reviews.
