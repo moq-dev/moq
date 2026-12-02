@@ -134,7 +134,10 @@ async fn serves_its_tail_until_idle(end: End) {
 		// The emptied catalog reaches the export before the route ends.
 		let deadline = kio::clock::now().saturating_add(TIMEOUT);
 		while get(&app, "/live/master.m3u8").await.status() == StatusCode::OK {
-			assert!(kio::clock::now() < deadline, "the emptied catalog never reached the export");
+			assert!(
+				kio::clock::now() < deadline,
+				"the emptied catalog never reached the export"
+			);
 			kio::clock::sleep(std::time::Duration::from_millis(50)).await;
 		}
 	}
@@ -146,7 +149,11 @@ async fn serves_its_tail_until_idle(end: End) {
 	let first = media.replace("media.m3u8", &first);
 	assert_eq!(get(&app, &first).await.status(), StatusCode::OK);
 	let master = listed(&app, "/live/master.m3u8", TRACK).await;
-	assert_eq!(media_uri(&app, "live").await, media, "the tail lists another identity: {master}");
+	assert_eq!(
+		media_uri(&app, "live").await,
+		media,
+		"the tail lists another identity: {master}"
+	);
 
 	kio::clock::sleep(std::time::Duration::from_secs(60)).await;
 	assert_missing(&get(&app, &first).await);
@@ -280,4 +287,3 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	assert_eq!(response.status(), StatusCode::OK);
 	drop((catalog, catalog_broadcast, media));
 }
-
