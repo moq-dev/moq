@@ -15841,7 +15841,7 @@ impl Subscriber {
 					return Poll::Ready(next);
 				}
 				// Letting a copy go may keep its skips, which the next turn reports.
-				let (range, hole) = std::task::ready!(resume.poll_drop(&logical.record.delivered, probe, waiter));
+				let (range, hole) = std::task::ready!(resume.poll_drop(&mut logical.record, probe, waiter));
 				logical.record.pending.insert(range, Pending::own(hole));
 			},
 		}
