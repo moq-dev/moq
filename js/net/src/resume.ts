@@ -1666,6 +1666,10 @@ class Reader implements ResumeSource {
 		return end;
 	}
 
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean {
+		return this.#copies.some((copy) => hooks.hasUnreadGroup(copy.sub, start, end, delivered));
+	}
+
 	/**
 	 * Whether the reader's bounded {@link #window} has nothing left to deliver, once no replaced
 	 * copy may still deliver a group under its bound: every group of the whole window is handed out
@@ -2356,7 +2360,7 @@ class Reader implements ResumeSource {
 		const lacking: Run[] = [];
 		for (const run of this.#window().runs(start, until)) {
 			for (const gap of delivered.gaps(run.start, run.end)) {
-				lacking.push(...runGaps(this.skippedIn(gap.start, gap.end), gap.start, gap.end));
+				for (const run of runGaps(this.skippedIn(gap.start, gap.end), gap.start, gap.end)) lacking.push(run);
 			}
 		}
 		if (lacking.length === 0 || hooks.accountsFor(copy.sub, delivered, lacking, false)) return undefined;
