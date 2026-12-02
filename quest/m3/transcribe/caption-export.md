@@ -63,34 +63,41 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
     (`SERVICE1` to `SERVICE63`) upfront.
   - **Passthrough safety for lazily opened 608 and unextracted 708:** because
     containers without digital PMT declarations (fMP4, FLV, MKV, and TS with
-    analog or absent `0x86`) open `cea608` tracks lazily on first data, and
-    `m3` has no `cea708` extractor yet ([caption-708](/quest/m4/caption-708.md)
-    lives in `m4`):
-    - On passthrough H.264/H.265 video (where the exported video may already
-      carry uncataloged in-band captions), reserve Field 1 (`CC1`) by default
-      and assign text-native 608 copies only to a field that has free 608
-      capacity (starting at Field 2 `CC3` when free).
+    analog or absent `0x86`, where analog `0x86` is only a presence signal
+    leaving field ownership unknown) open `cea608` tracks lazily on first data,
+    and `m3` has no `cea708` extractor yet
+    ([caption-708](/quest/m4/caption-708.md) lives in `m4`):
+    - On passthrough H.264/H.265 video whose in-band 608 field ownership is
+      unknown (including feeds with an analog `0x86` presence signal), keep
+      fields with unknown ownership out of upfront transcript allocation
+      (reserving Field 1 `CC1` by default, and starting text-native 608
+      assignment on Field 2 `CC3` only when Field 2 is known free or not
+      declared occupied).
     - Never drop or overwrite existing valid non-padding in-band source
       captions. If an undeclared in-band 608 channel appears on a field already
-      used by an injected text-native rendition, stop injecting the colliding
-      608 copy (sending an `EDM` clear if switching off an active injected
-      channel and logging once) while keeping the source's in-band captions
-      intact and preserving any 708 copy.
-    - For CEA-708 in `m3` (before `caption-708` parses per-service ownership),
-      preserve existing in-band DTVCC (`cc_type` 2 and 3) untouched and skip
-      708 injection on video that already carries DTVCC so ATSC Service 1 is
-      never overwritten.
-- **Per-field CEA-608 bandwidth (distinct from DTVCC `cc_count`):**
-  - CEA-608 carries at most one 2-byte pair per Line 21 field per 29.97 fps
-    frame (~1 pair/frame on Field 1 and ~1 pair/frame on Field 2), NOT the
-    larger DTVCC `cc_count` budget. Never append a second active 608 triple for
-    the same field onto a frame that already carries a valid pair on that
-    field.
-  - Merge injected 608 pairs only into empty or padding slots (`cc_valid == 0`
-    or `0x80 0x80`) of the matching field, queuing overflow pairs for later
-    frames. When both Field 1 and Field 2 are already occupied on a passthrough
-    feed (for example, `CC1` on Field 1 and `CC3` on Field 2), omit the 608
-    copy for an additional text-native rendition rather than growing an
+      used by an injected text-native rendition, stop all synthetic writes to
+      that channel immediately as soon as the source claims it (never queueing
+      a delayed `EDM` clear onto the source-owned channel where it could erase
+      the source's own caption; emit a clear only on a separate injected
+      channel still safe to address, log once, and keep any 708 copy where
+      supported).
+    - For CEA-708 in `m3` (before `caption-708` establishes per-service DTVCC
+      ownership), restrict 708 injection to video known to be free of source
+      DTVCC (such as a transcode that stripped caption SEI), preserving
+      passthrough video's in-band DTVCC (`cc_type` 2 and 3) untouched so a
+      silent passthrough feed that later emits Service 1 never collides with an
+      injected transcript on Service 1.
+- **Per-field CEA-608 cadence (distinct from DTVCC `cc_count`):**
+  - Derive the available per-field CEA-608 slots per output picture from the
+    output frame rate and picture structure per SMPTE ST 334-2 Table 3
+    (matching FFmpeg's `ccfifo` pacing, including 23.976 fps 3:2 pulldown
+    pictures that carry three 608 pairs with two on one field), NOT the larger
+    DTVCC `cc_count` budget.
+  - Fill only unused or padding slots (`cc_valid == 0` or `0x80 0x80`) of the
+    matching field within that picture's cadence budget, queuing overflow pairs
+    for later frames. When both Field 1 and Field 2 are already occupied on a
+    passthrough feed (for example, `CC1` on Field 1 and `CC3` on Field 2), omit
+    the 608 copy for an additional text-native rendition rather than growing an
     unbounded queue on a full field, keeping the 708 copy where supported.
 - **Original-PTS deduplication for raw tracks:** on each H.264/H.265 access
   unit, inspect existing valid non-padding in-band `cc_data` per channel and
@@ -173,26 +180,31 @@ authored/transcribed text-native captions are served as WebVTT sidecars through
   source video and captions reference the source broadcast while transcoded
   rungs live locally with `broadcast: None`). Never advertise in-band captions
   on AV1, VP9, or transcoded renditions that dropped SEI.
-- **HLS (RFC 8216 §4.3.4.2):** emit `EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS` using
-  `INSTREAM-ID` from `TextConfig.channel`, `LANGUAGE` from `TextConfig.lang`,
-  and `NAME` from `TextConfig.label`, and reference that `CLOSED-CAPTIONS`
-  group only on the matching passthrough H.264/H.265 `EXT-X-STREAM-INF`
-  variants. In a mixed playlist containing uncaptioned variants (such as AV1,
-  VP9, or transcoded rungs), **omit** `CLOSED-CAPTIONS` on those uncaptioned
-  variants (never mix a group reference with `CLOSED-CAPTIONS=NONE`). Also
-  **omit** `CLOSED-CAPTIONS=NONE` when an H.264/H.265 source may discover
-  undeclared channels after a silent intro (documenting that late-discovered
-  channels require a master playlist reload); emit `CLOSED-CAPTIONS=NONE` only
-  when no variant in the playlist can carry closed captions (e.g. AV1/VP9-only).
+- **HLS (RFC 8216 §4.3.4.1 and §4.3.4.2):** emit
+  `EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS` using `INSTREAM-ID` from
+  `TextConfig.channel` (skipping any raw track lacking `channel`), `LANGUAGE`
+  from `TextConfig.lang`, and `NAME` from `TextConfig.label` (falling back to
+  `TextConfig.channel` when `label` is absent, and disambiguating duplicate
+  names within each group by appending the channel ID so every entry has a
+  unique required `NAME`). Reference that `CLOSED-CAPTIONS` group only on the
+  matching passthrough H.264/H.265 `EXT-X-STREAM-INF` variants. In a mixed
+  playlist containing uncaptioned variants (such as AV1, VP9, or transcoded
+  rungs), **omit** `CLOSED-CAPTIONS` on those uncaptioned variants (never mix a
+  group reference with `CLOSED-CAPTIONS=NONE`). Also **omit**
+  `CLOSED-CAPTIONS=NONE` when an H.264/H.265 source may discover undeclared
+  channels after a silent intro (documenting that late-discovered channels
+  require a master playlist reload); emit `CLOSED-CAPTIONS=NONE` only when no
+  variant in the playlist can carry closed captions (e.g. AV1/VP9-only).
 - **DASH (MPEG-DASH MPD schema):** place `Accessibility`
   (`urn:scte:dash:cc:cea-608:2015`, built from `TextConfig.channel` and `lang`)
   on `AdaptationSet` (never directly under `Representation`). Keep same-codec
-  representations in one `AdaptationSet` (declaring `Accessibility` only when
-  every representation in the set carries those channels), or when a same-codec
-  ladder mixes captioned passthrough and uncaptioned transcoded
-  representations, link the split `AdaptationSet`s with
-  `urn:mpeg:dash:adaptation-set-switching:2016` `SupplementalProperty` so ABR
-  switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
+  representations in one `AdaptationSet` only when every representation in that
+  set shares the same caption channel set; whenever a same-codec ladder mixes
+  captioned passthrough representations and uncaptioned transcoded
+  representations, split them into separate `AdaptationSet`s by caption
+  availability (so passthrough captions stay declared) and link the split sets
+  with `urn:mpeg:dash:adaptation-set-switching:2016` `SupplementalProperty` so
+  ABR switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
 
 Public API: none beyond the exporters' output. Wire: none.
 

@@ -65,10 +65,12 @@ Implementation guidance:
   ordered placement on the first eligible output AU when frame-rate conversion
   drops the original PTS) when exported video lacks those services in band.
   Extend `moq-hls` passthrough declarations (`video.broadcast == text.broadcast`)
-  with HLS `CLOSED-CAPTIONS` (`SERVICE1`..`SERVICE63`, omitting the attribute
-  on uncaptioned variants in mixed playlists per RFC 8216 §4.3.4.2) and DASH
-  `urn:scte:dash:cc:cea-708:2015` `Accessibility` elements on `AdaptationSet`s
-  (using `adaptation-set-switching` when same-codec sets split).
+  with HLS `CLOSED-CAPTIONS` (`SERVICE1`..`SERVICE63`, unique `NAME` falling
+  back to channel ID and disambiguating duplicates per RFC 8216 §4.3.4.1, and
+  omitting the attribute on uncaptioned variants in mixed playlists per
+  §4.3.4.2) and DASH `urn:scte:dash:cc:cea-708:2015` `Accessibility` elements
+  on `AdaptationSet`s (splitting mixed same-codec ladders by caption
+  availability and linking with `adaptation-set-switching`).
 
 Public API: additive `TextFormat::Cea708` (`#[non_exhaustive]` in `rs/hang`).
 Wire: new `"cea708"` value for `TextConfig.format` in

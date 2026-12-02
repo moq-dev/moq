@@ -97,11 +97,12 @@ or FFI public API changes.
 
 - **Multi-variant import deduplication:** `rs/moq-hls/src/import.rs` builds one
   `fmp4::Import` per video variant sharing a single broadcast and catalog.
-  Deduplicate caption extraction per broadcast/catalog (for example, extract
-  from one designated active H.264/H.265 variant, handing off if that variant
-  is evicted, or route through one shared per-broadcast caption publisher) so a
-  multi-variant HLS ladder publishes one track per channel rather than
-  duplicates per variant.
+  Scan all eligible imported H.264/H.265 variants for caption discovery (so a
+  mixed ladder with an uncaptioned transcode beside a captioned passthrough
+  variant never misses captions) and elect one active publisher per discovered
+  channel (handing off to another variant carrying that channel if the active
+  publisher is evicted), so a multi-variant HLS ladder publishes one track per
+  channel rather than duplicates per variant.
 - Perform a read-only walk over Annex-B or length-prefixed SEI NALs using
   `rbsp_bytes` and `sei_messages` (`rs/moq-mux/src/codec/annexb.rs`), mirroring
   `rs/moq-mux/src/codec/color.rs` and leaving the video payload unmodified.
@@ -137,13 +138,23 @@ or FFI public API changes.
 - Lazily open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
   `channel: "CC1"` to `"CC4"`, default `label: "CC1"` to `"CC4"`) when a
   channel first carries non-padding caption-mode data.
-- **Analog MPEG-TS PMT caption service descriptors (`0x86`):** an analog
-  (`digital_cc == 0`) ATSC `0x86` entry identifies only the Line 21 field
-  (Field 1 or Field 2), not `CC1` vs `CC2` (or `CC3` vs `CC4`). Treat analog
-  `0x86` entries as field-level language metadata rather than guessing `CC1` or
-  `CC3` upfront: once the caption stream identifies the exact channel on that
-  field, attach the field's declared `lang` (mapped to BCP-47 via the mapping
-  shared with [import-lang-iso639](/quest/m3/import-lang-iso639.md)).
+- **Analog MPEG-TS PMT caption service descriptors (`0x86`):** per ATSC A/65
+  §6.9.2, analog (`digital_cc == 0`) `0x86` entries give the language bytes no
+  defined meaning and receivers are not expected to rely on `line21_field`.
+  Treat an analog `0x86` entry solely as a presence signal: leave field and
+  `lang` unset until established independently, and open each `CC1` to `CC4`
+  track once the caption stream itself identifies the channel. (Digital
+  `digital_cc == 1` entries carry valid service numbers and languages, mapped
+  to BCP-47 via the mapping shared with
+  [import-lang-iso639](/quest/m3/import-lang-iso639.md) in
+  [caption-708](/quest/m4/caption-708.md).)
+- **MSF catalog round-trip:** `TextConfig.channel` is a hang catalog field; if
+  a raw `cea608` track arrives without `channel` (for example through an MSF
+  catalog conversion in `rs/moq-mux/src/catalog/msf/consumer.rs`), players can
+  still decode and display its bytes via `@moq/watch`, while exporters that
+  require a known channel/field skip in-band SEI packing and `INSTREAM-ID`
+  signalling for an unaddressed raw track rather than guessing Field 1 vs
+  Field 2.
 
 Public API: additive `TextFormat::Cea608` variant and optional
 `TextConfig.channel` field (`#[non_exhaustive]` in `rs/hang`, optional schema
