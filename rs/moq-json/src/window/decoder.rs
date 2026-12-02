@@ -1,6 +1,5 @@
 //! The track-free half of window consumption: frame payloads in, window events out.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use serde::de::DeserializeOwned;
@@ -81,7 +80,7 @@ pub struct Decoder<T> {
 	events: VecDeque<Queued<T>>,
 
 	/// Reused key buffers for refusing a frame that repeats a key.
-	check: RefCell<crate::strict::Scratch>,
+	check: crate::strict::Scratch,
 }
 
 impl<T> Decoder<T> {
@@ -92,7 +91,7 @@ impl<T> Decoder<T> {
 			len: 0,
 			delivered: None,
 			events: VecDeque::new(),
-			check: RefCell::default(),
+			check: Default::default(),
 		}
 	}
 
@@ -134,7 +133,7 @@ impl<T> Decoder<T> {
 impl<T: DeserializeOwned> Decoder<T> {
 	/// Decode one frame, queueing the events it implies.
 	pub(super) fn decode(&mut self, group: &mut Codec, bytes: &[u8]) -> Result<()> {
-		crate::strict::check(bytes, &self.check)?;
+		crate::strict::check(bytes, &mut self.check)?;
 
 		if !group.positioned {
 			let header: Header<T> = parse(bytes)?;

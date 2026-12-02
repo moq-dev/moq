@@ -22751,6 +22751,10 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -59819,6 +59823,12 @@ rec {
             ];
           }
           {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
+            usesDefaultFeatures = false;
+            features = [ "futures" ];
+          }
+          {
             name = "time";
             packageId = "time";
             features = [
@@ -61301,6 +61311,12 @@ rec {
               "visit"
               "visit-mut"
             ];
+          }
+          {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
+            usesDefaultFeatures = false;
+            features = [ "futures" ];
           }
           {
             name = "time";
