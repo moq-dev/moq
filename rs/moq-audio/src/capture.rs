@@ -606,7 +606,8 @@ impl App {
 }
 
 /// List the applications whose audio [`Source::App`] can capture: those with a
-/// running process that has opened an audio output, quiet or not. Windows only.
+/// running process that has opened an audio output, quiet or not, and exactly
+/// one running instance, so each opens. Windows only.
 pub async fn apps() -> Result<Vec<App>, Error> {
 	#[cfg(target_os = "windows")]
 	{

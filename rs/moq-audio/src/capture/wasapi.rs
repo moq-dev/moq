@@ -24,7 +24,8 @@ use std::time::Duration;
 use moq_net::clock::Instant;
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{
-	APPMODEL_ERROR_NO_APPLICATION, CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0,
+	APPMODEL_ERROR_NO_APPLICATION, CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, S_OK,
+	WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
 	AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
@@ -121,7 +122,7 @@ impl Loopback {
 		let (tx, rx) = channel::bounded();
 		let (ready_tx, ready_rx) = oneshot::channel();
 
-		let thread = {
+		{
 			let stop = stop.clone();
 			let failure = failure.clone();
 			let target = target.clone();
@@ -136,19 +137,15 @@ impl Loopback {
 					// Closed only now, so a reader that sees the end finds its cause.
 					drop(tx);
 				})
-				.map_err(|err| Error::Capture(format!("spawn loopback thread: {err}")))?
-		};
-		let worker = Worker {
-			stop,
-			thread: Some(thread),
-		};
+				.map_err(|err| Error::Capture(format!("spawn loopback thread: {err}")))?;
+		}
+		let worker = Worker { stop };
 
 		match ready_rx.await {
 			Ok(Ok(())) => {}
 			Ok(Err(err)) => return Err(err),
-			// The thread dropped its sender without answering: it failed before
-			// reaching setup, and recorded why.
-			Err(_) => return Err(take(&failure).unwrap_or_else(|| Error::Capture("loopback thread exited".into()))),
+			// Every setup failure answers through `ready`, so only a panic gets here.
+			Err(_) => return Err(Error::Capture("loopback thread exited during setup".into())),
 		}
 
 		tracing::info!(
@@ -191,10 +188,11 @@ fn take(failure: &Mutex<Option<Error>>) -> Option<Error> {
 	failure.lock().unwrap().take()
 }
 
-/// The capture thread: stopped and joined on drop.
+/// The capture thread: told to stop on drop, and left to release its stream on
+/// its own, since it may be blocked in activation and dropping must not block
+/// the async caller.
 struct Worker {
 	stop: Arc<Handle>,
-	thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Worker {
@@ -203,11 +201,6 @@ impl Drop for Worker {
 		// their `Arc`.
 		if let Err(err) = unsafe { SetEvent(self.stop.0) } {
 			tracing::error!(error = %err, "failed to stop the loopback thread");
-			return;
-		}
-		if let Some(thread) = self.thread.take() {
-			// The thread wakes on the stop event and returns without blocking.
-			let _ = thread.join();
 		}
 	}
 }
@@ -316,7 +309,11 @@ fn capture(
 		match signalled.0.wrapping_sub(WAIT_OBJECT_0.0) {
 			0 => return Ok(()),
 			1 => stream.drain(channels, &clock, tx)?,
-			2 => return Err(Error::Capture("the captured application exited".into())),
+			2 => {
+				// Forward what the application played before it exited.
+				stream.drain(channels, &clock, tx)?;
+				return Err(Error::Capture("the captured application exited".into()));
+			}
 			_ => {
 				return Err(Error::Capture(format!(
 					"waiting for loopback audio: {}",
@@ -337,8 +334,9 @@ struct Stream {
 
 impl Stream {
 	fn start(activation: &Activation, format: &WAVEFORMATEX) -> Result<Self, Error> {
-		let client = activate(activation)?;
+		// Created first so it outlives the client on every early return too.
 		let event = Handle::event()?;
+		let client = activate(activation)?;
 		let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
 			| AUDCLNT_STREAMFLAGS_EVENTCALLBACK
 			| AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -386,7 +384,12 @@ impl Stream {
 					.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
 					.map_err(|err| wasapi_err("read loopback audio", err))?;
 			}
-			let now = Instant::now();
+			// Both clocks are read together, before the copy, so a preemption while
+			// copying can't skew the stamp.
+			let captured = match flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 {
+				0 => clock.place(qpc, Instant::now()),
+				_ => None,
+			};
 			let len = frames as usize * channels;
 			let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
 				vec![0.0; len]
@@ -397,11 +400,6 @@ impl Stream {
 				unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }.to_vec()
 			};
 			unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|err| wasapi_err("release loopback audio", err))?;
-
-			let captured = match flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 {
-				0 => clock.place(qpc, now),
-				_ => None,
-			};
 			tx.push(Packet {
 				samples,
 				captured,
@@ -511,7 +509,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 	}
 }
 
-/// List the processes with an audio session on an active output.
+/// List the applications with an audio session on an active output and exactly
+/// one running instance, the ones [`Target::App`] can open.
 ///
 /// A process's session outlives the stream that opened it, so this includes
 /// applications that played audio earlier and are quiet now, as long as they
@@ -540,12 +539,21 @@ fn sessions() -> Result<Vec<App>, Error> {
 			.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
 			.map_err(list)?;
 		let own = GetCurrentProcessId();
-		let mut apps: Vec<App> = Vec::new();
+		let mut pids: Vec<u32> = Vec::new();
 
 		for index in 0..devices.GetCount().map_err(list)? {
 			let device = devices.Item(index).map_err(list)?;
-			let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).map_err(list)?;
-			let sessions = manager.GetSessionEnumerator().map_err(list)?;
+			// An endpoint removed mid-listing takes only its own sessions with it.
+			let sessions = match device
+				.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+				.and_then(|manager| manager.GetSessionEnumerator())
+			{
+				Ok(sessions) => sessions,
+				Err(err) => {
+					tracing::debug!(error = %err, "skipping an audio endpoint's sessions");
+					continue;
+				}
+			};
 			for index in 0..sessions.GetCount().map_err(list)? {
 				let session: IAudioSessionControl2 = sessions.GetSession(index).map_err(list)?.cast().map_err(list)?;
 				// System sounds play from the audio service, not an application.
@@ -554,24 +562,41 @@ fn sessions() -> Result<Vec<App>, Error> {
 				{
 					continue;
 				}
-				// A session shared across processes has no one process to capture.
-				let Ok(pid) = session.GetProcessId() else { continue };
-				if pid == 0 || pid == own {
-					continue;
+				// Called raw because the wrapper hides the success code
+				// `AUDCLNT_S_NO_SINGLE_PROCESS`, which marks a session shared across
+				// processes: it has no one process to capture.
+				let mut pid = 0u32;
+				let status = (Interface::vtable(&session).GetProcessId)(Interface::as_raw(&session), &mut pid);
+				if status == S_OK && pid != 0 && pid != own && !pids.contains(&pid) {
+					pids.push(pid);
 				}
-				// A process that exited since its session was listed is not capturable.
-				let Some(process) = Handle::process(pid) else { continue };
-				let (Some(id), Some(path)) = (identity(&process), executable(&process)) else {
-					continue;
-				};
-				if apps.iter().any(|app| same(&app.id, &id)) {
-					continue;
-				}
-				let name = std::path::Path::new(&path)
-					.file_stem()
-					.map_or_else(|| id.clone(), |stem| stem.to_string_lossy().into_owned());
-				apps.push(App { id, name });
 			}
+		}
+
+		// Listed only when opening the id finds exactly one root process, so
+		// every listed app can be opened.
+		let running = running()?;
+		let mut apps: Vec<App> = Vec::new();
+		for pid in pids {
+			// A process that exited since its session was listed is not capturable.
+			let Some(found) = running.iter().find(|found| found.instance.pid == pid) else {
+				continue;
+			};
+			if apps.iter().any(|app| same(&app.id, &found.id)) {
+				continue;
+			}
+			if let Err(err) = root(&running, &found.id) {
+				tracing::debug!(error = %err, "skipping an application whose audio can't be opened");
+				continue;
+			}
+			let name = executable(&found.process)
+				.as_deref()
+				.and_then(|path| std::path::Path::new(path).file_stem())
+				.map_or_else(|| found.id.clone(), |stem| stem.to_string_lossy().into_owned());
+			apps.push(App {
+				id: found.id.clone(),
+				name,
+			});
 		}
 
 		apps.sort_by(|a, b| {
@@ -603,8 +628,11 @@ fn identity(process: &Handle) -> Option<String> {
 /// The executable's full path, or `None` if the process is gone or not ours to
 /// query.
 fn executable(process: &Handle) -> Option<String> {
-	// The longest path Windows supports.
-	let mut buffer = vec![0u16; 32_768];
+	// Most paths fit on the stack; the longest path Windows supports does not.
+	image_name(process, &mut [0u16; 512]).or_else(|| image_name(process, &mut vec![0u16; 32_768]))
+}
+
+fn image_name(process: &Handle, buffer: &mut [u16]) -> Option<String> {
 	let mut len = buffer.len() as u32;
 	// SAFETY: `len` is the buffer's length, and both outlive the call.
 	unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) }.ok()?;
@@ -623,7 +651,7 @@ fn same(a: &str, b: &str) -> bool {
 	a.to_lowercase() == b.to_lowercase()
 }
 
-/// A running process of the application being opened.
+/// A running process, placed in the process tree.
 #[derive(Clone, Copy, Debug)]
 struct Instance {
 	pid: u32,
@@ -632,26 +660,45 @@ struct Instance {
 	created: u64,
 }
 
+/// A running process this process can open, with its application's identity.
+struct Running {
+	instance: Instance,
+	id: String,
+	process: Handle,
+}
+
+/// Every running process this process can open and identify.
+fn running() -> Result<Vec<Running>, Error> {
+	let mut running = Vec::new();
+	for (pid, parent) in processes()? {
+		let Some(process) = Handle::process(pid) else { continue };
+		let (Some(id), Some(created)) = (identity(&process), created(&process)) else {
+			continue;
+		};
+		running.push(Running {
+			instance: Instance { pid, parent, created },
+			id,
+			process,
+		});
+	}
+	Ok(running)
+}
+
 /// The running root process of application `id`, with a handle to wait for it
 /// to exit.
 fn resolve(id: &str) -> Result<(u32, Handle), Error> {
-	let mut matches = Vec::new();
-	for (pid, parent) in processes()? {
-		let Some(process) = Handle::process(pid) else { continue };
-		if !identity(&process).is_some_and(|identity| same(&identity, id)) {
-			continue;
-		}
-		let Some(created) = created(&process) else { continue };
-		matches.push((Instance { pid, parent, created }, process));
-	}
+	let mut running = running()?;
+	let found = running.swap_remove(root(&running, id)?);
+	Ok((found.instance.pid, found.process))
+}
 
-	let instances: Vec<Instance> = matches.iter().map(|(instance, _)| *instance).collect();
+/// The index in `running` of application `id`'s one root process.
+fn root(running: &[Running], id: &str) -> Result<usize, Error> {
+	let matches: Vec<usize> = (0..running.len()).filter(|&i| same(&running[i].id, id)).collect();
+	let instances: Vec<Instance> = matches.iter().map(|&i| running[i].instance).collect();
 	match roots(&instances).as_slice() {
 		[] => Err(Error::Device(format!("application {id:?} is not running"))),
-		[root] => {
-			let index = instances.iter().position(|instance| instance.pid == root.pid).unwrap();
-			Ok((root.pid, matches.swap_remove(index).1))
-		}
+		[root] => Ok(matches[instances.iter().position(|instance| instance.pid == root.pid).unwrap()]),
 		roots => {
 			let pids: Vec<String> = roots.iter().map(|root| root.pid.to_string()).collect();
 			Err(Error::Device(format!(

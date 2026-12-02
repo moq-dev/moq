@@ -30,8 +30,8 @@ unimplemented, because xdg-desktop-portal owns source selection:
   consumes. What remains is the CLI: nothing in `rs/moq-cli` persists or
   seeds the token, so a new `moq` run still shows the picker.
 - **System audio** needs a PipeWire monitor node.
-  `moq_audio::capture::Source::System` exists but is macOS-only and returns
-  `Unsupported` elsewhere. This is independent of the screencast portal.
+  `moq_audio::capture::Source::System` works on macOS and Windows and returns
+  `Unsupported` on Linux. This is independent of the screencast portal.
 - **Applications** have no portal concept behind them. Decided 2026-11-15
   (maintainer, /quest-complete, with
   Windows capture parity): ✅ (A) Linux offers

@@ -81,7 +81,8 @@ to select displays and windows by ID, and `capture::Source::Display`
 refuses anything else rather than opening the picker.
 
 Windows display and window capture use Windows.Graphics.Capture on Windows 10
-2004 or newer; application capture and system audio are not provided there.
+2004 or newer; application capture is not provided there. System and per-app
+audio come from [`moq-audio`](/lib/rs/moq-audio).
 
 API: [docs.rs/moq-video](https://docs.rs/moq-video). Pair with
 [`moq-audio`](/lib/rs/moq-audio).

@@ -16,9 +16,9 @@ use crate::{Error, Frame, Level};
 ///
 /// Samples are stamped on the catalog's [`clock`](moq_mux::catalog::Producer::clock), the one
 /// its consumers are told about, so a concurrent video capture on the same catalog stays aligned.
-/// A microphone buffer is placed at the capture instant of its first sample, mapped through the
-/// catalog clock's own correlation. A host that reports no usable capture time, and system audio,
-/// are stamped once by the capture producer before fanout.
+/// A microphone or Windows loopback buffer is placed at the capture instant of its first sample,
+/// mapped through the catalog clock's own correlation. A source with no usable capture time, such
+/// as macOS system audio, is stamped once by the capture producer before fanout.
 ///
 /// The device counts samples on its own clock, so the encode resamples by up to 2000 ppm to keep
 /// each buffer at its capture instant rather than drift from it by the sample count. Stamps that

@@ -120,7 +120,7 @@ impl Consumer {
 		&self.source
 	}
 
-	/// The concrete microphone in use, or none for system audio.
+	/// The concrete microphone in use, or none for system or application audio.
 	pub fn device(&self) -> Option<&Device> {
 		self.device.as_ref()
 	}
