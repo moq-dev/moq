@@ -66,7 +66,7 @@ fn qmux_config(quic: &quic::Resolved) -> qmux::Config {
 	let mut config = qmux::Config::default();
 	config.limits = quic.limits();
 	config.idle_timeout = quic.qmux_idle_timeout;
-	// With the idle timeout off a quiet session sends nothing, so a server that sleeps between
+	// With the idle timeout off (and no PING interval) a quiet session sends nothing, so a server that sleeps between
 	// messages stays asleep: no RTT probe either.
 	if config.idle_timeout.is_none() {
 		config.rtt_interval = None;

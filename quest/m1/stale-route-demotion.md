@@ -31,7 +31,8 @@ the 2026-11-26 choice not to force probing on local clients):
   only one (rejected: probing only peer and dialed links, opted in through
   `keep_alive` config). Liveness comes from liveness knobs
   ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), which derives `Stale` from `idle_timeout` and
-  `ping_interval` for every session and deletes the soft/hard keep-alive
+  `ping_interval` for every session that can probe (QUIC, and QMux drafts 01
+  and later with an idle timeout or PING interval; never `qmux-00`) and deletes the soft/hard keep-alive
   surface.
 - ✅ This quest builds on that one:
   [moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) rebases on it,
