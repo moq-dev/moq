@@ -48,7 +48,7 @@ placeholder to reserve the name).
 |---|---|---|
 | `k264` | `kodecs-h264` | done in [moq-dev/moq#10054](https://github.com/moq-dev/moq/pull/10054) |
 | `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
-| `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
+| `nvenk` | `kodecs-nvenc` | done in [moq-dev/moq#10055](https://github.com/moq-dev/moq/pull/10055); `moq-nvenc` 0.1.3 points at it ([moq-dev/moq#10056](https://github.com/moq-dev/moq/pull/10056)) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
 | `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
 | `ktmp` | `kodecs-rtmp` | done in [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) |
