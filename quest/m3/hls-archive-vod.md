@@ -47,14 +47,18 @@ Scope:
    - Keep version 2 archives readable: [archive-v2-group-end](/quest/m2/archive-v2-group-end.md)
      persists `GROUP_END` (including post-flush end-only records) in v2 before
      `0.22.0` publishes, and future fields evolve by bumping the per-object
-     version while keeping readers backward-compatible across `2..=CURRENT`
-     (rolled out expand-before-contract, decided 2026-12-01). Persist declared
-     skip ranges (`SUBSCRIBE_SKIP`) in a new per-object version (v3) with
-     `2..=CURRENT` decoding rather than adding TLV/extension machinery to v2,
-     and write a small write-once metadata-only archive record when a declared
-     skip arrives after the flush timer has already written a group's last media
-     frame so replay always finds the boundary even if no more frames arrive.
-     Replay re-declares skips with `Producer::skip_groups`.
+     version while keeping `.info` at v2 and readers backward-compatible across
+     `2..=CURRENT` (decided 2026-12-01). Persist declared skip ranges
+     (`SUBSCRIBE_SKIP`) in object version 3 with `2..=CURRENT` decoding rather
+     than adding TLV/extension machinery to v2, following strict
+     expand-before-contract rollout: ship v3 decoding in an earlier release
+     while writers still emit v2, and flip writers to emit v3 only in a later
+     release (or hold v3 writes for the next breaking release) so deployed
+     `0.22.0` readers never fail with `Error::Version(3)`. When v3 writes are
+     enabled and a declared skip arrives after the flush timer has already
+     written a group's last media frame, write a small write-once metadata-only
+     archive record so replay always finds the boundary even if no more frames
+     arrive. Replay re-declares skips with `Producer::skip_groups`.
    - Answer metadata-only subscriptions via ranged reads of those frame-table
      headers and metadata-only records, emitting the persisted frame headers,
      `GROUP_END` extents, and declared skips without downloading media payload
@@ -121,5 +125,7 @@ Scope:
 
 Public API: additive VOD/range playlist API in `moq-hls`; additive `moq-net`
 and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
-write) and a declared-skip item from `track::Ordered`. Wire: none beyond
-metadata subscriptions.
+write) and a declared-skip item from `track::Ordered`. Stored format: introduces
+`moq-archive` object version 3 for `SUBSCRIBE_SKIP` ranges (`2..=CURRENT`
+decoding must ship before writers emit v3, or v3 writing waits for the next
+breaking release). Wire: none beyond metadata subscriptions.

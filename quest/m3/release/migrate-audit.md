@@ -75,7 +75,7 @@ The delta pass, once m2 has landed:
   [the upgrade guide](/doc/setup/upgrade.md), which describes wire and
   format limits. Also update [the upgrade guide](/doc/setup/upgrade.md) for two
   gaps from [moq-dev/moq#10211](https://github.com/moq-dev/moq/issues/10211):
-  (a) clarify at `doc/setup/upgrade.md:41-47` that exact-only `foo` grants must
+  (a) clarify under the `**Grants are prefixes.**` bullet that exact-only `foo` grants must
   be audited or isolated before upgrading verifiers (since bare `foo` widens to
   its subtree and prefixes have no exact-only syntax), and (b) add a
   `moq-archive` v1->v2 bullet noting v1-reader retention / fresh-v2-prefix

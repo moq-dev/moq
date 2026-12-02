@@ -12,8 +12,8 @@ Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10262](https://g
 - ✅ Place in `m2` covering both `@moq/watch` and `@moq/publish` (rejected: `@moq/watch` only; leaving open past `0.22.0`): both packages emit extensionless relative specifiers in `dist/*.d.ts`, breaking `NodeNext` consumers on day one of `0.22.0`.
 
 Implementation guidance:
-- Audit every relative `import` / `export` specifier in `js/watch/src/` and `js/publish/src/` (and verify no other publishable `js/*` package emits extensionless relative specifiers in `dist/*.d.ts`) and add explicit `.ts` / `/index.ts` extensions so `rewriteRelativeImportExtensions` emits valid ESM `.js` specifiers.
-- Add a `module: "NodeNext"` / `moduleResolution: "NodeNext"` check to `test-dts` (such as importing `Player` and subpath exports from `@moq/watch` and `Broadcast` from `@moq/publish` against the built `dist/` declarations).
+- Audit every relative `import` / `export` specifier in `js/watch/src/`, `js/publish/src/`, and `js/ui/src/` (the packager bundles private `@moq/ui` declarations into both `@moq/watch/support/element` and `@moq/publish/support/element`, and `js/ui/src/index.ts` currently uses extensionless re-exports such as `./support`), and verify no other publishable `js/*` package emits extensionless relative specifiers in `dist/*.d.ts`. Add explicit `.ts` / `/index.ts` extensions so `rewriteRelativeImportExtensions` emits valid ESM `.js` specifiers.
+- Add a `module: "NodeNext"` / `moduleResolution: "NodeNext"` check with `skipLibCheck: false` to `test-dts` importing `Player` and `@moq/watch/support/element` from `@moq/watch` and `Broadcast` and `@moq/publish/support/element` from `@moq/publish` against the built `dist/` declarations.
 
 Public API: none (fixes broken published `.d.ts` resolution). Wire: none.
 

@@ -14,13 +14,16 @@ Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10219](https://g
 - ✅ Evolve future object fields (such as `SUBSCRIBE_SKIP` in `m3`) by bumping the per-object version while keeping readers backward-compatible across `2..=CURRENT` and rolling out expand-before-contract, with no TLV extensions and no unknown dot-file skipping (rejected: adding TLV extension records + dot-file skipping to v2; deferring `#10219` itself to v3 in `m3`).
 
 Implementation guidance:
-- Update `rs/moq-archive/src/layout.rs` (and crate docs in `rs/moq-archive/src/lib.rs`) to:
+- Update `rs/moq-archive/src/layout.rs`, `rs/moq-archive/src/info.rs`, `rs/moq-archive/src/error.rs`, and crate docs in `rs/moq-archive/src/lib.rs` to:
   - Carry optional declared `GROUP_END` (`Option<u64>`, in the track's timescale when timed) per `Entry` in v2 objects, keeping the positional single-prefix header layout clean for ranged header-only GETs.
-  - Permit an end-only / zero-frame record when `GROUP_END` arrives post-flush without breaking `Start` ordering or `PutMode::Create` write-once semantics.
-  - Document that future additive object fields take a new per-object version decoded alongside earlier versions (`2..=CURRENT`, rolled out expand-before-contract).
-- Update `rs/moq-archive/src/producer/track.rs` to read `group.end()` before dropping `current`, flushing an end-only update if the group's last frame already flushed, and keep `end` unknown (`None`) when the source declared none.
+  - Permit an end-only / zero-frame record in `Object::encode`, `Object::decode`, and `Object::validate` (`rs/moq-archive/src/layout.rs`, which currently rejects empty frame lists with `Error::Empty`) when `GROUP_END` arrives post-flush without breaking `Start` ordering or `PutMode::Create` write-once semantics.
+  - Separate `.info`'s version from object versions (or document and wire `.info` to remain at `INFO_VERSION = 2`, since JSON already ignores unknown members, while `Object` carries its own per-object version decoded over `2..=CURRENT`), and update `Error::Version`'s doc/message (`rs/moq-archive/src/error.rs`) and `rs/moq-archive/src/lib.rs` so a future v3 object bump does not make `Info::decode` (`rs/moq-archive/src/info.rs`) reject existing `0.22.0` archives. Document that future additive object fields take a new per-object version rolled out expand-before-contract (readers ship `2..=CURRENT` decoding before a later release writes the new version).
+- Update `rs/moq-archive/src/producer/track.rs` and `rs/moq-archive/src/producer/resume.rs` to:
+  - Read `group.end()` before dropping `current`, flushing an end-only update if the group's last frame already flushed, and keep `end` unknown (`None`) when the source declared none.
+  - Protect the newest **media** object from DVR pruning when writing an end-only record (do not let `close()` supersede the last media object with an end-only record so `prune()` leaves a fresh reader with only an end record after `window + grace`), and preserve that newest-media protection across recorder restarts in `producer/resume.rs`.
+  - Handle decoding and advancing `next` cleanly in `producer/resume.rs` when the last stored object on disk is an end-only record.
 - Update both live and historical replay in `rs/moq-archive/src/consumer/track.rs` to call `finish_at` when a declared end is stored and `finish` when absent.
-- Add round-trip tests covering pauses, post-flush `GROUP_END`, and both live and historical replay.
+- Add round-trip tests covering pauses, post-flush `GROUP_END`, DVR pruning after a post-flush `GROUP_END` pause, recorder resume after an end-only record, and both live and historical replay.
 
 Public API: none (stored `moq-archive` v2 format, unpublished until `0.22.0`). Wire: none.
 

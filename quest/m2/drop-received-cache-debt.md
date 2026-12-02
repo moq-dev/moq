@@ -15,8 +15,8 @@ Caused by:
 - [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) - added `Producer::drop_received` (`rs/moq-net/src/model/track.rs`) calling `state.account_dropped(groups)` without `state.charge_debt()`.
 
 Implementation guidance:
-- Call `state.charge_debt();` after `state.account_dropped(groups);` in `Producer::drop_received` (`rs/moq-net/src/model/track.rs`), matching siblings `skip_received` and `give_up`.
-- Add unit tests in `rs/moq-net` covering a `lite-07` received track receiving many disjoint `SUBSCRIBE_DROP` runs on both an expiring pool (asserting pool capacity holds immediately without waiting for the 15 s sweep and without evicting another broadcast) and a capacity-bounded pool with `expiry: None`.
+- Charge cache debt in `Producer::drop_received` (`rs/moq-net/src/model/track.rs`), matching siblings `skip_received` and `give_up`, **and** ensure drop-metadata debt sheds the receiving track's own `arrivals` and `lost` records before calling pool-wide `pool.reclaim_held()` (`charge_debt()` currently runs `pool.reclaim_held()` first, which lets a hostile drop flood evict another broadcast's held group head before shedding the attacker's own drop metadata).
+- Add unit tests in `rs/moq-net` covering a `lite-07` received track receiving many disjoint `SUBSCRIBE_DROP` runs on both an expiring pool (asserting pool capacity holds immediately without waiting for the 15 s sweep and without evicting another broadcast's cached groups or held group head) and a capacity-bounded pool with `expiry: None`.
 
 Public API: none. Wire: none.
 
