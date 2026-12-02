@@ -13,17 +13,20 @@ passphrase on `Config`, which can't vary per stream.
 
 Decided 2026-12-01 (maintainer, /quest-import of
 [#10148](https://github.com/moq-dev/moq/issues/10148)): ✅ keep the goal, and
-keep encryption in the [SRT fork](/quest/m3/srt-fork.md) (rejected: dropping
+keep encryption in the [SRT fork](https://github.com/moq-dev/moq/pull/10185) (rejected: dropping
 the passphrase; the fork's earlier trim, which deleted encryption).
 
 Resume from branch `feat/srt-passphrase` (closed draft
 [moq-dev/moq#10127](https://github.com/moq-dev/moq/pull/10127)): the code
 and tests are written and only `/quest-review` is missing. Merge `main` into
 it, drop its `quest/m3/srt-fork.md` edit (this import made it), and review.
-If [SRT handshake panics](/quest/m1/srt-handshake-panics.md) landed first,
-port the keying onto `kodecs-srt` and its private driver instead, add no
-`srt-protocol` dependency, and drop the listener guards the fork makes
-redundant. Its shape:
+If [SRT handshake panics](/quest/m1/srt-handshake-panics.md) or the
+[SRT fork](https://github.com/moq-dev/moq/pull/10185) landed first, port the keying onto `kodecs-srt` and its
+private driver instead, add no `srt-protocol` dependency, and drop the
+listener guards the fork makes redundant: `kodecs-srt` refuses every key
+material mismatch itself, keys at the caller's size, and takes a connection's
+passphrase in `AccessControlResponse::Accepted`, which the driver's
+`Incoming::accept` passes as `None` today. Its shape:
 
 - `moq_srt::Passphrase`, validated to SRT's 10 to 79 bytes, whose `Debug`
   hides the text.
@@ -58,4 +61,4 @@ structs and `Error` are `#[non_exhaustive]`. Wire: none.
 ## Related
 
 - [SRT handshake panics](/quest/m1/srt-handshake-panics.md) - turns the panic this can't reach into a refusal
-- [SRT fork](/quest/m3/srt-fork.md) - keeps the encryption this uses
+- [kodecs-srt](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) - keeps the encryption this uses

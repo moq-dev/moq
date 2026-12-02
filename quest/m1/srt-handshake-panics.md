@@ -28,7 +28,7 @@ Its public API is unchanged.
 ## Plan
 
 Decided 2026-12-01 (maintainer, /quest-run): ✅ fix these handshake panics
-before the [SRT fork](/quest/m3/srt-fork.md) trims the stack, in their own
+before the [SRT fork](https://github.com/moq-dev/moq/pull/10185) trims the stack, in their own
 quest in an earlier milestone, since any caller can reach them and each takes
 a whole listener down (rejected: leaving them in `srt-fork.md` in m3).
 
@@ -52,7 +52,7 @@ Guidance:
   copy srt-rs unchanged apart from the fixes (and what the new crate and
   kodecs's lints need), keeping the Apache-2.0 notice. The trim, the
   smallest driver, and the negotiated latency stay in
-  [SRT fork](/quest/m3/srt-fork.md).
+  [SRT fork](https://github.com/moq-dev/moq/pull/10185).
 - Per the fork's 2026-11-30 decision, `kodecs-srt` holds srt-protocol's
   sans-io state machines, and srt-tokio's `tokio` driver moves into `moq-srt`
   as a private module pointed at it.
@@ -87,5 +87,5 @@ none.
 
 ## Related
 
-- [SRT fork](/quest/m3/srt-fork.md) - trims the stack this forks
+- [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) - the SRT fork, which forks, hardens, and trims the stack in one PR
 - [SRT passphrase](/quest/m3/srt-passphrase.md) - its listener guards may become redundant here

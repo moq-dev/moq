@@ -690,6 +690,70 @@ rec {
           "rustc-dep-of-std" = [ "core" ];
         };
       };
+      "aes" = rec {
+        crateName = "aes";
+        version = "0.9.4";
+        edition = "2024";
+        sha256 = "1labw01pbfwqc8f62k01ppmmdq403si0ifk8ajs1bl20finw63zw";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "cipher";
+            packageId = "cipher";
+          }
+          {
+            name = "cpubits";
+            packageId = "cpubits";
+          }
+          {
+            name = "cpufeatures";
+            packageId = "cpufeatures 0.3.1";
+            target =
+              { target, features }:
+              (
+                ("aarch64" == target."arch" or null)
+                || ("x86_64" == target."arch" or null)
+                || ("x86" == target."arch" or null)
+              );
+          }
+        ];
+        devDependencies = [
+          {
+            name = "cipher";
+            packageId = "cipher";
+            features = [ "dev" ];
+          }
+        ];
+        features = {
+          "zeroize" = [ "dep:zeroize" ];
+        };
+      };
+      "aes-kw" = rec {
+        crateName = "aes-kw";
+        version = "0.3.1";
+        edition = "2024";
+        sha256 = "03gxaf332jcvn7ra5cb34szaj4i084flynh8arf7cq5x2085gb21";
+        libName = "aes_kw";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "aes";
+            packageId = "aes";
+          }
+        ];
+        features = {
+          "default" = [ "oid" ];
+          "oid" = [ "dep:const-oid" ];
+          "zeroize" = [
+            "dep:zeroize"
+            "aes/zeroize"
+          ];
+        };
+      };
       "ahash" = rec {
         crateName = "ahash";
         version = "0.8.12";
@@ -4868,6 +4932,49 @@ rec {
           ];
         };
       };
+      "cipher" = rec {
+        crateName = "cipher";
+        version = "0.5.2";
+        edition = "2024";
+        sha256 = "0v7sic43nmz4rgql62wmxq0z63s80gnmd0w5q1vlhw6djcn2mkz8";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "block-buffer";
+            packageId = "block-buffer 0.12.1";
+            optional = true;
+          }
+          {
+            name = "crypto-common";
+            packageId = "crypto-common 0.2.2";
+            rename = "common";
+          }
+          {
+            name = "inout";
+            packageId = "inout";
+          }
+        ];
+        features = {
+          "blobby" = [ "dep:blobby" ];
+          "block-buffer" = [ "dep:block-buffer" ];
+          "block-padding" = [ "inout/block-padding" ];
+          "dev" = [ "blobby" ];
+          "getrandom" = [ "common/getrandom" ];
+          "rand_core" = [ "common/rand_core" ];
+          "stream-wrapper" = [ "block-buffer" ];
+          "zeroize" = [
+            "dep:zeroize"
+            "common/zeroize"
+            "block-buffer?/zeroize"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "block-buffer"
+          "stream-wrapper"
+        ];
+      };
       "clang-sys" = rec {
         crateName = "clang-sys";
         version = "1.9.1";
@@ -6531,6 +6638,16 @@ rec {
         ];
 
       };
+      "cpubits" = rec {
+        crateName = "cpubits";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "1bh6rvanxm00myf1rmnh44hq2jdxn69971c92s4klz0k76f5zf0m";
+        authors = [
+          "RustCrypto Developers"
+        ];
+
+      };
       "cpufeatures 0.2.17" = rec {
         crateName = "cpufeatures";
         version = "0.2.17";
@@ -7118,6 +7235,34 @@ rec {
           ];
           "rand_core" = [ "dep:rand_core" ];
           "zeroize" = [ "hybrid-array/zeroize" ];
+        };
+      };
+      "ctr" = rec {
+        crateName = "ctr";
+        version = "0.10.1";
+        edition = "2024";
+        sha256 = "088z8sa9aw7ij1sy4hlpxz20jhffnsfiwmsdysb2a29pnb2a3b5s";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "cipher";
+            packageId = "cipher";
+            features = [ "stream-wrapper" ];
+          }
+        ];
+        devDependencies = [
+          {
+            name = "cipher";
+            packageId = "cipher";
+            features = [ "dev" ];
+          }
+        ];
+        features = {
+          "alloc" = [ "cipher/alloc" ];
+          "block-padding" = [ "cipher/block-padding" ];
+          "zeroize" = [ "cipher/zeroize" ];
         };
       };
       "ctutils" = rec {
@@ -14441,6 +14586,24 @@ rec {
         features = {
         };
       };
+      "inout" = rec {
+        crateName = "inout";
+        version = "0.2.6";
+        edition = "2024";
+        sha256 = "1ydvvz2v7pbgmaixjmhnbqf0a9mp84d6ngyx8bpkbhzzy09hqn1s";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "hybrid-array";
+            packageId = "hybrid-array";
+          }
+        ];
+        features = {
+          "block-padding" = [ "dep:block-padding" ];
+        };
+      };
       "io-uring" = rec {
         crateName = "io-uring";
         version = "0.7.16";
@@ -16005,7 +16168,7 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/moq-dev/kodecs";
-          rev = "43cff49af1e74ecc98684f4c6a414fe12bf0c002";
+          rev = "3474d62df527b4643548d003b4ff3ff861b984ed";
           sha256 = "0rfgbbglbd9zw7jbjn6b269bayfk94j83snrlml3r9bd9gf9x0dq";
         };
         libName = "kodecs_srt";
@@ -16013,6 +16176,15 @@ rec {
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
+          {
+            name = "aes";
+            packageId = "aes";
+          }
+          {
+            name = "aes-kw";
+            packageId = "aes-kw";
+            usesDefaultFeatures = false;
+          }
           {
             name = "array-init";
             packageId = "array-init";
@@ -16028,6 +16200,14 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "cipher";
+            packageId = "cipher";
+          }
+          {
+            name = "ctr";
+            packageId = "ctr";
           }
           {
             name = "derive_more";
@@ -16053,8 +16233,16 @@ rec {
             packageId = "log";
           }
           {
+            name = "pbkdf2";
+            packageId = "pbkdf2";
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.4";
+          }
+          {
+            name = "sha1";
+            packageId = "sha1";
           }
           {
             name = "streaming-stats";
@@ -37600,6 +37788,66 @@ rec {
         ];
         features = {
         };
+      };
+      "pbkdf2" = rec {
+        crateName = "pbkdf2";
+        version = "0.13.0";
+        edition = "2024";
+        sha256 = "0a867f3jikfwjfni9fhmrjhdb7qcjzjd917lk96m5gy5p3784b8i";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "digest";
+            packageId = "digest 0.11.3";
+            features = [ "mac" ];
+          }
+          {
+            name = "hmac";
+            packageId = "hmac";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        devDependencies = [
+          {
+            name = "hmac";
+            packageId = "hmac";
+          }
+        ];
+        features = {
+          "alloc" = [
+            "mcf?/alloc"
+            "password-hash?/alloc"
+          ];
+          "default" = [ "hmac" ];
+          "getrandom" = [ "password-hash/getrandom" ];
+          "hmac" = [ "dep:hmac" ];
+          "kdf" = [
+            "sha2"
+            "dep:kdf"
+          ];
+          "mcf" = [
+            "sha2"
+            "password-hash"
+            "dep:mcf"
+          ];
+          "password-hash" = [ "dep:password-hash" ];
+          "phc" = [
+            "password-hash/phc"
+            "sha2"
+          ];
+          "rand_core" = [ "password-hash/rand_core" ];
+          "sha2" = [
+            "hmac"
+            "dep:sha2"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "hmac"
+        ];
       };
       "pem" = rec {
         crateName = "pem";

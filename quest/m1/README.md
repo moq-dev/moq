@@ -14,7 +14,7 @@ Decided 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)): ✅ a new
 m1 quest, [SRT handshake panics](/quest/m1/srt-handshake-panics.md), turns
 the srt-protocol panics any caller can reach to stop a whole SRT listener
-into refusals, ahead of the [SRT fork](/quest/m3/srt-fork.md)'s trim
+into refusals, ahead of the [SRT fork](https://github.com/moq-dev/moq/pull/10185)'s trim
 (rejected: leaving them in `srt-fork.md` in m3). It is the second exception
 to the 2026-11-28 rule, after liveness knobs below.
 

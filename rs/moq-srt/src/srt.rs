@@ -221,7 +221,7 @@ impl Incoming {
 	/// Accept the handshake, resolving once the connection is open.
 	pub async fn accept(mut self) -> io::Result<Connection> {
 		let (accepted, connection) = oneshot::channel();
-		self.answer(AccessControlResponse::Accepted, Some(accepted))?;
+		self.answer(AccessControlResponse::Accepted(None), Some(accepted))?;
 		connection
 			.await
 			.map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "the SRT handshake ended before opening"))
@@ -488,7 +488,10 @@ mod tests {
 
 		let mut statistics = sender.statistics();
 		for _ in 0..MESSAGES {
-			sender.send(Instant::now(), Bytes::from_static(&[7; 188])).await.unwrap();
+			sender
+				.send(Instant::now(), Bytes::from_static(&[7; 188]))
+				.await
+				.unwrap();
 		}
 		for _ in 0..MESSAGES {
 			clock::timeout(Duration::from_secs(3), receiver.recv())

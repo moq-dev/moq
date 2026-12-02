@@ -822,6 +822,48 @@ mod tests {
 		}
 	}
 
+	/// A caller that encrypts is refused by a listener with no passphrase, as libsrt refuses it,
+	/// and the listener keeps serving the next caller. srt-protocol panicked here, taking every
+	/// connection on the listener down.
+	#[tokio::test]
+	async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
+		use kodecs_srt::{
+			options::Passphrase,
+			packet::{CoreRejectReason, RejectReason},
+			protocol::pending_connection::ConnectionReject,
+		};
+
+		kio::clock::host_time(); // real SRT sockets
+		let latency = Duration::from_millis(50);
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency })
+			.await
+			.unwrap();
+		let addr = server.local_addr();
+
+		let mut encrypted = options(latency);
+		encrypted.encryption.passphrase = Some(Passphrase::try_from("a passphrase".to_string()).unwrap());
+		let caller = tokio::spawn(crate::srt::call(addr, "#!::r=secret,m=request".to_string(), encrypted));
+		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
+			panic!("m=request must create a play request");
+		};
+		assert!(play.0.request.accept().await.is_err(), "an encrypted caller opened");
+		let err = caller.await.unwrap().err().expect("the encrypted caller connected");
+		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+		assert_eq!(
+			err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()),
+			Some(&ConnectionReject::Rejected(RejectReason::Core(
+				CoreRejectReason::Unsecure
+			)))
+		);
+
+		let caller = tokio::spawn(call(addr, "#!::r=plain,m=request", latency));
+		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
+			panic!("m=request must create a play request");
+		};
+		play.0.request.accept().await.expect("the next caller opens");
+		caller.await.unwrap();
+	}
+
 	/// A report counting `packets` packets of `payload` SRT payload bytes each, the way
 	/// kodecs-srt does: IPv4, UDP, and SRT headers included.
 	fn report(packets: u64, payload: u64) -> SocketStatistics {
