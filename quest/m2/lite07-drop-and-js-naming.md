@@ -2,9 +2,9 @@
 
 ## Goal
 
-A delayed `SUBSCRIBE_DROP` on `moq-lite-07` never aborts an independent recovery's group copy (matching draft lines 903-904), and `@moq/net` matches Rust and the lite-07 draft on `SUBSCRIBE_DROP` vs `SUBSCRIBE_OLD` naming (publisher-only expiry and post-`SUBSCRIBE_START` give-up-time budget capture) before `lite-07` freezes.
+A delayed `SUBSCRIBE_DROP` on `moq-lite-07` never aborts an independent recovery's group copy (matching draft lines 903-904), and `@moq/net` matches Rust and the lite-07 draft on `SUBSCRIBE_DROP` vs `SUBSCRIBE_OLD` naming (publisher-only expiry and enqueue-time `OLD` budget capture in both pre- and post-`SUBSCRIBE_START` states) before `lite-07` freezes.
 
-Non-goals: broader mid-group recovery provenance across routes (tracked in [recover-group-provenance](/quest/m3/recover-group-provenance.md)); rewriting `heldNarrowest` (`js/net/src/lite/publisher.ts:1929-1958, 2198`) or `drafts/draft-lcurley-moq-lite.md:938`, which already handle pre-`SUBSCRIBE_START` held drops.
+Non-goals: broader mid-group recovery provenance across routes (tracked in [recover-group-provenance](/quest/m3/recover-group-provenance.md)); rewriting `heldNarrowest` (`js/net/src/lite/publisher.ts:1929-1958, 2198`) or `drafts/draft-lcurley-moq-lite.md:938`, which already handle pre-`SUBSCRIBE_START` held drops once queued into `sendHole`.
 
 ## Plan
 
@@ -16,7 +16,7 @@ Caused by:
 Fixes (each with a failing-first regression test):
 1. **Late `SUBSCRIBE_DROP` vs independent recovery (`rs/moq-net/src/model/track.rs:6249`, `rs/moq-net/src/lite/subscriber.rs:16487`)**: `drop_received` currently aborts an independent recovery's copy if a delayed `SUBSCRIBE_DROP` arrives after the recovery's group header, contradicting `drafts/draft-lcurley-moq-lite.md:903-904`. Abort only groups this subscription's own streams are writing.
 2. **JS publisher-only expiry naming (`js/net/src/track.ts:4362`)**: JS names a publisher-only expiry `OLD` where Rust and `drafts/draft-lcurley-moq-lite.md:939` say `DROP`. Name the unclamped budget (`DROP`) and flip the test to match Rust and the draft.
-3. **JS post-`SUBSCRIBE_START` queued `OLD` budget (`js/net/src/lite/publisher.ts:2804`)**: `heldNarrowest` (`js/net/src/lite/publisher.ts:1929-1958, 2198`) and `drafts/draft-lcurley-moq-lite.md:938` already cover drops held before the first `SUBSCRIBE_START`. However, when a Group Stream fails with `StreamCode.Old` (`budget === undefined`) after `SUBSCRIBE_START` (`answer.kind === "answered"`), line 2804 pushes `{ reason: "old" }` onto `pendingDrops` without a budget, so `holeMessage` (`line 2198`) reads `requested.narrowest()` only later at flush (`lines 2379-2385`). If a `SUBSCRIBE_UPDATE` widens the budget between push and flush, the flushed `SUBSCRIBE_OLD` names the wider budget. Capture `requested.narrowest()` when pushing onto `pendingDrops` (emitting `staleHole(narrowest)` when finite, or `dropHole()` when none) while leaving `heldNarrowest` and draft line 938 intact.
+3. **JS queued `OLD` budget at enqueue time (`js/net/src/lite/publisher.ts:2804`)**: when a Group Stream fails with `StreamCode.Old` (`budget === undefined`), line 2804 pushes `{ reason: "old" }` onto `pendingDrops` without a budget, so `sendHole` / `heldNarrowest` (`lines 1929-1958`) and `holeMessage` (`line 2198`) first see `requested.narrowest()` only when `pendingDrops` drains (`lines 2379-2385`). In both answer states (before the first `SUBSCRIBE_START`, where a relay can already serve a Group Stream, and after `SUBSCRIBE_START`), a `SUBSCRIBE_UPDATE` that widens the budget between enqueue and drain causes `SUBSCRIBE_OLD` to name the wider budget. Capture `requested.narrowest()` when pushing onto `pendingDrops` in both answer states (emitting `staleHole(narrowest)` when finite, or `dropHole()` when none), apply the existing `heldNarrowest` rule before encoding, leave draft line 938 intact, and test a widening between enqueue and drain both before and after the first `SUBSCRIBE_START`.
 
 Validate with `just check` and `just test interop --all`.
 
