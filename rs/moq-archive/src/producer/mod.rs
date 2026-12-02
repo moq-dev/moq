@@ -8,9 +8,8 @@
 //! producer per broadcast; the producer stores no identity. See the [crate docs](crate#layout) for
 //! what it writes.
 //!
-//! A producer started under a prefix that already holds objects resumes each track at the frame
-//! after its last stored one, and one under a prefix holding `.end` records nothing. It learns
-//! what the prefix holds by listing it, and reads only listed keys.
+//! A producer resumes each track after its last stored frame or declared group end. A prefix
+//! holding `.end` is already complete. The producer lists the prefix and reads only listed keys.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -121,7 +120,7 @@ impl Config {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Dvr {
-	/// How long an object stays after a newer one of its track supersedes it.
+	/// How long an object stays after a newer media object in its track supersedes it.
 	pub window: Duration,
 	/// How much longer it stays, so readers that already listed it finish their GETs.
 	pub grace: Duration,
