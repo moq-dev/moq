@@ -351,7 +351,7 @@ api-diff reports `unchanged` because the plugin's Rust surface is only its regis
 
 #### `quic-keep-alive` is `quic-ping-interval` ([#9876](https://github.com/moq-dev/moq/pull/9876), [#7449](https://github.com/moq-dev/moq/pull/7449), [#7347](https://github.com/moq-dev/moq/pull/7347))
 
-`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so keep-alives can no longer be turned off. Rename the property, or drop a `quic-keep-alive=0`.
+`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `quic-idle-timeout=0` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
 
 #### The `encoder` pad property is removed ([#6595](https://github.com/moq-dev/moq/pull/6595))
 
