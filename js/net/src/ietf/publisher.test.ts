@@ -1458,25 +1458,45 @@ test("a covering route's claim is compared relative to the served root", async (
 
 /**
  * A peer that refuses an advertisement with a retry interval of 0 is asking not to be
- * offered it again. Coming back anyway turns a permanent refusal (unauthorized,
- * uninterested) into a request every few seconds for the life of the session.
+ * offered it again, and a relay says the same when another session only still holds the
+ * name. So the offer comes back, but slowly: after 5 s and not before, then on a wait that
+ * doubles. That keeps a permanent refusal (unauthorized, uninterested) from becoming a
+ * request every few seconds for the life of the session.
  */
-test("a refusal that forbids retrying is not retried", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const { pub, origin } = publisher(pair.server);
-	publish(origin, Path.from("lonely"));
+test("a refusal that forbids retrying comes back on a slow backoff", async () => {
+	const { clock, pub, origin, streams, close } = clustered();
+	try {
+		const broadcast = origin.route(Path.from("lonely"), { hidden: true });
+		wireOf(broadcast).update({ hops: [VIA], cost: 4n });
+		void pub.runPublishNamespaces();
 
-	void pub.runPublishNamespaces();
+		const decline = async () => {
+			const stream = await take(clock, streams);
+			expect(await stream.reader.u53()).toBe(PublishNamespace.id);
+			await PublishNamespace.decode(stream.reader, VERSION, CLUSTER);
+			await declinePublishNamespace(stream, 0n);
+		};
 
-	const stream = await nextStream(pair.client);
-	expect(await readPublishNamespace(stream)).toBe(Path.from("lonely"));
-	await declinePublishNamespace(stream, 0n);
+		await decline();
+		// Well past our own backoff, but inside the first wait.
+		await clock.advance(Duration.millis(4_000));
+		expect(streams).toHaveLength(0);
+		// Past it, the next backoff (at most its ceiling) brings the offer back.
+		await advanceUntil(clock, () => streams.length > 0, 1_000 + 6_500);
 
-	// Well past the retry the loop would otherwise take.
-	await noStream(pair.client, clock);
+		// The second refusal doubles the wait.
+		await decline();
+		await clock.advance(Duration.millis(9_000));
+		expect(streams).toHaveLength(0);
+		await advanceUntil(clock, () => streams.length > 0, 1_000 + 6_500);
 
-	origin.close();
+		// Taken this time, and held: nothing more is offered.
+		expect(await acceptClustered(await take(clock, streams))).toMatchObject({ cost: 4n });
+		await clock.advance(Duration.millis(120_000));
+		expect(streams).toHaveLength(0);
+	} finally {
+		close();
+	}
 });
 
 /**
@@ -2052,13 +2072,13 @@ test("a republish withdraws the solicited NAMESPACE and sends it again", async (
 
 /**
  * A REQUEST_ERROR on an update withdraws the advertisement, and the fresh offer that
- * brings it back waits out the interval the peer named, or never comes for an interval
- * of 0.
+ * brings it back waits out the interval the peer named, or the first long wait for an
+ * interval of 0.
  */
 test.each([
-	["waits out its retry interval", 10_000n],
-	["that forbids retrying is never re-offered", 0n],
-])("a refused update %s", async (_, retryInterval) => {
+	["waits out its retry interval", 10_000n, 9_000],
+	["that forbids retrying waits out a long wait of our own", 0n, 4_000],
+])("a refused update %s", async (_, retryInterval, quiet) => {
 	const { clock, pub, origin, streams, close } = clustered();
 	try {
 		const broadcast = origin.route(Path.from("mine"), { hidden: true });
@@ -2075,17 +2095,11 @@ test.each([
 		// Our side cancels too, which completes the withdrawal.
 		expect(await stream.reader.done().catch(error)).toMatchObject({ code: StreamCode.Cancel });
 
-		// Well past our own backoff, but inside the interval the peer asked for.
-		await clock.advance(Duration.millis(9_000));
+		// Well past our own backoff, but inside the wait.
+		await clock.advance(Duration.millis(quiet));
 		expect(streams).toHaveLength(0);
 
-		if (retryInterval === 0n) {
-			await clock.advance(Duration.millis(20_000));
-			expect(streams).toHaveLength(0);
-			return;
-		}
-
-		// Past the interval, the next backoff (at most its ceiling) brings it back.
+		// Past the wait, the next backoff (at most its ceiling) brings it back.
 		await advanceUntil(clock, () => streams.length > 0, 6_500);
 		const fresh = await take(clock, streams);
 		expect(await acceptClustered(fresh)).toMatchObject({ cost: 8n });
