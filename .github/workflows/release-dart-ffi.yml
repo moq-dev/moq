@@ -28,53 +28,34 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  # Dart ships every target of the shared build plus the two Apple ones only it
-  # needs. With reuse-native the shared ones come from this run's default-lib-*
-  # artifacts, which are the same default-feature libraries.
-  plan:
-    name: Plan targets
-    runs-on: ubuntu-latest
-    outputs:
-      all: ${{ steps.plan.outputs.all }}
-      build: ${{ steps.plan.outputs.build }}
-    steps:
-      - name: Plan
-        id: plan
-        env:
-          REUSE_NATIVE: ${{ inputs.reuse-native }}
-          # Kept equal to release-shared-ffi.yml's native targets by sh/gh/ffi.test.ts.
-          SHARED: >-
-            ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
-            "x86_64-pc-windows-msvc", "aarch64-linux-android", "armv7-linux-androideabi",
-            "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim"]
-          ALL: >-
-            ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android",
-            "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
-            "x86_64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios",
-            "x86_64-pc-windows-msvc"]
-        run: |
-          echo "all=$(jq -c . <<<"$ALL")" >> "$GITHUB_OUTPUT"
-          if [[ "$REUSE_NATIVE" == true ]]; then
-            echo "build=$(jq -c --argjson shared "$SHARED" '. - $shared' <<<"$ALL")" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=$(jq -c . <<<"$ALL")" >> "$GITHUB_OUTPUT"
-          fi
-
   ffi:
     name: moq-ffi
-    needs: [plan]
     uses: ./.github/workflows/release-ffi.yml
     with:
       language: dart
+      reuse-native: ${{ inputs.reuse-native || false }}
       # The package job generates the raw bindings itself: they are not checked in.
       bindings: false
-      targets: ${{ needs.plan.outputs.build }}
+      # Kept equal to release-shared-ffi.yml's native targets by sh/gh/ffi.test.ts,
+      # so reuse-native supplies every library and nothing is built here.
+      targets: >-
+        [
+          "x86_64-unknown-linux-gnu",
+          "aarch64-unknown-linux-gnu",
+          "aarch64-apple-darwin",
+          "x86_64-pc-windows-msvc",
+          "aarch64-linux-android",
+          "armv7-linux-androideabi",
+          "x86_64-linux-android",
+          "aarch64-apple-ios",
+          "aarch64-apple-ios-sim"
+        ]
 
   # hook/build.dart downloads moq-ffi-<version>-<target>-<library> and its
   # .sha256 from the release, so each target's shared library is renamed flat.
   assets:
     name: Stage Native Assets
-    needs: [plan, ffi]
+    needs: [ffi]
     runs-on: ubuntu-latest
 
     steps:
@@ -87,7 +68,7 @@ jobs:
       - name: Stage
         env:
           BUILD_VERSION: ${{ needs.ffi.outputs.version }}
-          TARGETS: ${{ needs.plan.outputs.all }}
+          TARGETS: ${{ needs.ffi.outputs.targets }}
         run: |
           mkdir -p assets
           # A missing library fails the release rather than shipping without a platform.

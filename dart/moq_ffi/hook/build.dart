@@ -282,7 +282,6 @@ String _target(CodeConfig code) {
     OS.iOS => switch ((arch, code.iOS.targetSdk)) {
       (Architecture.arm64, IOSSdk.iPhoneOS) => 'aarch64-apple-ios',
       (Architecture.arm64, IOSSdk.iPhoneSimulator) => 'aarch64-apple-ios-sim',
-      (Architecture.x64, IOSSdk.iPhoneSimulator) => 'x86_64-apple-ios',
       _ => throw UnsupportedError('unsupported iOS target: $arch'),
     },
     OS.linux => switch (arch) {
@@ -292,7 +291,6 @@ String _target(CodeConfig code) {
     },
     OS.macOS => switch (arch) {
       Architecture.arm64 => 'aarch64-apple-darwin',
-      Architecture.x64 => 'x86_64-apple-darwin',
       _ => throw UnsupportedError('unsupported macOS architecture: $arch'),
     },
     OS.windows => switch (arch) {

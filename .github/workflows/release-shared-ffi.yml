@@ -62,8 +62,7 @@ jobs:
       contents: read
       actions: read
 
-  # Dart ships these targets plus two Apple ones it builds itself, and publishes
-  # to pub.dev from this tag run.
+  # Dart ships every one of these targets and publishes to pub.dev from this tag run.
   dart:
     name: Release Dart FFI
     needs: [native]
