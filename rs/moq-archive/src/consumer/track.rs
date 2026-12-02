@@ -122,7 +122,7 @@ impl Live {
 	fn entry(&mut self, entry: &Entry, first: u64) -> Result<()> {
 		let sequence = entry.sequence;
 		if self.open.as_ref().is_some_and(|open| open.sequence != sequence) {
-			self.close()?;
+			self.close(None)?;
 		}
 		let requests = &self.requests;
 		// The archive can't serve the group, though it may have had it.
@@ -186,12 +186,15 @@ impl Live {
 				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
 			}
 		}
+		if let Some(end) = entry.end {
+			self.close(Some(end))?;
+		}
 		Ok(())
 	}
 
-	fn close(&mut self) -> Result<()> {
+	fn close(&mut self, end: Option<u64>) -> Result<()> {
 		if let Some(group) = self.open.take().and_then(|mut open| open.feed.take()) {
-			group.finish()?;
+			finish(group, end)?;
 		}
 		Ok(())
 	}
@@ -207,7 +210,7 @@ impl Live {
 
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
-		self.close()?;
+		self.close(None)?;
 		match end {
 			End::Finish(at) => {
 				self.producer.finish_at(Position::new(at.group, at.frame))?;
@@ -464,11 +467,13 @@ async fn serve_group<S: ObjectStore>(
 
 	// The group's frames, with their indices, across every object holding it.
 	let mut stored: Vec<(u64, &Frame)> = (start..).zip(&found.frames).collect();
+	let mut end = found.end;
 	for object in &objects[1..] {
 		let next = start + stored.len() as u64;
 		match object.entries.first() {
-			Some(entry) if entry.sequence == sequence && object.frame_start == next => {
+			Some(entry) if end.is_none() && entry.sequence == sequence && object.frame_start == next => {
 				stored.extend((next..).zip(&entry.frames));
+				end = entry.end;
 			}
 			_ => {
 				// A continuation went missing, so the group can't be served whole.
@@ -504,6 +509,11 @@ async fn serve_group<S: ObjectStore>(
 		}
 		latest = Some(timestamp);
 	}
+	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
+		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
+		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		return true;
+	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
 		return true;
 	};
@@ -520,8 +530,15 @@ async fn serve_group<S: ObjectStore>(
 			return true;
 		}
 	}
-	let _ = producer.finish();
+	let _ = finish(producer, end);
 	true
+}
+
+fn finish(group: group::Producer, end: Option<u64>) -> moq_net::Result<group::Finished> {
+	match end {
+		Some(end) => group.finish_at(end),
+		None => group.finish(),
+	}
 }
 
 /// The served properties of a track stored with `info`: no max age, since the archive's

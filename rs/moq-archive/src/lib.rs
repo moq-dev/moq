@@ -17,7 +17,8 @@
 //!   listing is content order; on a timed track a group's start is its time in the track's
 //!   timescale, so the same listing answers time lookups, and there is no index object. A group
 //!   may split between frames across objects, which the frame index keeps unique and ordered.
-//!   Every object is written once.
+//!   Every object is written once. If the last frame already flushed when the group declares
+//!   its end, a separate object contains only that end and takes the next unused frame index.
 //! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
 //!   clean end at that exclusive position or `{"error":52}` for the stream error code. It sorts
 //!   after every object key, and DVR pruning never deletes it.
@@ -39,7 +40,7 @@
 //! ```text
 //! Object {
 //!   Version (i) = 2,
-//!   Frame Start (i),      // the first group's first frame index
+//!   Frame Start (i),      // the first group's first frame index, or the next unused index
 //!   Entry Count (i),
 //!   Entry (..) ...,
 //!   Payload (..),         // every frame's bytes, in table order
@@ -47,7 +48,9 @@
 //!
 //! Entry {
 //!   Group Start (i),      // absolute for the first entry, then current - previous - 1
-//!   Frame Count (i),      // at least 1
+//!   End Present (i),      // 0 or 1
+//!   [End (i)],            // absolute exclusive presentation end, in the track's units
+//!   Frame Count (i),      // 0 only in an end-only object
 //!   Frame (..) ...,
 //! }
 //!
@@ -57,9 +60,13 @@
 //! }
 //! ```
 //!
-//! JSON readers ignore members they do not know, so a later writer may add a member a reader can
-//! safely skip without a new version; anything that changes what existing bytes mean takes one.
-//! A reader accepts exactly [`VERSION`] and refuses any other with [`Error::Version`].
+//! An end-only object has one entry with a declared end and a nonzero Frame Start.
+//!
+//! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
+//! unknown members, so writers can add members that readers can safely skip.
+//! Additions to the binary layout take a new per-object version. Readers decode versions
+//! `2..=VERSION` and reject versions outside that range with [`Error::Version`].
+//! Deploy readers that support a new version before a later release starts writing that version.
 //!
 //! An archive records stream tracks only. A datagram track is live-only, so a broadcast's
 //! archive holds none of its datagram tracks.
@@ -84,10 +91,10 @@ pub use info::Info;
 pub use producer::Producer;
 pub use store::Store;
 
-/// The archive format version, written into `.info` and every object, and the only one read.
+/// The current binary object version.
 pub const VERSION: u64 = 2;
 
-/// Largest group start, frame index, or timestamp value the format allows (`2^53 - 1`).
+/// Largest group start, frame index, or frame timestamp the format allows (`2^53 - 1`).
 pub const ID_MAX: u64 = (1 << 53) - 1;
 
 /// Decimal width of each object key field.
