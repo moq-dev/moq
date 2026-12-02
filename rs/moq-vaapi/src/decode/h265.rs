@@ -176,7 +176,17 @@ impl Decoder {
 		let mut count = 0usize;
 
 		for nalu in nalus(access_unit) {
-			let nalu = nalu?;
+			let nalu = match nalu {
+				Ok(nalu) => nalu,
+				Err((kind, e)) => {
+					// A damaged parameter set's id is unreadable, so every set it may have
+					// replaced goes: slices fail until the stream sends them again.
+					if !kind.is_slice() {
+						self.parser = Parser::default();
+					}
+					bail!("parse {kind:?} header: {e}");
+				}
+			};
 			count += 1;
 			// A base-layer decoder discards the NAL units of every other layer
 			// (Annex A), whose parameter set ids would collide with its own.
@@ -543,12 +553,11 @@ impl Decoder {
 	}
 }
 
-/// Checks that `sps` describes something this decoder handles, and returns what
-/// its VA state is built for.
-/// The NAL units of an Annex B access unit. A parameter set or slice with a damaged header is an
-/// error rather than a unit skipped, which would leave the decoder on the set it replaced; any
-/// other damaged unit (an SEI, say) is skipped.
-fn nalus(access_unit: &[u8]) -> impl Iterator<Item = anyhow::Result<Nalu<'_>>> {
+/// The NAL units of an Annex B access unit. A base-layer parameter set or slice with a damaged
+/// header is an error, with the type its header names, rather than a unit skipped, which would
+/// leave the decoder on the set it replaced; any other damaged unit (an SEI, an enhancement
+/// layer's, say) is skipped.
+fn nalus(access_unit: &[u8]) -> impl Iterator<Item = Result<Nalu<'_>, (NaluType, kodecs_h265::Error)>> {
 	let mut starts = access_unit
 		.windows(3)
 		.enumerate()
@@ -562,16 +571,21 @@ fn nalus(access_unit: &[u8]) -> impl Iterator<Item = anyhow::Result<Nalu<'_>>> {
 	.filter(|bytes| bytes.iter().any(|&byte| byte != 0))
 	.filter_map(|bytes| {
 		let kind = NaluType::new(bytes[0] >> 1);
+		let layer = (bytes[0] & 1) << 5 | bytes.get(1).map_or(0, |byte| byte >> 3);
 		match Nalu::new(bytes) {
 			Ok(nalu) => Some(Ok(nalu)),
-			Err(e) if kind.is_slice() || matches!(kind, NaluType::Vps | NaluType::Sps | NaluType::Pps) => {
-				Some(Err(anyhow!("parse {kind:?} header: {e}")))
+			Err(e)
+				if layer == 0 && (kind.is_slice() || matches!(kind, NaluType::Vps | NaluType::Sps | NaluType::Pps)) =>
+			{
+				Some(Err((kind, e)))
 			}
 			Err(_) => None,
 		}
 	})
 }
 
+/// Checks that `sps` describes something this decoder handles, and returns what
+/// its VA state is built for.
 fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// A.3: Main, Main 10, and Main Still Picture, either named or claimed
 	// through the compatibility flags, which is how a stream marks itself
@@ -979,11 +993,21 @@ mod tests {
 		let good = unit([0x44, 0x01]);
 
 		let stream = [sei.clone(), good.clone(), vec![0, 0, 1]].concat();
-		let ok: Vec<_> = nalus(&stream).collect::<anyhow::Result<_>>().unwrap();
+		let ok: Vec<_> = nalus(&stream).collect::<Result<_, _>>().unwrap();
 		assert_eq!(ok.len(), 1);
 		assert_eq!(ok[0].header.type_, NaluType::Pps);
 
-		assert!(nalus(&[good, pps, sei].concat()).any(|nalu| nalu.is_err()));
+		assert!(nalus(&[good.clone(), pps, sei].concat()).any(|nalu| nalu.is_err()));
+
+		// An enhancement layer's (nuh_layer_id 1) damaged PPS is skipped with its layer.
+		let layered = unit([0x44, 0x08]);
+		assert_eq!(
+			nalus(&[layered, good].concat())
+				.collect::<Result<Vec<_>, _>>()
+				.unwrap()
+				.len(),
+			1
+		);
 	}
 
 	/// An SPS this decoder takes: Main, 8-bit 4:2:0, 64x64.
