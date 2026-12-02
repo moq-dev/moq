@@ -7383,7 +7383,10 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(quic.max_streams, unset.max_streams);
 	// Passed back, the defaults leave each transport at its own idle timeout, which
 	// `moq_idle_timeout_defaults` reports.
-	assert_eq!((defaults.quic.idle_timeout, defaults.quic.idle_timeout_unlimited), (None, false));
+	assert_eq!(
+		(defaults.quic.idle_timeout, defaults.quic.idle_timeout_unlimited),
+		(None, false)
+	);
 	let idle = crate::session::moq_idle_timeout_defaults();
 	assert_eq!(quic.idle_timeout, Some(idle.quic));
 	assert_eq!(quic.qmux_idle_timeout, Some(idle.websocket));

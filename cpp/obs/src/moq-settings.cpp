@@ -257,13 +257,12 @@ const std::vector<Field> &Fields()
 				   "How long an idle connection survives before it is dropped. Per transport "
 				   "gives the WebSocket fallback longer, since its probes wait behind TCP's "
 				   "retransmits; Custom applies the value below to both."));
-		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Custom idle timeout (ms)",
-				   std::chrono::duration_cast<std::chrono::milliseconds>(
-					   moq::idle_timeout_defaults().quic)
-					   .count(),
-				   0, 600000, 1000,
-				   "The idle timeout over QUIC and the WebSocket fallback alike, when Idle "
-				   "timeout is Custom. 0 never drops an idle connection locally."));
+		f.push_back(Number(
+			QUIC_IDLE_TIMEOUT, "Custom idle timeout (ms)",
+			std::chrono::duration_cast<std::chrono::milliseconds>(moq::idle_timeout_defaults().quic).count(),
+			0, 600000, 1000,
+			"The idle timeout over QUIC and the WebSocket fallback alike, when Idle "
+			"timeout is Custom. 0 never drops an idle connection locally."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
 				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
