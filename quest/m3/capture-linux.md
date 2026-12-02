@@ -49,7 +49,10 @@ unimplemented, because xdg-desktop-portal owns source selection:
   capture follows nodes as the app opens and closes them, matching the
   Windows process tree and the macOS application. It is the same
   `moq_audio::capture::Source::App`, listed by `capture::apps`, that Windows
-  already captures through WASAPI process loopback.
+  already captures through WASAPI process loopback. Its id is the app
+  identity moq-video's listing uses, one that survives a restart, never a
+  process id (decided 2026-12-01 on
+  [moq-dev/moq#10169](https://github.com/moq-dev/moq/pull/10169)).
 
 ## Related
 

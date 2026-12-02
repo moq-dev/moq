@@ -54,8 +54,9 @@ pub enum Source {
 	System,
 
 	/// One application's audio, by the id [`apps`] reports, including the
-	/// processes it started. Capture ends when the application exits. Windows
-	/// only.
+	/// processes it started. Opening fails with [`Error::Device`] unless exactly
+	/// one instance of the application is running, and capture ends when that
+	/// instance exits. Windows only.
 	App(String),
 }
 
@@ -282,7 +283,7 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 		)),
 		#[cfg(target_os = "windows")]
 		Source::App(id) => Ok(Stream::Loopback(
-			wasapi::Loopback::open(wasapi::Target::app(id)?, config.sample_rate, config.channels).await?,
+			wasapi::Loopback::open(wasapi::Target::App(id.clone()), config.sample_rate, config.channels).await?,
 		)),
 		#[cfg(not(target_os = "windows"))]
 		Source::App(_) => Err(Error::Unsupported(
@@ -589,9 +590,11 @@ pub async fn devices() -> Result<Vec<Device>, Error> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct App {
-	/// Opaque identifier: pass to [`Source::App`]. A process id on Windows.
+	/// Opaque identifier that stays the same when the application restarts: pass
+	/// to [`Source::App`]. On Windows, a packaged app's application user model id,
+	/// otherwise the executable's path.
 	pub id: String,
-	/// Human-readable name, e.g. "chrome".
+	/// Human-readable name: the executable's file stem, e.g. "chrome".
 	pub name: String,
 }
 
@@ -602,8 +605,8 @@ impl App {
 	}
 }
 
-/// List the applications whose audio [`Source::App`] can capture: the running
-/// processes that have opened an audio output, quiet or not. Windows only.
+/// List the applications whose audio [`Source::App`] can capture: those with a
+/// running process that has opened an audio output, quiet or not. Windows only.
 pub async fn apps() -> Result<Vec<App>, Error> {
 	#[cfg(target_os = "windows")]
 	{

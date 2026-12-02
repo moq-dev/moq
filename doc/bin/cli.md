@@ -250,7 +250,7 @@ cargo install moq-cli --no-default-features --features play,openh264
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
 moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows)
-moq ... import capture --window 39193 --app-audio 4242   # one window with one app's sound (Windows)
+moq ... import capture --window 39193 --app-audio 'C:\Program Files\Mozilla Firefox\firefox.exe'   # one window with one app's sound (Windows)
 moq ... import capture --window 39193 --audio off        # one window (macOS, Windows, X11)
 moq ... import capture --window --audio off              # system window picker (Linux Portal)
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265

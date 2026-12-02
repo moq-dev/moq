@@ -6,6 +6,11 @@
 //! only its target process's tree. Windows mixes every endpoint the targets play
 //! to and converts to whatever format we ask for, like ScreenCaptureKit.
 //!
+//! An application is named by an identity that outlives its processes: a
+//! packaged app's application user model id, otherwise its executable's path.
+//! Opening one finds its running root process, the one not started by another
+//! process of the same application, and captures that process's tree.
+//!
 //! A dedicated thread owns the COM objects and waits on the buffer event,
 //! forwarding each packet over the bounded channel the macOS backend uses, so
 //! dropping the capture stops the thread and releases the stream.
@@ -18,7 +23,9 @@ use std::time::Duration;
 
 use moq_net::clock::Instant;
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+	APPMODEL_ERROR_NO_APPLICATION, CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Media::Audio::{
 	AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
 	AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -27,17 +34,22 @@ use windows::Win32::Media::Audio::{
 	ActivateAudioInterfaceAsync, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IActivateAudioInterfaceAsyncOperation,
 	IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
 	IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
-	PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-	VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eRender,
+	PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+	PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, eRender,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
 use windows::Win32::System::Com::{
 	BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+	CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-	CreateEventW, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-	PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+	CreateEventW, GetCurrentProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+	PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent,
+	WaitForMultipleObjects,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Interface, PWSTR, implement};
@@ -68,24 +80,13 @@ const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CAPTURE_DELAY: Duration = Duration::from_secs(1);
 
 /// Whose audio a loopback stream captures.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Target {
 	/// Everything playing except this process's tree.
 	System,
-	/// One process and every process it started, by process id.
-	App(u32),
-}
-
-impl Target {
-	/// Parse an application id from [`apps`].
-	pub(super) fn app(id: &str) -> Result<Self, Error> {
-		match id.parse::<u32>() {
-			Ok(pid) if pid != 0 => Ok(Self::App(pid)),
-			_ => Err(Error::Device(format!(
-				"{id:?} is not an application id; run `apps` to list them"
-			))),
-		}
-	}
+	/// One application's root process and every process it started, by the
+	/// identity [`apps`] reports.
+	App(String),
 }
 
 /// One packet read from the loopback device.
@@ -115,13 +116,6 @@ impl Loopback {
 		};
 		let format = wave_format(layout)?;
 
-		// Opened here so a stale id fails at setup, and waited on by the thread so
-		// capture ends when the application exits rather than going quiet.
-		let process = match target {
-			Target::System => None,
-			Target::App(pid) => Some(Handle::process(pid)?),
-		};
-
 		let stop = Arc::new(Handle::event()?);
 		let failure = Arc::new(Mutex::new(None));
 		let (tx, rx) = channel::bounded();
@@ -130,10 +124,11 @@ impl Loopback {
 		let thread = {
 			let stop = stop.clone();
 			let failure = failure.clone();
+			let target = target.clone();
 			std::thread::Builder::new()
 				.name("moq-audio-loopback".into())
 				.spawn(move || {
-					let result = capture(target, &format, layout, process, &stop, &tx, ready_tx);
+					let result = capture(&target, &format, layout, &stop, &tx, ready_tx);
 					if let Err(err) = result {
 						tracing::warn!(error = %err, ?target, "loopback capture ended");
 						*failure.lock().unwrap() = Some(err);
@@ -251,10 +246,9 @@ fn wave_format(layout: Layout) -> Result<WAVEFORMATEX, Error> {
 /// Run one loopback stream on the current thread until `stop` is signalled, the
 /// target exits, or WASAPI fails. Reports setup through `ready` first.
 fn capture(
-	target: Target,
+	target: &Target,
 	format: &WAVEFORMATEX,
 	layout: Layout,
-	process: Option<Handle>,
 	stop: &Handle,
 	tx: &channel::Sender<Packet>,
 	ready: oneshot::Sender<Result<(), Error>>,
@@ -268,7 +262,36 @@ fn capture(
 		}
 	};
 
-	let stream = match Stream::start(target, format) {
+	// The application's root is found here so an id with no running process
+	// fails at setup, and its handle is waited on below so capture ends when it
+	// exits rather than going quiet.
+	let (process, activation) = match target {
+		// SAFETY: no preconditions.
+		Target::System => (
+			None,
+			Activation {
+				pid: unsafe { GetCurrentProcessId() },
+				mode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+				what: "system audio".into(),
+			},
+		),
+		Target::App(id) => match resolve(id) {
+			Ok((pid, process)) => (
+				Some(process),
+				Activation {
+					pid,
+					mode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+					what: format!("{id:?}'s audio"),
+				},
+			),
+			Err(err) => {
+				let _ = ready.send(Err(err));
+				return Ok(());
+			}
+		},
+	};
+
+	let stream = match Stream::start(&activation, format) {
 		Ok(stream) => stream,
 		Err(err) => {
 			let _ = ready.send(Err(err));
@@ -313,8 +336,8 @@ struct Stream {
 }
 
 impl Stream {
-	fn start(target: Target, format: &WAVEFORMATEX) -> Result<Self, Error> {
-		let client = activate(target)?;
+	fn start(activation: &Activation, format: &WAVEFORMATEX) -> Result<Self, Error> {
+		let client = activate(activation)?;
 		let event = Handle::event()?;
 		let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
 			| AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -394,25 +417,25 @@ impl Drop for Stream {
 	}
 }
 
-/// Activate an `IAudioClient` on the process loopback device for `target`.
+/// The process tree a loopback stream includes or excludes.
+struct Activation {
+	pid: u32,
+	mode: PROCESS_LOOPBACK_MODE,
+	/// What is captured, for errors.
+	what: String,
+}
+
+/// Activate an `IAudioClient` on the process loopback device.
 ///
 /// Activation is asynchronous only in form: it completes on a system thread,
 /// which this blocks on.
-fn activate(target: Target) -> Result<IAudioClient, Error> {
-	let (pid, mode) = match target {
-		// SAFETY: no preconditions.
-		Target::System => (
-			unsafe { GetCurrentProcessId() },
-			PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-		),
-		Target::App(pid) => (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
-	};
+fn activate(activation: &Activation) -> Result<IAudioClient, Error> {
 	let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
 		ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
 		Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
 			ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-				TargetProcessId: pid,
-				ProcessLoopbackMode: mode,
+				TargetProcessId: activation.pid,
+				ProcessLoopbackMode: activation.mode,
 			},
 		},
 	};
@@ -437,11 +460,8 @@ fn activate(target: Target) -> Result<IAudioClient, Error> {
 
 	let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
 	let handler: IActivateAudioInterfaceCompletionHandler = Activated(done_tx).into();
-	let refused = |err: windows::core::Error| match target {
-		Target::System => Error::Unsupported(format!("system audio needs WASAPI process loopback: {err}")),
-		Target::App(pid) => Error::Unsupported(format!(
-			"application {pid}'s audio needs WASAPI process loopback: {err}"
-		)),
+	let refused = |err: windows::core::Error| {
+		Error::Unsupported(format!("{} needs WASAPI process loopback: {err}", activation.what))
 	};
 
 	// SAFETY: `params` and the variant pointing at it outlive the activation,
@@ -536,15 +556,21 @@ fn sessions() -> Result<Vec<App>, Error> {
 				}
 				// A session shared across processes has no one process to capture.
 				let Ok(pid) = session.GetProcessId() else { continue };
-				if pid == 0 || pid == own || apps.iter().any(|app| app.id == pid.to_string()) {
+				if pid == 0 || pid == own {
 					continue;
 				}
 				// A process that exited since its session was listed is not capturable.
-				let Some(name) = process_name(pid) else { continue };
-				apps.push(App {
-					id: pid.to_string(),
-					name,
-				});
+				let Some(process) = Handle::process(pid) else { continue };
+				let (Some(id), Some(path)) = (identity(&process), executable(&process)) else {
+					continue;
+				};
+				if apps.iter().any(|app| same(&app.id, &id)) {
+					continue;
+				}
+				let name = std::path::Path::new(&path)
+					.file_stem()
+					.map_or_else(|| id.clone(), |stem| stem.to_string_lossy().into_owned());
+				apps.push(App { id, name });
 			}
 		}
 
@@ -558,17 +584,131 @@ fn sessions() -> Result<Vec<App>, Error> {
 	}
 }
 
-/// The executable's file stem, e.g. "chrome", or `None` if the process is gone
-/// or not ours to query.
-fn process_name(pid: u32) -> Option<String> {
-	// SAFETY: the handle is closed by `Handle`'s drop, and the buffer outlives the call.
-	let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
-	let mut buffer = [0u16; 1024];
+/// The application a process belongs to, by an identity that is the same after
+/// it restarts: a packaged app's application user model id, otherwise the
+/// executable's path. `None` if the process is gone or not ours to query.
+fn identity(process: &Handle) -> Option<String> {
+	// `APPLICATION_USER_MODEL_ID_MAX_LENGTH`, including the terminator.
+	let mut buffer = [0u16; 130];
 	let mut len = buffer.len() as u32;
+	// SAFETY: `len` is the buffer's length, and both outlive the call.
+	match unsafe { GetApplicationUserModelId(process.0, &mut len, Some(PWSTR(buffer.as_mut_ptr()))) } {
+		ERROR_SUCCESS => Some(wide(&buffer)),
+		// The documented answer for a process with no package identity.
+		APPMODEL_ERROR_NO_APPLICATION => executable(process),
+		_ => None,
+	}
+}
+
+/// The executable's full path, or `None` if the process is gone or not ours to
+/// query.
+fn executable(process: &Handle) -> Option<String> {
+	// The longest path Windows supports.
+	let mut buffer = vec![0u16; 32_768];
+	let mut len = buffer.len() as u32;
+	// SAFETY: `len` is the buffer's length, and both outlive the call.
 	unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) }.ok()?;
-	let path = String::from_utf16_lossy(&buffer[..len as usize]);
-	let stem = std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned();
-	Some(stem)
+	Some(String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
+/// A NUL-terminated wide string.
+fn wide(buffer: &[u16]) -> String {
+	let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+	String::from_utf16_lossy(&buffer[..len])
+}
+
+/// Whether two application identities name the same application. Paths and
+/// package names are both case-insensitive on Windows.
+fn same(a: &str, b: &str) -> bool {
+	a.to_lowercase() == b.to_lowercase()
+}
+
+/// A running process of the application being opened.
+#[derive(Clone, Copy, Debug)]
+struct Instance {
+	pid: u32,
+	parent: u32,
+	/// When the process started, in 100 ns units.
+	created: u64,
+}
+
+/// The running root process of application `id`, with a handle to wait for it
+/// to exit.
+fn resolve(id: &str) -> Result<(u32, Handle), Error> {
+	let mut matches = Vec::new();
+	for (pid, parent) in processes()? {
+		let Some(process) = Handle::process(pid) else { continue };
+		if !identity(&process).is_some_and(|identity| same(&identity, id)) {
+			continue;
+		}
+		let Some(created) = created(&process) else { continue };
+		matches.push((Instance { pid, parent, created }, process));
+	}
+
+	let instances: Vec<Instance> = matches.iter().map(|(instance, _)| *instance).collect();
+	match roots(&instances).as_slice() {
+		[] => Err(Error::Device(format!("application {id:?} is not running"))),
+		[root] => {
+			let index = instances.iter().position(|instance| instance.pid == root.pid).unwrap();
+			Ok((root.pid, matches.swap_remove(index).1))
+		}
+		roots => {
+			let pids: Vec<String> = roots.iter().map(|root| root.pid.to_string()).collect();
+			Err(Error::Device(format!(
+				"{} separate instances of application {id:?} are running (processes {}); capture needs exactly one",
+				roots.len(),
+				pids.join(", ")
+			)))
+		}
+	}
+}
+
+/// The instances no other instance started. A parent that started after its
+/// child is an unrelated process that reused the parent's id.
+fn roots(instances: &[Instance]) -> Vec<Instance> {
+	instances
+		.iter()
+		.filter(|child| {
+			!instances
+				.iter()
+				.any(|parent| parent.pid == child.parent && parent.pid != child.pid && parent.created <= child.created)
+		})
+		.copied()
+		.collect()
+}
+
+/// Every running process's id and its parent's id.
+fn processes() -> Result<Vec<(u32, u32)>, Error> {
+	let list = |err| wasapi_err("list processes", err);
+	// SAFETY: no pointers are passed; `Handle` closes the snapshot.
+	let snapshot = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(list)?);
+	let mut entry = PROCESSENTRY32W {
+		dwSize: size_of::<PROCESSENTRY32W>() as u32,
+		..Default::default()
+	};
+	let mut processes = Vec::new();
+	// SAFETY: `entry` is a live local with `dwSize` set, as both calls require.
+	let mut next = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+	loop {
+		match next {
+			Ok(()) => processes.push((entry.th32ProcessID, entry.th32ParentProcessID)),
+			Err(err) if err.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(processes),
+			Err(err) => return Err(list(err)),
+		}
+		next = unsafe { Process32NextW(snapshot.0, &mut entry) };
+	}
+}
+
+/// When a process started, in 100 ns units.
+fn created(process: &Handle) -> Option<u64> {
+	let (mut created, mut exited, mut kernel, mut user) = Default::default();
+	// SAFETY: every out-pointer is a live local.
+	unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+	let FILETIME {
+		dwLowDateTime,
+		dwHighDateTime,
+	} = created;
+	Some((u64::from(dwHighDateTime) << 32) | u64::from(dwLowDateTime))
 }
 
 /// The performance counter that stamps WASAPI packets, in 100 ns units.
@@ -629,12 +769,12 @@ impl Handle {
 		Ok(Self(event))
 	}
 
-	/// A handle to wait for process `pid` to exit.
-	fn process(pid: u32) -> Result<Self, Error> {
+	/// A handle to query process `pid` and wait for it to exit, or `None` if it
+	/// is gone or not ours to open.
+	fn process(pid: u32) -> Option<Self> {
 		// SAFETY: no pointers are passed.
-		let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-			.map_err(|err| Error::Device(format!("application {pid} is not running: {err}")))?;
-		Ok(Self(process))
+		let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+		Some(Self(process.ok()?))
 	}
 }
 
@@ -673,12 +813,60 @@ fn wasapi_err(context: &str, err: windows::core::Error) -> Error {
 mod tests {
 	use super::*;
 
+	fn instance(pid: u32, parent: u32, created: u64) -> Instance {
+		Instance { pid, parent, created }
+	}
+
+	fn root_pids(instances: &[Instance]) -> Vec<u32> {
+		roots(instances).iter().map(|root| root.pid).collect()
+	}
+
 	#[test]
-	fn an_app_id_is_a_nonzero_process_id() {
-		assert!(matches!(Target::app("1234"), Ok(Target::App(1234))));
-		for bad in ["0", "", "-1", "chrome", "4294967296"] {
-			assert!(matches!(Target::app(bad), Err(Error::Device(_))), "{bad:?}");
-		}
+	fn the_root_is_the_instance_no_other_started() {
+		// A browser: the root, started by the shell (pid 1), and its helpers,
+		// one of which started another.
+		let browser = [
+			instance(20, 10, 3),
+			instance(10, 1, 1),
+			instance(30, 10, 2),
+			instance(40, 30, 4),
+		];
+		assert_eq!(root_pids(&browser), [10]);
+
+		// Two separate launches are two roots.
+		let twice = [instance(10, 1, 1), instance(20, 1, 2), instance(30, 20, 3)];
+		assert_eq!(root_pids(&twice), [10, 20]);
+
+		assert_eq!(root_pids(&[]), Vec::<u32>::new());
+	}
+
+	#[test]
+	fn a_reused_parent_id_is_not_the_parent() {
+		// The child's parent exited and an unrelated later instance took its id.
+		let reused = [instance(10, 5, 3), instance(5, 1, 7)];
+		assert_eq!(root_pids(&reused), [10, 5]);
+		// The System Idle process lists itself as its own parent.
+		assert_eq!(root_pids(&[instance(0, 0, 0)]), [0]);
+	}
+
+	#[test]
+	fn identities_compare_case_insensitively() {
+		assert!(same(
+			r"C:\Program Files\Mozilla Firefox\firefox.exe",
+			r"c:\program files\mozilla firefox\FIREFOX.EXE"
+		));
+		assert!(!same(
+			r"C:\Program Files\Mozilla Firefox\firefox.exe",
+			r"C:\Program Files\Mozilla Firefox\updater.exe"
+		));
+	}
+
+	#[test]
+	fn a_wide_string_ends_at_its_terminator() {
+		let mut buffer = [0u16; 8];
+		buffer[..3].copy_from_slice(&[b'a'.into(), b'!'.into(), b'b'.into()]);
+		assert_eq!(wide(&buffer), "a!b");
+		assert_eq!(wide(&[b'x'.into()]), "x");
 	}
 
 	#[test]

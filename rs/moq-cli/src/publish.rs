@@ -143,9 +143,9 @@ pub struct CaptureArgs {
 	pub system_audio: bool,
 
 	/// Capture one application's audio instead of a microphone, by the id
-	/// `moq devices` reports (a process id), including the processes it started.
-	/// Capture ends when the application exits. Windows only. It is encoded as
-	/// music.
+	/// `moq devices` reports (an executable's path, or a packaged app's id),
+	/// including the processes it started. Exactly one instance must be running;
+	/// capture ends when it exits. Windows only. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
 
