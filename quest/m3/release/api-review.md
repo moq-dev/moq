@@ -98,3 +98,14 @@ What that audit learned, for the run after m2 and the next cut's:
   every entry) is cheaper now than a removal is later.
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
+
+Interim checkpoint (2026-12-02): [main at eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5).
+[The draft review](https://github.com/moq-dev/moq/pull/10380) records the
+inventory and the maintainer's pending choices. For the final pass, start
+the source diff at this commit, rerun the published-baseline comparison,
+and include work from every milestone. Check GObject property read/write
+round trips, SDK convenience signatures, proc-macro source and Linux-only
+exports by hand. On macOS, an empty `moq-uring` Rustdoc surface compares
+equal even across changes to the Linux API. Compare the renamed
+`kuic-sock` to the published `moq-sock` source. Compare both QMux
+packages to their final registry baselines after both publishers freeze.
