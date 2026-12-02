@@ -35,20 +35,23 @@ use crate::container::fmp4::{self, Error};
 /// stored out of decode order or two samples sharing bytes, is refused with
 /// [`BackwardsDataOffset`](fmp4::Error::BackwardsDataOffset). Each sample must also arrive before
 /// the next `moof`, which a fragment's media follows, or it is refused with
-/// [`SampleOutsideMedia`](fmp4::Error::SampleOutsideMedia). An empty sample is skipped, and one
-/// larger than a frame holds, 32 MiB, is refused before its bytes are held.
+/// [`SampleOutsideMedia`](fmp4::Error::SampleOutsideMedia). An empty sample carries nothing and is
+/// dropped where it is listed, wherever it points, and one larger than a frame holds, 32 MiB, is
+/// refused before its bytes are held.
 ///
 /// The catalog clock is anchored when the first sample is ready to publish, on the earliest sample
 /// queued then, so a pause after the `moov` doesn't make the first frame late.
 ///
 /// An audio group opens at the first audio sample at or after each of the first video track's
-/// keyframes, wherever the file stores the two, so audio and video group alike. The import looks
-/// ahead in the video's tables for keyframes as far as the `moov`'s size allows a size table to
-/// list samples, which covers a whole file's video. Fragmented audio that pauses keeps the video
-/// keyframes from its last sample on, up to 16 past those the other audio follows, and audio that
-/// resumes at a keyframe dropped beyond those is refused with
-/// [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes) rather than grouped wrongly. A file
-/// without video opens an audio group each second.
+/// keyframes, so audio and video group alike. The import looks ahead in the video's tables for
+/// keyframes as far as the `moov`'s size allows a size table to list samples, which covers a whole
+/// regular file's video wherever its samples lie. A fragment's keyframes count once its `moof`
+/// arrived, as in the fMP4 import, so audio in a fragment stored before the video fragment of the
+/// same time joins the group before, and the next audio fragment opens the group the video's
+/// keyframe started. Fragmented audio that pauses keeps the video keyframes from its last sample
+/// on, up to 16 past those the other audio follows, and audio that resumes at a keyframe dropped
+/// beyond those is refused with [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes) rather
+/// than grouped wrongly. A file without video opens an audio group each second.
 pub struct Import<E: CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
@@ -159,15 +162,16 @@ struct Output {
 }
 
 impl Output {
-	/// Walk the next sample listed through the edit list, queueing what it presents, and return
-	/// whether one was listed. A sample the edit list drops costs `allowance` unless its table or
-	/// fragment paid for it already, as all but a table of one non-zero size do.
+	/// Walk the next sample listed through the edit list, queueing what it presents that holds
+	/// bytes, and return whether one was listed. A sample the edit list drops costs `allowance`
+	/// unless its table or fragment paid for it already, as all but a table of one non-zero size
+	/// do.
 	fn pull(&mut self, allowance: &mut Allowance) -> Result<bool> {
 		let Some(raw) = self.declared.next(None)? else {
 			return Ok(false);
 		};
 		let queued = self.samples.len();
-		match self.presenter.present(raw, &mut self.samples)? {
+		match self.presenter.present(raw, &mut NonEmpty(&mut self.samples))? {
 			Presented::Ended => {
 				// Nothing listed later presents, so a long fragmented stream holds none of it.
 				self.declared.clear();
@@ -204,14 +208,25 @@ impl Output {
 		Ok(())
 	}
 
-	/// When the earliest non-empty sample still to publish presents, or `None` with none queued.
+	/// When the earliest sample still to publish presents, or `None` with none queued.
 	fn earliest(&self) -> Option<Timestamp> {
 		let timescale = self.declared.timescale;
 		self.samples
 			.iter()
-			.filter(|sample| sample.size > 0)
 			.filter_map(|sample| sample.timestamp(timescale).ok())
 			.reduce(|a, b| if at_or_before(a, b) { a } else { b })
+	}
+}
+
+/// Queues the samples a [`Presenter`] presents that hold bytes.
+///
+/// An empty sample carries nothing to publish, so whatever its offset says, it opens no group and
+/// anchors no clock.
+struct NonEmpty<'a>(&'a mut VecDeque<Sample>);
+
+impl Extend<Sample> for NonEmpty<'_> {
+	fn extend<I: IntoIterator<Item = Sample>>(&mut self, samples: I) {
+		self.0.extend(samples.into_iter().filter(|sample| sample.size > 0));
 	}
 }
 
@@ -341,9 +356,6 @@ impl<E: CatalogExt> Import<E> {
 					if header.len() == header_len(header) {
 						let header = std::mem::take(header);
 						file.begin(&header)?;
-						// An empty sample at the box's start needs none of its bytes, as in an
-						// `mdat` with no payload, so it publishes now.
-						self.publish()?;
 					}
 				}
 				Body::Metadata {
@@ -521,8 +533,8 @@ impl<E: CatalogExt> Import<E> {
 			}
 			// The first sample is ready, so anchor the clock now rather than when the moov arrived,
 			// on the earliest sample queued: a picture decoding after the first keyframe may present
-			// before it. An empty sample is skipped, so it neither anchors the clock nor counts.
-			if sample.size > 0 && self.timebase.offset().is_none() {
+			// before it.
+			if self.timebase.offset().is_none() {
 				for track in tracks.iter_mut() {
 					track.fill(ANCHOR_DEPTH, &mut file.allowance)?;
 				}
@@ -538,9 +550,6 @@ impl<E: CatalogExt> Import<E> {
 			track.samples.pop_front();
 			track.fill(1, &mut file.allowance)?;
 			file.published = end;
-			if sample.size == 0 {
-				continue;
-			}
 			// The held media is in file order, without overlaps.
 			let at = file.held.partition_point(|held| held.end() <= sample.offset);
 			let held = file
@@ -674,6 +683,13 @@ impl<E: CatalogExt> Import<E> {
 		match &file.body {
 			Body::Metadata { kind, .. } => return Err(Error::BoxPastEnd(kind.to_string()).into()),
 			Body::Header(header) if !header.is_empty() => {
+				// A header cut inside its 64-bit size already names its box.
+				let kind = header
+					.get(4..8)
+					.map(|kind| mp4_atom::FourCC::new(kind.try_into().expect("four bytes")));
+				if let Some(kind @ (mp4_atom::Moov::KIND | mp4_atom::Moof::KIND)) = kind {
+					return Err(Error::BoxPastEnd(kind.to_string()).into());
+				}
 				tracing::debug!(bytes = header.len(), "skipping the bytes after the last box");
 			}
 			_ => {}
@@ -1768,6 +1784,95 @@ mod tests {
 			import.decode(&data),
 			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
+	}
+
+	/// An empty video keyframe publishes nothing, so audio doesn't open a group at it either.
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_keyframe_opens_no_audio_group() {
+		use super::super::index::tests::video;
+
+		// Ten video samples with keyframes at 0 and 500 ms, the second empty, then ten audio
+		// samples, each 100 ms.
+		let mut tables = stbl(10);
+		let mut sizes = vec![SIZE; 10];
+		sizes[5] = 0;
+		tables.stsz.samples = mp4_atom::StszSamples::Different { sizes };
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		let mut file = video(moov(tables, Vec::new()));
+		let mut audio = moov(stbl(10), Vec::new()).trak.remove(0);
+		audio.tkhd.track_id = 2;
+		audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
+			entries: vec![8 + 9 * SIZE],
+		});
+		file.trak.push(audio);
+		let mut data = mdat(19);
+		file.encode(&mut data).unwrap();
+
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(tracks[0].len(), 9);
+		assert_eq!(groups(&mut tracks[0]), [0]);
+		assert_eq!(groups(&mut tracks[1]), [0]);
+	}
+
+	/// An empty sample pointing at the end of a final `free` box, as the reader accepts, doesn't
+	/// fail the finish.
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_sample_at_the_end_of_the_file_is_dropped() {
+		let mut tables = stbl(2);
+		tables.stsz.samples = mp4_atom::StszSamples::Different { sizes: vec![SIZE, 0] };
+		tables.stsc.entries[0].samples_per_chunk = 1;
+		tables.stco = Some(mp4_atom::Stco { entries: vec![0, 0] });
+		let mut data = Vec::new();
+		moov(tables.clone(), Vec::new()).encode(&mut data).unwrap();
+		let media = data.len() as u32 + 8;
+		tables.stco = Some(mp4_atom::Stco {
+			entries: vec![media, media + SIZE + 12],
+		});
+		data.clear();
+		moov(tables, Vec::new()).encode(&mut data).unwrap();
+		data.extend(mdat(1));
+		data.extend(super::super::index::tests::mp4_box(b"free", &[0; 4]));
+
+		assert_eq!(indexed(&data)[0].len(), 2);
+		assert_eq!(streamed(&data, 7).await[0].len(), 1);
+	}
+
+	/// A fragment's keyframes count once its `moof` arrived, so audio stored ahead of the video
+	/// fragment of its time joins the group before, and the next audio opens the new group.
+	#[tokio::test(start_paused = true)]
+	async fn audio_stored_ahead_of_its_video_fragment_groups_late() {
+		use super::super::index::tests::video;
+
+		let video = video(moov(stbl(0), Vec::new())).trak.remove(0);
+		let mut data = empty_moov(vec![video, opus(2)]);
+		for (tracks, time) in [(&[1, 2][..], 0), (&[2], 1000), (&[1], 1000), (&[2], 2000)] {
+			data.extend(fragment(data.len() as u64, tracks, time));
+		}
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(groups(&mut tracks[0]), [0, 1_000_000]);
+		assert_eq!(groups(&mut tracks[1]), [0, 2_000_000]);
+	}
+
+	/// Input ending inside the 64-bit size of a `moof` header fails the finish, since the header
+	/// named the box, but a suffix too short to name one is skipped.
+	#[test]
+	fn a_metadata_header_cut_short_fails_the_finish() {
+		let data = include_bytes!("test_data/faststart.mp4");
+		for (suffix, refused) in [
+			(&[0, 0, 0, 1, b'm', b'o', b'o', b'f', 0][..], true),
+			(&[0, 0, 0, 1, b'm'], false),
+		] {
+			let (mut import, _catalog, _consumer) = import();
+			import.decode(data).unwrap();
+			import.decode(suffix).unwrap();
+			let result = import.finish();
+			assert_eq!(
+				matches!(result, Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))),
+				refused,
+				"{suffix:?}"
+			);
+			assert_eq!(result.is_ok(), !refused, "{suffix:?}");
+		}
 	}
 
 	/// A sample larger than a frame holds is refused before its bytes are held.
