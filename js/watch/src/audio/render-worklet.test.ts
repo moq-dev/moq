@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Message, State } from "./render";
+import type { Message, State } from "./render.ts";
 
 // Load the real processor with only the browser registration boundary replaced. Each identity
 // gets its own port, and the globals are restored before any other test can use them.
@@ -27,7 +27,7 @@ try {
 			},
 		},
 	});
-	await import("./render-worklet");
+	await import("./render-worklet.ts");
 } finally {
 	for (const [i, name] of globals.entries()) {
 		const descriptor = previous[i];
