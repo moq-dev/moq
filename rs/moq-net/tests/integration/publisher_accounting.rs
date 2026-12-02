@@ -590,3 +590,46 @@ async fn a_time_start_between_appended_groups() {
 	})
 	.await;
 }
+
+/// A pool that holds only the newest two of these groups.
+fn two() -> cache::Pool {
+	cache::Pool::new(cache::Config::default().with_capacity(5000))
+}
+
+/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
+/// back: every path names the keys from the time to the next group held not found, and a relay
+/// starts the range there rather than at that group, which would pass over them.
+#[kio::test]
+async fn a_time_start_in_an_evicted_group() {
+	check(Case {
+		name: "time in evicted",
+		pool: two,
+		time: Some(2500),
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
+		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+	})
+	.await;
+}
+
+/// A time start before every group starts at the first group.
+#[kio::test]
+async fn a_time_start_before_every_group() {
+	check(Case {
+		name: "time before every group",
+		pool: unbounded,
+		time: Some(5),
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["group 10", "group 11"],
+		ordered: &["group 10", "group 11", "end"],
+	})
+	.await;
+}

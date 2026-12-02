@@ -729,6 +729,11 @@ pub(crate) enum SourceStart {
 		/// one may still be produced.
 		first: Option<u64>,
 	},
+	/// At `floor` exactly, wherever delivery starts: keys from there to the first group held
+	/// were neither skipped nor held, so the source names them, as a direct read from there
+	/// reports them. Only on a track whose feed declared no start, which would owe nothing
+	/// below it.
+	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
 }
@@ -1842,7 +1847,12 @@ impl TrackState {
 					.map(|(key, _)| *key)
 			}
 		};
-		SourceStart::At { floor, first }
+		match first {
+			Some(first) if first > floor && self.start == FeedStart::Unknown && !self.never_produced(floor..first) => {
+				SourceStart::Named(floor)
+			}
+			first => SourceStart::At { floor, first },
+		}
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
