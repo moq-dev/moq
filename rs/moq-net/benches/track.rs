@@ -1499,16 +1499,16 @@ fn bench_sparse_poll(c: &mut Criterion) {
 		("timed", timed()),
 	] {
 		for gaps in [16u64, 256, 4096] {
+			let mut fixture = None;
 			group.bench_function(BenchmarkId::new(name, gaps), |b| {
-				b.iter_custom(|iterations| {
+				let waiter = kio::Waiter::noop();
+				let sparse = fixture.get_or_insert_with(|| {
 					let mut sparse = Sparse::new(info.clone(), gaps);
-					let waiter = kio::Waiter::noop();
-					let start = WallInstant::now();
-					for _ in 0..iterations {
-						assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending());
-					}
-					start.elapsed()
+					// Only repeats of the parked read belong in the timed loop.
+					assert!(sparse.sub.poll_recv_group(&waiter).is_pending());
+					sparse
 				});
+				b.iter(|| assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending()));
 			});
 		}
 	}
