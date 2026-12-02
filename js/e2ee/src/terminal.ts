@@ -1,5 +1,5 @@
 import type * as Net from "@moq/net";
-import { Failure } from "./failure.ts";
+import type { Failure } from "./failure.ts";
 
 /**
  * Grouped-failure signal shared by one subscriber and the groups it handed out.
@@ -16,19 +16,18 @@ export class Terminal {
 		this.#subscriber = subscriber;
 	}
 
-	/** Throw once grouped authentication has ended this subscriber. */
+	/** Throw once a grouped frame has failed to open. */
 	check(): void {
 		if (this.failed) throw this.failed;
 	}
 
-	/** End the subscriber: wake every parked read and release publisher demand. */
-	fail(): Failure {
+	/** End the subscriber with `failure`, keeping the first: wake every parked read and release publisher demand. */
+	fail(failure: Failure): Failure {
 		if (this.failed) return this.failed;
-		const failed = new Failure("authentication");
-		this.failed = failed;
-		this.#subscriber?.close(failed);
+		this.failed = failure;
+		this.#subscriber?.close(failure);
 		this.#subscriber = undefined;
-		return failed;
+		return failure;
 	}
 
 	/** Drop the subscription without failing; held groups end cleanly after what they hold. */

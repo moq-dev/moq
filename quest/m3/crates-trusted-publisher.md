@@ -84,8 +84,8 @@ a later change took it out of the
 workspace instead. Reversed 2026-11-16 (maintainer, /quest-plan of the
 pre-cut audit): moq-e2ee is a crate again, unpublished at the cut
 ([the crate move](https://github.com/moq-dev/moq/pull/8947)), and gets its trusted publisher
-when [the finished format](/quest/m3/e2ee-format.md) publishes it, which
-that quest's `Waiting` item tracks.
+once its finished format lands ([#10184](https://github.com/moq-dev/moq/pull/10184)),
+which [moq-e2ee reaches crates.io](/quest/m3/e2ee-format.md) tracks.
 
 ## Required
 

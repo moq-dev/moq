@@ -9,8 +9,13 @@ hang is the media format on top of [moq-lite](/concept/moq-lite): a catalog
 track that describes the media tracks, and a container that gives each frame a
 timestamp. It is modeled on [WebCodecs](https://www.w3.org/TR/webcodecs/) so a
 browser can decode it directly. The spec is
-[draft-lcurley-moq-hang](/draft/moq-hang). Broadcast names end in
-`.hang` so a player knows which catalog to expect.
+[draft-lcurley-moq-hang](/draft/moq-hang). Plaintext broadcast names end in
+`.hang` so a player knows which catalog to expect. End-to-end encrypted
+broadcasts live at `<opaque>`, derived from the credential and a semantic name
+such as `foo.hang`, and the [identity](/concept/moq-lite#publisher-identities)
+on their route identifies each publisher. The path exposes no format or
+protection marker; the payloads follow [moq-e2ee](/draft/moq-e2ee). See
+[Encryption](#encryption).
 
 ## Catalog
 
@@ -236,6 +241,25 @@ parameter sets live: `avc1`/`hvc1` keep them in the `description`, while
 handle every combination. CMAF samples are always length-prefixed, so a CMAF
 track always carries the configuration record, even when the parameter sets
 ride in the samples.
+
+## Encryption
+
+[moq-e2ee](/draft/moq-e2ee) encrypts groups, datagrams, and track names so a
+relay forwards ciphertext and never sees a content key. The application
+distributes the credential on its own channel. Each publisher binds that
+credential to the semantic broadcast name and the
+[identity](/concept/moq-lite#publisher-identities) it announces on its route,
+which derive the track names and keys; every group, and every run of datagrams,
+has a key of its own. A publisher takes a fresh random identity per run, or its
+own stable one only if its group starts and datagram timestamps never go back
+under it: a replica or a restored snapshot sharing an identity repeats AES-GCM
+nonces. A subscriber binds the identity of the route it resolves; a session
+older than moq-lite-07, or on MoQ Transport, carries none, so the application
+delivers the publisher's identity alongside the credential. The broadcast path
+is an opaque name derived from the credential and a semantic name such as
+`foo.hang`; it carries no format marker. `moq-e2ee` is
+the Rust implementation and `@moq/e2ee` the JavaScript one. Relays need no
+configuration to carry it.
 
 ## Your own format
 
