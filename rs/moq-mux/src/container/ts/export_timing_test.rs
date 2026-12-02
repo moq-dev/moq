@@ -1060,7 +1060,7 @@ async fn a_cut_judges_held_video_when_the_loss_is_observed() {
 			live.run(8 * GOP + tail, &mut [&mut leg], |_| false);
 			live.fall_silent(silence, &mut [&mut leg]);
 			let observed = kio::clock::now();
-			live.group.take().unwrap().abort(moq_net::Error::Unroutable).unwrap();
+			live.group.take().unwrap().abort();
 			leg.poll_now();
 			live.run(live.tick + 8 * GOP, &mut [&mut leg], |_| false);
 			assert_eq!(

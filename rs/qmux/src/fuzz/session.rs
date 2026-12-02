@@ -268,9 +268,8 @@ async fn serve(mode: Mode, io: DuplexStream, book: Rc<Book>) {
 	let config = config(mode.version);
 	let accepted = match mode.websocket {
 		true => {
-			// With the Pings the relay's WebSocket listener sets (moq-tokio's `websocket`).
+			// As the relay's WebSocket listener does (moq-tokio's `websocket`); draft-00 pings.
 			ws::Upgraded::new(io, mode.version.alpn())
-				.with_ping(ws::Ping::default())
 				.with_session_config(config)
 				.accept()
 				.await

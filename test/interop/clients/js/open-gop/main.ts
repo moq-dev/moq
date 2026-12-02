@@ -95,6 +95,8 @@ window.runRecovery = async (packets) => {
 		// them without saying they were never produced.
 		let group: Moq.Group.Producer | undefined;
 		let recorded: number | undefined;
+		// Held only to drop the recorded gaps, which no fill can bring back.
+		const requests = track.requests();
 		// A group's transport times never decrease, so a leading picture rides at the newest so far
 		// while its payload keeps its own presentation time, as `Container.Legacy.Producer` does.
 		let newest = 0;
@@ -113,12 +115,13 @@ window.runRecovery = async (packets) => {
 			group?.finish();
 			const start = BigInt(packet.timestamp);
 			if (recorded === undefined || packet.group !== recorded + 1)
-				track.dropTo(start, new Moq.Errors.NotFound("recorded gap"));
+				requests.dropGroups((track.largest()?.group ?? -1n) + 1n, start);
 			group = track.appendGroup(frame);
 			if (group.start !== start) throw new Error(`group ${packet.group} starts at ${group.start}, not ${start}`);
 			recorded = packet.group;
 		}
 		group?.finish();
+		requests.close();
 		track.finish();
 		track.close();
 		await inputDone;

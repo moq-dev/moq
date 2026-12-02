@@ -121,7 +121,6 @@ impl Client {
 
 		quic.validate()?;
 		config.backoff.validate()?;
-		config.websocket.validate()?;
 		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
 			return Err(Error::ZeroBound("connect.timeout"));
 		}

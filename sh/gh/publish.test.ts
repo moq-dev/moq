@@ -58,10 +58,10 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	expect(ffi.jobs.publish.environment).toBe("publish");
 	expect(ffi.jobs.publish.if).toBe("needs.source.outputs.publish == 'true'");
 	const kt = await read("release-kt-lib");
-	expect(kt.on.workflow_run).toBeUndefined();
-	// A call inherits its caller's event and ref; its dry-run input, not the
-	// event, keeps it from publishing.
-	expect(kt.jobs.publish.if).toBe("${{ !inputs.dry-run }}");
+	// Only `release`'s push or dispatch runs it: no caller can lend it another
+	// event, and its staging job publishes only from `release`.
+	expect(Object.keys(kt.on).sort()).toEqual(["push", "workflow_dispatch"]);
+	expect(kt.jobs.package.if).toStartWith("github.ref == 'refs/heads/release' &&");
 	// Every maven.moq.dev writer shares one queue, so none drops another's version.
 	for (const job of [ffi.jobs.publish, kt.jobs.publish]) {
 		expect((job as { concurrency?: { group?: string } }).concurrency?.group).toBe("maven-moq-dev");

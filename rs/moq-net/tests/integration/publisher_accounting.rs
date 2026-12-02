@@ -45,8 +45,6 @@ enum Step {
 	/// Create a group through the publisher's held `Requests` handle, below the head or not.
 	Create(u64),
 	Append(u64),
-	/// Drop at the head every key below this one the publisher never produced, as not found.
-	DropTo(u64),
 	/// Drop these keys as not found through the publisher's held `Requests` handle.
 	DropGroups(u64, u64),
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
@@ -66,6 +64,8 @@ struct Case {
 	pool: fn() -> cache::Pool,
 	/// The time both readers start from, or the oldest key.
 	time: Option<u64>,
+	/// The time both readers stop at, including its group, or none.
+	until: Option<u64>,
 	before: &'static [Step],
 	after: &'static [Step],
 	/// Everything the ordered reader reads before `after` runs.
@@ -98,12 +98,7 @@ impl Publisher {
 					let group = self.writer().create_group(Frame::new(at(key), vec![0u8; 64]));
 					group.unwrap().finish().unwrap();
 				}
-				Step::DropTo(end) => self
-					.producer
-					.as_ref()
-					.unwrap()
-					.drop_to(end, moq_net::StreamError::NotFound),
-				Step::DropGroups(start, end) => self.writer().drop_groups(start..end, moq_net::StreamError::NotFound),
+				Step::DropGroups(start, end) => self.writer().drop_groups(start..end),
 				Step::Append(key) => {
 					let producer = self.producer.as_ref().unwrap();
 					producer
@@ -171,11 +166,12 @@ async fn remote(reader: &origin::Producer) -> moq_net::broadcast::Consumer {
 	remote.unwrap().expect("the broadcast resolves")
 }
 
-fn oldest(time: Option<u64>) -> Subscription {
-	let range = match time {
+fn oldest(time: Option<u64>, until: Option<u64>) -> Subscription {
+	let mut range = match time {
 		Some(time) => track::Range::from(track::Start::Time(time)),
 		None => keys(0..),
 	};
+	range.end = until;
 	Subscription::default()
 		.with_ranges([range])
 		.with_max(Duration::from_secs(3600))
@@ -230,7 +226,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let ordered = broadcast
 		.track("text")
 		.unwrap()
-		.subscribe(oldest(case.time))
+		.subscribe(oldest(case.time, case.until))
 		.await
 		.unwrap()
 		.ordered();
@@ -256,7 +252,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let mut arrival = broadcast
 		.track("text")
 		.unwrap()
-		.subscribe(oldest(case.time))
+		.subscribe(oldest(case.time, case.until))
 		.await
 		.unwrap();
 	let arrival_task = {
@@ -340,6 +336,7 @@ async fn a_created_first_group() {
 		name: "created first",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(1000), Step::Release, Step::Finish],
 		after: &[],
 		early: &["group 1000", "end"],
@@ -356,6 +353,7 @@ async fn an_append_after_a_created_group_skips_from_zero() {
 		name: "created then appended",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(5), Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 5", "group 7"],
@@ -372,6 +370,7 @@ async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 		name: "out of order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Release, Step::Finish],
 		early: &[],
@@ -388,6 +387,7 @@ async fn a_handle_dropped_after_the_finish_skips_its_keys() {
 		name: "released after finish",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
@@ -405,7 +405,13 @@ async fn a_drop_before_the_first_append() {
 		name: "drop before first append",
 		pool: unbounded,
 		time: None,
-		before: &[Step::DropTo(10), Step::Append(12), Step::Append(13)],
+		until: None,
+		before: &[
+			Step::DropGroups(0, 10),
+			Step::Release,
+			Step::Append(12),
+			Step::Append(13),
+		],
 		after: &[Step::Finish],
 		early: &["gap 0..10 not found", "group 12", "group 13"],
 		ordered: &["gap 0..10 not found", "group 12", "group 13", "end"],
@@ -420,7 +426,8 @@ async fn a_drop_between_appends() {
 		name: "drop between appends",
 		pool: unbounded,
 		time: None,
-		before: &[Step::Append(1), Step::DropTo(5), Step::Append(7)],
+		until: None,
+		before: &[Step::Append(1), Step::DropGroups(2, 5), Step::Release, Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 1", "gap 2..5 not found", "group 7"],
 		ordered: &["group 1", "gap 2..5 not found", "group 7", "end"],
@@ -435,6 +442,7 @@ async fn an_append_keeps_a_drop_below_it() {
 		name: "append keeps a drop",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::DropGroups(2, 4), Step::Append(6)],
 		after: &[Step::Release, Step::Finish],
 		early: &["gap 2..4 not found", "group 6"],
@@ -450,6 +458,7 @@ async fn a_dropping_handler_reports_not_found() {
 		name: "dropping handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Drop, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -466,6 +475,7 @@ async fn a_refusing_handler_reports_not_found() {
 		name: "refusing handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Refuse, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -481,6 +491,7 @@ async fn an_unanswering_handler_reports_not_found() {
 		name: "unanswering handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Ignore, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -496,6 +507,7 @@ async fn a_range_before_every_group() {
 		name: "before every group",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Append(10), Step::Append(11), Step::Finish],
 		after: &[],
 		early: &["group 10", "group 11", "end"],
@@ -517,6 +529,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 		name: "evicted",
 		pool: small,
 		time: None,
+		until: None,
 		before: &[
 			Step::Append(0),
 			Step::Append(1),
@@ -539,6 +552,7 @@ async fn in_order_creates_on_an_open_track() {
 		name: "in order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
 		after: &[Step::Release, Step::Finish],
 		early: &["group 0"],
@@ -554,6 +568,7 @@ async fn in_order_appends_on_an_open_track() {
 		name: "appended in order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Append(0), Step::Append(1000), Step::Append(2000)],
 		after: &[Step::Finish],
 		early: &["group 0", "group 1000", "group 2000"],
@@ -570,6 +585,7 @@ async fn a_time_start_between_created_groups() {
 		name: "time between created",
 		pool: unbounded,
 		time: Some(1000),
+		until: None,
 		before: &[Step::Create(0), Step::Create(2000)],
 		after: &[Step::Release, Step::Finish],
 		early: &[],
@@ -585,10 +601,73 @@ async fn a_time_start_between_appended_groups() {
 		name: "time between appended",
 		pool: unbounded,
 		time: Some(1000),
+		until: None,
 		before: &[Step::Append(0), Step::Append(2000)],
 		after: &[Step::Finish],
 		early: &["group 0", "group 2000"],
 		ordered: &["group 0", "group 2000", "end"],
+	})
+	.await;
+}
+
+/// A pool that holds only the newest two of these groups.
+fn two() -> cache::Pool {
+	cache::Pool::new(cache::Config::default().with_capacity(5000))
+}
+
+/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
+/// back: every path names the keys from the time to the next group held not found, and a relay
+/// starts the range there rather than at that group, which would pass over them.
+#[kio::test]
+async fn a_time_start_in_an_evicted_group() {
+	check(Case {
+		name: "time in evicted",
+		pool: two,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
+		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+	})
+	.await;
+}
+
+/// A time start before every group starts at the first group.
+#[kio::test]
+async fn a_time_start_before_every_group() {
+	check(Case {
+		name: "time before every group",
+		pool: unbounded,
+		time: Some(5),
+		until: None,
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["group 10", "group 11"],
+		ordered: &["group 10", "group 11", "end"],
+	})
+	.await;
+}
+
+/// A time range ending before the first group the publisher holds: empty on every path, never
+/// started below its time.
+#[kio::test]
+async fn a_bounded_time_range_before_every_group() {
+	check(Case {
+		name: "bounded time before every group",
+		pool: unbounded,
+		time: Some(5),
+		until: Some(8),
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["end"],
+		ordered: &["end"],
 	})
 	.await;
 }

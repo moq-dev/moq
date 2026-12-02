@@ -64,7 +64,7 @@ pub(crate) enum Item {
 /// [`Delay::max`] behind the newest content, and reports what it gives up as a gap. With the
 /// default max delay of zero it gives up at once: any group that has a newer alternative is
 /// dropped. [`Delay::min`] only sets where the reader starts. A run the publisher declared
-/// skipped ([`skip_to`](moq_net::track::Producer::skip_to), which appending does, or
+/// skipped (by appending past it, [`group::Producer::skip`](moq_net::group::Producer::skip), or
 /// [`skip_groups`](moq_net::track::Requests::skip_groups)) holds no group, and the consumer steps
 /// over it at once, as it does over keys the subscription's ranges leave out.
 ///
@@ -2117,7 +2117,7 @@ mod tests {
 		let key = crate::start::key(track, timestamp).unwrap();
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		if from < key {
-			requests.drop_groups(from..key, moq_net::StreamError::DeliveryTimeout);
+			requests.drop_groups(from..key);
 		}
 	}
 
@@ -2310,8 +2310,7 @@ mod tests {
 		write_marker(&mut next, ts(20_000));
 		// Group 0 is still open, so the read blocks and looks ahead into group 1.
 		assert!(consumer.poll_read(&kio::Waiter::noop()).is_pending());
-		next.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		next.abort();
 		assert!(consumer.poll_read(&kio::Waiter::noop()).is_pending());
 		head.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -3287,7 +3286,7 @@ mod tests {
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		let requests = track.requests();
 		write_group(&mut track, &[ts(0), ts(10_000)]);
-		track.skip_to(1_000_000);
+		// The append skips every key below it.
 		write_group(&mut track, &[ts(1_000_000), ts(1_010_000)]);
 		write_after_loss(&track, &requests, &[ts(2_000_000), ts(2_010_000)]);
 		let _track = track.finish().unwrap();
@@ -4832,7 +4831,7 @@ mod tests {
 		write_group(&mut track, &[ts(150_000)]);
 
 		// Group 0 ages out of the cache (the relay aborts it on eviction).
-		group0.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		group0.abort();
 
 		// Must skip the evicted group + the gap and reach the live group, without
 		// hanging on a track that never finishes.
@@ -5842,9 +5841,7 @@ mod tests {
 				.await
 				.is_err()
 		);
-		later
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		later.abort();
 
 		write_failing(&mut current, Some(10_000));
 		let frame = consumer.read_frame().await.unwrap().unwrap();
@@ -5876,9 +5873,7 @@ mod tests {
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
-		group
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		group.abort();
 		let _track = track.finish().unwrap();
 		let read = kio::clock::timeout(Duration::from_millis(50), consumer.read()).await;
 		assert!(matches!(read, Ok(Err(crate::Error::UnknownFormat(_)))), "{read:?}");
@@ -5902,7 +5897,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		moq_net::fuzz::evict(group);
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -6599,8 +6594,7 @@ mod tests {
 
 		// Group 0 aborts before its first frame lands.
 		let (head, _) = in_flight(&track, ts(0));
-		head.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		head.abort();
 
 		write_group(&mut track, &[ts(30_000)]);
 		let _track = track.finish().unwrap();
@@ -6649,7 +6643,7 @@ mod tests {
 		assert_eq!(first.timestamp, ts(0));
 
 		// Expiry aborts the finished group while the reader is still inside it.
-		group0.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		moq_net::fuzz::evict(group0);
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");
@@ -6684,7 +6678,7 @@ mod tests {
 		Wire::legacy(crate::container::Kind::Data)
 			.write(&mut group0.writer(), &[first])
 			.unwrap();
-		group0.abort(moq_net::Error::GroupTooLarge).unwrap();
+		group0.abort();
 
 		write_group(&mut track, &[ts(30_000)]);
 		let _track = track.finish().unwrap();
@@ -7205,7 +7199,7 @@ mod tests {
 		// Group 1's start stays open for it, and nothing else comes between them: the fill handler
 		// group 1 holds keeps its start owed until it is written.
 		let requests = track.requests();
-		track.skip_to(10_000);
+		requests.skip_groups(1..10_000);
 		requests.skip_groups(10_001..20_000);
 		let between = Lazy::creating(track, &requests);
 		let mut later = Lazy::creating(track, &requests);
@@ -7303,7 +7297,7 @@ mod tests {
 		let mut marker = Lazy::creating(&track, &requests);
 		marker.write_frame(ts(20_000), Bytes::new()).unwrap();
 		marker.finish().unwrap();
-		requests.drop_groups(10_001..20_000, moq_net::StreamError::DeliveryTimeout);
+		requests.drop_groups(10_001..20_000);
 
 		// The reader gets to the track only after the hole before the marker has expired.
 		tokio::time::advance(2 * max_delay).await;
@@ -7337,8 +7331,8 @@ mod tests {
 		marker(&mut track, 5);
 		tokio::time::advance(Duration::from_millis(900)).await;
 		marker(&mut track, 3);
-		requests.drop_groups(1..30_000, moq_net::StreamError::DeliveryTimeout);
-		requests.drop_groups(30_001..50_000, moq_net::StreamError::DeliveryTimeout);
+		requests.drop_groups(1..30_000);
+		requests.drop_groups(30_001..50_000);
 		tokio::time::advance(Duration::from_millis(100)).await;
 
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_millis(500));
@@ -7403,9 +7397,7 @@ mod tests {
 				)
 				.unwrap();
 			assert!(consumer.poll_received(&kio::Waiter::noop()).is_pending());
-			group
-				.abort(moq_net::Error::Stream(moq_net::StreamError::Evicted))
-				.unwrap();
+			group.abort();
 		}
 		let _ = consumer.poll_received(&kio::Waiter::noop());
 		assert!(

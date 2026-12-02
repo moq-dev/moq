@@ -1,6 +1,6 @@
-import { ringCapacity } from "./latency";
-import type { Terms } from "./render";
-import { type Decision, decide, HOLD, Stretch } from "./stretch";
+import { ringCapacity } from "./latency.ts";
+import type { Terms } from "./render.ts";
+import { type Decision, decide, HOLD, Stretch } from "./stretch.ts";
 
 // An AudioWorklet render quantum, the read size until the first read says otherwise.
 const QUANTUM = 128;

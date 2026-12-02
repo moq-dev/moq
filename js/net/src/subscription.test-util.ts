@@ -55,7 +55,7 @@ export function withMax(subscription: LegacySubscription): Subscription {
 			const joined = within();
 			if (joined !== undefined) mapped.start = joined;
 		} else if (typeof start === "bigint") mapped.start = start;
-		else mapped.start = { live: { min: start.live instanceof Duration ? start.live : start.live.min, max } };
+		else mapped.start = { live: { min: Duration.is(start.live) ? start.live : start.live.min, max } };
 		if (range.end !== undefined) mapped.end = range.end;
 		if (range.priority !== undefined) mapped.priority = range.priority;
 		if (range.order !== undefined) mapped.order = range.order;

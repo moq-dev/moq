@@ -492,7 +492,7 @@ impl Fill {
 	fn abort(&mut self, err: Error) {
 		match std::mem::replace(self, Fill::Done) {
 			Fill::Ready { producer, .. } => {
-				let _ = producer.abort(err);
+				let _ = producer.handle().abort(err);
 			}
 			Fill::Ended => *self = Fill::Ended,
 			Fill::Failed { key } => *self = Fill::Failed { key },
@@ -1204,11 +1204,11 @@ pub(super) struct Subscriber {
 	state: Lock<State>,
 	tasks: Tasks,
 	version: Version,
-	// Set once the peer sends a GOAWAY; this session's routes then rank below every
-	// available route (draining), so a replacement session outranks it. Requests keep opening,
-	// deliberately past draft-22 section 9.2's SHOULD NOT: refusing them would
-	// fail requests that land before the replacement is up.
-	going_away: crate::goaway::GoingAway,
+	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
+	// rank below every available route (draining), so a replacement session outranks it.
+	// Requests keep opening, deliberately past draft-22 section 9.2's SHOULD NOT: refusing
+	// them would fail requests that land before the replacement is up.
+	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
 	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
@@ -1306,6 +1306,7 @@ impl Subscriber {
 		tasks: Tasks,
 		going_away: crate::goaway::GoingAway,
 	) -> Self {
+		let draining = crate::goaway::Draining::new(going_away, session.liveness());
 		Self {
 			runtime,
 			session,
@@ -1319,7 +1320,7 @@ impl Subscriber {
 			state: Default::default(),
 			tasks,
 			version,
-			going_away,
+			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
 			listings: Default::default(),
@@ -2984,8 +2985,10 @@ impl Subscriber {
 			return Ok(None);
 		}
 		let mut route = entry.route.clone();
-		route.draining |= self.going_away.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route)?);
+		route.draining = self.draining.is_set();
+		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		// Stored as forwarded, so `drain_route` compares against what readers see.
+		entry.route = route;
 		entry.generation += 1;
 		tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace authorized again");
 		Ok(Some(entry.generation))
@@ -3024,9 +3027,9 @@ impl Subscriber {
 	) -> Result<(), Error> {
 		let Advertised { mut route } = advert;
 
-		// A namespace published after the peer's GOAWAY starts out draining, so
-		// a late arrival on a dying connection can't take over as primary.
-		route.draining = self.going_away.is_set();
+		// A namespace published after the peer's GOAWAY, or while it is stale, starts out
+		// draining, so a late arrival on a dying connection can't take over as primary.
+		route.draining = self.draining.is_set();
 
 		match state.broadcasts.entry(path.clone()) {
 			Entry::Occupied(entry) => {
@@ -3165,21 +3168,23 @@ impl Subscriber {
 		tasks.poll(waiter)
 	}
 
-	/// Rank one attached route last (the peer sent a GOAWAY): every other candidate
-	/// outranks it while it stays selectable as the last path, at its real cost.
-	/// Idempotent, since the signal stays set.
-	fn drain_route(&self, path: &Path) {
+	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it was
+	/// heard again): every other candidate outranks a draining one while it stays
+	/// selectable as the last path, at its real cost.
+	fn drain_route(&self, path: &Path, draining: bool) {
 		let mut state = self.state.lock();
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return;
 		};
-		if entry.route.draining {
+		// Every standing advert too, even when the current route already matches: a newer
+		// advert may have attached after the change, and withdrawing it restores an older one.
+		for (_, route) in &mut entry.adverts {
+			route.draining = draining;
+		}
+		if entry.route.draining == draining {
 			return;
 		}
-		entry.route.draining = true;
-		for (_, route) in &mut entry.adverts {
-			route.draining = true;
-		}
+		entry.route.draining = draining;
 		if let Some(dynamic) = &entry.dynamic {
 			let _ = dynamic.update(entry.route.clone());
 		}
@@ -3272,6 +3277,9 @@ struct RunRoute {
 	/// Retracted or torn down: no request will ever arrive again, but the broadcasts
 	/// already served keep their tracks in flight.
 	draining: bool,
+	/// Whether the route last ranked as draining, or `None` before the first pass, which
+	/// sets it from the signal: it may have moved since the route attached.
+	demoted: Option<bool>,
 }
 
 impl RunRoute {
@@ -3283,6 +3291,7 @@ impl RunRoute {
 			broadcasts: TaskSet::owned(),
 			epoch: 0,
 			draining: false,
+			demoted: None,
 		}
 	}
 
@@ -3294,13 +3303,17 @@ impl RunRoute {
 		if this.session.poll_closed(waiter).is_ready() {
 			return Poll::Ready(None);
 		}
-		// A draining peer usually stops publishing namespaces, so react
-		// to the GOAWAY itself; waiting for another message would leave
-		// the route primary until the session finally closed.
-		// Idempotent, since the signal stays set.
-		if this.going_away.poll(waiter).is_ready() {
-			this.drain_route(path);
+		// A draining peer usually stops publishing namespaces, and a stale one says
+		// nothing at all, so react to the signal itself; waiting for another message would
+		// leave the route primary until the session finally closed.
+		let mut last = self.demoted.unwrap_or_else(|| !this.draining.is_set());
+		while let Poll::Ready(draining) = this.draining.poll_changed(waiter, last) {
+			last = draining;
 		}
+		// Every pass, not only on an observed change: a namespace attached since the last one
+		// sampled the signal itself, possibly mid-flip.
+		this.drain_route(path, last);
+		self.demoted = Some(last);
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
 		// own gates, with `Unauthorized`.
@@ -6608,7 +6621,7 @@ impl OpenGroup {
 						if start != 0 && !header.flags.first_object && (self.headless || fill.read().headless(key)) {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Unsupported));
 						}
 						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
@@ -6661,7 +6674,7 @@ impl OpenGroup {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
 						(Some(start), None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							Err(Error::Unsupported)
 						}
 						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
@@ -8329,7 +8342,7 @@ impl FetchPayloadRecv {
 		if let Err(err) = read {
 			// The peer's reset unless the transport evicted the stream here.
 			match stream.evicted() {
-				true => drop(frame.abort(err.clone())),
+				true => frame.abort_with(err.clone()),
 				false => frame.abort_received(err.clone()),
 			}
 			return Poll::Ready(Err(err));
@@ -8750,7 +8763,7 @@ impl GroupIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => drop(frame.abort(err.clone())),
+								true => frame.abort_with(err.clone()),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -11321,6 +11334,97 @@ mod tests {
 		subscriber.stop_announce(a.clone(), first, false, true).unwrap();
 		subscriber.stop_announce(a, repeat, false, true).unwrap();
 		subscriber.start_announce(b, last, Admit::Session(None)).unwrap();
+	}
+
+	/// A namespace re-advertised while its peer was draining, then heard again, falls back
+	/// to the older advert undrained once the newer one is withdrawn.
+	#[kio::test]
+	async fn a_restored_advert_drops_a_cleared_drain() {
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		subscriber.drain_route(&a, true);
+		// The newer advert attaches once the peer is heard again, ahead of the run's pass.
+		let newer = subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		subscriber.drain_route(&a, false);
+		subscriber.stop_announce(a.clone(), newer, false, false).unwrap();
+
+		let state = subscriber.state.lock();
+		assert!(
+			!state.broadcasts[&a].route.draining,
+			"the older advert kept a cleared drain"
+		);
+	}
+
+	/// A namespace advertised while the peer was stale, which is heard again before the
+	/// route's run next looks, is undrained by that pass though the run saw no change.
+	#[kio::test]
+	async fn an_advert_attached_mid_flip_follows_the_signal() {
+		use crate::transport::Liveness;
+
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let liveness = kio::Producer::new(Liveness::Live);
+		subscriber.draining = crate::goaway::Draining::new(Default::default(), Some(liveness.consume()));
+		let set = |now: Liveness| *liveness.write().ok().expect("a consumer") = now;
+
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		let generation = subscriber.state.lock().broadcasts[&a].generation;
+		let mut run = RunRoute::new(subscriber.clone(), a.clone(), generation);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		set(Liveness::Stale);
+		subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		assert!(subscriber.state.lock().broadcasts[&a].route.draining);
+		set(Liveness::Live);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		assert!(
+			!subscriber.state.lock().broadcasts[&a].route.draining,
+			"the advert kept the drain it sampled"
+		);
 	}
 
 	/// moq-transport carries no hop ids, so a peer's broadcasts are marked
@@ -17344,18 +17448,9 @@ mod stitch_tests {
 
 		let mut stream = read_draft18(&h.session).await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		assert_eq!(group.start, KEY);
-		// The group fails, but the track stays open for the groups after it.
-		assert!(matches!(
-			group.read_frame().now_or_never().unwrap(),
-			Err(Error::TimestampMismatch)
-		));
+		// The group is aborted like an evicted copy, never handed out, and the track stays
+		// open for the groups after it.
+		assert!(consumer.recv_group().now_or_never().is_none());
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17433,14 +17528,7 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		let read = group.read_frame().now_or_never();
-		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
+		assert!(consumer.recv_group().now_or_never().is_none(), "{res:?}");
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17958,7 +18046,7 @@ mod stitch_tests {
 				.poll(now.saturating_add(crate::ledger::GRACE), &waiter);
 			assert_eq!(
 				reader.poll_drop(&waiter),
-				Poll::Ready((0..3, crate::track::Hole::drop(crate::StreamError::NotFound))),
+				Poll::Ready((0..3, crate::track::Hole::Drop)),
 				"{version}"
 			);
 			assert!(reader.poll_drop(&waiter).is_pending(), "each drop is reported once");

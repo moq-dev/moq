@@ -562,7 +562,7 @@ export class Sync {
 		const mode = effect.get(this.in.delay);
 
 		let delay = Duration.ZERO;
-		if (mode instanceof Duration) {
+		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			for (const { props } of effect.get(this.#clock.parts)) {
