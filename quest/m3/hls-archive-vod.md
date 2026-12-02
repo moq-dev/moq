@@ -44,20 +44,17 @@ Scope:
 2. **Container-agnostic metadata serving in `moq-archive` (`rs/moq-archive`):**
    - Keep `moq-archive` container-agnostic (depending only on `moq-net`, never
      `moq-mux` or `hang`).
-   - Keep version 2 frame tables readable: this quest ships in a patch after
-     the `0.22.0` cut, and a reader accepts exactly `VERSION`
-     (`rs/moq-archive/src/lib.rs`), so changing what existing bytes mean would
-     refuse every 0.22 recording. Persist each group's explicit `GROUP_END`
-     extent and the declared skip ranges (`SUBSCRIBE_SKIP`) in an
-     additive member or companion record a reader can skip, beside the group
-     starts, frame timestamps, and frame lengths it already writes.
-   - Because archive objects are write-once (`rs/moq-archive/src/producer/track.rs`),
-     when a `GROUP_END` extent or declared skip arrives after the flush timer
-     has already written a group's last media frame (such as before a pause
-     with no subsequent frames), write a small write-once metadata-only archive
-     record carrying that extent/skip so replay always finds the pause
-     boundary even if no more frames arrive. Replay re-declares skips with
-     `Producer::skip_groups`.
+   - Keep version 2 archives readable: [archive-v2-group-end](/quest/m2/archive-v2-group-end.md)
+     persists `GROUP_END` (including post-flush end-only records) in v2 before
+     `0.22.0` publishes, and future fields evolve by bumping the per-object
+     version while keeping readers backward-compatible across `2..=CURRENT`
+     (rolled out expand-before-contract, decided 2026-12-01). Persist declared
+     skip ranges (`SUBSCRIBE_SKIP`) in a new per-object version (v3) with
+     `2..=CURRENT` decoding rather than adding TLV/extension machinery to v2,
+     and write a small write-once metadata-only archive record when a declared
+     skip arrives after the flush timer has already written a group's last media
+     frame so replay always finds the boundary even if no more frames arrive.
+     Replay re-declares skips with `Producer::skip_groups`.
    - Answer metadata-only subscriptions via ranged reads of those frame-table
      headers and metadata-only records, emitting the persisted frame headers,
      `GROUP_END` extents, and declared skips without downloading media payload
