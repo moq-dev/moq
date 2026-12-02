@@ -309,11 +309,7 @@ fn capture(
 		match signalled.0.wrapping_sub(WAIT_OBJECT_0.0) {
 			0 => return Ok(()),
 			1 => stream.drain(channels, &clock, tx)?,
-			2 => {
-				// Forward what the application played before it exited.
-				stream.drain(channels, &clock, tx)?;
-				return Err(Error::Capture("the captured application exited".into()));
-			}
+			2 => return Err(Error::Capture("the captured application exited".into())),
 			_ => {
 				return Err(Error::Capture(format!(
 					"waiting for loopback audio: {}",
@@ -540,6 +536,8 @@ fn sessions() -> Result<Vec<App>, Error> {
 			.map_err(list)?;
 		let own = GetCurrentProcessId();
 		let mut pids: Vec<u32> = Vec::new();
+		let mut failed = None;
+		let mut answered = false;
 
 		for index in 0..devices.GetCount().map_err(list)? {
 			let device = devices.Item(index).map_err(list)?;
@@ -551,9 +549,11 @@ fn sessions() -> Result<Vec<App>, Error> {
 				Ok(sessions) => sessions,
 				Err(err) => {
 					tracing::debug!(error = %err, "skipping an audio endpoint's sessions");
+					failed.get_or_insert(err);
 					continue;
 				}
 			};
+			answered = true;
 			for index in 0..sessions.GetCount().map_err(list)? {
 				let session: IAudioSessionControl2 = sessions.GetSession(index).map_err(list)?.cast().map_err(list)?;
 				// System sounds play from the audio service, not an application.
@@ -571,6 +571,10 @@ fn sessions() -> Result<Vec<App>, Error> {
 					pids.push(pid);
 				}
 			}
+		}
+		// With no endpoint answering, an empty list would claim nothing plays.
+		if let (false, Some(err)) = (answered, failed) {
+			return Err(list(err));
 		}
 
 		// Listed only when opening the id finds exactly one root process, so

@@ -96,11 +96,31 @@ pub async fn answer(argv: &[OsString]) -> Option<String> {
 	// Whatever happens below, the shell gets an answer. `render` of an empty result
 	// is a well-formed "no candidates", which is the right thing to say when a
 	// lookup has outlived the keystroke that asked for it.
-	let answer = timeout_at(Instant::now().saturating_add(CEILING), complete(&request, staged))
+	let mut answer = timeout_at(Instant::now().saturating_add(CEILING), complete(&request, staged))
 		.await
 		.unwrap_or_default();
+	if request.shell == Shell::PowerShell {
+		quote_for_powershell(&mut answer);
+	}
 
 	Some(render(&answer, request.shell))
+}
+
+/// Usage quotes what bash and zsh insert but hands PowerShell the raw value, so
+/// an id with a space, such as an executable under `C:\Program Files`, would
+/// split into several arguments. Quoted after matching, which needs the raw
+/// value; the list still shows it unquoted.
+fn quote_for_powershell(answer: &mut usage_rs::complete::Completions<'_>) {
+	for candidate in &mut answer.candidates {
+		if candidate
+			.value
+			.chars()
+			.any(|c| c.is_whitespace() || "'\"`$&|;,(){}@#<>".contains(c))
+		{
+			candidate.display.get_or_insert_with(|| candidate.value.clone().into());
+			candidate.value = format!("'{}'", candidate.value.replace('\'', "''"));
+		}
+	}
 }
 
 /// Answer one request against the grammar its cursor is in.
@@ -344,6 +364,35 @@ mod tests {
 			.lines()
 			.map(str::to_string)
 			.collect()
+	}
+
+	#[test]
+	fn powershell_gets_quoted_values_and_raw_labels() {
+		let mut answer = usage_rs::complete::Completions {
+			candidates: vec![
+				Candidate::described(r"C:\Program Files\Mozilla Firefox\firefox.exe", "firefox"),
+				Candidate::new("it's"),
+				Candidate::new("plain"),
+			],
+			files: None,
+		};
+		quote_for_powershell(&mut answer);
+		let shown: Vec<(&str, Option<&str>)> = answer
+			.candidates
+			.iter()
+			.map(|candidate| (candidate.value.as_str(), candidate.display.as_deref()))
+			.collect();
+		assert_eq!(
+			shown,
+			[
+				(
+					r"'C:\Program Files\Mozilla Firefox\firefox.exe'",
+					Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
+				),
+				("'it''s'", Some("it's")),
+				("plain", None),
+			]
+		);
 	}
 
 	/// A cursor in a later stage is completed against the stage grammar.
