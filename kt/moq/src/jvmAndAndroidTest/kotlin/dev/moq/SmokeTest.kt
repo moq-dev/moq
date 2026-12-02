@@ -241,7 +241,10 @@ class SmokeTest {
     fun `client defaults and versions come from the library`() {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
-        assertNotNull(defaults.quic.idleTimeout)
+        // Unset, so each transport keeps its own idle timeout, which the library reports apart.
+        assertNull(defaults.quic.idleTimeout)
+        val idle = uniffi.moq.moqIdleTimeoutDefaults()
+        assertTrue(idle.websocket > idle.quic)
         assertNotNull(defaults.timeout)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())

@@ -30,6 +30,7 @@ constexpr const char *BACKOFF_TIMEOUT = "backoff_timeout_ms";
 
 constexpr const char *QUIC_CONGESTION_CONTROL = "quic_congestion_control";
 constexpr const char *QUIC_MAX_STREAMS = "quic_max_streams";
+constexpr const char *QUIC_IDLE_TIMEOUT_MODE = "quic_idle_timeout";
 constexpr const char *QUIC_IDLE_TIMEOUT = "quic_idle_timeout_ms";
 // The released storage key, kept so an interval saved before the rename still applies.
 constexpr const char *QUIC_PING_INTERVAL = "quic_keep_alive_ms";
@@ -80,6 +81,39 @@ template<typename Duration> long long Millis(const std::optional<Duration> &dura
 		return 0;
 	}
 	return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(*duration).count());
+}
+
+// The idle timeout mode that applies QUIC_IDLE_TIMEOUT to every transport; AUTO leaves each
+// transport at its own default.
+constexpr const char *IDLE_TIMEOUT_CUSTOM = "custom";
+
+// What releases before QUIC_IDLE_TIMEOUT_MODE showed, and so stored, for the library default.
+constexpr long long LEGACY_IDLE_TIMEOUT_DEFAULT_MS = 10000;
+
+// The stored idle timeout mode, or for settings saved before it existed, the one they meant:
+// custom unless the stored timeout is absent or the default those releases showed.
+const char *IdleTimeoutMode(obs_data_t *settings)
+{
+	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
+		return obs_data_get_string(settings, QUIC_IDLE_TIMEOUT_MODE);
+	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT) &&
+	    obs_data_get_int(settings, QUIC_IDLE_TIMEOUT) != LEGACY_IDLE_TIMEOUT_DEFAULT_MS)
+		return IDLE_TIMEOUT_CUSTOM;
+	return AUTO;
+}
+
+// The idle timeout modes, labeled with each transport's default from the library. Option
+// borrows its pointers, so the label lives as long as the field table.
+std::vector<Option> IdleTimeoutOptions()
+{
+	static const std::string automatic = [] {
+		const moq::IdleTimeouts d = moq::idle_timeout_defaults();
+		const auto ms = [](auto duration) {
+			return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+		};
+		return "Per transport (QUIC " + ms(d.quic) + " ms, WebSocket " + ms(d.websocket) + " ms)";
+	}();
+	return {{automatic.c_str(), AUTO}, {"Custom", IDLE_TIMEOUT_CUSTOM}};
 }
 
 // Read an integer setting, refusing one outside the range its Field declares. Scene
@@ -219,10 +253,17 @@ const std::vector<Field> &Fields()
 		f.push_back(Number(QUIC_MAX_STREAMS, "Max concurrent streams",
 				   static_cast<long long>(d.quic.max_streams.value_or(0)), 1, 65536, 1,
 				   "MoQ opens a stream per group, so a busy publisher wants this high."));
-		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)",
-				   Millis(d.quic.idle_timeout, QUIC_IDLE_TIMEOUT), 0, 600000, 1000,
-				   "How long an idle connection survives before it is dropped. 0 never drops it "
-				   "locally. Left at the default, the WebSocket fallback uses 30000."));
+		f.push_back(Choose(QUIC_IDLE_TIMEOUT_MODE, "Idle timeout", IdleTimeoutOptions(), false,
+				   "How long an idle connection survives before it is dropped. Per transport "
+				   "gives the WebSocket fallback longer, since its probes wait behind TCP's "
+				   "retransmits; Custom applies the value below to both."));
+		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Custom idle timeout (ms)",
+				   std::chrono::duration_cast<std::chrono::milliseconds>(
+					   moq::idle_timeout_defaults().quic)
+					   .count(),
+				   0, 600000, 1000,
+				   "The idle timeout over QUIC and the WebSocket fallback alike, when Idle "
+				   "timeout is Custom. 0 never drops an idle connection locally."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
 				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
@@ -273,6 +314,12 @@ void Defaults(obs_data_t *settings)
 			break;
 		}
 	}
+}
+
+void Migrate(obs_data_t *settings)
+{
+	if (!obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
+		obs_data_set_string(settings, QUIC_IDLE_TIMEOUT_MODE, IdleTimeoutMode(settings));
 }
 
 void AddProperties(obs_properties_t *props)
@@ -365,17 +412,15 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
-	// At the QUIC default shown here, the library picks per transport: 10 s over QUIC, and 30 s
-	// over the WebSocket fallback, whose probes wait behind TCP's retransmit backoff. Decided by
-	// value, since the advanced dialog saves every field and older releases stored the shown
-	// default too. Any other value applies to both, so an explicit 10 s can't reach the fallback.
-	const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
-	const auto idle_default = moq::client_defaults().quic.idle_timeout;
-	if (!idle_default || std::chrono::duration_cast<std::chrono::milliseconds>(*idle_default) != idle) {
-		if (idle.count() != 0)
+	// Per transport leaves the idle timeout unset, so each transport keeps its own default.
+	const char *idle_mode = IdleTimeoutMode(settings);
+	if (strcmp(idle_mode, IDLE_TIMEOUT_CUSTOM) == 0) {
+		if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
 			config.quic.idle_timeout = idle;
 		else
 			config.quic.idle_timeout_unlimited = true;
+	} else if (strcmp(idle_mode, AUTO) != 0) {
+		Refuse(error, std::string("unknown ") + QUIC_IDLE_TIMEOUT_MODE + ": " + idle_mode);
 	}
 	// 0 derives the interval, which the library spells as unset.
 	if (const auto ping = Milliseconds(settings, QUIC_PING_INTERVAL, error); ping.count() != 0)

@@ -166,7 +166,7 @@ pub const DEFAULT_SEND_WINDOW: u64 = 4 << 20;
 /// A peer that dies or drops off the network sends no close, so this is how long
 /// its routes and subscriptions stay stuck. Short enough to fail over in seconds;
 /// the PING interval, derived from it, keeps a live but quiet peer from reaching it.
-pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default idle timeout of a QMux session (WebSocket, TCP, TLS, Unix) when `quic.idle_timeout`
 /// is unset.
@@ -175,7 +175,7 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// window, but a QMux probe waits behind TCP, whose retransmits back off exponentially, so after
 /// an outage the peer may not hear the next one until about twice the outage has passed. 30s
 /// keeps a session through the outages QUIC's 10s survives.
-pub(crate) const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
@@ -706,7 +706,7 @@ pub struct Resolved {
 	pub idle_timeout: Option<Duration>,
 	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
 	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
-	pub(crate) qmux_idle_timeout: Option<Duration>,
+	pub qmux_idle_timeout: Option<Duration>,
 	/// PING interval, or `None` to derive it from the effective idle timeout with
 	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///

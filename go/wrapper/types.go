@@ -56,6 +56,8 @@ type (
 	Compression = ffi.MoqCompression
 	// Position is a location within a track: a group start and a frame index in it.
 	Position = ffi.MoqPosition
+	// IdleTimeouts is the idle timeout each transport uses while QUICConfig.IdleTimeout is nil.
+	IdleTimeouts = ffi.MoqIdleTimeouts
 )
 
 // Order values: which group comes first, as the publisher sends them and RecvGroup returns
@@ -96,6 +98,13 @@ func ParseIdentity(text string) (*Identity, error) {
 // first, spelled the way ClientConfig.Versions takes them.
 func Versions() []string {
 	return ffi.MoqVersions()
+}
+
+// IdleTimeoutDefaults reports the idle timeout each transport defaults to, for a
+// settings UI to show without setting QUICConfig.IdleTimeout, which would apply one
+// value to both.
+func IdleTimeoutDefaults() IdleTimeouts {
+	return ffi.MoqIdleTimeoutDefaults()
 }
 
 // LogLevel configures the native tracing log level (e.g. "info", "debug").

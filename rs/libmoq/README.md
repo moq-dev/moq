@@ -40,6 +40,7 @@ int32_t moq_error_retry(void);
 // Session
 int32_t moq_session_connect(const char *url, uintptr_t url_len, const moq_client_config *config, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
 moq_client_config moq_client_defaults(void);
+moq_idle_timeouts moq_idle_timeout_defaults(void);
 int32_t moq_session_close(uint32_t session);
 int32_t moq_session_allocator(uint32_t session);
 int32_t moq_allocator_reserve(uint32_t allocator, uint32_t track, uint64_t max_bps);

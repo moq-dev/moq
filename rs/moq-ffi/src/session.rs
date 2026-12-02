@@ -121,8 +121,9 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s,
-	/// or 30s on the WebSocket fallback.
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null keeps each
+	/// transport's own default, which [`moq_idle_timeout_defaults`] reports; set, it governs the
+	/// WebSocket fallback too.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
 	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
@@ -293,11 +294,10 @@ pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
 
 /// The settings a default [`MoqClientConfig`] dials with, for a settings UI to show.
 ///
-/// Dialing with it behaves the same as the default, except over the WebSocket fallback: its
-/// `quic.idle_timeout` is QUIC's 10s, which, set, governs the fallback too, where the default is
-/// 30s. A UI should pass back only the values the user changed. Knobs whose default depends on the backend
+/// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
 /// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
-/// as do the ones that are off by default.
+/// as do the ones that are off by default. `quic.idle_timeout` stays null too, since its default
+/// differs per transport and a set value governs both: [`moq_idle_timeout_defaults`] reports each.
 #[uniffi::export]
 pub fn moq_client_defaults() -> MoqClientConfig {
 	let connect = moq_tokio::connect::Config::default();
@@ -313,8 +313,9 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
-			idle_timeout: quic.idle_timeout,
-			idle_timeout_unlimited: quic.idle_timeout.is_none(),
+			// Unset: QUIC and the WebSocket fallback each keep their own default.
+			idle_timeout: None,
+			idle_timeout_unlimited: false,
 			// Unset: derived from the idle timeout the peers negotiate.
 			ping_interval: quic.ping_interval,
 			..Default::default()
@@ -331,6 +332,25 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			timeout: backoff.timeout(),
 		},
 		..Default::default()
+	}
+}
+
+/// The idle timeout each transport uses while `MoqQuicConfig::idle_timeout` is null.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqIdleTimeouts {
+	/// Over QUIC.
+	pub quic: Duration,
+	/// Over the WebSocket fallback, longer since its probes wait behind TCP's retransmit backoff.
+	pub websocket: Duration,
+}
+
+/// The idle timeout each transport defaults to, for a settings UI to show without setting
+/// `MoqQuicConfig::idle_timeout`, which would apply one value to both.
+#[uniffi::export]
+pub fn moq_idle_timeout_defaults() -> MoqIdleTimeouts {
+	MoqIdleTimeouts {
+		quic: moq_tokio::quic::DEFAULT_IDLE_TIMEOUT,
+		websocket: moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT,
 	}
 }
 

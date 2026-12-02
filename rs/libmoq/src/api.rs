@@ -1691,8 +1691,9 @@ pub struct moq_client_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is present.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
-	/// WebSocket fallback.
+	/// The idle timeout in microseconds; zero turns idle expiry off. Present, it
+	/// governs the WebSocket fallback too; absent keeps each transport's own default,
+	/// which [moq_idle_timeout_defaults] reports.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
@@ -1756,9 +1757,9 @@ pub struct moq_client_config {
 /// ones that go stale when a default is retuned. The knobs whose default depends
 /// on the backend (GSO, path MTU discovery, congestion control, the TLS root
 /// store) come back with their `has_*` flag false, since there is no single value
-/// to report. `quic_idle_timeout_us` reports QUIC's 10 s; set, it also governs the
-/// WebSocket fallback, whose own default is 30 s, so pass back only what the user
-/// changed.
+/// to report. The idle timeout comes back absent too, since its default differs per
+/// transport and a present value governs both; [moq_idle_timeout_defaults] reports
+/// each.
 ///
 /// Returned by value because there is nothing to fail: no handle to look up and
 /// no pointer to reject. Prefer a zeroed struct when you only mean to set a knob
@@ -1809,8 +1810,7 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 		let quic = config.quic.resolve();
 		dst.quic_max_streams = quic.max_streams;
 		dst.has_quic_max_streams = true;
-		dst.quic_idle_timeout_us = micros(quic.idle_timeout.unwrap_or_default());
-		dst.has_quic_idle_timeout = true;
+		// The idle timeout stays absent: QUIC and the WebSocket fallback each keep their own.
 		if let Some(interval) = quic.ping_interval {
 			dst.quic_ping_interval_us = micros(interval);
 			dst.has_quic_ping_interval = true;
@@ -1824,6 +1824,27 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 	}
 
 	dst
+}
+
+/// The idle timeout each transport uses while `has_quic_idle_timeout` is false.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct moq_idle_timeouts {
+	/// Over QUIC, in microseconds.
+	pub quic_us: u64,
+	/// Over the WebSocket fallback, in microseconds; longer, since its probes wait
+	/// behind TCP's retransmit backoff.
+	pub websocket_us: u64,
+}
+
+/// The idle timeout each transport defaults to, for a settings UI to show without
+/// setting `quic_idle_timeout_us`, which would apply one value to both.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_idle_timeout_defaults() -> moq_idle_timeouts {
+	moq_idle_timeouts {
+		quic_us: micros(moq_tokio::quic::DEFAULT_IDLE_TIMEOUT),
+		websocket_us: micros(moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT),
+	}
 }
 
 /// Resolve handles under the global lock, prepare the client without it, then insert
@@ -2045,8 +2066,9 @@ pub struct moq_server_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is set.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
-	/// WebSocket fallback.
+	/// The idle timeout in microseconds; zero turns idle expiry off. Present, it
+	/// governs the WebSocket fallback too; absent keeps each transport's own default,
+	/// which [moq_idle_timeout_defaults] reports.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,

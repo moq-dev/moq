@@ -7381,7 +7381,13 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 		.resolve();
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
-	assert_eq!(quic.idle_timeout, unset.idle_timeout);
+	// Passed back, the defaults leave each transport at its own idle timeout, which
+	// `moq_idle_timeout_defaults` reports.
+	assert_eq!((defaults.quic.idle_timeout, defaults.quic.idle_timeout_unlimited), (None, false));
+	let idle = crate::session::moq_idle_timeout_defaults();
+	assert_eq!(quic.idle_timeout, Some(idle.quic));
+	assert_eq!(quic.qmux_idle_timeout, Some(idle.websocket));
+	assert_ne!(idle.quic, idle.websocket);
 	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();

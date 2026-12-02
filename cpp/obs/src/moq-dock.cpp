@@ -1312,6 +1312,7 @@ void MoQDock::LoadSettings()
 	OBSDataAutoRelease saved = obs_data_get_obj(data, "advanced");
 	if (saved)
 		obs_data_apply(advanced, saved);
+	MoQSettings::Migrate(advanced);
 
 	if (obs_data_has_user_value(data, "encoder_latency")) {
 		QSignalBlocker block(latencyMode);

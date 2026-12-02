@@ -4,7 +4,7 @@
 
 Version Negotiation and Retry packets no longer reset the idle timer of an established `kuic` connection, `qmux-00` WebSockets honor `ping_interval` (even without `idle_timeout`) and wake blocked drivers on shortened deadlines, and `ietf::subscriber::drain_route` stores draining state on the route without rewriting every advert on each wake.
 
-Non-goals: merging `qmux` timers across transports (tracked in [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md)); binding default reporting for `idle_timeout` (tracked in [ffi-idle-timeout-unset](/quest/m2/ffi-idle-timeout-unset.md)).
+Non-goals: merging `qmux` timers across transports (tracked in [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md)); binding default reporting for `idle_timeout` (handled by [moq-dev/moq#10367](https://github.com/moq-dev/moq/pull/10367)).
 
 ## Plan
 
@@ -29,5 +29,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Report idle timeout as unset in binding defaults](/quest/m2/ffi-idle-timeout-unset.md) - sibling `#10130` follow-up
 - [QMux core consolidation](/quest/m4/qmux-consolidation/core.md) - touches the same QMux timers after `0.22.0`

@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <initializer_list>
+#include <utility>
 
 #include <obs-module.h>
 
@@ -65,6 +67,11 @@ bool obs_data_get_bool(obs_data_t *data, const char *name)
 bool obs_data_has_user_value(obs_data_t *data, const char *name)
 {
 	return data->strings.count(name) || data->ints.count(name) || data->bools.count(name);
+}
+
+void obs_data_set_string(obs_data_t *data, const char *name, const char *val)
+{
+	data->strings[name] = val;
 }
 
 void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
@@ -152,6 +159,7 @@ static long long Ms(std::chrono::nanoseconds duration)
 int main()
 {
 	const moq::ClientConfig library = moq::client_defaults();
+	const moq::IdleTimeouts idle = moq::idle_timeout_defaults();
 
 	// The defaults a fresh scene collection gets are the library's, not repeated constants.
 	{
@@ -160,7 +168,10 @@ int main()
 		CHECK(settings.default_ints["connect_timeout_ms"] == Ms(*library.timeout));
 		CHECK(settings.default_ints["failover_delay_ms"] == Ms(*library.race));
 		CHECK(settings.default_ints["quic_max_streams"] == (long long)*library.quic.max_streams);
-		CHECK(settings.default_ints["quic_idle_timeout_ms"] == Ms(*library.quic.idle_timeout));
+		// Unset, so passing the defaults back leaves each transport at its own.
+		CHECK(!library.quic.idle_timeout && !library.quic.idle_timeout_unlimited);
+		CHECK(settings.default_strings["quic_idle_timeout"].empty());
+		CHECK(settings.default_ints["quic_idle_timeout_ms"] == Ms(idle.quic));
 		CHECK(!library.quic.ping_interval);
 		CHECK(settings.default_ints["quic_keep_alive_ms"] == 0);
 		CHECK(!library.backoff.timeout);
@@ -186,6 +197,7 @@ int main()
 		settings.ints["failover_delay_ms"] = 80;
 		settings.strings["tls_host_name"] = "relay.example";
 		settings.strings["quic_congestion_control"] = "cubic";
+		settings.strings["quic_idle_timeout"] = "custom";
 		settings.ints["quic_idle_timeout_ms"] = 9000;
 		settings.ints["quic_keep_alive_ms"] = 0;
 		settings.strings["quic_gso"] = "off";
@@ -217,6 +229,7 @@ int main()
 		MoQSettings::Defaults(&settings);
 		settings.bools["advanced"] = true;
 		settings.ints["connect_timeout_ms"] = 0;
+		settings.strings["quic_idle_timeout"] = "custom";
 		settings.ints["quic_idle_timeout_ms"] = 0;
 		moq::ClientConfig config;
 		CHECK(MoQSettings::Configure(&settings, config).empty());
@@ -225,29 +238,56 @@ int main()
 		CHECK(moq::Client::init(config).has_value());
 	}
 
-	// The default idle timeout stays unset, so the WebSocket fallback keeps its own 30 s.
-	{
+	// Per transport, the default, leaves the idle timeout unset whatever value the custom field
+	// holds, so the WebSocket fallback keeps its own default.
+	for (long long stored : {-1LL, 5000LL, 0LL}) {
 		obs_data settings;
 		MoQSettings::Defaults(&settings);
 		settings.bools["advanced"] = true;
+		if (stored >= 0) {
+			settings.strings["quic_idle_timeout"] = "";
+			settings.ints["quic_idle_timeout_ms"] = stored;
+		}
 		moq::ClientConfig config;
 		CHECK(MoQSettings::Configure(&settings, config).empty());
 		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
 	}
 
-	// The advanced dialog saves every field, and older releases stored the shown default too:
-	// a stored QUIC default still leaves the idle timeout to the library, so the WebSocket
-	// fallback keeps its own 30 s.
+	// Releases before the mode stored only the timeout, showing and so saving 10000 for the
+	// library default: that still keeps each transport's own, while any other stored value,
+	// 0 (never) included, stays custom. Migrate pins what they meant before a form saves them.
+	for (const auto &[stored, custom] :
+	     std::initializer_list<std::pair<long long, bool>>{{10000, false}, {5000, true}, {0, true}}) {
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.ints["quic_idle_timeout_ms"] = stored;
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(config.quic.idle_timeout.has_value() == (custom && stored != 0));
+		CHECK(config.quic.idle_timeout_unlimited == (custom && stored == 0));
+		if (custom && stored != 0)
+			CHECK(config.quic.idle_timeout == std::chrono::milliseconds(stored));
+
+		MoQSettings::Migrate(&settings);
+		CHECK(settings.strings["quic_idle_timeout"] == (custom ? "custom" : ""));
+		moq::ClientConfig migrated;
+		CHECK(MoQSettings::Configure(&settings, migrated).empty());
+		CHECK(migrated.quic.idle_timeout == config.quic.idle_timeout);
+		CHECK(migrated.quic.idle_timeout_unlimited == config.quic.idle_timeout_unlimited);
+		CHECK(moq::Client::init(migrated).has_value());
+	}
+
+	// An unknown mode refuses rather than reading as per transport.
 	{
 		obs_data settings;
 		MoQSettings::Defaults(&settings);
 		settings.bools["advanced"] = true;
-		settings.ints["quic_idle_timeout_ms"] = Ms(*library.quic.idle_timeout);
+		settings.strings["quic_idle_timeout"] = "never";
 		moq::ClientConfig config;
-		CHECK(MoQSettings::Configure(&settings, config).empty());
-		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
+		CHECK(MoQSettings::Configure(&settings, config) == "unknown quic_idle_timeout: never");
 	}
-	printf("a stored default idle timeout stays the library's: ok\n");
+	printf("idle timeout modes and legacy profiles: ok\n");
 
 	// An explicit interval remains available when a NAT needs more frequent pings.
 	{

@@ -98,6 +98,12 @@ public func versions() -> [String] {
     moqVersions()
 }
 
+/// The idle timeout each transport defaults to, for a settings UI to show without setting
+/// `QuicConfig.idleTimeout`, which would apply one value to both.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
+}
+
 /// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession

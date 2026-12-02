@@ -102,7 +102,8 @@ type QUICConfig struct {
 	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
-	// Nil uses 10s, or 30s on the WebSocket fallback, and zero is refused.
+	// Nil keeps each transport's own default, which IdleTimeoutDefaults reports; set,
+	// it governs the WebSocket fallback too. Zero is refused.
 	IdleTimeout *time.Duration
 	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
 	// timeout still applies. Refused with IdleTimeout set.
