@@ -27,15 +27,6 @@ use crate::{
 	transport_parameters::TransportParameters,
 };
 
-/// The frames [`StreamsState::write_frames`] wrote into a packet.
-#[derive(Debug, Default)]
-pub(crate) struct WrittenFrames {
-	/// The STREAM frames, which are retransmitted when lost.
-	pub(crate) streams: StreamMetaVec,
-	/// How many DATAGRAM frames, which are not.
-	pub(crate) datagrams: u64,
-}
-
 pub(crate) struct StreamsState {
 	pub(super) side: Side,
 	// Set of streams that are currently open, or could be immediately opened by the peer
@@ -716,6 +707,22 @@ impl StreamsState {
 	/// Called wherever the connection is driven with a `now`: after it handles what it received
 	/// or a timeout, before it transmits, and once it closes, which ends both.
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
+		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
+		// spent window
+		let spent = !closed && self.window_max_data <= self.data_recvd;
+		if self.send_stalls.episode == Episode::Clear
+			&& self.holds.since.is_none()
+			&& (!spent || self.holds.by.is_none())
+		{
+			return;
+		}
+		self.accrue_credit(now, closed);
+	}
+
+	// Out of line, so only the check above joins every drive of the connection (counted:
+	// `receive_lease_counted::read/streams_1[packets_2]` runs 0.22% more instructions inline)
+	#[inline(never)]
+	fn accrue_credit(&mut self, now: Instant, closed: bool) {
 		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {
@@ -735,7 +742,8 @@ impl StreamsState {
 			*total += now.saturating_duration_since(since);
 		}
 		// Only an arrival spends the window, and every arrival reruns the stuck pass, so a
-		// spent window's holder is the last pass's.
+		// spent window's holder is the last pass's. Recomputed rather than passed in, which
+		// counted 0.12% more on that row.
 		let spent = !closed && self.window_max_data <= self.data_recvd;
 		holds.since = holds.by.filter(|_| spent).map(|holder| (now, holder));
 	}
@@ -774,7 +782,36 @@ impl StreamsState {
 			.is_some_and(|s| s.reliable_size().is_some())
 	}
 
+	/// Write the stream control frames `pending` queued that still apply, as many as fit
 	pub(in crate::connection) fn write_control_frames(
+		&mut self,
+		buf: &mut impl FrameBuf,
+		pending: &mut Retransmits,
+		retransmits: &mut ThinRetransmits,
+		stats: &mut FrameStats,
+		max_size: usize,
+	) {
+		// Most packets carry none, so this is all they pay. A queue left drained here keeps its
+		// capacity until `PacketSpace::can_send` finds nothing to send.
+		if pending.reset_stream.is_empty()
+			&& pending.stop_sending.is_empty()
+			&& !pending.max_data
+			&& pending.max_stream_data.is_empty()
+			&& pending.max_stream_id == [false; 2]
+			&& pending.streams_blocked == [false; 2]
+			&& self.streams_blocked == [false; 2]
+			&& !pending.data_blocked
+			&& pending.stream_data_blocked.is_empty()
+		{
+			return;
+		}
+		self.write_pending_control_frames(buf, pending, retransmits, stats, max_size);
+	}
+
+	// Out of line, so only the check above joins each packet's path (counted:
+	// `send_write_size::streams_1[bytes_64]` runs 0.16% more instructions with it inline)
+	#[inline(never)]
+	fn write_pending_control_frames(
 		&mut self,
 		buf: &mut impl FrameBuf,
 		pending: &mut Retransmits,
@@ -955,9 +992,19 @@ impl StreamsState {
 	/// below the path MTU can be, steps aside for what fits behind it instead, since
 	/// [`Self::can_send_frames`] promised a frame and control frames alone would leave the
 	/// packet short.
-	pub(crate) fn write_frames(&mut self, buf: &mut impl FrameBuf, payload: Range<usize>, fair: bool) -> WrittenFrames {
+	///
+	/// Each STREAM frame, which is retransmitted when lost, is recorded in `written`, the sent
+	/// packet's own list, so no list is copied per packet. Returns how many DATAGRAM frames it
+	/// wrote, which are not.
+	pub(crate) fn write_frames(
+		&mut self,
+		buf: &mut impl FrameBuf,
+		payload: Range<usize>,
+		fair: bool,
+		written: &mut StreamMetaVec,
+	) -> u64 {
 		let max_buf_size = payload.end;
-		let mut written = WrittenFrames::default();
+		let mut datagrams = 0;
 		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
 			// Pop the next frame to send. A stream leaves the schedule once it has nothing
 			// left to send, so a reset one stays only for data below its Reliable Size.
@@ -976,7 +1023,7 @@ impl StreamsState {
 					let datagram = self.pending.sent_datagram(group);
 					trace!(len = datagram.len(), "DATAGRAM");
 					datagram.encode(buf);
-					written.datagrams += 1;
+					datagrams += 1;
 					continue;
 				}
 			};
@@ -1014,11 +1061,11 @@ impl StreamsState {
 			let requeue = stream.is_pending().then_some(stream.priority);
 			self.pending
 				.sent(id, &mut stream.slot, buf.len() - start, requeue, fair);
-			written.streams.push(meta);
+			written.push(meta);
 		}
 
 		self.pending.restore();
-		written
+		datagrams
 	}
 
 	/// Whether STREAM `frame`, sent earlier, still has data a duplicate may carry
@@ -1682,6 +1729,13 @@ mod tests {
 		)
 	}
 
+	/// The STREAM frames [`StreamsState::write_frames`] writes into `buf`
+	fn written(state: &mut StreamsState, buf: &mut Vec<u8>, payload: Range<usize>, fair: bool) -> StreamMetaVec {
+		let mut written = StreamMetaVec::new();
+		state.write_frames(buf, payload, fair, &mut written);
+		written
+	}
+
 	/// Long-lived streams cannot hold the update batch hostage when one other stream turns over.
 	#[test]
 	fn held_streams_do_not_withhold_returned_credit() {
@@ -2328,7 +2382,7 @@ mod tests {
 		.write(&mut &[42; 24][..])
 		.unwrap();
 		let mut buf = Vec::with_capacity(1000);
-		let sent = server.write_frames(&mut buf, 0..1000, true).streams;
+		let sent = written(&mut server, &mut buf, 0..1000, true);
 		assert_eq!(sent.len(), 1);
 
 		server.retransmit(sent[0].clone());
@@ -2336,7 +2390,7 @@ mod tests {
 		server.received_ack_of(sent[0].clone());
 		assert!(!server.can_send_stream_data());
 		buf.clear();
-		assert!(server.write_frames(&mut buf, 0..1000, true).streams.is_empty());
+		assert!(written(&mut server, &mut buf, 0..1000, true).is_empty());
 	}
 
 	#[test]
@@ -2824,7 +2878,7 @@ mod tests {
 		high.write(&mut &b"high"[..]).unwrap();
 
 		let mut buf = Vec::with_capacity(40);
-		let meta = server.write_frames(&mut buf, 0..40, true).streams;
+		let meta = written(&mut server, &mut buf, 0..40, true);
 		assert_eq!(meta[0].id, id_high);
 		assert_eq!(meta[1].id, id_mid);
 		assert_eq!(meta[2].id, id_low);
@@ -2862,7 +2916,7 @@ mod tests {
 			assert_eq!(low.write(&mut &b"low"[..]).unwrap(), 3);
 
 			let mut buf = Vec::with_capacity(40);
-			let mut sent = server.write_frames(&mut buf, 0..40, fair).streams;
+			let mut sent = written(&mut server, &mut buf, 0..40, fair);
 			assert_eq!(sent.len(), 1);
 			let lost = sent.pop().unwrap();
 			assert_eq!(lost.id, id_low);
@@ -2884,7 +2938,7 @@ mod tests {
 			assert_eq!(high.write(&mut &b"high"[..]).unwrap(), 4);
 
 			buf.clear();
-			let sent = server.write_frames(&mut buf, 0..40, fair).streams;
+			let sent = written(&mut server, &mut buf, 0..40, fair);
 			assert_eq!(sent.len(), 2);
 			assert_eq!(sent[0].id, id_high);
 			assert_eq!(sent[0].offsets, 0..4);
@@ -2944,7 +2998,7 @@ mod tests {
 		assert_eq!(server.pending.len(), 2);
 
 		let mut buf = Vec::with_capacity(1000);
-		let meta = server.write_frames(&mut buf, 0..1000, true).streams;
+		let meta = written(&mut server, &mut buf, 0..1000, true);
 		assert_eq!(meta.len(), 2);
 		assert_eq!(meta[0].id, id_mid);
 		assert_eq!(meta[1].id, id_high);
@@ -2989,7 +3043,7 @@ mod tests {
 		let mut buf = Vec::with_capacity(1000);
 		for _ in 0..4 {
 			let start = buf.len();
-			let meta = server.write_frames(&mut buf, start..start + 40, true).streams;
+			let meta = written(&mut server, &mut buf, start..start + 40, true);
 			assert!(busy.contains(&meta[0].id), "{meta:?}");
 		}
 
@@ -3002,7 +3056,7 @@ mod tests {
 		.set_priority(10)
 		.unwrap();
 		let start = buf.len();
-		let meta = server.write_frames(&mut buf, start..start + 40, true).streams;
+		let meta = written(&mut server, &mut buf, start..start + 40, true);
 		assert_eq!(meta[0].id, starved);
 	}
 
@@ -3058,7 +3112,7 @@ mod tests {
 			// loop until all the streams are written
 			loop {
 				let buf_len = buf.len();
-				let meta = server.write_frames(&mut buf, buf_len..buf_len + 40, fair).streams;
+				let meta = written(&mut server, &mut buf, buf_len..buf_len + 40, fair);
 				if meta.is_empty() {
 					break;
 				}
@@ -3123,7 +3177,7 @@ mod tests {
 
 		// Write the first chunk of stream_a
 		let buf_len = buf.len();
-		let meta = server.write_frames(&mut buf, buf_len..buf_len + 40, false).streams;
+		let meta = written(&mut server, &mut buf, buf_len..buf_len + 40, false);
 		assert!(!meta.is_empty());
 		metas.extend(meta);
 
@@ -3140,7 +3194,7 @@ mod tests {
 		// loop until all the streams are written
 		loop {
 			let buf_len = buf.len();
-			let meta = server.write_frames(&mut buf, buf_len..buf_len + 40, false).streams;
+			let meta = written(&mut server, &mut buf, buf_len..buf_len + 40, false);
 			if meta.is_empty() {
 				break;
 			}
@@ -4061,7 +4115,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = stream.state.write_frames(&mut buf, 0..100, true).streams;
+		let sent = written(&mut stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 		assert!(pending.reset_stream.is_empty());
 		assert_eq!(server.buffered_data, 4);
@@ -4069,7 +4123,7 @@ mod tests {
 		// The prefix is lost and resent, without what followed it
 		server.retransmit(sent[0].clone());
 		buf.clear();
-		let resent = server.write_frames(&mut buf, 0..100, true).streams;
+		let resent = written(&mut server, &mut buf, 0..100, true);
 		assert_eq!(resent[0].offsets, 0..4);
 		assert_eq!(server.received_ack_of(resent[0].clone()), Some(4));
 		assert_eq!(server.buffered_data, 0);
@@ -4138,7 +4192,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = stream.state.write_frames(&mut buf, 0..100, true).streams;
+		let sent = written(&mut stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 
 		server.reset_acked(id, 4);
@@ -4212,7 +4266,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = stream.state.write_frames(&mut buf, 0..100, true).streams;
+		let sent = written(&mut stream.state, &mut buf, 0..100, true);
 		assert_eq!(sent[0].offsets, 0..11);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 		// Nobody was refused an open, so the stream credit freed below wakes nobody
@@ -4223,7 +4277,7 @@ mod tests {
 		// Only the lost prefix is retransmitted, without the FIN of a stream that was never finished
 		server.retransmit(sent[0].clone());
 		buf.clear();
-		let resent = server.write_frames(&mut buf, 0..100, true).streams;
+		let resent = written(&mut server, &mut buf, 0..100, true);
 		assert_eq!(resent.len(), 1);
 		assert_eq!(resent[0].offsets, 0..4);
 		assert!(!resent[0].fin);
@@ -4258,7 +4312,7 @@ mod tests {
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let end = stream.offset();
 		let mut buf = Vec::new();
-		let sent = stream.state.write_frames(&mut buf, 0..100, true).streams;
+		let sent = written(&mut stream.state, &mut buf, 0..100, true);
 		stream.state.received_ack_of(sent[0].clone());
 		assert_eq!(stream.acked(end), Ok(true));
 
@@ -4292,7 +4346,7 @@ mod tests {
 		assert_eq!(stream.write(&mut &b""[..]), Ok(0));
 		assert!(!server.can_send_stream_data());
 		let mut buf = Vec::new();
-		assert!(server.write_frames(&mut buf, 0..100, true).streams.is_empty());
+		assert!(written(&mut server, &mut buf, 0..100, true).is_empty());
 
 		// Spend the connection credit, then write nothing on another stream
 		let mut stream = send::Stream::new(first, &mut server, &mut pending, false);
