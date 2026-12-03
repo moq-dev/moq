@@ -490,3 +490,20 @@ test("a metadata subscription updates and finishes like a payload one", async ()
 	reader.close();
 	broadcast.close();
 });
+
+// A group a copy holds from a later frame names that frame as its first index, as the Rust
+// `meta::Group::index` does, so a payload read resumes there.
+test("a metadata group delivered from a later frame starts its index there", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	const tail = hooks.receiveGroup(track, { start: 2n, offset: 3 });
+	tail.writeFrame({ payload: new Uint8Array(4), timestamp: Timestamp.unscaled(2n) });
+	tail.finish();
+	const reader = broadcast.consume().meta("video").subscribe();
+	const group = defined(await reader.recvGroup());
+	expect([group.start, group.index]).toEqual([2n, 3]);
+	expect(defined(await group.nextHeader()).size).toBe(4);
+	expect(group.index).toBe(4);
+	reader.close();
+	broadcast.close();
+});
