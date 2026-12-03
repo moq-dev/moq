@@ -896,6 +896,11 @@ pub(crate) struct TrackState {
 	// group above it is checked against it as well as its cached neighbors; one at or below
 	// it may have lost its lower bound. One entry, so nothing grows with the cache.
 	evicted: Option<(u64, Timestamp)>,
+	// The lowest key whose live copy was given up unfinished for now and reclaimed: an end
+	// above it never settles clean, leaving the outcome to the track's own abort or drop, as
+	// the slot would have had it stayed. One key, so nothing grows with the groups given up;
+	// one copied again later still holds the end, which errs toward the abort.
+	cut: Option<u64>,
 	// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	// so one at most per cached group and one below them all. It is still the immediate
 	// successor of the group below it, which a read judges by and a time start past it is
@@ -2751,6 +2756,9 @@ impl TrackState {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
 		{
+			if !slot.is_settled() && self.hole_end(key, true).is_none() {
+				self.cut = Some(self.cut.map_or(key, |cut| cut.min(key)));
+			}
 			let now = self.cache.pool().now_wall();
 			self.lost.expire(now, self.arrival_grace());
 			// Its frames are gone, so it holds nothing a fill could not hold again.
@@ -5105,7 +5113,16 @@ impl TrackState {
 			return false;
 		};
 		let reached = matches!(self.outcome, Outcome::Sealed(_)) || self.reaches(fin);
-		reached && !self.owes(fin) && self.lookup.range(..fin).all(|(_, slot)| slot.is_settled())
+		reached
+			&& !self.cut_below(fin)
+			&& !self.owes(fin)
+			&& self.lookup.range(..fin).all(|(_, slot)| slot.is_settled())
+	}
+
+	/// Whether a group below `fin` was given up unfinished and reclaimed, so `fin` never
+	/// settles clean.
+	fn cut_below(&self, fin: u64) -> bool {
+		self.cut.is_some_and(|cut| cut < fin)
 	}
 
 	/// Record that the end settled before a write that could reopen it: an abort, a late
@@ -5402,11 +5419,14 @@ impl TrackState {
 		if self.is_complete() {
 			// An abort after the end settled keeps the clean end; until then a group below it
 			// may still abort, which would cut the track off, so wait for each slot to settle
-			// ([`Slot::is_settled`]). One whose last serving copy aborts leaves the outcome to
-			// the track's own abort or drop.
+			// ([`Slot::is_settled`]). One whose last serving copy aborts, even once reclaimed
+			// ([`Self::cut`]), leaves the outcome to the track's own abort or drop.
 			if self.outcome.aborted().is_none()
 				&& let Some(fin) = self.final_key()
 			{
+				if self.cut_below(fin) {
+					return Poll::Pending;
+				}
 				for (_, slot) in self.lookup.range(..fin).filter(|(_, slot)| !slot.is_settled()) {
 					// Watch every copy, since a serving head that aborts hands the slot back to
 					// the live group, then judge again so a copy closing meanwhile is seen.
@@ -5450,14 +5470,10 @@ impl TrackState {
 		}
 	}
 
-	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now, no copy held
-	/// on it may still take the group, and no unsettled end waits on it: there the slot keeps
-	/// the end from settling clean, leaving the outcome to the track's own abort or drop (see
-	/// [`Self::poll_outcome`]).
+	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now and no copy
+	/// held on it may still take the group.
 	fn reclaim_abandoned(&mut self, key: u64) {
-		let holds_end =
-			self.outcome.end().is_some_and(|end| !end.settled()) && self.final_key().is_some_and(|fin| key < fin);
-		if !holds_end && !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
+		if !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
 			self.reclaim_aborted(key);
 		}
 	}
@@ -27793,6 +27809,46 @@ mod test {
 		producer.abort(Error::Timeout).unwrap();
 		let res = consumer.recv_group().now_or_never().expect("should not block");
 		assert!(matches!(res, Err(Error::Timeout)));
+	}
+
+	/// A group given up unfinished holds the end open once the track reclaims its slot,
+	/// whether the end was declared before or after, so a track abort cuts the track off.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_reclaimed_aborted_group_still_holds_the_end() {
+		let noop = kio::Waiter::noop();
+		for declared_first in [false, true] {
+			let mut producer = track_producer("test", Info::timed());
+			let consumer = producer.consume();
+
+			let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+			producer
+				.create_empty(group::Info { start: 1 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			if declared_first {
+				producer.finish_at(Position::group(2)).unwrap();
+			}
+			head.abort();
+			assert!(!producer.state.read().lookup.contains_key(&0), "reclaimed at once");
+			if !declared_first {
+				producer.finish_at(Position::group(2)).unwrap();
+			}
+			assert!(producer.poll_closed(&noop).is_pending(), "{declared_first}");
+
+			producer.clone().abort(Error::Timeout).unwrap();
+			let closed = producer.poll_closed(&noop);
+			assert!(
+				matches!(closed, Poll::Ready(Err(Error::Timeout))),
+				"{declared_first}: {closed:?}"
+			);
+			let complete = consumer.poll_complete(&noop);
+			assert!(
+				matches!(complete, Poll::Ready(Err(Error::Timeout))),
+				"{declared_first}: {complete:?}"
+			);
+		}
 	}
 
 	/// A local session closing is a dead route to the origin, not finished content, so a

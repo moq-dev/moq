@@ -1493,6 +1493,11 @@ export class Producer {
 	// `detach`.
 	#detached = new Set<GroupProducer>();
 	#detachedKept = 0;
+	// The lowest key whose live copy failed unfinished for now and left the cache: an end above it
+	// never settles clean, leaving the outcome to the track's own abort or close, as the entry would
+	// have had it stayed. One key, so nothing grows with the groups given up. Mirrors the Rust
+	// `TrackState::cut`.
+	#cut: bigint | undefined;
 	// The cached groups' checked starts, sorted by key, so a first frame finds its
 	// neighbors' with a search.
 	#bounds: CheckedStart[] = [];
@@ -2764,6 +2769,15 @@ export class Producer {
 	// Drop a cached group's mirror from every sink so no consumer can pin it, the cache pool
 	// having reclaimed it for idling, or a new copy having replaced it.
 	#evict(entry: CachedGroup): void {
+		const closed = entry.group.closed.peek();
+		const start = entry.group.start;
+		if (
+			!entry.fetched &&
+			closed instanceof Error &&
+			!EVICTED.has(closed) &&
+			holeEnd(this.#state.drops, start, true) === undefined
+		)
+			this.#cut = this.#cut === undefined ? start : min(this.#cut, start);
 		// Reclaiming a group the publisher never closed ends it as the gap it is, before
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
@@ -3758,6 +3772,7 @@ export class Producer {
 		const end = this.#state.end.peek();
 		if (end === undefined) return false;
 		const final = finalKey(end.at);
+		if (this.#cut !== undefined && this.#cut < final) return false;
 		if (!reaches(this.#received, this.#state.drops, end) || this.#owes(final)) return false;
 		for (const { group, fetched } of this.#cache) {
 			if (group.start >= final) continue;

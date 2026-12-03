@@ -4229,6 +4229,33 @@ test("closed settles once the cache evicts the last open group below the end", a
 	}
 });
 
+// As in Rust, a group its producer aborted unfinished holds a later end open even once the cache
+// reclaims it, so a track abort after the end cuts the track off.
+test("a group aborted before the end is declared still holds it once reclaimed", async () => {
+	const clock = manualTime(10_000);
+	try {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+		const last = hooks.appendNext(producer);
+		last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+		last.finish();
+		head.abort();
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		await settle();
+		expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+
+		producer.finishAt({ group: 2n, frame: 0 });
+		await settle();
+		expect(producer.closed.peek()).toBeUndefined();
+		const abort = new Error("boom");
+		producer.abort(abort);
+		expect(producer.closed.peek()).toBe(abort);
+	} finally {
+		clock.installed.close();
+	}
+});
+
 test("finish is not terminal: closed settles once the groups below the end finish", async () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
