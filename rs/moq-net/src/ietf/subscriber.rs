@@ -5464,24 +5464,29 @@ impl Subscriber {
 		kio::wait(|waiter| status.poll(waiter, self, broadcast_path, track_name, group_fetches, gate)).await
 	}
 
-	/// The answer to a TRACK_STATUS: TRACK_STATUS_OK, or the publisher's refusal as an error.
+	/// The answer to a TRACK_STATUS: TRACK_STATUS_OK, or the publisher's refusal as the inner
+	/// error. The outer error is a reply we could not read as either.
 	fn poll_read_track_status_response(
 		&self,
 		reader: &mut Reader<crate::transport::boxed::RecvStream, Version>,
 		messages: &mut super::request_stream::Messages,
 		waiter: &kio::Waiter,
-	) -> Poll<Result<ietf::TrackStatusOk, Error>> {
+	) -> Poll<Result<Result<ietf::TrackStatusOk, Error>, Error>> {
 		let super::request_stream::Framed(type_id, body) = ready!(messages.poll_message(reader, waiter))?;
 		let mut data = body.decoder(self.version);
 
 		let code = match type_id {
 			id if id == ietf::TrackStatusOk::ID => {
-				return Poll::Ready(Ok(ietf::TrackStatusOk::decode_msg(&mut data, self.version)?));
+				return Poll::Ready(Ok(Ok(ietf::TrackStatusOk::decode_msg(&mut data, self.version)?)));
 			}
 			ietf::RequestError::ID if true => ietf::RequestError::decode_msg(&mut data, self.version)?.error_code,
 			_ => return Poll::Ready(Err(Error::UnexpectedMessage)),
 		};
-		Poll::Ready(Err(request::from_code(code, request::Kind::TrackStatus, self.version)))
+		Poll::Ready(Ok(Err(request::from_code(
+			code,
+			request::Kind::TrackStatus,
+			self.version,
+		))))
 	}
 }
 
@@ -5864,7 +5869,8 @@ enum LearnStep {
 	Answered {
 		asked: Asked,
 		stream: Stream<Transport, Version>,
-		response: Result<ietf::TrackStatusOk, Error>,
+		/// The peer's answer, its refusal the inner error; the outer one a reply we could not read.
+		response: Result<Result<ietf::TrackStatusOk, Error>, Error>,
 	},
 	/// The status was refused with `err`: waiting for a fetch sent alongside to learn the
 	/// track from its FETCH_OK, failing with `err` once none is left to.
@@ -6019,7 +6025,7 @@ impl LearnTrackStatus {
 				} => {
 					// A track that needs a property we do not understand is not forwarded.
 					let flate = match &response {
-						Ok(_) => match this.peer_setup.poll_get(waiter) {
+						Ok(Ok(_)) => match this.peer_setup.poll_get(waiter) {
 							Poll::Ready(peer) => peer.flate,
 							Poll::Pending => {
 								self.step = LearnStep::Answered {
@@ -6030,11 +6036,17 @@ impl LearnTrackStatus {
 								return Poll::Pending;
 							}
 						},
-						Err(_) => false,
+						_ => false,
 					};
 					let ok = match response {
-						Ok(ok) => ok,
+						Ok(Ok(ok)) => ok,
+						// Only the peer's own refusal can be answered by a FETCH_OK instead.
 						Err(err) => {
+							tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status failed");
+							drop(stream);
+							return asked.reject(err);
+						}
+						Ok(Err(err)) => {
 							tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
 							drop(stream);
 							self.step = LearnStep::Fetching {
@@ -7512,6 +7524,14 @@ impl kio::Task for ServeFill {
 	}
 }
 
+/// Why a FETCH_OK's end cannot be taken.
+enum AnswerEnd {
+	/// The End Object cannot be made exclusive.
+	Overflow,
+	/// The end, made exclusive, lies outside what the FETCH asked for.
+	Outside(ietf::Location),
+}
+
 /// Fetches a run of groups from the publisher to fill cache misses, with one standalone
 /// (or draft-22 filtered) FETCH for this subscription's track. It asks from the frame the
 /// reader wants in the first group through the end of the last, so a publisher that
@@ -7652,15 +7672,20 @@ impl FetchRun {
 					}
 				},
 				FetchRunStep::Answer(mut req) => match self.poll_answer(waiter, &mut req) {
-					Poll::Ready(SetupResponse::Response(Ok(ok))) => {
-						if let Some(fetched) = &self.fetched {
-							fetched.resolve(Ok(ietf::TrackStatusOk {
-								largest: ok.largest,
-								properties: ok.properties.clone(),
-							}));
+					// An answer ending where it cannot fails at once: it needs no timing to judge,
+					// and it describes no track.
+					Poll::Ready(SetupResponse::Response(Ok(ok))) => match self.answer_end(&ok) {
+						Err(bad) => self.bad_answer(req, bad),
+						Ok(_) => {
+							if let Some(fetched) = &self.fetched {
+								fetched.resolve(Ok(ietf::TrackStatusOk {
+									largest: ok.largest,
+									properties: ok.properties.clone(),
+								}));
+							}
+							FetchRunStep::Timescale(req, ok)
 						}
-						FetchRunStep::Timescale(req, ok)
-					}
+					},
 					Poll::Ready(SetupResponse::Cancelled(err)) => self.cancel(req, err),
 					Poll::Ready(SetupResponse::Response(Err(err))) => {
 						tracing::debug!(%err, groups = ?self.run, "group fetch refused");
@@ -7932,10 +7957,9 @@ impl FetchRun {
 		Self::close(req)
 	}
 
-	/// Settle what FETCH_OK covers and hand the run to its fetch stream, or end the request
-	/// when the answer covers nothing it can take.
-	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: ObjectTiming) -> FetchRunStep {
-		let (run, last, start) = (self.run.clone(), self.last, self.start);
+	/// Where FETCH_OK says the answer ends, and whether that is the end this FETCH asked for
+	/// rather than one the peer named.
+	fn answer_end(&self, ok: &ietf::FetchOk) -> Result<(ietf::Location, bool), AnswerEnd> {
 		// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
 		// draft-22's End Location, or without one at the end this FETCH asked for, the whole
 		// of its last group (section 3.2).
@@ -7943,32 +7967,54 @@ impl FetchRun {
 		// Draft-22's End Location is inclusive; older drafts spell a bounded object one past it.
 		let mut end = ok.end_location;
 		if self.draft20 && !requested {
-			let Some(object) = end.object.checked_add(1) else {
-				return self.refuse(req, run, Error::ProtocolViolation);
-			};
-			end.object = object;
+			end.object = end.object.checked_add(1).ok_or(AnswerEnd::Overflow)?;
 		}
+		// Draft-22's answer ends at or after its start and never past the requested end, which
+		// a publisher following section 9.11 cuts at the Largest Object.
+		if self.draft20
+			&& !requested
+			&& (end.group < self.run.start
+				|| end.group > self.last
+				|| (end.group == self.run.start && end.object <= self.start))
+		{
+			return Err(AnswerEnd::Outside(end));
+		}
+		Ok((end, requested))
+	}
+
+	/// End a request whose FETCH_OK ends where it cannot: the run's groups fail with a
+	/// protocol violation, and an end outside the request closes the session.
+	fn bad_answer(&self, req: FetchRequest, bad: AnswerEnd) -> FetchRunStep {
+		let run = self.run.clone();
+		match bad {
+			AnswerEnd::Overflow => self.refuse(req, run, Error::ProtocolViolation),
+			AnswerEnd::Outside(end) => {
+				let err = Error::ProtocolViolation;
+				tracing::warn!(groups = ?run, ?end, "FETCH_OK's End Location is outside the requested range");
+				self.this.session.clone().close(
+					super::error::to_session_code(&SessionError::from(&err)),
+					err.to_string().as_ref(),
+				);
+				self.fill.reject_groups(run, err);
+				FetchRunStep::Done
+			}
+		}
+	}
+
+	/// Settle what FETCH_OK covers and hand the run to its fetch stream, or end the request
+	/// when the answer covers nothing it can take.
+	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: ObjectTiming) -> FetchRunStep {
+		let (run, last, start) = (self.run.clone(), self.last, self.start);
+		// Validated as it arrived, before accepting a group or letting End of Track mark where
+		// the track ends.
+		let (end, requested) = match self.answer_end(&ok) {
+			Ok(end) => end,
+			Err(bad) => return self.bad_answer(req, bad),
+		};
 
 		// Before draft-22, Object 0 covers the whole named group. Legacy answers one
 		// group past it still pass the exclusive comparison below.
 		let whole_last = requested || (!self.draft20 && end.group == last && end.object == 0);
-
-		// Draft-22's answer ends at or after its start and never past the requested end, which
-		// a publisher following section 9.11 cuts at the Largest Object. Validate before accepting a group or letting End of
-		// Track mark where the track ends.
-		if self.draft20
-			&& !requested
-			&& (end.group < run.start || end.group > last || (end.group == run.start && end.object <= start))
-		{
-			let err = Error::ProtocolViolation;
-			tracing::warn!(groups = ?run, ?end, "FETCH_OK's End Location is outside the requested range");
-			self.this.session.clone().close(
-				super::error::to_session_code(&SessionError::from(&err)),
-				err.to_string().as_ref(),
-			);
-			self.fill.reject_groups(run, err);
-			return FetchRunStep::Done;
-		}
 
 		// The publisher knows where the track ends, which a range FETCH downstream needs.
 		if ok.end_of_track {
@@ -11077,6 +11123,46 @@ mod tests {
 		}
 	}
 
+	/// What a fetch-only read of group `group` learns of its track when the peer answers its
+	/// TRACK_STATUS with `status` and its FETCH with `fetch_ok`, or a timeout while it waits.
+	async fn learned_info(
+		version: Version,
+		group: u64,
+		status: Vec<u8>,
+		fetch_ok: Vec<u8>,
+	) -> Result<Result<crate::track::Info, Error>, kio::clock::Elapsed> {
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![status, fetch_ok]);
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			Control::new(false),
+			None,
+			peer::PeerSetup::declared(peer::Peer::default()),
+			crate::Hop::new(1).unwrap(),
+			None,
+			version,
+			tasks,
+			Default::default(),
+		);
+
+		let producer = crate::broadcast::Info::default().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let track = consumer.track("video").unwrap();
+		let mut fetch = Box::pin(track.fetch_group(group, None));
+		assert!(futures::poll!(fetch.as_mut()).is_pending());
+		let request = dynamic.requested_track().await.expect("no track requested");
+		let mut running = subscriber;
+		let _serving = kio::clock::sim::spawn(async move {
+			running
+				.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+				.await
+		});
+		kio::clock::timeout(Duration::from_secs(1), track.info()).await
+	}
+
 	/// A TRACK_STATUS_OK describing a track we cannot process refuses it for good: no FETCH_OK
 	/// that leaves the property out gets to accept it instead.
 	#[kio::test]
@@ -11105,41 +11191,64 @@ mod tests {
 				},
 				version,
 			);
-			let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![status_ok, fetch_ok]);
-			let (tasks, _task_set) = crate::util::TaskSet::new();
-			let subscriber = Subscriber::new(
-				crate::clock::sim(),
-				crate::driver::Transport::new(session.clone()),
-				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-				Control::new(false),
-				None,
-				peer::PeerSetup::declared(peer::Peer::default()),
-				crate::Hop::new(1).unwrap(),
-				None,
-				version,
-				tasks,
-				Default::default(),
-			);
-
-			let producer = crate::broadcast::Info::default().produce();
-			let mut dynamic = producer.requests();
-			let consumer = producer.consume();
-			let track = consumer.track("video").unwrap();
-			let mut fetch = Box::pin(track.fetch_group(0, None));
-			assert!(futures::poll!(fetch.as_mut()).is_pending());
-			let request = dynamic.requested_track().await.expect("no track requested");
-			let mut running = subscriber;
-			let _serving = kio::clock::sim::spawn(async move {
-				running
-					.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
-					.await
-			});
-			let info = kio::clock::timeout(Duration::from_secs(1), track.info()).await;
+			let info = learned_info(version, 0, status_ok, fetch_ok).await;
 			assert!(
 				matches!(info, Ok(Err(Error::UnsupportedExtension))),
 				"{version}: the track was not refused: {info:?}"
 			);
 		}
+	}
+
+	/// Only the peer's refusal falls back to a FETCH_OK: a reply that is no answer to
+	/// TRACK_STATUS fails the read with it, whatever the fetch says.
+	#[kio::test]
+	async fn an_unreadable_track_status_reply_is_not_answered_by_fetch_ok() {
+		let version = Version::Draft22;
+		let fetch_ok = message(
+			ietf::FetchOk::ID,
+			&ietf::FetchOk {
+				end_of_track: false,
+				end_location: ietf::Location { group: 0, object: 0 },
+				largest: None,
+				properties: Default::default(),
+			},
+			version,
+		);
+		// A FETCH_OK on the TRACK_STATUS stream answers nothing it asked.
+		let info = learned_info(version, 0, fetch_ok.clone(), fetch_ok).await;
+		assert!(
+			matches!(info, Ok(Err(Error::UnexpectedMessage))),
+			"the reply was not refused: {info:?}"
+		);
+	}
+
+	/// A FETCH_OK whose end lies outside what the FETCH asked for describes no track: the
+	/// session closes on it instead of accepting the track from it.
+	#[kio::test]
+	async fn a_fetch_ok_outside_its_request_describes_no_track() {
+		let version = Version::Draft23;
+		let refused = message(
+			ietf::RequestError::ID,
+			&ietf::RequestError {
+				error_code: 3,
+				reason_phrase: "TRACK_STATUS is not supported".into(),
+				retry_interval: 0,
+			},
+			version,
+		);
+		// Asked for group 4; the answer claims to end in group 9.
+		let fetch_ok = message(
+			ietf::FetchOk::id(version),
+			&ietf::FetchOk {
+				end_of_track: false,
+				end_location: ietf::Location { group: 9, object: 0 },
+				largest: Some(ietf::Location { group: 9, object: 0 }),
+				properties: Default::default(),
+			},
+			version,
+		);
+		let info = learned_info(version, 4, refused, fetch_ok).await;
+		assert!(matches!(info, Ok(Err(_))), "the track was accepted: {info:?}");
 	}
 
 	/// Query-only and fetch-only demand fail with the peer's TRACK_STATUS refusal,
