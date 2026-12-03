@@ -7,8 +7,6 @@ name: Release Swift FFI
 # (release-swift-lib.yml) and versions independently.
 
 on:
-  # The tag coordinator supplies shared default-feature artifacts. Manual
-  # calls and Go's dry-runs still build their own target subset.
   workflow_dispatch:
 
 permissions:
@@ -56,7 +54,9 @@ jobs:
     needs: [build, blockers]
     if: github.ref_type == 'tag'
     uses: ./.github/workflows/publish-swift-ffi.yml
-    secrets: inherit
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
     with:
       version: ${{ needs.build.outputs.version }}
     permissions:

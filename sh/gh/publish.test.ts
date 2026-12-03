@@ -53,10 +53,14 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	// on `release`, a ref the `publish` Environment admits.
 	const shared = await read("release-shared-ffi");
 	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true, publish: true });
-	for (const language of ["go", "swift", "kotlin"]) expect(shared.jobs[language].secrets).toBe("inherit");
+	expect(shared.jobs.kotlin.secrets).toBe("inherit");
 	for (const language of ["go", "swift"]) {
 		const manual = await read(`release-${language}-ffi`);
-		expect(manual.jobs.publish.secrets).toBe("inherit");
+		const keys = ["APP_CLIENT_ID", "APP_PRIVATE_KEY"];
+		if (language === "go") keys.push("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY");
+		const secrets = Object.fromEntries(keys.map((key) => [key, `\${{ secrets.${key} }}`]));
+		expect(manual.jobs.publish.secrets).toEqual(secrets);
+		expect(shared.jobs[language].secrets).toBe("inherit");
 	}
 	expect(shared.jobs.build.secrets).toBeUndefined();
 	const ffi = await read("release-kt-ffi");

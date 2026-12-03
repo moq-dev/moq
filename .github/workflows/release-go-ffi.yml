@@ -7,8 +7,6 @@ name: Release Go FFI
 # (release-go.yml), which also auto-bumps its require to each new ffi here.
 
 on:
-  # The tag coordinator supplies shared default-feature artifacts. Manual
-  # calls and nightly dry-runs still build their own target subset.
   workflow_dispatch:
 
 permissions:
@@ -58,6 +56,10 @@ jobs:
     needs: [build, blockers]
     if: github.ref_type == 'tag'
     uses: ./.github/workflows/publish-go-ffi.yml
-    secrets: inherit
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
     with:
       version: ${{ needs.build.outputs.version }}
