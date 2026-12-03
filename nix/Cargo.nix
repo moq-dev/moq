@@ -20396,6 +20396,11 @@ rec {
               { target, features }: (("linux" == target."os" or null) && ("gnu" == target."env" or null));
           }
           {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -38154,9 +38159,9 @@ rec {
       };
       "pin-project-lite" = rec {
         crateName = "pin-project-lite";
-        version = "0.2.17";
+        version = "0.2.19";
         edition = "2018";
-        sha256 = "1kfmwvs271si96zay4mm8887v5khw0c27jc9srw1a75ykvgj54x8";
+        sha256 = "1zhg936sbx39c5mxhs1y9b2xdg3wd2bfxmzzyb9and0v0bawh87i";
         libName = "pin_project_lite";
 
       };

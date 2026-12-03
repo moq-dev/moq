@@ -64,7 +64,7 @@ const trackShape = {
 	// Non-standard: maximum delay (ms) between consecutive frames on this track.
 	// The player's buffer must be at least this large to avoid underruns.
 	// Mirrors the `jitter` field in the hang catalog.
-	jitter: z.optional(z.number()),
+	jitter: z.optional(z.number().check(z.nonnegative())),
 
 	// Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
 	// Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
@@ -78,8 +78,17 @@ export const TrackSchema = z.object(trackShape);
 /** A single track in an MSF catalog, including its codec and media properties. */
 export type Track = z.infer<typeof TrackSchema>;
 
+/** The default MSF catalog track name. */
+export const DEFAULT_NAME = "catalog";
+
+const metadata = {
+	generatedAt: z.optional(z.int().check(z.nonnegative())),
+	isComplete: z.optional(z.boolean()),
+};
+
 /** Zod schema for the top-level MSF catalog: a version-agnostic snapshot of tracks. */
 export const CatalogSchema = z.object({
+	...metadata,
 	tracks: z.array(TrackSchema),
 	// The application extension: root members beyond the ones MSF defines, kept
 	// verbatim. An extension adds a section here, e.g. the `mpegts` section of
@@ -132,6 +141,7 @@ const WireTrackSchema = z.object({
 });
 
 const WireCatalogSchema = z.object({
+	...metadata,
 	// draft-00 used the number 1; draft-01 uses a "draft-XX" string. Accept both.
 	version: z.union([z.literal(1), z.string()]),
 	tracks: z.optional(z.array(WireTrackSchema)),
@@ -197,7 +207,12 @@ export function encode(catalog: Catalog): Uint8Array {
 	// Null prototype: a `__proto__` member of the extension must land as an own property.
 	// Assigning it to an ordinary object would invoke the prototype setter instead, dropping
 	// the member from the encoded catalog.
-	const wire: Record<string, unknown> = Object.assign(Object.create(null), { version: VERSION, tracks });
+	const wire: Record<string, unknown> = Object.assign(Object.create(null), {
+		version: VERSION,
+		tracks,
+		generatedAt: catalog.generatedAt,
+		isComplete: catalog.isComplete,
+	});
 	if (initDataList.length > 0) wire.initDataList = initDataList;
 
 	// Extension members are written flat, so one named after a field MSF defines would
@@ -290,7 +305,12 @@ export function decode(raw: Uint8Array): Catalog {
 		return track;
 	});
 
-	return Object.keys(ext).length > 0 ? { tracks, ext } : { tracks };
+	return {
+		tracks,
+		...(wire.generatedAt !== undefined && { generatedAt: wire.generatedAt }),
+		...(wire.isComplete !== undefined && { isComplete: wire.isComplete }),
+		...(Object.keys(ext).length > 0 && { ext }),
+	};
 }
 
 /** Read and decode the next catalog frame from a track, or undefined if the track ended. */

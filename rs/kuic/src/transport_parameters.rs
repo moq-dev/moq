@@ -101,6 +101,10 @@ macro_rules! make_struct {
             /// The endpoint accepts RESET_STREAM_AT frames
             pub(crate) reset_stream_at: bool,
 
+            /// The largest path ID the endpoint lets its peer use at first, if it supports
+            /// multipath (RFC 10069 section 2.1)
+            pub(crate) initial_max_path_id: Option<crate::path::Id>,
+
             // Server-only
             /// The value of the Destination Connection ID field from the first Initial packet sent
             /// by the client
@@ -139,6 +143,7 @@ macro_rules! make_struct {
                     grease_quic_bit: false,
                     min_ack_delay: None,
                     reset_stream_at: false,
+                    initial_max_path_id: None,
 
                     original_dst_cid: None,
                     retry_src_cid: None,
@@ -381,6 +386,14 @@ impl TransportParameters {
 						w.write_var(0);
 					}
 				}
+				TransportParameterId::InitialMaxPathId => {
+					if let Some(x) = self.initial_max_path_id {
+						let x = VarInt::from(x);
+						w.write_var(id as u64);
+						w.write_var(x.size() as u64);
+						w.write(x);
+					}
+				}
 				id => {
 					macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -487,6 +500,20 @@ impl TransportParameters {
 						return Err(Error::Malformed);
 					}
 					params.reset_stream_at = true;
+				}
+				TransportParameterId::InitialMaxPathId => {
+					if params.initial_max_path_id.is_some() {
+						return Err(Error::Malformed);
+					}
+					// Read within the declared length, so a short one never takes the next
+					// parameter's bytes for the value
+					let mut field = r.take(len);
+					let max = field.get::<VarInt>()?;
+					if field.has_remaining() {
+						return Err(Error::Malformed);
+					}
+					// RFC 10069 section 2.1: past 2^32-1 is a TRANSPORT_PARAMETER_ERROR
+					params.initial_max_path_id = Some(crate::path::Id::from_varint(max).ok_or(Error::IllegalValue)?);
 				}
 				_ => {
 					macro_rules! parse {
@@ -659,11 +686,14 @@ pub(crate) enum TransportParameterId {
 	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-6
 	MaxReceiveTimestampsPerAck = 0x4AC07,
 	ReceiveTimestampsExponent = 0x4AC26,
+
+	// https://www.rfc-editor.org/rfc/rfc10069#section-2.1
+	InitialMaxPathId = 0x3E,
 }
 
 impl TransportParameterId {
 	/// Array with all supported transport parameter IDs
-	const SUPPORTED: [Self; 24] = [
+	const SUPPORTED: [Self; 25] = [
 		Self::MaxIdleTimeout,
 		Self::MaxUdpPayloadSize,
 		Self::InitialMaxData,
@@ -688,6 +718,7 @@ impl TransportParameterId {
 		Self::ResetStreamAt,
 		Self::MaxReceiveTimestampsPerAck,
 		Self::ReceiveTimestampsExponent,
+		Self::InitialMaxPathId,
 	];
 }
 
@@ -726,6 +757,7 @@ impl TryFrom<u64> for TransportParameterId {
 			id if Self::ResetStreamAt == id => Self::ResetStreamAt,
 			id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
 			id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
+			id if Self::InitialMaxPathId == id => Self::InitialMaxPathId,
 			_ => return Err(()),
 		};
 		Ok(param)
@@ -770,6 +802,7 @@ mod test {
 			reset_stream_at: true,
 			max_receive_timestamps_per_ack: 32u32.into(),
 			receive_timestamps_exponent: 3u32.into(),
+			initial_max_path_id: Some(crate::path::Id(3)),
 			..TransportParameters::default()
 		};
 		params.write(&mut buf);
@@ -983,6 +1016,10 @@ mod test {
 				reset_stream_at: true,
 				..TransportParameters::default()
 			},
+			TransportParameters {
+				initial_max_path_id: Some(crate::path::Id(1)),
+				..TransportParameters::default()
+			},
 		];
 		for params in cases {
 			let mut once = Vec::new();
@@ -1013,5 +1050,55 @@ mod test {
 			TransportParameters::read(Side::Client, &mut buf.as_slice()),
 			Err(Error::Malformed)
 		);
+	}
+
+	/// RFC 10069 section 2.1: an `initial_max_path_id` past 2^32-1 is a
+	/// TRANSPORT_PARAMETER_ERROR, and 2^32-1 itself is the largest path ID allowed
+	#[test]
+	fn read_initial_max_path_id_bounds() {
+		for (value, expected) in [
+			(0, Ok(Some(crate::path::Id(0)))),
+			(u64::from(u32::MAX), Ok(Some(crate::path::Id(u32::MAX)))),
+			(u64::from(u32::MAX) + 1, Err(Error::IllegalValue)),
+			(VarInt::MAX.into_inner(), Err(Error::IllegalValue)),
+		] {
+			let mut buf = Vec::new();
+			let value = VarInt::from_u64(value).unwrap();
+			buf.write_var(TransportParameterId::InitialMaxPathId as u64);
+			buf.write_var(value.size() as u64);
+			buf.write(value);
+			assert_eq!(
+				TransportParameters::read(Side::Client, &mut buf.as_slice()).map(|p| p.initial_max_path_id),
+				expected
+			);
+		}
+	}
+
+	/// An `initial_max_path_id` whose length disagrees with its value is malformed, which `main`
+	/// skipped as an unknown parameter, even where the bytes past it would read as a path ID too
+	/// large; a non-minimal encoding is valid (RFC 9000 section 16)
+	#[test]
+	fn read_initial_max_path_id_length() {
+		for (field, expected) in [
+			(&[2, 0x40, 3][..], Ok(Some(crate::path::Id(3)))),
+			(&[8, 0xc0, 0, 0, 0, 0, 0, 0, 3][..], Ok(Some(crate::path::Id(3)))),
+			// Empty, then a parameter whose ID is 2^32
+			(&[0, 0xc0, 0, 0, 1, 0, 0, 0, 0, 0][..], Err(Error::Malformed)),
+			// One byte, holding the first of an eight-byte varint of 2^32
+			(&[1, 0xc0, 0, 0, 1, 0, 0, 0, 0][..], Err(Error::Malformed)),
+			(&[0][..], Err(Error::Malformed)),
+			(&[0, 0x01, 0x01, 0x07][..], Err(Error::Malformed)),
+			(&[2, 3, 0][..], Err(Error::Malformed)),
+			(&[2, 0x80][..], Err(Error::Malformed)),
+		] {
+			let mut buf = Vec::new();
+			buf.write_var(TransportParameterId::InitialMaxPathId as u64);
+			buf.extend_from_slice(field);
+			assert_eq!(
+				TransportParameters::read(Side::Client, &mut buf.as_slice()).map(|p| p.initial_max_path_id),
+				expected,
+				"{field:x?}"
+			);
+		}
 	}
 }

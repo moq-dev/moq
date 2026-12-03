@@ -1000,9 +1000,12 @@ change alone.
 
 kuic's counted receive and send rows batch operations on warmed connections.
 The endpoint handshake row starts 64 fresh client/server pairs with plaintext
-crypto, with pair teardown outside the count. Compare the full counted
-`endpoint`, `receive`, `sent_packets`, and `streams` targets, including
-`connection_blocked`, against the PR's merge-base with `main`.
+crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
+only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
+of full 1-RTT packets on a connection warmed past its first key update.
+Compare the full counted `endpoint`, `receive`, `sent_packets`, and `streams`
+targets, including `connection_blocked`, against the PR's merge-base with
+`main`.
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's

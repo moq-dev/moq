@@ -5,7 +5,7 @@
 The scheduled Interop workflow passes on `main`, so a red run means a new
 break. Interop has failed every scheduled run since 2026-10-22. Video, a
 release-check member since 2026-12-01, belongs to m0's
-[scheduled CI epic](/quest/m0/nightly/README.md).
+[scheduled CI epic](/quest/m3/ci/nightly/README.md).
 
 ## Waiting
 
@@ -227,7 +227,7 @@ and a triage of Interop runs
 [40344007093](https://github.com/moq-dev/moq/actions/runs/40344007093), and
 [40195571889](https://github.com/moq-dev/moq/actions/runs/40195571889):
 one child per distinct cause, each landing on its own, as the
-[Nightly epic](/quest/m0/nightly/README.md) does.
+[Nightly epic](/quest/m3/ci/nightly/README.md) does.
 
 Not failures: the `FAIL pinned round`, `timeout round`, `empty round`, and
 port-reservation lines are negative self-tests in

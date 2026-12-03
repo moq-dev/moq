@@ -494,6 +494,7 @@ export namespace Meta {
 	}
 	export class Group {
 		close(): void;
+		get end(): bigint | undefined;
 		get index(): number;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
@@ -672,6 +673,7 @@ export const StreamCode: Readonly<{
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
 	readonly Unroutable: StreamCode;
+	readonly WrongSize: StreamCode;
 	readonly app: (code: number) => StreamCode;
 }>;
 

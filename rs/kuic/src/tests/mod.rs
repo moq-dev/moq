@@ -2481,7 +2481,7 @@ fn migration() {
 		.captured_packets
 		.iter()
 		.filter(|payload| {
-			frame::Iter::new(Bytes::copy_from_slice(payload))
+			frame::Iter::new(Bytes::copy_from_slice(payload), false)
 				.unwrap()
 				.any(|frame| matches!(frame, Ok(Frame::PathChallenge(_))))
 		})
@@ -4244,6 +4244,39 @@ fn client_probe_acknowledges_ack_only_initial() {
 	);
 }
 
+/// A server that sends HANDSHAKE_DONE before the client sent its Handshake flight leaves the client
+/// no Initial keys, which it would otherwise drop only on sending that flight
+#[test]
+fn early_handshake_done_drops_initial_keys() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let server = pair.server.addr;
+	// HANDSHAKE_DONE behind the server's flight, which the client takes without transmitting
+	let now = pair.time;
+	let done = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Data, &[0x1e]);
+	pair.client.inbound.push_back((now, None, done.as_slice().into()));
+	pair.client.receive_only(now, server);
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+
+	// An Initial PING the client still held keys for would be read
+	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
+	let ping = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Initial, &[0x01]);
+	pair.client.inbound.push_back((now, None, ping.as_slice().into()));
+	pair.client.receive_only(now, server);
+	let client = pair.client_conn_mut(client_ch);
+	// A closed connection would leave it unread too
+	assert!(client.error().is_none());
+	assert_eq!(client.largest_received(SpaceId::Initial), largest);
+}
+
 /// The ack-eliciting frames the client has sent, which its probes carry
 fn client_probes(pair: &mut Pair, ch: ConnectionHandle) -> u64 {
 	let stats = pair.client_conn_mut(ch).stats();
@@ -5717,7 +5750,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
-	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into())
+	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into(), false)
 		.unwrap()
 		.collect::<Result<Vec<_>, _>>()
 		.unwrap();

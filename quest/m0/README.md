@@ -5,15 +5,18 @@
 Everything that blocks a release, of any kind: the cut, a release-plz patch,
 or a backport waits while m0 holds a quest (decided 2026-12-01, see the
 [questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
-operational work: the scheduled suites moq's release checks share with Nightly
-passing (the release checks themselves moved to m3 on 2026-12-03), and the regressions and flakes a Nightly batch or release check finds
-in one of those suites.
+operational work: the regressions and flakes a Nightly batch or release check
+finds in a suite the release checks run. The release checks and
+[scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md) moved to m3's
+ci epic on 2026-12-03 and gate no release.
 Interop gates no release. CI cost and `release`-line work that need not block a
 release live in m3, including the ci epic.
 
 ## Plan
 
 Decided 2026-12-01 (maintainer, cross-repo release model): ✅ every release candidate runs `release-checks.yml` (the nightly suites less Interop and weekly ones) on itself, ✅ batches are signal and alerts only, ✅ Interop is never a release gate, and ✅ x86_64 macOS leaves CI and release artifacts. This supersedes the 2026-11-30 rule that a red scheduled run blocks releases, and the 2026-11-29 rule below that green Interop is a cut blocker.
+
+Decided 2026-12-03 (maintainer, [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386#issuecomment-7382273392)): ✅ [scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md) moved to m3's ci epic, next to release checks, so m0 empties and 0.22.0 can be cut with its three unreproduced flakes ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467), [moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468), [moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)) open as issues (rejected: keeping it in m0 until every member passes).
 
 Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) moved to m3's ci epic and no longer gate the 0.22.0 cut, since they wait on kixel-ai/quest work the maintainer parked (superseding the placement below).
 
@@ -35,7 +38,7 @@ Here, js-listing-synced-order and release-attest-backport moved. The
 interop-green and nightly epics stay as cut blockers, and
 the test-flakes-5 epic stays because its interop finish-lane flakes fail the
 Interop run the cut's gate runs. (Superseded 2026-12-01: both moved to m3,
-above.) The ci epic and repeatable-instruction-counts
+above; the nightly epic followed on 2026-12-03.) The ci epic and repeatable-instruction-counts
 moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).
 
 The release API gates (#3829..#3878) and the release that followed them are

@@ -69,7 +69,7 @@ export const PeerSchema = z.object({
 	 * Absent from a relay that predates it: read that as the leaf alone. */
 	chain: z.optional(z.array(z.string())),
 	/** The certificate's notAfter, as unix seconds. */
-	expires: z.optional(z.int()),
+	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
 });
@@ -185,7 +185,7 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
-		duration: z.number(),
+		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
 	}),

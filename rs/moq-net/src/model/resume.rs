@@ -19372,10 +19372,14 @@ mod test {
 		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 0));
 		sub.hold(Some(0));
 		// The pool runs short, and drop polls settle the records under the debt.
+		// The groups the debt evicts unread are named dropped, never the held one.
 		pool.resize(1);
+		let mut groups = Vec::new();
 		for key in 1..4 {
-			let _group = source.create_group(Frame::new(ts(key), vec![0u8; 4096])).unwrap();
-			assert!(sub.poll_drop(&waiter).is_pending());
+			groups.push(source.create_group(Frame::new(ts(key), vec![0u8; 4096])).unwrap());
+			while let Poll::Ready((dropped, _)) = sub.poll_drop(&waiter) {
+				assert!(!dropped.contains(&0), "{key}: {dropped:?}");
+			}
 		}
 		assert!(
 			!sub.resumed().copy_folded(0),

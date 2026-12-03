@@ -202,6 +202,7 @@ void main() {
       ));
     }
     expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
+    expect(read.index(), 2);
     expect(await meta.recvGroup().timeout(timeout), isNull);
     meta.cancel();
     broadcast.close();
