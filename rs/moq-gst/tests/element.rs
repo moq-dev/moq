@@ -608,14 +608,30 @@ fn a_pipeline_description_names_the_track() {
 }
 
 #[test]
-fn a_pipeline_description_configures_quic_timeouts() {
+fn pipeline_idle_timeouts_round_trip_through_both_factories() {
 	init();
-	let sink = gst::parse::launch(
-		"moqsink url=https://127.0.0.1:1 broadcast=test quic-idle-timeout=15000 quic-ping-interval=2000",
-	)
-	.expect("parse the description");
-	assert_eq!(sink.property::<u64>("quic-idle-timeout"), 15_000);
-	assert_eq!(sink.property::<u64>("quic-ping-interval"), 2_000);
+	for factory in ["moqsink", "moqsrc"] {
+		for (argument, expected) in [
+			("", None),
+			(" quic-idle-timeout=none", Some("none")),
+			(" quic-idle-timeout=10s", Some("10s")),
+		] {
+			let element = gst::parse::launch(&format!("{factory} quic-ping-interval=2000{argument}"))
+				.expect("parse the description");
+			assert_eq!(element.property::<u64>("quic-ping-interval"), 2_000);
+			let property = "quic-idle-timeout";
+			let saved = element.property_value(property);
+			assert_eq!(saved.get::<Option<String>>().unwrap().as_deref(), expected);
+
+			let restored = gst::ElementFactory::make(factory)
+				.build()
+				.expect("create fresh element");
+			restored.set_property_from_value(property, &saved);
+			assert_eq!(restored.property::<Option<String>>(property).as_deref(), expected);
+			restored.set_property(property, None::<&str>);
+			assert_eq!(restored.property::<Option<String>>(property), None);
+		}
+	}
 }
 
 #[test]
@@ -1557,17 +1573,17 @@ fn a_failed_first_connect_errors_without_retrying() {
 	);
 }
 
-// Both element factories expose the same connection syntax, and refuse unknown versions
+// Both element factories refuse invalid connection settings
 // before opening a transport rather than silently offering the defaults.
 #[test]
 fn parsed_connection_properties_are_shared_and_validated() {
 	init();
 	for factory in ["moqsink", "moqsrc"] {
-		let element = gst::parse::launch(&format!("{factory} url=https://127.0.0.1:1 broadcast=test connect-version=moq-lite-99 quic-idle-timeout=15000 quic-ping-interval=0"))
-			.expect("parse the shared property syntax");
-		assert_eq!(element.property::<u64>("quic-idle-timeout"), 15_000);
-		assert_eq!(element.property::<u64>("quic-ping-interval"), 0);
-		assert_eq!(element.set_state(gst::State::Paused), Err(gst::StateChangeError));
-		element.set_state(gst::State::Null).unwrap();
+		for setting in ["connect-version=moq-lite-99", "quic-idle-timeout=15000"] {
+			let element = gst::parse::launch(&format!("{factory} url=https://127.0.0.1:1 broadcast=test {setting}"))
+				.expect("parse the shared property syntax");
+			assert_eq!(element.set_state(gst::State::Paused), Err(gst::StateChangeError));
+			element.set_state(gst::State::Null).unwrap();
+		}
 	}
 }

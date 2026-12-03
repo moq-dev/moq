@@ -2623,10 +2623,10 @@ mod tests {
 				"{name} does not declare MUTABLE_READY"
 			);
 		}
-		for (name, value) in [("quic-idle-timeout", 10_000), ("quic-ping-interval", 0)] {
-			assert_eq!(spec(&sink, name).value_type(), u64::static_type());
-			assert_eq!(sink.property::<u64>(name), value);
-		}
+		assert_eq!(spec(&sink, "quic-idle-timeout").value_type(), String::static_type());
+		assert_eq!(sink.property::<Option<String>>("quic-idle-timeout"), None);
+		assert_eq!(spec(&sink, "quic-ping-interval").value_type(), u64::static_type());
+		assert_eq!(sink.property::<u64>("quic-ping-interval"), 0);
 		assert_eq!(spec(&sink, "linger").default_value().get::<u64>(), Ok(30_000));
 		assert_eq!(
 			sink.property::<u64>("cache-expiry"),
@@ -2663,7 +2663,7 @@ mod tests {
 		let sink = sink();
 		sink.set_property("url", "https://relay.example.com/anon");
 		sink.set_property("broadcast", "test");
-		sink.set_property("quic-idle-timeout", 15_000u64);
+		sink.set_property("quic-idle-timeout", "15s");
 		sink.set_property("quic-ping-interval", 3_000u64);
 
 		let resolved = ResolvedSettings::try_from(sink.imp().settings.lock().unwrap().clone()).unwrap();
@@ -2674,7 +2674,7 @@ mod tests {
 		assert!(quic.keylog.is_none());
 
 		sink.set_property("quic-ping-interval", 0u64);
-		sink.set_property("quic-idle-timeout", 0u64);
+		sink.set_property("quic-idle-timeout", "none");
 		sink.set_property("quic-keylog", true);
 		let resolved = ResolvedSettings::try_from(sink.imp().settings.lock().unwrap().clone()).unwrap();
 		let quic = super::super::session::quic_config(&resolved).resolve();
@@ -2744,14 +2744,14 @@ mod tests {
 		let sink = sink();
 		sink.set_property("url", "https://127.0.0.1:1");
 		sink.set_property("broadcast", "before");
-		sink.set_property("quic-idle-timeout", 15_000u64);
+		sink.set_property("quic-idle-timeout", "15s");
 		sink.set_property("quic-ping-interval", 3_000u64);
 		sink.set_property("cache-expiry", 3_000u64);
 		assert_eq!(sink.property::<String>("broadcast"), "before");
 
 		sink.set_state(gst::State::Paused).unwrap();
 		sink.set_property("broadcast", "after");
-		sink.set_property("quic-idle-timeout", 20_000u64);
+		sink.set_property("quic-idle-timeout", "20s");
 		sink.set_property("quic-ping-interval", 4_000u64);
 		sink.set_property("cache-expiry", 4_000u64);
 		assert_eq!(
@@ -2759,18 +2759,18 @@ mod tests {
 			"before",
 			"a write above READY must not be stored: it would read back without taking effect"
 		);
-		assert_eq!(sink.property::<u64>("quic-idle-timeout"), 15_000);
+		assert_eq!(sink.property::<String>("quic-idle-timeout"), "15s");
 		assert_eq!(sink.property::<u64>("quic-ping-interval"), 3_000);
 		assert_eq!(sink.property::<u64>("cache-expiry"), 3_000);
 
 		// MUTABLE_READY means configurable on every run, not just before the first.
 		sink.set_state(gst::State::Ready).unwrap();
 		sink.set_property("broadcast", "after");
-		sink.set_property("quic-idle-timeout", 20_000u64);
+		sink.set_property("quic-idle-timeout", "20s");
 		sink.set_property("quic-ping-interval", 4_000u64);
 		sink.set_property("cache-expiry", 4_000u64);
 		assert_eq!(sink.property::<String>("broadcast"), "after");
-		assert_eq!(sink.property::<u64>("quic-idle-timeout"), 20_000);
+		assert_eq!(sink.property::<String>("quic-idle-timeout"), "20s");
 		assert_eq!(sink.property::<u64>("quic-ping-interval"), 4_000);
 		assert_eq!(sink.property::<u64>("cache-expiry"), 4_000);
 		sink.set_state(gst::State::Null).unwrap();

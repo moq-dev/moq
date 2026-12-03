@@ -98,8 +98,12 @@ error instead of retrying: a first connect that reaches no relay, or a session t
 refuses, such as for a rejected token.
 Both elements accept the same connection properties. `connect-version` is a
 comma-separated list, matching the CLI's repeatable `--connect-version`;
-unknown versions fail startup. QUIC durations are milliseconds. Zero disables the local idle timeout; a zero
-or unset PING interval derives from the idle timeout and reads back as zero.
+unknown versions fail startup. Set `quic-idle-timeout=10s` (or `1500ms`, for example)
+to use the same idle timeout for QUIC and WebSocket. Use `quic-idle-timeout=none`
+to disable the local timeout. Omit the property to use the transport defaults
+(10 s for QUIC, 30 s for WebSocket). GObject reads it back as a string or null.
+`quic-ping-interval` is in milliseconds. Zero or unset derives the interval
+from the idle timeout and reads back as zero.
 Each run from `READY` publishes under a fresh
 [identity](/concept/moq-lite#publisher-identities), so viewers switch to a
 restarted pipeline at once instead of stalling on the old one; reconnects
