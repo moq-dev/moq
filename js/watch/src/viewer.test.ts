@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Bandwidth } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { holdViewer } from "./viewer";
+import { holdViewer } from "./viewer.ts";
 
 async function flush() {
 	for (let i = 0; i < 10; i++) await Promise.resolve();

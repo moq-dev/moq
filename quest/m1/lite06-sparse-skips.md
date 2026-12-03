@@ -84,4 +84,3 @@ and E-AC-3, as MP2 got in
 ## Related
 
 - [Relay soak](/quest/m4/relay-soak.md) - reuses the same growth judge for churn
-- [Raw TS passthrough](/quest/m2/ts-passthrough-msfts.md) - changes `0.m2ts` to raw objects, leaving `N.ts` as is

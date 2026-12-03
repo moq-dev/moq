@@ -729,6 +729,11 @@ pub(crate) enum SourceStart {
 		/// one may still be produced.
 		first: Option<u64>,
 	},
+	/// At this key, wherever delivery starts: below the first group held, the time of a time
+	/// start reaching back past every group, from which a reader is told of its misses, or else
+	/// the first key a direct read reports (a drop, or a key nothing accounts for). Only on a
+	/// track whose feed declared no start, which would owe nothing below it.
+	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
 }
@@ -1821,10 +1826,11 @@ impl TrackState {
 	}
 
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
-	/// own publisher's. The span of a group held whole below it holds no other group's start
-	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
-	/// past it starts no earlier than its end.
-	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+	/// own publisher's, for a reader told of the keys it misses from `reach` (see
+	/// [`Window`](super::subscription::Window)). The span of a group held whole below it holds no
+	/// other group's start (see [`group::Producer::finish_at`]): a range inside it starts nowhere,
+	/// and one reaching past it starts no earlier than its end.
+	fn source_start(&self, start: u64, reach: u64, end: Option<u64>) -> SourceStart {
 		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
 		if let (Some(end), Some(whole)) = (end, spanned)
 			&& whole >= end
@@ -1832,17 +1838,40 @@ impl TrackState {
 			return SourceStart::Empty;
 		}
 		let floor = spanned.map_or(start, |whole| whole.max(start));
-		let first = match self.fills_fetches() {
-			true => Some(floor),
-			false => {
-				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
-				self.lookup
-					.range(keys)
-					.find(|(_, slot)| slot.is_walked())
-					.map(|(key, _)| *key)
-			}
+		if self.fills_fetches() {
+			return SourceStart::At {
+				floor,
+				first: Some(floor),
+			};
+		}
+		let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+		let first = (self.lookup.range(keys))
+			.find(|(_, slot)| slot.is_walked())
+			.map(|(key, _)| *key);
+		// The keys in range below the first group held, or below its end when a group was appended
+		// past it: the ones a reader is told of.
+		let until = match (first, end) {
+			(Some(first), _) => first,
+			(None, Some(end)) if self.max_key.is_some_and(|max| max >= end) => end,
+			(None, _) => return SourceStart::At { floor, first },
 		};
-		SourceStart::At { floor, first }
+		// What a reader from `reach` is told below that group. A time start reaching back past
+		// every group is told of every key from its time, whatever the source recorded there:
+		// answered below its time, it would name a group as containing the time that a reader
+		// then waits on, though none does. Otherwise, the first key that is not skipped: a drop,
+		// or a key nothing accounts for. Skips coalesce, so the run holding the floor ends there.
+		let from = reach.max(floor);
+		if from >= until || self.start != FeedStart::Unknown {
+			return SourceStart::At { floor, first };
+		}
+		let named = match from > floor {
+			true => from,
+			false => self.skip_end(from).unwrap_or(from),
+		};
+		match named < until {
+			true => SourceStart::Named(named),
+			false => SourceStart::At { floor, first },
+		}
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
@@ -2636,16 +2665,25 @@ impl TrackState {
 	/// would. Nothing below the tail's floor is accounted, since nothing waits on it and
 	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
 	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
-	/// reaching it extends it down instead: that opens no gap.
+	/// reaching it extends it down instead: that opens no gap. A proven copy never folds a gap,
+	/// so a skip it left unaccounted under the floor would hold a reader reaching there, such
+	/// as an oldest read, forever: it accounts that skip's keys alone instead, leaving the lowest
+	/// arrival where the feed began, so the floor stays put and the reader's fill settles them.
+	/// Only a skip, which is final: a newer upstream subscription judges a drop there afresh.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
+		// Read before the drop set forgets which keys were skipped.
+		let skipped = match self.proven {
+			true => self.skipped_in(run.start..run.end.min(self.tail_floor())),
+			false => RangeSet::new(),
+		};
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
-		self.account_given(run);
+		self.account_given(run, &skipped);
 	}
 
 	/// Account `run`, which the publisher accounted for without a group, in the arrivals as
-	/// [`Self::forget_drops`] says, returning the key the accounting starts from, if any.
-	fn account_given(&mut self, run: ops::Range<u64>) -> Option<u64> {
+	/// [`Self::forget_drops`] says, with `skipped`, the skips under the tail's floor it holds.
+	fn account_given(&mut self, run: ops::Range<u64>, skipped: &RangeSet<u64>) {
 		let floor = self.tail_floor();
 		let reaches = self.start == FeedStart::Unknown
 			&& self
@@ -2653,16 +2691,29 @@ impl TrackState {
 				.lowest()
 				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
 		let start = if reaches { run.start } else { run.start.max(floor) };
-		if start >= run.end {
-			return None;
-		}
 		// The highest accounted run starting at or below the run's end touches it when it ends
 		// at or past its start; otherwise it is the run below.
 		let start = match self.arrivals.end_below(run.end) {
+			_ if start >= run.end => run.end,
 			Some(end) if end >= start => start,
 			_ if self.proven => start,
 			below => below.map_or(floor, |end| end.max(floor)),
 		};
+		// A skip reaching the run joins it in one insertion: inserted alone at the arrivals'
+		// bound, it would be the lowest run, forgotten at once with every key under it.
+		let mut under: Vec<_> = skipped.iter().cloned().collect();
+		let mut joined = start;
+		while start < run.end
+			&& let Some(skip) = under.pop_if(|skip| skip.end >= joined)
+		{
+			joined = joined.min(skip.start);
+		}
+		if start < run.end {
+			under.push(joined..run.end);
+		}
+		if under.is_empty() {
+			return;
+		}
 		let now = self.cache.pool().now_wall();
 		// Only a first run takes this as the age of the gap below it, which nothing opened yet:
 		// the tail's, so an end already reached stays reached.
@@ -2671,10 +2722,12 @@ impl TrackState {
 			.end()
 			.and_then(|end| end.tail.pending())
 			.map_or(now, |tail| tail.min(now));
-		self.arrivals.account(start..run.end, since);
+		for keys in under {
+			// Only the keys from the start of the run itself move the lowest arrival.
+			self.arrivals.account_under(keys.clone(), start, since);
+			self.cache.wakes().arrived(keys);
+		}
 		self.bill_arrivals();
-		self.cache.wakes().arrived(start..run.end);
-		Some(start)
 	}
 
 	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
@@ -2682,7 +2735,7 @@ impl TrackState {
 	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
 	/// Nothing below the tail's floor is accounted, since nothing waits on it.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
-		self.account_given(run.clone());
+		self.account_given(run.clone(), &RangeSet::new());
 		let now = self.cache.pool().now_wall();
 		self.lost.expire(now, self.arrival_grace());
 		self.lost.dropped(run.clone(), now);
@@ -4361,9 +4414,27 @@ impl TrackState {
 		let pool = self.cache.pool().clone();
 		// Held heads go first: they are a failed copy's frames that no track can evict.
 		pool.reclaim_held();
+		self.pay_written(&pool, written);
+	}
+
+	/// [`Self::charge_debt`] for the records a peer's drops left in this track's arrivals and
+	/// lost groups: the track pays with its own content and records first, and the pool-wide
+	/// held-head reclaim only runs for what that leaves, so a flood of drops never costs
+	/// another broadcast a held head the track could have paid for itself.
+	fn charge_dropped(&mut self) {
+		let written = self.cache.take_written();
+		let pool = self.cache.pool().clone();
+		self.pay_written(&pool, written);
+		if self.debt > 0 {
+			pool.reclaim_held();
+		}
+	}
+
+	/// Accrue the debt `written` bytes owe and pay what one write may.
+	fn pay_written(&mut self, pool: &cache::Pool, written: u64) {
 		match pool.accrue(written) {
 			Some(mut accrued) => {
-				if self.oldest_is_stale(&pool) {
+				if self.oldest_is_stale(pool) {
 					accrued = accrued.saturating_mul(2);
 				}
 				// What the pool doesn't spare bounds what eviction could ever free, keeping a
@@ -4372,7 +4443,7 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(&pool, cap);
+				self.pay_debt(pool, cap);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
@@ -6214,6 +6285,7 @@ impl Writer<'_> {
 			.map(|(_, slot)| slot.group.clone())
 			.collect();
 		state.account_dropped(groups);
+		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
 		deferred.wake();
@@ -15449,13 +15521,20 @@ impl Subscriber {
 		}
 	}
 
-	/// Where the source starts a range from `start`, below `end` when bounded, read on the
-	/// track's own publisher's copy (see [`Self::reads_source`]).
+	/// Where the source starts a range from `start`, below `end` when bounded, for a reader
+	/// told of its misses from `reach`, read on the track's own publisher's copy (see
+	/// [`Self::reads_source`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
+	pub(crate) fn source_start(
+		&mut self,
+		start: u64,
+		reach: u64,
+		end: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> SourceStart {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
-			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, reach, end),
+			Inner::Resume(resume, _) => resume.source_start(start, reach, end, waiter),
 		}
 	}
 
@@ -31848,6 +31927,61 @@ mod test {
 		a_suffix_fetch_keeps_its_start(true);
 	}
 
+	/// A lite-07 drop answering a fill of a group's later frames refuses that fetch alone: it
+	/// says nothing of the group's earlier frames, nor of the group to another request, so a
+	/// whole-group fetch after it still asks the source, which delivers the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.start_at(3).unwrap();
+		write_group(&producer, 3);
+		let waiter = kio::Waiter::noop();
+
+		let mut suffix = consumer.fetch_group(
+			1,
+			group::Fetch {
+				frame_start: 2,
+				..Default::default()
+			},
+		);
+		assert!(kio::Task::poll(&mut *suffix, &waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the suffix asks its source");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 2 });
+		fill.group(1).drop_groups(1..2);
+		assert!(
+			matches!(
+				kio::Task::poll(&mut *suffix, &waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::NotFound)))
+			),
+			"the drop refuses the suffix"
+		);
+
+		let mut whole = consumer.fetch_group(1, None);
+		assert!(
+			kio::Task::poll(&mut *whole, &waiter).is_pending(),
+			"the drop is not cached for the whole group"
+		);
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the whole group asks its source again");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 0 });
+		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"whole")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *whole, &waiter) else {
+			panic!("the whole-group fetch reads the group");
+		};
+		assert_eq!(group.index(), 0);
+	}
+
 	/// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
 	/// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
 	#[cfg(feature = "async")]
@@ -33186,6 +33320,61 @@ mod test {
 		// Steady state hovers within about one group of capacity: a victim smaller
 		// than the outstanding debt is never evicted, so the excess stays bounded.
 		assert!(pool.used() <= 24 * unit, "usage hovers near capacity: {}", pool.used());
+	}
+
+	/// A `lite-07` publisher flooding disjoint `SUBSCRIBE_DROP` runs pays for the records they
+	/// leave out of its own track's arrivals and lost groups: the pool holds its capacity at
+	/// once, with or without an expiry sweep, and no other broadcast loses a cached group or a
+	/// failed copy's held head to it.
+	#[test]
+	fn a_flood_of_drops_pays_its_own_debt() {
+		for expiry in [Some(cache::DEFAULT_EXPIRY), None] {
+			let capacity = 64 * 1024;
+			let mut config = cache::Config::default().with_capacity(capacity);
+			if let Some(expiry) = expiry {
+				config = config.with_expiry(expiry);
+			}
+			let pool = cache::Pool::new(config);
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+
+			// Another broadcast's cached group and a failed copy's held head, both under capacity.
+			let mut other = Producer::new(broadcast.clone(), "other", Info::timed());
+			// Two groups, so the first is an evictable one and not the live edge.
+			finished_group(&mut other, 1_000);
+			finished_group(&mut other, 1_000);
+			let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
+			let mut group = failed.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
+				.unwrap();
+			let handoff = group.consume().handoff();
+			group
+				.handle()
+				.abort(crate::Error::Stream(crate::StreamError::Cancel))
+				.unwrap();
+			drop(failed);
+			assert!(handoff.head().is_some());
+			assert!(pool.used() < capacity);
+
+			let victim = Producer::new(broadcast, "victim", Info::timed());
+			for key in 0..20_000u64 {
+				victim.drop_received(2 * key..2 * key + 1);
+				assert!(
+					pool.used() <= capacity,
+					"{expiry:?}: drop {key} left the pool at {} of {capacity}",
+					pool.used()
+				);
+			}
+
+			assert!(
+				other.consume().peek_group(0).is_some(),
+				"{expiry:?}: a cached group went"
+			);
+			assert!(handoff.head().is_some(), "{expiry:?}: a held head went");
+		}
 	}
 
 	/// A capacity shrink reclaims a failed group's held head before any cached group, even
@@ -41039,6 +41228,214 @@ mod test {
 		};
 		// With group 0, which expired too.
 		assert_eq!(fill.start().group..fill.end(), 0..2);
+	}
+
+	/// A forgotten skip under the start accounts its own keys and nothing else: a key under it
+	/// the copy never forgot, which a feed widened later may still deliver, stays owed, and the
+	/// lowest arrival, the floor's stand-in once the start clears, stays where the feed began.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_under_the_start_accounts_its_keys_alone() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		// Reaching past the start, so the keys from it on are where the feed began.
+		producer.skip_received(8..11);
+		write_group(&producer, 11);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 12);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+		let state = producer.state.read();
+		assert!(state.arrivals.covers(8..11), "the skip's keys are accounted");
+		assert!(!state.arrivals.covers(5..6), "group 5 stays owed");
+		assert_eq!(state.arrivals.lowest(), Some(10), "the feed still began at 10");
+	}
+
+	/// At the arrivals' bound, a forgotten skip straddling the start joins the run above it in
+	/// one insertion: its piece under the start, inserted alone as the lowest run, would be
+	/// forgotten at once, giving up the keys under it that are still owed.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_straddling_the_start_at_the_bound_gives_up_nothing_under_it() {
+		let mut producer = track_producer_pooled("test", cache::Pool::new(cache::Config::default()));
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		producer.skip_received(8..12);
+		write_group(&producer, 12);
+		{
+			let mut state = producer.modify().unwrap();
+			let now = state.cache.pool().now_wall();
+			for i in 0..crate::ledger::MAX_RUNS as u64 - 1 {
+				state.arrivals.account(14 + 2 * i..15 + 2 * i, now);
+			}
+			assert_eq!(state.arrivals.len(), crate::ledger::MAX_RUNS);
+		}
+		producer.forget_drops(8..12);
+		let state = producer.state.read();
+		assert_eq!(state.arrivals.forgotten(), None, "nothing under the skip was given up");
+		assert!(state.arrivals.covers(8..13), "the skip joined group 12's run");
+		assert_eq!(state.arrivals.lowest(), Some(10), "the feed began at its start");
+	}
+
+	/// A forgotten skip under the start stays accounted once the feed's start moves below it: the
+	/// publisher reported it already and does not report it again, so a reader from below the old
+	/// start asks a fill for its keys rather than wait on the live feed for good.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_under_a_start_moved_below_it_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(8..11);
+		write_group(&producer, 11);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 12);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+		producer.start_at(7).unwrap();
+		let from = Subscription::default()
+			.with_range(7..)
+			.with_max(Duration::from_secs(3600));
+		let mut later = producer.subscribe(from).ordered();
+		write_group(&producer, 7);
+		let waiter = kio::Waiter::noop();
+		let mut items = Vec::new();
+		let mut fills = Vec::new();
+		for _ in 0..4 {
+			while let Some(Ok(Some(item))) = later.next_item().now_or_never() {
+				items.push(match item {
+					Item::Group(group) => format!("g{}", group.start),
+					Item::Gap { range, .. } => format!("gap{range:?}"),
+				});
+			}
+			match dynamic.poll_requested_fill(&waiter) {
+				Poll::Ready(Ok(fill)) => {
+					let groups = fill.start().group..fill.end();
+					fills.push(format!("{groups:?}"));
+					fill.drop_groups(groups);
+				}
+				_ => break,
+			}
+		}
+		assert_eq!(fills, ["8..12"]);
+		assert_eq!(items, ["g7", "gap8..12", "g12"]);
+	}
+
+	/// A forgotten stale drop under the start stays unknown, since a newer upstream subscription
+	/// judges it afresh: only a skip there, which is final, is accounted.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_stale_drop_under_the_start_stays_unknown() {
+		let mut producer = track_producer_pooled("test", cache::Pool::new(cache::Config::default()));
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		producer.give_up(0..4, Hole::stale(Duration::from_secs(1)));
+		producer.skip_received(4..8);
+		producer.forget_drops(0..8);
+		let state = producer.state.read();
+		assert_eq!(
+			state.arrivals.accounted(0..4).count(),
+			0,
+			"the stale drop stays unknown"
+		);
+		assert!(state.arrivals.covers(4..8), "the skip is accounted");
+		assert_eq!(state.arrivals.lowest(), None, "nothing arrived");
+	}
+
+	/// A copy whose wire names every start forgets the skip below where its feed starts once
+	/// the pool's expiry window passes. A reader from the oldest group then asks a fill for the
+	/// keys under the start, and the upstream's answer settles them: the live feed never
+	/// delivers there, so the copy waits on nothing more for them.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(2).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(0..2);
+		write_group(&producer, 2);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 3);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+
+		let mut later = producer.subscribe(patient()).ordered();
+		assert!(later.next_item().now_or_never().is_none(), "the keys under 3 are owed");
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the reader asks a fill for the keys under the start");
+		};
+		assert_eq!(fill.start().group..fill.end(), 0..3);
+		fill.drop_groups(0..3);
+		let items: Vec<_> = std::iter::from_fn(|| match later.next_item().now_or_never() {
+			Some(Ok(Some(Item::Group(group)))) => Some(format!("g{}", group.start)),
+			Some(Ok(Some(Item::Gap { range, .. }))) => Some(format!("gap{range:?}")),
+			_ => None,
+		})
+		.collect();
+		assert_eq!(
+			items,
+			["gap0..3", "g3"],
+			"the fill's answer settles the keys under the start"
+		);
+		// Accounting them left the floor alone, so a start cleared later opens no gap under it.
+		producer.start_at(None).unwrap();
+		assert_eq!(producer.state.read().tail_floor(), 2);
+	}
+
+	/// A forgotten skip under the start with unaccounted keys below it still settles a reader
+	/// starting inside it on the fill's answer: the copy accounts the skip's own keys, so the
+	/// live feed owes none of them.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_above_unaccounted_keys_settles_on_the_fill_answer() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		let dynamic = producer.requests();
+		producer.skip_received(8..10);
+		write_group(&producer, 10);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 11);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+
+		let from_eight = Subscription::default()
+			.with_range(8..)
+			.with_max(Duration::from_secs(3600));
+		let mut later = producer.subscribe(from_eight).ordered();
+		let waiter = kio::Waiter::noop();
+		let mut items = Vec::new();
+		for _ in 0..4 {
+			while let Some(Ok(Some(item))) = later.next_item().now_or_never() {
+				items.push(match item {
+					Item::Group(group) => format!("g{}", group.start),
+					Item::Gap { range, .. } => format!("gap{range:?}"),
+				});
+			}
+			match dynamic.poll_requested_fill(&waiter) {
+				Poll::Ready(Ok(fill)) => {
+					let groups = fill.start().group..fill.end();
+					fill.drop_groups(groups);
+				}
+				_ => break,
+			}
+		}
+		// Group 10 went with the pool's window too, and the fill found it gone.
+		assert_eq!(items, ["gap8..11", "g11"]);
 	}
 
 	/// A bounded read owes the keys its local floor keeps out until a skip accounts for them.

@@ -126,6 +126,8 @@ impl Throttle {
 /// estimates it was first declared with, and the MSF catalog changes only when the track list or a
 /// track's identity does. The hang catalog keeps updating its estimates in place.
 struct Msf<E: CatalogExt> {
+	/// The whole-multiplex track, whose MSFTS fields do not belong to the Hang catalog.
+	mpeg2ts: Option<moq_msf::Track>,
 	/// The hinted estimates of each listed rendition that measures its own, keyed like
 	/// [`State::owned`]. MSF declares these in place of what the catalog carries.
 	hints: HashMap<(std::any::TypeId, String), Hint<E>>,
@@ -138,6 +140,7 @@ struct Msf<E: CatalogExt> {
 impl<E: CatalogExt> Default for Msf<E> {
 	fn default() -> Self {
 		Self {
+			mpeg2ts: None,
 			hints: HashMap::new(),
 			declared: HashMap::new(),
 			last: None,
@@ -163,6 +166,7 @@ impl<E: CatalogExt> Msf<E> {
 			}
 			to_msf(&hinted, base)
 		};
+		msf.tracks.extend(self.mpeg2ts.iter().cloned());
 		// Rebuilt from the listed tracks, so a removed track's declaration goes with it.
 		let mut declared = HashMap::with_capacity(msf.tracks.len());
 		for track in &mut msf.tracks {
@@ -1300,6 +1304,12 @@ impl<E> Stamp<E> {
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
+	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
+	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
+		self.state.msf.mpeg2ts = track;
+		self.updated = true;
+	}
+
 	/// Publish the edited catalog to every catalog track, returning any error.
 	///
 	/// Consumes the guard, so the subsequent drop publishes nothing. A no-op if the catalog was never
@@ -1593,9 +1603,9 @@ fn video_sap_type(codec: &hang::catalog::VideoCodec) -> Option<u8> {
 
 /// The MSF packaging that announces `container`.
 ///
-/// Exhaustive on purpose: a catch-all is what announced LOC as legacy, and it would do the same to the
-/// next container added. hang says an unrecognized one must be ignored, so it keeps its wire kind (no
-/// MSF consumer claims one it does not know).
+/// Name every known container: a catch-all to a known packaging is what announced LOC as legacy. A
+/// container this build has no packaging for keeps its wire kind, as hang says an unrecognized one
+/// must be ignored (no MSF consumer claims one it does not know).
 fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 	match container {
 		hang::catalog::Container::Cmaf { .. } => moq_msf::Packaging::Cmaf,
@@ -1603,7 +1613,7 @@ fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 		hang::catalog::Container::Legacy => moq_msf::Packaging::Legacy,
 		hang::catalog::Container::Raw => moq_msf::Packaging::Raw,
 		hang::catalog::Container::Cts => moq_msf::Packaging::Cts,
-		hang::catalog::Container::Unknown(unknown) => moq_msf::Packaging::Unknown(unknown.kind().to_string()),
+		other => moq_msf::Packaging::Unknown(crate::error::container_kind(other)),
 	}
 }
 

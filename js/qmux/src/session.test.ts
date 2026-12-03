@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Duration, type Installed, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { SessionError, StreamError, TransportCode } from "./error.ts";
@@ -292,6 +296,26 @@ test("a session labels its transport as websocket", () => {
 	expect(session.transport).toBe("websocket");
 	session.close();
 });
+
+test("timeouts from another copy of @moq/clock are accepted like this copy's", async () => {
+	const Other = await otherClock();
+	const { session } = connect({ idleTimeout: Other.Duration.secs(1), handshakeTimeout: Other.Duration.secs(2) });
+	expect(session.transport).toBe("websocket");
+	session.close();
+	expect(() => connect({ idleTimeout: Other.Duration.ZERO })).toThrow(TypeError);
+});
+
+// A second loaded copy of `@moq/clock`, as a bundle or two installed versions would give.
+async function otherClock(): Promise<typeof import("@moq/clock")> {
+	const src = dirname(fileURLToPath(import.meta.resolve("@moq/clock")));
+	const dir = mkdtempSync(join(tmpdir(), "moq-clock-"));
+	try {
+		cpSync(src, dir, { recursive: true, filter: (file) => !file.includes(".test") });
+		return await import(join(dir, "index.ts"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
 
 test("a non-finite sendBufferSize throws instead of parking every write", () => {
 	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;

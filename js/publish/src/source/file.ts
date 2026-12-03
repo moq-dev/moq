@@ -2,11 +2,11 @@ import { now } from "@moq/clock";
 import * as Util from "@moq/hang/util";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
-import { hosted } from "../assets";
-import * as MediaClock from "../media-clock";
-import { pace } from "./pace";
-import { Timeline } from "./timeline";
-import type { Media } from "./types";
+import { hosted } from "../assets.ts";
+import * as MediaClock from "../media-clock.ts";
+import { pace } from "./pace.ts";
+import { Timeline } from "./timeline.ts";
+import type { Media } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {

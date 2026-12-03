@@ -1,26 +1,22 @@
-# [S] An SRT play delays by the latency its handshake negotiated
+# [S] Size moq-srt export delay from negotiated TSBPD latency
 
 ## Goal
 
-A `Play` and a dial-out `Client::publish` size the MPEG-TS export delay from the
-TSBPD latency the handshake settled on for the direction they send, still no less
-than a second, rather than from the locally configured `Config::latency`. A
-caller that asks for a longer receive latency than the server's gets a delay that
-matches the buffer it actually runs.
+`moq-srt` `Play::accept` and `Client::publish` pass the SRT handshake's negotiated send TSBPD latency (clamped at the existing minimum floor) into `ts::Options::latency` instead of the locally configured `Config::latency`, so a peer requesting a longer receive latency gets a matching MPEG-TS export delay.
+
+Non-goals: changing public `moq-srt` config types or wire protocols.
 
 ## Plan
 
-The fork's driver exposes the negotiated latencies on its connection and logs
-them on accept, but the egress still reads the configured value, as it did when
-`srt-tokio` hid them. TSBPD negotiates each direction to the larger of the two
-sides' requests, so the negotiated send latency is never below the configured one:
-the delay only grows, and only for a peer that asked for more.
+Follow-up of [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185), tracked in [moq-dev/moq#10342](https://github.com/moq-dev/moq/issues/10342). moq-srt's driver exposes the negotiated latencies through `Connection::settings()` and logs them at accept and dial. TSBPD negotiates each direction to the larger of the two sides' requests, so the delay only grows, and only for a peer that asked for more.
 
-- Pass the connection's send latency into `ts::Options::latency` in
-  `Play::accept` and `Client::publish`, and drop `Pending::latency` and
-  `Client::latency` if nothing else reads them.
-- Test it end to end with a caller requesting a longer latency than the server,
-  asserting the export's delay follows the caller.
+Steps:
+- Pass the connection's negotiated send latency into `ts::Options::latency` in `Play::accept` (`rs/moq-srt/src/server.rs`) and `Client::publish` (`rs/moq-srt/src/dial.rs`), keeping `MIN_DELAY` in `rs/moq-srt/src/ts.rs`.
+- Remove unused `Pending::latency` and `Client::latency` fields if nothing else reads them.
+- Add an end-to-end test where a caller requests a longer latency than the server and verify the export delay follows the negotiated value.
 
-Behaviour: a play's delay grows for a peer that negotiates a longer latency.
 Public API: none. Wire: none.
+
+## Closes
+
+- [#10342](https://github.com/moq-dev/moq/issues/10342)

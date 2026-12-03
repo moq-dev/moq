@@ -1427,12 +1427,16 @@ function isEqual(a: unknown, b: unknown, depth = 0): boolean {
 	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
 	if (depth >= EQUAL_DEPTH) return false;
 
+	// Clock values compare by value, even between two loaded copies of `@moq/clock`.
+	if (Duration.is(a) || Duration.is(b)) return Duration.is(a) && Duration.is(b) && a.eq(b);
+	if (Instant.is(a) || Instant.is(b)) return Instant.is(a) && Instant.is(b) && a.eq(b);
+	if (Wall.is(a) || Wall.is(b)) return Wall.is(a) && Wall.is(b) && a.eq(b);
+
 	const protoA = Object.getPrototypeOf(a);
 	const protoB = Object.getPrototypeOf(b);
 
 	// Both must be plain objects or both arrays to deep-compare.
 	if (protoA !== protoB) return false;
-	if (a instanceof Duration || a instanceof Instant || a instanceof Wall) return a.eq(b as never);
 	if (protoA !== Object.prototype && protoA !== Array.prototype) return false;
 
 	// Holes are not keys, so a sparse array's length is only visible here.

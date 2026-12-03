@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { icon, play } from "../icons";
+import type MoqWatch from "../../element.ts";
+import { icon, play } from "../icons.ts";
 
 /** A large centered play button shown while paused and playback can start. */
 export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {

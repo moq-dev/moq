@@ -47,10 +47,10 @@ placeholder to reserve the name).
 | Old name | New name | Child |
 |---|---|---|
 | `k264` | `kodecs-h264` | done in [moq-dev/moq#10054](https://github.com/moq-dev/moq/pull/10054) |
-| `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
+| `k265` | `kodecs-h265` | done in [moq-dev/moq#10179](https://github.com/moq-dev/moq/pull/10179) |
 | `nvenk` | `kodecs-nvenc` | done in [moq-dev/moq#10055](https://github.com/moq-dev/moq/pull/10055); `moq-nvenc` 0.1.3 points at it ([moq-dev/moq#10056](https://github.com/moq-dev/moq/pull/10056)) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
-| `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
+| `k4l` | `kodecs-v4l` | done in [moq-dev/moq#10052](https://github.com/moq-dev/moq/pull/10052); [`moq-v4l` 0.1.1](https://crates.io/crates/moq-v4l/0.1.1) points at it ([moq-dev/moq#10057](https://github.com/moq-dev/moq/pull/10057)) |
 | `ktmp` | `kodecs-rtmp` | done in [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) |
 | `kopus` | `kodecs-opus` | [moq-dev/moq#10050](https://github.com/moq-dev/moq/pull/10050) |
 
@@ -159,4 +159,3 @@ to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
 
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with kodecs-nvenc
-- [SRT handshake panics](/quest/m1/srt-handshake-panics.md) - adds `kodecs-srt` to kodecs, a new crate on the manual first publish

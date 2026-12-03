@@ -2243,7 +2243,7 @@ mod tests {
 			let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 			let source = d3d11::upload_bgra(&device, size, &pixels);
 			for backend in ["mediafoundation", "openh264"] {
-				let texture = d3d11::Texture::capture(&device, &source, size).expect("BGRA to NV12");
+				let texture = d3d11::Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
 				let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::Texture(texture));
 				let config = Config {
 					backend: Backend::Named(backend.into()),

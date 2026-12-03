@@ -4,8 +4,10 @@ mod support;
 
 use std::time::Duration;
 
-use moq_e2ee::Credential;
 use moq_e2ee::credential::Config;
+use moq_e2ee::datagram::Datagram;
+use moq_e2ee::group::Frame;
+use moq_e2ee::{Credential, Profile};
 use moq_net::{Timestamp, Version};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
@@ -36,19 +38,22 @@ struct Fixture {
 }
 
 async fn connect_protected(version: Version, label: &str) -> Fixture {
-	let cred = Credential::new(Config {
-		context: format!("transport-{version}-{label}").into(),
-		kid: 7,
-		secret: *b"moq-e2ee-01-wip test secret!!!!!",
-	})
+	let cred = Credential::new(Config::new(
+		Profile::E2ee01,
+		format!("transport-{version}-{label}"),
+		7,
+		*b"moq-e2ee-01 test secret!!!!!!!!!",
+	))
 	.unwrap();
-	let generation = cred.produce();
+	let generation = cred.produce("meeting.hang", None).unwrap();
 	let path = cred.path("meeting.hang").unwrap();
 
 	let publisher = produce_origin();
 	let consumer_origin = produce_origin();
 
-	let options = moq_net::origin::RouteOptions::hidden().with_identity(generation.epoch().identity(), 0);
+	// The route announces under the generation's instance, so a wire carrying identities hands
+	// it to subscribers.
+	let options = moq_net::origin::RouteOptions::hidden().with_identity(generation.instance().clone(), 0);
 	let broadcast = publisher.route(&path, options).unwrap();
 	let producer = moq_e2ee::broadcast::Producer::new(broadcast.broadcast().clone(), generation.clone());
 	broadcast.announce().unwrap();
@@ -58,8 +63,7 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	options.client_subscribe = Some(consumer_origin.clone());
 	let pair = connect_mock(options).await;
 
-	// The subscriber knows the opaque path and takes the epoch from the announced route's
-	// identity. A wire without identities leaves it to the application's own channel.
+	// The subscriber knows the opaque path and binds the identity of the route it resolved.
 	let consumer = consumer_origin.consume();
 	let remote = consumer
 		.follow(&path, None)
@@ -68,16 +72,25 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 		.await
 		.unwrap()
 		.unwrap();
-	if version.to_string().starts_with("moq-lite-07") {
-		assert_eq!(
-			moq_e2ee::Epoch::of(&remote).as_ref(),
-			Some(generation.epoch()),
-			"lite-07 announces the epoch"
-		);
-	}
-	let epoch = moq_e2ee::Epoch::of(&remote).unwrap_or_else(|| generation.epoch().clone());
-	let consumer = moq_e2ee::broadcast::Consumer::new(remote, cred.consume(epoch));
-
+	let announced = remote
+		.info()
+		.identity
+		.clone()
+		.expect("a resolved route has an identity");
+	let instance = if version.to_string().starts_with("moq-lite-07") {
+		assert_eq!(&announced, generation.instance(), "lite-07 carries the instance");
+		announced
+	} else {
+		// A wire without identities leaves the subscriber a session-minted one, which names no
+		// publisher: the application hands the instance over on its own channel instead.
+		assert!(announced.is_minted());
+		assert!(matches!(
+			cred.consume("meeting.hang", announced),
+			Err(moq_e2ee::Error::Identity)
+		));
+		generation.instance().clone()
+	};
+	let consumer = moq_e2ee::broadcast::Consumer::new(remote, cred.consume("meeting.hang", instance).unwrap());
 	Fixture {
 		producer,
 		consumer,
@@ -86,18 +99,19 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	}
 }
 
-async fn grouped_roundtrip(version: &str, payload: &[u8]) {
+async fn grouped_roundtrip(version: &str, payload: &'static [u8]) {
 	kio::clock::timeout(TEST_TIMEOUT, async {
 		let fixture = connect_protected(version.parse().unwrap(), "video").await;
-		let mut producer = fixture
+		let producer = fixture
 			.producer
 			.create_track("video", timed())
 			.unwrap()
 			.expect("a free name");
 		let mut consumer = fixture
 			.consumer
+			.track("video")
+			.unwrap()
 			.subscribe(
-				"video",
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
 						min: Some(Duration::from_secs(60)),
@@ -105,16 +119,15 @@ async fn grouped_roundtrip(version: &str, payload: &[u8]) {
 					},
 				)]),
 			)
-			.unwrap()
 			.await
 			.unwrap();
 		let group = producer
-			.append_group(Timestamp::from_millis(1).unwrap(), payload)
+			.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), payload))
 			.unwrap();
 		group.finish().unwrap();
 		let mut group = consumer.recv_group().await.unwrap().unwrap();
 		let frame = group.read_frame().await.unwrap().unwrap();
-		assert_eq!(&frame.plaintext[..], payload);
+		assert_eq!(&frame.payload[..], payload);
 	})
 	.await
 	.expect("timed out");
@@ -130,7 +143,7 @@ async fn grouped_over_ietf() {
 	grouped_roundtrip("moq-transport-22", b"ietf-frame").await;
 }
 
-async fn datagram_roundtrip(version: &str, plaintext: &[u8]) {
+async fn datagram_roundtrip(version: &str, payload: &[u8]) {
 	kio::clock::timeout(TEST_TIMEOUT, async {
 		let fixture = connect_protected(version.parse().unwrap(), "audio").await;
 		let mut producer = fixture
@@ -146,19 +159,16 @@ async fn datagram_roundtrip(version: &str, plaintext: &[u8]) {
 			priority = kio::wait(|waiter| producer.poll_priority_changed(waiter)).await;
 		}
 
-		producer.write(Timestamp::from_millis(9).unwrap(), plaintext).unwrap();
-		match consumer.recv().await.unwrap() {
-			Some(moq_e2ee::datagram::Event::Datagram(d)) => {
-				assert_eq!(&d.plaintext[..], plaintext);
-				// Lite-05 drops the wire timestamp, so the sequence, the sender's key, stands in.
-				let sent = Timestamp::from_millis(9).unwrap();
-				match version {
-					"moq-lite-05" => assert_eq!(d.timestamp, Timestamp::unscaled(sent.value())),
-					_ => assert_eq!(d.timestamp, sent),
-				}
-			}
-			other => panic!("{other:?}"),
+		let sent = Timestamp::from_millis(9).unwrap();
+		producer.write(Datagram::new(sent, payload.to_vec())).unwrap();
+		let datagram = consumer.recv().await.unwrap().expect("a datagram");
+		assert_eq!(&datagram.payload[..], payload);
+		// Lite-05 drops the wire timestamp, so the sequence, the sender's key, stands in.
+		match version {
+			"moq-lite-05" => assert_eq!(datagram.timestamp, Timestamp::unscaled(sent.value())),
+			_ => assert_eq!(datagram.timestamp, sent),
 		}
+		assert_eq!(consumer.rejected(), 0);
 	})
 	.await
 	.expect("timed out");

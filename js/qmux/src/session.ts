@@ -95,7 +95,7 @@ function resolveConfig(config?: Config): Required<Config> {
 	}
 	for (const [key, value] of Object.entries(resolved)) {
 		if (key === "idleTimeout" || key === "handshakeTimeout") {
-			if (value !== null && (!(value instanceof Duration) || value.isZero())) {
+			if (value !== null && (!Duration.is(value) || value.isZero())) {
 				throw new TypeError(`${key} must be a positive Duration or null`);
 			}
 			if (value !== null && !Number.isSafeInteger(Math.ceil(value.asMillis()))) {

@@ -45,7 +45,7 @@ test("shared default builds cover each consumer exactly once", async () => {
 	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
-test("Dart reuses the shared libraries and builds only what they lack", async () => {
+test("Dart reuses every shared library and builds none of its own", async () => {
 	const shared = await read("release-shared-ffi");
 	const dart = await read("release-dart-ffi");
 	expect(dart.on.push).toBeUndefined();
@@ -56,15 +56,13 @@ test("Dart reuses the shared libraries and builds only what they lack", async ()
 	expect(shared.jobs.dart.if).toContain("!cancelled()");
 	// The shared run checks out as the tag, which pub.dev's trusted publishing admits.
 	expect(shared.jobs.dart.permissions).toEqual({ contents: "write", "id-token": "write" });
-	const env = dart.jobs.plan.steps?.find((step) => step.name === "Plan")?.env ?? {};
-	const reused = JSON.parse(env.SHARED) as string[];
-	const all = JSON.parse(env.ALL) as string[];
-	expect(reused.toSorted()).toEqual(JSON.parse(shared.jobs.native.with?.targets as string).toSorted());
-	for (const target of reused) expect(all).toContain(target);
-	expect(new Set(all).size).toBe(all.length);
+	// Dart ships exactly the shared targets, so the coordinator's run builds nothing for it.
+	expect(dart.jobs.ffi.with?.["reuse-native"]).toBe("${{ inputs.reuse-native || false }}");
+	const targets = JSON.parse(dart.jobs.ffi.with?.targets as string) as string[];
+	expect(targets.toSorted()).toEqual(JSON.parse(shared.jobs.native.with?.targets as string).toSorted());
 	// The staging step fails on a missing library, so a reused artifact cannot silently drop a platform.
 	const stage = dart.jobs.assets.steps?.find((step) => step.name === "Stage");
-	expect(stage?.env?.TARGETS).toBe("${{ needs.plan.outputs.all }}");
+	expect(stage?.env?.TARGETS).toBe("${{ needs.ffi.outputs.targets }}");
 	expect(stage?.run).toContain("missing native library artifact");
 	const nightly = await read("nightly");
 	// Nightly dry-runs Dart through the coordinator; a second call would upload the same artifacts again.

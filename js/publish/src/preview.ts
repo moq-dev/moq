@@ -1,8 +1,8 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
-import type { Fanout } from "./fanout";
-import { Transcode } from "./preview-transcode";
-import type * as Encoder from "./video";
+import type { Fanout } from "./fanout.ts";
+import { Transcode } from "./preview-transcode.ts";
+import type * as Encoder from "./video/index.ts";
 
 export type { Backend } from "@moq/video";
 

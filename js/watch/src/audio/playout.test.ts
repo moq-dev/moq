@@ -5,9 +5,9 @@ import * as Container from "@moq/hang/container";
 import { Time, Track, Varint } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
-import { STRETCH } from "../sync";
-import { maxDelay, target } from "./latency";
-import { AudioRingBuffer } from "./ring-buffer";
+import { STRETCH } from "../sync.ts";
+import { maxDelay, target } from "./latency.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 // Replay recorded-shape arrival traces through the ring and count what a listener would hear:
 // quanta rendered short (an underrun) and samples the ring threw away (a skip). The ring is sized

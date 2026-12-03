@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
-import { Timeline } from "./timeline";
+import { Timeline } from "./timeline.ts";
 
 const micro = (value: number): Duration => Duration.micros(value);
 // A point on the clock, `value` microseconds past its origin.

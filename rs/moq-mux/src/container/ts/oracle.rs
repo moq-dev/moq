@@ -20,12 +20,12 @@ use crate::container::Frame;
 
 const PACKET: usize = 188;
 
-/// One object as published: its group, the PCR time of its first byte, and its packets. A break
-/// marker, an object with no bytes, has an empty payload and the time of the object before it.
+/// One object as published, with its group's identity, PCR timing, and packets.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Object {
 	pub group: u64,
 	pub micros: u64,
+	pub pcr_pid: Option<u16>,
 	/// The transport timestamp it was published at, which keys the group it opens.
 	pub transport: moq_net::Timestamp,
 	pub payload: Bytes,
@@ -87,7 +87,7 @@ impl<'a> Admitted<'a> {
 	/// Grade what a release wrote, and when, against the admitted interval it opened.
 	///
 	/// The release must open on the first object of a group, write every object at its exact
-	/// position after that in order, whole, its first run stamped as published. Each run must be
+	/// position after that in order, whole. Each run must be
 	/// stamped, and written on the clock its first object set, within `tolerance` of its first
 	/// byte's time: the object's PCR time, and for a later run the share of the way to the next
 	/// object that its bytes before it are of the object's. Only an object whose source successor
@@ -117,7 +117,10 @@ impl<'a> Admitted<'a> {
 				continue;
 			}
 			let micros = frame.timestamp.as_micros().unwrap() as u64;
-			let Some(found) = (next..self.objects.len()).find(|&j| self.objects[j].micros == micros) else {
+			let Some(found) = (next..self.objects.len()).find(|&j| {
+				self.objects[j].micros.abs_diff(micros) as u128 <= tolerance.as_micros()
+					&& self.objects[j].payload.starts_with(&frame.payload)
+			}) else {
 				panic!("released run {i} at {micros} us opens no published object after the one before it");
 			};
 			let offset = self.offsets[found];

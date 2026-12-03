@@ -44,20 +44,26 @@ Scope:
 2. **Container-agnostic metadata serving in `moq-archive` (`rs/moq-archive`):**
    - Keep `moq-archive` container-agnostic (depending only on `moq-net`, never
      `moq-mux` or `hang`).
-   - Keep version 2 frame tables readable: this quest ships in a patch after
-     the `0.22.0` cut, and a reader accepts exactly `VERSION`
-     (`rs/moq-archive/src/lib.rs`), so changing what existing bytes mean would
-     refuse every 0.22 recording. Persist each group's explicit `GROUP_END`
-     extent and the declared skip ranges (`SUBSCRIBE_SKIP`) in an
-     additive member or companion record a reader can skip, beside the group
-     starts, frame timestamps, and frame lengths it already writes.
-   - Because archive objects are write-once (`rs/moq-archive/src/producer/track.rs`),
-     when a `GROUP_END` extent or declared skip arrives after the flush timer
-     has already written a group's last media frame (such as before a pause
-     with no subsequent frames), write a small write-once metadata-only archive
-     record carrying that extent/skip so replay always finds the pause
-     boundary even if no more frames arrive. Replay re-declares skips with
-     `Producer::skip_groups`.
+   - Keep version 2 archives readable: [archive-v2-group-end](https://github.com/moq-dev/moq/pull/10306)
+     persists `GROUP_END` (including post-flush end-only records) in v2 before
+     `0.22.0` publishes, and future fields evolve by bumping the per-object
+     version while keeping `.info` at v2 and readers backward-compatible across
+     `2..=CURRENT` (decided 2026-12-01). Persist declared skip ranges
+     (`SUBSCRIBE_SKIP`) in object version 3 with `2..=CURRENT` decoding rather
+     than adding TLV/extension machinery to v2, following strict
+     expand-before-contract rollout: ship v3 decoding in an earlier release
+     while writers still emit v2, require every reader serving a shared archive
+     prefix to upgrade to a v3-capable release before enabling v3 writes on
+     that prefix (and put the fresh-prefix note in `doc/setup/upgrade.md` and
+     the PR's `Impact` section, leaving `rs/moq-archive/MIGRATE.md` to the
+     release cut, for deployments that must keep v2-only readers), and flip
+     writers to emit v3 only in a later
+     release (or hold v3 writes for the next breaking release) so deployed
+     `0.22.0` readers never fail with `Error::Version(3)`. When v3 writes are
+     enabled and a declared skip arrives after the flush timer has already
+     written a group's last media frame, write a small write-once metadata-only
+     archive record so replay always finds the boundary even if no more frames
+     arrive. Replay re-declares skips with `Producer::skip_groups`.
    - Answer metadata-only subscriptions via ranged reads of those frame-table
      headers and metadata-only records, emitting the persisted frame headers,
      `GROUP_END` extents, and declared skips without downloading media payload
@@ -124,5 +130,9 @@ Scope:
 
 Public API: additive VOD/range playlist API in `moq-hls`; additive `moq-net`
 and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
-write) and a declared-skip item from `track::Ordered`. Wire: none beyond
-metadata subscriptions.
+write) and a declared-skip item from `track::Ordered`. Stored format: introduces
+`moq-archive` object version 3 for `SUBSCRIBE_SKIP` ranges (`2..=CURRENT`
+decoding must ship and all readers of a shared prefix must upgrade before
+enabling v3 writes there, using a fresh prefix if v2-only readers remain, or v3
+writing waits for the next breaking release). Wire: none beyond metadata
+subscriptions.

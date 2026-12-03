@@ -100,7 +100,8 @@ pub(crate) fn borrow_container(container: &hang::catalog::Container) -> moq_cont
 		Container::Loc => (moq_container_kind::MOQ_CONTAINER_KIND_LOC, None),
 		Container::Raw => (moq_container_kind::MOQ_CONTAINER_KIND_RAW, None),
 		Container::Cts => (moq_container_kind::MOQ_CONTAINER_KIND_CTS, None),
-		Container::Unknown(_) => (moq_container_kind::MOQ_CONTAINER_KIND_UNKNOWN, None),
+		// Unknown, or one this build of the bindings cannot name yet.
+		_ => (moq_container_kind::MOQ_CONTAINER_KIND_UNKNOWN, None),
 	};
 
 	moq_container {

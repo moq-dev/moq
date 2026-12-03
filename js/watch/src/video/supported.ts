@@ -1,7 +1,7 @@
 import * as Catalog from "@moq/hang/catalog";
 import * as Util from "@moq/hang/util";
-import { base64ToBytes } from "../base64";
-import { hardwareAcceleration } from "./config";
+import { base64ToBytes } from "../base64.ts";
+import { hardwareAcceleration } from "./config.ts";
 
 /** Whether the WebCodecs video decoder can play this config. */
 export async function supported(config: Catalog.VideoConfig): Promise<boolean> {

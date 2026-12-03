@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Backlog } from "./backlog";
+import { Backlog } from "./backlog.ts";
 
 // Repeated or regressing source timestamps must not turn a time budget into unlimited PCM.
 test("sample count bounds raw retention even when capture time stands still", () => {

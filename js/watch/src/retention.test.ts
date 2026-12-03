@@ -6,8 +6,8 @@ import * as Moq from "@moq/net";
 import { Time } from "@moq/net";
 import { Derived, Effect, Signal } from "@moq/signals";
 import { defined } from "./defined.test-util.ts";
-import { nextMedia, subscribeMedia } from "./media";
-import { Sync } from "./sync";
+import { nextMedia, subscribeMedia } from "./media.ts";
+import { Sync } from "./sync.ts";
 
 // The clock's sleeps fire on a Manual clock, which each test moves through its run.
 let clock: Manual;

@@ -163,6 +163,8 @@ pub struct Consumer<F: Container> {
 
 	// How far we may drift from the live edge before skipping a group.
 	max_delay: std::time::Duration,
+	// Group keys carry no timing, and the object reader has only placeholder timestamps.
+	opaque_groups: bool,
 
 	// The furthest presentation point delivered so far: max(timestamp + duration), endpoints
 	// included. `None` until the first item, so a loss before it is no gap.
@@ -605,6 +607,7 @@ impl<F: Container> Consumer<F> {
 			warmup: std::time::Duration::ZERO,
 			warmed: None,
 			max_delay,
+			opaque_groups: false,
 			edge: None,
 			start: None,
 			floor: None,
@@ -620,6 +623,11 @@ impl<F: Container> Consumer<F> {
 			joined: None,
 			backlog: None,
 		}
+	}
+
+	pub(crate) fn with_opaque_groups(mut self, opaque: bool) -> Self {
+		self.opaque_groups = opaque;
+		self
 	}
 
 	/// Continue groups an earlier reader of this track read up to `reached`: the first group
@@ -830,7 +838,7 @@ impl<F: Container> Consumer<F> {
 			// for good. The start moves past each group whose first frame trails the newest content
 			// by more than the budget, as `@moq/hang`'s consumer measures, unless that group covers
 			// the live edge less the reach (see `Playout`), which the start promises.
-			if self.edge.is_none() && self.start_skip(waiter)? {
+			if !self.opaque_groups && self.edge.is_none() && self.start_skip(waiter)? {
 				continue;
 			}
 
@@ -844,7 +852,11 @@ impl<F: Container> Consumer<F> {
 				&& group.start <= self.current
 			{
 				// Before the first item nothing was read to lose, so there is nothing to wait for.
-				let bound = self.edge.and(self.presented_end).map(|end| end + self.cadence.slack);
+				let bound = if self.opaque_groups {
+					None
+				} else {
+					self.edge.and(self.presented_end).map(|end| end + self.cadence.slack)
+				};
 				match group.poll_continues(waiter, &self.format, bound, self.cadence.depth) {
 					Poll::Ready(Some(true)) => self.unproven = false,
 					Poll::Ready(Some(false)) => self.lose(),
@@ -1006,7 +1018,8 @@ impl<F: Container> Consumer<F> {
 			self.discard(|group| group.start > current && group.reapable(waiter))?;
 
 			// The current group's furthest presentation point (timestamp + duration).
-			let current_end = if let Some(current) = self.pending.front_mut()
+			let current_end = if !self.opaque_groups
+				&& let Some(current) = self.pending.front_mut()
 				&& current.start <= self.current
 			{
 				let polled = current.poll_min_timestamp(waiter, &self.format, true);
@@ -1024,11 +1037,6 @@ impl<F: Container> Consumer<F> {
 				None
 			};
 
-			// The first newer group with data (our skip target) and where it starts, and the newest
-			// content past the cursor.
-			let next_group = self.poll_next_group(waiter);
-			let max_timestamp = self.poll_newest(waiter);
-
 			// The current group is blocking. Everything it could still present ends
 			// where the next group begins, so skip once that reach falls a full budget
 			// behind the newest content, the same measure as a missing group. Its own
@@ -1042,24 +1050,30 @@ impl<F: Container> Consumer<F> {
 				true => self.max_delay.saturating_add(self.warmup),
 				false => self.max_delay,
 			};
-			let should_skip = next_group.is_some_and(|(_, next_start)| {
-				max_timestamp.saturating_sub(next_start) >= budget || current_end.is_some_and(|end| end >= next_start)
-			});
-			let target = match should_skip {
-				true => next_group.map(|(i, start)| (i, Some(start))),
+			let target = if self.opaque_groups {
+				None
+			} else {
+				let next_group = self.poll_next_group(waiter);
+				let max_timestamp = self.poll_newest(waiter);
+				next_group.filter(|&(_, start)| {
+					max_timestamp.saturating_sub(start) >= budget || current_end.is_some_and(|end| end >= start)
+				})
+			};
+			let target = match target {
+				Some((i, start)) => Some((i, Some(start))),
 				// Looking at the later groups can fill the max buffer while the cursor's group holds its
 				// first frame, which it then judges by what it holds and reads, as any group holding a
 				// frame does rather than be skipped. One still holding nothing is skipped below.
-				false if held && self.memory.full() && self.pending.front().is_some_and(GroupBuffer::ready) => continue,
+				None if held && self.memory.full() && self.pending.front().is_some_and(GroupBuffer::ready) => continue,
 				// Once the later groups fill the max buffer, no more of them can be held while it waits,
 				// so move on to the next group even with nothing of it read yet: it reads as the
 				// cursor's group, and each such skip refunds what the group left behind held.
-				false if self.memory.full() => self
+				None if self.memory.full() => self
 					.pending
 					.iter()
 					.position(|group| group.start > self.current)
 					.map(|i| (i, self.pending[i].min_timestamp.and_then(time))),
-				false => None,
+				None => None,
 			};
 
 			if let Some((new_idx, next_start)) = target {
@@ -1176,7 +1190,8 @@ impl<F: Container> Consumer<F> {
 		current_end: Option<std::time::Duration>,
 	) -> Result<(), F::Error> {
 		// Without a start read yet, nothing proves the timeline continues.
-		let hole = next_start.is_none_or(|start| !pts_contiguous(current_end.or(self.presented_end), start));
+		let hole = self.opaque_groups
+			|| next_start.is_none_or(|start| !pts_contiguous(current_end.or(self.presented_end), start));
 		let had_marker = self.pending.iter().take(new_idx).any(GroupBuffer::marker);
 		// Buffered frames are thrown away, and `current_end` counts them, so contiguity alone would hide them.
 		let discarded = self
