@@ -412,6 +412,11 @@ impl Recv {
 			return Err(TransportError::FINAL_SIZE_ERROR("lower than high water mark"));
 		}
 		let new_bytes = self.credit_consumed_by(final_offset, received, max_data)?;
+		// RFC 9000 §3.2 permits ignoring RESET_STREAM in Data Recvd. Once the
+		// application has a FIN lease, even a partial release must preserve EOF.
+		if self.lease.is_fin() {
+			return Ok(None);
+		}
 
 		// The data the application could still read before this reset
 		let owed = match self.state {

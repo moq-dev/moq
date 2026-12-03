@@ -1260,3 +1260,33 @@ async fn consumed_fin_returns_the_stream_slot() {
 		drop((recv, next));
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn fin_lease_survives_a_later_reset() {
+	for &version in Version::ALL {
+		let (client, server) = pair(config(version), config(version)).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		send.finish().unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		kio::wait(|waiter| {
+			recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+				assert!(poll::Lease::is_fin(&lease));
+				// RESET_STREAM on the first client unidirectional stream, code 7, final size 3.
+				let mut state = server.inner.lock();
+				state
+					.conn
+					.handle_record(Bytes::from_static(&[0x04, 2, 7, 3]), kio::clock::now());
+				assert!(!state.conn.is_closed());
+				drop(state);
+				assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+				poll::Lease::release(lease);
+			})
+		})
+		.await
+		.unwrap();
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(read_all(&mut recv).await.unwrap(), "bc");
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+	}
+}

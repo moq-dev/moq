@@ -3152,3 +3152,31 @@ async fn consumed_fin_returns_the_stream_slot() {
 		drop((recv, next));
 	}
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn fin_lease_survives_a_later_reset() {
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		// Hold the ACK so the sender can still reset its finished stream.
+		link.output.lock().unwrap().blocked = true;
+		let mut send = link.conn.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let fin = send.finish();
+		let mut recv = link.peer.accept_uni().await.unwrap();
+		let mut lease = recv.lease(4).await.unwrap();
+		assert!(lease.is_fin());
+		fin.reset(7u32.into());
+		ControlledOutput::parked(&link.output, 0).await;
+		ControlledOutput::release(&link.output, None);
+
+		let marker = link.conn.open_uni(Default::default()).await.unwrap().finish();
+		marker.await.unwrap();
+		assert!(link.peer.stats().frame_rx.reset_stream > 0);
+		assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+		lease.release();
+		assert!(recv.poll_received_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(recv.read_to_end(3).await.unwrap(), b"bc");
+		assert_eq!(recv.received_reset().await.unwrap(), None);
+	});
+}

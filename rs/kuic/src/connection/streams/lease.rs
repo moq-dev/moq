@@ -233,6 +233,9 @@ pub struct Lease {
 
 impl Lease {
 	/// Whether the peer finished the stream right after the leased bytes.
+	///
+	/// Once this is true, the stream ends at EOF even if the peer resets it before release
+	/// ([RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000#section-3.2), Data Recvd).
 	pub fn is_fin(&self) -> bool {
 		self.fin
 	}
