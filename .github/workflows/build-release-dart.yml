@@ -1,0 +1,104 @@
+name: Build Release Dart
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+    outputs:
+      version:
+        value: ${{ jobs.package.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Check package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+
+      # The dry-run resolves moq_ffi from this checkout, whose generated
+      # bindings are not in git. A tag stages against the published moq_ffi.
+      - uses: ./.github/actions/nix
+        if: ${{ !inputs.for-publish }}
+
+      - name: Generate bindings
+        if: ${{ !inputs.for-publish }}
+        run: nix develop --command just dart generate
+
+      - name: Resolve version
+        id: version
+        env:
+          FOR_PUBLISH: ${{ inputs.for-publish }}
+        run: |
+          if [[ "$FOR_PUBLISH" != "true" ]]; then
+            VERSION=$(sed -n 's/^version: //p' dart/moq/pubspec.yaml | head -1)
+          else
+            just gh release parse-version moq-dart
+            exit 0
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check source package (dry-run)
+        if: ${{ !inputs.for-publish }}
+        working-directory: dart/moq
+        run: |
+          if [ -f pubspec.lock ]; then
+            dart pub get --enforce-lockfile
+          else
+            dart pub get
+          fi
+          dart analyze
+          dart pub publish --dry-run
+
+      - name: Stage package
+        if: inputs.for-publish
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          just dart package \
+            --package moq \
+            --version "$BUILD_VERSION" \
+            --output release-out
+
+      - name: Check staged package
+        if: inputs.for-publish
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd "release-out/moq-$BUILD_VERSION"
+          if [ -f pubspec.lock ]; then
+            dart pub get --enforce-lockfile
+          else
+            dart pub get
+          fi
+          dart analyze
+          dart pub publish --dry-run
+
+      - name: Upload package
+        if: inputs.for-publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}dart-package
+          path: release-out/*

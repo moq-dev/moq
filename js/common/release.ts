@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { settle } from "./propagation.ts";
 
 const dryRun = process.argv.includes("--dry-run") || process.env.DRY_RUN === "true";
+
+const artifacts = process.env.RELEASE_ARTIFACTS;
 
 // Read package.json to get the name and version.
 const { name, version } = JSON.parse(await Bun.file("package.json").text());
@@ -26,8 +29,11 @@ if (!dryRun && npmHasVersion()) {
 	process.exit(0);
 }
 
-console.log(`📦 Building ${name}@${version}...`);
-execFileSync("bun", ["run", "build"], { stdio: "inherit" });
+const archive = artifacts && join(artifacts, `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`);
+if (dryRun || !archive) {
+	console.log(`📦 Building ${name}@${version}...`);
+	execFileSync("bun", ["run", "build"], { stdio: "inherit" });
+}
 
 // Dry runs may use a releasable workspace version; real publishes require npm.
 const siblings = new Map<string, string>();
@@ -49,7 +55,11 @@ if (dryRun) {
 		if (dirname(root) === root) break;
 	}
 }
-const manifest = JSON.parse(await Bun.file("dist/package.json").text()) as {
+const manifestJson =
+	!dryRun && archive
+		? execFileSync("tar", ["-xOf", archive, "package/package.json"], { encoding: "utf8" })
+		: await Bun.file("dist/package.json").text();
+const manifest = JSON.parse(manifestJson) as {
 	dependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 };
@@ -66,11 +76,17 @@ if (dryRun) {
 	// is the common case on PRs of main). `npm pack --dry-run` exercises the
 	// same packaging path without any registry roundtrip.
 	console.log(`🧪 Packing ${name}@${version} (dry-run)...`);
-	execFileSync("npm", ["pack", "--dry-run"], { stdio: "inherit", cwd: "dist" });
+	if (artifacts) mkdirSync(artifacts, { recursive: true });
+	const options = artifacts ? ["--pack-destination", artifacts] : ["--dry-run"];
+	execFileSync("npm", ["pack", ...options], { stdio: "inherit", cwd: "dist" });
 } else {
 	console.log(`🚀 Publishing ${name}@${version} to npm...`);
 	// Use npm for publishing to support OIDC trusted publishing
-	execFileSync("npm", ["publish", "--access", "public"], { stdio: "inherit", cwd: "dist" });
+	const args = archive ? [archive] : [];
+	execFileSync("npm", ["publish", "--access", "public", ...args], {
+		stdio: "inherit",
+		cwd: archive ? process.cwd() : "dist",
+	});
 }
 
 // Whether the registry serves a version satisfying `spec`. Only a missing version is "no":

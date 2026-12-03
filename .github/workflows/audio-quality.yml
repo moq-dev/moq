@@ -8,9 +8,13 @@ name: Audio quality
 # in nightly.yml.
 on:
   workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
 
 concurrency:
-  group: audio-quality-${{ github.ref }}
+  group: audio-quality-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -20,12 +24,13 @@ jobs:
   replay:
     name: Replay
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.sha && 250 || 20 }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/nix

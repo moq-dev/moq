@@ -1,0 +1,46 @@
+name: Release kind
+
+on:
+  workflow_call:
+    outputs:
+      kind:
+        value: ${{ jobs.kind.outputs.kind }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.kind.outputs.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      # The release ruleset builds one PR at a time and lands a merge commit.
+      - name: Classify the candidate
+        id: kind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          head=$(git rev-parse --verify HEAD^2)
+          if git merge-base --is-ancestor "$head" refs/remotes/origin/main; then
+            kind=promotion
+          else
+            refs=$(HEAD_SHA="$head" gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$head/pulls" --jq '.[] | select(.base.ref == "release" and .head.sha == env.HEAD_SHA and .head.repo.full_name == env.GITHUB_REPOSITORY) | .head.ref')
+            kind=backport
+            if [[ "$refs" == release-plz-* && "$refs" != *$'\n'* ]]; then
+              kind=release-plz
+            fi
+          fi
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"

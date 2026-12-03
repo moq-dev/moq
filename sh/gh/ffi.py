@@ -32,7 +32,10 @@ def selection():
         raise ValueError("invalid Rust target")
     if len(set(targets)) != len(targets):
         raise ValueError("duplicate Rust targets")
-    return prefix, targets
+    purpose = os.environ.get("ARTIFACT_PREFIX", "")
+    if purpose not in ("", "check-", "publish-"):
+        raise ValueError(f"unsupported artifact purpose: {purpose}")
+    return purpose + prefix, targets
 
 
 def pattern():

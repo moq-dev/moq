@@ -2,7 +2,6 @@ name: Release JS
 
 permissions:
   contents: read
-  id-token: write
 
 on:
   push:
@@ -10,26 +9,51 @@ on:
     paths:
       - 'js/**'
       - '.github/workflows/release-js.yml'
-  # Dry-run: builds and packs, which catches packaging failures before they
-  # break a release on `release`. Only a push publishes, so nightly.yml calls
-  # this on main in place of main PRs.
-  workflow_call:
 
-# Only publishing runs share the serialized group. GitHub keeps a single pending
-# run per group and drops the older one, so a dry-run sharing it would cancel a
-# queued release. Dry-runs get a per-ref group and cancel superseded builds.
+# Serialize package writes from release.
 concurrency:
-  group: release-js-${{ github.event_name == 'push' && 'publish' || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: release-js-publish
+  cancel-in-progress: false
 
 jobs:
+  gate:
+    if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+    with:
+      check-blockers: false
+
+  build:
+    needs: gate
+    uses: ./.github/workflows/build-release-js.yml
+    with:
+      artifact-prefix: publish-
+
+  blockers:
+    needs: [gate, build]
+    if: ${{ needs.gate.result == 'success' && needs.build.result == 'success' }}
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
+    permissions:
+      contents: read
+
   release:
     name: Release JS Packages
+    needs: [build, blockers]
+    permissions:
+      contents: read
+      id-token: write
+    environment: npm
     runs-on: ubuntu-latest
     if: github.repository_owner == 'moq-dev'
-    # npm trusted publishing can require this Environment, which only `release`
-    # can deploy to, so a branch's OIDC identity cannot publish. Dry-runs skip it.
-    environment: ${{ github.event_name == 'push' && 'npm' || '' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +72,10 @@ jobs:
       - name: Install dependencies
         run: nix develop --command just js install frozen
 
-      - name: Release packages
-        env:
-          DRY_RUN: ${{ github.event_name != 'push' }}
-        run: nix develop --command bun --filter '*' release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publish-npm-packages
+          path: ${{ runner.temp }}/npm
+
+      - name: Publish packages
+        run: RELEASE_ARTIFACTS="$RUNNER_TEMP/npm" nix develop --command bun --filter '*' release

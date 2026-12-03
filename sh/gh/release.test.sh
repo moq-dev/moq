@@ -49,4 +49,12 @@ echo b >rs/moq-ffi/lib.rs
 git add . && git commit -qm ffi
 expect true 0.1.0
 
-echo "release.sh ffi-unreleased: ok"
+# A direct tag run also stages dry-run builds for unrelated crates. Those
+# builds use their own manifest version instead of the publisher's tag.
+printf 'version = "1.2.3"\n' >rs/moq-ffi/Cargo.toml
+: >"$tmp/output"
+GITHUB_REF=refs/tags/moq-cli-v4.5.6 RELEASE_DRY_RUN=true GITHUB_OUTPUT="$tmp/output" \
+    "$release" parse-version moq-ffi
+grep -Fx 'version=1.2.3' "$tmp/output"
+
+echo "release.sh checks: ok"

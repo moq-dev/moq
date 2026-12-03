@@ -31,9 +31,16 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      emulator:
+        type: boolean
+        default: true
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -46,12 +53,13 @@ jobs:
     # x86_64 rather than the arm runners Nightly uses: GitHub documents the
     # Android SDK and NDK as preinstalled on this image.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.sha && 250 || 30 }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       # Run from the checkout, so rustup installs the toolchain rust-toolchain.toml
@@ -78,9 +86,10 @@ jobs:
         run: just rs android
 
   emulator:
+    if: inputs.emulator
     name: Android emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.sha && 250 || 30 }}
     env:
       # Lets the recipe compile before the emulator is up to report its ABI.
       ANDROID_ABI: x86_64
@@ -89,6 +98,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - name: Add the Android target

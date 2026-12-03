@@ -16,41 +16,30 @@ on:
 permissions:
   contents: read
 
-# Deploys share one group, so a queued deploy replaces an older pending one;
-# each resolves the newest release itself.
 concurrency:
   group: moq-sh-deploy
   cancel-in-progress: false
 
 jobs:
+  gate:
+    needs: test
+    if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runs in platform.yml, sharing its runner.
-        os: [ubuntu-latest]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/just
-
-      - name: Test against fake releases
-        run: just infra moq-sh test
-
-      - name: Install the newest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: just infra moq-sh smoke
+    uses: ./.github/workflows/build-moq-sh.yml
 
   deploy:
     name: Deploy
-    needs: test
+    needs: [test, gate]
     if: github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     # Write credentials live in the `publish` Environment, which only protected

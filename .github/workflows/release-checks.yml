@@ -1,0 +1,212 @@
+name: Release checks
+
+# Every member runs on the selected candidate. Only the merge queue's separate
+# Release checks job records evidence that publishers may reuse.
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: API compatibility policy for this release candidate
+        type: string
+        required: true
+      sha:
+        description: Exact commit to check
+        type: string
+        required: true
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+
+jobs:
+  gate:
+    uses: moq-dev/moq/.github/workflows/suite-gate.yml@main # zizmor: ignore[unpinned-uses] the runner group admits only this workflow at refs/heads/main
+    with:
+      release: true
+      sha: ${{ inputs.sha }}
+
+  features:
+    uses: ./.github/workflows/features.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  tests:
+    uses: ./.github/workflows/suite-tests.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  platform:
+    uses: ./.github/workflows/platform.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  x11:
+    uses: ./.github/workflows/x11.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  c:
+    uses: ./.github/workflows/c.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  cpp:
+    uses: ./.github/workflows/cpp.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  android:
+    uses: ./.github/workflows/android.yml
+    with:
+      sha: ${{ inputs.sha }}
+      emulator: false
+
+  native:
+    uses: ./.github/workflows/suite-native.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  media-firefox:
+    uses: ./.github/workflows/suite-firefox.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  audio-replay:
+    uses: ./.github/workflows/audio-quality.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  proofs:
+    uses: ./.github/workflows/suite-proofs.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  api-diff:
+    uses: ./.github/workflows/api-diff.yml
+    with:
+      sha: ${{ inputs.sha }}
+      kind: ${{ inputs.kind }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  ts:
+    uses: ./.github/workflows/ts.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  video:
+    uses: ./.github/workflows/video.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  wire-compat:
+    uses: ./.github/workflows/suite-wire-compat.yml
+    with:
+      sha: ${{ inputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  release-dart:
+    uses: ./.github/workflows/build-release-dart.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-js:
+    uses: ./.github/workflows/build-release-js.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-py-ffi:
+    uses: ./.github/workflows/build-release-py-ffi.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-swift-lib:
+    uses: ./.github/workflows/build-release-swift-lib.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-shared-ffi:
+    uses: ./.github/workflows/build-release-shared-ffi.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-libmoq:
+    uses: ./.github/workflows/build-libmoq.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-cpp:
+    needs: release-shared-ffi
+    uses: ./.github/workflows/build-release-cpp.yml
+    with:
+      sha: ${{ inputs.sha }}
+      reuse-native: true
+
+  release-c:
+    needs: release-shared-ffi
+    uses: ./.github/workflows/build-release-c.yml
+    with:
+      sha: ${{ inputs.sha }}
+      reuse-native: true
+
+  release-moq-relay:
+    uses: ./.github/workflows/release-binary.yml
+    with:
+      sha: ${{ inputs.sha }}
+      crate: moq-relay
+      bin: moq-relay
+
+  release-moq-cli:
+    uses: ./.github/workflows/release-binary.yml
+    with:
+      sha: ${{ inputs.sha }}
+      crate: moq-cli
+      bin: moq
+      linux-targets: '["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf"]'
+      linux-features: v4l2
+
+  release-moq-gst:
+    uses: ./.github/workflows/build-moq-gst.yml
+    with:
+      sha: ${{ inputs.sha }}
+
+  release-docker:
+    uses: ./.github/workflows/build-docker.yml
+    with:
+      sha: ${{ inputs.sha }}
+      package: moq-relay
+
+  release-moq-sh:
+    uses: ./.github/workflows/build-moq-sh.yml
+    with:
+      sha: ${{ inputs.sha }}

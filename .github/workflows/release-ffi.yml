@@ -7,6 +7,15 @@ name: release-ffi
 on:
   workflow_call:
     inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        type: string
+        default: ""
+      for-publish:
+        type: boolean
+        default: true
       language:
         description: "Binding language and artifact prefix, e.g. kotlin"
         required: true
@@ -54,12 +63,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
 
       - name: Parse version
         id: parse
+        env:
+          RELEASE_DRY_RUN: ${{ !inputs.for-publish }}
         run: just gh release parse-version moq-ffi
 
   build:
@@ -77,6 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
@@ -106,7 +119,7 @@ jobs:
       - name: Upload lib
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.language }}-lib-${{ matrix.target }}
+          name: ${{ inputs.artifact-prefix }}${{ inputs.language }}-lib-${{ matrix.target }}
           # Only the lib/ contents, so a caller's download is <target>/<libname>.
           path: dist/moq-ffi-${{ needs.parse-version.outputs.version }}-${{ matrix.target }}/lib/
 
@@ -125,6 +138,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
@@ -145,7 +159,7 @@ jobs:
         if: contains(fromJSON(inputs.targets), 'x86_64-unknown-linux-gnu')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: ${{ inputs.language }}-lib-x86_64-unknown-linux-gnu
+          name: ${{ inputs.artifact-prefix }}${{ inputs.language }}-lib-x86_64-unknown-linux-gnu
           path: binding-library
 
       - name: Generate bindings
@@ -162,7 +176,7 @@ jobs:
       - name: Upload bindings
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ matrix.language }}-bindings
+          name: ${{ inputs.artifact-prefix }}${{ matrix.language }}-bindings
           path: dist/bindings/${{ matrix.language }}/
           # A language build.sh does not generate would otherwise upload nothing.
           if-no-files-found: error

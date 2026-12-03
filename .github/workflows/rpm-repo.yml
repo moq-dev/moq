@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   publish:
+    needs: [gate]
     name: Publish to rpm.moq.dev
     runs-on: ubuntu-22.04
     # Write credentials live in the `publish` Environment, which only release
@@ -64,3 +65,33 @@ jobs:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: just infra rpm publish "$GITHUB_WORKSPACE/artifacts"
+
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - name: Resolve the package tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^(moq-relay|moq-cli|moq-gst)-v[0-9A-Za-z.+-]+$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: source
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    with:
+      sha: ${{ needs.source.outputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

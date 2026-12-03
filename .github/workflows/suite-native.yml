@@ -1,0 +1,67 @@
+name: Native and rendition checks
+
+on:
+  workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  workloads:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: BBB rendition alignment
+            recipe: pub check-bbb
+            uncached: true
+          # OBS (over moq-ffi) and libmoq's C fixtures link a Rust staticlib from
+          # outside cargo, so a stale `rs/libmoq/native-libs/*.txt` breaks them and
+          # no cargo build. No path filter lists every such input, so this
+          # diff-independent run catches the break, a day late.
+          - name: OBS
+            recipe: obs ci
+            shell: .#obs
+          # The OBS unit tests under ThreadSanitizer, against stubbed libobs, so
+          # the plain shell suffices. A loaded run of moq-output-test can take
+          # 60 to 90 s instead of about 8; the suite took 2 to 4.5 min locally.
+          - name: OBS TSan
+            recipe: obs test
+          - name: libmoq C fixtures
+            recipe: rs c-tests
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          # mbx inherits a prediction manifest from earlier Cargo.lock states in history.
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: ./.github/actions/nix
+
+      # Writes from `main`, like every Rust cache user there.
+      - name: Rust cache
+        if: ${{ !matrix.uncached }}
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
+
+      - name: Run workload
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}

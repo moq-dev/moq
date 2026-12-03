@@ -1,0 +1,85 @@
+name: Gate
+
+on:
+  workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      release:
+        description: Run on the queue runner after authorizing the candidate
+        type: boolean
+        default: false
+      sha:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    name: Authorize release Gate
+    if: inputs.release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # This workflow is pinned to main by Release checks and admitted by the
+      # runner group at that ref. Verify the SHA before assigning a runner.
+      - name: Verify candidate
+        env:
+          SHA: ${{ inputs.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != moq-dev/moq || ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Release Gate requires an exact commit in moq-dev/moq."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            if [[ "$QUEUE_BASE" != refs/heads/release || "$GITHUB_REF" != refs/heads/gh-readonly-queue/release/* ||
+              "$SHA" != "$QUEUE_HEAD" || "$SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release Gate requires the exact release merge-group commit."
+              exit 1
+            fi
+          else
+            git init --bare "$RUNNER_TEMP/release-gate"
+            cd "$RUNNER_TEMP/release-gate"
+            git fetch --no-tags --filter=blob:none "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              refs/heads/main:refs/heads/main
+            if ! git merge-base --is-ancestor "$SHA" refs/heads/main; then
+              echo "::error::Release Gate requires a direct-cut commit on main."
+              exit 1
+            fi
+          fi
+
+  gate:
+    name: Gate
+    needs: authorize
+    if: ${{ !cancelled() && (!inputs.release || needs.authorize.result == 'success') }}
+    runs-on: ${{ fromJSON(inputs.release && '["self-hosted","moq-queue"]' || '["ubuntu-24.04-arm"]') }}
+    timeout-minutes: ${{ inputs.release && 250 || 90 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          # Full history for the dispatcher's base comparison.
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+        if: runner.environment == 'github-hosted'
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: false
+          release-gate: ${{ inputs.release }}
+      - name: Check every package
+        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
+        run: exec nix develop --command just gate

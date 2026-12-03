@@ -1,0 +1,117 @@
+name: Publish Swift FFI
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+jobs:
+  release:
+    # Attach MoqFFI.xcframework.zip (and the staged Swift package tarball) to
+    # the moq-ffi-v* GitHub release. The mirror's Package.swift binaryTarget URL
+    # points at this asset, so it must exist before any consumer resolves the
+    # SPM tag.
+    name: Attach assets to GitHub release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # No git operations here use the stored credential. gh CLI below picks
+          # up GH_TOKEN directly, so don't persist a contents-write token.
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Find previous tag
+        id: prev_tag
+        run: just gh release prev-tag moq-ffi
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: publish-swift-ffi-package
+          path: artifacts
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TITLE: "moq-ffi v${{ inputs.version }}"
+          RELEASE_PREV_TAG: ${{ steps.prev_tag.outputs.tag }}
+        run: just gh release create artifacts
+
+  verify:
+    # Gate the mirror push on actually being able to resolve the staged package
+    # against the live release asset. Catches manifests that look syntactically
+    # fine but SPM cannot resolve (e.g. a path-based binaryTarget slipping in
+    # where a URL+checksum is expected).
+    name: Verify staged package resolves
+    needs: [release]
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Download staged package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: publish-swift-ffi-package
+          path: artifacts
+
+      - name: Resolve and build smoke consumer
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          just swift verify-ffi --tarball "artifacts/moq-ffi-${BUILD_VERSION}-swift-ffi.tar.gz"
+
+  publish:
+    name: Publish to Swift Package mirror
+    needs: [verify]
+    runs-on: ubuntu-latest
+    # The moq-bot key lives in the `bot` Environment, which only protected
+    # refs can deploy to: `moq-ffi-v*` tags, and `main` for Nightly.
+    environment: bot
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Generate moq-bot token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: moq-dev
+          repositories: moq-swift-ffi
+          # Narrow the minted token to only what publish-ffi.sh needs.
+          permission-contents: write
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: publish-swift-ffi-package
+          path: swift-out
+
+      - name: Publish to moq-dev/moq-swift-ffi mirror
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+          # Token is minted fresh per run, expires in 1 hour, never at rest.
+          SWIFT_MIRROR_TOKEN: ${{ steps.token.outputs.token }}
+          GIT_AUTHOR_NAME: moq-bot
+          GIT_AUTHOR_EMAIL: moq-bot[bot]@users.noreply.github.com
+        run: just swift publish-ffi

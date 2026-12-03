@@ -1,9 +1,10 @@
 # Shared FFI releases
 
 `release-shared-ffi.yml` (Release FFI) owns the `moq-ffi-v*` tag trigger for
-Go, Kotlin, Swift and Dart. Nightly calls the same coordinator without publisher
-secrets. It builds each default-feature target once and uploads
-`default-lib-<target>`; binding jobs read the built Linux library with
+Go, Kotlin, Swift and Dart. The tag workflow and Nightly call
+`build-release-shared-ffi.yml` to build each default-feature target once.
+The tag run stages `publish-default-lib-<target>` and dry runs stage
+`check-default-lib-<target>`. Binding jobs read the built Linux library with
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
 moq-ffi again. Package workflows select only their own targets and keep their
 own binding names, outputs, publisher steps and credentials. Kotlin's tag run
@@ -32,7 +33,7 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 `sh/size/release.py` reads the shared staticlibs under the existing Go size
 history keys and excludes the Android/iOS ones already counted inside their
 language packages. It also tracks every target's shared library deflated,
-from `default-lib-*`. `just gh test` covers
+from the shared library artifacts. `just gh test` covers
 these rules with local fixtures.
 
 ## C++
@@ -52,6 +53,6 @@ The coordinator runs `just cpp check --ffi-dir DIR` on Linux x86, Linux ARM,
 macOS ARM and Windows MSVC. Only after all four installed consumers pass may a
 tag publish `moq-ffi-default-<version>-<target>.tar.gz` with a `.sha256` each;
 the publisher never clobbers or changes an existing asset. Nightly packages C++
-from these same-run `cpp-native-<target>` artifacts; tag releases refuse
+from these same-run `check-cpp-native-<target>` artifacts; tag releases refuse
 same-run inputs, using the pin when set and building from source otherwise. Archive comparisons and the four-host consumer
 proof are in [#5740](https://github.com/moq-dev/moq/pull/5740).

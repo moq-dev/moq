@@ -5,15 +5,7 @@ on:
     tags:
       - 'moq-relay-v*'
       - 'moq-cli-v*'
-  # Dry-run: build the image, push nothing. Nightly calls this so a broken
-  # Dockerfile surfaces before the tag is cut. Off a tag there is no package to
-  # derive, so the caller names one.
-  workflow_call:
-    inputs:
-      package:
-        description: "Crate to build (moq-relay, moq-cli)"
-        required: true
-        type: string
+  # Off a tag, build the selected image as a dry run.
   workflow_dispatch:
     inputs:
       package:
@@ -22,106 +14,48 @@ on:
         type: string
         default: moq-relay
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: docker.io/moqdev
 
 jobs:
-  parse:
-    name: Parse tag
-    runs-on: ubuntu-latest
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
     permissions:
       contents: read
-    outputs:
-      package: ${{ steps.parse.outputs.package }}
-      version: ${{ steps.parse.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/just
-
-      - id: parse
-        env:
-          CRATE: ${{ inputs.package }}
-        run: |
-          ref=${GITHUB_REF#refs/tags/}
-          if [[ -n "$CRATE" ]]; then
-            crate="$CRATE"
-          elif [[ "$ref" =~ ^([a-z-]+)-v[0-9.]+$ ]]; then
-            crate="${BASH_REMATCH[1]}"
-          else
-            echo "Tag format not recognized." >&2
-            exit 1
-          fi
-          # The flake package and image are named after the executable.
-          case "$crate" in
-            moq-cli) package=moq ;;
-            *) package="$crate" ;;
-          esac
-          echo "package=${package}" >> "$GITHUB_OUTPUT"
-          just gh release parse-version "$crate"
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+    with:
+      check-blockers: false
 
   build:
-    name: Build ${{ matrix.platform }}
-    needs: parse
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    # Docker Hub credentials live in the `publish` Environment, which only
-    # protected refs can deploy to. Only a tag pushes; other builds need none.
-    environment: ${{ github.ref_type == 'tag' && 'publish' || '' }}
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    uses: ./.github/workflows/build-docker.yml
+    with:
+      artifact-prefix: publish-
+      for-publish: ${{ github.ref_type == 'tag' }}
+      package: ${{ inputs.package || '' }}
+
+  blockers:
+    needs: [gate, build]
+    if: ${{ needs.gate.result == 'success' && needs.build.result == 'success' }}
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: github.ref_type == 'tag'
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      # Build and push by digest. The manifest list is assembled in the merge job.
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            package=${{ needs.parse.outputs.package }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.parse.outputs.package }},push-by-digest=true,name-canonical=true,push=${{ github.ref_type == 'tag' }}
-
-      - name: Export digest
-        if: github.ref_type == 'tag'
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p /tmp/digests
-          digest="$DIGEST"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag'
-        with:
-          name: digests-${{ strategy.job-index }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
 
   merge:
     name: Publish manifest
-    needs: [parse, build]
+    needs: [build, blockers]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     environment: publish
@@ -129,9 +63,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
+          path: images
+          pattern: publish-docker-image-*
 
       - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
@@ -140,14 +73,22 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Create manifest
-        working-directory: /tmp/digests
+      - name: Install registry copy tool
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+
+      - name: Copy images and create manifest
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ needs.parse.outputs.package }}
-          VERSION: ${{ needs.parse.outputs.version }}
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.build.outputs.package }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           sources=()
-          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          for archive in images/*/image.tar; do
+            digest=$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d' ' -f1)
+            source="$IMAGE@sha256:$digest"
+            skopeo copy --all --preserve-digests "oci-archive:$archive" "docker://$source"
+            sources+=("$source")
+          done
+          test "${#sources[@]}" -eq 2
           docker buildx imagetools create \
             -t "$IMAGE:$VERSION" \
             -t "$IMAGE:latest" \
@@ -157,7 +98,7 @@ jobs:
       # refusal naming the new image, so a user tracking it breaks instead of
       # silently staying on 0.12.2. Pinned versions keep working.
       - name: Refuse the old image name
-        if: needs.parse.outputs.package == 'moq'
+        if: needs.build.outputs.package == 'moq'
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --push \
             -t ${{ env.REGISTRY }}/moq-cli:latest - <<'DOCKERFILE'

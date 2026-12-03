@@ -140,19 +140,6 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      # Registry installs and the release matrix run on main (nightly or on demand):
-      # the last chance to catch a break against the published versions before it
-      # ships.
-      - name: Released wire compatibility
-        id: wire-compat
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && github.ref == 'refs/heads/main' }}
-        run: nix develop --command just test wire-compat
-        shell: bash -leo pipefail {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
       - name: Portrait transcode
         id: portrait
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -245,7 +232,6 @@ jobs:
             "Subscription termination interop": "${{ steps.bare-fin.outcome }}",
             "Interop (full matrix)": "${{ steps.interop.outcome }}",
             "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
-            "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
             "Portrait transcode": "${{ steps.portrait.outcome }}",
             "VR catalog fields": "${{ steps.vr.outcome }}",
             "Interop negative control": "${{ steps.negative.outcome }}",

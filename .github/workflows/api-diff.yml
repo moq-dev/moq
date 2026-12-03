@@ -1,18 +1,27 @@
 name: API diff
 
-# Diffs every published API against its last release. Nightly calls this on
-# `main` and runs it only while the cycle's `phase` in version.json is
-# `additive`, failing on any break, so a break that lands early surfaces within
-# a day rather than at the cut. `release`'s merge queue runs `just api-diff`
-# itself on every PR into `release` (queue-build.yml; see RELEASE.md).
+# Nightly denies a break in the additive phase. Promotions outside that phase
+# report the diff, and patch candidates always deny breaks.
 permissions:
   contents: read
 
 on:
   workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
+      kind:
+        type: string
+        default: nightly
 
 concurrency:
-  group: api-diff-${{ github.ref }}
+  group: api-diff-${{ github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -20,12 +29,13 @@ jobs:
     name: Public API
     runs-on: ubuntu-24.04-arm
     # Nightly's run on `main` writes the Rust cache, which needs this environment's keys.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     # cargo-semver-checks documents every published crate twice, baseline and current.
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.sha && 250 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
           # predictions from history (see .github/actions/rust-cache).
@@ -37,8 +47,28 @@ jobs:
           # `release` has no version.json until the first shared cut lands there.
           phase=null
           if [[ -f version.json ]]; then phase=$(jq -r .phase version.json); fi
-          # Only the additive phase forbids a break on `main`.
-          [[ "$phase" == additive ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
+          case "$KIND" in
+            nightly)
+              if [[ "$phase" != additive ]]; then
+                echo "skip=1" >> "$GITHUB_OUTPUT"
+              fi
+              echo "deny=--deny" >> "$GITHUB_OUTPUT"
+              ;;
+            promotion)
+              if [[ "$phase" == additive ]]; then
+                echo "deny=--deny" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            backport|release-plz)
+              echo "deny=--deny" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unknown release kind: $KIND"
+              exit 1
+              ;;
+          esac
+        env:
+          KIND: ${{ inputs.kind }}
       - if: ${{ !steps.mode.outputs.skip }}
         uses: ./.github/actions/nix
       - if: ${{ !steps.mode.outputs.skip }}
@@ -46,6 +76,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
       # The JS baseline is rendered from `release`'s source.
       # No --depth: a shallow boundary would hide the Cargo.lock history the Rust cache seeds from.
       - name: Fetch release
@@ -54,10 +85,15 @@ jobs:
       - name: Diff against the last release
         id: diff
         if: ${{ !steps.mode.outputs.skip }}
-        run: nix develop --command just api-diff --deny
+        run: |
+          args=()
+          if [[ -n "$DENY" ]]; then args+=("$DENY"); fi
+          exec nix develop --command just api-diff "${args[@]}"
         env:
           # Lists and downloads the libmoq and moq-ffi release assets.
           GH_TOKEN: ${{ github.token }}
+          DENY: ${{ steps.mode.outputs.deny }}
+          API_DIFF_BASE: ${{ github.event.merge_group.base_sha || 'origin/release' }}
       - name: Keep the report
         if: ${{ !cancelled() && steps.diff.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

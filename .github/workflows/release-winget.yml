@@ -48,6 +48,8 @@ env:
 
 jobs:
   publish:
+    needs: [gate]
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     name: Submit winget manifest
     runs-on: windows-latest
     # WINGET_TOKEN lives in the `publish` Environment, which only release refs
@@ -158,3 +160,15 @@ jobs:
           installers-regex: ${{ env.INSTALLERS_REGEX }}
           token: ${{ secrets.WINGET_TOKEN }}
           fork-user: ${{ steps.fork.outputs.user }}
+
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

@@ -13,21 +13,26 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
 
 concurrency:
-  group: cpp-${{ github.ref }}
+  group: cpp-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   clang:
     name: C++ (clang)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.sha && 250 || 60 }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - name: Install Rust

@@ -140,7 +140,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [build]
+    needs: [build, gate]
     runs-on: ubuntu-latest
     if: ${{ needs.build.outputs.publish == 'true' }}
     environment:
@@ -158,3 +158,16 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  gate:
+    needs: [build]
+    if: ${{ needs.build.outputs.publish == 'true' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

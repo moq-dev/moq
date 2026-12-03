@@ -1,0 +1,71 @@
+name: Publish Dart FFI
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+jobs:
+  release:
+    name: Attach Native Assets
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Find previous tag
+        id: prev_tag
+        run: just gh release prev-tag moq-ffi
+
+      - name: Download Native Assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: publish-dart-assets
+          path: artifacts
+
+      # The libraries link Opus (kodecs-opus), whose BSD notice ships beside them.
+      - name: Add the Opus notice
+        run: cp LICENSE-OPUS artifacts/LICENSE-OPUS
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TITLE: "moq-ffi v${{ inputs.version }}"
+          RELEASE_PREV_TAG: ${{ steps.prev_tag.outputs.tag }}
+          RELEASE_CHECKSUMS: SHA256SUMS-dart
+        run: just gh release create artifacts
+
+  publish:
+    name: Publish moq_ffi to pub.dev
+    needs: [release]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment:
+      name: pub.dev
+      url: https://pub.dev/packages/moq_ffi
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: publish-dart-ffi-package
+          path: package
+
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+
+      - name: Publish
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: cd "package/moq_ffi-$BUILD_VERSION" && dart pub publish --force

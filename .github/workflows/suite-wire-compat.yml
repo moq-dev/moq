@@ -1,0 +1,47 @@
+name: Released wire compatibility
+
+on:
+  workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  wire:
+    name: Released wire compatibility
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ inputs.sha && 250 || 60 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/rust-cache
+        with:
+          write: false
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Check released implementations
+        run: nix develop --command just test wire-compat
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+      - name: Preserve failing cells
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wire-compat
+          path: ${{ runner.temp }}/moq-test-runs
+          if-no-files-found: ignore
