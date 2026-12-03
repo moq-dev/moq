@@ -3,7 +3,11 @@
 //! No connection opens another path yet, so these drive the endpoint through
 //! [`Endpoint::handle_event`] as a connection that negotiated multipath would.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+	collections::{BTreeMap, BTreeSet, HashMap},
+	net::SocketAddrV4,
+	panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use proptest::prelude::*;
 
@@ -11,7 +15,10 @@ use super::*;
 use crate::{
 	ResetToken,
 	path::Id as PathId,
-	shared::{ConnectionEvent, ConnectionEventInner, ConnectionId, EndpointEvent, EndpointEventInner, OtherEvent},
+	shared::{
+		ConnectionEvent, ConnectionEventInner, ConnectionId, EcnCodepoint, EndpointEvent, EndpointEventInner,
+		OtherEvent, PathDatagram,
+	},
 };
 
 /// The server a client endpoint dials
@@ -123,15 +130,29 @@ fn route(endpoint: &mut Endpoint, cid: ConnectionId) -> Option<(ConnectionHandle
 	route_datagram(endpoint, server(), &cid, &[])
 }
 
-/// Where `endpoint` routes a stateless reset from `remote` ending in `token`, checking that
-/// [`Endpoint::is_stateless_reset`] agrees
-fn reset(endpoint: &mut Endpoint, remote: SocketAddr, token: ResetToken) -> Option<(ConnectionHandle, PathId)> {
-	// Random-looking, as a reset's is: no connection ID of the endpoint's, which would route first
-	let found = route_datagram(endpoint, remote, &[0x5a; 8], &token);
+/// A destination no 8-byte connection ID in these tests is: random-looking, as a reset's is
+const UNHELD: [u8; 8] = [0x5a; 8];
+
+/// Where `endpoint` routes a stateless reset from `remote` to `dst_cid` ending in `token`, checking
+/// that [`Endpoint::is_stateless_reset`] agrees
+///
+/// `dst_cid` must be no connection ID of the endpoint's, which would route first.
+fn reset_to(
+	endpoint: &mut Endpoint,
+	remote: SocketAddr,
+	dst_cid: &[u8],
+	token: ResetToken,
+) -> Option<(ConnectionHandle, PathId)> {
+	let found = route_datagram(endpoint, remote, dst_cid, &token);
 	let mut data = vec![0x40; 64];
 	data.extend_from_slice(&token);
 	assert_eq!(endpoint.is_stateless_reset(remote, &data), found.is_some());
 	found
+}
+
+/// [`reset_to`] an 8-byte destination no connection holds
+fn reset(endpoint: &mut Endpoint, remote: SocketAddr, token: ResetToken) -> Option<(ConnectionHandle, PathId)> {
+	reset_to(endpoint, remote, &UNHELD, token)
 }
 
 fn token(n: u8) -> ResetToken {
@@ -389,6 +410,302 @@ fn drained_connection_leaves_no_records() {
 	assert_eq!(endpoint.open_connections(), 0);
 }
 
+/// An event for a drained handle fails before it changes anything, on every path, so the next
+/// connection given that handle inherits nothing
+#[test]
+fn drained_handle_fails_before_any_change() {
+	let _guard = subscribe();
+	let mut endpoint = endpoint(8);
+	let (live, _live) = dial(&mut endpoint);
+	issue(&mut endpoint, live, PathId(1), 2);
+	let (gone, _gone) = dial(&mut endpoint);
+	event(&mut endpoint, gone, EndpointEventInner::Drained);
+	let held = |endpoint: &Endpoint| {
+		(
+			endpoint.known_cids(),
+			endpoint.known_reset_tokens(),
+			endpoint.known_other_paths(),
+		)
+	};
+	let before = held(&endpoint);
+	for path in [PathId::ZERO, PathId(1)] {
+		for late in [
+			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 0),
+			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 1),
+			EndpointEventInner::ResetToken(path, server(), token(9)),
+			EndpointEventInner::RetireConnectionId(path, Instant::ZERO, 0, true),
+			EndpointEventInner::RetirePath(path),
+		] {
+			let result = catch_unwind(AssertUnwindSafe(|| {
+				endpoint.handle_event(gone, EndpointEvent(late.clone()))
+			}));
+			assert!(result.is_err(), "{late:?} for a drained handle");
+			assert_eq!(held(&endpoint), before, "{late:?} left a record");
+			endpoint.assert_routes();
+		}
+	}
+	let (again, _again) = dial(&mut endpoint);
+	assert_eq!(again, gone, "the slab reuses the drained handle");
+	assert!(endpoint.path_cids(again, PathId(1)).is_empty());
+	endpoint.assert_routes();
+}
+
+/// A client and a server whose connection IDs are `len` random bytes, the server advertising a
+/// preferred address when `preferred`
+fn server_pair(len: usize, preferred: bool) -> Pair {
+	let mut config = server_config();
+	if preferred {
+		config.preferred_address_v4 = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4434));
+	}
+	let server = Endpoint::new(
+		crate::endpoint::Config {
+			server: Some(config),
+			cid_generator: Some(Arc::new(move || Box::new(RandomConnectionIdGenerator::new(len)))),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(crate::endpoint::Config::default(), true).unwrap();
+	Pair::new_from_endpoint(client, server)
+}
+
+/// Another path's IDs count toward a server's exhaustion: past three quarters held, an attempt
+/// already waiting is refused, and a new one's Initial is dropped unanswered
+#[test]
+fn other_paths_exhaust_the_server() {
+	let _guard = subscribe();
+	let mut pair = server_pair(1, false);
+	let (_, server_ch) = pair.connect();
+	pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+	pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	let incoming = pair.server.pop_waiting_incoming();
+
+	while pair.server.known_cids() <= 192 {
+		assert!(!issue(&mut pair.server.endpoint, server_ch, PathId(1), 1).is_empty());
+	}
+	let now = pair.time;
+	assert_matches!(
+		pair.server.try_accept(incoming, now),
+		Err(ConnectionError::CidsExhausted)
+	);
+	assert_matches!(pair.server.assert_accept_error(), ConnectionError::CidsExhausted);
+	pair.drive();
+
+	let late = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	pair.server.assert_no_accept();
+	assert!(pair.client.inbound.is_empty());
+	assert!(pair.client_conn_mut(late).is_handshaking());
+	pair.server.assert_routes();
+}
+
+/// An attempt's IDs, its preferred address's among them, and another path's IDs drawn before and
+/// while it is accepted never coincide, in a space where fresh IDs often collide
+#[test]
+fn accepts_and_other_paths_never_share_an_id() {
+	let _guard = subscribe();
+	let mut pair = server_pair(1, true);
+	let (_, server_ch) = pair.connect();
+	pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	let incoming = pair.server.pop_waiting_incoming();
+
+	let mut other = BTreeSet::new();
+	let mut fill = |pair: &mut Pair, until: usize| {
+		while pair.server.known_cids() < until {
+			for id in issue(&mut pair.server.endpoint, server_ch, PathId(1), 1) {
+				assert!(other.insert(id.id), "{} issued twice", id.id);
+			}
+		}
+	};
+	fill(&mut pair, 140);
+	let now = pair.time;
+	let accepting = pair.server.start_split_accept(incoming, now);
+	pair.server.assert_routes();
+	fill(&mut pair, 190);
+	pair.server.assert_routes();
+	let accepted = pair.server.finish_split_accept(accepting);
+	pair.server.assert_routes();
+	let own = pair.server.path_cids(accepted, PathId::ZERO);
+	assert_eq!(own.len(), 2, "its own and its preferred address's");
+	assert!(own.values().all(|cid| !other.contains(cid)));
+	for &cid in &other {
+		assert_eq!(route(&mut pair.server.endpoint, cid), Some((server_ch, PathId(1))));
+	}
+
+	// The handshake completes, path 0 drawing on what is left
+	pair.drive();
+	pair.finish_connect(client_ch, accepted);
+	pair.server.assert_routes();
+}
+
+/// A server connection retiring path 0 keeps its other paths, and its drain leaves nothing,
+/// its handshake's Initial ID included
+#[test]
+fn server_retires_path_zero_then_drains() {
+	let _guard = subscribe();
+	let mut pair = server_pair(8, false);
+	let (_, ch) = pair.connect();
+	let server = &mut pair.server.endpoint;
+	let one = issue(server, ch, PathId(1), 2);
+	let client = pair.client.addr;
+	event(server, ch, EndpointEventInner::ResetToken(PathId(1), client, token(1)));
+	let zero = server.path_cids(ch, PathId::ZERO);
+	assert!(!zero.is_empty());
+
+	event(server, ch, EndpointEventInner::RetirePath(PathId::ZERO));
+	for &cid in zero.values() {
+		assert_eq!(route(server, cid), None);
+	}
+	for id in &one {
+		assert_eq!(route(server, id.id), Some((ch, PathId(1))));
+	}
+	assert_eq!(server.known_reset_tokens(), 1);
+	assert_eq!(server.known_connections(), 1);
+
+	event(server, ch, EndpointEventInner::Drained);
+	assert_eq!(server.known_connections(), 0);
+	assert_eq!(server.known_cids(), 0);
+	assert_eq!(server.known_reset_tokens(), 0);
+	assert_eq!(server.known_other_paths(), 0);
+}
+
+/// A long-header packet of type `ty` (0 Initial, 2 Handshake) to `dst_cid`, `len` bytes long
+fn long_header(ty: u8, dst_cid: &[u8], len: usize) -> Vec<u8> {
+	let mut packet = vec![0xc0 | (ty << 4)];
+	packet.extend_from_slice(&Version::V1.wire().to_be_bytes());
+	packet.push(dst_cid.len() as u8);
+	packet.extend_from_slice(dst_cid);
+	packet.extend_from_slice(&[4, 1, 2, 3, 4]);
+	if ty == 0 {
+		// An empty token
+		packet.push(0);
+	}
+	let remaining = len - packet.len() - 2;
+	packet.extend_from_slice(&(0x4000 | remaining as u16).to_be_bytes());
+	packet.resize(len, 0xaa);
+	packet
+}
+
+/// A datagram to another path's ID reaches that path whole, coalesced packets and the socket's
+/// metadata included, and an Initial to it starts no connection
+#[test]
+fn path_datagram_keeps_every_packet_and_its_metadata() {
+	let _guard = subscribe();
+	let mut endpoint = Endpoint::new(
+		crate::endpoint::Config {
+			server: Some(dialing_server_config()),
+			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(8)))),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let (ch, _conn) = dial(&mut endpoint);
+	let cid = issue(&mut endpoint, ch, PathId(2), 1)[0].id;
+	let remote = server_elsewhere();
+	let local_ip = Some(Ipv4Addr::LOCALHOST.into());
+	let now = Instant::ZERO.saturating_add(Duration::from_millis(7));
+	let arrival = Some(Instant::ZERO.saturating_add(Duration::from_millis(5)));
+
+	let mut coalesced = long_header(2, &cid, 121);
+	let mut short = vec![0x40];
+	short.extend_from_slice(&cid);
+	short.resize(59, 0xbb);
+	coalesced.extend_from_slice(&short);
+	for (data, first) in [(coalesced, 121), (long_header(0, &cid, 1200), 1200)] {
+		let received = Received {
+			remote,
+			local_ip,
+			ecn: Some(EcnCodepoint::Ce),
+			data: data.as_slice().into(),
+			arrival,
+		};
+		let Some(DatagramEvent::ConnectionEvent(got, ConnectionEvent(ConnectionEventInner::Other(event)))) =
+			endpoint.handle(now, received, &mut Vec::new())
+		else {
+			panic!("expected a path's datagram");
+		};
+		let OtherEvent::PathDatagram(PathDatagram {
+			path,
+			local_ip: at,
+			datagram,
+		}) = *event
+		else {
+			panic!("expected a path's datagram");
+		};
+		assert_eq!((got, path, at), (ch, PathId(2), local_ip));
+		assert_eq!((datagram.now, datagram.arrival), (now, arrival));
+		assert_eq!((datagram.remote, datagram.ecn), (remote, Some(EcnCodepoint::Ce)));
+		assert_eq!(datagram.first_decode.len(), first);
+		assert_eq!(
+			datagram.remaining.as_deref(),
+			(first < data.len()).then(|| &data[first..])
+		);
+	}
+	assert_eq!(endpoint.incoming_buffer_bytes(), 0);
+	endpoint.assert_routes();
+}
+
+/// A generator whose IDs differ in two random bits stops issuing once its space is held, rather
+/// than searching forever for a free ID
+#[test]
+fn tiny_cid_space_stops_issuing() {
+	struct TwoBits(RandomConnectionIdGenerator);
+	impl ConnectionIdGenerator for TwoBits {
+		fn generate_cid(&mut self) -> ConnectionId {
+			let mut bytes = [0u8; 8];
+			bytes[0] = self.0.generate_cid()[0] & 0b11;
+			ConnectionId::new(&bytes)
+		}
+		fn cid_len(&self) -> usize {
+			8
+		}
+		fn cid_lifetime(&self) -> Option<Duration> {
+			None
+		}
+		fn entropy_bits(&self) -> u32 {
+			2
+		}
+	}
+
+	let _guard = subscribe();
+	let mut endpoint = Endpoint::new(
+		crate::endpoint::Config {
+			cid_generator: Some(Arc::new(|| Box::new(TwoBits(RandomConnectionIdGenerator::new(1))))),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let config = client_config();
+	let mut conns = Vec::new();
+	loop {
+		let dial = Dial {
+			config: &config,
+			remote: server(),
+			server_name: "localhost",
+		};
+		match endpoint.connect(Instant::ZERO, dial) {
+			Ok(dialed) => conns.push(dialed),
+			Err(crate::endpoint::ConnectError::CidsExhausted) => break,
+			Err(e) => panic!("{e}"),
+		}
+	}
+	assert_eq!(conns.len(), 4);
+	let ch = conns[0].0;
+	for path in [PathId::ZERO, PathId(1)] {
+		assert!(issue(&mut endpoint, ch, path, 1).is_empty());
+	}
+	endpoint.assert_routes();
+}
+
 /// What a connection that negotiated multipath could ask of its endpoint
 #[derive(Debug, Clone)]
 enum Op {
@@ -450,8 +767,8 @@ struct PathModel {
 #[derive(Default)]
 struct Model {
 	conns: Vec<(ConnectionHandle, Connection, HashMap<u32, PathModel>)>,
-	/// Each connection ID ever issued: a retired one must route nowhere
-	issued: Vec<ConnectionId>,
+	/// Each connection ID ever issued, which routes to the path holding it now, if any
+	issued: BTreeSet<ConnectionId>,
 	/// The path that last registered each reset token from each address
 	last: HashMap<(SocketAddr, ResetToken), (ConnectionHandle, PathId)>,
 }
@@ -460,7 +777,18 @@ impl Model {
 	fn apply(&mut self, endpoint: &mut Endpoint, op: Op) {
 		let conn = match op {
 			Op::Dial => {
-				let (ch, conn) = dial(endpoint);
+				let config = client_config();
+				let dial = Dial {
+					config: &config,
+					remote: server(),
+					server_name: "localhost",
+				};
+				let (ch, conn) = match endpoint.connect(Instant::ZERO, dial) {
+					Ok(dialed) => dialed,
+					// Three quarters of a one-byte space are held
+					Err(crate::endpoint::ConnectError::CidsExhausted) => return,
+					Err(e) => panic!("{e}"),
+				};
 				let mut paths = HashMap::new();
 				let zero = PathModel {
 					cids: endpoint.path_cids(ch, PathId::ZERO).into_iter().collect(),
@@ -497,7 +825,7 @@ impl Model {
 					model.next += 1;
 					model.cids.insert(id.sequence, id.id);
 					model.recorded = true;
-					self.issued.push(id.id);
+					self.issued.insert(id.id);
 				}
 			}
 			Op::RetireCid {
@@ -515,7 +843,7 @@ impl Model {
 							assert_eq!(id.sequence, model.next);
 							model.next += 1;
 							model.cids.insert(id.sequence, id.id);
-							self.issued.push(id.id);
+							self.issued.insert(id.id);
 						}
 					}
 					_ => assert!(answer.is_none(), "{answer:?}"),
@@ -579,9 +907,17 @@ impl Model {
 		for &cid in &self.issued {
 			assert_eq!(route(endpoint, cid), live.get(&cid).copied(), "{cid}");
 		}
+		// With one-byte IDs, a destination none holds; at most seven eighths are held
+		let unheld = match self.issued.first().map(|cid| cid.len()) {
+			Some(1) => (0..=u8::MAX)
+				.map(|b| ConnectionId::new(&[b]))
+				.find(|cid| !live.contains_key(cid))
+				.unwrap(),
+			_ => ConnectionId::new(&UNHELD),
+		};
 		for remote in [server(), server_elsewhere()] {
 			for n in 0..3 {
-				let found = reset(endpoint, remote, token(n));
+				let found = reset_to(endpoint, remote, &unheld, token(n));
 				let holders = tokens.get(&(remote, token(n)));
 				// Only a path that still holds a token matches it
 				if let Some(found) = found {
@@ -616,11 +952,11 @@ proptest! {
 	#![proptest_config(ProptestConfig::with_cases(256))]
 
 	/// Any sequence of what connections ask leaves the routes exactly what their paths hold, and
-	/// draining them leaves none
+	/// draining them leaves none: with one-byte IDs, while fresh ones collide and the space fills
 	#[test]
-	fn routes_follow_records(ops in proptest::collection::vec(op(), 1..80)) {
+	fn routes_follow_records(len in prop_oneof![Just(1usize), Just(8)], ops in proptest::collection::vec(op(), 1..80)) {
 		let _guard = subscribe();
-		let mut endpoint = endpoint(8);
+		let mut endpoint = endpoint(len);
 		let mut model = Model::default();
 		for op in ops {
 			model.apply(&mut endpoint, op);

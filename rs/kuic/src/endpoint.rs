@@ -512,6 +512,13 @@ impl Endpoint {
 	}
 
 	fn send_new_identifiers(&mut self, now: Instant, ch: ConnectionHandle, path: PathId, num: u64) -> ConnectionEvent {
+		// Before anything is reserved, so a drained handle leaves no route behind, and fails even
+		// when no ID is asked for or left, as every other event of a connection does
+		assert!(
+			self.connections.contains(ch.0),
+			"identifiers for unknown connection {}",
+			ch.0
+		);
 		let mut ids = vec![];
 		for _ in 0..num {
 			// Fewer IDs than asked for leave the peer with fewer to migrate to, which beats none left
@@ -1324,7 +1331,7 @@ impl Endpoint {
 	/// Check that the routes are exactly what the records of live connections hold, so none
 	/// outlives the path or connection it names, or names a handle a later connection reuses
 	///
-	/// Routes for attempts not yet connections are left out: `connection_ids` may hold those too.
+	/// An attempt not yet a connection holds path 0's IDs too, which must name its live buffer.
 	#[cfg(test)]
 	pub(crate) fn assert_routes(&self) {
 		use std::collections::{HashMap, HashSet};
@@ -1352,11 +1359,23 @@ impl Endpoint {
 		}
 
 		for (&cid, &owner) in &self.index.path_cids {
+			assert!(
+				!self.index.connection_ids.contains_key(&cid),
+				"{cid} routed by both maps"
+			);
 			assert_eq!(held.get(&cid), Some(&owner), "{cid} routed to {owner:?}");
 		}
 		for (&cid, &route) in &self.index.connection_ids {
-			if let RouteDatagramTo::Connection(ch) = route {
-				assert_eq!(held.get(&cid), Some(&(ch, PathId::ZERO)), "{cid} routed to {ch:?}");
+			match route {
+				RouteDatagramTo::Connection(ch) => {
+					assert_eq!(held.get(&cid), Some(&(ch, PathId::ZERO)), "{cid} routed to {ch:?}")
+				}
+				RouteDatagramTo::Incoming(idx) => {
+					assert!(
+						self.incoming_buffers.contains(idx),
+						"{cid} routed to finished attempt {idx}"
+					)
+				}
 			}
 		}
 		for (cid, (ch, path)) in &held {
@@ -1403,7 +1422,8 @@ impl Endpoint {
 		}
 
 		let space = 1u64 << bits;
-		let reserve = space >> shift;
+		// At least one ID stays free, or a search for one would never end in a space of 2 or 4
+		let reserve = (space >> shift).max(1);
 		let len = (self.index.connection_ids.len() + self.index.path_cids.len()) as u64;
 
 		len > (space - reserve)
@@ -2048,8 +2068,9 @@ impl RetryError {
 /// The standard `HashMap` is used since both `SocketAddr` and `ResetToken` are
 /// peer generated and might be usable for hash collision attacks.
 ///
-/// Each token is matched to the path of a connection that registered it last. A peer that issues
-/// one token twice, from one address, loses resets to all but one of those paths, and only its own.
+/// Each token is matched to the path of a connection that registered it last, until that path
+/// lets it go. A peer that issues one token twice, from one address, can so lose resets to every
+/// path that holds it, and only its own.
 #[derive(Default, Debug)]
 struct ResetTokenTable(HashMap<SocketAddr, HashMap<ResetToken, (ConnectionHandle, PathId)>>);
 
@@ -2067,16 +2088,16 @@ impl ResetTokenTable {
 	/// it over
 	fn remove(&mut self, remote: SocketAddr, token: ResetToken, owner: (ConnectionHandle, PathId)) {
 		use std::collections::hash_map::Entry;
-		match self.0.entry(remote) {
-			Entry::Vacant(_) => {}
-			Entry::Occupied(mut e) => {
-				if e.get().get(&token) == Some(&owner) {
-					e.get_mut().remove(&token);
-				}
-				if e.get().is_empty() {
-					e.remove_entry();
-				}
-			}
+		let Entry::Occupied(mut tokens) = self.0.entry(remote) else {
+			return;
+		};
+		if let Entry::Occupied(held) = tokens.get_mut().entry(token)
+			&& *held.get() == owner
+		{
+			held.remove();
+		}
+		if tokens.get().is_empty() {
+			tokens.remove_entry();
 		}
 	}
 
