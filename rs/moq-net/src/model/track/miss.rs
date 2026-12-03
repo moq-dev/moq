@@ -3451,6 +3451,7 @@ mod tests {
 		edge.write_frame(frame(120)).unwrap();
 		let drift = Drift {
 			budget: Budget::uniform(Duration::from_millis(50)),
+			naming: None,
 			bound: None,
 			edge: track.state.read().drift_edge(&Servable::ALL),
 			coverage: None,
