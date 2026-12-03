@@ -75,7 +75,7 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
 `path::Id`, the per-path
-nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
+nonce (moq-crypto's `multipath` module), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
@@ -183,9 +183,8 @@ Recommended:
   each carries the worker steering byte or QUIC-LB server ID that routes a
   packet from a new address to the connection's owner.
 - Path-aware packet protection: packet numbers repeat across paths under
-  one key, so the nonce includes the path ID.
-  [path-nonce](/quest/m3/quic-multipath/path-nonce.md) lands it in
-  moq-crypto as the one implementation, until moq-dev/rind takes it.
+  one key, so the nonce includes the path ID. moq-crypto's `multipath`
+  module is the one implementation, until moq-dev/rind takes it.
 
 Verify it two ways:
 
@@ -231,7 +230,6 @@ moq-lite change.
 ## Required
 
 - [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others
-- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
 
 ## Related
 

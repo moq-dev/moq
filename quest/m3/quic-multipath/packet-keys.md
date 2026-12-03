@@ -33,7 +33,3 @@ against the merge-base: at most 1% over.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys this dispatches to
