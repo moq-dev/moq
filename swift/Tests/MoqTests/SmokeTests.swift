@@ -1250,6 +1250,7 @@ final class SmokeTests: XCTestCase {
         let delay = Delay(min: nil, max: nil)
         let output = Video.DecoderOutput(delay: delay, backend: .software())
         XCTAssertEqual(Set([output, Video.DecoderOutput(delay: delay, backend: .software())]).count, 1)
+        XCTAssertNotEqual(output, Video.DecoderOutput(delay: delay, backend: .automatic()))
         let decoder = try await Video.Consumer.subscribe(
             broadcast: consumer, id: "camera", rendition: rendition, output: output)
 

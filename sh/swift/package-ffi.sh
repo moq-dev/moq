@@ -175,6 +175,7 @@ PKG_STAGE="$STAGING/$PKG_NAME"
 mkdir -p "$PKG_STAGE/Sources/MoqFFI"
 
 cp "$BINDINGS_DIR/moq.swift" "$PKG_STAGE/Sources/MoqFFI/Generated.swift"
+cp "$SWIFT_DIR/Sources/MoqFFI/DecoderOutput.swift" "$PKG_STAGE/Sources/MoqFFI/"
 
 # Dual-license files lifted from the workspace root, plus the BSD notice of the
 # Opus (kodecs-opus) that moq-ffi links, which binary redistributions must carry.
