@@ -18,7 +18,3 @@ Checks to state and prove:
 - Owed skip proofs under pool pressure (folded 2026-12-02 from [moq-dev/moq#10276](https://github.com/moq-dev/moq/issues/10276) item 3, maintainer `/quest-import`): keep `Skips` (`rs/moq-net/src/model/skips.rs:9-13`) evictable within the shared pool memory budget (never exempting every owed run from eviction, which would let a slow history reader grow records past the pool cap across route switches), and prove that when a skip proof for a still-owed range is shed under pool pressure, the reader treats that range as unknown, asks upstream, and waits for upstream's answer instead of turning the shed skip into `NOT_FOUND`.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
-
-## Required
-
-- [Fix largest() after skip, JS refusal errors, and one-shot OLD Max Age](/quest/m2/skip-largest-and-old-max-age.md) - fixes one-shot fill `SUBSCRIBE_OLD` `Max Age` preservation before proving cache soundness

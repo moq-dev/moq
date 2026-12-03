@@ -4688,16 +4688,9 @@ impl Joining {
 		subscribe_id: RequestId,
 	) -> Poll<Result<JoinAnswer, Error>> {
 		let joined = 'joined: {
-			// The request reader is what the subscriber FINs or resets.
-			if super::request_stream::poll_cancel(
-				stream,
-				finished,
-				messages,
-				super::request_stream::fin_cancels(publisher.version),
-				waiter,
-			)
-			.is_ready()
-			{
+			// The request reader is what the subscriber resets; a FIN does not cancel a FETCH
+			// (see `FetchOpen::poll`).
+			if super::request_stream::poll_cancel(stream, finished, messages, false, waiter).is_ready() {
 				break 'joined Err(Error::Stream(StreamError::Cancel));
 			}
 			let pending = &mut self.pending;
@@ -4995,10 +4988,6 @@ impl FetchServe {
 }
 
 impl FetchOpen {
-	fn fin_cancels(&self) -> bool {
-		super::request_stream::fin_cancels(self.publisher.version)
-	}
-
 	/// Refuse the request with `error`, delivered on the following polls.
 	fn refuse(&mut self, error: ietf::RequestError<'_>) -> Result<(), Error> {
 		self.stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
@@ -5092,7 +5081,8 @@ impl FetchOpen {
 				let FetchGate::Standalone(gate) = admission else {
 					return Err(Error::Stream(StreamError::Unauthorized));
 				};
-				let admit = Admit::new(&self.publisher, &gate, msg.authorization_token, self.fin_cancels());
+				// A FIN does not cancel a FETCH (see `poll`).
+				let admit = Admit::new(&self.publisher, &gate, msg.authorization_token, false);
 				FetchState::Admit {
 					admit,
 					gate,
@@ -5155,7 +5145,7 @@ impl FetchOpen {
 		let resolve = Resolve::new(
 			self.publisher.session.clone(),
 			request.namespace.clone(),
-			self.fin_cancels(),
+			false, // A FIN does not cancel a FETCH (see `poll`).
 		);
 		self.state = FetchState::Resolve { resolve, gate, request };
 		Ok(())
@@ -5273,8 +5263,10 @@ impl FetchOpen {
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<FetchEnd, Error>> {
+		// A FIN only ends the requester's input: a FETCH is cancelled by a reset or STOP_SENDING
+		// (draft-18 section 5.2), and a relay proxying one may FIN as soon as it is out.
+		let fin_cancels = false;
 		loop {
-			let fin_cancels = self.fin_cancels();
 			let stream = &mut self.stream;
 			match &mut self.state {
 				FetchState::Start { .. } => {
@@ -15092,6 +15084,55 @@ mod serve_tests {
 		}
 	}
 
+	/// A requester may FIN its request stream as soon as the FETCH is out (a relay proxying
+	/// a FETCH does): that ends its input, not the request, so the group is still served.
+	#[kio::test]
+	async fn a_fetch_is_served_after_its_requester_fins() {
+		for version in FETCH_DRAFTS {
+			let h = serve(version);
+			let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"fetched after FIN".as_slice()))
+				.unwrap();
+			group.finish().unwrap();
+			settle().await;
+
+			// The request stream reads as finished from the start: the FETCH, then a FIN.
+			let requester = ScriptedSession::per_stream_eof(vec![Vec::new()]);
+			let stream = Stream::open(&crate::driver::Transport::new(requester), version)
+				.await
+				.unwrap();
+			let fetch_type = fetch_range(
+				version,
+				"video",
+				Location { group: 0, object: 0 },
+				Location { group: 0, object: 1 },
+			);
+			h.publisher
+				.clone()
+				.run_fetch_stream(
+					stream,
+					ietf::Fetch {
+						authorization_token: None,
+						request_id: FETCH_ID,
+						subscriber_priority: 128,
+						group_order: GroupOrder::Ascending,
+						fetch_type,
+						range_filters: false,
+						fill_timeout: true,
+						properties_wanted: true,
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(
+				occurrences(&h.log, b"fetched after FIN"),
+				1,
+				"{version}: the FETCH was dropped at its requester's FIN"
+			);
+		}
+	}
+
 	/// A standalone FETCH of `room/<track>`, spelled as [`standalone_fetch`] describes.
 	fn fetch_range(version: Version, track: &'static str, start: Location, end: Location) -> FetchType<'static> {
 		let namespace = crate::Path::from_static("room");
@@ -17692,6 +17733,20 @@ mod serve_tests {
 		assert_eq!(demanded(), !matches!(setup, Setup::Resolving), "{version} {setup:?}");
 
 		match kind {
+			// A FIN only ends a FETCH requester's input, which a relay proxying it may send at
+			// once; STOP_SENDING then cancels it (draft-18 section 5.2).
+			request::Kind::Fetch => {
+				request.close(crate::lite::test_transport::Close::Fin);
+				for _ in 0..10 {
+					assert!(
+						futures::poll!(serving.as_mut()).is_pending(),
+						"{version} {setup:?}: a FIN cancelled the FETCH"
+					);
+					settle().await;
+				}
+				// The scripted stream learns of the stop when next polled, as the timeout below does.
+				request.log.stop_sends(version.encode_stream_code(&StreamError::Cancel));
+			}
 			// A FIN only ends a TRACK_STATUS requester's input; a reset withdraws it.
 			request::Kind::TrackStatus => request.close(crate::lite::test_transport::Close::Reset),
 			_ => withdraw(&request, version),
