@@ -582,27 +582,40 @@ Owned elsewhere:
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
 
+Triaged 2026-12-03 (agent, /quest-iterate of [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386)), from
+Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793) (`a23ea8cc17`), TS
+[47078665036](https://github.com/moq-dev/moq/actions/runs/47078665036) (`6f42b0c209`), and Interop, Video, and
+Instructions on 12-03. Passed since 12-02: `Verus proofs` (after [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268)),
+`Tests (rs v4l2)`, Features' `crates`, `isolated`, `lint`, and `media` shards, Video, Instructions, and Released wire
+compatibility (in Interop).
+
+Fixed in that PR:
+- `platform / macOS` (`Rust tests`) and `TS long recovery`: moq-mux's report tests, from
+  [moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436), await `moq_json::snapshot::Consumer::next`, which
+  needs `moq-json/async`. Only a workspace build unified that feature in, so `-p moq-mux` alone failed to compile.
+  moq-mux's dev-dependencies now enable it.
+- `Nightly (Audit)`, signal only: `pin-project-lite` 0.2.17 was yanked (0.2.18 too). The root lockfile takes 0.2.19.
+
+Still red, each filed:
+- `features / Features (rs features test)`: `moq-video`'s `a_failed_drain_costs_only_its_rendition` hung 120 s
+  ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)).
+- `Gate`, `test js`: `@moq/watch`'s player-path retention test timed out at 5 s, and its armed host timer failed the
+  next three tests ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)).
+- `TS congested path`: audio joined 3.008 to 3.024 s after its source, past the 3.0 s limit, repeating 11-27
+  ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
+
+Not filed, re-check if it repeats: `Gate`'s `check py` failed once on `uniffi-bindgen`'s build finding
+`target/ffi-testing` rmeta files not writeable.
+
+Signal only, not release checks: `Nightly (Rust bench targets)`, `Nightly (Rust supplemental benchmarks)`,
+`Tests (test drill-sensitivity)`, and `Shipping sizes`.
+
 ## Waiting
 
-- moq-dev/moq: Recheck the next scheduled results on `main`. The 12-02
-  [Nightly](https://github.com/moq-dev/moq/actions/runs/46804888103) passed its
-  other executed release-check members. Three still need a passing result:
-  - [Features](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200293367)
-    was cancelled. Check all five shards introduced by
-    [the merged split](https://github.com/moq-dev/moq/pull/10290).
-  - [Verus](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200291119)
-    failed before [the lockfile fix](https://github.com/moq-dev/moq/pull/10268).
-  - [v4l2](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200292151)
-    failed at the cache probe with B2 `503 SlowDown`. The
-    [typed cache verdict](/quest/m3/ci/mbx-doctor-throttled.md) owns that cause.
-- moq-dev/moq: Confirm the Linux moq.sh installer smoke on `main` once
-  [the release-check coordinator](https://github.com/moq-dev/moq/pull/10311)
-  restores its reusable dry run. The standalone installer workflow has no
-  run on `main`. Nightly's [macOS installer fixtures and smoke](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143205372507)
-  both passed.
-
-The separately scheduled [TS](https://github.com/moq-dev/moq/actions/runs/46816052046),
-[Video](https://github.com/moq-dev/moq/actions/runs/46818552967), and
-[Instructions](https://github.com/moq-dev/moq/actions/runs/46804808275) passed on
-12-02. The [released wire compatibility step](https://github.com/moq-dev/moq/actions/runs/46817302001/job/143242050574)
-also passed in the failed Interop run.
+- Maintainer: Release checks stopped gating the 0.22 cut on 2026-12-03 ([moq-dev/moq#10437](https://github.com/moq-dev/moq/pull/10437)), but this quest's Goal is still "every scheduled run of a release-check member passes on `main`", so it keeps m0 from emptying. Four members are red on 12-03 (Features, Gate, macOS, TS): the macOS and `TS long recovery` failures are fixed in [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386), and three flakes are filed ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467), [moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468), [moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)). Where should this quest live?
+  - Move it to m3 under the ci epic (Recommended) - it follows release checks there, m0 empties, and 0.22 can be cut with the filed flakes still open
+  - Keep it in m0 - 0.22 waits until every member passes a scheduled run, including the three unreproduced flakes
+- Maintainer: The Linux moq.sh installer smoke has no run on `main`. It returns only when [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311), the m3 [release checks](/quest/m3/ci/release-checks.md) quest's PR, restores `moq-sh.yml`'s `workflow_call`. Nightly's macOS installer fixtures and smoke passed on 12-02. Where should this wait go?
+  - Move it to the m3 release checks quest (Recommended) - that quest already owns restoring the dry run, so it can verify the smoke when it lands
+  - Keep it here - this quest can't close until m3 work lands
+- moq-dev/moq: Recheck the next scheduled results on `main` once [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merges: `platform / macOS`, `TS long recovery`, `features / Features (rs features test)` ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)), Gate's `test js` ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)) and `check py`, and `TS congested path` ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
