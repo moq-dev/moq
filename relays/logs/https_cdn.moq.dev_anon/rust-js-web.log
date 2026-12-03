@@ -1,7 +1,7 @@
 [page] negotiated protocol: moq-lite-06
 [page] announced: prefix=
 [page] announce: prefix=
-[page] announced: broadcast=alluno/comms/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5/~etik5hqderc5 active=true
+[page] announced: broadcast=alluno/comms/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5/~vjtwx7z2beud active=true
 [page] announced: broadcast=alluno/host/8afe57cd-9e40-4f0f-946e-dbca939eb524 active=true
 [page] announced: broadcast=alluno/input/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5 active=true
 [page] announced: broadcast=moq-radio/my-music active=true
@@ -25,6 +25,7 @@
 [page] announced: broadcast=moq-radio/my-music/tags/ut-dr active=true
 [page] announced: broadcast=moq-radio/my-music/tags/video-game active=true
 [page] announced: broadcast=moq-radio/my-music/tags/vocaloid active=true
+[page] announced: broadcast=moq-radio/my-music/tags/xenoblade active=true
 [page] announced: broadcast=moq-radio/test/ibomb active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock active=true
 [page] announced: broadcast=moq-radio/test/ibomb/rock/dawnfall active=true
@@ -49,11 +50,11 @@
 [page] announced: broadcast=moq-radio/test/my-music-dev/tags/vg active=true
 [page] announced: broadcast=moq-radio/test/my-music-dev/tags/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/my-music-dev/tags/xenoblade active=true
-[page] announced: broadcast=smoke-rust-4369-23117.hang active=true
-[page] subscribe start: id=0 broadcast=smoke-rust-4369-23117.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4368-32551.hang active=true
+[page] subscribe start: id=0 broadcast=smoke-rust-4368-32551.hang track=catalog.json
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] subscribe ok: id=0 broadcast=smoke-rust-4369-23117.hang track=catalog.json
-[page] received catalog hang smoke-rust-4369-23117.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=1 broadcast=smoke-rust-4369-23117.hang track=0.avc3
-[page] subscribe ok: id=1 broadcast=smoke-rust-4369-23117.hang track=0.avc3
-decoded 23 frames from smoke-rust-4369-23117.hang (vite)
+[page] subscribe ok: id=0 broadcast=smoke-rust-4368-32551.hang track=catalog.json
+[page] received catalog hang smoke-rust-4368-32551.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=1 broadcast=smoke-rust-4368-32551.hang track=0.avc3
+[page] subscribe ok: id=1 broadcast=smoke-rust-4368-32551.hang track=0.avc3
+decoded 27 frames from smoke-rust-4368-32551.hang (vite)

@@ -2,7 +2,7 @@ https://cdn.moq.dev/anon connected via WebTransport
 https://cdn.moq.dev/anon negotiated ALPN: moq-lite-06
 announced: prefix=
 connected version=moq-lite-06
-announced: broadcast=alluno/comms/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5/~etik5hqderc5 active=true
+announced: broadcast=alluno/comms/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5/~vjtwx7z2beud active=true
 announced: broadcast=alluno/host/8afe57cd-9e40-4f0f-946e-dbca939eb524 active=true
 announced: broadcast=alluno/input/8afe57cd-9e40-4f0f-946e-dbca939eb524/f83d734e-a180-4294-ad90-be4d09c3f5d5 active=true
 announced: broadcast=moq-radio/my-music active=true
@@ -26,17 +26,18 @@ announced: broadcast=moq-radio/my-music/tags/undertale active=true
 announced: broadcast=moq-radio/my-music/tags/ut-dr active=true
 announced: broadcast=moq-radio/my-music/tags/video-game active=true
 announced: broadcast=moq-radio/my-music/tags/vocaloid active=true
+announced: broadcast=moq-radio/my-music/tags/xenoblade active=true
 announced: broadcast=moq-radio/test/ibomb active=true
 announced: broadcast=moq-radio/test/ibomb/rock active=true
 announced: broadcast=moq-radio/test/ibomb/rock/dawnfall active=true
 announced: broadcast=moq-radio/test/ibomb/rock/ox-send active=true
 announced: broadcast=moq-radio/test/ibomb/video-game active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/block-tales active=true
-announce: prefix=
 announced: broadcast=moq-radio/test/ibomb/video-game/mostlymisinging-season-1 active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/mostlymisinging-season-2 active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/ch3-4 active=true
+announce: prefix=
 announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/ch5 active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/toby-fox-trevor-alan-gomes-deltarune-piano-collections-vol-1 active=true
 announced: broadcast=moq-radio/test/ibomb/video-game/ut-and-dr/toby-fox-trevor-alan-gomes-deltarune-piano-collections-vol-2 active=true
@@ -52,11 +53,46 @@ announced: broadcast=moq-radio/test/my-music-dev/tags/vg active=true
 announced: broadcast=moq-radio/test/my-music-dev/tags/vocaloid active=true
 announced: broadcast=moq-radio/test/my-music-dev/tags/xenoblade active=true
 announced: broadcast=sp-blume-town-test active=true
-announced: broadcast=smoke-js-web-4369-25256.hang active=true
-subscribe start: id=0 broadcast=smoke-js-web-4369-25256.hang track=catalog.json
-subscribe ok: id=0 broadcast=smoke-js-web-4369-25256.hang track=catalog.json
-subscribe start: id=1 broadcast=smoke-js-web-4369-25256.hang track=video
-subscribe ok: id=1 broadcast=smoke-js-web-4369-25256.hang track=video
-received 7043 bytes from smoke-js-web-4369-25256.hang
-subscribe close: id=0 broadcast=smoke-js-web-4369-25256.hang track=catalog.json
-subscribe close: id=1 broadcast=smoke-js-web-4369-25256.hang track=video
+announced: broadcast=smoke-rust-4368-32551.hang active=true
+announced: broadcast=smoke-rust-4368-32551.hang active=false
+announced: broadcast=smoke-js-web-4368-26300.hang active=true
+subscribe start: id=0 broadcast=smoke-js-web-4368-26300.hang track=catalog.json
+subscribe ok: id=0 broadcast=smoke-js-web-4368-26300.hang track=catalog.json
+subscribe start: id=1 broadcast=smoke-js-web-4368-26300.hang track=video
+subscribe ok: id=1 broadcast=smoke-js-web-4368-26300.hang track=video
+received 6755 bytes from smoke-js-web-4368-26300.hang
+subscribe close: id=0 broadcast=smoke-js-web-4368-26300.hang track=catalog.json
+subscribe close: id=1 broadcast=smoke-js-web-4368-26300.hang track=video
+broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
+  source: "session",
+  streamErrorCode: null,
+  code: 0,
+  name: "WebTransportError",
+  message: "connection error: closed",
+  INDEX_SIZE_ERR: 1,
+  DOMSTRING_SIZE_ERR: 2,
+  HIERARCHY_REQUEST_ERR: 3,
+  WRONG_DOCUMENT_ERR: 4,
+  INVALID_CHARACTER_ERR: 5,
+  NO_DATA_ALLOWED_ERR: 6,
+  NO_MODIFICATION_ALLOWED_ERR: 7,
+  NOT_FOUND_ERR: 8,
+  NOT_SUPPORTED_ERR: 9,
+  INUSE_ATTRIBUTE_ERR: 10,
+  INVALID_STATE_ERR: 11,
+  SYNTAX_ERR: 12,
+  INVALID_MODIFICATION_ERR: 13,
+  NAMESPACE_ERR: 14,
+  INVALID_ACCESS_ERR: 15,
+  VALIDATION_ERR: 16,
+  TYPE_MISMATCH_ERR: 17,
+  SECURITY_ERR: 18,
+  NETWORK_ERR: 19,
+  ABORT_ERR: 20,
+  URL_MISMATCH_ERR: 21,
+  QUOTA_EXCEEDED_ERR: 22,
+  TIMEOUT_ERR: 23,
+  INVALID_NODE_TYPE_ERR: 24,
+  DATA_CLONE_ERR: 25,
+  toString: [Function: toString],
+}
