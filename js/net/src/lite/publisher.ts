@@ -2800,6 +2800,8 @@ export class Publisher {
 						if (end > group.start + 1n) record?.tell(group.start + 1n, end);
 					},
 					cut: (start, end) => {
+						if (answer.kind === "unresolved" || answer.kind === "withheld")
+							holdMaxAge(requested.narrowest());
 						pendingCuts.push({ start, end });
 						drops.update((revision) => revision + 1);
 					},

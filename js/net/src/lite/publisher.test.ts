@@ -2817,10 +2817,12 @@ test.each([false, true])("lite draft-07: a queued OLD keeps its Max Age (started
 	}
 });
 
-test.each([false, true])("lite-07: queued OLDs share the pre-START minimum (judged %s)", async (judged) => {
+const heldOutcomes = ["unjudged OLD", "judged OLD", "GROUP_END cut"] as const;
+test.each(heldOutcomes)("lite-07: a held OLD keeps the shared Max Age (%s)", async (outcome) => {
 	using clock = manual();
 	const version = Version.DRAFT_07;
-	const sub = await servedSubscription({ version, ranges: [within(1000)] });
+	const cut = outcome === "GROUP_END cut";
+	const sub = await servedSubscription({ version, ranges: [within(1000)], reliable: cut });
 	const retune = async (max: number) => {
 		const before = sub.track.subscription.peek();
 		await new SubscribeUpdate({
@@ -2846,24 +2848,45 @@ test.each([false, true])("lite-07: queued OLDs share the pre-START minimum (judg
 		hooks.receiveTrack(sub.track);
 		hooks.startTrack(sub.track, { start: 0n });
 		const first = await open(1n);
-		const second = await open(2n);
+		const second = cut ? undefined : await open(2n);
+		if (cut) {
+			// Leave the FIN after GROUP_END unacknowledged so the reset cuts the span.
+			sub.reliable.fin = false;
+			const group = hooks.createEmpty(sub.track, 2n);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(2)));
+			group.finishAt(4n);
+			expect(await sub.servedHeader()).toBe(2n);
+			await settle();
+			sub.reliable.fin = true;
+		}
 		const parked = sub.hold();
 		hooks.answerEdge(sub.track);
 		await parked;
 		await fail(first);
 		await retune(100);
-		if (judged) {
-			sub.serve(3n);
-			await clock.advance(Duration.millis(100));
-			expect(toStreamCode(fromTransport(await second.reset))).toBe(StreamCode.Old);
-			await settle();
+		if (outcome === "unjudged OLD") {
+			await fail(defined(second));
 		} else {
-			await fail(second);
+			sub.serve(cut ? 4n : 3n);
+			await clock.advance(Duration.millis(100));
+			if (!cut) expect(toStreamCode(fromTransport(await defined(second).reset))).toBe(StreamCode.Old);
+			await settle();
+			if (cut) {
+				expect(sub.reliable.resets).toEqual([
+					{ code: StreamCode.Old },
+					{ offset: await headerSize(version, 2n), code: StreamCode.Old },
+				]);
+			}
 		}
 		await retune(1000);
 		sub.release();
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");
-		for (const start of [1n, 2n]) {
+		if (cut) {
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+				skip: { start: 3n, end: 4n },
+			});
+		}
+		for (const start of cut ? [1n] : [1n, 2n]) {
 			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
 				old: { start, end: start + 1n, maxAge: 100 },
 			});
