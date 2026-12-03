@@ -296,6 +296,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
+	let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
 	let client = tokio_client(format!("https://{}/acked", endpoint.local_addr()), |session| {
 		Box::pin(async move {
 			let mut recv = session.accept_uni().await.expect("accept uni");
@@ -306,6 +307,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 				read.extend_from_slice(&buf[..n]);
 			}
 			assert_eq!(read, PAYLOAD);
+			read_tx.send(()).expect("server waits");
 			session.closed().await;
 		})
 	});
@@ -329,6 +331,9 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			)
 			.await;
 			assert!(matches!(acked, Ok(())), "{acked:?}");
+			// The ACK says the client's stack holds the payload, not that the client read it, and
+			// the reset below discards whatever it holds unread past the header.
+			within(&handle, "the client's read", read_rx).await.expect("client read");
 
 			// The connection is driven on this thread, so nothing acknowledges this before the reset.
 			let written = SendStream::poll_write(&mut send, &kio::Waiter::noop(), b"more");
