@@ -2695,8 +2695,10 @@ impl<R: Route> Conn<R> {
 			}
 			self.arm_keep_alive();
 		}
-		self.reset_idle_timeout(now, space_id);
-		self.permit_idle_reset = true;
+		if packet.is_some() || self.is_handshaking() {
+			self.reset_idle_timeout(now, space_id);
+			self.permit_idle_reset = true;
+		}
 		self.receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
 			let space = &mut self.spaces[space_id];
@@ -5307,19 +5309,57 @@ mod tests {
 		endpoint::{self, Dial, Endpoint},
 	};
 
+	fn client_config() -> client::Config {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).unwrap();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(cert.der().clone()).unwrap();
+		client::Config::with_root_certificates(Arc::new(roots)).unwrap()
+	}
+
+	#[test]
+	fn unnumbered_packets_do_not_extend_established_idle() {
+		let config = client_config();
+		let mut endpoint = Endpoint::new(endpoint::Config::default(), true).unwrap();
+		let now = Instant::ZERO;
+		let (_, mut conn) = endpoint
+			.connect(
+				now,
+				Dial {
+					config: &config,
+					remote: "[::1]:4433".parse().unwrap(),
+					server_name: "localhost",
+				},
+			)
+			.unwrap();
+		let conn = conn.one();
+		let later = Duration::from_secs(1);
+
+		// During the handshake an unnumbered packet still counts as progress.
+		let handshake_deadline = conn.timers.get(Timer::Idle);
+		let now = now.saturating_add(later);
+		conn.on_packet_authenticated(now, SpaceId::Initial, None, None, false);
+		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
+
+		conn.state = State::Established;
+		conn.idle_timeout = Some(Duration::from_secs(10));
+		conn.on_packet_authenticated(now, SpaceId::Data, None, Some(0), false);
+		let deadline = conn.timers.get(Timer::Idle).unwrap();
+		conn.permit_idle_reset = false;
+
+		// Version Negotiation and Retry go through the receive accounting without a packet number.
+		conn.on_packet_authenticated(now.saturating_add(later), SpaceId::Initial, None, None, false);
+		assert_eq!(conn.timers.get(Timer::Idle), Some(deadline));
+		assert!(!conn.permit_idle_reset);
+		conn.handle_timeout(deadline);
+		assert!(matches!(conn.error(), Some(Error::TimedOut)));
+	}
+
 	#[test]
 	fn large_initial_token_leaves_room_for_close() {
-		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
-		let mut roots = rustls::RootCertStore::empty();
-		roots.add(cert.cert.der().clone()).unwrap();
-		let config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		let config = client_config();
 		// With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
 		// a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
 		for (token_len, ack_fits) in [

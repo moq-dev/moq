@@ -12912,9 +12912,9 @@ rec {
       };
       "http" = rec {
         crateName = "http";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
-        sha256 = "1q4wpz5hb4cf37g3jrdyffrpa6ngidmd9wrfph92fddzprl3b3ci";
+        sha256 = "01bwhmdilbfw6wznrrsikz44yfig4nncicx5za11fbc0hb8c4zd0";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
           "Carl Lerche <me@carllerche.com>"
@@ -16158,6 +16158,29 @@ rec {
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-h265" = rec {
+        crateName = "kodecs-h265";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "19abck8riw00miyszql9d925d8bhh7m5dv6r9qhdg6w98pjsihjr";
+        libName = "kodecs_h265";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
@@ -20218,6 +20241,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "memchr";
             packageId = "memchr";
           }
@@ -22512,6 +22539,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "libloading";
             packageId = "libloading 0.9.1";
           }
@@ -22615,6 +22646,10 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+          }
+          {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
           }
           {
             name = "kodecs-nvenc";
