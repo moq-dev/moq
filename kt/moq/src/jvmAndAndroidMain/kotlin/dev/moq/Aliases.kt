@@ -40,6 +40,9 @@ typealias ServerTls = uniffi.moq.MoqServerTls
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 typealias QuicConfig = uniffi.moq.MoqQuicConfig
 
+/** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
+typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
+
 /**
  * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
  * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
