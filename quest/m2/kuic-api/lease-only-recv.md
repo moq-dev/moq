@@ -33,11 +33,7 @@ Public API: breaking in unpublished `kuic 0.1.0` (`recv::Stream::read`, `recv::C
 
 The maintainer settled partial reads on reset. Deliver the unread lease tail, then report reset, returning consumed credit on release. [Decision](https://github.com/moq-dev/moq/pull/10378#issuecomment-7362555371)
 
-## Waiting
-
-- Maintainer: If the peer resets after kuic has handed out a FIN lease but before the application releases its last byte, what should the application observe after the buffered bytes?
-  - Report reset (Recommended) - have kuic determine completion at release and return that result to the drivers, so a reset received before release reaches the reader.
-  - Report EOF - treat handing out the FIN lease as the final decision and document that a later reset cannot supersede it.
+Once kuic hands out the FIN lease, the terminal result is EOF. A later reset cannot supersede it, including after a partial release (RFC 9000 §3.2, Data Recvd). [Maintainer decision](https://github.com/moq-dev/moq/pull/10378#issuecomment-7364753606)
 
 ## Related
 

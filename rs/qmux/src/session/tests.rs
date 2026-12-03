@@ -1290,3 +1290,16 @@ async fn fin_lease_survives_a_later_reset() {
 		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
+	let cfg = config(Version::QMux02);
+	let (client, server) = pair(cfg.clone(), cfg).await;
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut send, Bytes::from_static(b"abc")).await;
+	let mut recv = server.accept_uni().await.unwrap();
+	send.reset_at(&send.offset(), 7);
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(7))));
+	assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), "abc");
+	assert!(matches!(recv.read_chunk(1).await, Err(Error::StreamReset(7))));
+}

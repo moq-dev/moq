@@ -784,10 +784,13 @@ impl RecvStream {
 			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
 			Err(_) => {}
 		}
-		// Asking for the reset's code frees the stream and the credit its lease withheld; only
-		// then may later calls skip it.
-		if let Ok(Some(code)) = state.conn.recv_stream(self.id).received_reset() {
+		let mut stream = state.conn.recv_stream(self.id);
+		if let Ok(Some(code)) = stream.received_reset() {
 			self.end = RecvEnd::Reset(code.into_inner());
+			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
+		}
+		// A smaller lease can still read the reliable prefix after this request failed.
+		if let Ok(Some(code)) = stream.reset_code() {
 			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
 		}
 		// The connection was lost, once everything that arrived before it was taken. The stream
