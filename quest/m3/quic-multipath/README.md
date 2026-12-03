@@ -253,10 +253,9 @@ caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what, so tls-bench and frames can start at once):
+waits for what, so tls-bench can start at once):
 [real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
-[the frame codecs](/quest/m3/quic-multipath/frames.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
 [the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
