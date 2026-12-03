@@ -1992,6 +1992,13 @@ impl Subscriber {
 		Some((reader.declared?.final_key()?, reader.declared_error.clone()?))
 	}
 
+	/// The first group the logical track's declared end excludes whole, reached or not.
+	pub(super) fn final_key(&self) -> Option<u64> {
+		let mut reader = self.reader();
+		reader.learn_end(None);
+		reader.declared?.final_key()
+	}
+
 	/// The error the logical track's declared end carries, reached or not.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn declared_error(&self) -> Option<Error> {
@@ -8901,6 +8908,78 @@ mod test {
 		assert!(!late.is_skipped(1..3));
 		assert_eq!(late.skipped_below(3), 0);
 		assert_eq!(drain_skips(&mut late), []);
+	}
+
+	/// A shed skip is no verdict: a reader joining later asks the serving route for the run and
+	/// waits for its answer, rather than naming the run not found, and reads whatever the route
+	/// answers, whether it repeats the skip or drops the run.
+	#[test]
+	fn a_shed_skip_waits_for_the_serving_route() {
+		for skip in [true, false] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = wire_copy();
+			routes.serve(a.consume());
+			let _first = unlimited(&logical);
+			write(&a, 0);
+			a.skip_groups(1..3);
+			write(&a, 3);
+			let mut b = wire_copy();
+			let requests = b.requests();
+			write(&b, 3);
+			write(&b, 4);
+			routes.serve(b.consume());
+			routes.skips.forget();
+			let mut late = history(&logical).ordered();
+			b.finish_at(Position::group(5)).unwrap();
+			let mut items = drain_items(&mut late);
+			assert_eq!(items, [] as [&str; 0], "waits for the route, naming nothing");
+			let fill = requests
+				.requested_fill()
+				.now_or_never()
+				.expect("the serving route is asked")
+				.unwrap();
+			assert_eq!((fill.start().group, fill.end()), (0, 3), "asked for what it lacks");
+			let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
+			group.write_frame(Frame::new(ts(0), b"x".as_ref())).unwrap();
+			group.finish().unwrap();
+			match skip {
+				// The session records a SUBSCRIBE_SKIP answering the fill on the copy.
+				true => {
+					b.skip_groups(1..3);
+					drop(fill);
+				}
+				false => fill.drop_groups(1..3),
+			}
+			items.extend(drain_items(&mut late));
+			let expected: &[&str] = match skip {
+				true => &["group 0", "group 3", "group 4", "end"],
+				false => &["group 0", "gap 1..3 not found", "group 3", "group 4", "end"],
+			};
+			assert_eq!(items, expected, "skip {skip}");
+		}
+	}
+
+	/// What an ordered reader returns now, described.
+	fn drain_items(sub: &mut track::Ordered) -> Vec<String> {
+		let mut items = Vec::new();
+		loop {
+			match sub.poll_next_item(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(track::Item::Group(group)))) => items.push(format!("group {}", group.start)),
+				Poll::Ready(Ok(Some(track::Item::Gap { range, error, .. }))) => {
+					items.push(format!("gap {}..{} {error}", range.start, range.end))
+				}
+				Poll::Ready(Ok(None)) => {
+					items.push("end".to_string());
+					return items;
+				}
+				Poll::Ready(Err(err)) => {
+					items.push(format!("error {err}"));
+					return items;
+				}
+				Poll::Pending => return items,
+			}
+		}
 	}
 
 	/// A copy the front serves after the clean end only continues group reads and fetches: a

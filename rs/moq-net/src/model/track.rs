@@ -2191,6 +2191,11 @@ impl TrackState {
 	/// Returns the runs recorded.
 	fn drop_groups(&mut self, groups: ops::Range<u64>, hole: Hole) -> RangeSet<u64> {
 		let mut runs = RangeSet::new();
+		// Nothing at or past the end exists to give up, and a reader would ask for it again.
+		let groups = match hole {
+			Hole::Skip => groups,
+			_ => groups.start..groups.end.min(self.final_key().unwrap_or(u64::MAX)),
+		};
 		if groups.is_empty() {
 			return runs;
 		}
@@ -2737,6 +2742,11 @@ impl TrackState {
 	/// read need not wait on those keys, and a reader still owed one asks for history.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
 		self.account_given(run.clone(), &RangeSet::new());
+		// Nothing at or past the end exists to ask for.
+		let run = run.start..run.end.min(self.final_key().unwrap_or(u64::MAX));
+		if run.is_empty() {
+			return;
+		}
 		let now = self.cache.pool().now_wall();
 		self.lost.expire(now, self.arrival_grace());
 		self.lost.dropped(run.clone(), now);
@@ -4895,6 +4905,19 @@ impl TrackState {
 				}
 			}
 		}
+		// Nothing at or past the end exists: a drop or stale verdict recorded there before the
+		// end was known is forgotten, or a reader would ask for what can never arrive.
+		self.lost.forget_dropped_from(fin);
+		let past: Vec<ops::Range<u64>> = match fin {
+			u64::MAX => Vec::new(),
+			fin => (self.drops.overlapping(&(fin..u64::MAX)))
+				.filter(|(_, hole)| **hole != Hole::Skip)
+				.map(|(run, _)| run.start.max(fin)..run.end)
+				.collect(),
+		};
+		for run in past {
+			self.change_drops(run, None);
+		}
 		self.outcome = Outcome::Ending(End {
 			at: end,
 			error,
@@ -6638,7 +6661,8 @@ impl Producer {
 	}
 
 	/// End the track after its highest group, returning the [`Finished`] track: no group at
-	/// or above that end can be created, but an older group below it still can.
+	/// or above that end can be created, but an older group below it still can. A drop given
+	/// at or past the end is forgotten: nothing there exists to give up.
 	///
 	/// Other clones of this producer stay open handles, and refuse a group at or past the end
 	/// with [`Error::Closed`]. Fails with [`Error::Closed`] if the track already declared an
@@ -15799,6 +15823,14 @@ impl Subscriber {
 		Self::clip(runs, end)
 	}
 
+	/// The first group the track's declared end excludes whole, `None` while it is open ended.
+	fn final_key(&self) -> Option<u64> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().final_key(),
+			Inner::Resume(resume, _) => resume.final_key(),
+		}
+	}
+
 	/// The groups from `from` up to the exclusive `end` that the placed ranges and the bounds
 	/// name, lowest first: unlike [`Self::runs_in_range`], a range still to be placed names none.
 	pub(crate) fn placed_in_range(&mut self, from: u64, end: u64) -> Vec<ops::Range<u64>> {
@@ -16859,12 +16891,19 @@ impl Ordered {
 				return Poll::Ready(Err(err));
 			}
 		}
-		let read = self.inner.poll_next_group(waiter);
-		if let Poll::Ready(Ok(Some(group))) = &read {
-			// Handed out, so no later cut or drop of it is a gap.
-			self.inner.settle(group.start);
+		loop {
+			let read = self.inner.poll_next_group(waiter);
+			if let Poll::Ready(Ok(Some(group))) = &read {
+				// Handed out, or passed, so no later cut or drop of it is a gap.
+				self.inner.settle(group.start);
+				// A group created after this read gave up its key, as a publisher may after a
+				// drop, is never returned: the gap said it would not be.
+				if group.start < self.at {
+					continue;
+				}
+			}
+			return read;
 		}
-		read
 	}
 
 	/// The lowest run of a gap the placed ranges cover now, as the gap's key in `gaps` and the
@@ -16872,6 +16911,14 @@ impl Ordered {
 	/// they exclude waits, in case they widen again, and so does one only a range still to be
 	/// placed may name, as a held group does.
 	fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
+		// No group exists at or past the declared end, so no gap there is owed: a drop the
+		// publisher recorded there before it finished goes unreported, as a peer past its
+		// SUBSCRIBE_END never names one.
+		if !self.gaps.is_empty()
+			&& let Some(fin) = self.inner.final_key()
+		{
+			self.forget_gaps(fin..u64::MAX);
+		}
 		// The fields borrow apart, so the map is walked in place and the walk stops at the
 		// first gap the ranges cover.
 		let mut budget = None;
@@ -29136,7 +29183,7 @@ mod test {
 	}
 
 	/// A gap waits behind a group the read still owes below it, and goes out once nothing is
-	/// owed, or the end comes: every gap is returned before the track ends.
+	/// owed, or the end comes: every gap below the end is returned before the track ends.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_gap_waits_behind_what_is_owed_below_it() {
@@ -29159,6 +29206,8 @@ mod test {
 		put(&producer, 3, None);
 		assert_eq!(items(&mut ordered), ["group 3", "gap 4..5 (not found)", "pending"]);
 
+		// A drop past the end names nothing: no group exists there, as a relay's reader,
+		// which never hears of it past SUBSCRIBE_END, agrees.
 		let producer = track_producer("test", None);
 		let mut ordered = producer.subscribe(replay()).ordered();
 		put(&producer, 0, None);
@@ -29166,8 +29215,8 @@ mod test {
 		let _producer = producer.finish().unwrap();
 		assert_eq!(
 			items(&mut ordered),
-			["group 0", "gap 1..2 (not found)"],
-			"the end is clean after every gap"
+			["group 0"],
+			"the end is clean, with no gap past it"
 		);
 	}
 

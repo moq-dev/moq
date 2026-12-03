@@ -2448,6 +2448,14 @@ impl Lost {
 		self.dropped.clear();
 	}
 
+	/// Forget every run the feed dropped from `from` on, past the track's end, where nothing
+	/// exists to ask for. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped_from(&mut self, from: u64) {
+		if from < u64::MAX {
+			self.dropped.remove(from..u64::MAX);
+		}
+	}
+
 	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
 	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
 		self.dropped.gaps(run)
