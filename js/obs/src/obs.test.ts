@@ -489,7 +489,13 @@ test("adds a MoQ Source to the program scene", async () => {
 	obs();
 	const client = await connect();
 	await client.addSource({ url: "https://relay.example", broadcast: "bbb.hang" });
-	await client.addSource({ url: new URL("https://relay.example"), broadcast: "x", name: "Guest", scene: "Other" });
+	await client.addSource({
+		url: new URL("https://relay.example"),
+		broadcast: "x",
+		token: "secret",
+		name: "Guest",
+		scene: "Other",
+	});
 	const created = fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
 	expect(created).toEqual([
 		{
@@ -503,7 +509,7 @@ test("adds a MoQ Source to the program scene", async () => {
 			sceneName: "Other",
 			inputName: "Guest",
 			inputKind: "moq_source",
-			inputSettings: { url: "https://relay.example/", broadcast: "x" },
+			inputSettings: { url: "https://relay.example/", broadcast: "x", bearer_token: "secret" },
 			sceneItemEnabled: true,
 		},
 	]);

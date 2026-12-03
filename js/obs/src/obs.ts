@@ -133,6 +133,8 @@ export interface Source {
 	url: string | URL;
 	/** The broadcast path to play. */
 	broadcast: string;
+	/** Optional bearer token for the relay, stored separately from the source URL. */
+	token?: string;
 	/** The source's name in OBS. Defaults to `MoQ <broadcast>`. */
 	name?: string;
 	/** The scene to add it to. Defaults to the scene on program. */
@@ -440,7 +442,7 @@ export class Obs {
 			sceneName: scene,
 			inputName: source.name ?? `MoQ ${source.broadcast}`,
 			inputKind: "moq_source",
-			inputSettings: { url: String(source.url), broadcast: source.broadcast },
+			inputSettings: { url: String(source.url), broadcast: source.broadcast, bearer_token: source.token },
 			sceneItemEnabled: true,
 		});
 	}

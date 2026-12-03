@@ -78,6 +78,7 @@ export interface Source {
 	broadcast: string;
 	name?: string;
 	scene?: string;
+	token?: string;
 	url: string | URL;
 }
 

@@ -245,10 +245,9 @@ export default class MoqPublish extends HTMLElement {
 	#announcing = new Signal(false);
 
 	/**
-	 * Effects owned by this element; media resources are suspended while disconnected.
-	 *
-	 * Public because the element is the top of the tree: it's where an application hangs its own
-	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
+	 * Use this effect for subscriptions that should survive removing and reattaching the element.
+	 * The connection and media handles keep their identity across mounts. When discarding the
+	 * element permanently, call `element.signals.close()` to release its resources.
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
