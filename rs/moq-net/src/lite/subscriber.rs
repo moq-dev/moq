@@ -7575,7 +7575,7 @@ mod tests {
 			largest: lite::Edge::Unknown,
 		});
 		let abort = lite::SubscribeResponse::Abort(lite::SubscribeAbort {
-			group: 2,
+			group: 4,
 			error: crate::StreamError::App(7),
 		});
 		let waiter = kio::Waiter::noop();
@@ -7610,8 +7610,15 @@ mod tests {
 						.iter()
 						.map(|(groups, refusal)| (groups.clone(), refusal.error()))
 						.collect();
+					// Below the cutoff the empty start answers NotFound at the FIN; past it, the cutoff's error.
 					assert!(
-						matches!(refused[..], [(ref groups, Error::Stream(crate::StreamError::App(7)))] if *groups == (2..6)),
+						matches!(
+							refused[..],
+							[
+								(ref below, Error::Stream(crate::StreamError::NotFound)),
+								(ref past, Error::Stream(crate::StreamError::App(7))),
+							] if *below == (2..4) && *past == (4..6)
+						),
 						"{refused:?}"
 					);
 				}

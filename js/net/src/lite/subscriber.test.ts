@@ -4384,12 +4384,12 @@ test("an empty recovery start waits for its cutoff", async () => {
 		await stream.reading;
 		await respond(stream, version, [
 			{ start: answer(version, 0n) },
-			{ old: new SubscribeOld({ start: 2n, end: 3n, maxAge: 1000 }) },
+			{ old: new SubscribeOld({ start: 2n, end: 5n, maxAge: 1000 }) },
 		]);
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
 		await drainReactions();
 		if (!entry) throw new Error("no subscription");
-		reader = entry.track.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 2n, end: 2n }] }));
+		reader = entry.track.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 2n, end: 4n }] }));
 		void reader.recvGroup().catch(() => undefined);
 		const recovery = await opened(2);
 		await recovery.reading;
@@ -4397,10 +4397,12 @@ test("an empty recovery start waits for its cutoff", async () => {
 		await drainReactions();
 		expect(refusals.mock.calls).toHaveLength(0);
 		const failed = new StreamError(StreamCode.app(7));
-		await respond(recovery, version, [{ abort: new SubscribeAbort(2n, toStreamCode(failed)) }], true);
+		// Cut off inside the run: below the cutoff the empty start's NotFound answers, past it the cutoff's error.
+		await respond(recovery, version, [{ abort: new SubscribeAbort(3n, toStreamCode(failed)) }], true);
 		await drainReactions();
 		expect(refusals.mock.calls.map(([start, end, error]) => [start, end, (error as StreamError).code])).toEqual([
-			[2n, 3n, failed.code],
+			[3n, 5n, failed.code],
+			[2n, 3n, StreamCode.NotFound],
 		]);
 	} finally {
 		refusals.mockRestore();

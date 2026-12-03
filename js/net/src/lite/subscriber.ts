@@ -3000,14 +3000,17 @@ export class Subscriber {
 		let started = false;
 		let empty = false;
 		let finished = false;
+		// Where a SUBSCRIBE_END or SUBSCRIBE_ABORT answered the rest of the run from.
+		let answered = groups.end;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
 				// The publisher FINs in reply to ours, or once it finished the track.
 				if (!fin() && !finished) throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
-				// An empty start that no SUBSCRIBE_END or SUBSCRIBE_ABORT followed: none of the run comes.
-				if (empty && !finished)
-					giveUp(groups.start, groups.end, passing(new NotFound(`group ${groups.start}`)));
+				// An empty start: none of the run below where a SUBSCRIBE_END or SUBSCRIBE_ABORT took over
+				// comes.
+				if (empty && groups.start < answered)
+					giveUp(groups.start, min(answered, groups.end), passing(new NotFound(`group ${groups.start}`)));
 				return;
 			}
 			if ("start" in resp) {
@@ -3046,10 +3049,9 @@ export class Subscriber {
 				// Nothing at or past the track's end will be produced, for good. Past a cutoff, only this
 				// request delivers nothing: another route may hold those groups, so later readers ask
 				// again, and the readers waiting now get the cutoff's error.
-				if ("end" in resp) {
-					const end = max(resp.end.group, groups.start);
-					giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
-				} else giveUp(max(resp.abort.group, groups.start), groups.end, passing(resp.abort.cause()));
+				answered = max("end" in resp ? resp.end.group : resp.abort.group, groups.start);
+				if ("end" in resp) giveUp(answered, groups.end, dropped(new NotFound(`group ${answered}`)));
+				else giveUp(answered, groups.end, passing(resp.abort.cause()));
 			} else {
 				throw new ProtocolViolation("unexpected recovery subscribe response");
 			}
