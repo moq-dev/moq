@@ -1951,11 +1951,15 @@ impl Cluster {
 	/// Returns an [`origin::Producer`] scoped to this session's publish permissions,
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
-	/// Nothing is published beneath the grant's mounts.
+	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
+	/// hidden exclusions.
 	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
 		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
 			origin = origin.exclude(&stats.prefix).ok()?;
+		}
+		for prefix in &token.exclude_hidden {
+			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
 		}
 		origin.scope(&token.root, &token.publish.path).ok()
 	}
@@ -3152,6 +3156,24 @@ mod tests {
 		let token = auth::Granted::new("/pid", &grant).unwrap();
 		assert!(cluster.subscriber(&token).is_none());
 		assert!(cluster.publisher(&token).is_none());
+	}
+
+	/// A grant's hidden exclusion, named from the session's root, keeps the publisher off
+	/// the hidden paths beneath it, while its plain paths, and hidden ones elsewhere, publish.
+	#[tokio::test]
+	async fn session_handles_apply_grant_hidden_exclusions() {
+		let cluster = new_cluster(Config::default()).expect("cluster");
+		let everything = || moq_net::Prefixes::all();
+		let mut grant = moq_auth::Grant::new(everything(), everything());
+		grant.exclude_hidden.push("robot/d".into());
+		let token = auth::Granted::new("/pid", &grant).unwrap();
+		let publisher = cluster.publisher(&token).expect("publish grant");
+		let options = moq_net::origin::RouteOptions::hidden;
+		assert!(publisher.route("robot/d/cam/.server", options()).is_err());
+		let _cam = publisher.route("robot/d/cam", options()).expect("a plain path beneath");
+		let _role = publisher
+			.route("robot/.server/d", options())
+			.expect("a hidden path elsewhere");
 	}
 
 	/// A grant whose mounts chain, or whose mount point is a wildcard, admits

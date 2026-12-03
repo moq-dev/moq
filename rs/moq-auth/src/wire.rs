@@ -330,6 +330,8 @@ pub(crate) struct Grant {
 	root: Option<String>,
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
 	mounts: BTreeMap<String, String>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	exclude_hidden: Vec<String>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]
 	expires: Option<kio::clock::Wall>,
 	#[serde(with = "revalidate", skip_serializing_if = "Option::is_none")]
@@ -353,6 +355,7 @@ impl From<crate::Grant> for Grant {
 			subscribe: alias::Role(grant.subscribe),
 			root: grant.root,
 			mounts: grant.mounts,
+			exclude_hidden: grant.exclude_hidden,
 			expires: grant.expires,
 			revalidate: grant.revalidate,
 			tier: grant.tier,
@@ -380,6 +383,7 @@ impl TryFrom<Grant> for crate::Grant {
 			subscribe: wire.subscribe.0,
 			root: wire.root,
 			mounts: wire.mounts,
+			exclude_hidden: wire.exclude_hidden,
 			expires: wire.expires,
 			revalidate: wire.revalidate,
 			tier: wire.tier,

@@ -31,6 +31,7 @@ certificate. Nothing is parsed on the server's behalf: the `jwt` query parameter
 before the server is asked: a URL transport resolves those away, but a SETUP
 path arrives verbatim. The grant answers with `publish` and
 `subscribe` prefix lists, each optionally [capped](#bitrate-caps), and optionally a `root` alias, read-only `mounts`,
+`exclude_hidden` prefixes beneath which the session publishes no hidden (`.`-led) path, even through a covering claim,
 `expires`, a `revalidate` cadence, a stats `tier` and `label`, and a `link` (`peer` or
 `upstream`) to mark another relay and an [upstream link](/bin/relay/cluster#upstream-links).
 A `tier` is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, such as `region/sjc`,
@@ -91,7 +92,7 @@ same way: what falls outside a narrower grant resets with `Unauthorized`, the
 broadcasts the session published outside it abort, and everything else keeps
 flowing. A wider grant brings those paths back within the admitted root and
 SETUP role. A one-shot HTTP `/fetch` ends on a narrower grant instead. A
-changed `root`, `mounts`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
+changed `root`, `mounts`, `exclude_hidden`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
 credential's grant, which closes the session unless an
 [in-band](#in-band-renewal) credential still holds it. A changed `tier` or
 `label` keeps the session and moves its later stats. Any other failure retries with backoff and the session lives
