@@ -29,6 +29,10 @@ struct Config {
 	#[usage(flatten)]
 	client: moq_tokio::connect::Config,
 
+	/// QUIC transport settings, including `--quic-qlog`.
+	#[usage(flatten)]
+	quic: moq_tokio::quic::Config,
+
 	/// The name of the clock track.
 	#[usage(long, default = "seconds")]
 	track: String,
@@ -54,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
 	config.log.init()?;
 
 	let url = config.client.url.clone().context("--connect is required")?;
-	let client = config.client.init(Default::default())?;
+	let client = config.client.init(config.quic)?;
 
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "connecting to server");
 

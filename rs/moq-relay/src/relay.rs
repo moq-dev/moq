@@ -128,6 +128,9 @@ pub struct Relay {
 	/// Releases the stats publisher once the relay this one replaced has exited.
 	/// `None` unless it took over from one still serving.
 	alone: Option<tokio::sync::oneshot::Sender<()>>,
+	/// Keeps `geocode/node/<id>/identity.json` announced while the relay runs.
+	/// `None` unless `[geocode]` is configured.
+	geocode_ad: Option<crate::geocode::Advertisement>,
 }
 
 impl Relay {
@@ -282,6 +285,13 @@ impl Relay {
 		let demux = addr.is_some().then_some(demux);
 
 		let cache = config.cache.init()?;
+		// Re-resolve after Config::resolve validated `[geocode]`; attach to /metrics
+		// and publish the known MoQT identity track on the cluster origin.
+		let geocode = crate::geocode::resolve_for_relay(
+			&config.geocode,
+			config.stats.node.as_deref(),
+			config.cluster.node.as_deref(),
+		)?;
 		// Whichever worker group owns QUIC holds the certificates; the shared
 		// server then has none of its own.
 		#[cfg(uring)]
@@ -321,6 +331,10 @@ impl Relay {
 		if let Some(advertise) = advertise {
 			cluster = cluster.with_advertise(advertise);
 		}
+		let geocode_ad = match &geocode {
+			Some(identity) => Some(crate::geocode::advertise(&cluster.origin, identity)?),
+			None => None,
+		};
 
 		let sessions = crate::session::Registry::new();
 		let (ready, _) = tokio::sync::watch::channel(Startup::Starting);
@@ -365,6 +379,7 @@ impl Relay {
 			.with_shutdown(shutdown.clone())
 			.with_listeners(web.accept_health())
 			.with_listeners(server.accept_health())
+			.with_geocode(geocode)
 			.bind()?;
 		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
@@ -413,6 +428,7 @@ impl Relay {
 			demux,
 			handoff,
 			alone,
+			geocode_ad,
 		})
 	}
 
@@ -637,6 +653,8 @@ impl Relay {
 			uring,
 			handoff,
 			alone,
+			// Hold for the whole run so `geocode/node/<id>` stays announced.
+			geocode_ad: _geocode_ad,
 			..
 		} = self;
 

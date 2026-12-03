@@ -53,3 +53,26 @@ enabled = true
 # It can be multi-segment (e.g. `sjc/1`, `sjc/2`) to nest multiple hosts under
 # a shared region key. Single-node setups can leave it unset.
 node = "local/host"
+
+# Preset geographic identity (draft-altanai-moq-relay-geocode PoC).
+# Emitted on `/metrics`, attached to qlog TraceSeq descriptions when
+# `[quic].qlog` is set, and published as MoQT broadcast:
+#   geocode/node/<stats.node>/identity.json
+# Clients discover that announce (prefix `geocode`) or SUBSCRIBE the path;
+# see `moq-tokio` example `geocode-subscribe`. Location may be lat/lon,
+# IATA, or both. Coordinates below are JFK as a demo pin.
+[geocode]
+latitude = 40.6413
+longitude = -73.7781
+iata_code = "JFK"
+country = "US"
+subdivision = "US-NY"
+
+# Ops plane: Prometheus `/metrics` (includes geocode gauges) on loopback.
+[internal]
+listen = "127.0.0.1:9101"
+
+# Optional qlog capture. Directory must exist before start; TraceSeq
+# description is filled automatically from `[geocode]`.
+[quic]
+qlog = "demo/relay/qlog"

@@ -310,6 +310,17 @@ pub struct Config {
 	#[usage(value_hint = usage_rs::ValueHint::DirPath)]
 	pub qlog: Option<PathBuf>,
 
+	/// Optional TraceSeq description written into each qlog file opened under
+	/// [`Self::qlog`]. Relays use this to attach preset geocode identity.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[usage(
+		name = "quic-qlog-description",
+		long = "quic-qlog-description",
+		env = "MOQ_QUIC_QLOG_DESCRIPTION",
+		setting = "quic.qlog_description"
+	)]
+	pub qlog_description: Option<String>,
+
 	/// Danger: append TLS session secrets to this private file, for debugging.
 	///
 	/// Anyone holding this file can decrypt captured traffic. The native QUIC backend
@@ -633,6 +644,7 @@ impl Config {
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
 			send_window: self.send_window.unwrap_or(DEFAULT_SEND_WINDOW),
 			qlog: self.qlog.clone(),
+			qlog_description: self.qlog_description.clone(),
 			keylog: self.keylog.clone(),
 		}
 	}
@@ -683,6 +695,8 @@ pub struct Resolved {
 	pub send_window: u64,
 	/// Directory to write qlog traces into, or `None` to not capture them.
 	pub qlog: Option<PathBuf>,
+	/// Optional TraceSeq description for qlog files opened under [`Self::qlog`].
+	pub qlog_description: Option<String>,
 	/// The explicit file to append TLS session secrets to, or `None` to disable logging.
 	pub keylog: Option<PathBuf>,
 }

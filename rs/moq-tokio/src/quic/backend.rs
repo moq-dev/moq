@@ -53,9 +53,14 @@ fn apply_qlog(transport: &mut driver::transport::Config, quic: &Resolved, role: 
 	let mut config = driver::transport::qlog::Config::default();
 	config.writer = Some(Box::new(file));
 	config.title = Some(format!("moq-tokio {role}"));
+	config.description = quic.qlog_description.clone();
 
 	transport.qlog = config.into_stream();
-	tracing::info!(path = %path.display(), "writing qlog");
+	tracing::info!(
+		path = %path.display(),
+		description = ?quic.qlog_description,
+		"writing qlog"
+	);
 
 	Ok(())
 }

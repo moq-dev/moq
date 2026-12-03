@@ -22,6 +22,7 @@ Also handles TLS, certificate generation, logging setup, and reconnection logic,
 ## Examples
 
 - [Publishing a chat track](examples/chat.rs)
+- [Subscribing to relay geocode identity](examples/geocode-subscribe.rs)
 
 See the [API documentation](https://docs.rs/moq-tokio/) for details.
 

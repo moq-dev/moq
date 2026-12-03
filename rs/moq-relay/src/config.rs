@@ -1,7 +1,7 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::{auth, cache, cluster, internal, stats, web};
+use crate::{auth, cache, cluster, geocode, internal, stats, web};
 
 /// Top-level relay configuration, as a composable args group.
 ///
@@ -82,6 +82,14 @@ pub struct Config {
 	#[usage(flatten)]
 	#[serde(default)]
 	pub stats: stats::Config,
+
+	/// Preset geographic identity for this relay. Inactive unless
+	/// latitude+longitude and/or `geocode.iata_code` are set. Emitted on
+	/// `/metrics`, attached to qlog TraceSeq descriptions, and published as
+	/// MoQT track `geocode/node/<id>/identity.json`.
+	#[usage(flatten)]
+	#[serde(default)]
+	pub geocode: geocode::Config,
 
 	/// Group cache sizing. Targets 10% of memory free unless `cache.capacity` or
 	/// `cache.headroom` says otherwise; `cache.headroom = "0"` removes that bound.
@@ -358,6 +366,26 @@ impl Config {
 		self.cluster.check_dials()?;
 		self.cluster.listen.check()?;
 		self.check_lan()?;
+
+		// Resolve geocode early so bad coordinates fail before bind, and so qlog
+		// TraceSeq descriptions carry the identity when `[quic].qlog` is set.
+		if let Some(identity) = geocode::resolve_for_relay(
+			&self.geocode,
+			self.stats.node.as_deref(),
+			self.cluster.node.as_deref(),
+		)? {
+			if self.quic.qlog_description.is_none() {
+				self.quic.qlog_description = Some(identity.qlog_description());
+			}
+			tracing::info!(
+				relay_id = %identity.relay_id,
+				latitude = ?identity.latitude,
+				longitude = ?identity.longitude,
+				iata_code = ?identity.iata_code,
+				country = ?identity.country,
+				"geocode configured"
+			);
+		}
 
 		self.quic
 			.max_streams

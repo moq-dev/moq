@@ -17,6 +17,8 @@ pub mod cache;
 /// Joining other relays into a cluster that shares one origin.
 pub mod cluster;
 mod config;
+/// Preset geographic identity (`[geocode]`) for metrics and qlog.
+pub mod geocode;
 mod connection;
 mod critical;
 mod fetch;

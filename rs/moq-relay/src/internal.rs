@@ -9,8 +9,10 @@
 //! - `/metrics` - this node's own traffic counters as OpenMetrics text
 //!   exposition, plus the accept-loop health of its TCP listeners
 //!   ([`with_listeners`](Internal::with_listeners)) and the per-worker health of
-//!   its io_uring runtime, and the
-//!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
+//!   its io_uring runtime, the
+//!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)),
+//!   and optional preset geographic identity from `[geocode]`
+//!   ([`with_geocode`](Internal::with_geocode)). A distinct plane
 //!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
 //!   atomics, but a different transport and audience (an ops scraper, not a
 //!   customer or the dashboard/billing aggregators). The runtime counters are
@@ -102,6 +104,7 @@ pub struct Internal {
 	shutdown: Option<crate::shutdown::Observer>,
 	listener: Option<net::TcpListener>,
 	addr: Option<net::SocketAddr>,
+	geocode: Option<crate::geocode::Identity>,
 }
 
 #[derive(Clone)]
@@ -114,6 +117,7 @@ struct InternalState {
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	shutdown: Option<crate::shutdown::Observer>,
+	geocode: Option<crate::geocode::Identity>,
 }
 
 impl Internal {
@@ -144,7 +148,14 @@ impl Internal {
 			shutdown: None,
 			listener: None,
 			addr: None,
+			geocode: None,
 		}
+	}
+
+	/// Attach preset geocode identity for `/metrics` exposition.
+	pub(crate) fn with_geocode(mut self, geocode: Option<crate::geocode::Identity>) -> Self {
+		self.geocode = geocode;
+		self
 	}
 
 	pub(crate) fn with_demux(mut self, counters: Option<moq_tokio::quic::demux::Counters>) -> Self {
@@ -280,6 +291,7 @@ impl Internal {
 				uring: self.uring.clone(),
 				demux: self.demux.clone(),
 				shutdown: self.shutdown.clone(),
+				geocode: self.geocode.clone(),
 			})
 	}
 
@@ -447,6 +459,7 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
+	scrape.geocode = state.geocode;
 	(
 		[(
 			http::header::CONTENT_TYPE,
@@ -581,6 +594,7 @@ struct Scrape {
 	draining: Option<usize>,
 	refusals: Option<moq_net::stats::Refusals>,
 	panics: u64,
+	geocode: Option<crate::geocode::Identity>,
 }
 
 /// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
@@ -607,6 +621,7 @@ impl Scrape {
 			draining: None,
 			refusals: None,
 			panics: moq_tokio::panic::count(),
+			geocode: None,
 		}
 	}
 
@@ -617,6 +632,7 @@ impl Scrape {
 	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
 		self.encode_traffic(encoder)?;
 		self.encode_sessions(encoder)?;
+		self.encode_geocode(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
 		encode_uring(encoder, &self.uring)?;
 		if let Some(demux) = &self.demux {
@@ -935,6 +951,58 @@ impl Scrape {
 				.iter()
 				.map(|(tier, class, bytes)| ([("tier", tier.as_str()), ("class", class.as_str())], field(bytes)));
 			counter(encoder, name, help, rows)?;
+		}
+		Ok(())
+	}
+
+	/// Preset geographic identity from `[geocode]`, when configured.
+	fn encode_geocode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
+		let Some(identity) = &self.geocode else {
+			return Ok(());
+		};
+
+		let relay_id = identity.relay_id.as_str();
+		let iata = identity.iata_code.as_deref().unwrap_or("");
+		let country = identity.country.as_deref().unwrap_or("");
+		let subdivision = identity.subdivision.as_deref().unwrap_or("");
+
+		gauge(
+			encoder,
+			"moq_relay_geocode_info",
+			"Preset geographic identity for this relay (draft-altanai-moq-relay-geocode). Always 1 when present.",
+			std::iter::once((
+				[
+					("relay_id", relay_id),
+					("iata_code", iata),
+					("country", country),
+					("subdivision", subdivision),
+				],
+				1u64,
+			)),
+		)?;
+		if let Some(latitude) = identity.latitude {
+			gauge(
+				encoder,
+				"moq_relay_geocode_latitude_degrees",
+				"WGS84 latitude of this relay in decimal degrees.",
+				std::iter::once(([("relay_id", relay_id)], latitude)),
+			)?;
+		}
+		if let Some(longitude) = identity.longitude {
+			gauge(
+				encoder,
+				"moq_relay_geocode_longitude_degrees",
+				"WGS84 longitude of this relay in decimal degrees.",
+				std::iter::once(([("relay_id", relay_id)], longitude)),
+			)?;
+		}
+		if let Some(altitude) = identity.altitude {
+			gauge(
+				encoder,
+				"moq_relay_geocode_altitude_meters",
+				"Altitude of this relay in meters above the WGS84 ellipsoid.",
+				std::iter::once(([("relay_id", relay_id)], altitude)),
+			)?;
 		}
 		Ok(())
 	}
@@ -1353,6 +1421,41 @@ mod tests {
 		}
 	}
 
+	/// Preset `[geocode]` identity shows up on `/metrics` with relay labels.
+	#[tokio::test]
+	async fn geocode_metrics_are_emitted_when_configured() {
+		let state = InternalState {
+			stats: moq_net::stats::Registry::disabled(),
+			nodes: None,
+			refusals: None,
+			sessions: crate::session::Registry::new(),
+			listeners: Vec::new(),
+			uring: Vec::new(),
+			demux: None,
+			shutdown: None,
+			geocode: Some(crate::geocode::Identity {
+				relay_id: "local/host".into(),
+				latitude: Some(40.6413),
+				longitude: Some(-73.7781),
+				altitude: None,
+				iata_code: Some("JFK".into()),
+				country: Some("US".into()),
+				subdivision: Some("US-NY".into()),
+			}),
+		};
+		let response = serve_metrics(State(state)).await;
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		let body = std::str::from_utf8(&body).unwrap();
+		assert!(
+			body.contains(
+				"moq_relay_geocode_info{relay_id=\"local/host\",iata_code=\"JFK\",country=\"US\",subdivision=\"US-NY\"} 1"
+			),
+			"{body}"
+		);
+		assert!(body.contains("moq_relay_geocode_latitude_degrees{relay_id=\"local/host\"} 40.6413"), "{body}");
+		assert!(body.contains("moq_relay_geocode_longitude_degrees{relay_id=\"local/host\"} -73.7781"), "{body}");
+	}
+
 	/// Every drop reason renders from zero, and only for a relay whose QUIC port
 	/// runs the demux.
 	#[tokio::test]
@@ -1373,6 +1476,7 @@ mod tests {
 				uring: Vec::new(),
 				demux,
 				shutdown: None,
+				geocode: None,
 			};
 			let response = serve_metrics(State(state)).await;
 			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -1704,6 +1808,7 @@ mod tests {
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
+			geocode: None,
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
@@ -1723,6 +1828,7 @@ mod tests {
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
+			geocode: None,
 		};
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
@@ -2150,6 +2256,7 @@ mod tests {
 			uring: Vec::new(),
 			demux: Some(moq_tokio::quic::demux::Counters::default()),
 			shutdown: Some(shutdown),
+			geocode: None,
 		};
 		let response = serve_metrics(State(state)).await;
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
