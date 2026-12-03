@@ -18,7 +18,8 @@ pub enum Error {
 	#[error("io: {0}")]
 	Io(Arc<std::io::Error>),
 
-	/// The remote resource contains delimiters reserved by the SRT stream-id syntax.
+	/// The remote resource contains delimiters reserved by the SRT stream-id syntax, or makes a
+	/// stream id longer than SRT's 512 bytes.
 	#[error("invalid SRT resource: {0}")]
 	InvalidResource(String),
 }

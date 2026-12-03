@@ -159,4 +159,3 @@ to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
 
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with kodecs-nvenc
-- [SRT handshake panics](/quest/m1/srt-handshake-panics.md) - adds `kodecs-srt` to kodecs, a new crate on the manual first publish
