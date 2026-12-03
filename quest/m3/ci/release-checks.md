@@ -70,6 +70,7 @@ Public API: none. Wire: none.
 ## Waiting
 
 - moq-dev/moq: [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) holds this quest under its pre-move branch `quest/m0/release-checks`; don't claim it again. Its branch still edits the old path, so before it lands it merges main and deletes this file at its new path
+- moq-dev/moq: the Linux moq.sh installer smoke has no run on `main` until [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) restores `moq-sh.yml`'s `workflow_call` (Nightly's macOS installer fixtures and smoke passed on 12-02); once it lands, check a scheduled run on `main` passes `moq-sh.yml`'s Linux test and smoke (moved here from [scheduled CI](/quest/m3/ci/nightly/README.md) on 2026-12-03)
 - kixel-ai/quest: `quest/m0/ci/release-check-target.md` lands (`stable`'s `release-gate` merge queue, `quest check --release` on every candidate, and the bump-only classifier); check it is deleted on kixel-ai/quest's main
 
 ## Related

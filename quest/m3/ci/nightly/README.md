@@ -6,7 +6,8 @@ Every scheduled run of a suite [moq's release checks](/quest/m3/ci/release-check
 also run passes on `main`, so a red run, and the alert it raises, means a new
 break instead of noise: Nightly's member jobs and the members
 [its batches](/quest/m3/ci/nightly-batch.md) call (TS, Instructions, Video).
-Signal-only suites gate no release and live in m3: Interop's failures belong to
+This quest gates no release (it left m0 on 2026-12-03). Signal-only suites are
+owned elsewhere: Interop's failures belong to
 [interop green](/quest/m3/interop-green/README.md), and Smoke, Cache, the
 weekly tier (benches, TLA+, miri), and the GStreamer image and Smoke toolchain
 updaters to the ci epic. Since 2026-12-01 no release reads a scheduled
@@ -28,6 +29,17 @@ Decided 2026-10-27 (maintainer), from the coverage audit's triage of run
 [40506938673](https://github.com/moq-dev/moq/actions/runs/40506938673): more
 children for the causes nothing owned.
 
+Decided 2026-12-03 (maintainer, [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386#issuecomment-7382273392)):
+✅ moved from m0 to m3's ci epic, next to [release checks](/quest/m3/ci/release-checks.md),
+so m0 empties and 0.22.0 can be cut with the three unreproduced flakes
+([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467),
+[moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468),
+[moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)) still open
+(rejected: keeping it in m0, holding the cut until every member passes). ✅ The
+Linux moq.sh installer wait moved to [release checks](/quest/m3/ci/release-checks.md),
+whose [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) restores the
+installer dry run (rejected: keeping it here).
+
 This README's own work, after the children:
 
 - Confirm the latest executed result of each release-check member on `main`
@@ -44,6 +56,13 @@ This README's own work, after the children:
   The receive-windows benchmark's overcommitted cells, skipped since
   [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838), moved to
   [m1](/quest/m3/receive-windows-evicted.md) on 2026-11-04 (maintainer).
+- Recheck the first scheduled results on `main` after
+  [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merged:
+  `platform / macOS`, `TS long recovery`, `features / Features (rs features test)`
+  ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)), Gate's
+  `test js` ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)) and
+  `check py`, and `TS congested path`
+  ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
 
 Decided 2026-11-05 (maintainer, /quest-plan): catch the next moq-net bench
 break in Nightly's measured coverage only. Do not add a test-mode bench run
@@ -612,10 +631,4 @@ Signal only, not release checks: `Nightly (Rust bench targets)`, `Nightly (Rust 
 
 ## Waiting
 
-- Maintainer: Release checks stopped gating the 0.22 cut on 2026-12-03 ([moq-dev/moq#10437](https://github.com/moq-dev/moq/pull/10437)), but this quest's Goal is still "every scheduled run of a release-check member passes on `main`", so it keeps m0 from emptying. Four members are red on 12-03 (Features, Gate, macOS, TS): the macOS and `TS long recovery` failures are fixed in [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386), and three flakes are filed ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467), [moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468), [moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)). Where should this quest live?
-  - Move it to m3 under the ci epic (Recommended) - it follows release checks there, m0 empties, and 0.22 can be cut with the filed flakes still open
-  - Keep it in m0 - 0.22 waits until every member passes a scheduled run, including the three unreproduced flakes
-- Maintainer: The Linux moq.sh installer smoke has no run on `main`. It returns only when [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311), the m3 [release checks](/quest/m3/ci/release-checks.md) quest's PR, restores `moq-sh.yml`'s `workflow_call`. Nightly's macOS installer fixtures and smoke passed on 12-02. Where should this wait go?
-  - Move it to the m3 release checks quest (Recommended) - that quest already owns restoring the dry run, so it can verify the smoke when it lands
-  - Keep it here - this quest can't close until m3 work lands
-- moq-dev/moq: Recheck the next scheduled results on `main` once [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merges: `platform / macOS`, `TS long recovery`, `features / Features (rs features test)` ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)), Gate's `test js` ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)) and `check py`, and `TS congested path` ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
+- moq-dev/moq: [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) holds this quest under its pre-move branch `quest/m0/nightly/README`, since it moved the quest itself; don't claim it again. Delete this item once that PR merges or closes
