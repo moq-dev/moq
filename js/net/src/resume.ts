@@ -1812,19 +1812,7 @@ class Reader implements ResumeSource {
 		const at = delivered.runEnd(0n) ?? 0n;
 		for (const copy of this.#copies) hooks.fold(copy.sub, at);
 		const serving = this.#serving();
-		if (serving) {
-			// A received stale run queued here that a new upstream subscription superseded since is
-			// unknown again: the copy no longer holds it.
-			for (const run of this.#drops) {
-				if (!run.received) continue;
-				const held = hooks.staleHeld(serving.sub, run.start, run.end);
-				for (const gap of runGaps(held, run.start, run.end))
-					this.#drops = removeRun(this.#drops, gap.start, gap.end);
-			}
-			for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
-				this.#queueDrop(serving, dropped);
-			}
-		}
+		this.#collectDrops(serving);
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
 		const feeding = this.#feeding(serving);
@@ -1931,6 +1919,24 @@ class Reader implements ResumeSource {
 		}
 	}
 
+	// Queue every run the serving copy gave up since the last call. An ordered read calls it before
+	// the copy hands out a group too: that hand-out folds the copy's record past the keys below it,
+	// where it would no longer report a run it gave up there, as the Rust `take_drops_below` finds.
+	#collectDrops(serving: Copy | undefined): void {
+		if (!serving) return;
+		// A received stale run queued here that a new upstream subscription superseded since is
+		// unknown again: the copy no longer holds it.
+		for (const run of this.#drops) {
+			if (!run.received) continue;
+			const held = hooks.staleHeld(serving.sub, run.start, run.end);
+			for (const gap of runGaps(held, run.start, run.end))
+				this.#drops = removeRun(this.#drops, gap.start, gap.end);
+		}
+		for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
+			this.#queueDrop(serving, dropped);
+		}
+	}
+
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
 		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
@@ -1949,6 +1955,7 @@ class Reader implements ResumeSource {
 	// group still comes out, to continue through its recovery.
 	#take(copy: Copy, ordered: boolean, dispositions: boolean, admit?: bigint): Recv {
 		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+		if (ordered && copy === this.#serving()) this.#collectDrops(copy);
 		const serving = dispositions ? this.#serving() : undefined;
 		const recv = take(copy, ordered, newest, copy === serving && "budget", admit);
 		if (recv.kind === "drop" && serving) this.#queueDrop(serving, recv);

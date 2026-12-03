@@ -85,14 +85,6 @@ function joining(max: Duration): Subscription {
 // A known divergence from Rust at `links` hops, warmed or not as `warm` says (either when unset).
 type Known = { links: number; warm?: boolean; early: string[]; ordered: string[] };
 
-// A read through the origin's own front (`origin.consume().request`) omits a gap a fill named not
-// found over keys the publisher never produced: those below its first group once the handle closes,
-// and every one a handler answered. Rust reports each, and so do `producer.subscribe` and a relayed
-// read.
-function unreported(early: string[], ordered: string[]): Known[] {
-	return [{ links: 0, early, ordered }];
-}
-
 class Publisher {
 	producer?: Producer;
 	finished?: Finished;
@@ -398,7 +390,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A fill handler refusing every key for now is a gap for the reader that asked, and never holds
 	// its read.
@@ -408,7 +399,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A fill handler letting every fill go unanswered names its keys dropped.
 	{
@@ -417,7 +407,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A range from before the first group of a finished track.
 	{
