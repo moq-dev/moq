@@ -40,11 +40,13 @@ use super::{
 	recv, send, server, transport,
 };
 
-/// Paused: nobody answers the dial, so only the handshake timer can end it.
-#[tokio::test(start_paused = true)]
+/// Nobody answers the dial, so only the handshake timer can end it.
+#[tokio::test]
 async fn handshake_timeout() {
 	let _guard = subscribe();
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+	let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
@@ -59,28 +61,27 @@ async fn handshake_timeout() {
 	roots.add(cert.cert.into()).unwrap();
 
 	let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
-	const IDLE_TIMEOUT: Duration = Duration::from_millis(500);
-	let mut transport_config = transport::Config::default();
-	transport_config.idle_timeout = Some(IDLE_TIMEOUT);
-	transport_config.handshake_timeout = IDLE_TIMEOUT;
-	client_config.transport = transport_config;
+	// Make the configured deadline longer than the three-probe minimum at the initial RTT.
+	const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+	client_config.transport.handshake_timeout = HANDSHAKE_TIMEOUT;
 
-	let start = kio::clock::now();
-	let connecting = client
-		.connect(
-			&client_config,
-			SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-			"localhost",
-		)
-		.unwrap();
-	tokio::time::advance(IDLE_TIMEOUT).await;
-	match connecting.await {
+	let mut connecting = pin!(
+		client
+			.connect(&client_config, peer.local_addr().unwrap(), "localhost")
+			.unwrap()
+	);
+	// Keep time at zero until the first Initial arms the handshake timer.
+	handshake_watchdog(peer.recv_from(&mut [0; 2048])).await.unwrap();
+	let tick = Duration::from_millis(1);
+	clock.advance(HANDSHAKE_TIMEOUT - tick).unwrap();
+	tokio::task::yield_now().await;
+	assert!(futures::poll!(&mut connecting).is_pending());
+	clock.advance(tick).unwrap();
+	match handshake_watchdog(connecting).await {
 		Err(crate::quic::driver::connection::Error::HandshakeTimeout) => {}
 		Err(e) => panic!("unexpected error: {e:?}"),
 		Ok(_) => panic!("unexpected success"),
 	}
-	let dt = start.elapsed();
-	assert!(dt >= IDLE_TIMEOUT && dt < 2 * IDLE_TIMEOUT, "timed out after {dt:?}");
 }
 
 #[tokio::test]
@@ -586,12 +587,16 @@ fn assert_wait_idle_pending(endpoint: &Endpoint) {
 	);
 }
 
-async fn wait_idle(endpoint: &Endpoint) {
+fn advance_close_timer() {
 	// The close timer can take three probe timeouts at the initial RTT during a handshake.
 	kio::clock::Installed::current()
 		.unwrap()
 		.advance(Duration::from_secs(5))
 		.unwrap();
+}
+
+async fn wait_idle(endpoint: &Endpoint) {
+	advance_close_timer();
 	handshake_watchdog(endpoint.wait_idle()).await;
 }
 
@@ -1211,11 +1216,12 @@ async fn split_accept_close_holds_off_all_draining() {
 	assert!(draining.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
 
 	blocker.release();
-	// The waiter parked above resolves only if the accept's close is accounted for and announced.
-	handshake_watchdog(draining).await;
-	assert!(await_connection(connect).await.is_err());
-
 	let _ = await_connection(accept).await;
+	assert!(await_connection(connect).await.is_err());
+	// The waiter parked above resolves only if the accept's close is accounted for and announced.
+	advance_close_timer();
+	handshake_watchdog(draining).await;
+
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
