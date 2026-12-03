@@ -1066,6 +1066,32 @@ async function servedSubscription(
 			if (options.meta) return { ...served, sizes, times, end, endDelta };
 			return lengthFirst ? { ...served, times, end, endDelta } : served;
 		},
+		// The plain sizes a lite-07 metadata Group Stream declared before it ended or reset, and its reset
+		// error, if any, for a stream the publisher gives up on mid-group.
+		async servedMetaSizes(): Promise<{ sizes: number[]; reset?: unknown }> {
+			const next = await opened.read();
+			if (next.done) throw new Error("the publisher opened no group stream");
+			const reader = new Reader(next.value, undefined, version);
+			const sizes: number[] = [];
+			try {
+				await reader.u53(); // stream type
+				const header = await GroupMessage.decode(reader, version);
+				let implicit = header.frameStart === 0;
+				while (!(await reader.done())) {
+					const size = (await reader.u53()) - 1;
+					if (size === -1) {
+						await reader.u62();
+						continue;
+					}
+					if (!implicit) await reader.u62();
+					implicit = false;
+					sizes.push(size);
+				}
+				return { sizes };
+			} catch (reset: unknown) {
+				return { sizes, reset };
+			}
+		},
 		// Stop the next group stream the publisher opened with `code`, before reading any of it,
 		// as a subscriber that discards a stream unread does.
 		async stopServed(code: number): Promise<void> {
@@ -1531,6 +1557,43 @@ for (const compression of [undefined, "deflate"] as const) {
 		}
 	});
 }
+
+// The delay budget can give up on a group whose DEFLATE payload stalls while its next header is ready:
+// a metadata subscription still sends that header before the stream resets. Mirrors the Rust
+// `lite07_meta_serves_an_open_deflate_header_before_judging_the_stall`.
+test("lite-07 serves an open DEFLATE header before judging the stall", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const budget = 1_000;
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [within(budget)],
+		meta: true,
+		compression: "deflate",
+	});
+	try {
+		const old = sub.track.appendGroup(textFrame("head", Timestamp.fromMillis(0)));
+		const served = sub.servedMetaSizes();
+		await flush();
+		const edge = hooks.createEmpty(sub.track, BigInt(budget));
+		const next = edge.createFrame({ size: 1, timestamp: Timestamp.fromMillis(budget) });
+		await clock.advance(Duration.millis(budget - 1));
+		// In one turn, the old group opens its next frame and the budget gives it up.
+		const expiring = clock.advance(Duration.millis(1));
+		const open = old.createFrame({ size: 1, timestamp: Timestamp.fromMillis(1) });
+		await expiring;
+		const { sizes, reset } = await served;
+		expect(sizes).toEqual([4, 1]);
+		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
+		for (const frame of [open, next]) {
+			frame.write(new Uint8Array(1));
+			frame.finish();
+		}
+	} finally {
+		await sub.close();
+		installed.close();
+	}
+});
 
 // Lite-07 carries unsigned timestamp deltas, and a GROUP_END's End counts from the last frame.
 test("lite-07 GROUP_END counts from the last frame", async () => {
