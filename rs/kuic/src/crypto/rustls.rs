@@ -13,6 +13,7 @@ use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	packet::SpaceId,
 	transport_parameters::TransportParameters,
 };
 
@@ -105,7 +106,7 @@ impl crypto::Session for TlsSession {
 		}
 	}
 
-	fn read_handshake(&mut self, space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		let Tls::Live {
 			inner,
 			got_handshake_data,
@@ -118,9 +119,9 @@ impl crypto::Session for TlsSession {
 			));
 		};
 		let space = match space {
-			crate::SpaceId::Initial => rustls::quic::Space::Initial,
-			crate::SpaceId::Handshake => rustls::quic::Space::Handshake,
-			crate::SpaceId::Data => rustls::quic::Space::ApplicationData,
+			SpaceId::Initial => rustls::quic::Space::Initial,
+			SpaceId::Handshake => rustls::quic::Space::Handshake,
+			SpaceId::Data => rustls::quic::Space::ApplicationData,
 		};
 		inner.read_hs_in_space(buf, space).map_err(|e| {
 			if let Some(alert) = inner.alert() {
@@ -615,12 +616,12 @@ mod tests {
 
 		let start = || crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
 		let mut same = start();
-		assert!(!same.read_handshake(crate::SpaceId::Initial, head).unwrap());
-		assert!(same.read_handshake(crate::SpaceId::Initial, tail).unwrap());
+		assert!(!same.read_handshake(SpaceId::Initial, head).unwrap());
+		assert!(same.read_handshake(SpaceId::Initial, tail).unwrap());
 
 		let mut split = start();
-		assert!(!split.read_handshake(crate::SpaceId::Initial, head).unwrap());
-		let err = split.read_handshake(crate::SpaceId::Handshake, tail).unwrap_err();
+		assert!(!split.read_handshake(SpaceId::Initial, head).unwrap());
+		let err = split.read_handshake(SpaceId::Handshake, tail).unwrap_err();
 		assert_eq!(
 			err.code,
 			TransportErrorCode::crypto(rustls::AlertDescription::UnexpectedMessage.into())

@@ -65,7 +65,7 @@ pub(crate) trait Session: Send + Sync + 'static {
 	///
 	/// `space` is the packet number space the data arrived in: a handshake message must not span
 	/// two (RFC 9001 section 4.1.3).
-	fn read_handshake(&mut self, space: crate::SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
+	fn read_handshake(&mut self, space: crate::packet::SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
 	/// The peer's QUIC transport parameters
 	///
