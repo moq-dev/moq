@@ -35220,6 +35220,42 @@ mod test {
 		assert_eq!(fill.wanted(), None, "nobody waits on the stale fill");
 	}
 
+	#[test]
+	#[cfg(feature = "async")]
+	fn lite07_publisher_max_age_drops_unfilled_history() {
+		use crate::lite::{SubscribeResponse, Version};
+
+		let max_age = Duration::from_secs(1);
+		for in_flight in [false, true] {
+			let mut producer = track_producer("test", Info::timed().with_max_age(max_age));
+			let requests = producer.requests();
+			let mut reader = producer.subscribe(Subscription::default().with_range(0..));
+			producer.start_at(2).unwrap();
+			write_group(&producer, 2);
+			let waiter = kio::Waiter::noop();
+			let fill = in_flight.then(|| {
+				assert!(reader.poll_drop(&waiter).is_pending());
+				let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+					panic!("the missing history was never requested");
+				};
+				fill
+			});
+			elapse(&producer, max_age + Duration::from_millis(1));
+			let Poll::Ready((groups, hole)) = reader.poll_drop(&waiter) else {
+				panic!("the publisher's Max Age expired the missing history");
+			};
+			assert_eq!(groups, 0..2);
+			let verdict = SubscribeResponse::given_up(groups, &hole, None, Version::Lite07);
+			assert!(
+				matches!(verdict, SubscribeResponse::Drop(_)),
+				"{in_flight}: {verdict:?}"
+			);
+			if let Some(fill) = fill {
+				assert_eq!(fill.wanted(), None);
+			}
+		}
+	}
+
 	/// Groups arriving out of order inside a stalled fill judge each stretch between them by
 	/// its own successor: a fresh late group keeps the groups below it owed while the stretches
 	/// around it go stale.
