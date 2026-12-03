@@ -38,24 +38,7 @@ func (o *OriginProducer) Consume() *OriginConsumer {
 // RouteOptions is how a [Route] or [Claim] advertises itself. The zero value is visible at
 // once, at cost 0, under a fresh identity the route keeps for its lifetime, so a restarted
 // publisher is a new stream viewers restart onto.
-type RouteOptions struct {
-	// Hidden creates the route invisible and unroutable until [Route.Announce].
-	Hidden bool
-	// Cost is the static production cost: lower wins among routes covering the same prefix.
-	Cost uint64
-	// Identity is a stable stream to serve, or nil to mint a fresh one. Set it only for a
-	// publisher that continues its group starts across restarts and raises Epoch on each,
-	// or to forward an announced route's stream as is: readers stitch every route of one
-	// identity together, so restarting the starts under an old identity splices unrelated
-	// groups into their tracks.
-	Identity *Identity
-	// Epoch is which run of a stable Identity this is: only the highest is eligible. Ignored without one.
-	Epoch uint64
-}
-
-func (o RouteOptions) ffi() ffi.MoqRouteOptions {
-	return ffi.MoqRouteOptions{Hidden: o.Hidden, Cost: o.Cost, Identity: optional(o.Identity), Epoch: o.Epoch}
-}
+type RouteOptions = ffi.MoqRouteOptions
 
 // optional lowers a nil ffi object to the ffi's None.
 func optional[T any](object *T) **T {
@@ -74,7 +57,7 @@ func optional[T any](object *T) **T {
 // options names one. Keep the route reachable: [Route.Cancel], or the collector
 // reclaiming it, retracts it, and [BroadcastProducer.Close] ends both.
 func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error) {
-	inner, err := o.inner.Route(path, options.ffi())
+	inner, err := o.inner.Route(path, options)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +71,7 @@ func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error
 // Answer each [Claim.Requested] request, and keep the claim reachable while it
 // should stay advertised.
 func (o *OriginProducer) Claim(prefix string, options RouteOptions) (*Claim, error) {
-	inner, err := o.inner.Claim(prefix, options.ffi())
+	inner, err := o.inner.Claim(prefix, options)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +232,7 @@ func (r *BroadcastRequest) Path() (string, error) {
 // the waiting requesters; created hidden, they wait
 // until [Route.Announce], so the job can fill its catalog first.
 func (r *BroadcastRequest) Route(options RouteOptions) (*Route, error) {
-	inner, err := r.inner.Route(options.ffi())
+	inner, err := r.inner.Route(options)
 	if err != nil {
 		return nil, err
 	}

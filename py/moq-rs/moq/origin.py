@@ -23,7 +23,7 @@ from moq_ffi import (
 from ._stream import _Stream
 from .publish import BroadcastProducer
 from .subscribe import BroadcastConsumer
-from .types import Identity
+from .types import Identity, StableIdentity
 
 if TYPE_CHECKING:
     from .session import Credential
@@ -108,10 +108,6 @@ class Following:
         self._inner.cancel()
 
 
-def _options(*, hidden: bool, cost: int, identity: Identity | None, epoch: int) -> MoqRouteOptions:
-    return MoqRouteOptions(hidden=hidden, cost=cost, identity=identity, epoch=epoch)
-
-
 class BroadcastRequest:
     """A requested broadcast that has not been answered yet."""
 
@@ -123,7 +119,7 @@ class BroadcastRequest:
         """The requested broadcast path."""
         return self._inner.path()
 
-    def route(self, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0) -> Route:
+    def route(self, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Answer with the path's own exact :class:`Route`, owning a new broadcast.
 
         Unless ``identity`` names one, the route takes the identity its claim lends when it
@@ -135,7 +131,7 @@ class BroadcastRequest:
         job can fill its catalog first, and cancelling the route before then refuses them.
         Ending the route withdraws only this path.
         """
-        return Route(self._inner.route(_options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Route(self._inner.route(MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
     def serve(self, broadcast: BroadcastConsumer) -> None:
         """Serve held content under the claim's continuous start space, without an exact route."""
@@ -354,9 +350,7 @@ class OriginProducer:
         """Create a consumer that discovers the broadcasts this origin publishes."""
         return OriginConsumer(self._inner.consume())
 
-    def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
-    ) -> Route:
+    def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Create a :class:`Route` at exactly ``path``, owning a new broadcast to fill.
 
         Visible at once unless ``hidden``: a hidden route is invisible and unroutable, for
@@ -366,10 +360,10 @@ class OriginProducer:
         Hold the route: dropping or cancelling it retracts it, and
         :meth:`BroadcastProducer.close` ends both.
         """
-        return Route(self._inner.route(path, _options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Route(self._inner.route(path, MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
     def claim(
-        self, prefix: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
+        self, prefix: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None
     ) -> Claim:
         """Claim ``prefix`` and yield the requests beneath it as a :class:`Claim`.
 
@@ -377,4 +371,4 @@ class OriginProducer:
         path). A service that only serves some of them rejects the rest as they
         are requested. Hold the claim while it should stay advertised.
         """
-        return Claim(self._inner.claim(prefix, _options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Claim(self._inner.claim(prefix, MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))

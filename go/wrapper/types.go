@@ -22,6 +22,8 @@ type (
 	OriginConfig = ffi.MoqOriginConfig
 	// RouteInfo is the read-only facts on a received route: the Identity of the stream it serves (routes with one identity are one continuous stream), its static production and link cost (lower wins), and whether a usable path reaches it (Available).
 	RouteInfo = ffi.MoqRouteInfo
+	// StableIdentity pairs a continuous stream with its publisher epoch.
+	StableIdentity = ffi.MoqStableIdentity
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
 	Identity = ffi.MoqIdentity

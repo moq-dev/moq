@@ -507,8 +507,10 @@ async fn route_options_name_an_identity_or_refuse() {
 		.route(
 			"identity-route".into(),
 			MoqRouteOptions {
-				identity: Some(MoqIdentity::parse("cam".into()).unwrap()),
-				epoch: 3,
+				identity: Some(MoqStableIdentity {
+					id: MoqIdentity::parse("cam".into()).unwrap(),
+					epoch: 3,
+				}),
 				..Default::default()
 			},
 		)
@@ -517,6 +519,21 @@ async fn route_options_name_an_identity_or_refuse() {
 	assert_eq!(served.text(), "cam");
 	assert!(!served.is_minted());
 	assert_eq!(next_announced(&announced).await.route.identity, served);
+
+	// Even a cheaper route for the same stream cannot displace a newer epoch.
+	route.set_cost(7).unwrap();
+	let older = origin
+		.route(
+			"identity-route".into(),
+			MoqRouteOptions {
+				identity: Some(MoqStableIdentity { id: served, epoch: 2 }),
+				..Default::default()
+			},
+		)
+		.unwrap();
+	let fresh = consumer.announced(MoqAnnounceConfig::default()).unwrap();
+	assert_eq!(next_announced(&fresh).await.route.cost, 7);
+	older.cancel();
 
 	// An identity is never empty, and text never names a minted one.
 	assert!(matches!(
@@ -7025,7 +7042,10 @@ async fn follow_hands_out_the_identity_again_after_an_end() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let followed = origin.consume().follow("live".into(), None).unwrap();
 	let options = MoqRouteOptions {
-		identity: Some(MoqIdentity::wrap(moq_net::Identity::random())),
+		identity: Some(MoqStableIdentity {
+			id: MoqIdentity::wrap(moq_net::Identity::random()),
+			epoch: 0,
+		}),
 		..Default::default()
 	};
 	let first_route = origin.route("live".into(), options.clone()).unwrap();
@@ -7076,7 +7096,10 @@ async fn an_identity_pins_request_and_follow() {
 		.route(
 			"live".into(),
 			MoqRouteOptions {
-				identity: Some(identity.clone()),
+				identity: Some(MoqStableIdentity {
+					id: identity.clone(),
+					epoch: 0,
+				}),
 				..Default::default()
 			},
 		)

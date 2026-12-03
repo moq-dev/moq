@@ -195,10 +195,12 @@ typealias Timestamp = uniffi.moq.MoqTimestamp
  */
 typealias Identity = uniffi.moq.MoqIdentity
 
+/** A continuous stream and its publisher epoch. */
+typealias StableIdentity = uniffi.moq.MoqStableIdentity
+
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable identity.
+ * wins), and an optional [StableIdentity] (null mints a fresh identity for the route).
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 

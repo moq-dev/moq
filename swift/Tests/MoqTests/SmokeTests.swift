@@ -540,7 +540,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertNotNil(firstBroadcast)
 
         let camera = try Identity.parse(text: "camera")
-        let second = try origin.route(path: "identity", identity: camera, epoch: 1)
+        let second = try origin.route(path: "identity", identity: StableIdentity(id: camera, epoch: 1))
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
