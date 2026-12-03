@@ -65,9 +65,11 @@
 //! replaces. Each process serves one generation and issues connection IDs whose
 //! index names a member of it, so the predecessor's connections keep reaching
 //! the predecessor. The successor takes every member by file descriptor
-//! ([`Bound::handoff`], [`Bound::adopt`]) rather than binding its own: both
-//! processes then hold every member, so neither one exiting closes a socket and
-//! renumbers the survivors, which is what positional steering cannot survive.
+#![cfg_attr(target_os = "linux", doc = "([`Bound::handoff`], [`Bound::adopt`])")]
+#![cfg_attr(not(target_os = "linux"), doc = "(`Bound::handoff`, `Bound::adopt`)")]
+//! rather than binding its own: both processes then hold every member, so
+//! neither one exiting closes a socket and renumbers the survivors, which is
+//! what positional steering cannot survive.
 //!
 //! A client's first Initial carries a connection ID it invented, which names no
 //! member, so those packets go to whichever generation last called
@@ -188,8 +190,10 @@ pub struct Config {
 	pub addr: SocketAddr,
 	/// How many members this process serves. Zero is a group of one.
 	pub count: u16,
-	/// Also bind a second generation of `count` members, held in reserve for a
-	/// successor process to [`adopt`](Bound::adopt) and serve beside this one.
+	/// Also bind a second generation of `count` members for a successor to
+	#[cfg_attr(target_os = "linux", doc = "[`adopt`](Bound::adopt)")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`adopt`")]
+	/// and serve beside this one.
 	/// Doubles the members the steering filter has to address. Defaults to off.
 	pub handoff: bool,
 }
@@ -291,7 +295,8 @@ pub enum Steer {
 /// Dropping one handle stops serving that slot without removing it from the
 /// kernel group or renumbering any survivor. Dropping this group closes every
 /// retained member together and releases the port, unless a successor that
-/// [`adopt`](Self::adopt)ed it still holds them.
+#[cfg_attr(target_os = "linux", doc = "[`adopt`](Self::adopt)ed it still holds them.")]
+#[cfg_attr(not(target_os = "linux"), doc = "`adopt`ed it still holds them.")]
 #[derive(Debug)]
 pub struct Bound {
 	/// Held for as long as the complete socket group, and released by the kernel

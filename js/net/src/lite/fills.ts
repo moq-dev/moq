@@ -147,8 +147,8 @@ export interface FillAsk {
  */
 export class RangeFills {
 	readonly #copy: track.Producer;
-	// Whether each run goes out on its own subscription, before lite-07.
-	readonly #perRun: boolean;
+	// Each run goes on its own subscription before lite-07 or after the original feed ends.
+	#perRun: boolean;
 	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
@@ -188,6 +188,17 @@ export class RangeFills {
 	/** Whether a recovery is still out. */
 	get recovering(): boolean {
 		return this.#recoveries.size > 0;
+	}
+
+	/** Close the feed's fill ranges, keeping held fills and their separate recoveries. */
+	finishFeed(): void {
+		if (this.#perRun) return;
+		this.#perRun = true;
+		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
+		this.#reading.clear();
+		this.#draining = [];
+		this.#skipped = [];
+		this.#bump();
 	}
 
 	push(fill: track.FillGroups): void {

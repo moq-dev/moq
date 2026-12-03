@@ -480,6 +480,18 @@ impl Producer {
 		self.reset_state();
 	}
 
+	#[cfg(feature = "capture")]
+	pub(super) fn report_capture_loss(&self, samples: u64, remainder: &mut u128) {
+		// Convert interleaved input samples to codec packets, carrying fractional packets
+		// across gaps even when the encoder resamples.
+		let denominator = u128::from(self.input.sample_rate)
+			* u128::from(self.input.layout.channels())
+			* self.encoder.frame_size() as u128;
+		let scaled = u128::from(samples) * u128::from(self.encoder.codec_rate()) + *remainder;
+		self.track.report_skipped((scaled / denominator) as u64);
+		*remainder = scaled % denominator;
+	}
+
 	fn reset_state(&mut self) {
 		self.anchor = None;
 		self.activity = Activity::Active;
@@ -1205,6 +1217,25 @@ mod tests {
 			pending.await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 		));
+	}
+
+	#[cfg(feature = "capture")]
+	#[tokio::test]
+	async fn capture_gaps_accumulate_in_codec_packets() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let options = Options {
+			track: Some("audio".into()),
+			..Options::default()
+		};
+		let input = Input::new(44_100, crate::Layout::Stereo);
+		let producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+		let mut remainder = 0;
+		// A 20 ms packet at this stereo input is 1,764 interleaved samples.
+		for (lost, packets) in [(1_763, 0), (2, 1), (3_527, 3)] {
+			producer.report_capture_loss(lost, &mut remainder);
+			assert_eq!(catalog.stats()["audio"].skipped, packets);
+		}
 	}
 
 	/// The catalog's stats follow the encoder's target from the first rendition on.

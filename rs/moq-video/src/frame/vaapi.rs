@@ -1,9 +1,9 @@
-//! VA-API's side of [`DmaBuf`](super::DmaBuf): handing one to `moq-vaapi`,
-//! wrapping what `moq-vaapi` exports, and scaling one on the GPU.
+//! VA-API's side of [`DmaBuf`](super::DmaBuf): handing one to `kodecs-vaapi`,
+//! wrapping what `kodecs-vaapi` exports, and scaling one on the GPU.
 //!
 //! The decoder and the encoder backends and
 //! [`Surface::resize`](super::Surface::resize) all meet
-//! `moq-vaapi` here, so there is one place that knows how a crate `DmaBuf` maps
+//! `kodecs-vaapi` here, so there is one place that knows how a crate `DmaBuf` maps
 //! to a VA-API import descriptor and back.
 //!
 //! All three open the render node [`device`] names, so a picture moving between
@@ -22,10 +22,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use moq_vaapi::decode::ExportedFrame;
-use moq_vaapi::dmabuf::{DmaBuf as VaapiDmaBuf, Plane};
-use moq_vaapi::vpp::Processor;
-use moq_vaapi::{Codec, Matrix};
+use kodecs_vaapi::decode::ExportedFrame;
+use kodecs_vaapi::dmabuf::{DmaBuf as VaapiDmaBuf, Plane};
+use kodecs_vaapi::vpp::Processor;
+use kodecs_vaapi::{Codec, Matrix};
 
 use super::{DmaBuf, DmaBufExport, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFormat, I420};
 use crate::color::{self, Color};
@@ -52,13 +52,13 @@ fn shared() -> Option<&'static Shared> {
 	static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
 	SHARED
 		.get_or_init(|| {
-			let shared = choose(moq_vaapi::DrmDeviceIterator::default().filter_map(|node| {
-				let display = moq_vaapi::Display::open_drm_display(&node).ok()?;
+			let shared = choose(kodecs_vaapi::DrmDeviceIterator::default().filter_map(|node| {
+				let display = kodecs_vaapi::Display::open_drm_display(&node).ok()?;
 				let codes = |codec| {
-					moq_vaapi::encode::probe(&display, codec).is_ok()
-						&& moq_vaapi::decode::probe(&display, codec).is_ok()
+					kodecs_vaapi::encode::probe(&display, codec).is_ok()
+						&& kodecs_vaapi::decode::probe(&display, codec).is_ok()
 				};
-				let shareable = codes(Codec::H264) && moq_vaapi::vpp::probe(&display).is_ok();
+				let shareable = codes(Codec::H264) && kodecs_vaapi::vpp::probe(&display).is_ok();
 				shareable.then(|| Shared {
 					h265: codes(Codec::H265),
 					node,
@@ -100,7 +100,7 @@ pub(crate) fn device(codec: Codec, named: Option<&Path>) -> Option<PathBuf> {
 /// Describes `buffer` for a VA-API import, returning the producer lease to hold until the import is done with.
 ///
 /// Waits on the producer's write fence first, since a VA-API import does not.
-/// The descriptor handed to `moq-vaapi` is a duplicate, owned by the imported
+/// The descriptor handed to `kodecs-vaapi` is a duplicate, owned by the imported
 /// surface; the returned lease keeps the producer from recycling the buffer
 /// underneath it.
 pub(crate) fn import(buffer: &DmaBuf) -> Result<(VaapiDmaBuf, DmaBufExport), Error> {
@@ -130,19 +130,19 @@ pub(crate) fn import(buffer: &DmaBuf) -> Result<(VaapiDmaBuf, DmaBufExport), Err
 	Ok((descriptor, export))
 }
 
-/// Returns the `moq-vaapi` matrix and range of `color`, which is all its video
+/// Returns the `kodecs-vaapi` matrix and range of `color`, which is all its video
 /// processor reads.
 ///
 /// # Errors
 ///
-/// Fails for a matrix `moq-vaapi` cannot name.
-pub(crate) fn color(color: Color) -> Result<moq_vaapi::Color, Error> {
+/// Fails for a matrix `kodecs-vaapi` cannot name.
+pub(crate) fn color(color: Color) -> Result<kodecs_vaapi::Color, Error> {
 	let matrix = match color.matrix {
 		color::Matrix::Bt601 => Matrix::Bt601,
 		color::Matrix::Bt709 => Matrix::Bt709,
 		other => return Err(Error::Unsupported(format!("VA-API has no {other:?} matrix"))),
 	};
-	Ok(moq_vaapi::Color {
+	Ok(kodecs_vaapi::Color {
 		matrix,
 		full_range: color.range == color::Range::Full,
 	})
@@ -360,12 +360,12 @@ mod tests {
 			eprintln!("skipping: no render node encodes, decodes, and scales");
 			return;
 		};
-		let display = moq_vaapi::Display::open_drm_display(&shared.node).expect("reopen the shared node");
-		moq_vaapi::encode::probe(&display, Codec::H264).expect("the shared node encodes H.264");
-		moq_vaapi::decode::probe(&display, Codec::H264).expect("the shared node decodes H.264");
-		moq_vaapi::vpp::probe(&display).expect("the shared node scales");
-		let h265 = moq_vaapi::encode::probe(&display, Codec::H265).is_ok()
-			&& moq_vaapi::decode::probe(&display, Codec::H265).is_ok();
+		let display = kodecs_vaapi::Display::open_drm_display(&shared.node).expect("reopen the shared node");
+		kodecs_vaapi::encode::probe(&display, Codec::H264).expect("the shared node encodes H.264");
+		kodecs_vaapi::decode::probe(&display, Codec::H264).expect("the shared node decodes H.264");
+		kodecs_vaapi::vpp::probe(&display).expect("the shared node scales");
+		let h265 = kodecs_vaapi::encode::probe(&display, Codec::H265).is_ok()
+			&& kodecs_vaapi::decode::probe(&display, Codec::H265).is_ok();
 		assert_eq!(shared.h265, h265, "whether the shared node does H.265");
 	}
 
@@ -394,7 +394,7 @@ pub(crate) mod testing {
 	use std::os::fd::OwnedFd;
 	use std::sync::Arc;
 
-	use moq_vaapi::{Display, ImageMut, Surface as VaSurface, UsageHint, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32};
+	use kodecs_vaapi::{Display, ImageMut, Surface as VaSurface, UsageHint, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32};
 
 	use super::super::{DmaBuf, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFormat, I420};
 	use crate::{Error, Size};

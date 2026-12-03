@@ -133,7 +133,8 @@ impl<'a> Streams<'a> {
 	}
 
 	/// The number of streams that may have unacknowledged data.
-	pub fn send_streams(&self) -> usize {
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn send_streams(&self) -> usize {
 		self.state.send_streams
 	}
 
@@ -141,7 +142,8 @@ impl<'a> Streams<'a> {
 	///
 	/// Includes remotely initiated streams, which have not been accepted via [`accept`](Self::accept).
 	/// These streams count against the configured concurrency limit.
-	pub fn remote_open_streams(&self, dir: Dir) -> u64 {
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn remote_open_streams(&self, dir: Dir) -> u64 {
 		// total opened - total closed = total opened - ( total permitted - total permitted unclosed )
 		self.state.next_remote[dir as usize]
 			- (self.state.max_remote[dir as usize] - self.state.allocated_remote_count[dir as usize])

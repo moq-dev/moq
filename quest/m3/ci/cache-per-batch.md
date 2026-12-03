@@ -8,7 +8,7 @@
 
 Decided 2026-11-30 (maintainer, cross-repo CI planning): heavy suites run on `main` every 6 hours when `main` changed. Cache should warm once per batch, or be deleted if nothing reads it.
 
-Decided 2026-12-01 (maintainer, cross-repo release model): batches are signal only, and each suite runs only when its inputs changed. Releases gate on [moq's release checks](/quest/m0/release-checks.md) on their own candidate, so no release waits on Cache.
+Decided 2026-12-01 (maintainer, cross-repo release model): batches are signal only, and each suite runs only when its inputs changed. Releases gate on [moq's release checks](/quest/m3/ci/release-checks.md) on their own candidate, so no release waits on Cache.
 
 Something reads it, so warm per batch (agent finding, 2026-11-30):
 
@@ -21,7 +21,7 @@ Measured 2026-11-24 to 11-30: 443 runs (43 to 84 a day), 136 of them (31%) faile
 - [46499462682](https://github.com/moq-dev/moq/actions/runs/46499462682) `Warm (macos-latest)`: `refresh` got `503 SlowDown` ("Your account has made too many requests") on a narinfo, eight times.
 - [46573845914](https://github.com/moq-dev/moq/actions/runs/46573845914) and [46395117240](https://github.com/moq-dev/moq/actions/runs/46395117240) `Runtime`: narinfo reads timed out after 15 s during `refresh` and `push`. [moq-dev/moq#10121](https://github.com/moq-dev/moq/pull/10121) has since lifted Nix's 15 s connect cap, which leaves the request volume.
 
-Every run re-signs and re-uploads roots and refreshes the age of the whole closure (`just infra nix roots` and `refresh`), so the request volume grows with the push rate. The same B2 account serves mbx, and Nightly's `Features` job saw `503 SlowDown` from the `mbx-moq-dev` bucket on 11-30 ([Features finishes inside its job limit](/quest/m0/nightly/features-limit.md)). Count `SlowDown` lines per Nightly before and after, as [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md) does, as the second check that the change helps.
+Every run re-signs and re-uploads roots and refreshes the age of the whole closure (`just infra nix roots` and `refresh`), so the request volume grows with the push rate. The same B2 account serves mbx, and Nightly's `Features` job saw `503 SlowDown` from the `mbx-moq-dev` bucket on 11-30 (Features finishes inside its job limit). Count `SlowDown` lines per Nightly before and after, as [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md) does, as the second check that the change helps.
 
 Guidance:
 

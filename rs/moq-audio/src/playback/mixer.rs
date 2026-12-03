@@ -50,6 +50,7 @@ pub(super) const MAX_SINKS: usize = 64;
 /// publication of other memory.
 #[derive(Debug)]
 pub(super) struct Gain {
+	report: Option<Arc<moq_mux::report::Received>>,
 	/// Volume the audio thread ramps toward.
 	target: AtomicU32,
 	/// Loudest sample this sink contributed since the last [`Gain::peak`].
@@ -57,8 +58,9 @@ pub(super) struct Gain {
 }
 
 impl Gain {
-	pub(super) fn new() -> Self {
+	pub(super) fn new(report: Option<Arc<moq_mux::report::Received>>) -> Self {
 		Self {
+			report,
 			target: AtomicU32::new(1.0f32.to_bits()),
 			peak: AtomicU32::new(0),
 		}
@@ -122,6 +124,7 @@ pub(super) struct Entry {
 	completion: Arc<super::sink::Completion>,
 	/// Device deadline of the last period containing this sink's samples.
 	played_at: Duration,
+	underrun: bool,
 	/// Gain actually applied, chasing [`Gain::target`] a step at a time.
 	applied: f32,
 	/// [`ring::Consumer::comfort`] as of the last read.
@@ -288,6 +291,7 @@ impl Mixer {
 						gain,
 						completion,
 						played_at: Duration::ZERO,
+						underrun: false,
 						applied: 0.0,
 					};
 
@@ -380,6 +384,15 @@ impl Mixer {
 					// A declared silence is played on purpose, so it is no gap.
 					Read::Ok | Read::Trimmed { .. } | Read::Comfort { .. } => Some(frames),
 				};
+				if let Some(report) = &entry.gain.report {
+					let missing = read
+						.filter(|_| entry.completion.writing())
+						.map_or(0, |read| frames - read);
+					if missing > 0 && !entry.underrun {
+						report.underrun();
+					}
+					entry.underrun = missing > 0;
+				}
 				let comforted = entry.cons.comfort();
 				let filled = comforted - std::mem::replace(&mut entry.comfort, comforted);
 				let jumps = entry.cons.skips();
@@ -579,7 +592,7 @@ mod tests {
 						ring::Correction::Fixed { pad: true, trim: true }
 					};
 					let mut prods: Vec<_> = (0..sinks)
-						.map(|_| harness.add_corrected(Arc::new(Gain::new()), correction).1)
+						.map(|_| harness.add_corrected(Arc::new(Gain::new(None)), correction).1)
 						.collect();
 					let mut out = vec![0.0; frames * STEREO];
 					harness.fill(&mut out);
@@ -633,7 +646,7 @@ mod tests {
 			.send(Command::Add {
 				id: 0,
 				cons: Box::new(cons),
-				gain: Arc::new(Gain::new()),
+				gain: Arc::new(Gain::new(None)),
 				completion: Arc::new(super::super::sink::Completion::new(
 					super::super::driver::Commands::default(),
 				)),
@@ -668,7 +681,7 @@ mod tests {
 	#[test]
 	fn discards_writes_until_the_device_reads() {
 		let mut harness = Harness::new(Layout::Stereo);
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 
 		// Nothing has read yet, so these samples are dropped rather than queued
 		// to play late.
@@ -688,7 +701,7 @@ mod tests {
 		let mut out = vec![0.0f32; 2048];
 
 		// Three sinks at 0.5 sum to 1.5, which must clip to 1.0.
-		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
+		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new(None))).1).collect();
 		harness.fill(&mut out);
 		for prod in &mut prods {
 			push(prod, 0.5, FRAMES);
@@ -709,7 +722,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 2048];
 
-		let gain = Arc::new(Gain::new());
+		let gain = Arc::new(Gain::new(None));
 		let (_, mut prod) = harness.add(gain.clone());
 		harness.fill(&mut out);
 		push(&mut prod, 1.0, FRAMES);
@@ -741,7 +754,7 @@ mod tests {
 	/// the ramp, where it never washes out.
 	#[test]
 	fn a_non_finite_volume_is_ignored() {
-		let gain = Gain::new();
+		let gain = Gain::new(None);
 
 		for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
 			gain.set_volume(bad);
@@ -760,7 +773,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 2048];
 
-		let gain = Arc::new(Gain::new());
+		let gain = Arc::new(Gain::new(None));
 		let (_, mut prod) = harness.add(gain.clone());
 		harness.fill(&mut out);
 		push(&mut prod, 0.5, FRAMES);
@@ -776,7 +789,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 2048];
 
-		let gain = Arc::new(Gain::new());
+		let gain = Arc::new(Gain::new(None));
 		let (_, mut prod) = harness.add(gain.clone());
 		harness.fill(&mut out);
 		push(&mut prod, 0.25, FRAMES);
@@ -793,7 +806,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 2048];
 
-		let (id, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (id, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out);
 		push(&mut prod, 1.0, FRAMES);
 
@@ -812,7 +825,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 512];
 
-		let (id, _prod) = harness.add(Arc::new(Gain::new()));
+		let (id, _prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out);
 
 		harness.commands.send(Command::Remove { id }).unwrap();
@@ -840,7 +853,7 @@ mod tests {
 		let (reference, mut tap) = reference_channel();
 		harness.commands.send(Command::Reference(Some(reference))).unwrap();
 
-		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
+		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new(None))).1).collect();
 		harness.fill(&mut out);
 
 		// The tap discards until the canceller has read once, the same way a sink
@@ -924,7 +937,9 @@ mod tests {
 		let capacity = harness.mixer.entries.capacity();
 		assert_eq!(capacity, MAX_SINKS);
 
-		let _prods: Vec<_> = (0..MAX_SINKS).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
+		let _prods: Vec<_> = (0..MAX_SINKS)
+			.map(|_| harness.add(Arc::new(Gain::new(None))).1)
+			.collect();
 		harness.fill(&mut out);
 
 		assert_eq!(harness.mixer.entries.len(), MAX_SINKS);
@@ -946,7 +961,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::FivePointOne);
 		let mut out = vec![0.0f32; 6 * 512];
 
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out);
 		let frame = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
 		prod.push(&frame.repeat(FRAMES));
@@ -969,7 +984,7 @@ mod tests {
 
 		let (reference, mut tap) = reference_channel();
 		harness.commands.send(Command::Reference(Some(reference))).unwrap();
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out);
 
 		let mut heard = vec![0.0f32; 2048 * REFERENCE_CHANNELS];
@@ -994,7 +1009,7 @@ mod tests {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 8192];
 
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out);
 		// Far less than one pass drains, so the channel runs dry mid-buffer.
 		push(&mut prod, 1.0, 64);
@@ -1015,7 +1030,7 @@ mod tests {
 		let mut observer = observe::Observer::new(harness.observe.clone()).unwrap();
 		let mut out = vec![0.0f32; 4096 * STEREO];
 
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out[..STEREO]);
 		push(&mut prod, 0.5, 960);
 		prod.silence();
@@ -1042,7 +1057,7 @@ mod tests {
 		let mut observer = observe::Observer::new(harness.observe.clone()).unwrap();
 		let mut out = vec![0.0f32; 512 * STEREO];
 
-		let (_, mut prod) = harness.add(Arc::new(Gain::new()));
+		let (_, mut prod) = harness.add(Arc::new(Gain::new(None)));
 		harness.fill(&mut out[..STEREO]);
 		// Past three quarters of the second of headroom above the 10 ms latency.
 		push(&mut prod, 0.5, 40_000);

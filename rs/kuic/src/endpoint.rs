@@ -650,9 +650,8 @@ impl Endpoint {
 	/// the connection and delivers the buffered datagrams to it, or releases the reserved state if
 	/// the handshake failed.
 	///
-	/// Until `finish_accept`, the attempt counts toward [`server::Config::max_incoming`], and its
-	/// datagrams, the first included, toward [`server::Config::incoming_buffer_size`] and the 100 MiB
-	/// shared by every attempt.
+	/// Until `finish_accept`, the attempt counts toward [`server::Config::max_incoming`]. Its datagrams,
+	/// including the first, count toward the 10 MiB per-attempt buffer and the 100 MiB shared buffer.
 	///
 	/// On error, no endpoint state remains reserved for the attempt.
 	// box err to avoid clippy::result_large_err

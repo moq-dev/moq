@@ -69,8 +69,12 @@ class State {
 		this.bytes = 0;
 	}
 
+	/** Told as the track ends, before it closes, with whether it finished. */
+	onEnd: ((finished: boolean) => void)[] = [];
+
 	end(error?: Error): void {
 		if (this.closed.peek() !== undefined) return;
+		for (const listener of this.onEnd.splice(0)) listener(error === undefined);
 		this.closed.set(error ?? null);
 		if (error || this.consumers.size === 0) this.release();
 	}
@@ -146,6 +150,7 @@ export class Producer {
 		hooks.writeDatagramWire = (producer, datagram, wire) => push(producer.#state, datagram, wire);
 		hooks.observeDatagrams = (producer) => consume(producer.name, producer.#state, undefined, null);
 		hooks.datagramInfo = (producer) => producer.#state.info.peek();
+		hooks.onDatagramsEnd = (producer, listener) => producer.#state.onEnd.push(listener);
 		hooks.closeUnusedDatagrams = (producer) => {
 			if (producer.#state.consumers.size > 0) return false;
 			producer.abort(new StreamError(StreamCode.Cancel));

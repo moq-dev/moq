@@ -159,7 +159,7 @@ impl Client {
 		policy.pinned = !config.tls.fingerprint.is_empty();
 
 		let mut moq = moq_net::Client::new().with_versions(versions.clone());
-		#[cfg(feature = "relay")]
+		#[cfg(feature = "_relay")]
 		{
 			moq = moq.with_ietf(config.ietf);
 		}

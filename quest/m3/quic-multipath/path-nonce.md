@@ -40,10 +40,6 @@ what it is keyed on).
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
-## Required
-
-- [Real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md) - the rows this is measured on
-
 ## Related
 
 - moq-dev/rind: implementing the per-path nonce in rind-rustls lets moq-crypto drop this module, as PR 9897's follow-ups list

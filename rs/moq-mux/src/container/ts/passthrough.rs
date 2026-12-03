@@ -17,7 +17,7 @@ pub(super) const PCR_HZ: u64 = 27_000_000;
 const FALLBACK_TICKS: u64 = PCR_HZ;
 
 /// PCR ticks in a microsecond, the unit of an object's timestamp.
-const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
+pub(super) const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
 
 /// The longest unflagged step forward taken as elapsed time, in PCR ticks: the media-aware
 /// import's [`LEAP`](super::step::LEAP).
@@ -111,8 +111,7 @@ const VIDEO_STREAM_TYPES: &[u8] = &[
 /// adds the step too. Every other step, back with or without the flag or that unflagged leap, is
 /// another timeline, such as a switch between two encoders whose clocks were never locked, and is
 /// spliced: the count carries on from the time the rate before the PCR gives it. Either way the
-/// bytes before it are timed at the rate before it, and the next group starts behind a break
-/// marker. The bytes still go out verbatim, so a decoder downstream sees the step as the source
+/// bytes before it are timed at the rate before it, and the next group starts at the break. The bytes still go out verbatim, so a decoder downstream sees the step as the source
 /// sent it. The timeline therefore depends only on the bytes since the importer's
 /// first PCR and its shift, and two importers of one feed started at the same packet each placing
 /// its own catalog's clock publish identical objects.
@@ -182,6 +181,8 @@ struct Section<E: super::Catalog> {
 #[derive(Clone, PartialEq)]
 struct Written {
 	track: super::PassthroughTrack,
+	program_number: Option<u16>,
+	multiplex: bool,
 	mux_rate: Option<u64>,
 }
 
@@ -222,6 +223,7 @@ impl<E: super::Catalog> Drop for Section<E> {
 			if let Some(mpegts) = catalog.ext.mpegts_mut() {
 				mpegts.passthrough = None;
 			}
+			catalog.mpeg2ts(None);
 			let _ = catalog.commit();
 		}
 	}
@@ -277,9 +279,6 @@ struct Object {
 	payload: BytesMut,
 	/// Why this object starts a group, if it does.
 	start: Option<Start>,
-	/// Whether a flagged PCR jump comes before this object, which the track marks with a break
-	/// whatever else starts its group.
-	discontinuity: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +314,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let measured = mpegts.mux_rate;
 		catalog.count_ext_tracks(|ext: &mut E| ext.mpegts_mut().is_some_and(|mpegts| mpegts.has_track()));
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
-		let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
+		let media = catalog.media_raw(track, crate::catalog::hang::Wire::mpeg2ts())?;
 		Ok(Self {
 			shift: catalog.timebase(),
 			catalog,
@@ -363,6 +362,11 @@ impl<E: super::Catalog> Passthrough<E> {
 		self.pcr_override = Some(pid);
 		self.pcr_pid = Some(pid);
 		self
+	}
+
+	#[cfg(test)]
+	pub(super) fn pacing_pid(&self) -> Option<u16> {
+		self.pcr_pid
 	}
 
 	/// The name of the track carrying the packets.
@@ -497,7 +501,6 @@ impl<E: super::Catalog> Passthrough<E> {
 		let readable = pkt[1] & 0x80 == 0 && adaptation_valid(pkt);
 		let mut start = None;
 		let mut clock = false;
-		let mut discontinuity = false;
 		if readable && self.pcr_pid == Some(pid) {
 			if discontinuity_indicator(pkt) {
 				self.pending_break = true;
@@ -505,7 +508,6 @@ impl<E: super::Catalog> Passthrough<E> {
 			if let Some(raw) = pcr(pkt) {
 				clock = true;
 				start = self.clock(raw, at)?;
-				discontinuity = start == Some(Start::Discontinuity);
 			}
 		}
 		if readable && self.access_pid == Some(pid) && random_access_indicator(pkt) && self.can_start() {
@@ -523,12 +525,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			}
 			let mut payload = BytesMut::with_capacity(TsPacket::SIZE * 8);
 			payload.extend_from_slice(pkt);
-			*open = Some(Object {
-				at,
-				payload,
-				start,
-				discontinuity,
-			});
+			*open = Some(Object { at, payload, start });
 		} else if let Some(open) = open.as_mut() {
 			open.payload.extend_from_slice(pkt);
 		}
@@ -576,7 +573,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let last = timebase.samples.back().expect("a timebase has a sample").ticks;
 		// A step back, or one forward too far to be elapsed time, is another timeline: the
 		// count carries on from where the rate before it puts this PCR, ignoring the step.
-		let spliced = (step > PCR_WRAP / 2 || (!flagged && step > LEAP_TICKS)).then(|| locate(at, &timebase.samples));
+		let spliced = (splice(step, flagged)).then(|| locate(at, &timebase.samples));
 
 		if flagged || spliced.is_some() {
 			// No PCR on the old side is coming: what waits on one is timed by the rate before it,
@@ -661,23 +658,9 @@ impl<E: super::Catalog> Passthrough<E> {
 	}
 
 	fn write(&mut self, object: Object, ticks: u64) -> crate::Result<()> {
-		// Extrapolating past the last PCR before a break can overshoot where the count resumes.
+		// A group start must have a distinct timestamp even when two PCRs repeat or round
+		// down to the same microsecond. Keep following objects on that group's timeline.
 		let mut ticks = ticks.max(self.written);
-		if object.discontinuity
-			&& let Groups::Writing(group) = &self.groups
-		{
-			// The break's marker sits on the last object's microsecond, or the one past the newest
-			// group's start when that is later, and the group behind it has to start past the
-			// marker. A splice can resume on either, as after a PCR repeated or a one-PCR timebase,
-			// neither of which gives a rate.
-			let past_object = (self.written / TICKS_PER_MICRO + 1) * TICKS_PER_MICRO;
-			let past_group = (group.ticks / TICKS_PER_MICRO + 2) * TICKS_PER_MICRO;
-			ticks = ticks.max(past_object).max(past_group);
-		}
-		self.written = ticks;
-		let timestamp = moq_net::Timestamp::from_micros(ticks / TICKS_PER_MICRO)?;
-		// The first object, which starts a group, anchors the shift and is live on arrival.
-		let timestamp = self.shift.shift(timestamp)?;
 		let size = object.payload.len() as u64;
 		let start = match (object.start, &mut self.groups) {
 			(Some(start), _) => Some(start),
@@ -690,14 +673,16 @@ impl<E: super::Catalog> Passthrough<E> {
 					None
 				}
 			}
-			// Only an object that starts a group opens before the first one.
 			(None, Groups::Waiting(_)) => Some(Start::Fallback),
 		};
-
+		if start.is_some() && matches!(self.groups, Groups::Writing(_)) {
+			ticks = ticks.max((self.written / TICKS_PER_MICRO + 1) * TICKS_PER_MICRO);
+		}
+		self.written = ticks;
+		let timestamp = moq_net::Timestamp::from_micros(ticks / TICKS_PER_MICRO)?;
+		// The first object, which starts a group, anchors the shift and is live on arrival.
+		let timestamp = self.shift.shift(timestamp)?;
 		if let Some(start) = start {
-			if object.discontinuity && matches!(self.groups, Groups::Writing(_)) {
-				self.media.discontinuity()?;
-			}
 			if start != Start::RandomAccess || !self.single {
 				self.all_random_access = false;
 			}
@@ -729,8 +714,17 @@ impl<E: super::Catalog> Passthrough<E> {
 		}
 		let mut track = super::PassthroughTrack::new(self.media.name());
 		track.random_access = self.single && self.all_random_access;
+		// The tables in a cached group describe its clock even after a later PMT changes it.
+		track.pcr_pid = self.pcr_override;
 		let written = Written {
 			track,
+			program_number: self.programs.iter().find_map(|program| {
+				self.pmts
+					.get(&program.program_number)
+					.filter(|pmt| self.pcr_override.is_some() && pmt.pcr_pid == self.pcr_override)
+					.map(|_| program.program_number)
+			}),
+			multiplex: self.programs.len() > 1,
 			mux_rate: self.mux_rate.published(),
 		};
 		if self.section.as_ref().is_some_and(|section| section.written == written) {
@@ -749,6 +743,21 @@ impl<E: super::Catalog> Passthrough<E> {
 					mpegts.mux_rate = update.mux_rate;
 				}
 			}
+			let mut track = moq_msf::Track::new(&written.track.track, moq_msf::Packaging::Mpeg2ts);
+			track.is_live = true;
+			track.mpeg2ts_mode = Some(
+				if written.multiplex {
+					"unmodified-multiplex"
+				} else {
+					"unmodified-program"
+				}
+				.into(),
+			);
+			track.mpeg2ts_packet_size = Some(TsPacket::SIZE as u16);
+			track.mpeg2ts_program_number = written.program_number;
+			track.mpeg2ts_pcr_pid = written.track.pcr_pid;
+			track.mpeg2ts_random_access = written.track.random_access.then_some(true);
+			catalog.mpeg2ts(Some(track));
 			catalog.commit()?;
 		}
 		match &mut self.section {
@@ -897,4 +906,9 @@ pub(super) fn locate(at: u64, samples: &VecDeque<Sample>) -> u64 {
 		a.ticks
 			.saturating_sub((u128::from(a.at - at) * ticks).div_ceil(span) as u64)
 	}
+}
+
+/// A PCR step that belongs to another clock instead of extending this one.
+pub(super) fn splice(step: u64, flagged: bool) -> bool {
+	step > PCR_WRAP / 2 || (!flagged && step > LEAP_TICKS)
 }

@@ -49,6 +49,19 @@ Defer PR 9897's helpers the one-path route never calls
 The connection's own `heard_since_sent` field on `main` drives keep-alive
 and stays.
 
+Also win back the per-frame cost the frame codecs left on the receive path,
+since this rewrites `process_payload` anyway. Once `Frame` gained
+`PathAck`, whose `Bytes` needs dropping, LLVM stopped inlining `Frame`'s
+drop glue into `process_payload`. Each received frame that moves nothing
+out (RESET_STREAM, MAX_DATA, PING, ...) now calls it, about 32
+instructions a frame: +0.6% to +0.8% on `receive_reset` and `receive_stop`
+([moq-dev/moq#10451](https://github.com/moq-dev/moq/pull/10451); the
+maintainer accepted it there on 2026-12-03 and moved the fix here). One
+route its outside review proposed: box `Ack::timestamps`, which allocates
+only for receive timestamps, so `Ack` carries the path and PATH_ACK shares
+the ACK variant. Confirm with callgrind that `process_payload` no longer
+calls `drop_glue::<Frame>`.
+
 It changes no behavior, so verify that three ways: the whole kuic suite
 passes unchanged and every drill mutation still trips, `one_path_layout` holds, and no
 counted row is more than 1% over the merge-base, with the hardware counters
@@ -62,10 +75,8 @@ fallback, and the order timers fire in.
 
 ## Required
 
-- [The frame codecs](/quest/m3/quic-multipath/frames.md) - `path::Id`
 - [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the packet builder seals with a path
 - [The endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md) - events carry a path
-- [The hot-path splits](/quest/m3/quic-multipath/hot-path.md) - the splits this keeps intact
 
 ## Related
 

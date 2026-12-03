@@ -693,13 +693,14 @@ async fn accept(
 			let request = within(deadline, moq_uring::quic::web::Request::accept(conn))
 				.await
 				.context("WebTransport handshake failed")?;
-			let url = request.url.clone();
+			let url = request.request().url.clone();
 			let protocol = request
+				.request()
 				.protocols
 				.iter()
 				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
 				.cloned();
-			let mut response = web_transport_proto::ConnectResponse::new(axum::http::StatusCode::OK);
+			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}

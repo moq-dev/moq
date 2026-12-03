@@ -396,14 +396,16 @@ int main(void)
 	/* Hidden until its track exists; the route keeps it announced while it is held. */
 	moq_route_options route_options = moq_route_options_default();
 	route_options.hidden = true;
+	moq_identity *camera = NULL;
+	ok(moq_identity_parse("camera", &camera), "parse camera identity");
+	moq_stable_identity stable = {.id = camera, .epoch = 1};
+	route_options.identity = &stable;
 	moq_route *route = NULL;
 	ok(moq_origin_producer_route(origin, "probe", &route_options, &route), "route");
 	moq_broadcast_producer *broadcast = moq_route_broadcast(route);
 	moq_identity *identity = moq_route_identity(route);
-	CHECK(identity && !moq_identity_is_minted(identity));
-	char *text = moq_identity_text(identity);
-	CHECK(text && text[0] != '\0');
-	moq_string_free(text);
+	CHECK(identity && moq_identity_eq(identity, camera));
+	moq_identity_free(camera);
 	moq_identity_free(identity);
 	moq_track_info info = moq_track_info_default();
 	info.timescale.has_value = true;

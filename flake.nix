@@ -808,6 +808,27 @@
                 test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
               touch "$out"
             '';
+
+          # nix/target-features.nix matches what the pinned rustc enables.
+          rust-target-features =
+            let
+              table = import ./nix/target-features.nix;
+              lines = pkgs.lib.concatStringsSep "\n" (
+                pkgs.lib.mapAttrsToList (t: fs: "${t} ${pkgs.lib.concatStringsSep "," fs}") table
+              );
+            in
+            pkgs.runCommand "rust-target-features" { nativeBuildInputs = [ rust-stable ]; } ''
+              while read -r target want; do
+                got=$(rustc --print cfg --target "$target" | sed -n 's/^target_feature="\(.*\)"$/\1/p' | sort | paste -sd,)
+                if [ "$got" != "$want" ]; then
+                  echo "nix/target-features.nix: $target lists $want, rustc enables $got" >&2
+                  exit 1
+                fi
+              done <<'EOF'
+              ${lines}
+              EOF
+              touch "$out"
+            '';
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
           import ./nix/runner/checks.nix { inherit pkgs; }

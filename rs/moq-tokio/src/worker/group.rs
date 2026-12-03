@@ -89,10 +89,11 @@ impl Workers {
 	/// the process it replaces, one worker per member this process serves.
 	///
 	/// Like [`Self::bind`], with the group in place of [`Config::count`]: build
-	/// one with [`kuic_sock::shard::Config`], or take a predecessor's with
-	/// [`kuic_sock::shard::Bound::adopt`]. `server.listen.bind` is replaced with the
-	/// group's address. The group stays reachable through [`Self::sockets`], to
-	/// steer it or hand it on.
+	/// one with [`kuic_sock::shard::Config`] or, on Linux, take a predecessor's with
+	#[cfg_attr(target_os = "linux", doc = "[`kuic_sock::shard::Bound::adopt`].")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::shard::Bound::adopt`.")]
+	/// `server.listen.bind` is replaced with the group's address. The group stays
+	/// reachable through [`Self::sockets`], to steer it or hand it on.
 	///
 	/// Fails if a member was already taken with [`kuic_sock::shard::Bound::member`].
 	pub fn from_group(
@@ -168,7 +169,9 @@ impl Workers {
 	}
 
 	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
 	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
@@ -315,7 +318,9 @@ impl Group {
 	}
 
 	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
 	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
