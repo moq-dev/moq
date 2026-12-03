@@ -6,7 +6,7 @@
  * @module
  */
 import * as Moq from "@moq/net";
-import { Effect, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
 import * as Audio from "./audio/index.ts";
 import { Broadcast } from "./broadcast.ts";
@@ -251,6 +251,7 @@ export default class MoqPublish extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
+	#everMounted = new Signal(false);
 
 	constructor() {
 		super();
@@ -326,6 +327,19 @@ export default class MoqPublish extends HTMLElement {
 			audio: { enabled: this.#audioEnabled, source: this.#audioSource, settled: this.audio.settled },
 		});
 		this.signals.run(this.#runSource.bind(this));
+
+		this.#mirror("url", this.connection.url, (value) => value?.toString());
+		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("name", this.#name, (value) => value.toString());
+		this.#mirror("muted", this.controls.muted, (value) => (value ? "" : undefined));
+		this.#mirror("invisible", this.controls.invisible, (value) => (value ? "" : undefined));
+		this.#mirror("source", this.controls.source, (value) => (value instanceof File ? "file" : value));
+		this.#mirror("preview", this.controls.preview, (value) => value);
+		this.#mirror("backend", this.controls.backend, (value) => value);
+		this.#mirror("announce", this.controls.announce, (value) => value);
+		this.#mirror("stats", this.controls.stats, (value) => (value ? "" : undefined));
+		this.#mirror("echo-path", this.controls.echoPath, (value) => value);
+		this.#mirror("idle", this.controls.idle, (value) => value);
 	}
 
 	#mount(scope: Effect) {
@@ -447,27 +461,11 @@ export default class MoqPublish extends HTMLElement {
 			if (effect.get(this.controls.preview) !== "encoded") return;
 			console.warn('moq-publish: preview="encoded" requires a <canvas> element; showing the raw source.');
 		});
-
-		// Reflect state without replaying its setters through attributeChangedCallback.
-		scope.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		scope.run((effect) => this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")));
-		scope.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		scope.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.muted) ? "" : undefined));
-		scope.run((effect) => this.#reflect(effect, "invisible", effect.get(this.controls.invisible) ? "" : undefined));
-		scope.run((effect) => {
-			const source = effect.get(this.controls.source);
-			this.#reflect(effect, "source", source instanceof File ? "file" : source);
-		});
-		scope.run((effect) => this.#reflect(effect, "preview", effect.get(this.controls.preview)));
-		scope.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.backend)));
-		scope.run((effect) => this.#reflect(effect, "announce", effect.get(this.controls.announce)));
-		scope.run((effect) => this.#reflect(effect, "stats", effect.get(this.controls.stats) ? "" : undefined));
-		scope.run((effect) => this.#reflect(effect, "echo-path", effect.get(this.controls.echoPath)));
-		scope.run((effect) => this.#reflect(effect, "idle", effect.get(this.controls.idle)));
 	}
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		this.#everMounted.set(true);
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#root.set(this.getRootNode() as Document | ShadowRoot);
 		this.#update();
@@ -483,7 +481,7 @@ export default class MoqPublish extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (this.#reflecting || (this.isConnected && oldValue === newValue)) return;
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -520,6 +518,17 @@ export default class MoqPublish extends HTMLElement {
 
 	#update() {
 		this.#enabled.run(this.#root.peek() !== undefined && this.#invalid.peek().size === 0);
+	}
+
+	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+		const initial = signal.peek();
+		let changed = false;
+		this.signals.run((effect) => {
+			const current = effect.get(signal);
+			changed ||= current !== initial;
+			if (!effect.get(this.#everMounted) && !changed) return;
+			this.#reflect(effect, name, format(current));
+		});
 	}
 
 	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {

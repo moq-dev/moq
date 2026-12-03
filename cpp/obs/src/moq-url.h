@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <charconv>
 #include <string>
+#include <string_view>
 
 // Relay URLs can embed credentials (userinfo) or a query/path token, and OBS
 // logs are frequently shared for support. Reduce a URL to scheme://host[:port]
@@ -33,4 +35,44 @@ inline std::string MoQRedactUrl(const char *url)
 	if (!url || !*url)
 		return "(null)";
 	return MoQRedactUrl(std::string(url));
+}
+
+// The relay interprets query keys and values as form-encoded UTF-8.
+inline std::string MoQFormDecode(std::string_view input)
+{
+	std::string result;
+	for (size_t i = 0; i < input.size(); ++i) {
+		if (input[i] == '%' && input.size() - i >= 3) {
+			unsigned char byte;
+			const char *end = input.data() + i + 3;
+			auto hex = std::from_chars(end - 2, end, byte, 16);
+			if (hex.ec == std::errc{} && hex.ptr == end) {
+				result += static_cast<char>(byte);
+				i += 2;
+				continue;
+			}
+		}
+		result += input[i] == '+' ? ' ' : input[i];
+	}
+	return result;
+}
+
+inline std::string MoQQueryValue(std::string_view url, std::string_view key)
+{
+	url = url.substr(0, url.find('#'));
+	auto start = url.find('?');
+	if (start == url.npos)
+		return {};
+	auto query = url.substr(start + 1);
+	while (!query.empty()) {
+		auto end = query.find('&');
+		auto pair = query.substr(0, end);
+		auto eq = pair.find('=');
+		if (eq != pair.npos && eq + 1 < pair.size() && MoQFormDecode(pair.substr(0, eq)) == key)
+			return MoQFormDecode(pair.substr(eq + 1));
+		if (end == query.npos)
+			break;
+		query.remove_prefix(end + 1);
+	}
+	return {};
 }

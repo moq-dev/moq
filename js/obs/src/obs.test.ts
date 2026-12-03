@@ -485,6 +485,16 @@ test("polls stats only while live", async () => {
 	client.close();
 });
 
+test("an older plugin cannot create an authenticated source", async () => {
+	obs({ sourceToken: false });
+	const client = await connect();
+	await expect(
+		client.addSource({ url: "https://relay.example", broadcast: "guest", token: "token" }),
+	).rejects.toThrow("Update the MoQ Source plugin");
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
 test("adds a MoQ Source to the program scene", async () => {
 	obs();
 	const client = await connect();

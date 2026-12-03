@@ -1,7 +1,7 @@
 import * as z from "zod/mini";
 
 // A missing counter reads as zero, so a newer relay can add counters and an older one can omit them.
-const counter = z._default(z.number().check(z.int(), z.nonnegative()), 0);
+const counter = z._default(z.number().check(z.nonnegative(), z.refine(Number.isInteger)), 0);
 // A missing nested object reads as all zeros. Every field defaults, so `{}` is a valid input,
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);

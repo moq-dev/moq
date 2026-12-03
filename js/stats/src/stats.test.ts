@@ -18,6 +18,7 @@ import {
 
 test("rejects ambiguous epochs and invalid counters", () => {
 	for (const epoch of ["", "a/b"]) expect(() => bucketTrack("my-bucket", epoch)).toThrow();
+	expect(TrafficSchema.parse({ bytes: 2 ** 60 }).bytes).toBe(2 ** 60);
 	for (const bytes of [-1, 0.5, Infinity]) expect(TrafficSchema.safeParse({ bytes }).success).toBe(false);
 });
 

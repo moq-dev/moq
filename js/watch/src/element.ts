@@ -9,7 +9,7 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
-import { Derived, Effect, Signal } from "@moq/signals";
+import { Derived, Effect, type Getter, Signal } from "@moq/signals";
 import type * as Audio from "./audio/index.ts";
 import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
 import { formatDuration, parseDuration } from "./duration.ts";
@@ -290,6 +290,7 @@ export default class MoqWatch extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
+	#everMounted = new Signal(false);
 
 	constructor() {
 		super();
@@ -344,6 +345,24 @@ export default class MoqWatch extends HTMLElement {
 		this.text = this.#player.text;
 		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
+
+		this.#mirror("url", this.connection.url, (value) => value?.toString());
+		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("name", this.#name, (value) => value.toString());
+		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
+		this.#mirror("paused", this.controls.paused, (value) => (value ? "" : undefined));
+		this.#mirror("volume", this.controls.audio.volume, (value) => value.toString());
+		this.#mirror("visible", this.controls.video.visible, (value) => value);
+		this.#mirror("backend", this.controls.video.backend, (value) => value);
+		this.#mirror("video-priority", this.controls.video.priority, (value) => value.toString());
+		this.#mirror("audio-priority", this.controls.audio.priority, (value) => value.toString());
+		this.#mirror("follow", this.#follow, (value) => (value ? "" : "false"));
+		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
+		this.#mirror("captions", this.controls.text.target, (value) => value);
+		this.#mirror("echo", this.#echo, (value) => value);
+		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
+		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
+		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
 	}
 
 	#mount(scope: Effect) {
@@ -375,32 +394,6 @@ export default class MoqWatch extends HTMLElement {
 			canvas?.replaceWith(canvas.cloneNode());
 		});
 
-		// Reflect state without replaying its setters through attributeChangedCallback.
-		scope.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		scope.run((effect) => this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")));
-		scope.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		scope.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.audio.muted) ? "" : undefined));
-		scope.run((effect) => this.#reflect(effect, "paused", effect.get(this.controls.paused) ? "" : undefined));
-		scope.run((effect) => this.#reflect(effect, "volume", effect.get(this.controls.audio.volume).toString()));
-		scope.run((effect) => this.#reflect(effect, "visible", effect.get(this.controls.video.visible)));
-		scope.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.video.backend)));
-		scope.run((effect) =>
-			this.#reflect(effect, "video-priority", effect.get(this.controls.video.priority).toString()),
-		);
-		scope.run((effect) =>
-			this.#reflect(effect, "audio-priority", effect.get(this.controls.audio.priority).toString()),
-		);
-		scope.run((effect) => this.#reflect(effect, "follow", effect.get(this.#follow) ? "" : "false"));
-		scope.run((effect) => this.#reflect(effect, "catalog-format", effect.get(this.#catalogFormat)));
-		scope.run((effect) => this.#reflect(effect, "captions", effect.get(this.controls.text.target)));
-		scope.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
-		scope.run((effect) => {
-			const delay = effect.get(this.controls.delay);
-			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
-		});
-		scope.run((effect) => this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))));
-		scope.run((effect) => this.#reflect(effect, "stretch", formatDuration(effect.get(this.controls.stretch))));
-
 		// Track the element's rendered size and feed it into the rendition picker,
 		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
 		const updateDimensions = (width: number, height: number) => {
@@ -431,6 +424,7 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		this.#everMounted.set(true);
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
@@ -461,7 +455,7 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (this.#reflecting || (this.isConnected && oldValue === newValue)) return;
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -509,6 +503,17 @@ export default class MoqWatch extends HTMLElement {
 
 	#update() {
 		this.#enabled.run(this.#connected && this.#invalid.peek().size === 0);
+	}
+
+	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+		const initial = signal.peek();
+		let changed = false;
+		this.signals.run((effect) => {
+			const current = effect.get(signal);
+			changed ||= current !== initial;
+			if (!effect.get(this.#everMounted) && !changed) return;
+			this.#reflect(effect, name, format(current));
+		});
 	}
 
 	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {

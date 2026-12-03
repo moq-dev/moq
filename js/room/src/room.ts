@@ -72,10 +72,10 @@ export class Room {
 			effect.subscribe(this.identity, (next) => {
 				const previous = local;
 				local = next;
-				if (previous) this.#reconcile(previous);
-				if (next) this.#reconcile(next);
+				if (previous) this.#reconcile(previous, next);
+				if (next) this.#reconcile(next, next);
 			});
-			effect.spawn(this.#run.bind(this, announced, prefix, effect));
+			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
 			effect.cleanup(() => {
 				for (const remote of this.#remotes.peek().values()) remote.close();
 				this.#remotes.set(new Map());
@@ -89,7 +89,12 @@ export class Room {
 		return this.#remotes;
 	}
 
-	async #run(announced: Moq.Announce.Consumer, prefix: Moq.Path.Valid, effect: Effect): Promise<void> {
+	async #run(
+		announced: Moq.Announce.Consumer,
+		prefix: Moq.Path.Valid,
+		local: () => Moq.Path.Valid | undefined,
+		effect: Effect,
+	): Promise<void> {
 		for (;;) {
 			const update = await effect.race(announced.next());
 			if (!update) break;
@@ -111,14 +116,14 @@ export class Room {
 			}
 			slots[parsed.kind].set(update.kind === "present" ? update.prefix : undefined);
 			if (!slots.camera.peek() && !slots.screen.peek()) this.#slots.delete(parsed.identity);
-			this.#reconcile(parsed.identity);
+			this.#reconcile(parsed.identity, local());
 		}
 	}
 
-	#reconcile(identity: Moq.Path.Valid) {
+	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
 		const slots = this.#slots.get(identity);
 		const remote = this.#remotes.peek().get(identity);
-		if (slots && identity !== this.identity.peek()) {
+		if (slots && identity !== local) {
 			if (remote) return;
 			const created = new Remote({ identity, connection: this.connection, ...slots });
 			this.#remotes.mutate((remotes) => remotes.set(identity, created));

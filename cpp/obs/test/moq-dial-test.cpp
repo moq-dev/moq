@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "moq-dial.h"
+#include "moq-url.h"
 
 #include <cassert>
 #include <cstdio>
@@ -10,5 +11,7 @@ int main()
 		assert(MoQDial::IsCleartext(scheme));
 	for (const char *scheme : {"https", "wss", "moqt", "moql", "HTTPS"})
 		assert(!MoQDial::IsCleartext(scheme));
+	assert(MoQQueryValue("https://relay/?jwt=&%6a%77t=expired", "jwt") == "expired");
+	assert(MoQQueryValue("https://relay/?other=jwt%3Dfoo#?jwt=fragment", "jwt").empty());
 	std::puts("publish tokens reject cleartext network schemes: ok");
 }

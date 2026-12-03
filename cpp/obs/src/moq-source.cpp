@@ -361,6 +361,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 static void moq_source_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "url", "http://localhost:4443");
+	obs_data_set_default_string(settings, "bearer_token", "");
 	obs_data_set_default_string(settings, "broadcast", "obs/test");
 	obs_data_set_default_bool(settings, "quic_keylog", false);
 }
@@ -416,6 +417,12 @@ static void moq_source_reconnect(struct moq_source *ctx)
 			    std::string::npos ||
 		    MoQDial::IsCleartext(scheme)) {
 			LOG_ERROR("Bearer token requires a secure relay URL");
+			return;
+		}
+		// Unix dials carry the request target in the URL's path query parameter.
+		const bool unix_socket = strncasecmp(scheme.c_str(), "unix", 5) == 0;
+		if (!MoQQueryValue(unix_socket ? MoQQueryValue(ctx->url, "path") : ctx->url, "jwt").empty()) {
+			LOG_ERROR("Remove the URL's jwt parameter before setting a bearer token");
 			return;
 		}
 	}

@@ -4,7 +4,7 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";
 import * as MediaClock from "../media-clock.ts";
-import { pace } from "./pace.ts";
+import { decodedStream, pace } from "./pace.ts";
 import { Timeline } from "./timeline.ts";
 import type { Media } from "./types.ts";
 
@@ -73,11 +73,15 @@ export class File {
 			const [file] = values;
 
 			const signal = effect.abort;
-			this.#decode(file, effect).catch((err) => {
+			const onError = (err: unknown) => {
 				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
 				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-			});
+			};
+			const decode = file.type.startsWith("image/")
+				? this.#decodeImage(file, effect, onError)
+				: this.#decodeMedia(file, effect, onError);
+			decode.catch(onError);
 		});
 	}
 
@@ -96,17 +100,7 @@ export class File {
 		input.click();
 	}
 
-	async #decode(file: globalThis.File, effect: Effect) {
-		// Only images are routed by MIME type. Everything else goes to the demuxer, which sniffs the
-		// container itself and so still works for the files browsers report with an empty type.
-		if (file.type.startsWith("image/")) {
-			await this.#decodeImage(file, effect);
-		} else {
-			await this.#decodeMedia(file, effect);
-		}
-	}
-
-	async #decodeImage(file: globalThis.File, effect: Effect) {
+	async #decodeImage(file: globalThis.File, effect: Effect, onError: (error: unknown) => void) {
 		const signal = effect.abort;
 
 		const bitmap = await createImageBitmap(file);
@@ -115,7 +109,7 @@ export class File {
 
 		// One frame, then nothing until teardown ends the stream.
 		let sent = false;
-		const frames = new ReadableStream<VideoFrame>(
+		const frames = decodedStream<VideoFrame>(
 			{
 				async pull(controller) {
 					if (sent && !signal.aborted) {
@@ -131,13 +125,13 @@ export class File {
 					controller.enqueue(new VideoFrame(bitmap, { timestamp }));
 				},
 			},
-			{ highWaterMark: 0 },
+			onError,
 		);
 
 		effect.set(this.#out.source, { video: { frames, frameRate: IMAGE_FRAME_RATE } }, undefined);
 	}
 
-	async #decodeMedia(file: globalThis.File, effect: Effect) {
+	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown) => void) {
 		const signal = effect.abort;
 		// Keep the picker and image path available without downloading the media demuxers.
 		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await import("mediabunny");
@@ -188,7 +182,7 @@ export class File {
 			video:
 				video && toFrame
 					? {
-							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal),
+							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal, onError),
 							frameRate,
 						}
 					: undefined,
@@ -200,6 +194,7 @@ export class File {
 								timeline,
 								(sample) => sample.toAudioData(),
 								signal,
+								onError,
 							),
 							// A file is whatever the user picked, so it carries no kind and the encoder
 							// leaves the Opus tuning to the browser.

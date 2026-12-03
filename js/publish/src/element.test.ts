@@ -49,7 +49,7 @@ test("importing the publish entrypoint registers the element", () => {
 	expect(registry.get("moq-publish")).toBe(MoqPublish);
 });
 
-test("reflection and child observation belong to the connected lifetime", async () => {
+test("defaults and child observation wait for the first mount", async () => {
 	const observe = spyOn(MutationObserver.prototype, "observe");
 	const disconnect = spyOn(MutationObserver.prototype, "disconnect");
 	const el = new MoqPublish();
@@ -64,6 +64,8 @@ test("reflection and child observation belong to the connected lifetime", async 
 		el.disconnectedCallback();
 		expect(disconnect).toHaveBeenCalledTimes(1);
 		el.invisible = true;
+		await settle();
+		expect(reflect).toHaveBeenCalledWith("invisible", "");
 		el.connectedCallback();
 		await settle();
 		expect(observe).toHaveBeenCalledTimes(2);

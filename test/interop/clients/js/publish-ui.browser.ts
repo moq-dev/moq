@@ -964,6 +964,17 @@ test("watch property and UI state reflects without resetting a selected publish 
 			try {
 				await new Promise<void>((resolve) => queueMicrotask(resolve));
 				const defaults = watch.getAttributeNames();
+				await new Promise<void>((resolve) => {
+					const observer = new MutationObserver(() => {
+						observer.disconnect();
+						resolve();
+					});
+					observer.observe(watch, { attributes: true, attributeFilter: ["name"] });
+					watch.name = "detached";
+				});
+				const clone = watch.cloneNode() as typeof watch;
+				const clonedName = clone.name;
+				clone.signals.close();
 				const duration = watch.stretch.mul(1e23);
 				watch.delay = duration;
 				watch.lookahead = duration;
@@ -974,6 +985,7 @@ test("watch property and UI state reflects without resetting a selected publish 
 					removed: !support.hasAttribute("details"),
 					show: support.getAttribute("show"),
 					defaults,
+					clonedName,
 					preserved: [watch.delay, watch.lookahead, watch.stretch].every((value) => value === duration),
 				};
 			} finally {
@@ -986,6 +998,7 @@ test("watch property and UI state reflects without resetting a selected publish 
 			removed: true,
 			show: "never",
 			defaults: [],
+			clonedName: "detached",
 			preserved: true,
 		});
 		await page.evaluate(async () => {
