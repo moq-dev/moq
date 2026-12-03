@@ -25,10 +25,11 @@ Decided 2026-11-06 (maintainer, /quest-unblock): how `js/net` treats Safari's st
 
 Reason: one rule decided at setup fixes the RTT, the polling, and the counters. [moq-dev/moq#8016](https://github.com/moq-dev/moq/pull/8016) implements it (`inspect` and `statsOf` in `js/net/src/connection/stats.ts`).
 
-Verified 2026-12-02: Firefox 161.0.1 reports an estimate over WebTransport and passes its changes through to the reservation and encoder. On a `moq-shaper` uplink that stepped from 4 Mb/s to 650 kb/s, the video target fell from 1.53 Mb/s to roughly 0.7 Mb/s on the same connection. Chrome for Testing 158.0.8127.107 (the stable Chrome build) left the estimate unavailable and held the video target at 1.53 Mb/s through the same step.
+Measured 2026-12-02: Firefox 161.0.1 reports a WebTransport estimate. On a `moq-shaper` uplink that stepped from 4 Mb/s to 650 kb/s, the video reservation and target fell from 1.53 Mb/s to roughly 0.7 Mb/s. With 640×360 VP8 at 30 fps, each bitrate reconfiguration after the drop generated a keyframe, about ten a second, up from one a second. Encoded output rose from about 0.8 Mb/s to 2.5 Mb/s and the subscriber stopped receiving frames. Chrome for Testing 158.0.8127.107, the stable Chrome build, exposed no `getStats()` and held its video target at 1.53 Mb/s through the same step.
 
-What remains once the wait clears:
+What remains:
 
+- Verify that Firefox's encoder reduces its output and delivery continues through the capacity drop after settling how to apply bitrate changes.
 - In stable Chrome with default settings, verify through a shaped uplink that the browser reports an estimate, `Reservation.rate` follows it, and the encoder lowers its bitrate when capacity drops. Reuse the [probe epic](/quest/m3/probe/README.md)'s shaped-uplink harness if it has landed.
 - The WebSocket fallback has no estimate whatever the browsers ship, so its publishers still hold their rate, as decided below.
 
@@ -44,6 +45,9 @@ Public API: none expected. Wire: none.
 
 ## Waiting
 
+- Maintainer: How should a positive reservation change reach the constant-bitrate video encoder when WebCodecs reconfiguration forces extra keyframes?
+  - Apply at the next scheduled keyframe (Recommended) - coalesces updates into the existing GOP cadence and can delay a retune by one GOP.
+  - Gate reconfiguration by rate change and elapsed time - allows a large drop to take effect before the next scheduled keyframe, with thresholds to calibrate and extra keyframes when they are crossed.
 - Chrome: ships `WebTransport.getStats()` with `estimatedSendRate` enabled for all users in 159, per the 2026-11-05 Intent to Ship. Check that stable Chrome's `getStats()` reports a non-null `estimatedSendRate` on a connection that has been sending media for a few seconds.
 
 ## Related
