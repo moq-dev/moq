@@ -41,8 +41,10 @@ const BROADCASTS = [
 ];
 // B's path is this much slower: each of its frames is written this long after A's.
 const LAG = Duration.millis(300);
-// The group settles once each member's arrivals span a 2 s window; sample well after that.
-const SETTLE = Duration.millis(5000);
+// A wall that starts together is placed from its members' first frames; sample once the slower
+// one's arrivals have settled over a 2 s window too, so a later promotion can't move the result. Alone,
+// each tile paces on its own arrivals at once, so the control samples a moment after both show.
+const SETTLE = { grouped: Duration.millis(2500), alone: Duration.millis(500) };
 const SAMPLES = 20;
 const INTERVAL = Duration.millis(100);
 
@@ -126,7 +128,7 @@ window.runWall = async (packets, grouped) => {
 			},
 		);
 
-		await sleep(LAG.add(SETTLE));
+		await sleep(LAG.add(grouped ? SETTLE.grouped : SETTLE.alone));
 		// Both tiles' shown pictures are read in the same turn, so a sample compares one instant.
 		const skews: number[] = [];
 		for (let i = 0; i < SAMPLES; i++) {
