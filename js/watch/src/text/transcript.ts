@@ -94,7 +94,7 @@ export class Timeline {
 		// The last word to have started, and the first still playing.
 		const last = upper(this.#start, t) - 1;
 		const first = Math.min(upper(this.#end, t), last + 1);
-		const focus = first <= last ? first : last;
+		const focus = Math.min(first, last);
 		const focusStart = focus < 0 ? 0 : this.#from[focus];
 		const focusEnd = last < 0 ? 0 : this.#to[last];
 		if (focusStart < this.#page.start || focusEnd > this.#page.end) this.#page = this.#turn(focus);

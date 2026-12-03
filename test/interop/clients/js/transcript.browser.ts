@@ -77,7 +77,11 @@ test("watch highlights every word of a huge revision with a constant number of D
 			const overlay = new TranscriptOverlay(root, 1024);
 			const encode = (revision: Transcript) => new TextEncoder().encode(JSON.stringify(revision));
 			const count = 50_000;
-			const words = Array.from({ length: count }, (_, i) => ({ text: `w${i}`, start: i * 0.1, end: i * 0.1 + 0.05 }));
+			const words = Array.from({ length: count }, (_, i) => ({
+				text: `w${i}`,
+				start: i * 0.1,
+				end: i * 0.1 + 0.05,
+			}));
 			const text = words.map((w) => w.text).join(" ");
 			overlay.ingest(1n, encode({ id: 0, final: true, start: 0, end: count * 0.1, text, words }), 0, 0);
 
@@ -90,7 +94,11 @@ test("watch highlights every word of a huge revision with a constant number of D
 			const samples = [];
 			for (const i of [0, 1234, 25_000, count - 1]) {
 				overlay.render(i * 0.1 + 0.01);
-				samples.push([root.querySelector("span")?.textContent, root.querySelector("span")?.style.color, nodes()]);
+				samples.push([
+					root.querySelector("span")?.textContent,
+					root.querySelector("span")?.style.color,
+					nodes(),
+				]);
 			}
 
 			// Retained revisions stay within a byte budget, keeping the newest.

@@ -112,6 +112,12 @@ describe("Timeline", () => {
 			const view = timeline.view(t);
 			return timeline.text.slice(view.markStart, view.markEnd);
 		};
-		expect([marked(0.5), marked(1.5), marked(2.5), marked(3.5), marked(4.5)]).toEqual(["I", "have", "", "dogs", ""]);
+		expect([marked(0.5), marked(1.5), marked(2.5), marked(3.5), marked(4.5)]).toEqual([
+			"I",
+			"have",
+			"",
+			"dogs",
+			"",
+		]);
 	});
 });
