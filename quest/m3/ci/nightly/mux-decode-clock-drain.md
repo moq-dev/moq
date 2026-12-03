@@ -17,11 +17,13 @@ The bench compiles only `src/container/decode.rs` (through `#[path]`) plus
 `kio::clock::Instant` and `bytes`, and none of these changed between the two
 commits. One cell out of 18 moving on unchanged source matches the
 layout and runner drift described in [Paired comparison](/bench/README.md#paired-comparison).
-First compare `decode_clock`'s instruction counts against `8d36b4c11a`
-(`nix develop --command just rs instructions compare 8d36b4c11a`; the target is
-counted). If they are flat and a paired rerun on the current `main` passes,
-record it as drift in the [nightly epic](/quest/m3/ci/nightly/README.md) and
-delete this quest. Otherwise, find which dependency change moved the generated
-code.
+First rerun the original pair: `BENCH_BASE=8d36b4c11a` with
+`just gh criterion -p moq-mux --bench decode_clock -- decode_clock_drain/flat`
+on a checkout of `a23ea8cc17`. Also compare `decode_clock`'s instruction counts
+across the same pair (`nix develop --command just rs instructions compare
+8d36b4c11a` from `a23ea8cc17`; the target is counted). If that paired rerun
+passes and the counts are flat, record the result as drift in the
+[nightly epic](/quest/m3/ci/nightly/README.md) and delete this quest. Otherwise,
+find which dependency or build change moved the generated code.
 
 Public API: none expected. Wire: none.
