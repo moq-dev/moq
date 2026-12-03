@@ -68,4 +68,4 @@ Public API: none. Wire: none.
 - [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - what gates releases instead, and the members the `batch` tier runs
 - [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - a `batch` suite
 - [Nightly batches count each range](/quest/m3/landing-counts/batch-count.md) - the Instructions suite
-- [Scheduled CI passes on main](/quest/m0/nightly/README.md) - the signal these batches produce
+- [Scheduled CI passes on main](/quest/m3/ci/nightly/README.md) - the signal these batches produce

@@ -6,7 +6,8 @@ Every scheduled run of a suite [moq's release checks](/quest/m3/ci/release-check
 also run passes on `main`, so a red run, and the alert it raises, means a new
 break instead of noise: Nightly's member jobs and the members
 [its batches](/quest/m3/ci/nightly-batch.md) call (TS, Instructions, Video).
-Signal-only suites gate no release and live in m3: Interop's failures belong to
+This quest gates no release (it left m0 on 2026-12-03). Signal-only suites are
+owned elsewhere: Interop's failures belong to
 [interop green](/quest/m3/interop-green/README.md), and Smoke, Cache, the
 weekly tier (benches, TLA+, miri), and the GStreamer image and Smoke toolchain
 updaters to the ci epic. Since 2026-12-01 no release reads a scheduled
@@ -28,6 +29,17 @@ Decided 2026-10-27 (maintainer), from the coverage audit's triage of run
 [40506938673](https://github.com/moq-dev/moq/actions/runs/40506938673): more
 children for the causes nothing owned.
 
+Decided 2026-12-03 (maintainer, [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386#issuecomment-7382273392)):
+✅ moved from m0 to m3's ci epic, next to [release checks](/quest/m3/ci/release-checks.md),
+so m0 empties and 0.22.0 can be cut with the three unreproduced flakes
+([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467),
+[moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468),
+[moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)) still open
+(rejected: keeping it in m0, holding the cut until every member passes). ✅ The
+Linux moq.sh installer wait moved to [release checks](/quest/m3/ci/release-checks.md),
+whose [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) restores the
+installer dry run (rejected: keeping it here).
+
 This README's own work, after the children:
 
 - Confirm the latest executed result of each release-check member on `main`
@@ -44,6 +56,13 @@ This README's own work, after the children:
   The receive-windows benchmark's overcommitted cells, skipped since
   [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838), moved to
   [m1](/quest/m3/receive-windows-evicted.md) on 2026-11-04 (maintainer).
+- Recheck the first scheduled results on `main` after
+  [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merged:
+  `platform / macOS`, `TS long recovery`, `features / Features (rs features test)`
+  ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)), Gate's
+  `test js` ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)) and
+  `check py`, and `TS congested path`
+  ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
 
 Decided 2026-11-05 (maintainer, /quest-plan): catch the next moq-net bench
 break in Nightly's measured coverage only. Do not add a test-mode bench run
@@ -581,3 +600,31 @@ Owned elsewhere:
 - Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
+
+Triaged 2026-12-03 (agent, /quest-iterate of [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386)), from
+Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793) (`a23ea8cc17`), TS
+[47078665036](https://github.com/moq-dev/moq/actions/runs/47078665036) (`6f42b0c209`), and Interop, Video, and
+Instructions on 12-03. Passed since 12-02: `Verus proofs` (after [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268)),
+`Tests (rs v4l2)`, Features' `crates`, `isolated`, `lint`, and `media` shards, Video, Instructions, and Released wire
+compatibility (in Interop).
+
+Fixed in that PR:
+- `platform / macOS` (`Rust tests`) and `TS long recovery`: moq-mux's report tests, from
+  [moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436), await `moq_json::snapshot::Consumer::next`, which
+  needs `moq-json/async`. Only a workspace build unified that feature in, so `-p moq-mux` alone failed to compile.
+  moq-mux's dev-dependencies now enable it.
+- `Nightly (Audit)`, signal only: `pin-project-lite` 0.2.17 was yanked (0.2.18 too). The root lockfile takes 0.2.19.
+
+Still red, each filed:
+- `features / Features (rs features test)`: `moq-video`'s `a_failed_drain_costs_only_its_rendition` hung 120 s
+  ([moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467)).
+- `Gate`, `test js`: `@moq/watch`'s player-path retention test timed out at 5 s, and its armed host timer failed the
+  next three tests ([moq-dev/moq#10468](https://github.com/moq-dev/moq/issues/10468)).
+- `TS congested path`: audio joined 3.008 to 3.024 s after its source, past the 3.0 s limit, repeating 11-27
+  ([moq-dev/moq#10469](https://github.com/moq-dev/moq/issues/10469)).
+
+Not filed, re-check if it repeats: `Gate`'s `check py` failed once on `uniffi-bindgen`'s build finding
+`target/ffi-testing` rmeta files not writeable.
+
+Signal only, not release checks: `Nightly (Rust bench targets)`, `Nightly (Rust supplemental benchmarks)`,
+`Tests (test drill-sensitivity)`, and `Shipping sizes`.
