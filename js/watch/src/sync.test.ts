@@ -1866,6 +1866,41 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("lets a tile muted while its returning picture's link stalls follow, its backlog moving no one", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		const audio = b.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		steady(audio, 4100, 5000, 2100);
+		await flush();
+		// Hidden, B's audio plays on, settled, following A.
+		b.shows.set(false);
+		b.video.reset();
+		steady(a.video, 4000, 7140, 900);
+		steady(audio, 4100, 7140, 900);
+		await flush();
+		// Shown again on a GOP 800ms old; its link stalls 2.5s, then two frames land a tick apart: a
+		// span past the window, but too few instants to show the video settled.
+		b.shows.set(true);
+		b.video.received(Duration.millis(3200), at(8100));
+		steady(audio, 4100, 8100, 2500);
+		steady(a.video, 4000, 8100, 2500);
+		b.video.received(Duration.millis(3240), at(10600));
+		b.video.received(Duration.millis(3280), at(10601));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		// Muted now: its reference passes to the video's backlog, which moves no one.
+		audio.reset();
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("keeps a settled tile placed when its audio, holding its reference, stops", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);

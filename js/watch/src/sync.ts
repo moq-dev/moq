@@ -199,11 +199,21 @@ export type Part = {
 	window?: Window;
 	// The anchor when it last dropped far enough to restart the wait for its timeline to settle.
 	mark?: number;
-	// The arrivals of its first frame on this timeline and of its latest, in milliseconds: a track whose
-	// arrivals span less than a whole window can't have shown they settled.
-	first?: number;
-	last?: number;
+	// The clock's settle evidence for this track's own arrivals alone, by the same rule: what a handoff
+	// of the reference to it reads.
+	evidence?: Evidence;
 };
+
+/**
+ * Settle evidence: the arrival its wait began at (the timeline's first, or the anchor's last drop of
+ * more than half the need), the last instant counted, how many were counted, and the latest arrival.
+ * @internal
+ */
+type Evidence = { since: number; counted: number; instants: number; latest: number };
+
+// Whether `evidence` shows its arrivals settled: `SETTLE` instants `SPREAD` apart over a whole window.
+const steady = (evidence: Evidence | undefined): boolean =>
+	evidence !== undefined && evidence.latest - evidence.since >= FOLLOW && evidence.instants >= SETTLE;
 
 /** A window of one track's arrivals: when it opened and the earliest reference among them. @internal */
 type Window = { start: number; least: number };
@@ -342,11 +352,18 @@ export class Clock {
 			this.#last = at;
 			this.#instants++;
 		}
+		const evidence = before === undefined ? undefined : part.evidence;
+		if (evidence) {
+			if (at - evidence.counted >= SPREAD) {
+				evidence.counted = at;
+				evidence.instants++;
+			}
+			evidence.latest = at;
+		}
 		if (before === undefined || part.mark === undefined) part.mark = part.anchor;
-		if (before === undefined || part.first === undefined) part.first = at;
-		part.last = at;
 		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
+			part.evidence = { since: at, counted: at, instants: 1, latest: at };
 			this.#drop = at;
 			this.#last = at;
 			this.#instants = 1;
@@ -440,13 +457,13 @@ export class Clock {
 		const current = this.out.reference.peek();
 		const reference = earliest.anchor;
 		this.out.reference.set(reference);
-		// A later anchor is the survivor's own. While its arrivals span less than a whole window it may
-		// still be a backlog, as when a tile's audio restarts just after its picture returns: they settle
-		// again before it places anything. One that has played longer, as a tile's video when its audio
-		// is muted, already showed where it settles.
-		const { first, last } = earliest;
-		if (current !== undefined && reference > current && first !== undefined && last !== undefined) {
-			if (last - first < FOLLOW) this.restart(last);
+		// A later anchor is the survivor's own. Until its own arrivals settle, by the clock's rule, it may
+		// still be a backlog, as when a tile's audio restarts just after its picture returns, or a link
+		// stalls through it: they settle again before it places anything. One whose arrivals settled,
+		// as a tile's video when its audio is muted, already showed where it plays.
+		const evidence = earliest.evidence;
+		if (current !== undefined && reference > current && evidence && !steady(evidence)) {
+			this.restart(evidence.latest);
 		}
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
