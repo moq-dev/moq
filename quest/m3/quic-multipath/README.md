@@ -222,10 +222,13 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
   also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
-  kuic rows on real TLS (the rest run `fuzz::Plaintext`). swole pins
-  `getrandom`, so both are exact run to run, but a change that draws
-  randomness differently before a handshake moves `endpoint_tls/handshake`
-  by up to 0.2% and `one_rtt` by up to 0.03%.
+  kuic rows on real TLS (the rest run `fuzz::Plaintext`). Both are exact
+  run to run, since swole pins `getrandom` and the harness seeds every
+  endpoint, but a change that draws randomness differently still moves
+  them through key material, heap history, and where ACKs fall: by up to
+  0.2% on `handshake` for TLS randomness, and across 16 endpoint seeds by
+  up to 0.23% on `handshake` and 0.9% on `one_rtt`. Attribute such a move
+  before counting it as cost.
 
 Decided 2026-12-01 (maintainer, on
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
