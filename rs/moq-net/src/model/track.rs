@@ -702,15 +702,12 @@ enum Anchors {
 	#[default]
 	Local,
 	/// A received copy holding only part of the track, whose declared end waits for groups
-	/// still in flight below it (see [`End::tail`]), over a wire that reports no range's start
-	/// (moq-transport): its readers' starts resolve against what it holds.
+	/// still in flight below it (see [`End::tail`]), over a wire that reports no range's start:
+	/// its readers' starts resolve against what it holds.
 	Refused,
 	/// A received copy whose wire reports where each range starts, and carries times as group
 	/// starts, so they resolve here as at the publisher.
 	Wire,
-	/// A received copy over moq-lite before 07, which names groups only by key: its readers'
-	/// time starts fail with [`Error::Unsupported`], unless already placed at a group.
-	Keyed,
 }
 
 impl Anchors {
@@ -1360,14 +1357,6 @@ fn reached(key: u64, time: u64, end: Option<u64>) -> u64 {
 /// Heap the track keeps per entry of its drop set's expiry index, `drops_born`, doubled as
 /// [`RUN_OVERHEAD`] is.
 pub(super) const BORN_OVERHEAD: u64 = 2 * size_of::<(ops::Range<u64>, u64)>() as u64;
-
-impl TrackState {
-	/// Why a reader's `window` can't be served from this track at all: a time start on a copy
-	/// whose wire names groups only by key, which can't say which group contains it.
-	fn refuses(&self, window: &Window) -> Option<Error> {
-		(self.anchors == Anchors::Keyed && window.starts_at_a_time()).then_some(Error::Unsupported)
-	}
-}
 
 /// The groups this hop holds, for resolving range starts: ordered lookups in the cache, so no
 /// query walks more than the groups it answers.
@@ -6835,16 +6824,6 @@ impl Producer {
 		}
 	}
 
-	/// Have this received copy's readers fail a time start not already placed at a group with
-	/// [`Error::Unsupported`], for a wire that names groups only by key.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn keyed(&self) {
-		if let Ok(mut state) = self.modify() {
-			state.anchors = Anchors::Keyed;
-			state.placing += 1;
-		}
-	}
-
 	/// Let this received copy's readers resolve time starts and live joins as its publisher
 	/// does, for a wire that reports where each range starts and media time and asks for
 	/// every group the budget allows.
@@ -12058,8 +12037,7 @@ struct Filter {
 	resolved: u64,
 	/// Bumped whenever the window moves, so the drop scan knows to look again.
 	revision: u64,
-	/// Why the ranges can't be served here: a time anchor on an untimed track, or on a copy
-	/// whose wire names groups only by key.
+	/// Why the ranges can't be served here: a time anchor on an untimed track.
 	refused: Option<Error>,
 	/// The window was left as it was by a refused change, so the next one resolves every range.
 	stale: bool,
@@ -12103,14 +12081,13 @@ impl Cursor {
 				state.latest_live(),
 				&*state,
 			);
-			let refused = state.refuses(&window);
 			let filter = Filter {
 				window,
 				fetch: preferences.fetches(),
 				resolved: ranges_revision,
 				revision: 0,
-				stale: refused.is_some(),
-				refused,
+				stale: false,
+				refused: None,
 				admitted: Admitted::default(),
 				admitted_at: None,
 				owed: RangeInclusiveSet::new(),
@@ -12410,10 +12387,8 @@ impl Cursor {
 						self.filter.lookups.clear();
 					}
 				}
-				// A refused lookup's ranges resolved afresh, so the reads go on, unless this copy
-				// cannot serve them at all.
-				self.filter.refused = state.refuses(&self.filter.window);
-				self.filter.stale = self.filter.refused.is_some();
+				// A refused lookup's ranges resolved afresh, so the reads go on.
+				(self.filter.refused, self.filter.stale) = (None, false);
 				true
 			}
 			None if self.filter.window.is_settled() => false,

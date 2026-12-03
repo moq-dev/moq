@@ -967,14 +967,6 @@ impl Window {
 			|| (self.waiting.iter().chain(&self.looking)).any(|(time, k)| before(*time) && reaches(k))
 	}
 
-	/// Whether a range starts at a time rather than a group already placed (see
-	/// [`Joining::At`]).
-	pub fn starts_at_a_time(&self) -> bool {
-		(self.ranges.iter()).any(|(key, range)| {
-			matches!(range.start, Start::Time(_)) && !matches!(self.joining.get(key), Some(Joining::At(_)))
-		})
-	}
-
 	/// Each time start that names no group yet, with its range's end: waiting on a first
 	/// group, reaching back past every group held, waiting on one, or looking one up. Costs
 	/// those, nothing once every time start names a group.
