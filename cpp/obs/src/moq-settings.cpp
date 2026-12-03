@@ -317,8 +317,9 @@ void Defaults(obs_data_t *settings)
 
 void Migrate(obs_data_t *settings)
 {
+	// A controller can still update the legacy timeout until a mode is explicitly selected.
 	if (!obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
-		obs_data_set_string(settings, QUIC_IDLE_TIMEOUT_MODE, IdleTimeoutMode(settings));
+		obs_data_set_default_string(settings, QUIC_IDLE_TIMEOUT_MODE, IdleTimeoutMode(settings));
 }
 
 void AddProperties(obs_properties_t *props)

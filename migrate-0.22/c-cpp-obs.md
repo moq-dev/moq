@@ -189,6 +189,10 @@ A catalog subscription whose track is lost now ends with `MOQ_ERROR_MOQ` (or `MO
 
 `moq_client_config.quic_keep_alive_us` / `has_quic_keep_alive` are `quic_ping_interval_us` / `has_quic_ping_interval`; `moq_server_config` gains the same pair. Zero or absent now derives the interval from the idle timeout both ends negotiate, so `moq_client_defaults()` leaves it absent instead of reporting 3 s, and a connection with idle expiry off still pings.
 
+#### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+`moq_client_defaults()` now clears `has_quic_idle_timeout` and returns `quic_idle_timeout_us = 0`. Display the defaults from `moq_idle_timeout_defaults()` and set `has_quic_idle_timeout` only for a user override. C++ callers using `moq::client_defaults()` get an empty `quic.idle_timeout` and can display `moq::idle_timeout_defaults()`.
+
 #### Congestion control is chosen by algorithm name ([#8944](https://github.com/moq-dev/moq/pull/8944))
 
 `quic_congestion_control` takes `bbr`, `cubic`, or `unlimited` instead of `delay` and `loss`, which now fail the dial. Use `bbr` for `delay` and `cubic` for `loss`. NULL is BBR v3.

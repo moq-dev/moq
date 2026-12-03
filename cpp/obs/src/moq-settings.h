@@ -74,8 +74,7 @@ const std::vector<Field> &Fields();
 // Register the defaults from Fields(). Call from the service's get_defaults.
 void Defaults(obs_data_t *settings);
 
-// Store the choices that settings saved by an older release imply, so a form that loads and
-// saves them keeps their meaning. Call after loading saved settings over the defaults.
+// Set display defaults inferred from legacy settings before a form reads them.
 void Migrate(obs_data_t *settings);
 
 // Add the checkable "Advanced" group to a properties list.

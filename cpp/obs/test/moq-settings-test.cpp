@@ -69,11 +69,6 @@ bool obs_data_has_user_value(obs_data_t *data, const char *name)
 	return data->strings.count(name) || data->ints.count(name) || data->bools.count(name);
 }
 
-void obs_data_set_string(obs_data_t *data, const char *name, const char *val)
-{
-	data->strings[name] = val;
-}
-
 void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
 {
 	data->default_strings[name] = val;
@@ -255,7 +250,7 @@ int main()
 
 	// Releases before the mode stored only the timeout, showing and so saving 10000 for the
 	// library default: that still keeps each transport's own, while any other stored value,
-	// 0 (never) included, stays custom. Migrate pins what they meant before a form saves them.
+	// 0 (never) included, stays custom. Migrate sets the choice the form displays.
 	for (const auto &[stored, custom] :
 	     std::initializer_list<std::pair<long long, bool>>{{10000, false}, {5000, true}, {0, true}}) {
 		obs_data settings;
@@ -270,12 +265,28 @@ int main()
 			CHECK(config.quic.idle_timeout == std::chrono::milliseconds(stored));
 
 		MoQSettings::Migrate(&settings);
-		CHECK(settings.strings["quic_idle_timeout"] == (custom ? "custom" : ""));
+		CHECK(!obs_data_has_user_value(&settings, "quic_idle_timeout"));
+		CHECK(settings.default_strings["quic_idle_timeout"] == (custom ? "custom" : ""));
 		moq::ClientConfig migrated;
 		CHECK(MoQSettings::Configure(&settings, migrated).empty());
 		CHECK(migrated.quic.idle_timeout == config.quic.idle_timeout);
 		CHECK(migrated.quic.idle_timeout_unlimited == config.quic.idle_timeout_unlimited);
 		CHECK(moq::Client::init(migrated).has_value());
+	}
+
+	// Creating a service without a timeout leaves the choice open for later legacy updates.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		MoQSettings::Migrate(&settings);
+
+		settings.bools["advanced"] = true;
+		settings.ints["quic_idle_timeout_ms"] = 5000;
+		MoQSettings::Migrate(&settings);
+
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(config.quic.idle_timeout == std::chrono::milliseconds(5000));
 	}
 
 	// An unknown mode refuses rather than reading as per transport.
