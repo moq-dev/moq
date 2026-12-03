@@ -22,7 +22,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix --stats-enabled breaking --cache-capacity eviction under subscriber rejoins](/quest/m2/relay-stats-cache-eviction.md) - production cache eviction fix before `0.22.0`
+- [Cache capacity under subscriber rejoins with stats enabled](https://github.com/moq-dev/moq/pull/10369) - regression coverage for `0.22.0`
 - [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy
 
 ## Closes

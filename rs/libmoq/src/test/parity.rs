@@ -408,6 +408,7 @@ fn native_surfaces_are_unsupported_off_apple() {
 		height: 0,
 		start: 0,
 		surface: true,
+		..Default::default()
 	};
 	assert_eq!(
 		unsafe { moq_decode_video(1, 0, &output, Some(ignore_callback), std::ptr::null_mut()) },

@@ -471,7 +471,7 @@ async def test_following_restarts_on_a_new_identity():
     # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
-    second = origin.route("identity", identity=cam, epoch=1)
+    second = origin.route("identity", identity=moq.StableIdentity(id=cam, epoch=1))
     assert second.identity == cam
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
     first.withdraw()
@@ -1909,7 +1909,10 @@ async def test_decode_video_frame():
     track_name = next(iter(catalog.video))
     rendition = catalog.video[track_name]
 
-    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition)
+    delay = moq.Delay(max=None)
+    backend = cast(moq.video.DecoderBackend, moq.video.DecoderBackend.SOFTWARE())
+    output = moq.video.DecoderOutput(delay=delay, backend=backend)
+    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
@@ -1969,7 +1972,7 @@ async def test_an_identity_pins_request_and_follow():
     consumer = origin.consume()
     cam = moq.Identity.parse("cam")
     other = moq.Identity.parse("other")
-    route = origin.route("live", identity=cam)
+    route = origin.route("live", identity=moq.StableIdentity(id=cam, epoch=0))
 
     # Only a session mints an identity: callers name one, and never an empty one.
     assert str(cam) == cam.text() == "cam" and not cam.is_minted()
@@ -1986,7 +1989,7 @@ async def test_an_identity_pins_request_and_follow():
     async with consumer.follow("live", identity=cam) as following:
         assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
         # Another identity taking the path over ends the pinned stream.
-        taken = origin.route("live", identity=other)
+        taken = origin.route("live", identity=moq.StableIdentity(id=other, epoch=0))
         assert await asyncio.wait_for(following.available(), timeout=5.0) is None
     taken.broadcast.close()
     route.broadcast.close()

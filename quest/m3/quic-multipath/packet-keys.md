@@ -37,4 +37,3 @@ against the merge-base: at most 1% over.
 ## Required
 
 - [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys this dispatches to
-- [The frame codecs](/quest/m3/quic-multipath/frames.md) - `path::Id`

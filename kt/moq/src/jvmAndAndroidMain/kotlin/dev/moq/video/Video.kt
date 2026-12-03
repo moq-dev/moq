@@ -22,9 +22,28 @@ typealias EncoderInput = uniffi.moq.MoqVideoEncoderInput
 typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
 /**
- * What a [Consumer] delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+ * Selects the decoder and configures what a [Consumer] delivers. On Raspberry Pi 4, automatic
+ * selection may pick the higher-latency V4L2 decoder. Set `backend` to [softwareDecoder] to use
+ * OpenH264 for H.264.
  */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
+
+/** The decoder backend: [autoDecoder], [hardwareDecoder], [softwareDecoder], or [namedDecoder]. */
+typealias DecoderBackend = uniffi.moq.MoqVideoDecoderBackend
+
+/** Prefer a platform hardware decoder, falling back to software. */
+val autoDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Auto
+
+/** Hardware only; fails if none is available. */
+val hardwareDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Hardware
+
+/** Software only, such as OpenH264 for H.264. */
+val softwareDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Software
+
+/**
+ * A specific decoder these bindings compile, such as `"videotoolbox"`, `"v4l2"`, or `"openh264"`.
+ */
+fun namedDecoder(name: String): DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Named(name)
 
 /** One raw picture with its presentation timestamp. */
 typealias Frame = uniffi.moq.MoqVideoFrame

@@ -18,8 +18,7 @@ function credential(): Credential {
 	return new Credential({
 		profile: "moq-e2ee-01",
 		context: encoder.encode("example.com/meeting-123"),
-		kid: 7,
-		secret: encoder.encode("moq-e2ee-01 test secret!!!!!!!!!"),
+		key: { kid: 7, secret: encoder.encode("moq-e2ee-01 test secret!!!!!!!!!") },
 	});
 }
 

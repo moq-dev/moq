@@ -98,6 +98,8 @@ pub struct Output {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
+	/// Per-rendition counters to include in viewer feedback.
+	pub report: Option<std::sync::Arc<moq_mux::report::Received>>,
 	/// Low-level decoder configuration.
 	pub decoder: Config,
 	/// PCM output conversion.
@@ -128,6 +130,7 @@ pub struct Options {
 impl Default for Options {
 	fn default() -> Self {
 		Self {
+			report: None,
 			decoder: Config::default(),
 			output: Output::default(),
 			delay: Delay::default(),
@@ -537,6 +540,9 @@ impl Consumer {
 			};
 
 			let timestamp = mux_frame.timestamp;
+			if let Some(report) = &self.options.report {
+				report.frame(timestamp, mux_frame.payload.len());
+			}
 
 			// Undeclared holes are routine: a skipped stalled group, a packet the
 			// decoder refused, an ingest that resynced. Drop the timeline's state at
@@ -568,7 +574,15 @@ impl Consumer {
 				}
 			}
 
-			self.decode(&mux_frame.payload, timestamp, track_start)?;
+			let decoded = self.decode(&mux_frame.payload, timestamp, track_start);
+			if let Some(report) = &self.options.report {
+				if decoded.is_ok() {
+					report.decoded();
+				} else {
+					report.error();
+				}
+			}
+			decoded?;
 		}
 	}
 
