@@ -248,6 +248,8 @@ interface SubscribeEntry {
 	// The group streams received, so the subscription can wait for the ones still owed
 	// after the publisher ends it.
 	tail: Tail;
+	// The original lite-07 feed may close while the copy still serves recoveries.
+	feedEnded?: Once<"ended">;
 	// The first group the SUBSCRIBE asked for, if any.
 	requested?: bigint;
 	// Pre-07: an update had the publisher place its join afresh, which its START predates.
@@ -1648,6 +1650,7 @@ export class Subscriber {
 			// Only a received SUBSCRIBE_END, or before lite-05 a FIN, declares the track's end: a
 			// subscription nobody wants anymore is a released copy, not finished content.
 			if (tailSettled) {
+				entry.feedEnded?.set("ended");
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
 				entry.fills?.finishFeed();
@@ -1871,6 +1874,7 @@ export class Subscriber {
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
 			}),
+			feedEnded: hasSkip(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
@@ -3723,7 +3727,12 @@ export class Subscriber {
 			return;
 		}
 
-		const { track, timescale, tail } = entry;
+		const { track, timescale, tail, feedEnded } = entry;
+		if (feedEnded?.peek()) {
+			stream.stop(StreamCode.Cancel);
+			return;
+		}
+		const feed = feedEnded ? [feedEnded] : [];
 		// Lite-07: a drop that overtook the header, rather than a gap the grace gave up on.
 		const overtaken = hasSkip(this.version) && tail.dropped(group.key);
 		let producer: netGroup.Producer | undefined;
@@ -3760,12 +3769,14 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				await race([settled, stream.closed.then(() => settled)]);
+				let end = await race([settled, stream.closed, ...feed]);
+				if (end === undefined) end = await race([settled, ...feed]);
+				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}
 			counted.resume();
 			// The drop already named this stream's group on the wire, so the stream holds no end, even
 			// once it takes the group from a copy that failed: its reset, which a browser can lose, may
-			// be all that is left of it. It reads on until its own end, or the track's release cuts it.
+			// be all that is left of it. It reads on until its own end or the feed closes.
 			if (overtaken) counted.done();
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
@@ -3791,7 +3802,8 @@ export class Subscriber {
 				console.debug(`group stream stalled: group=${group.key} track=${track.name}`);
 				throw new StreamError(StreamCode.DeliveryTimeout, { message: "stalled" });
 			});
-			const end = await race([entry.filling ? untilAbandoned(producer, frames) : frames, quiet]);
+			const end = await race([entry.filling ? untilAbandoned(producer, frames) : frames, quiet, ...feed]);
+			if (end === "ended") throw new StreamError(StreamCode.Cancel);
 
 			// Whole at a GROUP_END's end, else without one: every frame sent arrived.
 			if (end === undefined) producer.finish();
@@ -3825,7 +3837,7 @@ export class Subscriber {
 	// A SUBSCRIBE_DROP named `[start, end)`: a stream still reading a group it names holds the
 	// subscription's end no longer, since the drop accounts for the group and a browser can lose
 	// that stream's reset. A final drop ends the read through the track, which aborts the group. A
-	// stale one leaves it reading until its own end or the track's release, which cuts a group still
+	// stale one leaves it reading until its own end or this feed closes, which cuts a group still
 	// arriving: lite-07 waits out no timer for a group the publisher already gave up.
 	#dropped(entry: SubscribeEntry, start: bigint, end: bigint): void {
 		for (const [counted, key] of entry.reading ?? []) {

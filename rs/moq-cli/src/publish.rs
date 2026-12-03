@@ -1963,10 +1963,9 @@ pub(crate) mod tests {
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_HOP"]).isolate() {
 			return;
 		}
-		// The lead runs just past the first group start. The short second slice carries four
-		// PCRs so the jump and the clock after it both cross the sockets without replaying
-		// several seconds of unrelated history.
-		let lead = &KYRION[..188 * 1800];
+		// One capture spans the first group and the catalog's wakeup interval. The short second
+		// slice carries four PCRs, enough to deliver the jump and some clock progress after it.
+		let lead = KYRION;
 		let second = shift_pcr(&KYRION[..188 * 160], 24, true);
 		let input = [lead, &second].concat();
 
