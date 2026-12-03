@@ -30,6 +30,7 @@ use crate::{
 	cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
+	datagram,
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::{Datagram, FrameStruct, FrameType},
 	packet::{Header, InitialHeader, PacketNumber, SpaceId},
@@ -41,6 +42,7 @@ use util::*;
 
 mod acked;
 mod characterize;
+mod endpoint_paths;
 mod keep_alive;
 mod probe;
 mod provider;
@@ -929,13 +931,12 @@ fn finish_stream_simple() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 #[test]
@@ -960,10 +961,9 @@ fn reset_stream() {
 
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-	chunks.finalize();
-	assert_eq!(recv.received_reset(), Ok(Some(ERROR)));
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset(ERROR)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 	// The reset stream ends reset, never finished.
 	assert_eq!(
 		peek(|waiter| pair.client_send(client_ch, s).poll_end(waiter)),
@@ -994,9 +994,12 @@ fn stop_stream() {
 
 	assert_matches!(
 		pair.client_send(client_ch, s).write(&mut &b"foo"[..]),
-		Err(send::Error::Stopped)
+		Err(send::Error::Stopped(ERROR))
 	);
-	assert_matches!(pair.client_send(client_ch, s).finish(), Err(send::Error::Stopped));
+	assert_matches!(
+		pair.client_send(client_ch, s).finish(),
+		Err(send::Error::Stopped(ERROR))
+	);
 }
 
 #[test]
@@ -1608,13 +1611,12 @@ fn stream_id_limit() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
 	assert_eq!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 
 	// Lose the stream-credit grant itself, after proving the sender exhausted its budget.
 	let grants = |pair: &mut Pair| pair.server_conn_mut(server_ch).stats().frame_tx.max_streams_uni;
@@ -1654,9 +1656,8 @@ fn stream_id_limit() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 #[test]
@@ -1745,9 +1746,9 @@ fn data_blocked() {
 	// Running into the raised limit is reported again
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes.len() == 10);
-	chunks.finalize();
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.len() == 10);
+
 	pair.drive();
 	assert_eq!(
 		pair.client_send(client_ch, s).write(&mut &b"0123456789ab"[..]).unwrap(),
@@ -1798,9 +1799,9 @@ fn stream_data_blocked() {
 	// Running into the raised limit is reported again
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes.len() == 10);
-	chunks.finalize();
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.len() == 10);
+
 	pair.drive();
 	assert_eq!(
 		pair.client_send(client_ch, s).write(&mut &b"0123456789ab"[..]).unwrap(),
@@ -2035,12 +2036,11 @@ fn key_update_reordered() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	let buf1 = chunks.next(usize::MAX).unwrap().unwrap();
-	assert_matches!(&*buf1.bytes, MSG1);
+	let mut chunks = recv.test_reader();
+	let buf1 = chunks.next(MSG1.len()).unwrap().unwrap();
+	assert_matches!(&*buf1, MSG1);
 	let buf2 = chunks.next(usize::MAX).unwrap().unwrap();
-	assert_eq!(buf2.bytes, MSG2);
-	chunks.finalize();
+	assert_eq!(buf2, MSG2);
 
 	assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
 	assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
@@ -2541,10 +2541,8 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 	pair.drive();
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_eq!(chunks.next(usize::MAX).err(), Some(recv::Error::Reset));
-	chunks.finalize();
-	assert_eq!(recv.received_reset(), Ok(Some(VarInt(42))));
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).err(), Some(recv::Error::Reset(VarInt(42))));
 
 	// Happy path
 	info!("writing");
@@ -2561,11 +2559,11 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 	pair.drive();
 	let mut cursor = 0;
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	loop {
 		match chunks.try_next(usize::MAX) {
 			Poll::Ready(Ok(Some(chunk))) => {
-				cursor += chunk.bytes.len();
+				cursor += chunk.len();
 			}
 			Poll::Ready(Ok(None)) => {
 				panic!("end of stream");
@@ -2578,7 +2576,6 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 			}
 		}
 	}
-	chunks.finalize();
 
 	info!("finished reading");
 	assert_eq!(cursor, window_size);
@@ -2614,11 +2611,11 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 	pair.drive();
 	let mut cursor = 0;
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	loop {
 		match chunks.try_next(usize::MAX) {
 			Poll::Ready(Ok(Some(chunk))) => {
-				cursor += chunk.bytes.len();
+				cursor += chunk.len();
 			}
 			Poll::Ready(Ok(None)) => {
 				panic!("end of stream");
@@ -2632,7 +2629,7 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 		}
 	}
 	assert_eq!(cursor, window_size);
-	chunks.finalize();
+
 	info!("finished reading");
 }
 
@@ -2697,13 +2694,12 @@ fn stop_opens_bidi() {
 	assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 1);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.try_next(usize::MAX), Poll::Pending);
-	chunks.finalize();
 
 	assert_matches!(
 		pair.server_send(server_ch, s).write(&mut &b"foo"[..]),
-		Err(send::Error::Stopped)
+		Err(send::Error::Stopped(ERROR))
 	);
 	assert_eq!(
 		peek(|waiter| pair.server_send(server_ch, s).poll_end(waiter)),
@@ -3067,12 +3063,11 @@ fn finish_stream_flow_control_reordered() {
 
 	// Issue flow control credit
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
-	chunks.finalize();
 
 	pair.server.drive(pair.time, pair.client.addr);
 	pair.server.delay_outbound(); // Delay it
@@ -3093,9 +3088,8 @@ fn finish_stream_flow_control_reordered() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 #[test]
@@ -3141,12 +3135,11 @@ fn handshake_1rtt_handling() {
 	// so nothing had to be retransmitted.
 	assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
-	chunks.finalize();
 }
 
 #[test]
@@ -3168,7 +3161,10 @@ fn stop_before_finish() {
 	pair.server_recv(server_ch, s).stop(ERROR).unwrap();
 	pair.drive();
 
-	assert_matches!(pair.client_send(client_ch, s).finish(), Err(send::Error::Stopped));
+	assert_matches!(
+		pair.client_send(client_ch, s).finish(),
+		Err(send::Error::Stopped(ERROR))
+	);
 }
 
 #[test]
@@ -3790,12 +3786,12 @@ fn datagram_larger_than_send_buffer_is_too_large() {
 	assert_matches!(
 		pair.client_datagrams(client_ch)
 			.send(Bytes::from_static(&[0; 2]), Default::default()),
-		Err(send::Error::TooLarge)
+		Err(datagram::Error::TooLarge)
 	);
 	assert_matches!(
 		pair.client_datagrams(client_ch)
 			.send(Bytes::from_static(&[0; 2]), Default::default()),
-		Err(send::Error::TooLarge)
+		Err(datagram::Error::TooLarge)
 	);
 }
 
@@ -3817,7 +3813,7 @@ fn datagram_unsupported() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 
 	match pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()) {
-		Err(send::Error::Unsupported) => {}
+		Err(datagram::Error::Unsupported) => {}
 		Err(e) => panic!("unexpected error: {e}"),
 		Ok(_) => panic!("unexpected success"),
 	}
@@ -3834,7 +3830,7 @@ fn datagram_disabled_locally() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 	assert_matches!(
 		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -3858,7 +3854,7 @@ fn datagram_zero_limit_unsupported() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 	assert_matches!(
 		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -3910,13 +3906,12 @@ fn finish_acked() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
 	assert_matches!(chunks.try_next(usize::MAX), Poll::Pending);
-	chunks.finalize();
 
 	// Finish before receiving data ack
 	pair.client_send(client_ch, s).finish().unwrap();
@@ -3938,9 +3933,8 @@ fn finish_acked() {
 	);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 #[test]
@@ -3983,13 +3977,12 @@ fn finish_retransmit() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_matches!(
 		chunks.next(usize::MAX),
-		Ok(Some(chunk)) if chunk.bytes == MSG
+		Ok(Some(chunk)) if chunk == MSG
 	);
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 /// Ensures that exchanging data on a client-initiated bidirectional stream works past the initial
@@ -4024,27 +4017,26 @@ fn repeated_request_response() {
 
 		assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(s));
 		let mut recv = pair.server_recv(server_ch, s);
-		let mut chunks = recv.read().unwrap();
+		let mut chunks = recv.test_reader();
 		assert_matches!(
 			chunks.next(usize::MAX),
-			Ok(Some(chunk)) if chunk.bytes == REQUEST
+			Ok(Some(chunk)) if chunk == REQUEST
 		);
 
 		assert_matches!(chunks.next(usize::MAX), Ok(None));
-		chunks.finalize();
+
 		pair.server_send(server_ch, s).write(&mut &RESPONSE[..]).unwrap();
 		pair.server_send(server_ch, s).finish().unwrap();
 
 		pair.drive();
 
 		let mut recv = pair.client_recv(client_ch, s);
-		let mut chunks = recv.read().unwrap();
+		let mut chunks = recv.test_reader();
 		assert_matches!(
 			chunks.next(usize::MAX),
-			Ok(Some(chunk)) if chunk.bytes == RESPONSE
+			Ok(Some(chunk)) if chunk == RESPONSE
 		);
 		assert_matches!(chunks.next(usize::MAX), Ok(None));
-		chunks.finalize();
 	}
 }
 
@@ -6182,12 +6174,10 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 fn stream_chunks(mut recv: recv::Stream<'_>) -> Vec<u8> {
 	let mut buf = Vec::new();
 
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		buf.extend(chunk.bytes);
+		buf.extend(chunk);
 	}
-
-	chunks.finalize();
 
 	buf
 }
@@ -6947,7 +6937,7 @@ fn oversized_datagrams_are_dropped() {
 		}
 		match sent {
 			Ok(()) => {}
-			Err(send::Error::TooLarge) => break,
+			Err(datagram::Error::TooLarge) => break,
 			Err(err) => panic!("unexpected error: {err}"),
 		}
 	}
@@ -8420,7 +8410,6 @@ fn leases_hold_one_stream_window() {
 	}
 	assert_eq!((sent, read), (all, all));
 	assert_eq!(leased(&mut pair, server_ch), 0);
-	pair.server_recv(server_ch, s).stop(0u32.into()).unwrap();
 	assert_eq!(pair.server_recv(server_ch, s).lease(0).err(), Some(recv::Error::Closed));
 }
 
@@ -8866,11 +8855,10 @@ fn upload(
 		}
 		if let Some(stream) = server_stream {
 			let mut recv = pair.server_recv(server_ch, stream);
-			let mut chunks = recv.read().unwrap();
+			let mut chunks = recv.test_reader();
 			while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-				received += chunk.bytes.len();
+				received += chunk.len();
 			}
-			chunks.finalize();
 		}
 
 		if received == total || !pair.step() {

@@ -291,9 +291,18 @@ impl Connection {
 		route!(&self.inner, c => c.rtt())
 	}
 
-	/// Current state of this connection's congestion controller, for debugging purposes
-	pub fn congestion_state(&self) -> &dyn Controller {
+	/// The connection's congestion controller
+	#[cfg(test)]
+	pub(crate) fn congestion_state(&self) -> &dyn congestion::Controller {
 		route!(&self.inner, c => c.congestion_state())
+	}
+
+	/// Whether the congestion controller probes for bandwidth, so
+	/// [`set_probe_target`](Self::set_probe_target) has any effect
+	///
+	/// Unrelated to [`Self::probes`], which reports liveness probing of a quiet peer.
+	pub fn bandwidth_probes(&self) -> bool {
+		route!(&self.inner, c => c.bandwidth_probes())
 	}
 
 	/// Probe the path's bandwidth up to `bytes_per_second` while the application sends less
@@ -308,7 +317,7 @@ impl Connection {
 	/// target. Duplicates count against congestion control,
 	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An
 	/// attempt that misses the target sits out a few seconds before retrying it, and a changed
-	/// target is retried at once. A controller that never probes ([`Controller::probes`])
+	/// target is retried at once. A controller that never probes ([`Self::bandwidth_probes`])
 	/// ignores the target, and zero, the default, never probes.
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))
@@ -368,7 +377,7 @@ impl Connection {
 
 	/// The most receive credit one stream may hold: the largest per-stream window ever in force,
 	/// since credit already granted outlives a shrink; see [`Limits::stream_receive_window`]
-	pub fn stream_receive_window(&self) -> u64 {
+	pub fn stream_receive_window(&self) -> std::num::NonZeroU64 {
 		route!(&self.inner, c => c.stream_receive_window())
 	}
 

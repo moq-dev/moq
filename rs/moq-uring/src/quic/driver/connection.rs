@@ -262,7 +262,7 @@ impl Connection {
 		let sent = self.shared.conn.borrow_mut().datagrams().send(data, options.to_quic());
 		match sent {
 			Ok(()) => {}
-			Err(kuic::send::Error::TooLarge) => return Err(send::Error::TooLarge),
+			Err(kuic::datagram::Error::TooLarge) => return Err(send::Error::TooLarge),
 			Err(_) => return Err(send::Error::Unsupported),
 		}
 		Ok(())
@@ -354,7 +354,7 @@ impl Connection {
 	/// The receive windows now in force: the connection's, and the most one stream holds.
 	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
 		let conn = self.shared.conn.borrow();
-		moq_net::transport::ReceiveWindow::new(Some(conn.receive_window()), conn.stream_receive_window())
+		moq_net::transport::ReceiveWindow::new(Some(conn.receive_window()), conn.stream_receive_window().get())
 	}
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn launch(
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
 	record(&wire, &conn.stats());
-	let probe = conn.congestion_state().probes().then(moq_net::transport::Probe::new);
+	let probe = conn.bandwidth_probes().then(moq_net::transport::Probe::new);
 	let shared = Rc::new(Inner {
 		wire,
 		probe,

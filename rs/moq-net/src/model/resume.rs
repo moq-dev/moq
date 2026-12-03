@@ -4066,19 +4066,21 @@ impl Reader {
 			if run.is_empty() {
 				continue;
 			}
-			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
-			// the copy received it as its upstream's verdict on groups there: a live join reaching
-			// back past groups its max expired is told of each, and reads them as gaps directly too.
-			// Only for a reader within the budget it was judged under, as the copy bounds it: one
-			// widened since waits for the groups its wider budget asks upstream for again.
-			let runs: Vec<_> = match hole.error() == crate::StreamError::Old {
-				true => (self.received.overlapping(&run))
+			// A drop judged stale under a budget is passed, as a direct read passes the keys it owed
+			// that went stale, unless the copy received it as its upstream's verdict on groups
+			// there: a live join reaching back past groups its max expired is told of each, and
+			// reads them as gaps directly too. Only for a reader within the budget it was judged
+			// under, as the copy bounds it: one widened since waits for the groups its wider budget
+			// asks upstream for again. A verdict judged under no budget, as a lite-05/06 upstream
+			// gives, no widening reverses, so it is taken whole as a direct read reports it.
+			let runs: Vec<_> = match hole.stale_budget() {
+				Some(stale) => (self.received.overlapping(&run))
 					.map(|held| held.start.max(run.start)..held.end.min(run.end))
 					.flat_map(|held| budget.runs(held))
-					.filter(|(_, within)| hole.stale_budget().is_some_and(|stale| *within <= stale))
+					.filter(|(_, within)| *within <= stale)
 					.map(|(held, _)| held)
 					.collect(),
-				false => vec![run],
+				None => vec![run],
 			};
 			for run in runs {
 				for gap in delivered.gaps(run) {
@@ -4285,10 +4287,11 @@ impl Reader {
 	/// so it coalesces with the reports around it.
 	///
 	/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between
-	/// a sparse track's groups: left untold, they keep a run per group in `reported` for as
-	/// long as an ordered read lives. No wider budget reverses such a verdict, so all that is
-	/// told away is the gap for a group that still lands there after the read passed it,
-	/// which only a new upstream subscription can bring. A run the reader's own budget judged
+	/// a sparse track's groups. One queued before the read passes them `take_drops_below`
+	/// reports as a gap; this is the drop that lands after, which left untold would keep a run
+	/// per group in `reported` for as long as an ordered read lives. No wider budget reverses
+	/// such a verdict, so all that is told away is the gap for a group that still lands there
+	/// after the read passed it, which only a new upstream subscription can bring. A run the reader's own budget judged
 	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
 	/// reader's record is a publisher's wire record, which only what its wire was told may
 	/// enter.
@@ -10398,6 +10401,54 @@ mod test {
 				a.skip_groups(3..4);
 				write(&a, 4);
 				assert_eq!(read(&mut ordered), ["group 4"]);
+			}
+		}
+	}
+
+	/// A front's key-order reader reports a run its copy gave up before the group above it,
+	/// even when both land before the next read, exactly as a reader of the copy itself does.
+	#[test]
+	fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
+		// Every item a key-order reader hands out right now.
+		fn read(ordered: &mut track::Ordered) -> Vec<String> {
+			let mut items = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+				items.push(match item {
+					track::Item::Group(group) => format!("group {}", group.start),
+					track::Item::Gap { range, .. } => format!("gap {range:?}"),
+				});
+			}
+			items
+		}
+		let holes = [track::Hole::Drop, track::Hole::stale(HOUR), track::Hole::superseded()];
+		// The copy's own lowest group, if any, and where the read starts.
+		for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
+			for hole in &holes {
+				let case = format!("{hole:?}, {below:?} from {from}");
+				let routes = Producer::new();
+				let logical = logical(&routes);
+				let a = received_copy();
+				if let Some(key) = below {
+					write(&a, key);
+				}
+				routes.serve(a.consume());
+				let subscription = Subscription::default()
+					.with_ranges([track::Range::groups(from..)])
+					.with_max(HOUR);
+				let front = logical.consume().subscribe(subscription.clone());
+				let mut front = front.now_or_never().unwrap().unwrap().ordered();
+				let plain = a.consume().subscribe(subscription);
+				let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
+				// A time start at `from` places at the group below it, when the copy holds one.
+				let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
+				assert_eq!(read(&mut front), first, "front: {case}");
+				assert_eq!(read(&mut plain), first, "plain: {case}");
+				a.give_up(from..4, hole.clone());
+				write(&a, 4);
+				let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
+				let (front, plain) = (read(&mut front), read(&mut plain));
+				assert_eq!(front, plain, "front vs plain: {case}");
+				assert_eq!(front, expected, "front: {case}");
 			}
 		}
 	}
@@ -19488,8 +19539,8 @@ mod test {
 	/// live track's groups into the logical `reported` map even after `delivered.forget_below(key)`
 	/// passes them, so neither the logical record nor the copy's record grows. The keys come
 	/// declared skipped (lite-07) or given up as superseded, as a lite-05/06 upstream names them
-	/// with no SUBSCRIBE_SKIP: after the group above them lands, or before it, which a read in
-	/// between returns as a gap.
+	/// with no SUBSCRIBE_SKIP: before or after the group above them lands, either returned as a
+	/// gap before that group.
 	#[test]
 	#[cfg(feature = "async")]
 	fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported() {
@@ -19552,18 +19603,22 @@ mod test {
 					Between::DroppedAfter => {
 						group.finish().unwrap();
 						if n > 0 {
-							source.give_up(below, track::Hole::superseded());
+							source.give_up(below.clone(), track::Hole::superseded());
 						}
 					}
 				}
 				let mut read = Vec::new();
 				while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
 					read.push(match item {
-						track::Item::Group(group) => group.start,
-						track::Item::Gap { range, .. } => panic!("{between:?}: gap {range:?}"),
+						track::Item::Group(group) => format!("group {}", group.start),
+						track::Item::Gap { range, .. } => format!("gap {range:?}"),
 					});
 				}
-				assert_eq!(read, [key], "{between:?}");
+				let mut expected = vec![format!("group {key}")];
+				if let (Between::DroppedAfter, true) = (between, n > 0) {
+					expected.insert(0, format!("gap {below:?}"));
+				}
+				assert_eq!(read, expected, "{between:?}");
 				most = most.max(pool.recorded() / crate::model::record::RUN_OVERHEAD);
 			}
 			assert!(

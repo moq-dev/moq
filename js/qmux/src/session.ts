@@ -13,7 +13,7 @@ import type { TransportParams, WireFormat } from "./frame.ts";
 import * as Frame from "./frame.ts";
 import { DEFAULT_TRANSPORT_PARAMS, usesRecords } from "./frame.ts";
 import { Queue } from "./queue.ts";
-import { RecvStream } from "./recv.ts";
+import { type ReceiveStream, RecvStream } from "./recv.ts";
 import { RecvOpen } from "./recv-open.ts";
 import { BacklogSink, DEFAULT_SEND_ORDER, SendScheduler, type SendSink, WritableStreamSink } from "./scheduler.ts";
 import { SendHalf } from "./send.ts";
@@ -403,6 +403,7 @@ export interface SendStream extends WritableStream<Uint8Array> {
 
 /** A bidirectional stream whose send half is a {@link SendStream}. */
 export interface BidirectionalStream extends WebTransportBidirectionalStream {
+	readonly readable: ReceiveStream;
 	readonly writable: SendStream;
 }
 
@@ -721,8 +722,8 @@ export class Session implements WebTransport {
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
 	#incomingBidirectionalQueue: IncomingStreamQueue<BidirectionalStream>;
 	/** Unidirectional streams the peer opens, in arrival order. */
-	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	#incomingUnidirectionalQueue: IncomingStreamQueue<ReadableStream<Uint8Array>>;
+	readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
+	#incomingUnidirectionalQueue: IncomingStreamQueue<ReceiveStream>;
 
 	readonly #datagrams = makeDatagrams((data) => this.#sendDatagram(data));
 
@@ -842,7 +843,7 @@ export class Session implements WebTransport {
 		this.#incomingBidirectionalQueue = new IncomingStreamQueue<BidirectionalStream>();
 		this.incomingBidirectionalStreams = this.#incomingBidirectionalQueue.readable;
 
-		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReadableStream<Uint8Array>>();
+		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReceiveStream>();
 		this.incomingUnidirectionalStreams = this.#incomingUnidirectionalQueue.readable;
 
 		this.#attach(

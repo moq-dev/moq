@@ -272,6 +272,8 @@ pub struct Granted {
 	/// Subtrees read from elsewhere on the origin: each path, relative to `root`,
 	/// resolves at the absolute path it maps to.
 	pub mounts: Vec<(Path, Path)>,
+	/// Prefixes, relative to `root`, beneath which the session publishes no hidden path.
+	pub exclude_hidden: Vec<Path>,
 	/// What the session may subscribe to, relative to `root`, and its cap.
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
@@ -310,6 +312,7 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
+			exclude_hidden: hidden(&grant.exclude_hidden)?,
 			subscribe: grant.subscribe.clone(),
 			publish: grant.publish.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
@@ -324,14 +327,31 @@ impl Granted {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this scopes: the same root and
-	/// mounts, and every path still held.
+	/// Whether `other` still covers everything this scopes: the same root, mounts, and
+	/// hidden exclusions, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
+			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
+}
+
+/// A grant's `exclude_hidden` prefixes as a set, sorted and without duplicates, so two grants
+/// naming the same ones compare equal. A wildcard names no prefix, and is refused rather than
+/// excluding nothing.
+fn hidden(prefixes: &[String]) -> Result<Vec<Path>, Error> {
+	let mut hidden = prefixes
+		.iter()
+		.map(|prefix| match prefix.contains('*') {
+			true => Err(Error::Forbidden(format!("exclude_hidden {prefix:?} is not a prefix"))),
+			false => Path::new(prefix).map_err(|err| Error::Forbidden(err.to_string())),
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	hidden.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+	hidden.dedup();
+	Ok(hidden)
 }
 
 /// What admitted a session and keeps it admitted: the grant's lease and the
@@ -512,6 +532,10 @@ impl Lease {
 						}
 						if fresh.mounts != self.token.mounts {
 							return "mounts changed".into();
+						}
+						// A session's routes are filed under the exclusions it had.
+						if fresh.exclude_hidden != self.token.exclude_hidden {
+							return "hidden exclusions changed".into();
 						}
 						// Routes the session already announced were recorded as
 						// entering here or from a peer; a flip would misreport them.
@@ -1858,6 +1882,23 @@ mod tests {
 		let mut grant = all();
 		grant.root = Some("room/".into());
 		assert!(matches!(Granted::new("/room", &grant), Err(Error::Forbidden(_))));
+	}
+
+	/// A grant's hidden exclusions are a set, so their order and repeats never tell two
+	/// grants apart, and a wildcard among them is refused rather than excluding nothing.
+	#[test]
+	fn hidden_exclusions_are_a_set_of_prefixes() {
+		let granted = |hidden: &[&str]| {
+			let mut grant = Grant::new(prefixes(&[""]), prefixes(&[""]));
+			grant.exclude_hidden = hidden.iter().map(|prefix| prefix.to_string()).collect();
+			Granted::new("/room", &grant)
+		};
+		let one = granted(&["b", "a"]).unwrap();
+		let other = granted(&["a", "b", "a"]).unwrap();
+		assert_eq!(one.exclude_hidden, [Path::from_static("a"), Path::from_static("b")]);
+		assert!(one.covered_by(&other) && other.covered_by(&one));
+		assert!(!one.covered_by(&granted(&["a"]).unwrap()));
+		assert!(matches!(granted(&["a/*"]), Err(Error::Forbidden(_))));
 	}
 
 	#[test]

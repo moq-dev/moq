@@ -88,7 +88,9 @@ code a piece owns: the frames and transport parameter and the crate-private
 nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
-([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
+([moq-dev/moq#10464](https://github.com/moq-dev/moq/pull/10464); their
+`#[allow(dead_code)]` on `RetirePath`, `PathDatagram`, and `IssuedCid::path`
+go once the many-path route uses them), the stack
 `ResetToken`, the hot-path splits a count needed on `main`, and the client's
 Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
 becoming a remote panic once other paths exist

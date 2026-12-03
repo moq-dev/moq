@@ -543,25 +543,25 @@ async fn the_transport_widens_the_window() {
 	);
 }
 
-/// A reset seen through a lease frees the stream while the reader still holds it, returning
-/// its stream credit and the connection credit its partial message withheld.
+/// An oversized request after a reset leaves a partial lease readable. Once its
+/// tail is taken, observing the reset returns the stream slot even for a large request.
 #[tokio::test(start_paused = true)]
-async fn a_reset_seen_by_a_lease_frees_the_stream() {
+async fn a_reset_seen_by_a_lease_frees_the_drained_stream() {
 	let mut server = config(Version::QMux02);
 	server.limits.max_streams = std::num::NonZeroU64::new(1);
 	let (client, server) = pair(config(Version::QMux02), server).await;
 
 	let mut first = client.open_uni(SendOptions::default()).await.unwrap();
-	write_all(&mut first, payload(1000, 0)).await;
+	write_all(&mut first, Bytes::from_static(b"hello")).await;
 	let mut recv = server.accept_uni().await.unwrap();
-	assert_eq!(lease(&mut recv, 1000).await.unwrap(), 1000, "a partial message, leased");
+	assert_eq!(lease(&mut recv, 5).await.unwrap(), 5);
+	assert_eq!(read_exact(&mut recv, 2).await.unwrap(), "he");
 	first.reset(3);
-	let err = lease(&mut recv, 2000).await.expect_err("reset");
-	assert!(matches!(err, Error::StreamReset(3)), "{err}");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
+	assert_eq!(read_exact(&mut recv, 3).await.unwrap(), "llo");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
 
-	// Still holding `recv`, the peer gets its stream back.
-	let opening = client.open_uni(SendOptions::default());
-	kio::clock::timeout(Duration::from_secs(1), opening)
+	kio::clock::timeout(Duration::from_secs(1), client.open_uni(SendOptions::default()))
 		.await
 		.expect("credit returned on the reset")
 		.unwrap();
@@ -1228,4 +1228,113 @@ async fn an_application_close_drains_the_peer() {
 			"{version:?}: got {err:?}"
 		);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn consumed_fin_returns_the_stream_slot() {
+	for together in [true, false] {
+		let mut cfg = config(Version::QMux02);
+		cfg.limits.max_streams = std::num::NonZeroU64::new(1);
+		let (client, server) = pair(config(Version::QMux02), cfg).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		let mut recv = server.accept_uni().await.unwrap();
+		if together {
+			send.finish().unwrap();
+			kio::wait(|waiter| {
+				recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+					assert!(poll::Lease::is_fin(&lease));
+					assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+					poll::Lease::release(lease);
+				})
+			})
+			.await
+			.unwrap();
+		} else {
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+			send.finish().unwrap();
+		}
+		assert!(recv.read_chunk(1).await.unwrap().is_none());
+		assert_eq!(lease(&mut recv, 1).await.unwrap(), 0);
+		let next = client.open_uni(Default::default()).await.unwrap();
+		drop((recv, next));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn fin_lease_survives_a_later_reset() {
+	for &version in Version::ALL {
+		let (client, server) = pair(config(version), config(version)).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		send.finish().unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		kio::wait(|waiter| {
+			recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+				assert!(poll::Lease::is_fin(&lease));
+				// RESET_STREAM on the first client unidirectional stream, code 7, final size 3.
+				let mut state = server.inner.lock();
+				state
+					.conn
+					.handle_record(Bytes::from_static(&[0x04, 2, 7, 3]), kio::clock::now());
+				assert!(!state.conn.is_closed());
+				drop(state);
+				assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+				poll::Lease::release(lease);
+			})
+		})
+		.await
+		.unwrap();
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(read_all(&mut recv).await.unwrap(), "bc");
+		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
+	let cfg = config(Version::QMux02);
+	let (client, server) = pair(cfg.clone(), cfg).await;
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut send, Bytes::from_static(b"abc")).await;
+	let mut recv = server.accept_uni().await.unwrap();
+	send.reset_at(&send.offset(), 7);
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(7))));
+	assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), "abc");
+	assert!(matches!(recv.read_chunk(1).await, Err(Error::StreamReset(7))));
+}
+
+/// A paused group only watches for reset. Its unread reliable prefix holds
+/// connection credit until the caller abandons the group.
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_paused_group_returns_its_reliable_prefix_credit() {
+	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = std::num::NonZeroU64::new(window);
+	cfg.limits.stream_receive_window = std::num::NonZeroU64::new(window);
+	let (client, server) = pair(config(Version::QMux02), cfg).await;
+	let mut group = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut group, Bytes::from_static(b"group")).await;
+	let mut paused = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut paused, 5).await.unwrap(), 5);
+	{
+		let reset = kio::wait(|waiter| paused.poll_reset(waiter));
+		tokio::pin!(reset);
+		assert!(futures_poll_once(&mut reset).await.is_none());
+		group.reset_at(&group.offset(), 7);
+		let err = kio::clock::timeout(Duration::from_secs(1), reset)
+			.await
+			.expect("paused reader notified");
+		assert!(matches!(err, Error::StreamReset(7)));
+	}
+	let mut next = client.open_uni(Default::default()).await.unwrap();
+	let writing = write_all(&mut next, payload(window as usize, 7));
+	tokio::pin!(writing);
+	assert!(futures_poll_once(&mut writing).await.is_none());
+	drop(paused);
+	kio::clock::timeout(Duration::from_secs(1), writing)
+		.await
+		.expect("next group regained credit");
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut recv, window as usize).await.unwrap(), window as usize);
 }
