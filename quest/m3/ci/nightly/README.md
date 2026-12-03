@@ -628,3 +628,20 @@ Not filed, re-check if it repeats: `Gate`'s `check py` failed once on `uniffi-bi
 
 Signal only, not release checks: `Nightly (Rust bench targets)`, `Nightly (Rust supplemental benchmarks)`,
 `Tests (test drill-sensitivity)`, and `Shipping sizes`.
+
+Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
+[47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793) (`a23ea8cc17`) that the triage above left
+unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
+four crates; Drop).
+
+- `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
+  bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
+- `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
+  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
+- `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
+- `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
+  the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
+  (`c0dd38ba69`). That change hands crate2nix builds their target features, so `rind` now builds its native backend.
+  `libmoq.a`'s `rind` symbols went from 0.64 MB to 3.86 MB, almost all of it `rind::low::x86_64` replacing
+  `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
+  comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
