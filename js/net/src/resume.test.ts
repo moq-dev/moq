@@ -7215,25 +7215,125 @@ test("a group-only reader of a finite track settles closed and lets go of its co
 	a.close();
 });
 
-test("a routed track's errored end outlives the copy that declared it", async () => {
+// A received copy's cutoff is no verdict on the track: the serving route is asked again past it,
+// and here a fresh copy continues. Mirrors the Rust front's `a_cutoff_asks_its_route_again_once`.
+test("a copy's cutoff asks its route again, which may continue past it", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+	try {
+		ta.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		ta.producer.close();
+		a.removeTrack("seq");
+		const next = copy(a);
+		for (const key of [0n, 1n, 2n]) next.write(key);
+		const keys = [(await sub.recvGroup())?.start, (await sub.recvGroup())?.start];
+		expect(keys.sort()).toEqual([1n, 2n]);
+		expect(hooks.subscriberCutoff(sub)).toBeUndefined();
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// A copy cut off where the route already was is that route's verdict: the logical track is cut off
+// there too, so a hop downstream keeps its history. Mirrors the Rust
+// `a_copys_cutoff_ends_the_read_once_the_front_gives_up`.
+test("a copy's cutoff ends the read once its route cuts off there again", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const ta = copy(a);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe();
-	ta.write(0n);
-	const failed = new StreamError(StreamCode.app(7));
-	ta.producer.fail(failed);
-	const group = await sub.recvGroup();
-	expect(group?.start).toBe(0n);
-	group?.close();
-	// Concluding releases the copy that declared the end.
-	await settle();
-	await expect(sub.recvGroup()).rejects.toBe(failed);
+	try {
+		ta.write(0n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		await expect(sub.recvGroup()).rejects.toBe(failed);
+		expect(hooks.subscriberCutoff(sub)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+		await expect(sub.finished()).rejects.toBe(failed);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
 
-	sub.close();
-	front.consumer.close();
-	a.close();
+// A local publisher's cutoff is its word: nothing asks it again.
+test("a local copy's cutoff ends the read at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume(), true);
+	const sub = front.consumer.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		await expect(sub.finished()).rejects.toBe(failed);
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		await expect(sub.recvGroup()).rejects.toBe(failed);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// A replaced copy's cutoff is no end of the logical track: the route that took over continues past
+// it. Mirrors the Rust `a_copys_cutoff_continues_on_the_next_route`.
+test("a replaced copy's cutoff continues on the next route", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+	try {
+		ta.write(0n);
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		ta.producer.abortAt({ group: 1n, frame: 0 }, new StreamError(StreamCode.app(7)));
+		for (const key of [0n, 1n, 2n]) tb.write(key);
+		front.serve(b.consume());
+		const keys = [(await sub.recvGroup())?.start, (await sub.recvGroup())?.start];
+		expect(keys.sort()).toEqual([1n, 2n]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A copy's cutoff is no end: the end another copy declares stands. Mirrors the Rust
+// `a_cutoff_leaves_the_end_to_another_copy`.
+test("a cutoff leaves the end to another copy", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	try {
+		ta.producer.abortAt({ group: 5n, frame: 0 }, new StreamError(StreamCode.app(7)));
+		tb.producer.finishAt({ group: 6n, frame: 0 });
+		front.serve(b.consume());
+		expect(await sub.finished()).toEqual({ group: 6n, frame: 0 });
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
 });
 
 test("a group-only fork of a finite track settles closed and lets go of its copy", async () => {
@@ -7275,13 +7375,12 @@ test("an end a replaced copy declared holds across a swap", async () => {
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
 	expect(await sub.finished()).toEqual({ group: 2n, frame: 0 });
 
-	// A copy declaring another end leaves the first one, and its error with it.
-	// Past its live edge, which only a received copy declares with an error.
-	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
+	// A copy cut off past it leaves the first end, which no cutoff replaces.
+	tb.producer.abortAt({ group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
 	await settle();
 	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
-	expect(hooks.subscriberEndError(sub)).toBeUndefined();
+	expect(hooks.subscriberCutoff(sub)).toBeUndefined();
 
 	sub.close();
 	front.consumer.close();

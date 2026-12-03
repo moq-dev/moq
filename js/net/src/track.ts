@@ -28,6 +28,7 @@ import type { IetfVersion } from "./ietf/version.ts";
 import {
 	type Ask,
 	type Coverage,
+	type Cutoff,
 	cutRun,
 	type Dispositions,
 	type DropRun,
@@ -836,9 +837,9 @@ class TrackState {
 	// One past the highest group received, including evicted content.
 	received = new Signal(0n);
 	/**
-	 * The declared end, by {@link Producer.finishAt}, {@link Producer.fail}, or a clean close at
-	 * the head of the key after the highest produced, with the error the track ended with
-	 * there. One value, so a wake on it sees both. Mirrors the Rust `End`.
+	 * The declared bound: the clean end, by {@link Producer.finishAt} or a clean close at the head
+	 * of the key after the highest produced, or the cutoff {@link Producer.abortAt} declared, with
+	 * its error. One value, so a wake on it sees both. Mirrors the Rust `Limit` and `Cutoff`.
 	 */
 	end = new Signal<End | undefined>(undefined);
 	// A wire subscription's pending tail still owes a group below the end, so reaching the
@@ -870,18 +871,21 @@ class TrackState {
 	}
 }
 
-// A track's declared end. Mirrors the Rust `End`.
+// A track's declared exclusive bound: its clean end, or where its publisher was cut off. Mirrors
+// the Rust `Limit` and `Cutoff`.
 type End = {
-	// The exclusive end: no frame at or past it exists.
+	// The exclusive bound: no frame at or past it exists here.
 	at: Position;
-	// The error the track ended with at `at`, if it did not end cleanly: a reader reaching the
-	// end gets it instead of the end of stream, while everything below stays readable.
-	error?: Error;
-	// A received end, declared ahead of the group streams below it that QUIC may deliver in any
+	// Set when the bound is where the publisher was cut off ({@link Producer.abortAt}): a reader
+	// reaching it gets this error instead of the end of stream, while everything below stays
+	// readable. Unlike an end it is not final for the logical track: another route of the same
+	// broadcast may hold content past it.
+	cutoff?: Error;
+	// A received bound, declared ahead of the group streams below it that QUIC may deliver in any
 	// order: readers wait for a hole below it to fill, or for the track to close, rather than end
 	// at the boundary with groups still to arrive. Once the subscription feeding the copy ends
 	// cleanly (`settled`), nothing is owed and readers end at the boundary. `local` on a local
-	// track, which owes no tail. Mirrors the Rust `End::tail`.
+	// track, which owes no tail. Mirrors the Rust `Limit::tail`.
 	tail: "local" | "pending" | "settled";
 };
 
@@ -1269,8 +1273,10 @@ function givenUp(
 // Whether the live edge reached `end`, counting a gap up to it that was wholly given up, or a
 // received end's tail decides it instead: what it misses below is owed only while the feed may
 // still deliver it. Mirrors the Rust `TrackState::reaches`.
+// A local cutoff is reached at once: the publisher was cut off there, so nothing below it is owed
+// by the live edge, while fills still serve what it holds. Mirrors the Rust `is_complete`.
 function reaches(received: bigint, drops: DropSet, end: End, refused: readonly Run[] = []): boolean {
-	if (end.tail !== "local") return true;
+	if (end.tail !== "local" || end.cutoff) return true;
 	const final = finalKey(end.at);
 	if (received >= final) return true;
 	const given: Run[] = [];
@@ -1432,8 +1438,8 @@ export class Demand {
 
 	/**
 	 * Settles once the track's outcome is final: `null` once its declared end is reached and
-	 * settled (its error, if declared with one), or on a clean release, else the abort
-	 * {@link Error}. Never because readers left.
+	 * settled (a cutoff's error instead), or on a clean release, else the abort {@link Error}.
+	 * Never because readers left.
 	 */
 	get closed(): GetPromise<Error | null> {
 		return this.#state.outcome;
@@ -1982,7 +1988,7 @@ export class Producer {
 		hooks.producerLargest = (producer) => producer.#state.largest;
 		hooks.askProducer = (producer, ask) => producer.#ask(ask);
 		hooks.requestProducer = (producer, signal) => producer.#request(signal);
-		hooks.endTrack = (producer, end, error) => producer.#endPending(end, error);
+		hooks.endTrack = (producer, end, cutoff) => producer.#endPending(end, cutoff);
 		hooks.settleTail = (producer) => producer.#settleTail();
 		hooks.tailGrace = (producer) => producer.#grace();
 		hooks.proveTrack = (producer) => {
@@ -1992,7 +1998,11 @@ export class Producer {
 		provenOf = (producer) => producer.#proven;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.trackReleased = (producer) => producer.#state.closed;
-		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
+		hooks.trackFinished = (producer) => {
+			const end = producer.#state.end.peek();
+			return end !== undefined && !end.cutoff;
+		};
+		hooks.trackCutOff = (producer) => producer.#state.end.peek()?.cutoff !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
@@ -2336,8 +2346,8 @@ export class Producer {
 
 	/**
 	 * Settles once the track's outcome is final: `null` once its declared end is reached and
-	 * settled (every group below it finished; its error, if declared with one) or on a clean
-	 * release, else the abort {@link Error}. The producer stays open after a settled end, serving its cache.
+	 * settled (every group below it finished; a cutoff's error instead) or on a clean release,
+	 * else the abort {@link Error}. The producer stays open after a settled end, serving its cache.
 	 * Peek it synchronously (`undefined` while open), observe it reactively, or `await` it.
 	 */
 	get closed(): GetPromise<Error | null> {
@@ -3124,12 +3134,14 @@ export class Producer {
 		}
 	}
 
-	// Refuse a write once the track is closed, or at or past its declared end.
+	// Refuse a write once the track is closed, or at or past its declared bound: past a cutoff
+	// with the cutoff's error, as the Rust `past_bound`.
 	#writable(key: bigint): void {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
-		const end = this.#state.end.peek()?.at;
-		if (end !== undefined && key >= finalKey(end)) {
-			throw new Error(`sequence ${key} is at or past the track's end ${end.group}/${end.frame}`);
+		const end = this.#state.end.peek();
+		if (end !== undefined && key >= finalKey(end.at)) {
+			if (end.cutoff) throw end.cutoff;
+			throw new Error(`sequence ${key} is at or past the track's end ${end.at.group}/${end.at.frame}`);
 		}
 	}
 
@@ -3412,44 +3424,69 @@ export class Producer {
 	 * 89 at frames 0 to 4. Groups and frames below it are still accepted; anything
 	 * at or past it is refused. Unlike {@link close} it is not terminal: call `close()` once
 	 * the remaining groups are written. Readers end once the live edge reaches the end's
-	 * group, independently of closure. Throws if the track is closed, already has an end, or
-	 * `end` would orphan a group or frame already produced.
+	 * group, independently of closure. Throws if the track is closed, already has an end or a
+	 * cutoff, or `end` would orphan a group or frame already produced.
 	 *
-	 * Always a clean end; {@link fail} ends the track in error.
+	 * The end is final; {@link abortAt} marks where the publisher was cut off instead.
 	 */
 	finishAt(end: Position): void {
-		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
-		const declared = this.#state.end.peek()?.at;
-		if (declared !== undefined) throw new Error(`track already ends at ${declared.group}/${declared.frame}`);
-		this.#declareEnd(end, undefined, "local");
+		this.#declareLocal(end, undefined);
 	}
 
-	// The wire's end: repeating it is a no-op, and a mid-group end may refine the group
-	// boundary it falls just before. Either must carry the same error code. Mirrors the Rust
-	// `finish_at` on a `received()` copy. Only a wire subscription owes a tail below the end: a
-	// FETCH's end leaves nothing in flight, as the Rust `set_end` a fill declares. An end that
-	// lands after the track closed, such as a viewer releasing it while the marker was in
-	// flight, has nothing left to end.
-	#endPending(end: Position, error?: Error): void {
+	/**
+	 * Mark `at` as where this publisher was cut off with `error`, possibly ahead of the live edge:
+	 * a temporary position, past which content may still exist on another route of the same
+	 * broadcast. Mirrors the Rust `abort_at`.
+	 *
+	 * Unlike {@link abort}, the track keeps its history: readers and fetches still get every group
+	 * below `at`, and a reader reaching it gets `error` instead of the end of stream. Unlike
+	 * {@link finishAt}, it does not end the track for good: a relay reading this copy fails over
+	 * to another route for what lies past `at`, and the track is not listed as finished.
+	 *
+	 * Validated as {@link finishAt} is, which it cannot follow nor be followed by: a group or
+	 * frame at or past `at` is refused with `error`. Groups still open below it may finish, and
+	 * the track closes with `error` once they did and `close()` is called.
+	 */
+	abortAt(at: Position, error: Error): void {
+		this.#declareLocal(at, error);
+	}
+
+	#declareLocal(end: Position, cutoff: Error | undefined): void {
+		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
+		const declared = this.#state.end.peek();
+		if (declared !== undefined) {
+			const kind = declared.cutoff ? "is cut off" : "ends";
+			throw new Error(`track already ${kind} at ${declared.at.group}/${declared.at.frame}`);
+		}
+		this.#declareEnd(end, cutoff, "local");
+	}
+
+	// The wire's bound, a clean end or a cutoff: repeating it is a no-op, and a mid-group bound
+	// may refine the group boundary it falls just before. Either must be of the same kind, and a
+	// cutoff must carry the same error code. Mirrors the Rust `bound_at` on a `received()` copy.
+	// Only a wire subscription owes a tail below the bound: a FETCH's leaves nothing in flight, as
+	// the Rust `set_end` a fill declares. A bound that lands after the track closed, such as a
+	// viewer releasing it while the marker was in flight, has nothing left to bound.
+	#endPending(end: Position, cutoff?: Error): void {
 		const declared = this.#state.end.peek();
 		const code = (err?: Error) => (err === undefined ? undefined : toStreamCode(err));
 		const tail = this.#wire !== undefined ? "pending" : "local";
 		if (declared === undefined) {
 			if (this.#state.closed.peek() !== undefined) return;
-			this.#declareEnd(end, error, tail);
-		} else if (code(declared.error) !== code(error)) {
-			throw new ProtocolViolation(`conflicting track end error: ${error}`);
+			this.#declareEnd(end, cutoff, tail);
+		} else if (code(declared.cutoff) !== code(cutoff)) {
+			throw new ProtocolViolation(`conflicting track bound: ${cutoff ?? "end"}`);
 		} else if (declared.at.group !== end.group || declared.at.frame !== end.frame) {
 			if (declared.at.frame !== 0 || end.frame === 0 || finalKey(end) !== declared.at.group) {
-				throw new ProtocolViolation(`conflicting track end: ${end.group}/${end.frame}`);
+				throw new ProtocolViolation(`conflicting track bound: ${end.group}/${end.frame}`);
 			}
-			this.#declareEnd(end, error, declared.tail === "local" ? tail : declared.tail);
+			this.#declareEnd(end, declared.cutoff, declared.tail === "local" ? tail : declared.tail);
 		}
 		this.#owe();
 	}
 
 	// Settle a received copy's pending tail once its subscription finishes cleanly, preserving the
-	// declared end and error even when trailing keys were skipped, dropped, or never asked.
+	// declared bound even when trailing keys were skipped, dropped, or never asked.
 	#settleTail(): void {
 		const declared = this.#state.end.peek();
 		if (declared?.tail !== "pending") return;
@@ -3494,7 +3531,7 @@ export class Producer {
 	// write is still served, but the clean outcome stays final. Mirrors the Rust `latch_settled`.
 	#settle(): void {
 		if (this.#state.outcome.peek() === undefined && this.#settled())
-			this.#state.outcome.set(this.#state.end.peek()?.error ?? null);
+			this.#state.outcome.set(this.#state.end.peek()?.cutoff ?? null);
 	}
 
 	// Whether the pending tail misses a key from where the feed starts up to `final`: one
@@ -3593,7 +3630,7 @@ export class Producer {
 		return end !== undefined && reaches(this.#received, this.#state.drops, end) && !this.#owes(finalKey(end.at));
 	}
 
-	#declareEnd(end: Position, error: Error | undefined, tail: End["tail"]): void {
+	#declareEnd(end: Position, cutoff: Error | undefined, tail: End["tail"]): void {
 		const { group, frame } = end;
 		if (typeof group !== "bigint" || group < 0n || !Number.isSafeInteger(frame) || frame < 0) {
 			throw new RangeError(`invalid track end: ${group}/${frame}`);
@@ -3604,7 +3641,7 @@ export class Producer {
 		}
 		const cut = frame === 0 ? undefined : this.#cached.get(group)?.group;
 		if (cut) hooks.limitGroup(cut, frame);
-		const declared: End = { at: { group, frame }, error, tail };
+		const declared: End = { at: { group, frame }, cutoff, tail };
 		for (const state of [this.#state, ...this.#sinks]) state.end.set(declared);
 		this.#endLargest();
 	}
@@ -3637,9 +3674,9 @@ export class Producer {
 
 	/**
 	 * Declare the track's end after the highest key written, returning it as {@link Finished}.
-	 * A no-op once an end is declared or the track closed, so a cleanup path can finish whatever
-	 * the track's state. A track that closed first keeps its outcome and declares no end, so its
-	 * readers' `finished()` rejects.
+	 * A no-op once an end or a cutoff is declared or the track closed, so a cleanup path can
+	 * finish whatever the track's state. A track that closed first keeps its outcome and declares
+	 * no end, so its readers' `finished()` rejects.
 	 *
 	 * Not terminal: groups below the end may still be written. Readers end once the live edge
 	 * reaches it.
@@ -3647,21 +3684,6 @@ export class Producer {
 	finish(): Finished {
 		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
 			this.finishAt({ group: this.#received, frame: 0 });
-		return this;
-	}
-
-	/**
-	 * End the track with `error` after the highest key written, the end {@link finish}
-	 * declares, returning it as {@link Finished}. Mirrors the Rust `fail`.
-	 *
-	 * Unlike {@link abort}, the track keeps its history: readers still get every group below the
-	 * end, and a reader reaching the end gets `error` instead of the end of stream. Like
-	 * {@link finish}, a no-op once an end is declared or the track closed: the outcome already
-	 * given stands, so a cleanup path can fail whatever the track's state.
-	 */
-	fail(error: Error): Finished {
-		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
-			this.#declareEnd({ group: this.#received, frame: 0 }, error, "local");
 		return this;
 	}
 
@@ -3681,8 +3703,9 @@ export class Producer {
 	/**
 	 * Release this producer. Idempotent.
 	 *
-	 * With an end declared ({@link finish}, {@link finishAt}, or {@link fail}), the track ends
-	 * there and its subscribers drain to it. Without one, the track aborts: nothing finished it.
+	 * With an end declared ({@link finish} or {@link finishAt}), the track ends there and its
+	 * subscribers drain to it; with a cutoff ({@link abortAt}), they drain to it and get its
+	 * error. Without either, the track aborts: nothing finished it.
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) this.#close(undefined);
@@ -3695,13 +3718,15 @@ export class Producer {
 	#close(abort: Error | undefined) {
 		if (this.#state.closed.peek() !== undefined) return;
 		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
-		// when released cleanly at a declared end, and an abort never did.
-		const finished = abort === undefined && this.#state.end.peek() !== undefined;
+		// when released cleanly at a declared clean end, and an abort or a cutoff never did.
+		const declared = this.#state.end.peek();
+		const finished = abort === undefined && declared !== undefined && !declared.cutoff;
 		for (const listener of this.#onRelease.splice(0)) listener(finished);
 		// A gap past the grace was lost before the abort rather than cut off by it.
 		if (abort && this.#state.end.peek()?.tail === "pending") this.#arrivals.expire(now(), this.#grace());
+		// Only a clean end outlives the abort: past a cutoff, readers get an error either way.
 		let hidden: Error | undefined;
-		if (abort && (this.#state.outcome.peek() === null || this.#settled())) {
+		if (abort && !declared?.cutoff && (this.#state.outcome.peek() === null || this.#settled())) {
 			hidden = abort;
 			abort = undefined;
 		}
@@ -3716,7 +3741,7 @@ export class Producer {
 		closeTrackState(this.#state, abort);
 		if (this.#keptDrops() > kept) this.#rearmDrops(kept);
 		if (this.#state.outcome.peek() === undefined)
-			this.#state.outcome.set(abort ?? this.#state.end.peek()?.error ?? null);
+			this.#state.outcome.set(abort ?? this.#state.end.peek()?.cutoff ?? null);
 		// Closing a copy never supplies the missing tail of a group. Already finished groups
 		// ignore the abort and stay readable; unfinished ones retain their truncation cause.
 		const groupError =
@@ -6055,11 +6080,14 @@ export class Subscriber {
 
 	static {
 		makeSubscriber = (name, state) => new Subscriber(name, state);
-		hooks.subscriberEnd = (subscriber) =>
-			subscriber.#resume ? subscriber.#resume.end() : subscriber.#state.end.peek()?.at;
+		hooks.subscriberEnd = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.end();
+			const end = subscriber.#state.end.peek();
+			return end?.cutoff ? undefined : end?.at;
+		};
 		hooks.subscriberHoldings = (subscriber) => subscriber.#holdings();
-		hooks.subscriberEndError = (subscriber) =>
-			subscriber.#resume ? subscriber.#resume.endError() : subscriber.#state.end.peek()?.error;
+		hooks.subscriberCutoff = (subscriber) => subscriber.#cutoff();
+		hooks.reachedCutoff = (subscriber) => subscriber.#reachedCutoff()?.error;
 		hooks.askSubscriber = (subscriber, ask) => {
 			if (subscriber.#resume) subscriber.#resume.ask(ask);
 			else if (subscriber.#state.producer) hooks.askProducer(subscriber.#state.producer, ask);
@@ -6542,13 +6570,16 @@ export class Subscriber {
 	 *
 	 * Resolves as soon as the end is declared, which may be ahead of the live edge, so it
 	 * says nothing about every group having arrived: read until the cursor returns
-	 * `undefined` for that. Rejects with the abort, or if the track closes without an end.
+	 * `undefined` for that. Rejects with the abort, with the error of a cutoff
+	 * ({@link Producer.abortAt}), or if the track closes without an end.
 	 */
 	async finished(): Promise<Position> {
 		if (this.#resume) return this.#resume.finished();
 		for (;;) {
-			const end = this.#state.end.peek()?.at;
-			if (end !== undefined) return end;
+			const end = this.#state.end.peek();
+			// Only a clean end finishes a track: a cutoff is no end.
+			if (end?.cutoff) throw end.cutoff;
+			if (end !== undefined) return end.at;
 
 			const closed = this.#state.closed.peek();
 			if (closed instanceof Error) throw closed;
@@ -6854,15 +6885,31 @@ export class Subscriber {
 		}
 	}
 
-	// A drained read: the end of stream, or the error the track ended with once this reader's
-	// range reaches that end. A range short of the end never reaches the error.
+	// A drained read: the end of stream, or the cutoff's error once this reader's range reaches
+	// the cutoff. A range short of it never reaches the error.
 	#ended(): undefined {
-		const error = hooks.subscriberEndError(this);
-		if (error === undefined) return undefined;
-		const end = hooks.subscriberEnd(this);
+		const cut = this.#reachedCutoff();
+		if (cut) throw cut.error;
+		return undefined;
+	}
+
+	// Where the track was cut off, reached or not. A resumed reader's logical track is cut off
+	// only once no route continued past a copy's cutoff. Mirrors the Rust `Subscriber::cutoff`.
+	#cutoff(): Cutoff | undefined {
+		if (this.#resume) return this.#resume.cutoff();
+		const end = this.#state.end.peek();
+		// An abort keeps nothing of a cutoff: both are errors, and the abort's stands.
+		if (!end?.cutoff || this.#state.closed.peek() instanceof Error) return undefined;
+		return { at: end.at, error: end.cutoff };
+	}
+
+	// The cutoff, once the track reached it and this reader's range does. Mirrors the Rust
+	// `reached_cutoff`.
+	#reachedCutoff(): Cutoff | undefined {
+		const cut = this.#cutoff();
+		if (!cut || (!this.#resume && !this.#complete())) return undefined;
 		const cap = this.#cursor.peek().end;
-		if (end !== undefined && cap !== undefined && cap < finalKey(end)) return undefined;
-		throw error;
+		return cap !== undefined && cap < finalKey(cut.at) ? undefined : cut;
 	}
 
 	// Park until a group read may go differently.

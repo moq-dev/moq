@@ -18,6 +18,7 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
+	toStreamCode,
 	toTransport,
 } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
@@ -55,6 +56,7 @@ import {
 	encodeSubscribeResponse,
 	LiveRanges,
 	Subscribe,
+	SubscribeAbort,
 	SubscribeDrop,
 	SubscribeEnd,
 	SubscribeOk,
@@ -1984,6 +1986,31 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 	},
 );
 
+// Lite-07: past a SUBSCRIBE_ABORT the group may exist on another route, so a fetch fails with the
+// cutoff's error rather than as not found.
+test("a fetch past a SUBSCRIBE_ABORT fails with the cutoff's error", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(
+			request,
+			version,
+			[{ start: answer(version, 0n) }, { abort: new SubscribeAbort(0n, toStreamCode(failed)) }],
+			true,
+		);
+		await expect(fetch).rejects.toMatchObject({ code: failed.code });
+	} finally {
+		subscriber.close();
+	}
+});
+
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
@@ -2105,6 +2132,44 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		track.close();
 		subscriber.close();
 		installed.close();
+	}
+});
+
+// Lite-07: SUBSCRIBE_ABORT cuts the copy off where its publisher was: a reader gets the history
+// below it, then the error, and a cutoff is no end. The copy is let go once its tail settles rather
+// than kept as a finished serve, so its front moves past it.
+test("lite-07: SUBSCRIBE_ABORT cuts the copy off, keeping its history", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		await respond(request, version, [{ start: answer(version, 0n) }]);
+
+		const stream = handStream(version);
+		stream.write(await liteFrame(new Uint8Array([1])));
+		stream.finish();
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), stream.reader);
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(request, version, [{ abort: new SubscribeAbort(1n, toStreamCode(failed)) }]);
+		const group = await track.recvGroup();
+		expect(group?.start).toBe(0n);
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+		await expect(track.recvGroup()).rejects.toMatchObject({ code: failed.code });
+		await expect(track.finished()).rejects.toMatchObject({ code: failed.code });
+		expect(hooks.subscriberEnd(track)).toBeUndefined();
+		expect(hooks.subscriberCutoff(track)?.at).toEqual({ group: 1n, frame: 0 });
+
+		// Its tail settled, so the subscription FINs and lets the copy go at its cutoff.
+		await request.finished;
+		expect(await track.closed).toBeNull();
+	} finally {
+		track.close();
+		subscriber.close();
 	}
 });
 
@@ -4509,7 +4574,7 @@ test("an unknown subscribe response type closes the session", async () => {
 		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await (await opened(1)).reading;
 		// An unassigned response type is a session protocol violation.
-		streams[1].inbound.enqueue(new Uint8Array([6, 0]));
+		streams[1].inbound.enqueue(new Uint8Array([7, 0]));
 		expect(await track.closed).toBeInstanceOf(ProtocolViolation);
 		await drainReactions();
 		expect(closes.map((info) => info?.closeCode)).toEqual([SessionCode.ProtocolViolation]);

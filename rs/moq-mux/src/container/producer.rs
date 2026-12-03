@@ -1486,18 +1486,19 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed after
-	/// producing media worth keeping.
+	/// Cut the track off with `err` past its newest group ([`moq_net::track::Producer::abort_at`]),
+	/// for a source that failed after producing media worth keeping.
 	///
 	/// Unlike [`abort`](Self::abort), every group written stays readable and keeps being
-	/// served; a reader reaching the end gets `err` instead of the end of stream. Over IETF
+	/// served; a reader reaching the cutoff gets `err` instead of the end of stream. Over IETF
 	/// moq-transport, a remote subscriber is told only of a generic internal error.
 	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
 		self.end_with(Some(err))?;
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and end the track, cleanly or with `err`, for an owner that keeps this producer.
+	/// Flush and end the track cleanly, or cut it off with `err`, for an owner that keeps this
+	/// producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group ends with the cause rather than staying open.
@@ -1507,7 +1508,13 @@ where
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => drop(self.inner.clone().fail(err)?),
+			Some(err) => {
+				let at = self
+					.inner
+					.largest()
+					.map_or(0, |largest| largest.group.saturating_add(1));
+				self.inner.abort_at(moq_net::track::Position::group(at), err)?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join

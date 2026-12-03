@@ -2623,8 +2623,13 @@ async function servingGroup(track: TrackSubscriber): Promise<group.Consumer | un
 		if (recv.kind === "group") return recv.group;
 		if (recv.kind === "error") throw recv.error;
 		// A boundary only follows the source's real end. Its cached excluded groups
-		// cannot delay PUBLISH_DONE; while the source is live the cursor reports idle.
-		if (recv.kind === "done" || recv.kind === "boundary") return undefined;
+		// cannot delay PUBLISH_DONE; while the source is live the cursor reports idle. A read that
+		// ran out at a cutoff gets its error, which moq-transport has no message for.
+		if (recv.kind === "done" || recv.kind === "boundary") {
+			const cut = recv.kind === "done" ? hooks.reachedCutoff(track) : undefined;
+			if (cut) throw cut;
+			return undefined;
+		}
 		if (recv.kind === "drop") continue;
 		await new Promise<void>((resolve) => {
 			const dispose = hooks.groupChanged(track, () => {

@@ -6124,9 +6124,11 @@ test("reading a shed frame head requests refresh", async () => {
 	producer.close();
 });
 
-// A track ended by `fail` keeps the history below its end: a reader gets every group, then the
-// error, even one arriving after the producer closed.
-test("a failed track keeps its history", async () => {
+// A cutoff keeps the history below it: a reader gets every group, then the error, even one
+// arriving after the producer closed, while a group at or past it is refused with the error. A
+// cutoff is no end: the track is not finished, and no end follows it. Mirrors the Rust
+// `a_cutoff_keeps_its_history`.
+test("a cutoff keeps its history", async () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
 	for (const key of [0n, 1n]) {
 		const group = hooks.createEmpty(producer, key);
@@ -6135,7 +6137,11 @@ test("a failed track keeps its history", async () => {
 		group.finish();
 	}
 	const failed = new StreamError(StreamCode.app(7));
-	producer.fail(failed);
+	producer.abortAt({ group: 2n, frame: 0 }, failed);
+	expect(() => producer.abortAt({ group: 2n, frame: 0 }, failed)).toThrow();
+	expect(() => producer.finishAt({ group: 2n, frame: 0 })).toThrow();
+	expect(() => hooks.createEmpty(producer, 2n)).toThrow(failed);
+	expect(hooks.trackFinished(producer)).toBe(false);
 	producer.close();
 	expect(producer.closed.peek()).toBe(failed);
 
@@ -6144,6 +6150,7 @@ test("a failed track keeps its history", async () => {
 	expect((await arrival.recvGroup())?.start).toBe(1n);
 	expect((await arrival.recvGroup())?.start).toBe(0n);
 	await expect(arrival.recvGroup()).rejects.toBe(failed);
+	await expect(arrival.finished()).rejects.toBe(failed);
 
 	const ordered = producer.subscribe(replay).ordered();
 	expect((await ordered.nextGroup())?.start).toBe(0n);
@@ -6159,18 +6166,30 @@ test("a failed track keeps its history", async () => {
 	expect(polledOrdered.tryNextGroup()?.start).toBe(0n);
 	expect(polledOrdered.tryNextGroup()?.start).toBe(1n);
 	expect(() => polledOrdered.tryNextGroup()).toThrow(failed);
+
+	// A range short of the cutoff never reaches the error.
+	const short = producer.subscribe(
+		withMax({ ranges: [{ start: 0n, end: 0n }], delay: { max: Duration.millis(30_000) } }),
+	);
+	expect((await short.recvGroup())?.start).toBe(0n);
+	expect(await short.recvGroup()).toBeUndefined();
 });
 
-// `fail` ends where `finish` would, after the highest group written, so a late group below it is
-// still taken. Like `finish`, it leaves whatever outcome was already given.
-test("fail ends at the live edge and leaves an end already given", async () => {
+// A local cutoff past groups the live edge never produced settles once its open groups do: nothing
+// below it is owed, while a late group below it is still taken. An abort after it keeps nothing of
+// it: both are errors, and the abort's stands. Mirrors the Rust
+// `a_local_cutoff_settles_over_a_missing_tail`.
+test("a local cutoff settles over a missing tail", async () => {
 	const failed = new StreamError(StreamCode.app(7));
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
-	const latest = hooks.createEmpty(producer, 2n);
-	latest.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
-	latest.finish();
-	producer.fail(failed);
-	expect(() => hooks.createEmpty(producer, 3n)).toThrow();
+	const open = hooks.createEmpty(producer, 2n);
+	producer.abortAt({ group: 5n, frame: 0 }, failed);
+	expect(producer.closed.peek()).toBeUndefined();
+	open.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
+	open.finish();
+	expect(await producer.closed).toBe(failed);
+	expect(() => hooks.createEmpty(producer, 5n)).toThrow(failed);
+	expect(() => producer.finish()).not.toThrow();
 	const late = hooks.createEmpty(producer, 1n);
 	late.writeFrame(textFrame("b", Timestamp.fromMillis(1)));
 	late.finish();
@@ -6178,21 +6197,13 @@ test("fail ends at the live edge and leaves an end already given", async () => {
 	expect((await sub.recvGroup())?.start).toBe(2n);
 	expect((await sub.recvGroup())?.start).toBe(1n);
 	await expect(sub.recvGroup()).rejects.toBe(failed);
-	producer.close();
 
-	// An end already declared stands: the track still finishes cleanly.
-	const finished = new TrackProducer("finished").accept({ timescale: Timescale.MILLI, maxAge: null });
-	finished.finish();
-	finished.fail(failed);
-	finished.close();
-	expect(finished.closed.peek()).toBeNull();
-
-	// So does an abort.
-	const aborted = new TrackProducer("aborted").accept({ timescale: Timescale.MILLI, maxAge: null });
 	const cause = new StreamError(StreamCode.app(6));
-	aborted.abort(cause);
-	aborted.fail(failed);
-	expect(aborted.closed.peek()).toBe(cause);
+	producer.abort(cause);
+	const after = producer.subscribe(withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(30_000) } }));
+	expect((await after.recvGroup())?.start).toBe(2n);
+	expect((await after.recvGroup())?.start).toBe(1n);
+	await expect(after.recvGroup()).rejects.toBe(cause);
 });
 
 // An appended first group skips every key below it, down to 0: a time-keyed track's first group

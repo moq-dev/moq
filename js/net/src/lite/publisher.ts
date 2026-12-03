@@ -84,6 +84,7 @@ import {
 	requestedRange,
 	requestedRanges,
 	type Subscribe,
+	SubscribeAbort,
 	SubscribeDrop,
 	SubscribeEnd,
 	SubscribeOk,
@@ -97,12 +98,12 @@ import {
 import { TrackInfo as TrackInfoMessage, type Track as TrackMessage } from "./track.ts";
 import { encodeTracksEvent, type Tracks as TracksMessage, type TracksEvent as TracksMessageEvent } from "./tracks.ts";
 import {
+	hasAbort,
 	hasAnnounceId,
 	hasAnnounceOk,
 	hasCompression,
 	hasDatagrams,
 	hasDatagramTracks,
-	hasEndError,
 	hasGroupEnd,
 	hasLargest,
 	hasLengthFirst,
@@ -2220,8 +2221,7 @@ export class Publisher {
 		// does. Mirrors the Rust `TrackRun::resolve_empty`.
 		const resolveEmpty = async (): Promise<boolean | undefined> => {
 			if (!hasRanges(this.version) || ![...unstarted.values()].some((ask) => ask.oldest)) return undefined;
-			if (newest() !== undefined || !hooks.knowsEdge(track) || hooks.subscriberEnd(track) !== undefined)
-				return undefined;
+			if (newest() !== undefined || !hooks.knowsEdge(track) || bounded()) return undefined;
 			if (!(await resolveStart(0n, undefined))) return false;
 			for (const [id, ask] of [...unstarted]) {
 				if (!ask.oldest || !controls.holds(id)) continue;
@@ -2283,20 +2283,22 @@ export class Publisher {
 			return sendHole(start, end, hole);
 		};
 
-		// The track's exclusive final boundary. A Rust subscriber feeds SUBSCRIBE_END
-		// straight into finish_at, so it must name the track's boundary (which counts
-		// datagram sequences too), not the delivered range: a subscription cap can hold
-		// produced groups back. The latest() fallback covers a subscription torn down
-		// before the producer declared it.
-		// Lite cannot name a frame, so a mid-group end rounds up past its group, whose own
+		// The track's exclusive final boundary: its clean end, or where its publisher was cut off.
+		// A Rust subscriber feeds SUBSCRIBE_END straight into finish_at, so it must name the
+		// track's boundary (which counts datagram sequences too), not the delivered range: a
+		// subscription cap can hold produced groups back. The latest() fallback covers a
+		// subscription torn down before the producer declared it.
+		// Lite cannot name a frame, so a mid-group bound rounds up past its group, whose own
 		// stream FIN says where it stops.
 		const boundary = () => {
-			const end = hooks.subscriberEnd(track);
+			const end = hooks.subscriberEnd(track) ?? hooks.subscriberCutoff(track)?.at;
 			return end ? finalKey(end) : (hooks.latestKey(track) ?? -1n) + 1n;
 		};
+		// Whether the track declared its bound, a clean end or a cutoff.
+		const bounded = () => hooks.subscriberEnd(track) !== undefined || hooks.subscriberCutoff(track) !== undefined;
 
-		// Declare the boundary immediately; groups below it can still be in flight. Lite-07 carries
-		// an errored end's error with it, which older versions reset with once the end is reached.
+		// Declare the boundary immediately; groups below it can still be in flight. Lite-07 names a
+		// cutoff with SUBSCRIBE_ABORT, which older versions reset with once the cutoff is reached.
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
@@ -2315,11 +2317,12 @@ export class Publisher {
 					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
-			const endError = hooks.subscriberEndError(track);
-			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
-			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
-			);
+			const cut = hooks.subscriberEnd(track) === undefined ? hooks.subscriberCutoff(track) : undefined;
+			const resp: SubscribeResponse =
+				cut && hasAbort(this.version)
+					? { abort: new SubscribeAbort(end, toStreamCode(servedError(cut.error))) }
+					: { end: new SubscribeEnd(end) };
+			return controls.response(encodeSubscribeResponse(stream, resp, this.version));
 		};
 
 		// The FIN tells the subscriber every group is accounted for, so it waits until each group
@@ -2349,13 +2352,16 @@ export class Publisher {
 				for (const close of dispose) close();
 			}
 		};
-		// Before lite-07 an errored end is only the reset at that end: a clean SUBSCRIBE_END sent
-		// early could let the subscriber settle before the reset arrives. A subscription capped
-		// short of the end is owed no error, so its boundary goes out.
-		const declareEarly = () =>
-			hasEndError(this.version) ||
-			!hooks.subscriberEndError(track) ||
-			(bounds.endGroup !== undefined && bounds.endGroup + 1n < boundary());
+		// Before lite-07 a cutoff is only the reset reaching it: a clean SUBSCRIBE_END sent early
+		// could let the subscriber settle before the reset arrives. A subscription capped short of
+		// the cutoff is owed no error, so its end goes out.
+		const declareEarly = () => hasAbort(this.version) || hooks.subscriberEnd(track) !== undefined || !cutoffOwed();
+		// The cutoff a subscription reaching it is owed, before lite-07 as the reset at it.
+		const cutoffOwed = () => {
+			const cut = hooks.subscriberCutoff(track);
+			if (!cut || (bounds.endGroup !== undefined && bounds.endGroup + 1n < finalKey(cut.at))) return undefined;
+			return cut;
+		};
 
 		// One ranking for the whole subscription, shared by every group it serves.
 		const priority = new Priority(track, publisher);
@@ -2590,9 +2596,16 @@ export class Publisher {
 					if (resolved) continue;
 				}
 				if (answer.kind === "waiting") answer.first = undefined;
-				const recv = held
+				const polled = held
 					? ({ kind: "group", group: held.group } as const)
 					: hooks.tryRecvGroup(track, emitRange);
+				// A resumed reader's front that found no route past a copy's cutoff fails the read
+				// there, which SUBSCRIBE_ABORT names: it finishes like a clean end. Otherwise reaching
+				// it is the error, which resets. Mirrors the Rust `poll_recv_next`.
+				const recv =
+					polled.kind === "error" && hasAbort(this.version) && hooks.reachedCutoff(track)
+						? ({ kind: "done" } as const)
+						: polled;
 				switch (recv.kind) {
 					case "error":
 						throw recv.error;
@@ -2625,8 +2638,8 @@ export class Publisher {
 								continue;
 							}
 						}
-						// A declared end goes out while lower groups are still being produced.
-						if (!endSent && hooks.subscriberEnd(track) !== undefined && declareEarly()) {
+						// A declared bound goes out while lower groups are still being produced.
+						if (!endSent && bounded() && declareEarly()) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2709,13 +2722,8 @@ export class Publisher {
 						await park();
 						continue;
 					case "done": {
-						const endError = hooks.subscriberEndError(track);
-						if (
-							endError &&
-							!hasEndError(this.version) &&
-							(bounds.endGroup === undefined || bounds.endGroup + 1n >= boundary())
-						)
-							throw endError;
+						const cut = hooks.subscriberEnd(track) === undefined && !hasAbort(this.version) && cutoffOwed();
+						if (cut) throw cut.error;
 						// A relay's copy places a range only as its upstream would, so one its upstream has yet
 						// to answer may start below every group held: nothing it owes is final until then.
 						if (awaitsUpstream()) {

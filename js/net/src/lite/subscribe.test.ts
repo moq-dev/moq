@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { ProtocolViolation } from "../error.ts";
+import { ProtocolViolation, StreamCode, toStreamCode } from "../error.ts";
 import { NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
@@ -25,6 +25,7 @@ import {
 	requestedRange,
 	requestedRanges,
 	Subscribe,
+	SubscribeAbort,
 	SubscribeDrop,
 	SubscribeEnd,
 	SubscribeOk,
@@ -566,15 +567,28 @@ test("SubscribeEnd round-trips on draft-05", async () => {
 	expect(got.end.group).toBe(7n);
 });
 
-test("SubscribeEnd carries its error on draft-07", async () => {
-	// Type, length, exclusive final group, then the error code + 1, 0 for a clean end.
-	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 2, 7, 0]));
-	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) })).toEqual(new Uint8Array([1, 2, 7, 72]));
-	const got = await responseRoundtrip(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) });
-	if (!("end" in got)) throw new Error("expected end");
-	expect([got.end.group, got.end.error]).toEqual([7n, 71]);
-	// An older version has nowhere to carry it.
-	await expect(encode(Version.DRAFT_06, { end: new SubscribeEnd(7n, 71) })).rejects.toThrow();
+test("SubscribeEnd and SubscribeAbort on draft-07", async () => {
+	// Type, length, exclusive final group: an end is clean and final.
+	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 1, 7]));
+	const end = await responseRoundtrip(Version.DRAFT_07, { end: new SubscribeEnd(7n) });
+	if (!("end" in end)) throw new Error("expected end");
+	expect(end.end.group).toBe(7n);
+	// Type, length, the cutoff's group, then its error code.
+	expect(await encode(Version.DRAFT_07, { abort: new SubscribeAbort(7n, 71) })).toEqual(
+		new Uint8Array([6, 2, 7, 71]),
+	);
+	const abort = await responseRoundtrip(Version.DRAFT_07, { abort: new SubscribeAbort(7n, 71) });
+	if (!("abort" in abort)) throw new Error("expected abort");
+	expect([abort.abort.group, abort.abort.error]).toEqual([7n, 71]);
+	expect(toStreamCode(abort.abort.cause())).toBe(StreamCode.app(7));
+	// An older version has no such message.
+	await expect(encode(Version.DRAFT_06, { abort: new SubscribeAbort(7n, 71) })).rejects.toThrow();
+	await expect(
+		decodeSubscribeResponse(
+			new Reader(undefined, new Uint8Array([6, 2, 7, 71]), Version.DRAFT_06),
+			Version.DRAFT_06,
+		),
+	).rejects.toThrow(ProtocolViolation);
 });
 
 // Lite-07 names a drop, a skip, and a stale verdict each under a type of its own, with no error

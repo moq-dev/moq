@@ -1680,7 +1680,9 @@ export class Subscriber {
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
 				entry.fills?.finishFeed();
-				if (entry.feedEnded || (entry.fills && !entry.fills.isEmpty())) {
+				// A copy cut off is let go instead, which closes it at its cutoff: its front then moves
+				// past it to a route that may continue, while its readers keep what it holds.
+				if (!hooks.trackCutOff(producer) && (entry.feedEnded || (entry.fills && !entry.fills.isEmpty()))) {
 					if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 					await this.#serveFinished(broadcast, consumed, entry, demand, responsesEnded);
 				}
@@ -2429,12 +2431,15 @@ export class Subscriber {
 						target.dropped ??= refused;
 						if (target.taken) hooks.abortGroup(target.producer, refused);
 					}
-				} else if ("end" in resp) {
+				} else if ("end" in resp || "abort" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 					ended = true;
-					if (resp.end.group <= key) {
+					const group = "end" in resp ? resp.end.group : resp.abort.group;
+					if (group <= key) {
 						entry.tail.account(key, key + 1n);
-						refused ??= new NotFound(`group ${key}`);
+						// Past a cutoff the group may exist elsewhere, so the fill fails with the cutoff's
+						// error rather than as not found.
+						refused ??= "abort" in resp ? resp.abort.cause() : new NotFound(`group ${key}`);
 					}
 				} else {
 					throw new ProtocolViolation("unexpected fetch subscribe response");
@@ -3030,11 +3035,12 @@ export class Subscriber {
 				// refused for now rather than answered.
 				entry.tail.drop(start, end);
 				giveUp(start, end, passing(cause));
-			} else if ("end" in resp) {
+			} else if ("end" in resp || "abort" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
-				// Nothing at or past the track's end will be produced.
-				const end = max(resp.end.group, groups.start);
+				// Nothing at or past the track's end will be produced, nor delivered here past where its
+				// publisher was cut off.
+				const end = max("end" in resp ? resp.end.group : resp.abort.group, groups.start);
 				giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
 			} else {
 				throw new ProtocolViolation("unexpected recovery subscribe response");
@@ -3228,15 +3234,18 @@ export class Subscriber {
 					if (entry.requested !== undefined && start !== undefined)
 						entry.tail.account(entry.requested, start);
 				}
-			} else if ("end" in resp) {
+			} else if ("end" in resp || "abort" in resp) {
+				// SUBSCRIBE_ABORT bounds the copy as SUBSCRIBE_END does, at where the publisher was cut
+				// off (lite-07 only), which the copy's readers reach as the error rather than the end.
 				if (entry.end !== undefined) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
-				entry.end = resp.end.group;
+				entry.end = "end" in resp ? resp.end.group : resp.abort.group;
 				// A local close can win the race with the response; there is nothing left to end.
 				if (hooks.trackReleased(entry.track).peek() !== undefined) continue;
 				try {
 					// Lower groups may still be on the wire behind a higher one, so readers hold
 					// at a hole below the end until the tail settles.
-					hooks.endTrack(entry.track, { group: entry.end, frame: 0 }, resp.end.cause());
+					const cutoff = "abort" in resp ? resp.abort.cause() : undefined;
+					hooks.endTrack(entry.track, { group: entry.end, frame: 0 }, cutoff);
 				} catch (err) {
 					// lite-05 specified an inclusive end, and @moq/net 0.1.3 to 0.1.9 sent one, so
 					// there an end below a received group only costs the early boundary: the FIN

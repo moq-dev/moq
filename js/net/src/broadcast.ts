@@ -9,7 +9,7 @@ import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type * as Identity from "./identity.ts";
-import { holeError, hooks } from "./internal.ts";
+import { finalKey, holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
@@ -356,7 +356,13 @@ async function fetchGroup(
 			await untilAborted(subscriber.info(), options.signal);
 			asked = hooks.askFetch(subscriber, key);
 		}
-		if (asked !== true) throw new NotFound(`group ${key}`);
+		// Past a cutoff the group may exist elsewhere, so the reader gets the cutoff's error rather
+		// than a verdict that it does not.
+		const missing = (): Error => {
+			const cut = hooks.subscriberCutoff(subscriber);
+			return cut && key >= finalKey(cut.at) ? cut.error : new NotFound(`group ${key}`);
+		};
+		if (asked !== true) throw missing();
 		for (;;) {
 			const recv = hooks.tryRecvGroup(subscriber, true);
 			switch (recv.kind) {
@@ -385,7 +391,7 @@ async function fetchGroup(
 				case "error":
 					throw recv.error;
 				case "done":
-					throw new NotFound(`group ${key}`);
+					throw missing();
 			}
 			await untilAborted(changed(subscriber), options.signal);
 		}

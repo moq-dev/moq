@@ -972,10 +972,14 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
 							given_up(old.groups, Refusal::Stale);
 						}
-						// Nothing at or past the track's end will be produced.
-						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
-							given_up(finish.group.max(groups.start)..groups.end, Refusal::Lost);
-							active.end = Some(finish);
+						// Nothing at or past the track's end will be produced, nor delivered here past
+						// where its publisher was cut off.
+						Recv::Message(
+							lite::SubscribeResponse::End(lite::SubscribeEnd { group })
+							| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. }),
+						) if active.end.is_none() => {
+							given_up(group.max(groups.start)..groups.end, Refusal::Lost);
+							active.end = Some(lite::SubscribeEnd { group });
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}
 						// A second START or END, or a START for a range it never asked.

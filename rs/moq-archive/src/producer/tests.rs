@@ -750,17 +750,17 @@ async fn markers_wait_for_the_listing_to_end() {
 	assert!(complete(&store).await);
 }
 
-/// A track that ends with an error records that error, though every group below the end stays.
+/// A track cut off with an error records that error, though every group below the cutoff stays.
 #[tokio::test(start_paused = true)]
-async fn an_errored_end_records_its_error() {
+async fn a_cutoff_records_its_error() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&video).await;
 	group(&video, &[(0, "a")]);
 	group(&video, &[(1000, "b")]);
-	let _video = video.fail(moq_net::Error::App(7)).unwrap();
+	video.abort_at(Position::group(1001), moq_net::Error::App(7)).unwrap();
 	settle().await;
 	broadcast.close();
 	finished(task).await;

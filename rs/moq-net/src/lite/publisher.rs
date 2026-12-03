@@ -2680,10 +2680,7 @@ impl Request for SubscribeServe {
 							if let Some(span) = span {
 								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: span }))?;
 							}
-							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd {
-								group: end,
-								error: None,
-							}))?;
+							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd { group: end }))?;
 							Poll::Ready(Ok(ControlFlow::Break(())))
 						}
 					};
@@ -3619,7 +3616,7 @@ mod test {
 		// With no more groups ready yet, the declared boundary surfaces even though the
 		// track isn't finished (group 6 is still outstanding).
 		match recv_next(&mut subscriber, true).await.unwrap() {
-			Recv::Boundary(end) => assert_eq!(end.group, 7),
+			Recv::Boundary(Boundary::End(7)) => {}
 			_ => panic!("expected the future boundary"),
 		}
 
@@ -3640,13 +3637,14 @@ mod test {
 		}
 	}
 
-	/// Without the end error on the wire, an errored end is not declared early: a clean
-	/// boundary could let the subscriber settle before the reset at the end arrives.
+	/// Without SUBSCRIBE_ABORT on the wire, a cutoff is never sent as a clean boundary, which
+	/// could let the subscriber settle before the reset at the cutoff arrives: a local cutoff,
+	/// reached at once, resets.
 	#[kio::test]
-	async fn recv_next_withholds_an_errored_boundary_without_the_end_error() {
+	async fn recv_next_resets_at_a_cutoff_without_subscribe_abort() {
 		use futures::FutureExt;
 
-		for (end_error, capped) in [(false, false), (true, false), (false, true)] {
+		for (abort, capped) in [(false, false), (true, false), (false, true)] {
 			let mut producer = track_producer("test");
 			let subscriber = producer.subscribe(None);
 			// A range that stops short of the end is owed no error, so its boundary goes out.
@@ -3654,17 +3652,15 @@ mod test {
 				true => subscriber.with_range(..3),
 				false => subscriber,
 			};
-			producer.end_at(track::Position::group(7), Some(Error::App(7))).unwrap();
+			producer.abort_at(track::Position::group(7), Error::App(7)).unwrap();
 			let next = |subscriber: &mut track::Subscriber| {
-				kio::wait(|waiter| poll_recv_next(subscriber, Admit::All, true, end_error, waiter)).now_or_never()
+				kio::wait(|waiter| poll_recv_next(subscriber, Admit::All, true, abort, waiter)).now_or_never()
 			};
-			match (end_error || capped, next(&mut subscriber)) {
-				(true, Some(Ok(Recv::Boundary(end)))) => {
-					assert_eq!(end.group, 7);
-					assert_eq!(end.error.is_some(), end_error);
-				}
-				(false, None) => {}
-				_ => panic!("end_error={end_error} capped={capped}: unexpected boundary"),
+			match next(&mut subscriber) {
+				Some(Ok(Recv::Boundary(Boundary::Abort(7, StreamError::App(7))))) if abort => {}
+				Some(Ok(Recv::Boundary(Boundary::End(7)))) if capped => {}
+				Some(Err(Error::App(7))) if !abort && !capped => {}
+				_ => panic!("abort={abort} capped={capped}: unexpected boundary"),
 			}
 		}
 	}
@@ -4894,8 +4890,33 @@ impl Stamp {
 )]
 enum Recv {
 	Group(group::Consumer),
-	Boundary(lite::SubscribeEnd),
+	Boundary(Boundary),
 	Finished,
+}
+
+/// The track's bound as the subscription forwards it.
+#[derive(Debug)]
+enum Boundary {
+	/// SUBSCRIBE_END: the track's clean end, for good.
+	End(u64),
+	/// SUBSCRIBE_ABORT: where the publisher was cut off.
+	Abort(u64, StreamError),
+}
+
+impl Boundary {
+	/// The exclusive final group.
+	fn group_mut(&mut self) -> &mut u64 {
+		match self {
+			Self::End(group) | Self::Abort(group, _) => group,
+		}
+	}
+
+	fn response(self) -> lite::SubscribeResponse {
+		match self {
+			Self::End(group) => lite::SubscribeResponse::End(lite::SubscribeEnd { group }),
+			Self::Abort(group, error) => lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, error }),
+		}
+	}
 }
 
 /// The group boundary SUBSCRIBE_END carries. Lite cannot name a frame, so a mid-group end
@@ -4921,13 +4942,13 @@ fn final_key(end: track::Position) -> u64 {
 /// SUBSCRIBE_END as soon as the ending is known rather than waiting for the live edge to reach
 /// it. The caller clears `emit_boundary` after the first boundary so it fires once.
 ///
-/// When `end_error` is set, the boundary carries the error an errored end has, and reaching
-/// that end finishes like a clean one. Otherwise reaching it is the error, which resets.
+/// When `abort` is set, a cutoff goes out as SUBSCRIBE_ABORT, and reaching it finishes like a
+/// clean end. Otherwise reaching it is the error, which resets.
 fn poll_recv_next(
 	track: &mut track::Subscriber,
 	admit: Admit,
 	emit_boundary: bool,
-	end_error: bool,
+	abort: bool,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Recv, Error>> {
 	{
@@ -4941,29 +4962,27 @@ fn poll_recv_next(
 		match next {
 			Poll::Ready(Ok(Some(group))) => return Poll::Ready(Ok(Recv::Group(group))),
 			Poll::Ready(Ok(None)) => groups_finished = true,
-			Poll::Ready(Err(_)) if end_error && track.ended_with_error() => groups_finished = true,
+			Poll::Ready(Err(_)) if abort && track.reached_cutoff() => groups_finished = true,
 			Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 			Poll::Pending => {}
 		}
 		// No live data ready: report the boundary (if declared) before signalling Finished, so a
 		// future boundary reaches the subscriber while the trailing groups are still in flight.
 		if emit_boundary && let Poll::Ready(res) = track.poll_finished(waiter) {
-			let error = track.end_error();
-			// Without the end error on the wire, an errored end is only the reset at that end: a
-			// clean boundary sent early could let the subscriber settle before the reset arrives.
-			// A range that stops short of the end is owed no error, so its boundary goes out.
-			let withheld = !end_error
-				&& !groups_finished
-				&& error.is_some()
-				&& res.as_ref().is_ok_and(|end| track.reaches(final_key(*end)));
-			if !withheld {
-				let error = error.filter(|_| end_error);
-				return Poll::Ready(res.map(|end| {
-					Recv::Boundary(lite::SubscribeEnd {
-						group: final_key(end),
-						error: error.as_ref().map(StreamError::from),
-					})
-				}));
+			let boundary = match (res, track.cutoff()) {
+				(Ok(end), _) => Some(Boundary::End(final_key(end))),
+				(Err(_), Some((at, err))) => match final_key(at) {
+					fin if abort => Some(Boundary::Abort(fin, StreamError::from(&err))),
+					// Without SUBSCRIBE_ABORT on the wire, a cutoff is only the reset reaching it: a
+					// clean end sent early could let the subscriber settle before the reset
+					// arrives. A range that stops short of it is owed no error, so its end goes out.
+					fin if track.reaches(fin) => None,
+					fin => Some(Boundary::End(fin)),
+				},
+				(Err(err), None) => return Poll::Ready(Err(err)),
+			};
+			if let Some(boundary) = boundary {
+				return Poll::Ready(Ok(Recv::Boundary(boundary)));
 			}
 		}
 		if groups_finished {
@@ -5735,7 +5754,7 @@ enum Single {
 		skipped: RangeMap<u64, Hole>,
 		/// The track's end, declared meanwhile. A SUBSCRIBE_END ahead of the START says no group
 		/// was served, so it waits for the start, or goes out alone once none can arrive.
-		held_end: Option<lite::SubscribeEnd>,
+		held_end: Option<lite::SubscribeResponse>,
 	},
 	/// Reported: delivery starts at this group.
 	Started(u64),
@@ -6964,8 +6983,8 @@ impl TrackRun {
 			(Some(_), None) => Admit::None,
 			(Some(_), Some(waiting)) => Admit::Above(waiting),
 		};
-		let end_error = self.ctx.version.has_end_error();
-		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, end_error, waiter);
+		let abort = self.ctx.version.has_abort();
+		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, abort, waiter);
 		// With nothing left to hand out, no group that gave way waits unread.
 		if polled.is_pending() && matches!(admit, Admit::Best) {
 			self.gave_way = false;
@@ -7026,7 +7045,7 @@ impl TrackRun {
 						}
 					}
 				}
-				Recv::Boundary(mut end) => {
+				Recv::Boundary(mut boundary) => {
 					// The track declared its exclusive final key. Forward it now,
 					// even if trailing groups (below it) are still in flight, then
 					// keep serving them until the live edge reaches the boundary.
@@ -7037,8 +7056,8 @@ impl TrackRun {
 					// the stream's own end is dropped, and no later datagram is sent. Keys below
 					// that end stay open, since the stream's groups may be in flight.
 					if let Some(datagrams) = self.datagrams.take() {
-						let (combined, span) = datagrams.settle(end.group);
-						end.group = combined;
+						let (combined, span) = datagrams.settle(*boundary.group_mut());
+						*boundary.group_mut() = combined;
 						if let Some(span) = span {
 							let hole = Hole::Drop;
 							match self.answer.is_unresolved() {
@@ -7049,9 +7068,10 @@ impl TrackRun {
 							}
 						}
 					}
+					let end = boundary.response();
 					match &mut self.answer {
 						Answer::Single(Single::Waiting { held_end, .. }) => *held_end = Some(end),
-						_ => writer.buffer(&lite::SubscribeResponse::End(end))?,
+						_ => writer.buffer(&end)?,
 					}
 				}
 				Recv::Finished => {
@@ -7101,7 +7121,7 @@ impl TrackRun {
 						if let Answer::Single(Single::Waiting { held_end, .. }) = &mut self.answer
 							&& let Some(end) = held_end.take()
 						{
-							writer.buffer(&lite::SubscribeResponse::End(end))?;
+							writer.buffer(&end)?;
 						}
 						return Poll::Ready(Ok(ControlFlow::Break(())));
 					}
@@ -7703,7 +7723,7 @@ impl TrackRun {
 				self.name_skipped(start, &skipped, writer)?;
 				// An end declared while this start was held follows it.
 				if let Some(end) = held_end {
-					writer.buffer(&lite::SubscribeResponse::End(end))?;
+					writer.buffer(&end)?;
 				}
 				return Ok(());
 			}
@@ -13752,7 +13772,7 @@ mod serve_group_test {
 		// of zero, which the end gives up on at once, and SUBSCRIBE_END at 3.
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 1, 2, 0, 1, 2, 3, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 1, 2, 0, 1, 1, 3]
 		);
 	}
 
@@ -16662,7 +16682,7 @@ mod serve_group_test {
 				.now_or_never()
 				.is_none()
 		);
-		assert_eq!(*log.writes.lock().unwrap(), [1, 2, 0, 0]);
+		assert_eq!(*log.writes.lock().unwrap(), [1, 1, 0]);
 	}
 
 	/// A declared end is sent before stream credit, and a group that expires first is dropped.
@@ -16689,7 +16709,7 @@ mod serve_group_test {
 		assert_eq!(
 			*log.writes.lock().unwrap(),
 			// The OLD (5) names groups [0, 1), judged under the reader's max age of zero.
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0],
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2],
 			"the expired group is dropped and the end precedes stream credit"
 		);
 
@@ -16701,7 +16721,7 @@ mod serve_group_test {
 		assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2]
 		);
 	}
 }

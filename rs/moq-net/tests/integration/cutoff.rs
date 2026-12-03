@@ -1,8 +1,8 @@
 #![cfg(feature = "async")]
 
-//! A track that ends with an error keeps its history across a hop: a subscriber reads every
-//! group below the end, then the error, and so does one subscribing after the first ended.
-//! Before lite-07 the end has nowhere to carry its error, so the subscription resets with it.
+//! A cutoff keeps its history across a hop: a subscriber reads every group below it, then the
+//! error, and so does one subscribing after the first ended. Before lite-07 there is no
+//! SUBSCRIBE_ABORT to carry it, so the subscription resets with the error.
 
 use crate::WithMax as _;
 use crate::support;
@@ -76,7 +76,7 @@ fn history() -> Vec<(u64, Vec<Vec<u8>>)> {
 /// track, so the hop reads it to its end. With the SUBSCRIBE first, the publisher's groups
 /// also beat its TRACK_INFO, so they park on it and the end lands as the accept unparks them.
 #[kio::test]
-async fn an_errored_end_keeps_its_history_across_a_hop() {
+async fn a_cutoff_keeps_its_history_across_a_hop() {
 	for (name, subscribe_first) in [("moq-lite-07-wip", false), ("moq-lite-07-wip", true)] {
 		let label = format!("{name} subscribe_first={subscribe_first}");
 		let version: Version = name.parse().unwrap();
@@ -87,7 +87,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 		let info = moq_net::track::Info::default()
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_max_age(None);
-		let track = broadcast.broadcast().create_track("video", info).unwrap();
+		let mut track = broadcast.broadcast().create_track("video", info).unwrap();
 		broadcast.announce().unwrap();
 		for _ in 0..GROUPS {
 			let mut group = track.append_next(FRAMES[0]).unwrap();
@@ -96,7 +96,9 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 			}
 			group.finish().unwrap();
 		}
-		let track = track.fail(Error::App(7)).unwrap();
+		track
+			.abort_at(moq_net::track::Position::group(GROUPS), Error::App(7))
+			.unwrap();
 
 		let subscriber = produce_origin(2);
 		let mut options = MockConnectOptions::new(version);
@@ -139,7 +141,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 				false => assert!(err.is_some(), "{label} {what}: ended cleanly"),
 			}
 		}
-		// Lite-07 ends the subscription after SUBSCRIBE_END rather than resetting it.
+		// Lite-07 cuts the subscription off with SUBSCRIBE_ABORT rather than resetting it.
 		let reset = session.server_transport.resets().contains(&(64 + 7));
 		assert_eq!(
 			reset,

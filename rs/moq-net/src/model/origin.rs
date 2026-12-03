@@ -4513,6 +4513,9 @@ struct TrackIo {
 	/// subscription that query made.
 	copy: Option<(u64, track::Consumer, track::Resolving)>,
 	held: Option<super::resume::Held>,
+	/// Where the copy that ended last was cut off, if it was: a front failing the track then
+	/// cuts the logical track off there too, so its readers keep its history across a hop.
+	cutoff: Option<track::Position>,
 	/// Whether the track had a reader as of the last demand edge.
 	wanted: bool,
 }
@@ -4588,11 +4591,17 @@ impl TrackIo {
 					None => request.reject(err),
 				}
 			}
-			Logical::Accepted(accepted) => {
-				let _ = match &result {
-					Ok(()) => accepted.finish().map(drop),
+			Logical::Accepted(mut accepted) => {
+				let _ = match (&result, self.cutoff) {
+					(Ok(()), _) => accepted.finish().map(drop),
+					// No route continued past the copy's cutoff: the track is cut off there too, its
+					// history still read, and a hop downstream is told so.
+					(Err(err), Some(at)) => match accepted.abort_at(at, err.clone()) {
+						Ok(()) => Ok(()),
+						Err(_) => accepted.abort(err.clone()),
+					},
 					// A failed track refuses newcomers too, so they ask afresh.
-					Err(err) => accepted.abort(err.clone()),
+					(Err(err), None) => accepted.abort(err.clone()),
 				};
 				self.routes.end(result);
 			}
@@ -4819,7 +4828,7 @@ enum FrontStep {
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
-	Ended(track::Key, u64, Result<(), Error>, bool),
+	Ended(track::Key, u64, Result<(), Error>, bool, Option<track::Position>),
 	Demand(track::Key),
 	Holders,
 	/// The broadcast closed: nobody can hold it again.
@@ -5173,9 +5182,10 @@ impl FrontServe {
 				}
 				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
 				// Settled once the copy closes: a group still open below a declared end is
-				// owed until then, and a session closing first means it never came.
+				// owed until then, and a session closing first means it never came. Or once it
+				// reaches a cutoff its producer keeps open, past which another route may continue.
 				if let Some((source, copy, _)) = &io.copy
-					&& copy.poll_closed(waiter).is_ready()
+					&& (copy.poll_closed(waiter).is_ready() || copy.poll_cut_off(waiter).is_ready())
 				{
 					let result = match copy.poll_complete(&kio::Waiter::noop()) {
 						Poll::Ready(result) => result,
@@ -5186,7 +5196,8 @@ impl FrontServe {
 						}
 					};
 					let delivered = copy.latest_key().is_some();
-					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
+					let cutoff = copy.cutoff().map(|(at, _)| at).filter(|_| result.is_err());
+					return Some(FrontStep::Ended(name.clone(), *source, result, delivered, cutoff));
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -5689,6 +5700,7 @@ impl kio::Task for FrontServe {
 							staged: None,
 							copy: None,
 							held: None,
+							cutoff: None,
 							wanted: false,
 						},
 					);
@@ -5784,11 +5796,15 @@ impl kio::Task for FrontServe {
 						result,
 					}
 				}
-				FrontStep::Ended(name, source, result, delivered) => {
+				FrontStep::Ended(name, source, result, delivered, cutoff) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					io.copy = None;
 					io.held = None;
+					// Each move past a cutoff must get further than the last: a route still cut off
+					// where it was is its verdict, not one to ask again.
+					let moved = cutoff.is_some_and(|at| io.cutoff.is_none_or(|last| at > last));
+					io.cutoff = cutoff;
 					// A copy that failed may have failed with its route, which the table can
 					// already have replaced: the front takes that change first, so it fails over
 					// to the replacement rather than giving up on the route that died.
@@ -5802,6 +5818,7 @@ impl kio::Task for FrontServe {
 						closing,
 						result,
 						delivered,
+						cutoff: moved,
 					}
 				}
 				FrontStep::Demand(name) => {
@@ -9556,6 +9573,7 @@ mod tests {
 				staged: None,
 				copy: None,
 				held: None,
+				cutoff: None,
 				wanted: true,
 			};
 			let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
