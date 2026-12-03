@@ -19,7 +19,7 @@ export default class extends HTMLElement {
 	constructor();
 	get announce(): AnnounceMode;
 	set announce(value: AnnounceMode);
-	attributeChangedCallback(name: "source" | "url" | "stats" | "announce" | "name" | "backend" | "versions" | "muted" | "invisible" | "preview" | "echo-path" | "idle", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "source" | "url" | "stats" | "muted" | "announce" | "name" | "backend" | "versions" | "invisible" | "preview" | "echo-path" | "idle", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Encoder;
 	get backend(): Preview.Backend;
 	set backend(value: Preview.Backend);

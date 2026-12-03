@@ -108,6 +108,7 @@ type Catalog = {
     "version": number | undefined,
     "broadcast": string,
   }> | undefined,
+  "composition": Composition | undefined,
   // ... application extensions ...
 }
 ~~~
@@ -410,6 +411,46 @@ Lists external broadcasts (e.g., transcoder outputs) for lazy selection, each ca
 - An include's rendition IDs stay scoped to its own catalog; unavailable includes do not invalidate the listing catalog; nested `include` maps are not expanded automatically.
 
 
+## Composition {#composition}
+
+An optional `composition` presents independently timed broadcasts over a main broadcast (the program).
+The composition clock is the program's clock. The publisher MUST list the program's renditions in the normal catalog sections with their `broadcast` references, so a consumer can play the program alone.
+A publisher MUST use a timed catalog track. Each update replaces the composition at its catalog timestamp ({{catalog}}).
+On a scale-less track or an unsupported composition version, the consumer MUST report the condition, ignore the composition, and play the ordinary renditions. It MUST inspect the composition version before interpreting the rest of the section.
+
+~~~
+{
+  "composition": {
+    "version": 2,
+    "canvas": { "width": 1920, "height": 1080 },
+    "start": 12000000,
+    "program": { "broadcast": "." },
+    "sources": {
+      "guest": { "broadcast": "../guests/alice", "offset": -1500,
+                 "priority": -3, "toggle": true,
+                 "sound": { "gain": 0.8, "pan": -0.2, "delay": 80000 } }
+    },
+    "pictures": [
+      { "source": "guest",
+        "rect": { "x": 1280, "y": 720, "width": 640, "height": 360 } }
+    ]
+  }
+}
+~~~
+
+- `version` is a required unsigned integer independent of the catalog draft version. This section specifies version 2.
+- `canvas` gives the program width and height in pixels (positive unsigned 32-bit integers). `start` is the scene's start on the program clock. All composition times are whole microseconds exactly representable as JSON safe integers.
+- `program` and each entry in the optional `sources` map carry a required relative `broadcast` ({{field-broadcast}}) and an optional `instance` (publisher-named MoQ stream identity). A consumer MUST apply the same containment check as for includes. When an identity is present, only that stream matches; relay-minted identities MUST NOT be published here.
+- Each source keeps its own catalog settings and PTS timeline. After timescale conversion, add its signed `offset` (default 0) to its PTS to obtain composition time. The program's offset is always zero. The composer MUST update the offset when a source restarts on a different timeline.
+- Listing a source MUST NOT subscribe to it. A source's signed 8-bit `priority` adjusts each track's normal subscription priority, saturating at the limits (default 0). A viewer MAY disable a source with `toggle: true` (default false), releasing its subscriptions. Several pictures of a source share its subscription.
+- A source contributes audio only when it has a `sound` object. Its required `gain` is a nonnegative linear multiplier. Optional `muted` (default false) silences it, `delay` (default 0, nonnegative) holds it back after applying the source offset, and `pan` ranges from -1 (left) through 0 (center, default) to 1 (right). For stereo output, pan mono at constant power (left cosine and right sine of (pan + 1) times pi/4); for stereo input, leave the near side at unity and multiply the far side by cos(a) minus sin(a), where a is the absolute pan times pi/4.
+
+The optional `pictures` array gives back-to-front drawing order over the program. Each picture MUST name a `source` key and have a `rect` with numeric `x`, `y`, `width`, and `height` in canvas pixels from the top left (positive width and height). Stretch the cropped source to that rectangle. A picture with `visible: false` stays in the list but is hidden (default true).
+An optional `crop` gives the fractions removed from the `left`, `right`, `top`, and `bottom` (each defaults to zero); they MUST be nonnegative and opposing edges MUST sum to less than one. Optional `filters` is an ordered array of objects with `kind: "opacity"` and numeric `amount` from zero through one; each multiplies the picture's alpha.
+
+A picture's optional `keyframes` array is ordered by nondecreasing `at` (required, nonnegative time since `start`). Each pose adds its numeric `x`, `y`, `width`, and `height` to the resting rectangle (defaults 0; a nonpositive resulting size draws nothing), applies its `crop` to the remaining image, then applies its `filters` after the picture's.
+Hold the first pose before its time and the last pose after its time. At equal times use the last pose at that time. Between poses, interpolate offsets, crop edges, and corresponding opacity amounts with the destination's `ease`: `linear`, `in` (cubic), `out` (reversed cubic), or `in_out` (default, cubic in and out over equal halves). If filter list lengths differ, switch lists at the eased midpoint.
+
 # Media Statistics and Viewer Feedback {#media-stats}
 Optional root `stats: { "track": "stats.json" }` names the publisher's own snapshot track (covering only renditions that publisher writes).
 Optional root `echo: { "path": "viewers" }` (resolved and root-contained per {{field-broadcast}}) solicits viewer feedback: viewers MAY announce `{echo_path}/{name}.echo` containing a `feedback.json` track and no catalog (readers identify feedback broadcasts by the `.echo` suffix on the final segment).
@@ -575,6 +616,8 @@ This document has no IANA actions.
 
 ## moq-hang-04
 {:numbered="false"}
+
+- Added the timed composition catalog section for independent source broadcasts.
 
 - Added `transport.sentBytes` and `transport.uptime`.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.

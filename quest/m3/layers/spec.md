@@ -47,7 +47,6 @@ viewers.
 
 ## Waiting
 
-- moq-dev/studio: the studio publishes a provisional composition and its
-  `moq-studio --watch` prototype plays it, planned as
-  `quest/m2/compose/layout.md` there. Check: that quest's file is gone from
-  moq-dev/studio's `main` because its PR merged.
+- Maintainer: The prototype writes keyframe times and audio delays as human-readable duration strings, while its clock start and source offsets are integer microseconds. Which representation should hang standardize for keyframe times and delays?
+  - Integer microseconds for both (Recommended) - gives every composition time one unit across Rust and JavaScript.
+  - Keep the prototype's duration strings - preserves those two fields verbatim and requires a shared duration grammar.

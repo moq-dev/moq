@@ -6,12 +6,14 @@ import { $brand } from "zod/mini";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
 import { Net } from "@moq/hang";
+import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBase64 } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
+import { ZodMiniInt } from "zod/mini";
 import { ZodMiniInt32 } from "zod/mini";
 import { ZodMiniLiteral } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
@@ -179,6 +181,79 @@ export const ColorSchema: ZodMiniObject<{
 		limited: "limited";
 	}>>;
 	transfer: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
+}, $strip>;
+
+export type Composition = infer<typeof CompositionSchema>;
+
+export const CompositionSchema: ZodMiniObject<{
+	canvas: ZodMiniObject<{
+		height: ZodMiniInt;
+		width: ZodMiniInt;
+	}, $strip>;
+	pictures: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		crop: ZodMiniOptional<ZodMiniObject<{
+			bottom: ZodMiniOptional<ZodMiniNumber<number>>;
+			left: ZodMiniOptional<ZodMiniNumber<number>>;
+			right: ZodMiniOptional<ZodMiniNumber<number>>;
+			top: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
+		filters: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+			amount: ZodMiniNumber<number>;
+			kind: ZodMiniLiteral<"opacity">;
+		}, $strip>>>;
+		keyframes: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+			at: ZodMiniInt;
+			crop: ZodMiniOptional<ZodMiniObject<{
+				bottom: ZodMiniOptional<ZodMiniNumber<number>>;
+				left: ZodMiniOptional<ZodMiniNumber<number>>;
+				right: ZodMiniOptional<ZodMiniNumber<number>>;
+				top: ZodMiniOptional<ZodMiniNumber<number>>;
+			}, $strip>>;
+			ease: ZodMiniOptional<ZodMiniEnum<{
+				in: "in";
+				in_out: "in_out";
+				linear: "linear";
+				out: "out";
+			}>>;
+			filters: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+				amount: ZodMiniNumber<number>;
+				kind: ZodMiniLiteral<"opacity">;
+			}, $strip>>>;
+			height: ZodMiniOptional<ZodMiniNumber<number>>;
+			width: ZodMiniOptional<ZodMiniNumber<number>>;
+			x: ZodMiniOptional<ZodMiniNumber<number>>;
+			y: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>>;
+		rect: ZodMiniObject<{
+			height: ZodMiniNumber<number>;
+			width: ZodMiniNumber<number>;
+			x: ZodMiniNumber<number>;
+			y: ZodMiniNumber<number>;
+		}, $strip>;
+		source: ZodMiniString<string>;
+		visible: ZodMiniOptional<ZodMiniBoolean<boolean>>;
+	}, $strip>>>;
+	program: ZodMiniObject<{
+		broadcast: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
+		instance: ZodMiniOptional<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<Net.Identity.Named, string>>>;
+	}, $strip>;
+	sources: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<{
+		[k: string]: {
+			broadcast: RelativeBroadcast;
+			instance?: Net.Identity.Named | undefined;
+			offset?: number | undefined;
+			priority?: number | undefined;
+			sound?: {
+				delay?: number | undefined;
+				gain: number;
+				muted?: boolean | undefined;
+				pan?: number | undefined;
+			} | undefined;
+			toggle?: boolean | undefined;
+		};
+	}, Record<string, unknown>>>>;
+	start: ZodMiniInt;
+	version: ZodMiniLiteral<2>;
 }, $strip>;
 
 export type Container = infer<typeof ContainerSchema>;
@@ -367,6 +442,76 @@ export const RootSchema: ZodMiniObject<{
 			track?: string | undefined;
 		}>, Record<string, unknown>>>;
 	}, $strip>>;
+	composition: ZodMiniOptional<ZodMiniPipe<ZodMiniTransform<unknown, unknown>, ZodMiniOptional<ZodMiniObject<{
+		canvas: ZodMiniObject<{
+			height: ZodMiniInt;
+			width: ZodMiniInt;
+		}, $strip>;
+		pictures: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+			crop: ZodMiniOptional<ZodMiniObject<{
+				bottom: ZodMiniOptional<ZodMiniNumber<number>>;
+				left: ZodMiniOptional<ZodMiniNumber<number>>;
+				right: ZodMiniOptional<ZodMiniNumber<number>>;
+				top: ZodMiniOptional<ZodMiniNumber<number>>;
+			}, $strip>>;
+			filters: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+				amount: ZodMiniNumber<number>;
+				kind: ZodMiniLiteral<"opacity">;
+			}, $strip>>>;
+			keyframes: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+				at: ZodMiniInt;
+				crop: ZodMiniOptional<ZodMiniObject<{
+					bottom: ZodMiniOptional<ZodMiniNumber<number>>;
+					left: ZodMiniOptional<ZodMiniNumber<number>>;
+					right: ZodMiniOptional<ZodMiniNumber<number>>;
+					top: ZodMiniOptional<ZodMiniNumber<number>>;
+				}, $strip>>;
+				ease: ZodMiniOptional<ZodMiniEnum<{
+					in: "in";
+					in_out: "in_out";
+					linear: "linear";
+					out: "out";
+				}>>;
+				filters: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+					amount: ZodMiniNumber<number>;
+					kind: ZodMiniLiteral<"opacity">;
+				}, $strip>>>;
+				height: ZodMiniOptional<ZodMiniNumber<number>>;
+				width: ZodMiniOptional<ZodMiniNumber<number>>;
+				x: ZodMiniOptional<ZodMiniNumber<number>>;
+				y: ZodMiniOptional<ZodMiniNumber<number>>;
+			}, $strip>>>;
+			rect: ZodMiniObject<{
+				height: ZodMiniNumber<number>;
+				width: ZodMiniNumber<number>;
+				x: ZodMiniNumber<number>;
+				y: ZodMiniNumber<number>;
+			}, $strip>;
+			source: ZodMiniString<string>;
+			visible: ZodMiniOptional<ZodMiniBoolean<boolean>>;
+		}, $strip>>>;
+		program: ZodMiniObject<{
+			broadcast: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
+			instance: ZodMiniOptional<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<Net.Identity.Named, string>>>;
+		}, $strip>;
+		sources: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<{
+			[k: string]: {
+				broadcast: RelativeBroadcast;
+				instance?: Net.Identity.Named | undefined;
+				offset?: number | undefined;
+				priority?: number | undefined;
+				sound?: {
+					delay?: number | undefined;
+					gain: number;
+					muted?: boolean | undefined;
+					pan?: number | undefined;
+				} | undefined;
+				toggle?: boolean | undefined;
+			};
+		}, Record<string, unknown>>>>;
+		start: ZodMiniInt;
+		version: ZodMiniLiteral<2>;
+	}, $strip>>>>;
 	echo: ZodMiniOptional<ZodMiniObject<{
 		path: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
 	}, $strip>>;

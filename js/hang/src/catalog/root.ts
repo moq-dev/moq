@@ -5,6 +5,7 @@ import { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { AudioSchema } from "./audio.ts";
 import { BinarySchema } from "./binary.ts";
+import { CompositionSchema } from "./composition.ts";
 import { EchoSchema } from "./echo.ts";
 import { TRACK } from "./format.ts";
 import { IncludeSchema } from "./include.ts";
@@ -76,6 +77,21 @@ export const RootSchema = z.looseObject({
 	text: z.optional(TextSchema),
 	json: z.optional(JsonSchema),
 	binary: z.optional(BinarySchema),
+	composition: z.optional(
+		z.pipe(
+			z.transform((value: unknown) => {
+				if (typeof value === "object" && value !== null && "version" in value) {
+					const version = value.version;
+					if (typeof version === "number" && Number.isSafeInteger(version) && version >= 0 && version !== 2) {
+						console.warn(`unsupported composition version ${version}, playing the program alone`);
+						return undefined;
+					}
+				}
+				return value;
+			}),
+			z.optional(CompositionSchema),
+		),
+	),
 	include: z.optional(renditions(IncludeSchema, "include")),
 	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
 });
@@ -213,6 +229,7 @@ export function encode(root: Root): Root {
 		value.text = { ...value.text, renditions: versioned(unwrapped(value.text.renditions), entryVersion) };
 	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
 	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
+	if (value.composition) value.composition = CompositionSchema.parse(value.composition);
 	if (value.include) value.include = versioned(value.include, () => undefined);
 	return value;
 }
@@ -244,6 +261,11 @@ export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 	for (const section of sections) {
 		for (const { broadcast } of Object.values(section ?? {})) {
 			if (broadcast && Path.tryResolve(base, broadcast) === undefined) throw new EscapingBroadcast(broadcast);
+		}
+	}
+	if (root.composition) {
+		for (const { broadcast } of [root.composition.program, ...Object.values(root.composition.sources ?? {})]) {
+			if (Path.tryResolve(base, broadcast) === undefined) throw new EscapingBroadcast(broadcast);
 		}
 	}
 	if (root.echo && Path.tryResolve(base, root.echo.path) === undefined) throw new EscapingBroadcast(root.echo.path);
@@ -284,7 +306,13 @@ export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchCo
 		for (;;) {
 			const next = await (holds ? consumer.next() : consumer.latest());
 			if (!next) return;
-			yield { value: checkResolvable(checkRenditions(next.value), broadcast.path), at: next.at };
+			const value = checkResolvable(checkRenditions(next.value), broadcast.path);
+			if (next.at.scale === undefined && value.composition) {
+				console.warn("composition on an untimed catalog, playing the program alone");
+				yield { value: { ...value, composition: undefined }, at: next.at };
+			} else {
+				yield { value, at: next.at };
+			}
 		}
 	} finally {
 		consumer.close();

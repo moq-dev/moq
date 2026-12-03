@@ -40,7 +40,7 @@ impl CatalogExt for () {}
 /// The default extension stays `()` (unknown sections dropped); opt into `Extra` explicitly.
 ///
 /// `version`, `video`, `audio`, `sync`, `text`, `archive`, `clock`, `media`, `json`, `binary`,
-/// `stats`, `echo`, `include`, and the retired `timeline` key are reserved, so decoding and
+/// `stats`, `echo`, `include`, `composition`, and the retired `timeline` key are reserved, so decoding and
 /// [`set`](Self::set) reject them to keep the wire JSON free of duplicate or retired keys. The
 /// exceptions are a root `clock` and `media`, which each held the clock before `sync`: an older
 /// publisher's is dropped on decode, so its media still plays.
@@ -93,7 +93,7 @@ impl Extra {
 
 	/// Set (or replace) a section. Errors if `name` collides with a reserved member of either
 	/// catalog: hang's root `version` and base sections
-	/// (`video`/`audio`/`sync`/`text`/`archive`/`clock`/`media`/`json`/`binary`/`stats`/`echo`/`include`),
+	/// (`video`/`audio`/`sync`/`text`/`archive`/`clock`/`media`/`json`/`binary`/`stats`/`echo`/`include`/`composition`),
 	/// the retired `timeline` key that the wire format forbids beside `archive`, or a root member
 	/// MSF defines ([`moq_msf::reserved_root`]).
 	///
@@ -172,7 +172,17 @@ mod test {
 
 		// Every hang root, the retired keys, and every MSF root.
 		let hang = [
-			"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
+			"version",
+			"video",
+			"audio",
+			"sync",
+			"text",
+			"json",
+			"binary",
+			"stats",
+			"echo",
+			"include",
+			"composition",
 		];
 		let retired = ["archive", "clock", "media", "timeline"];
 		let msf = ["generatedAt", "isComplete", "tracks", "initDataList"];

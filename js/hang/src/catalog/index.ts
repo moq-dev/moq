@@ -29,6 +29,7 @@ export type { AudioConfig } from "./audio.ts";
 export { AudioConfigSchema, AudioSchema } from "./audio.ts";
 export * from "./binary.ts";
 export * from "./clock.ts";
+export * from "./composition.ts";
 export * from "./container.ts";
 export * from "./echo.ts";
 export * from "./format.ts";

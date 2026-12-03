@@ -79,6 +79,9 @@ pub struct Catalog<E = ()> {
 	/// see [`Include`](crate::catalog::Include). Omitted from the wire when empty.
 	pub include: std::collections::BTreeMap<String, crate::catalog::Include>,
 
+	/// The timed composition over the main program.
+	pub composition: Option<super::Composition>,
+
 	/// Application-defined root sections, flattened alongside the base catalog sections.
 	///
 	/// The root `version` and every section name are reserved: serializing fails if the extension
@@ -159,6 +162,9 @@ struct Wire<E> {
 	)]
 	include: std::collections::BTreeMap<String, crate::catalog::Include>,
 
+	#[serde(default, deserialize_with = "crate::catalog::deserialize_some")]
+	composition: Option<super::Composition>,
+
 	#[serde(flatten, serialize_with = "serialize_ext")]
 	ext: E,
 
@@ -168,8 +174,18 @@ struct Wire<E> {
 }
 
 /// The root members this specification defines: `version` and each [`Wire`] section.
-pub(crate) const RESERVED: [&str; 10] = [
-	"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
+pub(crate) const RESERVED: [&str; 11] = [
+	"version",
+	"video",
+	"audio",
+	"sync",
+	"text",
+	"json",
+	"binary",
+	"stats",
+	"echo",
+	"include",
+	"composition",
 ];
 
 /// Refuse an extension member the specification reserves. One beside a section would write a
@@ -201,6 +217,7 @@ impl<E> From<Wire<E>> for Catalog<E> {
 			stats,
 			echo,
 			include,
+			composition,
 			ext,
 			skipped,
 		} = wire;
@@ -214,6 +231,7 @@ impl<E> From<Wire<E>> for Catalog<E> {
 			stats,
 			echo,
 			include,
+			composition,
 			ext,
 			skipped,
 		}
@@ -222,6 +240,9 @@ impl<E> From<Wire<E>> for Catalog<E> {
 
 impl<E: Serialize> Serialize for Catalog<E> {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+		if let Some(composition) = &self.composition {
+			composition.check().map_err(serde::ser::Error::custom)?;
+		}
 		Wire::serialize(self, serializer)
 	}
 }
@@ -370,6 +391,7 @@ impl<E> Catalog<E> {
 			stats,
 			echo,
 			include,
+			composition,
 			ext: _,
 			skipped,
 		} = self;
@@ -383,6 +405,7 @@ impl<E> Catalog<E> {
 			stats: stats.clone(),
 			echo: echo.clone(),
 			include: include.clone(),
+			composition: composition.clone(),
 			ext: (),
 			skipped: skipped.clone(),
 		}
@@ -450,8 +473,21 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 		// Checked, so taken out of what an extension would otherwise receive.
 		if let Some(root) = value.as_object_mut() {
 			root.remove("version");
+			if let Some(version) = root
+				.get("composition")
+				.and_then(|c| c.get("version"))
+				.and_then(|v| v.as_u64())
+				&& version <= super::MAX_SAFE_INTEGER
+				&& version != u64::from(super::composition::Version)
+			{
+				tracing::warn!(version, "unsupported composition version, playing the program alone");
+				root.remove("composition");
+			}
 		}
 		let mut catalog: Self = Wire::deserialize(value)?;
+		if let Some(composition) = &catalog.composition {
+			composition.check().map_err(|err| crate::Error::Json(err.into()))?;
+		}
 		catalog.skipped = probe.skipped;
 		Ok(catalog)
 	}
@@ -1727,6 +1763,7 @@ mod test {
 			stats: catalog.stats.clone(),
 			echo: catalog.echo.clone(),
 			include: catalog.include.clone(),
+			composition: catalog.composition.clone(),
 			ext: (),
 			skipped: catalog.skipped.clone(),
 		};

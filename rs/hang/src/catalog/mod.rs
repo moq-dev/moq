@@ -8,6 +8,7 @@
 mod audio;
 mod binary;
 mod clock;
+pub mod composition;
 mod consumer;
 mod container;
 mod echo;
@@ -29,6 +30,7 @@ mod video;
 pub use audio::*;
 pub use binary::*;
 pub use clock::*;
+pub use composition::Composition;
 pub use consumer::*;
 pub use container::*;
 pub use echo::*;

@@ -71,9 +71,12 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		let Some(moq_json::Timed { value, at }) = next else {
 			return Poll::Ready(Ok(None));
 		};
-		let catalog = Catalog::from_value(value)?;
+		let mut catalog = Catalog::from_value(value)?;
 		catalog.check_renditions()?;
 		check_resolvable(&self.base, &catalog)?;
+		if at.scale().is_none() && catalog.composition.take().is_some() {
+			tracing::warn!("composition on an untimed catalog, playing the program alone");
+		}
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
 }
@@ -108,6 +111,14 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 	{
 		if !rel.is_empty() && base.try_resolve(rel).is_none() {
 			return Err(crate::Error::EscapingBroadcast(rel.to_string()));
+		}
+	}
+
+	if let Some(c) = &catalog.composition {
+		for stream in std::iter::once(&c.program).chain(c.sources.values().map(|source| &source.stream)) {
+			if base.try_resolve(&stream.broadcast).is_none() {
+				return Err(crate::Error::EscapingBroadcast(stream.broadcast.to_string()));
+			}
 		}
 	}
 
@@ -290,5 +301,46 @@ mod test {
 			consumer.next().await,
 			Err(crate::Error::UnsupportedVersion(5))
 		));
+	}
+}
+
+#[cfg(test)]
+mod composition_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn an_untimed_track_delivers_only_the_program() {
+		let mut info = moq_net::broadcast::Info::new();
+		info.path = Path::from_static("show/composition");
+		let broadcast = info.produce();
+		let track = broadcast
+			.create_track(Catalog::DEFAULT_NAME, moq_net::track::Info::default())
+			.unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
+		let bytes = include_str!("../../fixtures/catalog-composition.json");
+		let frame = moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), bytes);
+		track.append_group(frame).unwrap().finish().unwrap();
+		let timed = consumer.next().await.unwrap().unwrap();
+		assert!(timed.at.scale().is_none());
+		assert!(timed.value.composition.is_none());
+		assert!(timed.value.video.renditions.contains_key("main"));
+	}
+
+	#[test]
+	fn reads_the_mix_and_keeps_the_program_for_an_unknown_version() {
+		let bytes = include_bytes!("../../fixtures/catalog-composition.json");
+		let catalog = Catalog::<()>::from_slice(bytes).unwrap();
+		let mix = catalog.composition.as_ref().unwrap();
+		assert_eq!(mix.sources["guest"].offset, -1500);
+		assert_eq!(mix.pictures[0].source, mix.pictures[1].source);
+		assert_eq!(Catalog::<()>::from_slice(&catalog.to_vec().unwrap()).unwrap(), catalog);
+		assert!(check_resolvable(&Path::from_static("show/composition"), &catalog).is_ok());
+		assert!(check_resolvable(&Path::from_static("composition"), &catalog).is_err());
+
+		let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+		value["composition"] = serde_json::json!({"version": 3, "sources": false});
+		let future = Catalog::<()>::from_value(value).unwrap();
+		assert!(future.composition.is_none());
+		assert_eq!(future.video, catalog.video);
 	}
 }

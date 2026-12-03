@@ -6436,5 +6436,151 @@
 		"name": "binary delay 2^53 - 1",
 		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740991 } } } },
 		"binary": ["probe"]
+	},
+	{
+		"name": "composition picture must name a source",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"pictures": [
+					{
+						"source": "cam",
+						"rect": {
+							"x": 0,
+							"y": 0,
+							"width": 1,
+							"height": 1
+						}
+					}
+				]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "composition rectangle must be an object",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"cam": {
+						"broadcast": "cam"
+					}
+				},
+				"pictures": [
+					{
+						"source": "cam",
+						"rect": [0, 0, 1, 1]
+					}
+				]
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "composition sound rejects out-of-range pan",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"mic": {
+						"broadcast": "mic",
+						"sound": {
+							"gain": 1,
+							"pan": 2
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "composition offset must survive JSON",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"cam": {
+						"broadcast": "cam",
+						"offset": -9007199254740992
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "composition keyframes must be ordered",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"cam": {
+						"broadcast": "cam"
+					}
+				},
+				"pictures": [
+					{
+						"source": "cam",
+						"rect": {
+							"x": 0,
+							"y": 0,
+							"width": 1,
+							"height": 1
+						},
+						"keyframes": [
+							{
+								"at": 1
+							},
+							{
+								"at": 0
+							}
+						]
+					}
+				]
+			}
+		},
+		"refused": true
 	}
 ]
