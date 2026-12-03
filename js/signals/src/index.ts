@@ -730,7 +730,7 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 export class Effect {
 	// Catches effects that are garbage collected without being closed.
 	static #finalizer = new FinalizationRegistry<Error>((origin) => {
-		console.warn(`Signals was garbage collected without being closed:\n${origin.stack}`);
+		console.warn(`Effect was garbage collected without being closed:\n${origin.stack}`);
 	});
 
 	#fn?: (effect: Effect) => void;
@@ -1049,8 +1049,7 @@ export class Effect {
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
 	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.subscribe called when closed, running once");
-			fn(signal.peek());
+			console.warn("Effect.subscribe called when closed, ignoring");
 			return;
 		}
 
@@ -1137,7 +1136,7 @@ export class Effect {
 		options?: boolean | AddEventListenerOptions,
 	): void {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.eventListener called when closed, ignoring");
+			console.warn("Effect.event called when closed, ignoring");
 			return;
 		}
 

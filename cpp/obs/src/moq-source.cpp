@@ -32,6 +32,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "moq-dial.h"
 #include "moq-implementation.h"
 #include "moq-source.h"
 #include "moq-url.h"
@@ -194,6 +195,7 @@ struct moq_source {
 	// Settings - current active connection settings
 	std::string url;
 	std::string broadcast;
+	std::string token;
 	bool keylog = false;
 
 	// The current connection, or null while disconnected. A continuation for any
@@ -323,14 +325,23 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	const char *broadcast_value = obs_data_get_string(settings, "broadcast");
 	const std::string url = url_value ? url_value : "";
 	const std::string broadcast = broadcast_value ? broadcast_value : "";
+	const char *token_value = obs_data_get_string(settings, "bearer_token");
+	// Trimmed like the publish dock's token, since a pasted token often carries a stray newline.
+	std::string token = token_value ? token_value : "";
+	const auto token_start = token.find_first_not_of(" \t\r\n");
+	token = token_start == std::string::npos
+			? std::string()
+			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
 	const bool keylog = obs_data_get_bool(settings, "quic_keylog");
 
 	bool settings_changed;
 	{
 		std::lock_guard<std::mutex> lock(ctx->mutex);
-		settings_changed = url != ctx->url || broadcast != ctx->broadcast || keylog != ctx->keylog;
+		settings_changed = url != ctx->url || broadcast != ctx->broadcast || token != ctx->token ||
+				   keylog != ctx->keylog;
 		ctx->url = url;
 		ctx->broadcast = broadcast;
+		ctx->token = token;
 		ctx->keylog = keylog;
 	}
 
@@ -355,6 +366,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 static void moq_source_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "url", "http://localhost:4443");
+	obs_data_set_default_string(settings, "bearer_token", "");
 	obs_data_set_default_string(settings, "broadcast", "obs/test");
 	obs_data_set_default_bool(settings, "quic_keylog", false);
 }
@@ -366,6 +378,7 @@ static obs_properties_t *moq_source_properties(void *data)
 	obs_properties_t *props = obs_properties_create();
 
 	obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
+	obs_properties_add_text(props, "bearer_token", "Bearer token", OBS_TEXT_PASSWORD);
 	obs_properties_add_text(props, "broadcast", "Broadcast", OBS_TEXT_DEFAULT);
 	// Writes TLS session secrets to the file SSLKEYLOGFILE names, to decrypt a packet
 	// capture; without SSLKEYLOGFILE the dial fails.
@@ -384,11 +397,12 @@ static void moq_source_fail_locked(struct moq_source *ctx)
 	moq_source_blank_video(ctx);
 }
 
-// The source dials with the defaults, plus the TLS key log when the user opts in.
-static moq::ClientConfig moq_source_client_config(bool keylog)
+static moq::ClientConfig moq_source_client_config(const moq_source &ctx)
 {
 	moq::ClientConfig config;
-	config.quic.keylog = keylog;
+	config.quic.keylog = ctx.keylog;
+	if (!ctx.token.empty())
+		config.tokens = {ctx.token};
 	config.implementation = MoQImplementation();
 	return config;
 }
@@ -401,12 +415,32 @@ static void moq_source_reconnect(struct moq_source *ctx)
 	// Blank video while reconnecting to avoid showing stale frames
 	moq_source_blank_video(ctx);
 
+	if (!ctx->token.empty()) {
+		const auto scheme = ctx->url.substr(0, ctx->url.find(':'));
+		if (scheme.empty() ||
+		    scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+			    std::string::npos ||
+		    MoQDial::IsCleartext(scheme)) {
+			LOG_ERROR("Bearer token requires a secure relay URL");
+			return;
+		}
+		// Unix dials carry the request target in the URL's path query parameter.
+		const bool unix_socket = strncasecmp(scheme.c_str(), "unix", 5) == 0;
+		auto target = ctx->url.substr(0, ctx->url.find('#'));
+		if (unix_socket)
+			target = MoQQueryValue(target, "path").value_or("");
+		if (MoQQueryValue(target, "jwt")) {
+			LOG_ERROR("Remove the URL's jwt parameter before setting a bearer token");
+			return;
+		}
+	}
+
 	auto conn = std::make_shared<Connection>();
 	conn->url = ctx->url;
 	conn->broadcast = ctx->broadcast;
 	// Neither origin side is wired, so the session's consume side carries the
 	// remote's announcements.
-	auto client = moq::Client::init(moq_source_client_config(ctx->keylog));
+	auto client = moq::Client::init(moq_source_client_config(*ctx));
 	if (!client) {
 		// Already disconnected and blanked above.
 		LOG_ERROR("Failed to create MoQ client: %s", client.error().to_string().c_str());

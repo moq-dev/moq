@@ -673,6 +673,7 @@ export const StreamCode: Readonly<{
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
 	readonly Unroutable: StreamCode;
+	readonly WrongSize: StreamCode;
 	readonly app: (code: number) => StreamCode;
 }>;
 
