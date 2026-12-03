@@ -7244,11 +7244,15 @@ async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
 		.next()
 		.unwrap()
 		.reorder = Some(2);
+	// Audio decodes after the final picture's DTS but presents before its PTS.
+	let mut audio = aac_rendition(&mut rig._broadcast, &mut rig.catalog, "audio");
+	write_aac(&mut audio, 1090);
+	let _audio = audio.finish().unwrap();
 	for (index, millis) in [1000, 1160, 1080, 1040, 1120].into_iter().enumerate() {
 		let keyframe = index == 0;
 		rig.producer
 			.write(Frame {
-				timestamp: Timestamp::from_millis(millis).unwrap(),
+				timestamp: Timestamp::from_millis(60_000 + millis).unwrap(),
 				decode: None,
 				duration: None,
 				keyframe,
@@ -7256,7 +7260,7 @@ async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
 			})
 			.unwrap();
 	}
-	let pts = Timestamp::from_millis(1120).unwrap();
+	let pts = Timestamp::from_millis(61_120).unwrap();
 	let _finished = rig.producer.finish().unwrap();
 	let frames = drain_frames(&mut rig.exporter).await;
 	let last_slot = frames.last().unwrap().timestamp;

@@ -216,8 +216,10 @@ where
 	/// re-emitted verbatim on its PID at its own cadence. Opaque: export never
 	/// parses a table it carries.
 	si: BTreeMap<(u16, u8), SiTrack>,
-	/// Presentation time through which clock SI revisions may be flushed.
+	/// Last muxed media time, used for clock SI until video supplies a presentation time.
 	last_pts: Option<Timestamp>,
+	/// The importer stamps SI with the last video PTS, even when audio follows it.
+	video_pts: Option<Timestamp>,
 	/// Timestamp of the last returned grid slot, shared by its trailing SI frame.
 	last_output: Option<Timestamp>,
 	/// The trailing SI flush ran (once, just before end of stream).
@@ -1652,6 +1654,7 @@ where
 			program: None,
 			si: BTreeMap::new(),
 			last_pts: None,
+			video_pts: None,
 			last_output: None,
 			si_flushed: false,
 			psi: None,
@@ -2079,7 +2082,11 @@ where
 		if self.program.psi.is_none() {
 			return Ok(None);
 		}
-		let media = self.program.last_pts.unwrap_or(Timestamp::ZERO);
+		let media = self
+			.program
+			.video_pts
+			.or(self.program.last_pts)
+			.unwrap_or(Timestamp::ZERO);
 		let pending: Vec<(u16, Vec<Bytes>)> = self
 			.program
 			.si
@@ -3291,6 +3298,8 @@ where
 			flagged.clear();
 		}
 		self.program.queue.clear();
+		self.program.video_pts = None;
+		self.program.last_pts = None;
 		self.program.last_psi = None;
 		for si in self.program.si.values_mut() {
 			si.last_emit = None;
@@ -3827,6 +3836,9 @@ where
 		let track = self.program.tracks.get(name).context("missing track")?;
 		let kind = &track.kind;
 		let is_video = matches!(kind, Kind::Video(_));
+		if is_video {
+			self.program.video_pts = Some(frame.timestamp);
+		}
 		// Refresh PSI at keyframes, MPEG-1/2 video's carried whole among them, or after the
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
@@ -3941,11 +3953,19 @@ where
 		};
 		let pid = track.pid;
 		let place = nanos(frame.timestamp);
+		if track.kind.class() == super::stats::Class::Video
+			&& let Some(pts) = pes.as_ref().and_then(|pes| pes.pts)
+		{
+			// A whole PES's frame timestamp is its transport placement.
+			let ticks =
+				u64::try_from(unwrap_pts(pts, frame.timestamp)).map_err(|_| malformed!("video PTS out of range"))?;
+			self.program.video_pts = Some(Timestamp::from_scale(ticks, 90_000)?);
+		}
 		// Its first access unit decodes at the DTS, which a reordered picture carries ahead of its PTS.
 		let decode = pes
 			.as_ref()
 			.and_then(|pes| pes.dts.or(pes.pts))
-			.map(|ticks| unwrap_pts(ticks, frame.timestamp));
+			.map(|ticks| unwrap_pts(ticks, frame.timestamp) * 1_000_000_000 / 90_000);
 		let dolby = Dolby::described(&track.descriptors)
 			.filter(|_| matches!(track.kind, Kind::PesPacket { stream_type: 0x06 }));
 		let frames = match (&pes, decode, dolby) {
@@ -4618,7 +4638,7 @@ impl PesPacket {
 	}
 }
 
-/// A 33-bit PTS read off a placed PES, on the media timeline in nanoseconds: the value
+/// A 33-bit PTS read off a placed PES, on the media timeline in 90 kHz ticks: the value
 /// nearest its placement `at` that the wrapped field allows, since a PES decodes close to
 /// where it is placed.
 fn unwrap_pts(pts: u64, at: Timestamp) -> u128 {
@@ -4626,7 +4646,7 @@ fn unwrap_pts(pts: u64, at: Timestamp) -> u128 {
 	let base = i128::from(to_ticks(at));
 	let ahead = (i128::from(pts) - base).rem_euclid(WRAP);
 	let ticks = base + if ahead >= WRAP / 2 { ahead - WRAP } else { ahead };
-	(ticks.max(0) as u128) * 1_000_000_000 / 90_000
+	ticks.max(0) as u128
 }
 
 /// When each Dolby access unit that begins in a PES's `payload` leaves the decoder buffer and
@@ -6328,11 +6348,11 @@ mod tests {
 	fn placed_pts_unwraps_near_its_placement() {
 		// A PTS just past the 33-bit wrap belongs after a placement just before it.
 		let at = Timestamp::from_micros(((1u64 << 33) - 900) * 1_000_000 / 90_000).unwrap();
-		assert_eq!(unwrap_pts(900, at), ((1u128 << 33) + 900) * 1_000_000_000 / 90_000);
+		assert_eq!(unwrap_pts(900, at), (1u128 << 33) + 900);
 		// A PTS a little ahead, and one a little behind, stay where they are.
 		let at = ms(10_000);
-		assert_eq!(unwrap_pts(90 * 10_100, at), 10_100_000_000);
-		assert_eq!(unwrap_pts(90 * 9_900, at), 9_900_000_000);
+		assert_eq!(unwrap_pts(90 * 10_100, at), 90 * 10_100);
+		assert_eq!(unwrap_pts(90 * 9_900, at), 90 * 9_900);
 	}
 
 	#[test]
