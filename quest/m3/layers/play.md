@@ -23,7 +23,3 @@ player, and its `hang-layers` quest deletes its prototype player once this
 lands, so this quest is their home. Subscriptions are per track, not per
 child, as that quest settled: a track several children show stays subscribed
 while any of them is on, at the highest priority among them.
-
-## Required
-
-- [hang specifies a composition](/quest/m3/layers/spec.md) - what `moq play` plays

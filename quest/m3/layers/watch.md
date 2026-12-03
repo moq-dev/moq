@@ -15,7 +15,3 @@ Fetch only children a visible picture or an unmuted sound uses, at the compositi
 subscription priorities, and unsubscribe a toggled-off child. Prove placement
 and timing against the epic's fixture, matching `moq play` within its
 tolerance.
-
-## Required
-
-- [hang specifies a composition](/quest/m3/layers/spec.md) - what `@moq/watch` plays

@@ -6582,5 +6582,69 @@
 			}
 		},
 		"refused": true
+	},
+	{
+		"name": "composition audio delay rejects duration strings",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"mic": {
+						"broadcast": "mic",
+						"sound": {
+							"gain": 1,
+							"delay": "80ms"
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "composition keyframe time rejects duration strings",
+		"catalog": {
+			"composition": {
+				"version": 2,
+				"program": {
+					"broadcast": "main"
+				},
+				"canvas": {
+					"width": 1,
+					"height": 1
+				},
+				"start": 0,
+				"sources": {
+					"cam": {
+						"broadcast": "cam"
+					}
+				},
+				"pictures": [
+					{
+						"source": "cam",
+						"rect": {
+							"x": 0,
+							"y": 0,
+							"width": 1,
+							"height": 1
+						},
+						"keyframes": [
+							{
+								"at": "1s"
+							}
+						]
+					}
+				]
+			}
+		},
+		"refused": true
 	}
 ]

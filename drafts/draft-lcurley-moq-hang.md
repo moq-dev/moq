@@ -439,7 +439,7 @@ On a scale-less track or an unsupported composition version, the consumer MUST r
 ~~~
 
 - `version` is a required unsigned integer independent of the catalog draft version. This section specifies version 2.
-- `canvas` gives the program width and height in pixels (positive unsigned 32-bit integers). `start` is the scene's start on the program clock. All composition times are whole microseconds exactly representable as JSON safe integers.
+- `canvas` gives the program width and height in pixels (positive unsigned 32-bit integers). `start` is the scene's start on the program clock. Encode all composition times (scene start, source offset, audio delay, and keyframe time) as JSON safe integers in microseconds.
 - `program` and each entry in the optional `sources` map carry a required relative `broadcast` ({{field-broadcast}}) and an optional `instance` (publisher-named MoQ stream identity). A consumer MUST apply the same containment check as for includes. When an identity is present, only that stream matches; relay-minted identities MUST NOT be published here.
 - Each source keeps its own catalog settings and PTS timeline. After timescale conversion, add its signed `offset` (default 0) to its PTS to obtain composition time. The program's offset is always zero. The composer MUST update the offset when a source restarts on a different timeline.
 - Listing a source MUST NOT subscribe to it. A source's signed 8-bit `priority` adjusts each track's normal subscription priority, saturating at the limits (default 0). A viewer MAY disable a source with `toggle: true` (default false), releasing its subscriptions. Several pictures of a source share its subscription.
