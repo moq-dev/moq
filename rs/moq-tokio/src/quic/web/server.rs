@@ -1,6 +1,4 @@
-use web_transport_proto::{ConnectRequest, ConnectResponse};
-
-use crate::quic::web::{Connecting, Error, HandshakeError, Session, Settings};
+use crate::quic::web::{ConnectRequest, ConnectResponse, Connecting, Error, HandshakeError, Session, Settings};
 
 /// A mostly complete WebTransport handshake, just awaiting the server's decision on whether to
 /// accept or reject the session based on the URL.
@@ -54,16 +52,13 @@ impl Request {
 		Ok(())
 	}
 
+	/// The client's CONNECT request.
+	pub fn request(&self) -> &ConnectRequest {
+		&self.connect.request
+	}
+
 	/// Returns the underlying QUIC connection.
 	pub fn connection(&self) -> &crate::quic::driver::connection::Connection {
 		&self.conn
-	}
-}
-
-impl core::ops::Deref for Request {
-	type Target = ConnectRequest;
-
-	fn deref(&self) -> &Self::Target {
-		&self.connect
 	}
 }
