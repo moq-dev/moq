@@ -13,6 +13,7 @@ function pending() {
 			};
 		},
 		changed: () => new Promise<never>(() => {}),
+		// biome-ignore lint/suspicious/noThenProperty: race listens to a thenable getter by subscribing.
 		then: () => new Promise<never>(() => {}),
 	};
 	return { value, listeners: () => listeners };

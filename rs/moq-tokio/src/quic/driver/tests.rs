@@ -2491,7 +2491,7 @@ async fn closed_behind_unread_bytes_fails_on_loss() {
 		Poll::Ready(())
 	})
 	.await;
-	drop(client.close(0u32.into(), "done"));
+	client.close(0u32.into(), "done");
 	let res = timeout(Duration::from_secs(10), closed).await.unwrap();
 	assert!(matches!(res, Err(recv::Error::Connection(_))), "{res:?}");
 }
