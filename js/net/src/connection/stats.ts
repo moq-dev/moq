@@ -62,8 +62,9 @@ export interface Stats {
 	datagramsUnrouted?: number;
 }
 
-/** Transport counters and the monotonic instant at which the sample was requested. */
+/** Transport counters with their sampling instant. @public */
 export interface Sample extends Stats {
+	/** When the request for these counters began on the monotonic clock. */
 	at: Instant;
 }
 

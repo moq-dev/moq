@@ -532,7 +532,7 @@ export namespace Connection {
 	export type Probe = ProbeType;
 	/** A point-in-time snapshot of the transport's counters. @reexport */
 	export type Stats = StatsType;
-	/** Transport counters with their sampling instant. */
+	/** Transport counters with their sampling instant. @reexport */
 	export type Sample = SampleType;
 	/** The wire transport a session runs over. @reexport */
 	export type Transport = TransportType;

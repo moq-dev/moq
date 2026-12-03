@@ -617,7 +617,7 @@ test("pooled report readers share the transport poll until the last reader leave
 		pulls++;
 		return stats();
 	};
-	globalThis.WebTransport = function () {
+	globalThis.WebTransport = function StubWebTransport() {
 		void accept(pair.server, url);
 		return pair.client;
 	} as unknown as typeof WebTransport;

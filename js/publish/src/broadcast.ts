@@ -426,7 +426,7 @@ export class Broadcast {
 		effect.interval(() => writer.update(this.#stats()), Report.INTERVAL);
 	}
 
-	// What each listed rendition has sent, keyed by its catalog ID, and the connection's round-trip time.
+	// What each listed rendition has sent, keyed by its catalog ID, alongside the current transport measurements.
 	#stats(): Stats.SnapshotInput {
 		const renditions: Record<string, Stats.RenditionInput> = Object.create(null);
 		for (const rendition of this.#renditions.peek().values()) {
