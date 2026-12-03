@@ -673,7 +673,6 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 ## Notes for the cut
 
 - The binding client defaults leave the idle timeout unset. Use `idleTimeoutDefaults()` (Swift and Dart) or `IdleTimeoutDefaults()` (Go) to display per-transport values. Set the config field only for a user override. [moq-dev/moq#10367](https://github.com/moq-dev/moq/pull/10367)
-
 - The brief lists #9919, #9920, #9923, #9924, #9930, and #9970 as open, but all are merged on HEAD 18ec1af051, so this audit covers #9920, #9923, and #9970 as landed in every wrapper.
 - `swift`, `go/wrapper`, and `dart/moq` each get a full replacement of `## Unreleased`, written from a source diff of `origin/release` against HEAD (plus the moq-ffi records each wrapper aliases or, for Dart 0.1, re-exported wholesale). Their Unreleased sections layer main-only history too deeply for per-entry fixes. The cut should paste the replacements as the version sections (`## 0.5 -> 0.22`, `## 0.7 -> 0.22`, `## 0.1 -> 0.2`).
 - `created` (#9967, #10034) surfaces in no binding: `MoqFrame` is `{payload, timestamp}`. No wrapper note.
