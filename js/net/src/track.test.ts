@@ -4229,6 +4229,147 @@ test("closed settles once the cache evicts the last open group below the end", a
 	}
 });
 
+// As in Rust, a group its producer aborted unfinished holds a later end open even once the cache
+// reclaims it, so a track abort after the end cuts the track off.
+test("a group aborted before the end is declared still holds it once reclaimed", async () => {
+	const clock = manualTime(10_000);
+	try {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+		const last = hooks.appendNext(producer);
+		last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+		last.finish();
+		head.abort();
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		await settle();
+		expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+
+		producer.finishAt({ group: 2n, frame: 0 });
+		await settle();
+		expect(producer.closed.peek()).toBeUndefined();
+		const abort = new Error("boom");
+		producer.abort(abort);
+		expect(producer.closed.peek()).toBe(abort);
+	} finally {
+		clock.installed.close();
+	}
+});
+
+// As in Rust, a reclaimed cut stops holding the end once its key resolves: a copy created again
+// finishes, or the key is skipped or dropped for good.
+test("a resolved cut releases the end", async () => {
+	for (const resolve of ["refill", "skip", "drop"] as const) {
+		for (const reclaimed of [false, true]) {
+			const clock = manualTime(10_000);
+			try {
+				const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+				const requests = producer.requests();
+				const head = hooks.appendNext(producer);
+				head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+				const last = hooks.appendNext(producer);
+				last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+				last.finish();
+				head.abort();
+				if (reclaimed) await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+				producer.finishAt({ group: 2n, frame: 0 });
+				await settle();
+				expect(producer.closed.peek()).toBeUndefined();
+
+				if (resolve === "refill") {
+					const refill = hooks.createEmpty(producer, 0n);
+					refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+					refill.finish();
+				} else if (resolve === "skip") requests.skipGroups(0n, 1n);
+				else requests.dropGroups(0n, 1n);
+				await settle();
+				expect([resolve, reclaimed, producer.closed.peek()]).toEqual([resolve, reclaimed, null]);
+				producer.abort(new Error("boom"));
+				expect(producer.closed.peek()).toBeNull();
+				requests.close();
+			} finally {
+				clock.installed.close();
+			}
+		}
+	}
+});
+
+// As in Rust, a cut resolved by a whole copy stays resolved once the cache lets that copy go.
+test("a resolved cut outlives its copy", async () => {
+	const clock = manualTime(10_000);
+	try {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+		const last = hooks.appendNext(producer);
+		last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+		last.finish();
+		head.abort();
+		const refill = hooks.createEmpty(producer, 0n);
+		refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+		refill.finish();
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		await settle();
+		expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+
+		producer.finishAt({ group: 2n, frame: 0 });
+		await settle();
+		expect(producer.closed.peek()).toBeNull();
+	} finally {
+		clock.installed.close();
+	}
+});
+
+// As in Rust, a refill that starts past frame 0 restores less than the track promised, so the cut
+// it answers still holds the end, and a later track abort cuts the track off.
+test("a refill short of frame zero leaves the cut", async () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const head = hooks.appendNext(producer);
+	head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+	const last = hooks.appendNext(producer);
+	last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+	last.finish();
+	head.abort();
+	producer.finishAt({ group: 2n, frame: 0 });
+
+	const tail = hooks.receiveGroup(producer, { start: 0n, offset: 1 });
+	tail.writeFrame(textFrame("tail", Timestamp.fromMillis(0)));
+	tail.finish();
+	await settle();
+	expect(producer.closed.peek()).toBeUndefined();
+	const abort = new Error("boom");
+	producer.abort(abort);
+	expect(producer.closed.peek()).toBe(abort);
+});
+
+// As in Rust, a refill of the group the end cuts inside restores it once it writes up to that end;
+// one finished short of it still holds the end, so a track abort cuts the track off.
+test("a refill reaching a mid-group end resolves the cut", async () => {
+	for (const written of [2, 1]) {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("a", Timestamp.fromMillis(0)));
+		producer.finishAt({ group: 0n, frame: 2 });
+		head.abort();
+		await settle();
+		expect(producer.closed.peek()).toBeUndefined();
+
+		const refill = hooks.createEmpty(producer, 0n);
+		for (const [index, payload] of ["a", "b"].slice(0, written).entries())
+			refill.writeFrame(textFrame(payload, Timestamp.fromMillis(index)));
+		refill.finish();
+		await settle();
+		if (written === 2) {
+			expect(producer.closed.peek()).toBeNull();
+			continue;
+		}
+		expect(producer.closed.peek()).toBeUndefined();
+		const abort = new Error("boom");
+		producer.abort(abort);
+		expect(producer.closed.peek()).toBe(abort);
+	}
+});
+
 test("finish is not terminal: closed settles once the groups below the end finish", async () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();

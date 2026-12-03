@@ -923,8 +923,9 @@ export class Producer {
 	/**
 	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
 	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
-	 * evicted group, recording nothing, so a reader that still wants it asks a fill for it again. A
-	 * no-op once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
+	 * evicted group, so a reader that still wants it asks a fill for it again, though an end declared
+	 * above it settles clean only once the group is created again whole, skipped, or dropped. A no-op
+	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
 	 */
 	abort(): void {
 		this.#end(new StreamError(StreamCode.Cancel, { message: "group aborted" }));
