@@ -262,7 +262,6 @@ The remaining children, in merge order (their `Required` links say what
 waits for what, so path-nonce can start at once):
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
-[the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
