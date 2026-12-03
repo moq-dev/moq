@@ -3,14 +3,33 @@
  * @module
  */
 
-import { Duration } from "@moq/clock";
+import { Duration, type Instant, now } from "@moq/clock";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import type * as z from "zod/mini";
 import { toWire } from "./snapshot.ts";
+import type { SnapshotInput } from "./stats.ts";
 
 /** How often a reporter writes: about once a second, as the hang draft asks. */
 export const INTERVAL = Duration.secs(1);
+
+/** Connection measurements for a publisher or viewer report, in wire units. */
+export function transport(
+	started: Instant,
+	probe?: Moq.Connection.Probe,
+	sample?: Moq.Connection.Sample,
+): SnapshotInput["transport"] {
+	const time = now();
+	return {
+		uptime: Math.floor(time.since(started).asMillis()),
+		rtt: probe?.rtt && Math.floor(probe.rtt.asMillis()),
+		age: sample && Math.floor(time.since(sample.at).asMillis()),
+		sentBytes: sample?.bytesSent,
+		lostBytes: sample?.bytesLost,
+		lostPackets: sample?.packetsLost,
+		rate: sample?.estimatedSendRate === undefined ? undefined : Math.floor(sample.estimatedSendRate),
+	};
+}
 
 // Below every media track, so a report never delays the media it describes.
 const PRIORITY = -128;
