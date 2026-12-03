@@ -877,6 +877,7 @@ async fn a_completed_archive_ends_as_recorded() {
 	archive.track("video", 0, true).await;
 	archive.track("audio", 0, true).await;
 	archive.track("errored", 0, true).await;
+	archive.track("pruned", 0, true).await;
 	archive.track("tail", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
@@ -890,6 +891,17 @@ async fn a_completed_archive_ends_as_recorded() {
 	archive.end("video", End::Finish(At { group: 2, frame: 0 })).await;
 	archive.end("audio", End::Finish(At { group: 1, frame: 2 })).await;
 	archive.end("errored", End::Error(64 + 7)).await;
+	// The newest group's first frame is not at its key, so the replay drops it rather than
+	// creating it.
+	let misplaced = Entry {
+		sequence: 1,
+		end: None,
+		frames: vec![frame(true, 2, 0)],
+	};
+	archive
+		.object("pruned", 0, vec![frames(true, 0, 0..1), misplaced])
+		.await;
+	archive.end("pruned", End::Error(64 + 7)).await;
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
@@ -917,6 +929,20 @@ async fn a_completed_archive_ends_as_recorded() {
 		"{end:?}"
 	);
 	assert_eq!(fetch(&broadcast, "errored", 0).await.unwrap(), expected(true, 0, 0..1));
+
+	// An errored end past a dropped newest group still replays the error, after the groups below
+	// it. Fetched first: the live feed created no group, and a time start waits for one held.
+	assert_eq!(fetch(&broadcast, "pruned", 0).await.unwrap(), expected(true, 0, 0..1));
+	let mut reader = subscribe(&broadcast, "pruned").await;
+	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
+	let end = timeout(Duration::from_secs(10), reader.next_group())
+		.await
+		.expect("the track ends");
+	let end = end.map(|group| group.map(|group| group.start));
+	assert!(
+		matches!(end, Err(moq_net::Error::Stream(moq_net::StreamError::App(7)))),
+		"{end:?}"
+	);
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;

@@ -277,9 +277,14 @@ impl Live {
 				self.requests.skip_groups(from..fin);
 			}
 			End::Error(code) => {
-				// After the newest stored sequence, keeping the history an abort would refuse.
+				// After the newest stored sequence, keeping the history an abort would refuse. That
+				// sequence may be one the replay dropped rather than created, which an end at the
+				// newest created group would contradict.
 				let err = moq_net::StreamError::from_code(code).into();
-				drop(self.producer.clone().fail(err)?);
+				match self.reach.read().next() {
+					Some(next) => self.producer.fail_at(Position::group(next), err)?,
+					None => drop(self.producer.clone().fail(err)?),
+				}
 			}
 		}
 		if let Ok(mut reach) = self.reach.write() {

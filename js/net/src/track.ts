@@ -3441,6 +3441,20 @@ export class Producer {
 		this.#declareEnd(end, undefined, "local");
 	}
 
+	/**
+	 * {@link finishAt} ending with `error`, as {@link fail} does after the highest key written: for
+	 * a publisher whose end lies past it, such as one that gave up its newest groups with
+	 * {@link Requests.dropGroups}, which an end at the live edge would contradict. Throws as
+	 * {@link finishAt} does. Mirrors the Rust `fail_at`.
+	 */
+	failAt(end: Position, error: Error): void {
+		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
+		const declared = this.#state.end.peek()?.at;
+		if (declared !== undefined) throw new Error(`track already ends at ${declared.group}/${declared.frame}`);
+		this.#refuseDropsPast(end);
+		this.#declareEnd(end, error, "local");
+	}
+
 	// This track's own publisher gave up a group at or past `end`, so the end contradicts it. A
 	// copy instead forgets a wire verdict there (see `#declareEnd`), since refusing it would fail the
 	// session every broadcast on it shares. Mirrors the Rust `declare` on a local track.
@@ -3692,7 +3706,9 @@ export class Producer {
 	 * Unlike {@link abort}, the track keeps its history: readers still get every group below the
 	 * end, and a reader reaching the end gets `error` instead of the end of stream. Like
 	 * {@link finish}, a no-op once an end is declared or the track closed: the outcome already
-	 * given stands, so a cleanup path can fail whatever the track's state.
+	 * given stands, so a cleanup path can fail whatever the track's state. Also like it, throws,
+	 * declaring nothing, if {@link Requests.dropGroups} gave up a group at or past that end:
+	 * {@link failAt} ends past it.
 	 */
 	fail(error: Error): Finished {
 		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined) {

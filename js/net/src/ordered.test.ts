@@ -211,6 +211,7 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	}
 	expect(() => local.finish()).toThrow(ProtocolViolation);
 	expect(() => local.fail(new Error("failed"))).toThrow(ProtocolViolation);
+	expect(() => local.failAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow(ProtocolViolation);
 
 	// An end past the drop is the publisher's: the drop is a gap before it.
 	local.finishAt({ group: 4n, frame: 0 });
@@ -225,6 +226,13 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	requests.dropGroups(1n, 2n);
 	put(local, 3n);
 	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
+
+	// An errored end past a dropped tail is the publisher's too.
+	const failed = new TrackProducer("test");
+	put(failed, 0n);
+	failed.requests().dropGroups(1n, 2n);
+	failed.failAt({ group: 2n, frame: 0 }, new Error("failed"));
+	expect(() => failed.failAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow();
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {

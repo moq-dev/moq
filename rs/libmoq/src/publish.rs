@@ -1321,11 +1321,13 @@ impl Publish {
 	/// boundary and only releases the handle; the broadcast keeps the track.
 	pub fn track_finish(&mut self, track: Id) -> Result<(), Error> {
 		let id = track;
+		let raw = &self.tracks.get(id).ok_or(Error::TrackNotFound)?.inner;
+		// A refused end leaves the handle, which may still declare a later end or abort.
+		if raw.finished().is_none() {
+			drop(raw.clone().finish()?);
+		}
 		let Kept { inner: track, children } = self.tracks.remove(id).ok_or(Error::TrackNotFound)?;
 		// The kept handle stays a producer, whose appends the end refuses.
-		if track.finished().is_none() {
-			drop(track.clone().finish()?);
-		}
 		Kept { inner: track, children }.keep(Child::Track(id));
 		Ok(())
 	}

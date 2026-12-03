@@ -3852,7 +3852,8 @@ pub unsafe extern "C" fn moq_publish_datagrams_write(
 /// Finish a raw track and release its handle. No more groups or frames can be written.
 ///
 /// The broadcast keeps the finished track until it closes, so a late subscriber can still
-/// drain it.
+/// drain it. A refused finish, such as one at or below a group [moq_publish_requests_drop] gave
+/// up, keeps the handle.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -4074,7 +4075,9 @@ pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) 
 ///
 /// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
 /// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
-/// one again. A group already written stays.
+/// one again, though a reader the drop already moved past never sees it. A group already written
+/// stays. Once the track's end is declared, naming a group at or past it fails and records
+/// nothing.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

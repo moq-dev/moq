@@ -4886,7 +4886,23 @@ impl TrackState {
 		if !matches!(self.outcome, Outcome::Open) {
 			return Err(Error::Closed);
 		}
+		self.refuse_dropped_past(end)?;
 		self.declare(end, error, TailState::Local, false)
+	}
+
+	/// Refuse an end this track's own publisher declares at or below a group it gave up: it
+	/// contradicts itself. A copy forgets a wire verdict there instead (see [`Self::declare`]),
+	/// since refusing it would fail the session every broadcast on it shares, and a teardown
+	/// ending a track nobody wants forgets it too.
+	fn refuse_dropped_past(&self, end: Position) -> Result<()> {
+		let fin = end.final_key().ok_or(coding::BoundsExceeded)?;
+		if !self.anchors.received()
+			&& fin < u64::MAX
+			&& (self.drops.overlapping(&(fin..u64::MAX))).any(|(_, hole)| *hole != Hole::Skip)
+		{
+			return Err(Error::ProtocolViolation);
+		}
+		Ok(())
 	}
 
 	/// Declare `end` on an open track, or one whose declared end it refines (the declared end
@@ -4895,15 +4911,6 @@ impl TrackState {
 		let fin = end.final_key().ok_or(coding::BoundsExceeded)?;
 		if let Some(max) = self.max_key
 			&& fin <= max
-		{
-			return Err(Error::ProtocolViolation);
-		}
-		// This track's own publisher gave up a group past the end, so it contradicts itself: a
-		// copy instead forgets a wire verdict there below, since refusing it would fail the
-		// session every broadcast on it shares.
-		if !self.anchors.received()
-			&& fin < u64::MAX
-			&& (self.drops.overlapping(&(fin..u64::MAX))).any(|(_, hole)| *hole != Hole::Skip)
 		{
 			return Err(Error::ProtocolViolation);
 		}
@@ -6810,6 +6817,13 @@ impl Producer {
 		self.end_at(end, None)
 	}
 
+	/// [`Self::finish_at`] ending with `err`, as [`Self::fail`] does after the highest group: for
+	/// a publisher whose end lies past it, such as one that gave up its newest groups with
+	/// [`Requests::drop_groups`], which an end at the live edge would contradict.
+	pub fn fail_at(&mut self, end: Position, err: Error) -> Result<()> {
+		self.end_at(end, Some(err))
+	}
+
 	/// [`Self::finish_at`], ending with `error` when there is one, as [`Self::fail`] does: how
 	/// a session forwards the end its publisher declared, which may lie ahead of the live edge.
 	/// A repeated or refined end must carry the same error code.
@@ -6822,7 +6836,9 @@ impl Producer {
 			false => TailState::Local,
 		};
 		match std::mem::take(&mut state.outcome) {
-			Outcome::Open => state.declare(end, error, tail, false),
+			Outcome::Open => state
+				.refuse_dropped_past(end)
+				.and_then(|()| state.declare(end, error, tail, false)),
 			Outcome::Ending(declared) if code(declared.error.as_ref()) != code(error.as_ref()) => {
 				state.outcome = Outcome::Ending(declared);
 				Err(Error::ProtocolViolation)
@@ -29362,6 +29378,10 @@ mod test {
 			producer.clone().fail(Error::Expired),
 			Err(Error::ProtocolViolation)
 		));
+		assert!(matches!(
+			producer.clone().fail_at(Position::group(2), Error::Expired),
+			Err(Error::ProtocolViolation)
+		));
 		assert_eq!(producer.state.read().declared(), None, "nothing declared");
 
 		// An end past the drop is the publisher's: the drop is a gap before it.
@@ -29380,6 +29400,13 @@ mod test {
 			["group 0", "gap 1..3 (not found)", "group 3"],
 			"a refused drop records nothing"
 		);
+
+		// An errored end past a dropped tail is the publisher's too.
+		let mut producer = track_producer("test", None);
+		put(&producer, 0, None);
+		producer.requests().drop_groups(1..2).unwrap();
+		producer.fail_at(Position::group(2), Error::Expired).unwrap();
+		assert_eq!(producer.state.read().final_key(), Some(2));
 	}
 
 	/// A gap returned is final: a group the publisher creates there afterwards, whether the
