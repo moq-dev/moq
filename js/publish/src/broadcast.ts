@@ -1,4 +1,4 @@
-import { Duration } from "@moq/clock";
+import { Duration, now } from "@moq/clock";
 import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -67,7 +67,7 @@ export type BroadcastInput = {
 	/**
 	 * Whether to publish a stats track and name it in the catalog's `stats` section. Defaults to
 	 * false. The track reports each rendition's {@link Rendition.stats} under its ID, plus the
-	 * connection's PROBE round-trip time, about once a second while someone subscribes.
+	 * connection's transport counters and PROBE round-trip time, about once a second while someone subscribes.
 	 */
 	stats: Getter<boolean>;
 
@@ -76,6 +76,8 @@ export type BroadcastInput = {
 	 * while the stats track has a subscriber, since observing it asks the peer for PROBE updates.
 	 */
 	probe: Getter<Moq.Connection.Probe | undefined>;
+	/** Transport counters observed while the report has a subscriber. */
+	sample: Getter<Moq.Connection.Sample | undefined>;
 
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
@@ -194,6 +196,7 @@ export class Broadcast {
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
 
+	readonly #started = now();
 	#signals = new Effect();
 
 	constructor(props?: BroadcastProps) {
@@ -208,6 +211,7 @@ export class Broadcast {
 			maxAge: getter(props?.maxAge),
 			stats: getter(props?.stats ?? false),
 			probe: getter(props?.probe),
+			sample: getter(props?.sample),
 			echoPath: getter(props?.echoPath),
 			onDemand: getter(props?.onDemand ?? "retain"),
 		};
@@ -413,7 +417,10 @@ export class Broadcast {
 		// Observing the probe asks the peer for PROBE updates, so only do it while someone reads them.
 		const watched = writer.track.demand().wanted;
 		effect.run((demand) => {
-			if (demand.get(watched)) demand.get(this.in.probe);
+			if (demand.get(watched)) {
+				demand.cleanup(this.in.probe.subscribe(() => {}));
+				demand.cleanup(this.in.sample.subscribe(() => {}));
+			}
 		});
 
 		effect.interval(() => writer.update(this.#stats()), Report.INTERVAL);
@@ -426,8 +433,7 @@ export class Broadcast {
 			const stats = rendition.stats.peek();
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
-		const rtt = this.in.probe.peek()?.rtt;
-		return rtt === undefined ? { renditions } : { transport: { rtt: Math.floor(rtt.asMillis()) }, renditions };
+		return { transport: Report.transport(this.#started, this.in.probe.peek(), this.in.sample.peek()), renditions };
 	}
 
 	// The names outside a publication's own that a replacement must avoid: every registered ID, and

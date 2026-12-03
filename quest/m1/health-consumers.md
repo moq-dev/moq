@@ -17,15 +17,12 @@ health` as the first consumer, and `moq import --report` reporting it. `moq-dev/
 the grade in their own repositories once they move to a `main` with it, and
 [Preflight](/quest/m3/stats/preflight.md) will too.
 
-- `<moq-publish stats>` and `<moq-watch echo>` report only the PROBE round-trip
-  time (`js/publish/src/broadcast.ts` `#stats`, `js/watch/src/echo.ts`), so a
-  browser publisher grades on RTT alone. Report `sentBytes`, `uptime`, `lostBytes`,
-  `lostPackets`, and `rate` from `connection.stats()` (`js/net`
-  `Connection.Stats`, `bytesSent`, `bytesLost`, `packetsLost`,
-  `estimatedSendRate`). It is an async pull, so the reporters need a polled
-  stats signal on `Connection` beside `probe` instead of the synchronous
-  read they use now; W3C's `bytesSent` excludes retransmissions and QUIC
-  overhead, so the browser's loss reads higher than native for the same link.
+The browser `stats` and `echo` reporters now publish uptime, PROBE RTT, and
+the send rate, sent bytes, lost bytes, lost packets, and sample age available
+from a shared WebTransport sample. Chrome 157 exposes no `getStats()` by
+default. Enabling its experimental `WebTransportStats` exposes a send rate
+and RTT, but the dictionary still lacks sent bytes and stream loss counters.
+
 - Re-measure the thresholds in `rs/hang/src/health.rs` against what the browser
   reporters then publish, with `moq-shaper` impairing the link by bufferbloat
   (a finite queue), not random loss, in a browser driven by `agent-browser`.
@@ -33,3 +30,9 @@ the grade in their own repositories once they move to a `main` with it, and
   adds overhead and retransmissions, which nudges headroom toward worse and
   loss toward better.
 - The demo dashboard (`demo/web`) does not show the grade yet.
+
+## Waiting
+
+- Chromium: calibrating publisher loss and headroom requires a browser exposing
+  `bytesSent`, `bytesLost`, and `estimatedSendRate` from a live WebTransport
+  session. Check the dictionary before running the finite-queue sweep.
