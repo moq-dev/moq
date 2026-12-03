@@ -14,7 +14,7 @@ use crate::ffi::Polled;
 use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackRequest};
 
 /// A width and height in pixels.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct MoqDimensions {
 	/// The width in pixels.
 	pub width: u32,
@@ -23,7 +23,7 @@ pub struct MoqDimensions {
 }
 
 /// Where an audio or video decoder starts on a track that already holds groups.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum MoqDecodeStart {
 	/// The oldest group the track still holds, decoding everything cached. What a recorder,
 	/// an export, or anything reading a finished track wants.

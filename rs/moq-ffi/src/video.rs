@@ -989,7 +989,8 @@ impl MoqVideoDecoderBackend {
 }
 
 /// How a subscriber wants video decoded and delivered.
-#[derive(Clone, Default, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct MoqVideoDecoderOutput {
 	/// Ask the decoder to emit frames at this size instead of the stream's
 	/// native one. Best effort: only NVDEC has a built-in scaler and honors it for
