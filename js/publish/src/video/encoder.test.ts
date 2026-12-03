@@ -510,6 +510,13 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 				await settle();
 				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000, 150_000]);
 				expect(encoder.out.resolved.peek()?.bitrate).toBe(150_000);
+
+				// An increase uses the grant from the raised ceiling before the next frame too.
+				estimate.set(1_000_000);
+				await settle();
+				encoder.config.set({ maxBitrate: 400_000 });
+				await settle();
+				expect(live.configs.at(-1)?.bitrate).toBe(400_000);
 			}
 		} finally {
 			encoder.close();

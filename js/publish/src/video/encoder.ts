@@ -15,6 +15,8 @@ import { normalizeSource, type Source } from "./types.ts";
 // The keyframe interval when the config sets none.
 const DEFAULT_JOIN = Duration.secs(2);
 
+type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
+
 /**
  * Cumulative encoder output totals, measured from the chunks the encoder produces: the counters
  * it keeps, always present, plus the bitrate it targets, absent while none is resolved.
@@ -184,7 +186,7 @@ export class Encoder {
 	#ceiling = new Signal<number | undefined>(undefined);
 
 	// This rendition's claim on the connection, held while a track is live.
-	#reservation = new Signal<Moq.Bandwidth.Reservation | undefined>(undefined);
+	#reservation = new Signal<Claim | undefined>(undefined);
 
 	// Only the knobs the probe encodes with, narrowed out of `config` and the source so tuning any
 	// other knob, or a bandwidth grant, doesn't re-probe the hardware.
@@ -383,19 +385,15 @@ export class Encoder {
 			effect.run((effect) => {
 				if (!effect.get(demanded)) return;
 
-				let reservation: Moq.Bandwidth.Reservation | undefined;
+				let claim: Claim | undefined;
 				effect.subscribe(this.#ceiling, (ceiling) => {
-					if (ceiling === undefined) return;
-					if (!reservation) {
-						reservation = allocator.reserve(track.demand(), ceiling);
-						this.#reservation.set(reservation);
-					} else {
-						reservation.update(ceiling);
-					}
+					if (ceiling === undefined || claim) return;
+					claim = { reservation: allocator.reserve(track.demand(), ceiling), ceiling };
+					this.#reservation.set(claim);
 				});
 				effect.cleanup(() => {
-					reservation?.close();
-					if (this.#reservation.peek() === reservation) this.#reservation.set(undefined);
+					claim?.reservation.close();
+					if (this.#reservation.peek() === claim) this.#reservation.set(undefined);
 				});
 			});
 		});
@@ -828,11 +826,16 @@ export class Encoder {
 		const bitrate = Math.min(ceiling(detected.config.codec, { width, height }, target), detected.config.bitrate);
 		effect.set(this.#ceiling, bitrate);
 
-		const reservation = effect.get(this.#reservation);
+		const claim = effect.get(this.#reservation);
 		let rate = bitrate;
-		if (reservation) {
-			const grant = reservation.peek();
-			effect.get(reservation.rate);
+		if (claim) {
+			// Derive the new rate from the claim at the new ceiling, including a cap increase.
+			if (claim.ceiling !== bitrate) {
+				claim.reservation.update(bitrate);
+				claim.ceiling = bitrate;
+			}
+			const grant = claim.reservation.peek();
+			effect.get(claim.reservation.rate);
 			if (grant != null) rate = Math.min(bitrate, grant);
 		}
 
