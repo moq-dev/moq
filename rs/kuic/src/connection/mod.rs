@@ -32,11 +32,12 @@ use crate::{
 		FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet, PacketNumber,
 		PartialDecode, SpaceId,
 	},
+	path::Id as PathId,
 	range_set::ArrayRangeSet,
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner,
+		EndpointEventInner, OtherEvent, PathDatagram,
 	},
 	token::{ResetToken, Token, TokenPayload},
 	transport,
@@ -1583,7 +1584,21 @@ impl<R: Route> Conn<R> {
 				}
 				self.observe_waits(now);
 			}
-			NewIdentifiers(ids, now) => {
+			Other(event) => self.handle_other(*event),
+		}
+	}
+
+	/// Handle an event besides a datagram on path 0, out of line, as it is rare
+	#[cold]
+	#[inline(never)]
+	fn handle_other(&mut self, event: OtherEvent) {
+		match event {
+			OtherEvent::NewIdentifiers(path, ids, now) => {
+				// This connection asks for path 0's alone
+				debug_assert_eq!(path, PathId::ZERO, "identifiers for a path never asked for");
+				if path != PathId::ZERO {
+					return;
+				}
 				self.local_cid_state.new_cids(&ids, now);
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
@@ -1592,6 +1607,11 @@ impl<R: Route> Conn<R> {
 				if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
 					self.reset_cid_retirement();
 				}
+			}
+			// This connection asks for no other path's connection IDs, so the endpoint routes it
+			// none of their datagrams
+			OtherEvent::PathDatagram(PathDatagram { path, .. }) => {
+				debug_assert!(false, "datagram for {path:?}, which this connection never opened");
 			}
 		}
 	}
@@ -1657,8 +1677,11 @@ impl<R: Route> Conn<R> {
 							"push a new cid to peer RETIRE_PRIOR_TO field {}",
 							self.local_cid_state.retire_prior_to()
 						);
-						self.endpoint_events
-							.push_back(EndpointEventInner::NeedIdentifiers(now, num_new_cid));
+						self.endpoint_events.push_back(EndpointEventInner::NeedIdentifiers(
+							PathId::ZERO,
+							now,
+							num_new_cid,
+						));
 					}
 				}
 				Timer::MaxAckDelay => {
@@ -3485,8 +3508,11 @@ impl<R: Route> Conn<R> {
 					})?;
 
 					if let Some(token) = params.stateless_reset_token {
-						self.endpoint_events
-							.push_back(EndpointEventInner::ResetToken(self.path.remote, token));
+						self.endpoint_events.push_back(EndpointEventInner::ResetToken(
+							PathId::ZERO,
+							self.path.remote,
+							token,
+						));
 					}
 					self.handle_peer_params(params)?;
 					self.issue_first_cids(now);
@@ -3807,6 +3833,7 @@ impl<R: Route> Conn<R> {
 						.local_cid_state
 						.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
 					self.endpoint_events.push_back(EndpointEventInner::RetireConnectionId(
+						PathId::ZERO,
 						now,
 						sequence,
 						allow_more_cids,
@@ -4120,8 +4147,11 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn set_reset_token(&mut self, reset_token: ResetToken) {
-		self.endpoint_events
-			.push_back(EndpointEventInner::ResetToken(self.path.remote, reset_token));
+		self.endpoint_events.push_back(EndpointEventInner::ResetToken(
+			PathId::ZERO,
+			self.path.remote,
+			reset_token,
+		));
 		self.peer_params.stateless_reset_token = Some(reset_token);
 	}
 
@@ -4140,7 +4170,7 @@ impl<R: Route> Conn<R> {
 			n -= 1;
 		}
 		self.endpoint_events
-			.push_back(EndpointEventInner::NeedIdentifiers(now, n));
+			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
 
 	fn populate_packet(
@@ -4803,7 +4833,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
 		let n = self.local_cid_state.assign_retire_seq(v);
 		self.endpoint_events
-			.push_back(EndpointEventInner::NeedIdentifiers(now, n));
+			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
 
 	#[cfg(test)]

@@ -6,10 +6,13 @@ use crate::VarInt;
 
 /// Identifies a path within its connection: 32 bits, since RFC 10069 section 2.4 folds it into
 /// the AEAD nonce
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Id(pub(crate) u32);
 
 impl Id {
+	/// The path the handshake ran on, which every connection has
+	pub(crate) const ZERO: Self = Self(0);
+
 	/// The ID a peer sent, or `None` past the 32 bits RFC 10069 section 2.1 allows
 	pub(crate) fn from_varint(x: VarInt) -> Option<Self> {
 		u32::try_from(x.into_inner()).ok().map(Self)
