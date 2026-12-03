@@ -69,7 +69,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) holds this quest under its pre-move branch `quest/m0/release-checks`; don't claim it again. That PR deletes this file when it lands
+- moq-dev/moq: [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) holds this quest under its pre-move branch `quest/m0/release-checks`; don't claim it again. Its branch still edits the old path, so before it lands it merges main and deletes this file at its new path
 - kixel-ai/quest: `quest/m0/ci/release-check-target.md` lands (`stable`'s `release-gate` merge queue, `quest check --release` on every candidate, and the bump-only classifier); check it is deleted on kixel-ai/quest's main
 
 ## Related
