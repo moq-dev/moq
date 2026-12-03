@@ -587,6 +587,18 @@ pub fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
 mod tests {
 	use super::*;
 
+	/// A payload holding a sequence 7.4.1 forbids has no RBSP, while the id reader still reads
+	/// the bytes before it.
+	#[test]
+	fn forbidden_sequences_have_no_rbsp() {
+		for payload in [[0x00, 0x00, 0x00, 0x01], [0x00, 0x00, 0x02, 0x01], [0x00, 0x00, 0x03, 0x04]] {
+			let nal = [&[0x06, 0x80][..], &payload].concat();
+			assert_eq!(rbsp_bytes(&nal, 1), None, "{payload:02x?}");
+			assert_eq!(rbsp_prefix(&nal, 1)[0], 0x80, "{payload:02x?}");
+		}
+		assert_eq!(rbsp_bytes(&[0x06, 0x00, 0x00, 0x03, 0x01], 1), Some(vec![0x00, 0x00, 0x01]));
+	}
+
 	// Tests for from_length_prefixed - converts avc1/hvc1 to Annex-B,
 	// with optional SPS/PPS prefix injection on keyframes.
 
