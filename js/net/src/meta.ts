@@ -129,6 +129,11 @@ export class Group {
 		return this.#index;
 	}
 
+	/** The group's declared end in its track's timescale, or undefined until it finishes with one. */
+	get end(): bigint | undefined {
+		return this.#inner.end;
+	}
+
 	/**
 	 * The next frame's header: its timestamp and declared plain size, without its payload, or
 	 * undefined once the group ends. A real empty frame reads as size 0.

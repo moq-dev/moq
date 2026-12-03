@@ -215,12 +215,16 @@ function appendFrame(state: GroupState, frame: Frame) {
 	state.timestamp ??= timed;
 	if (timed === undefined) state.latest = undefined;
 	else if (state.latest === undefined || state.latest.isBefore(timed)) state.latest = timed;
-	state.frames.mutate((frames) => {
-		frames.push(frame);
-	});
+	const index = state.total.peek();
+	// A metadata reader that took the open frame's header has already passed this index.
+	if (index >= state.index) {
+		state.frames.mutate((frames) => {
+			frames.push(frame);
+		});
+	}
 
-	state.total.update((total) => total + 1);
-	for (const fn of state.progress) fn(state.total.peek());
+	state.total.set(index + 1);
+	for (const fn of state.progress) fn(index + 1);
 }
 
 let makeDemand: (start: bigint, wanted: Getter<boolean>, state: GroupState) => Demand;
@@ -498,7 +502,8 @@ export class Producer {
 		hooks.limitGroup = (group, frames) => {
 			// A closed group takes no more frames, but one already past the cap still
 			// contradicts the end.
-			if (group.#state.total.peek() > frames) {
+			const open = group.#state.flate?.header.peek() !== undefined;
+			if (group.#state.total.peek() + Number(open) > frames) {
 				throw new ProtocolViolation(`group ${group.start} already holds a frame past the track's end`);
 			}
 			group.#limit = frames;
@@ -622,10 +627,12 @@ export class Producer {
 		const { size, timestamp } = info;
 		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 		const frame = { payload: EMPTY, timestamp };
-		if (this.#state.flate) {
+		const flate = this.#state.flate;
+		if (flate) {
 			// A compressed frame is encoded whole once written, as `writeFrame` does.
 			if (!encodable(size)) throw new FrameTooLarge();
-			this.#admit(frame);
+			const scaled = this.#rescale(frame);
+			const commits = this.#admit(scaled);
 			const payload = new Uint8Array(size);
 			let written = 0;
 			const open = makeFrameProducer(info, {
@@ -637,13 +644,17 @@ export class Producer {
 				},
 				finish: () => {
 					if (this.#open !== open) throw new Error("group is closed");
+					const slice = flate.push(new Landed({ payload, timestamp: scaled.timestamp }, now()));
 					this.#open = undefined;
-					this.#writeFrame({ payload, timestamp });
+					flate.header.set(undefined);
+					this.#append(slice, undefined);
 					return this;
 				},
 				abort: (error) => this.#end(error),
 			});
 			this.#open = open;
+			this.#recordAdmission(commits);
+			flate.header.set({ index: this.#state.total.peek(), info: { size, timestamp: scaled.timestamp } });
 			return open;
 		}
 
@@ -762,10 +773,7 @@ export class Producer {
 		this.#state.cacheBytes += frameBytes(frame);
 		this.#state.charge?.touch();
 		appendFrame(this.#state, frame);
-		if (commits) {
-			this.#admits = undefined;
-			for (const commit of commits) commit();
-		}
+		this.#recordAdmission(commits);
 
 		const index = this.#state.total.peek() - 1;
 		for (const mirror of this.#mirrors?.keys() ?? []) {
@@ -776,6 +784,12 @@ export class Producer {
 		this.#trim();
 		// Past the frame's own bookkeeping: the track's idle scan may evict other groups.
 		this.#state.charge?.settle();
+	}
+
+	#recordAdmission(commits: (() => void)[] | undefined) {
+		if (!commits) return;
+		this.#admits = undefined;
+		for (const commit of commits) commit();
 	}
 
 	// Shed the front past the live tail budget.
@@ -887,6 +901,7 @@ export class Producer {
 		let cut: Chunked | undefined;
 		if (this.#open) {
 			this.#open = undefined;
+			this.#state.flate?.header.set(undefined);
 			outcome ??= new Error("group finished while a frame was being written");
 			const last = this.#state.frames.peek().last;
 			if (last instanceof Chunked && last.done.peek() === undefined) cut = last;
@@ -1501,8 +1516,9 @@ export class Consumer {
 	}
 
 	// The next change a parked read waits for.
-	#changed(): GetPromise<unknown> {
+	#changed(header = false): GetPromise<unknown> {
 		const changed: Getter<unknown>[] = [this.#state.frames, this.#state.closed];
+		if (header && this.#state.flate) changed.push(this.#state.flate.header);
 		if (this.#expiry) changed.push(...this.#expiry.changed);
 		if (this.#recover) changed.push(this.#recover.changed);
 		return Signal.race(...changed);
@@ -1628,7 +1644,15 @@ export class Consumer {
 			notify?.();
 		}
 		const front = frames.first;
-		if (!front) return undefined;
+		if (!front) {
+			const pending = take === "header" && closed === undefined ? this.#state.flate?.header.peek() : undefined;
+			if (!pending || pending.index !== this.#index()) return undefined;
+			this.#state.index = this.#delivered = pending.index + 1;
+			this.#refresh();
+			this.#state.charge?.touch();
+			const { timestamp, size } = pending.info;
+			return { index: pending.index, frame: { timestamp, payload: EMPTY }, inflated: size };
+		}
 		if (front instanceof Chunked) {
 			if (take === "stream" || take === "header" || (take === "collect" && front.done.peek() === undefined)) {
 				frames.shift();
@@ -1814,7 +1838,7 @@ export class Consumer {
 				await this.#resume({ kind: "stalled" });
 				continue;
 			}
-			await this.#changed();
+			await this.#changed(header);
 		}
 	}
 

@@ -142,7 +142,7 @@ pub(super) struct Partial {
 	// A received DEFLATE slice's inflated size, on a compressed group.
 	inflated: Option<u64>,
 	// Plain bytes a local producer streams into a compressed group: compressed when the
-	// frame commits, so no reader sees them, and uncharged until then.
+	// frame commits, so no payload reader sees them, and uncharged until then.
 	scratch: bool,
 }
 
@@ -1474,7 +1474,7 @@ impl GroupState {
 	/// A compressed group hands a plain reader each frame whole once it completes, as the
 	/// slices to inflate, and a `raw` one the stored slice, streaming one still arriving.
 	/// A frame handed out counts as taken, pacing the writer (see [`Pace`]).
-	fn poll_frame_source(&self, index: usize, raw: bool) -> Poll<Result<Option<Source>>> {
+	fn poll_frame_source(&self, index: usize, raw: bool, header_only: bool) -> Poll<Result<Option<Source>>> {
 		self.check_read(index, raw)?;
 		if index < self.held()
 			&& let Some(plain) = self.plain(raw)
@@ -1501,7 +1501,7 @@ impl GroupState {
 		}
 		if index == self.committed()
 			&& let Some(p) = &self.partial
-			&& !p.scratch
+			&& (header_only || !p.scratch)
 			&& (raw || self.flate.is_none())
 		{
 			self.charge.refresh();
@@ -5254,8 +5254,21 @@ impl Consumer {
 	/// passed the [`Self::with_range`] cap.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
+		self.poll_next_frame_as::<false>(waiter)
+	}
+
+	/// Read the next frame's header without waiting for a locally compressed slice to commit.
+	pub(crate) fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Header>>> {
+		self.poll_next_frame_as::<true>(waiter)
+			.map_ok(|frame| frame.map(|frame| frame.header()))
+	}
+
+	fn poll_next_frame_as<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
 		let res = match !self.resumes() {
-			true => match self.poll_next_frame_once(waiter) {
+			true => match self.poll_next_frame_once::<HEADER>(waiter) {
 				// A frame still arriving loses its rest if the pool evicts the copy, which a
 				// flight of the group from that frame brings instead.
 				Poll::Ready(Ok(Some(frame))) if self.cursor.partial => {
@@ -5264,9 +5277,12 @@ impl Consumer {
 				}
 				res => self.ended_on(res),
 			},
-			false => match (self.poll_resumed(waiter, Self::poll_next_frame_once), self.recover()) {
+			false => match (
+				self.poll_resumed(waiter, Self::poll_next_frame_once::<HEADER>),
+				self.recover(),
+			) {
 				// A frame read from a copy that may fail too carries on the same way.
-				(Poll::Ready(Ok(Some(frame))), Some(recover)) => Poll::Ready(Ok(Some(
+				(Poll::Ready(Ok(Some(frame))), Some(recover)) if !HEADER => Poll::Ready(Ok(Some(
 					frame.with_recover(recover.clone(), self.cursor.index as u64 - 1),
 				))),
 				(res, _) => self.ended_on(res),
@@ -5278,12 +5294,6 @@ impl Consumer {
 			Idle::disarm(&mut self.idle);
 		}
 		res
-	}
-
-	/// Give up the payload of the frame last handed out, as a header-only read does, so a copy
-	/// failing partway through that frame tears nothing and the read goes on from another route.
-	pub(crate) fn forget_payload(&mut self) {
-		self.cursor.partial = false;
 	}
 
 	/// Pass a read through, releasing the track demand once it reached the group's end,
@@ -5311,11 +5321,17 @@ impl Consumer {
 		}
 	}
 
-	fn poll_next_frame_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
-		self.poll_flown(waiter, Self::poll_next_frame_copy)
+	fn poll_next_frame_once<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
+		self.poll_flown(waiter, Self::poll_next_frame_copy::<HEADER>)
 	}
 
-	fn poll_next_frame_copy(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
+	fn poll_next_frame_copy<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 		}
@@ -5323,7 +5339,7 @@ impl Consumer {
 			.expiry
 			.as_ref()
 			.map(|policy| frame::Expiry::new(policy.clone(), self.stats.clone(), self.delivery.clone()));
-		let res = self.cursor.poll_next_frame(waiter, &mut self.stats, expiry);
+		let res = self.cursor.poll_next_frame::<HEADER>(waiter, &mut self.stats, expiry);
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
@@ -6025,7 +6041,7 @@ impl Cursor {
 		self.partial = false;
 	}
 
-	fn poll_next_frame(
+	fn poll_next_frame<const HEADER: bool>(
 		&mut self,
 		waiter: &kio::Waiter,
 		stats: &mut stats::Meter,
@@ -6061,7 +6077,7 @@ impl Cursor {
 			})));
 		}
 
-		let (index, raw) = (self.index, self.raw);
+		let (index, raw) = (self.index, self.raw || HEADER);
 		// A committed frame comes from the log without the lock, unless a plain read of a
 		// compressed group has to inflate it under the lock.
 		let committed = match !self.compressed || raw {
@@ -6076,7 +6092,7 @@ impl Cursor {
 				self.refresh_if_stale();
 				read
 			}
-			None => match ready!(self.poll(waiter, |state| state.poll_frame_source(index, raw))?) {
+			None => match ready!(self.poll(waiter, |state| state.poll_frame_source(index, raw, HEADER))?) {
 				None => return Poll::Ready(Ok(None)),
 				Some(Source::Ready(info, source)) => (info, source),
 				// Inflated with the group's guard released.
@@ -6105,7 +6121,8 @@ impl Cursor {
 		};
 
 		self.index += 1;
-		self.partial = matches!(source, frame::Source::Partial(_));
+		// A header reader has no in-flight payload to lose if this copy fails.
+		self.partial = !HEADER && matches!(source, frame::Source::Partial(_));
 		// A direct read (not prefetched): count the frame here; the frame::Consumer
 		// counts its bytes per chunk as they're read out.
 		stats.frames(1);

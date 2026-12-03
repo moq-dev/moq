@@ -28117,9 +28117,24 @@ mod test {
 			})
 			.unwrap();
 		open.write(&b"ab"[..]).unwrap();
-		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 1);
-		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 4);
-		reader.forget_payload();
+		assert_eq!(
+			kio::wait(|waiter| reader.poll_next_header(waiter))
+				.await
+				.unwrap()
+				.unwrap()
+				.info
+				.size,
+			1
+		);
+		assert_eq!(
+			kio::wait(|waiter| reader.poll_next_header(waiter))
+				.await
+				.unwrap()
+				.unwrap()
+				.info
+				.size,
+			4
+		);
 
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
