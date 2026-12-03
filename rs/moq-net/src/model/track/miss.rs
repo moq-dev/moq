@@ -1513,7 +1513,7 @@ impl Misses {
 	}
 
 	/// Give up what a fill still owes this reader once it is stale under the reader's budget,
-	/// as the reader skips a stale cached group, parking `waiter` on each run going stale.
+	/// as the reader skips a stale cached group. Park the caller on the shared scan's next wake.
 	/// A fill answers on its handler's time, so an ordered reader would otherwise wait out
 	/// a stalled one for good.
 	///
@@ -1567,7 +1567,7 @@ impl Misses {
 				Poll::<()>::Pending
 			});
 		});
-		self.expiry = self.is_waiting().then_some(expiry);
+		self.expiry = Some(expiry);
 	}
 
 	fn settle_expired(
@@ -1630,7 +1630,10 @@ impl Misses {
 			// before their already-started arrival, and keys this pass hands back to the feed.
 			let first = state.lookup.range(from..).next();
 			let own = first.is_some_and(|(&key, _)| key == from);
-			let stable = first.is_none_or(|(&key, slot)| Some(key) == bound && slot.group.is_started());
+			// A resumed group can adopt an earlier prefix without a track write.
+			let stable = first.is_none_or(|(&key, slot)| {
+				Some(key) == bound && slot.group.is_started() && slot.group.live_first_frame() == Some(0)
+			});
 			// A verdict holds only as far as the budget it was judged under.
 			let (budget, edge) = drift.budget.stretch(from);
 			let drifted = state.poll_drifted_wall(from, servable, budget, None, waiter, |at| {
@@ -1649,8 +1652,7 @@ impl Misses {
 				keys.end = keys.end.min(from.saturating_add(1));
 			}
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
-			reusable &=
-				(stable && first.is_none_or(|(_, slot)| !slot.group.is_aborted())) || (own && arrived.contains(&from));
+			reusable &= stable || (own && arrived.contains(&from));
 		}
 		(stale, arrived, reusable)
 	}
@@ -1870,6 +1872,9 @@ impl Misses {
 		if owes {
 			self.give_up_unasked(given_up);
 			self.give_up_split(given_up);
+		}
+		if !self.is_waiting() {
+			self.expiry = None;
 		}
 	}
 
@@ -3413,6 +3418,42 @@ mod tests {
 			Some(opened.saturating_add(wider)),
 			"timed by the new grace"
 		);
+	}
+
+	#[test]
+	fn adopting_a_prefix_rejudges_a_parked_fill() {
+		let broadcast = crate::broadcast::Info::default().produce();
+		let track = broadcast
+			.create_track(
+				"expiry",
+				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+			)
+			.unwrap();
+		let frame = |ms| Frame::new(crate::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new());
+		let mut prefix = crate::group::Info { start: 10 }.produce();
+		prefix.write_frame(frame(10)).unwrap();
+		let head = prefix.consume().handoff().head().unwrap();
+		let mut successor = track.create_empty(crate::group::Info { start: 10 }).unwrap();
+		successor.start_at(1).unwrap();
+		successor.write_frame(frame(100)).unwrap();
+		let mut edge = track.create_empty(crate::group::Info { start: 120 }).unwrap();
+		edge.write_frame(frame(120)).unwrap();
+		let drift = Drift {
+			budget: Budget::uniform(Duration::from_millis(50)),
+			bound: None,
+			edge: track.state.read().drift_edge(&Servable::ALL),
+			coverage: None,
+		};
+		let mut misses = Misses::default();
+		misses.wanted.insert(1..2);
+		let mut given_up = Vec::new();
+		let state = track.state.consume();
+		let waiter = kio::Waiter::noop();
+		misses.expire(&state, &drift, &mut given_up, &waiter);
+		assert!(given_up.is_empty());
+		successor.handle().adopt_head(&head);
+		misses.expire(&state, &drift, &mut given_up, &waiter);
+		assert_eq!(given_up.first().map(|(run, _)| run.clone()), Some(1..2));
 	}
 
 	/// Judging the stretches a fill still owes by their shared successor gives up exactly
