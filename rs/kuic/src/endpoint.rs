@@ -1412,13 +1412,13 @@ pub struct Dial<'a> {
 	pub server_name: &'a str,
 }
 
-/// Internal identifier for a `Connection` currently associated with an endpoint
+/// Identifies a `Connection` within its endpoint, which reuses it once the connection drains
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct ConnectionHandle(pub usize);
+pub struct ConnectionHandle(pub(crate) usize);
 
-impl From<ConnectionHandle> for usize {
-	fn from(x: ConnectionHandle) -> Self {
-		x.0
+impl fmt::Display for ConnectionHandle {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		self.0.fmt(f)
 	}
 }
 

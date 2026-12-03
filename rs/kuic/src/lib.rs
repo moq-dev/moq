@@ -37,7 +37,10 @@ mod bloom_token_log;
 use bloom_token_log::BloomTokenLog;
 
 pub mod connection;
-pub use crate::connection::streams::{recv, send};
+pub use crate::connection::{
+	datagram,
+	streams::{recv, send},
+};
 
 pub mod stream;
 pub(crate) use stream::{Dir, Id as StreamId};

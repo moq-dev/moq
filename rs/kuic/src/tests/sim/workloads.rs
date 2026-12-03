@@ -83,8 +83,7 @@ impl Transfer {
 			match stream.try_write(&mut payload(key, self.written..target)) {
 				Poll::Ready(Ok(written)) => self.written += written,
 				Poll::Pending => return Ok(()),
-				Poll::Ready(Err(send::Error::Stopped)) if matches!(self.end, End::Stop) => {
-					let code = stream.stopped().unwrap().expect("stopped with a code");
+				Poll::Ready(Err(send::Error::Stopped(code))) if matches!(self.end, End::Stop) => {
 					prop_assert_eq!(code, CODE);
 					stream.reset(code).unwrap();
 					self.sent = true;

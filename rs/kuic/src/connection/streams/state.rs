@@ -2062,10 +2062,10 @@ mod tests {
 			stream.state.received_stop_sending(id, code).unwrap();
 			assert_eq!((write.wakes(), end.wakes()), (1, 1));
 			assert_eq!(stream.poll_end(&end), Poll::Ready(Ok(send::End::Stopped(code))));
-			assert_eq!(stream.write(&mut &b"stopped"[..]), Err(send::Error::Stopped));
-			assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped));
+			assert_eq!(stream.write(&mut &b"stopped"[..]), Err(send::Error::Stopped(code)));
+			assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped(code)));
 			let mut chunk = Bytes::from_static(b"stopped");
-			assert_eq!(stream.write(&mut chunk), Err(send::Error::Stopped));
+			assert_eq!(stream.write(&mut chunk), Err(send::Error::Stopped(code)));
 			assert_eq!(chunk, b"stopped"[..]);
 			assert!(stream.state.connection_blocked.is_empty());
 			assert_eq!(stream.state.write_limit(), 0);
@@ -2807,7 +2807,7 @@ mod tests {
 		assert_eq!(end.wakes(), 1);
 		assert_eq!(stream.poll_end(&end), Poll::Ready(Ok(send::End::Stopped(error_code))));
 
-		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped));
+		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped(error_code)));
 
 		stream.reset(0u32.into()).unwrap();
 		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Closed));

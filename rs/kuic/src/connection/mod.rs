@@ -54,9 +54,9 @@ use bandwidth_probe::BandwidthProbe;
 mod cid_state;
 use cid_state::CidState;
 
-mod datagrams;
-use datagrams::DatagramState;
-pub use datagrams::Datagrams;
+pub mod datagram;
+use datagram::DatagramState;
+pub use datagram::Datagrams;
 
 mod keep_alive;
 
@@ -117,7 +117,7 @@ pub(crate) use streams::{StreamsState, recv, send};
 mod timer;
 
 pub(crate) mod waits;
-use crate::congestion::{self, Controller};
+use crate::congestion;
 use timer::{Timer, TimerTable};
 
 /// Protocol state and logic for a single QUIC connection
@@ -1836,8 +1836,13 @@ impl<R: Route> Conn<R> {
 		self.path.rtt.get()
 	}
 
-	pub fn congestion_state(&self) -> &dyn Controller {
+	#[cfg(test)]
+	pub fn congestion_state(&self) -> &dyn congestion::Controller {
 		self.path.congestion.as_ref()
+	}
+
+	pub fn bandwidth_probes(&self) -> bool {
+		self.path.congestion.probes()
 	}
 
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
@@ -1901,8 +1906,9 @@ impl<R: Route> Conn<R> {
 		std::num::NonZeroU64::new(self.streams.receive_window()).expect("receive windows are non-zero limits")
 	}
 
-	pub fn stream_receive_window(&self) -> u64 {
-		self.streams.peak_stream_receive_window()
+	pub fn stream_receive_window(&self) -> std::num::NonZeroU64 {
+		std::num::NonZeroU64::new(self.streams.peak_stream_receive_window())
+			.expect("stream receive windows are non-zero limits")
 	}
 
 	pub fn probes(&self) -> bool {

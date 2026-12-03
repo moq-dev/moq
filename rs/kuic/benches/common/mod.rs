@@ -274,12 +274,12 @@ impl Peer {
 			}
 			if self.sink != Sink::Ignore {
 				for dir in [Dir::Uni, Dir::Bi] {
-					while let Some(id) = conn.streams().accept(dir) {
+					while let Some(id) = conn.streams().accept_now(dir) {
 						self.tasks.start(Task::Read(ch, id));
 					}
 				}
 			}
-			while conn.datagrams().recv().is_some() {
+			while conn.datagrams().recv_now().is_some() {
 				self.received.datagrams += 1;
 			}
 			// Runs what woke, then what those runs woke in turn.
@@ -323,6 +323,58 @@ impl WriteNow for send::Stream<'_> {
 			Poll::Ready(Ok(written)) => written,
 			Poll::Ready(Err(err)) => panic!("write failed: {err}"),
 			Poll::Pending => panic!("write blocked"),
+		}
+	}
+}
+
+/// Opening and accepting streams without waiting
+pub(crate) trait StreamsNow {
+	/// Open a stream scheduled by `options`.
+	///
+	/// # Panics
+	/// - when the peer's limit allows no other stream, or the connection was lost
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId;
+
+	/// A stream the peer opened, or `None` while it opened none.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId>;
+}
+
+impl StreamsNow for kuic::connection::Streams<'_> {
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId {
+		match self.poll_open(&kio::Waiter::noop(), dir, options) {
+			Poll::Ready(Ok(id)) => id,
+			Poll::Ready(Err(err)) => panic!("open failed: {err}"),
+			Poll::Pending => panic!("stream limit"),
+		}
+	}
+
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId> {
+		match self.poll_accept(&kio::Waiter::noop(), dir) {
+			Poll::Ready(Ok(id)) => Some(id),
+			Poll::Ready(Err(err)) => panic!("accept failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
+/// Receiving datagrams without waiting
+pub(crate) trait DatagramsNow {
+	/// A datagram that arrived, or `None` while none did.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn recv_now(&mut self) -> Option<Bytes>;
+}
+
+impl DatagramsNow for kuic::connection::Datagrams<'_> {
+	fn recv_now(&mut self) -> Option<Bytes> {
+		match self.poll_recv(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(datagram)) => Some(datagram),
+			Poll::Ready(Err(err)) => panic!("receive failed: {err}"),
+			Poll::Pending => None,
 		}
 	}
 }
@@ -531,7 +583,7 @@ impl Pair {
 		assert_eq!(self.clients.len(), 1, "pair has more than one client");
 		let client = &mut self.clients[0];
 		let (&ch, conn) = client.conns.iter_mut().next().expect("client has a connection");
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), data.len());
 		client.tasks.start(Task::End(ch, id));
 		id

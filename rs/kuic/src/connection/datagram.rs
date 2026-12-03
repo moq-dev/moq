@@ -1,9 +1,12 @@
-use std::{collections::VecDeque, task::Poll};
+//! Unreliable datagrams: their handle, incoming buffer, and errors.
+
+use std::{collections::VecDeque, io, task::Poll};
 
 use bytes::{Buf, Bytes};
+use thiserror::Error as ThisError;
 use tracing::{debug, trace};
 
-use super::{Error, StreamsState, paths::PathData, send, spaces::PacketSpace};
+use super::{Error as ConnectionError, StreamsState, paths::PathData, send, spaces::PacketSpace};
 #[cfg(any(test, feature = "fuzz"))]
 use crate::frame::FrameStruct;
 use crate::{
@@ -42,18 +45,18 @@ impl Datagrams<'_> {
 	/// Each chunk of `data` is taken with [`Buf::copy_to_bytes`], so a header chained in front
 	/// of a [`Bytes`] payload costs no copy of the payload.
 	///
-	/// Fails with [`send::Error::Unsupported`] when datagrams are disabled locally or by the peer,
-	/// or [`send::Error::TooLarge`] when `data` exceeds [`max_size`](Self::max_size).
+	/// Fails with [`Error::Unsupported`] when datagrams are disabled locally or by the peer,
+	/// or [`Error::TooLarge`] when `data` exceeds [`max_size`](Self::max_size).
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection
-	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
-		let max = self.max_size().ok_or(send::Error::Unsupported)?;
+	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), Error> {
+		let max = self.max_size().ok_or(Error::Unsupported)?;
 		let budget = self.config.datagram.send_buffer;
 		// Checked before taking the payload, which copies whatever is not already `Bytes`.
 		let len = data.remaining();
 		if len > max || OutgoingDatagram::frame_size(len) > budget {
-			return Err(send::Error::TooLarge);
+			return Err(Error::TooLarge);
 		}
 		let datagram = OutgoingDatagram::new(data);
 		if !self.streams.queue_datagram(datagram, options, budget) {
@@ -91,16 +94,16 @@ impl Datagrams<'_> {
 		Some(limit.min(max_size) as usize)
 	}
 
-	/// Receive an unreliable, unordered datagram
-	pub fn recv(&mut self) -> Option<Bytes> {
+	/// Receive an unreliable, unordered datagram, if one arrived
+	pub(crate) fn recv(&mut self) -> Option<Bytes> {
 		self.incoming.recv()
 	}
 
-	/// [`Self::recv`], or wait for a datagram to arrive
+	/// Receive an unreliable, unordered datagram, or wait for one to arrive
 	///
 	/// Datagrams that arrived stay receivable after the connection is lost, and only then does
-	/// this fail.
-	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
+	/// this fail. Use `&kio::Waiter::noop()` to poll without waiting.
+	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes, ConnectionError>> {
 		if let Some(datagram) = self.recv() {
 			return Poll::Ready(Ok(datagram));
 		}
@@ -123,6 +126,33 @@ impl Datagrams<'_> {
 			.send_buffer
 			.saturating_sub(self.streams.datagram_bytes())
 			.saturating_sub(Datagram::SIZE_BOUND)
+	}
+}
+
+/// Why a datagram could not be sent
+#[derive(Debug, ThisError, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+	/// The datagram is larger than the path, the peer's limit, or the send buffer allows
+	#[error("datagram too large")]
+	TooLarge,
+	/// Datagrams are disabled locally or unsupported by the peer
+	#[error("datagrams unsupported")]
+	Unsupported,
+	/// The connection was lost; [`Connection::poll_closed`](crate::connection::Connection::poll_closed)
+	/// says why
+	#[error("connection lost")]
+	ConnectionLost,
+}
+
+impl From<Error> for io::Error {
+	fn from(err: Error) -> Self {
+		let kind = match err {
+			Error::TooLarge => io::ErrorKind::InvalidInput,
+			Error::Unsupported => io::ErrorKind::Unsupported,
+			Error::ConnectionLost => io::ErrorKind::NotConnected,
+		};
+		Self::new(kind, err)
 	}
 }
 

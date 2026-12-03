@@ -198,7 +198,7 @@ fn reset_codes() {
 		pair.drive();
 		assert_eq!(
 			pair.client_send(client_ch, s).write(&mut &b"y"[..]),
-			Err(send::Error::Stopped)
+			Err(send::Error::Stopped(code))
 		);
 		assert_eq!(pair.client_send(client_ch, s).stopped(), Ok(Some(code)));
 	}
