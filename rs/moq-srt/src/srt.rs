@@ -18,8 +18,8 @@ use kodecs_srt::connection::{self, ConnectionSettings, DuplexConnection};
 use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
 };
-use kodecs_srt::options::{OptionsError, SocketOptions};
 use kodecs_srt::options::StreamId;
+use kodecs_srt::options::{OptionsError, SocketOptions};
 use kodecs_srt::packet::{Packet, ReceivePacketResult, RejectReason};
 use kodecs_srt::protocol::pending_connection::ConnectionResult;
 use kodecs_srt::protocol::pending_connection::connect::Connect;
