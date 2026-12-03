@@ -259,9 +259,8 @@ caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what, so path-nonce, frames, and hot-path can start at once):
+waits for what, so path-nonce and hot-path can start at once):
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
-[the frame codecs](/quest/m3/quic-multipath/frames.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
 [the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
 [the hot-path splits](/quest/m3/quic-multipath/hot-path.md),

@@ -1642,7 +1642,15 @@ class SmokeTest {
                     val rendition = catalog.video["camera"]!!
 
                     val decoder =
-                        VideoConsumer.subscribe(consumer, "camera", rendition, VideoDecoderOutput())
+                        VideoConsumer.subscribe(
+                            consumer,
+                            "camera",
+                            rendition,
+                            VideoDecoderOutput(
+                                delay = Delay(min = null, max = null),
+                                backend = dev.moq.video.softwareDecoder,
+                            ),
+                        )
 
                     // Keep the encoder fed so the decoder sees frames after it joined.
                     for (i in 10 until 40) {

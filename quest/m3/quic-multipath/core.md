@@ -74,7 +74,7 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 (no rebase) and resolve every file a piece rebuilt to `main`'s version, then
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
-`path::Id` ([frames](/quest/m3/quic-multipath/frames.md)), the per-path
+`path::Id`, the per-path
 nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
