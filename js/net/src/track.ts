@@ -1648,7 +1648,9 @@ export class Producer {
 				// it shares.
 				const declared = this.#state.end.peek()?.at;
 				if (start < end && declared !== undefined && end > finalKey(declared)) {
-					throw new Error(`groups ${start}..${end} reach past the track's end ${declared.group}/${declared.frame}`);
+					throw new Error(
+						`groups ${start}..${end} reach past the track's end ${declared.group}/${declared.frame}`,
+					);
 				}
 				this.#keepSettled(start, end);
 				this.#drop(start, end, dropHole(), true);

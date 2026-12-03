@@ -29292,12 +29292,18 @@ mod test {
 		requests.drop_groups(2..3).unwrap();
 		for end in [1, 2] {
 			assert!(
-				matches!(producer.clone().finish_at(Position::group(end)), Err(Error::ProtocolViolation)),
+				matches!(
+					producer.clone().finish_at(Position::group(end)),
+					Err(Error::ProtocolViolation)
+				),
 				"an end at {end} sits at or below the drop"
 			);
 		}
 		assert!(matches!(producer.clone().finish(), Err(Error::ProtocolViolation)));
-		assert!(matches!(producer.clone().fail(Error::Expired), Err(Error::ProtocolViolation)));
+		assert!(matches!(
+			producer.clone().fail(Error::Expired),
+			Err(Error::ProtocolViolation)
+		));
 		assert_eq!(producer.state.read().declared(), None, "nothing declared");
 
 		// An end past the drop is the publisher's: the drop is a gap before it.
