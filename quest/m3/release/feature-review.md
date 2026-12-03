@@ -106,7 +106,10 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on 
 Interim pass, 2026-12-02: [the draft review](https://github.com/moq-dev/moq/pull/10382)
 inventoried 1,138 first-parent commits through
 [`eb929f283b5061855c1fd82f7a6f47b75c9c16b5`](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5)
-and traced the November picks. The [HLS segment coalescing measurement](https://github.com/moq-dev/moq/issues/10383)
-awaits a cut decision in the draft. After m2 and the cut's other code-changing
+and traced the November picks. The [maintainer decision](https://github.com/moq-dev/moq/pull/10382#issuecomment-7362088359)
+was to ship the HLS pending-fetch scan as-is in 0.22.0. The
+[measurement issue](https://github.com/moq-dev/moq/issues/10383) tracks its cost,
+with any fix going into a 0.22.x patch. The maintainer rejected making the
+measurement a cut blocker. After m2 and the cut's other code-changing
 Required quests finish, start the final pass strictly after this SHA and
 include every milestone.
