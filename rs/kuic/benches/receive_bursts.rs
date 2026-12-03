@@ -28,6 +28,7 @@ use std::{
 	time::Duration,
 };
 
+use bytes::Buf;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
 use kuic::stream::Dir;
 
@@ -35,8 +36,6 @@ use kuic::stream::Dir;
 	dead_code,
 	reason = "a harness shared by several benches, each using only part of it"
 )]
-use bytes::Buf;
-
 mod common;
 
 use common::{Pair, Setup, Sink, ThreadCpu, WriteNow, payload};
