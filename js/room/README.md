@@ -67,7 +67,23 @@ const room = new Room({ connection, identity });
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
 
-hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks (`Metadata`). An app may add its own entries, such as a location track, to the catalog's `hang` section; `Metadata.serve` leaves them in place. Room chat is the JSON window track `Chat.TRACK` (`"chat"`). `Paths` parses and builds the `{identity}/{camera|screen}.hang` paths for an app that reads announcements itself.
+hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks (`Metadata`). `Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
+
+```ts
+import { Metadata } from "@moq/room";
+import { Signal } from "@moq/signals";
+
+const user = Metadata.userFields({ name: "Alice" });
+const preview = new Signal<Metadata.Preview>({ video: true });
+const metadata = Metadata.serve(broadcast, { user, preview });
+user.name.set("Alice Chen");
+// When done serving metadata:
+metadata.close();
+```
+
+Closing the handle finishes the two metadata tracks and removes their catalog entries. The broadcast stays live, and app-owned `hang` entries such as a location track remain in the catalog.
+
+Room chat is the JSON window track `Chat.TRACK` (`"chat"`). `Paths` parses and builds the `{identity}/{camera|screen}.hang` paths for an app that reads announcements itself.
 
 ```ts
 import { Chat } from "@moq/room";

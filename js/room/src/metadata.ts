@@ -124,12 +124,21 @@ export function userFields(props?: UserProps): UserFields {
 	};
 }
 
+/** The publication returned by {@link serve}. */
+export type Served = {
+	/** Finish the metadata tracks and remove their catalog entries. */
+	close: () => void;
+};
+
 /**
  * Publish `user.json` and `preview.json` on `broadcast`, and advertise them in
  * the catalog's `hang` section. Extra hang keys already on the catalog are left
  * alone so an app can add its own without fighting this.
  */
-export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Getter<Preview>, effect: Effect): void {
+export function serve(
+	broadcast: Publish.Broadcast,
+	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
+): Served {
 	broadcast.catalog.mutate((catalog) => {
 		const extended = catalog as ExtendedCatalog;
 		if (!extended.hang) extended.hang = {};
@@ -137,7 +146,8 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		extended.hang.preview = { track: TRACK.preview };
 	});
 
-	effect.cleanup(() => {
+	const signals = new Effect();
+	signals.cleanup(() => {
 		broadcast.catalog.mutate((catalog) => {
 			const hang = (catalog as ExtendedCatalog).hang;
 			if (!hang) return;
@@ -149,16 +159,18 @@ export function serve(broadcast: Publish.Broadcast, user: UserInput, preview: Ge
 		});
 	});
 
-	serveSnapshot(broadcast, TRACK.user, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.user, signals, (effect) => ({
 		id: effect.get(user.id),
 		name: effect.get(user.name),
 		avatar: effect.get(user.avatar),
 		color: effect.get(user.color),
 	}));
 
-	serveSnapshot(broadcast, TRACK.preview, effect, (effect) => ({
+	serveSnapshot(broadcast, TRACK.preview, signals, (effect) => ({
 		info: effect.get(preview),
 	}));
+
+	return { close: () => signals.close() };
 }
 
 function serveSnapshot<T>(
