@@ -1034,8 +1034,6 @@ export const hooks: {
 	demandSubscribed: (demand: Demand) => boolean;
 	/** Whether the producer declared the track's clean end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
-	/** Whether the producer declared a cutoff ({@link Producer.abortAt}). Assigned by `track.ts`. */
-	trackCutOff: (producer: Producer) => boolean;
 	/**
 	 * Call `listener` as the producer is released, before its track closes, with whether it
 	 * finished: released cleanly at a declared end. Assigned by `track.ts`.
@@ -1905,9 +1903,6 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	trackFinished: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackCutOff: () => {
 		throw new Error("track.ts not loaded");
 	},
 	onTrackRelease: () => {

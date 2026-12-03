@@ -1529,7 +1529,7 @@ where
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
 	pub(crate) fn end(&mut self) -> crate::Result<()> {
-		if self.inner.finished().is_some() || self.inner.is_closed() {
+		if self.inner.finished().is_some() || self.inner.cutoff().is_some() || self.inner.is_closed() {
 			return Ok(());
 		}
 		self.end_with(None)
@@ -1601,9 +1601,9 @@ where
 		self.producer.estimate()
 	}
 
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the end
-	/// the track declared instead once every group below it finished: the clean end after [`Producer::finish`],
-	/// or the error [`Producer::fail`] gave.
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished; after [`Producer::fail`],
+	/// they get `err`.
 	pub fn abort(self, err: moq_net::Error) {
 		self.producer.abort(err);
 	}
@@ -1982,6 +1982,20 @@ mod tests {
 
 		live.write(frame(1_000_000, true)).unwrap();
 		assert_eq!(catalog.snapshot().video.renditions["live"].delay, None);
+	}
+
+	/// A rendition cut off by a failure is already ended: an owner about to drop it ends it
+	/// without trying to finish it too.
+	#[test]
+	fn a_cut_off_rendition_is_already_ended() {
+		let (_broadcast, _catalog, tracks) = renditions(&["failed"]);
+		let Ok([mut failed]) = <[_; 1]>::try_from(tracks) else {
+			unreachable!("one rendition")
+		};
+		failed.write(frame(1_000_000, true)).unwrap();
+		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
+		assert!(failed.cutoff().is_some());
+		failed.end().unwrap();
 	}
 
 	/// A passthrough producer claims nothing until the first window closes, then

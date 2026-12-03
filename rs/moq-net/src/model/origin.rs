@@ -5803,8 +5803,12 @@ impl kio::Task for FrontServe {
 					io.held = None;
 					// Each move past a cutoff must get further than the last: a route still cut off
 					// where it was is its verdict, not one to ask again.
-					let moved = cutoff.is_some_and(|at| io.cutoff.is_none_or(|last| at > last));
-					io.cutoff = cutoff;
+					// A retry that fails without one, such as the cut-off source no longer serving the
+					// track, leaves the cutoff it moved past to end the track at.
+					let moved = cutoff.map(|at| io.cutoff.is_none_or(|last| at > last));
+					if cutoff.is_some() {
+						io.cutoff = cutoff;
+					}
 					// A copy that failed may have failed with its route, which the table can
 					// already have replaced: the front takes that change first, so it fails over
 					// to the replacement rather than giving up on the route that died.

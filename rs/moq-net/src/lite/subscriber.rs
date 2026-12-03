@@ -15744,10 +15744,9 @@ impl TrackServeRun {
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
-							// Before lite-05: nothing but the live subscription fills a group. A copy cut off
-							// is let go instead, which closes it at its cutoff: its front then moves past it
-							// to a route that may continue, while its readers keep what it holds.
-							if self.serve.subscriber.version.has_track_stream() && !serve_loop.serving.is_cut_off() {
+							// Before lite-05: nothing but the live subscription fills a group. A copy cut
+							// off is kept too, as its fills still serve the history below the cutoff.
+							if self.serve.subscriber.version.has_track_stream() {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
 									.map_or((0, Vec::new()), |demand| (demand.policy().priority, demand.asks));
@@ -18215,13 +18214,12 @@ impl kio::Task for SubFillRun {
 					match res {
 						Recv::Message(lite::SubscribeResponse::Start(start)) if !*started && start.id == 0 => {
 							*started = true;
-							if start.start.is_none_or(|s| s > key) {
-								if let Ok(mut tail) = self.tail.write() {
-									tail.account(key..key.saturating_add(1), now);
-								}
-								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::Stream(crate::StreamError::NotFound));
-								}
+							// No group there: accounted for now, but answered once the stream ends, so a
+							// SUBSCRIBE_ABORT still on its way gives the cutoff's error instead.
+							if start.start.is_none_or(|s| s > key)
+								&& let Ok(mut tail) = self.tail.write()
+							{
+								tail.account(key..key.saturating_add(1), now);
 							}
 						}
 						// A lite-07 drop answers this request alone: it will not deliver the groups,

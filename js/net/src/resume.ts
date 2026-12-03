@@ -384,11 +384,15 @@ class Route {
 	 * again past it, recording it if so.
 	 */
 	passCutoff(at: track.Position): boolean {
-		const last = this.#cutoff;
-		if (last !== undefined && (at.group < last.group || (at.group === last.group && at.frame <= last.frame)))
-			return false;
+		if (this.passed(at)) return false;
 		this.#cutoff = at;
 		return true;
+	}
+
+	/** Whether the serving route was asked again past a copy cut off at `at`. */
+	passed(at: track.Position): boolean {
+		const last = this.#cutoff;
+		return last !== undefined && (at.group < last.group || (at.group === last.group && at.frame <= last.frame));
 	}
 
 	/** End the track once the serving copy runs out, rather than replacing it. */
@@ -619,6 +623,11 @@ class Reader implements ResumeSource {
 	 * it. Mirrors the Rust front's `abort_at` on the logical track.
 	 */
 	#cutoff?: Cutoff;
+	/**
+	 * The cutoff a copy met that a route may still continue past, kept until a later copy delivers:
+	 * a read ending before then ends at this cutoff, whatever the copy asked past it failed with.
+	 */
+	#prior?: { cut: Cutoff; copy: Copy };
 	/** The subscriber's record of groups handed out, as the last read passed it. */
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
@@ -719,14 +728,15 @@ class Reader implements ResumeSource {
 		// Cloned handles share closed, so a returning route reuses its subscription and
 		// leases rather than replaying its cache and retaining another copy per flap. The newest
 		// is the route's own copy, not a backfill of it.
-		// A copy that failed or ran out at its cutoff is never reused: the route subscribes afresh
-		// after one.
-		const index = this.#copies.findLastIndex(
-			(copy) =>
-				copy.source.from.closed === source.from.closed &&
-				!(copy.sub.closed.peek() instanceof Error) &&
-				!copy.cutOff,
-		);
+		// A copy that failed or was cut off where the route was asked again past is never reused:
+		// the route subscribes afresh after one. Judged by the copy's cutoff, not by this reader
+		// draining it, so a reader still behind subscribes afresh too, keeping the cut copy's
+		// history below the switch readable.
+		const index = this.#copies.findLastIndex((copy) => {
+			if (copy.source.from.closed !== source.from.closed || copy.sub.closed.peek() instanceof Error) return false;
+			const cut = hooks.subscriberCutoff(copy.sub);
+			return !copy.cutOff && !(cut && route.passed(cut.at));
+		});
 		const [returning] = index === -1 ? [] : this.#copies.splice(index, 1);
 		if (boundary !== undefined) {
 			for (const copy of this.#copies) {
@@ -1473,7 +1483,7 @@ class Reader implements ResumeSource {
 	 * serving route.
 	 */
 	#observe(copy: Copy, key: bigint): void {
-		copy.delivered = true;
+		this.#gotGroup(copy);
 		if (copy.replaced || copy.generation !== this.#generation) return;
 		if (this.#delivering(copy)) return;
 		const bound = max(this.#newest ?? -1n, key - 1n);
@@ -1613,7 +1623,7 @@ class Reader implements ResumeSource {
 				// a group, so its route did not refuse the track.
 				const peeked = this.#mayWait(copy) ? hooks.peekGroup(copy.sub, ordered, newest) : undefined;
 				if (peeked !== undefined && this.#waits(copy, peeked)) {
-					copy.delivered = true;
+					this.#gotGroup(copy);
 					held.add(copy);
 					break;
 				}
@@ -1641,6 +1651,10 @@ class Reader implements ResumeSource {
 					const closed = copy.sub.closed.peek();
 					const cut = closed instanceof Error ? undefined : hooks.reachedCutoff(copy.sub);
 					if (cut) copy.cutOff = true;
+					// One no route replaced yet, even while parked, is the track's cutoff should the next
+					// route asked past it deliver nothing.
+					const at = cut && !copy.replaced ? hooks.subscriberCutoff(copy.sub) : undefined;
+					if (at) this.#prior = { cut: at, copy };
 					copy.done = closed instanceof Error ? closed : (cut ?? hooks.arrived(copy.sub));
 					if (!(closed instanceof Error) && hooks.subscriberEnd(copy.sub)) this.#settled = true;
 				} else if (recv.kind === "error") {
@@ -2142,21 +2156,11 @@ class Reader implements ResumeSource {
 				);
 			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
-			// A received copy's cutoff is no verdict on the track: the serving route is asked again
-			// past it, once per cutoff that got further, and a copy cut off there again is its
-			// verdict. A local publisher's cutoff is its word. Once nothing continues, the logical
-			// track is cut off there too, so a hop downstream keeps its history. Mirrors the Rust
-			// front's `track_ended` and `TrackIo::end`.
+			// A received copy's cutoff is no verdict on the track while a route may continue past it.
 			const cut = serving?.cutOff && hooks.subscriberCutoff(serving.sub);
 			if (serving && cut) {
-				// A replacement the front is splicing in may continue past it: wait for its answer.
-				if (route.staged && route.staged !== serving.source) return { kind: "idle" };
-				if (route.source === serving.source && !serving.source.local && route.passCutoff(cut.at)) {
-					route.resubscribe();
-					return { kind: "idle" };
-				}
-				this.#cutoff = cut;
-				return this.#fail(ended);
+				const verdict = this.#cutoffVerdict(serving, cut);
+				return verdict ? this.#fail(verdict.error) : { kind: "idle" };
 			}
 			// A refusal from a route that still serves is the track's answer.
 			if (!routeFailed(ended)) return this.#fail(ended);
@@ -2193,6 +2197,47 @@ class Reader implements ResumeSource {
 	}
 
 	/**
+	 * What the serving copy meeting its cutoff means for the track: undefined while a route may
+	 * still continue past it, else the cutoff the logical track ends at. The serving route is asked
+	 * again past it, once per cutoff that got further, and a copy cut off there again is its verdict.
+	 * A local publisher's cutoff is its word. Mirrors the Rust front's `track_ended` and
+	 * `TrackIo::end`.
+	 */
+	#cutoffVerdict(serving: Copy, cut: Cutoff): Cutoff | undefined {
+		const route = this.route;
+		this.#prior = { cut, copy: serving };
+		// A replacement the front is splicing in may continue past it: wait for its answer.
+		if (route.staged && route.staged !== serving.source) return undefined;
+		// The route moved or parked: the next one is asked, unless no front is left to name one.
+		if (route.source !== serving.source) return route.source || !route.concluded ? undefined : cut;
+		if (!serving.source.local && route.passCutoff(cut.at)) {
+			route.resubscribe();
+			return undefined;
+		}
+		return cut;
+	}
+
+	/**
+	 * What the track ends with once a read meets `error`: the cutoff a copy met if no copy delivered
+	 * since, since what the route asked past it failed with is no answer of its own, as the cut-off
+	 * track may have closed and gone from its announcements meanwhile.
+	 */
+	#verdict(error: Error): Error {
+		const prior = this.#prior;
+		if (!prior) return error;
+		// Once nothing continues, the logical track is cut off there too, so a hop downstream keeps
+		// its history.
+		this.#cutoff = prior.cut;
+		return prior.cut.error;
+	}
+
+	/** `copy` handed out a group, or holds one back: a cutoff an earlier copy met no longer ends the read. */
+	#gotGroup(copy: Copy): void {
+		copy.delivered = true;
+		if (this.#prior && this.#prior.copy !== copy && !copy.replaced) this.#prior = undefined;
+	}
+
+	/**
 	 * A replacement that failed before its copy held a group never ends the track while a copy it
 	 * replaced still feeds it: that copy serves again, and the failure is the replacement refusing
 	 * the track unless its route is going away. Judged by the copy, whatever this reader's window
@@ -2218,7 +2263,9 @@ class Reader implements ResumeSource {
 		return true;
 	}
 
-	#fail(error: Error): Recv & { kind: "error" } {
+	/** End the read with what {@link #verdict} makes of `error`. */
+	#fail(failed: Error): Recv & { kind: "error" } {
+		const error = this.#verdict(failed);
 		this.#shell.close(error);
 		return { kind: "error", error };
 	}
@@ -2949,14 +2996,22 @@ class Reader implements ResumeSource {
 			// refused replacement leaves the refusal as the answer.
 			if (serving && failed instanceof Error) {
 				if (this.#revert(serving, failed)) continue;
-				if (!routeFailed(failed)) throw failed;
-				if (this.route.refusal) throw this.route.refusal;
-				if (this.route.concluded) throw failed;
+				if (!routeFailed(failed)) throw this.#verdict(failed);
+				if (this.route.refusal) throw this.#verdict(this.route.refusal);
+				if (this.route.concluded) throw this.#verdict(failed);
 			}
-			// A copy's cutoff waits for the front to move past it, unless nothing will.
-			const cut = serving && hooks.reachedCutoff(serving.sub);
-			if (serving && cut && (this.route.concluded || serving.source.local)) throw cut;
-			if (!serving && this.route.concluded) throw dropped();
+			// A copy's cutoff, once it settles, is judged as a read meeting it would be: no group need
+			// be read for a route to be asked past it, or for the track to end there.
+			const cut = serving && hooks.reachedCutoff(serving.sub) && hooks.subscriberCutoff(serving.sub);
+			if (serving && cut) {
+				const verdict = this.#cutoffVerdict(serving, cut);
+				if (verdict) {
+					this.#cutoff = verdict;
+					throw verdict.error;
+				}
+				if (this.route.generation !== this.#generation) continue;
+			}
+			if (!serving && this.route.concluded) throw this.#verdict(dropped());
 			const closed = this.#shell.closed.peek();
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) throw new Error("track closed before its end was known");

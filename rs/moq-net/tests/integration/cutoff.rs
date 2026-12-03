@@ -149,6 +149,28 @@ async fn a_cutoff_keeps_its_history_across_a_hop() {
 			"{label}: resets {:?}",
 			session.server_transport.resets()
 		);
-		drop((session, track, broadcast, publisher, subscriber));
+		drop((session, subscriber));
+
+		// A fresh hop fetching past the cutoff asks upstream, whose answer names no group there
+		// before its SUBSCRIBE_ABORT: the fetch gets the cutoff's error, not a miss.
+		let fresh = produce_origin(2);
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(fresh.clone());
+		let session = connect_mock(options).await;
+		let remote = kio::clock::timeout(TIMEOUT, fresh.consume().follow("bcast", None).unwrap().available())
+			.await
+			.expect("resolve timeout")
+			.expect("broadcast resolves")
+			.unwrap();
+		let fetched = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().fetch_group(GROUPS, None))
+			.await
+			.expect("fetch timeout")
+			.map(|group| group.start);
+		assert!(
+			matches!(fetched, Err(Error::Stream(StreamError::App(7)))),
+			"{label}: fetch past the cutoff: {fetched:?}"
+		);
+		drop((session, fresh, track, broadcast, publisher));
 	}
 }

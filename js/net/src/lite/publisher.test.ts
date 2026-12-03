@@ -3796,18 +3796,19 @@ test("lite draft-06: a cutoff resets rather than going out as an end", async () 
 	}
 });
 
-// A subscription capped short of a cutoff is owed no error, so its end still goes out.
-test("lite draft-06: a subscription capped short of a cutoff gets its end", async () => {
+// Before lite-07 a subscription capped short of a cutoff gets no SUBSCRIBE_END there, which the
+// subscriber would keep as the track's end. It waits at its cap, as a bounded range on a live
+// track does.
+test("lite draft-06: a subscription capped short of a cutoff gets no end", async () => {
+	using clock = manual();
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
 	try {
 		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
 		sub.track.abortAt({ group: 4n, frame: 0 }, new StreamError(StreamCode.app(7)));
-		for (;;) {
-			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("end" in resp)) continue;
-			expect(resp.end.group).toBe(4n);
-			break;
-		}
+		const start = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+		expect("start" in start).toBe(true);
+		const pending = decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(false);
 	} finally {
 		await sub.close();
 	}

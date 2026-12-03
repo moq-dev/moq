@@ -634,11 +634,11 @@ impl Outcome {
 		}
 	}
 
-	/// The error a reader gets once nothing more is in range: a cutoff's, or an abort's that cut
-	/// the track off before its declared end settled.
+	/// The error a reader gets once nothing more is in range: an abort's that cut the track off
+	/// before its declared bound settled. A declared cutoff is not one: only a read that reaches
+	/// it gets its error ([`Subscriber::ended`]), not one whose range stops short.
 	fn cut_off(&self) -> Option<&Error> {
 		match self {
-			Self::Severing(cut) | Self::Severed(cut) => Some(&cut.err),
 			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(Limit::settled) => Some(err),
 			_ => None,
 		}
@@ -7394,10 +7394,10 @@ impl Producer {
 		self.state.read().finished()
 	}
 
-	/// Whether [`Self::abort_at`] cut the track off.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn is_cut_off(&self) -> bool {
-		self.state.read().outcome.cutoff().is_some()
+	/// Where [`Self::abort_at`] cut the track off, if it did: like [`Self::finished`], it
+	/// rejects a second bound, so callers that may have already declared one check here first.
+	pub fn cutoff(&self) -> Option<Position> {
+		self.state.read().cutoff().map(|(at, _)| at)
 	}
 
 	/// Abort the track with the given error.
@@ -27311,6 +27311,10 @@ mod test {
 		let mut capped = producer.subscribe(replay().with_range(0..)).with_range(..1);
 		assert_eq!(capped.assert_group().start, 0);
 		assert!(capped.recv_group().await.unwrap().is_none());
+		// An ordered read stopping short of the cutoff ends cleanly too.
+		let mut capped = producer.subscribe(replay().with_range(0..)).with_range(..1).ordered();
+		assert_eq!(capped.next_group().await.unwrap().unwrap().start, 0);
+		assert!(capped.next_group().await.unwrap().is_none());
 		// So does a range whose end excludes the last group.
 		let mut ended = producer.subscribe(replay().with_ranges([Range {
 			start: crate::track::Start::Time(0),

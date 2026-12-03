@@ -972,13 +972,19 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
 							given_up(old.groups, Refusal::Stale);
 						}
-						// Nothing at or past the track's end will be produced, nor delivered here past
-						// where its publisher was cut off.
-						Recv::Message(
-							lite::SubscribeResponse::End(lite::SubscribeEnd { group })
-							| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. }),
-						) if active.end.is_none() => {
+						// Nothing at or past the track's end will be produced.
+						Recv::Message(lite::SubscribeResponse::End(lite::SubscribeEnd { group }))
+							if active.end.is_none() =>
+						{
 							given_up(group.max(groups.start)..groups.end, Refusal::Lost);
+							active.end = Some(lite::SubscribeEnd { group });
+						}
+						// Nor delivered here past where its publisher was cut off, which says nothing of
+						// another route: refused with the cutoff's error, recorded nowhere.
+						Recv::Message(lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, error }))
+							if active.end.is_none() =>
+						{
+							given_up(group.max(groups.start)..groups.end, Refusal::Passing(error));
 							active.end = Some(lite::SubscribeEnd { group });
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}

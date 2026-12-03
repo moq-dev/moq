@@ -7266,6 +7266,107 @@ test("a copy's cutoff ends the read once its route cuts off there again", async 
 	}
 });
 
+// A reader still behind when another asks the route past a cutoff subscribes afresh too, rather
+// than reusing its own cut copy, and still reads what that copy held below the switch.
+test("a reader behind a cutoff another asked past continues on the fresh copy", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const ahead = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+	const behind = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+	try {
+		ta.write(0n);
+		ta.producer.abortAt({ group: 1n, frame: 0 }, new StreamError(StreamCode.app(7)));
+		ta.producer.close();
+		a.removeTrack("seq");
+		const next = copy(a);
+		expect((await ahead.recvGroup())?.start).toBe(0n);
+		// The first reader to drain its copy asks the route again past the cutoff.
+		expect(await isPending(ahead.recvGroup())).toBe(true);
+		for (const key of [1n, 2n]) next.write(key);
+		const keys = [];
+		for (let i = 0; i < 3; i++) keys.push((await behind.recvGroup())?.start);
+		expect(keys.sort()).toEqual([0n, 1n, 2n]);
+	} finally {
+		ahead.close();
+		behind.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// A copy drained to its cutoff while the route is parked waits for the next route, and once no
+// front is left to name one, the read ends at that cutoff rather than as lost.
+test("a cutoff met while parked ends the read at the cutoff once the route concludes", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		front.park();
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		const next = sub.recvGroup();
+		expect(await isPending(next)).toBe(true);
+		front.conclude();
+		await expect(next).rejects.toBe(failed);
+		expect(hooks.subscriberCutoff(sub)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// The copy asked past a cutoff failing before it delivers anything, as when the cut-off track
+// closed and went from its broadcast, ends the read at the cutoff, not with that failure.
+test("a copy asked past a cutoff failing undelivered ends the read at the cutoff", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		ta.producer.close();
+		a.removeTrack("seq");
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		await expect(sub.recvGroup()).rejects.toBe(failed);
+		expect(hooks.subscriberCutoff(sub)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// Awaiting only the end, with no group read, still asks the route past a settled cutoff and ends
+// at it once the route cuts off there again.
+test("finished settles at a received copy's cutoff without a group read", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		await expect(sub.finished()).rejects.toBe(failed);
+		expect(hooks.subscriberCutoff(sub)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
 // A local publisher's cutoff is its word: nothing asks it again.
 test("a local copy's cutoff ends the read at once", async () => {
 	const front = new Front();

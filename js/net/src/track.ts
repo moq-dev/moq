@@ -2002,7 +2002,6 @@ export class Producer {
 			const end = producer.#state.end.peek();
 			return end !== undefined && !end.cutoff;
 		};
-		hooks.trackCutOff = (producer) => producer.#state.end.peek()?.cutoff !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);

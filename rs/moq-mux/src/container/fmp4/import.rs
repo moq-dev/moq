@@ -254,7 +254,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an importer about to drop it.
 	fn end(&mut self) -> crate::Result<()> {
-		if self.track.finished().is_some() || self.track.is_closed() {
+		if self.track.finished().is_some() || self.track.cutoff().is_some() || self.track.is_closed() {
 			return Ok(());
 		}
 		self.finish()

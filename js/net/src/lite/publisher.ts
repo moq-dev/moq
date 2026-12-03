@@ -2352,10 +2352,10 @@ export class Publisher {
 				for (const close of dispose) close();
 			}
 		};
-		// Before lite-07 a cutoff is only the reset reaching it: a clean SUBSCRIBE_END sent early
-		// could let the subscriber settle before the reset arrives. A subscription capped short of
-		// the cutoff is owed no error, so its end goes out.
-		const declareEarly = () => hasAbort(this.version) || hooks.subscriberEnd(track) !== undefined || !cutoffOwed();
+		// Before lite-07 a cutoff is only the reset reaching it, never a SUBSCRIBE_END: the subscriber
+		// would keep that as the track's end, past which another route may continue, and one sent
+		// early could let it settle before the reset arrives.
+		const declareEarly = () => hasAbort(this.version) || hooks.subscriberEnd(track) !== undefined;
 		// The cutoff a subscription reaching it is owed, before lite-07 as the reset at it.
 		const cutoffOwed = () => {
 			const cut = hooks.subscriberCutoff(track);
@@ -2722,8 +2722,18 @@ export class Publisher {
 						await park();
 						continue;
 					case "done": {
-						const cut = hooks.subscriberEnd(track) === undefined && !hasAbort(this.version) && cutoffOwed();
-						if (cut) throw cut.error;
+						// Before lite-07 a range reaching the cutoff gets the reset. One capped below it waits at
+						// its cap, as a bounded range on a live track does, since no end may go out.
+						if (
+							hooks.subscriberEnd(track) === undefined &&
+							!hasAbort(this.version) &&
+							hooks.subscriberCutoff(track)
+						) {
+							const cut = cutoffOwed();
+							if (cut) throw cut.error;
+							await park();
+							continue;
+						}
 						// A relay's copy places a range only as its upstream would, so one its upstream has yet
 						// to answer may start below every group held: nothing it owes is final until then.
 						if (awaitsUpstream()) {

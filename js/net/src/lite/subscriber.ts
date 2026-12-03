@@ -1680,9 +1680,8 @@ export class Subscriber {
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
 				entry.fills?.finishFeed();
-				// A copy cut off is let go instead, which closes it at its cutoff: its front then moves
-				// past it to a route that may continue, while its readers keep what it holds.
-				if (!hooks.trackCutOff(producer) && (entry.feedEnded || (entry.fills && !entry.fills.isEmpty()))) {
+				// A copy cut off is kept too, as its fills still serve the history below the cutoff.
+				if (entry.feedEnded || (entry.fills && !entry.fills.isEmpty())) {
 					if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 					await this.#serveFinished(broadcast, consumed, entry, demand, responsesEnded);
 				}
@@ -2414,10 +2413,9 @@ export class Subscriber {
 					if (started || resp.start.id !== 0n)
 						throw new ProtocolViolation("unexpected fetch subscribe SUBSCRIBE_START");
 					started = true;
-					if (resp.start.start === undefined || resp.start.start > key) {
-						entry.tail.account(key, key + 1n);
-						refused ??= new NotFound(`group ${key}`);
-					}
+					// A start past the group accounts for it, but the generic miss waits for the FIN, so a
+					// SUBSCRIBE_ABORT that follows supplies its cutoff's error instead.
+					if (resp.start.start === undefined || resp.start.start > key) entry.tail.account(key, key + 1n);
 				} else if ("drop" in resp || "skip" in resp || "old" in resp) {
 					const { start, end } = "drop" in resp ? resp.drop : "skip" in resp ? resp.skip : resp.old;
 					entry.tail.account(start, end);
@@ -3038,10 +3036,13 @@ export class Subscriber {
 			} else if ("end" in resp || "abort" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
-				// Nothing at or past the track's end will be produced, nor delivered here past where its
-				// publisher was cut off.
-				const end = max("end" in resp ? resp.end.group : resp.abort.group, groups.start);
-				giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
+				// Nothing at or past the track's end will be produced, for good. Past a cutoff, only this
+				// request delivers nothing: another route may hold those groups, so later readers ask
+				// again, and the readers waiting now get the cutoff's error.
+				if ("end" in resp) {
+					const end = max(resp.end.group, groups.start);
+					giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
+				} else giveUp(max(resp.abort.group, groups.start), groups.end, passing(resp.abort.cause()));
 			} else {
 				throw new ProtocolViolation("unexpected recovery subscribe response");
 			}
