@@ -77,12 +77,13 @@ export abstract class Support extends HTMLElement {
 		if (name === "show") {
 			const show = newValue ?? "warning";
 			if (show === "always" || show === "warning" || show === "error" || show === "never") {
-				this.show = show;
+				this.#show.set(show);
 			} else {
 				throw new Error(`Invalid show: ${show}`);
 			}
 		} else if (name === "details") {
-			this.details = newValue !== null;
+			const value = newValue?.trim().toLowerCase();
+			this.#details.set(value !== undefined && value !== "false" && value !== "0");
 		} else {
 			const exhaustive: never = name;
 			throw new Error(`Invalid attribute: ${exhaustive}`);
@@ -95,7 +96,7 @@ export abstract class Support extends HTMLElement {
 	}
 
 	set show(show: Show) {
-		this.#show.set(show);
+		this.setAttribute("show", show);
 	}
 
 	/** Whether to list each feature, mirrored by the `details` attribute. */
@@ -104,7 +105,8 @@ export abstract class Support extends HTMLElement {
 	}
 
 	set details(details: boolean) {
-		this.#details.set(details);
+		if (details) this.setAttribute("details", "");
+		else this.removeAttribute("details");
 	}
 
 	#render(effect: Effect) {
@@ -171,7 +173,7 @@ export abstract class Support extends HTMLElement {
 		});
 
 		effect.event(detailsButton, "click", () => {
-			this.#details.update((prev) => !prev);
+			this.details = !this.details;
 		});
 
 		effect.run((effect) => {

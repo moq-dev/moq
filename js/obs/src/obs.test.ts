@@ -98,6 +98,16 @@ test("reports a loopback prompt the user refused or left unanswered as denied", 
 	}
 });
 
+test("aborting a silent connection releases the handshake", async () => {
+	obs({ silent: true });
+	const abort = new AbortController();
+	const pending = connect({ signal: abort.signal });
+	await Promise.resolve();
+	abort.abort(new Error("cancel connection"));
+	await expect(pending).rejects.toThrow("cancel connection");
+	await expect(connect({ signal: abort.signal })).rejects.toThrow("cancel connection");
+});
+
 test("gives up on a server that never says Hello", async () => {
 	obs({ silent: true });
 	const pending = reason(connect());

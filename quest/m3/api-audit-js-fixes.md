@@ -33,6 +33,15 @@ Items:
 
 Public API: additive only (`AbortSignal`, `Source.token`, `Source.File.out.error`, `js/msf` fields/`DEFAULT_NAME`, `StreamCode.WrongSize`). Wire: none. Add targeted unit tests for each fix.
 
+## Waiting
+
+- Maintainer: What lifetime should the public `signals`, connection, and media handles have when a publish or watch element leaves the DOM?
+  - Preserve handle identity across reconnects and document `element.signals.close()` for permanent disposal (Recommended) - DOM observers and reflection already stop on disconnect, and application subscriptions and source settings survive.
+  - Close and rebuild the public handles on each mount - This eliminates the remaining unclosed-Effect diagnostics for discarded elements, but applications holding those handles must rebind after reconnect.
+- Maintainer: How should `Source.token` reach the native OBS source? The installed plugin reads only the URL and broadcast settings.
+  - Add a native bearer-token setting alongside the JS option (Recommended) - This keeps credentials out of the visible source URL and expands the change to the OBS plugin.
+  - Write the token into the source URL’s existing `jwt` query parameter - This works with existing plugin releases and leaves the credential visible in source properties.
+
 ## Related
 
 - [Fix JS media, MSF, LOC, OBS, stats, and publisher edge cases](/quest/m3/js-media-edge-cases.md) - earlier JS edge-case quest

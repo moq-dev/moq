@@ -24,6 +24,8 @@ export interface FileProps extends Inputs<FileInput> {
 export type FileOutput = {
 	// The sources decoded from the file, undefined while disabled or undecodable.
 	source: Getter<Media | undefined>;
+	/** Why the selected file could not be decoded. */
+	error: Getter<Error | undefined>;
 };
 
 // Image, video, and audio files we know how to decode (see #decode).
@@ -52,6 +54,7 @@ export class File {
 
 	readonly #out = {
 		source: new Signal<Media | undefined>(undefined),
+		error: new Signal<Error | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<FileOutput> = this.#out;
@@ -69,8 +72,11 @@ export class File {
 			if (!values) return;
 			const [file] = values;
 
+			const signal = effect.abort;
 			this.#decode(file, effect).catch((err) => {
+				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
+				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
 			});
 		});
 	}

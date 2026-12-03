@@ -290,6 +290,7 @@ export default class MoqWatch extends HTMLElement {
 	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
 	 */
 	readonly signals = new Effect();
+	#unmount?: () => void;
 
 	constructor() {
 		super();
@@ -344,7 +345,9 @@ export default class MoqWatch extends HTMLElement {
 		this.text = this.#player.text;
 		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
+	}
 
+	#mount(scope: Effect) {
 		// Watch to see if the canvas element is added or removed.
 		const setCanvas = () => {
 			const canvas = this.querySelector("canvas") ?? undefined;
@@ -360,12 +363,13 @@ export default class MoqWatch extends HTMLElement {
 
 		const observer = new MutationObserver(setCanvas);
 		observer.observe(this, { childList: true, subtree: true });
-		this.signals.cleanup(() => observer.disconnect());
+		scope.cleanup(() => observer.disconnect());
 		setCanvas();
+		scope.cleanup(() => this.#canvas.set(undefined));
 
 		// A canvas that lost its GPU never hands out another context, so swap in a fresh copy. The
 		// observer above picks it up, which clears the error and selects a renderer again.
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
 			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
 			const canvas = this.#canvas.peek();
@@ -373,42 +377,30 @@ export default class MoqWatch extends HTMLElement {
 		});
 
 		// Reflect state without replaying its setters through attributeChangedCallback.
-		this.signals.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "muted", effect.get(this.controls.audio.muted) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "paused", effect.get(this.controls.paused) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "volume", effect.get(this.controls.audio.volume).toString()),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "visible", effect.get(this.controls.video.visible)));
-		this.signals.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.video.backend)));
-		this.signals.run((effect) =>
+		scope.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
+		scope.run((effect) => this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")));
+		scope.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
+		scope.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.audio.muted) ? "" : undefined));
+		scope.run((effect) => this.#reflect(effect, "paused", effect.get(this.controls.paused) ? "" : undefined));
+		scope.run((effect) => this.#reflect(effect, "volume", effect.get(this.controls.audio.volume).toString()));
+		scope.run((effect) => this.#reflect(effect, "visible", effect.get(this.controls.video.visible)));
+		scope.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.video.backend)));
+		scope.run((effect) =>
 			this.#reflect(effect, "video-priority", effect.get(this.controls.video.priority).toString()),
 		);
-		this.signals.run((effect) =>
+		scope.run((effect) =>
 			this.#reflect(effect, "audio-priority", effect.get(this.controls.audio.priority).toString()),
 		);
-		this.signals.run((effect) => this.#reflect(effect, "follow", effect.get(this.#follow) ? "" : "false"));
-		this.signals.run((effect) => this.#reflect(effect, "catalog-format", effect.get(this.#catalogFormat)));
-		this.signals.run((effect) => this.#reflect(effect, "captions", effect.get(this.controls.text.target)));
-		this.signals.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
-		this.signals.run((effect) => {
+		scope.run((effect) => this.#reflect(effect, "follow", effect.get(this.#follow) ? "" : "false"));
+		scope.run((effect) => this.#reflect(effect, "catalog-format", effect.get(this.#catalogFormat)));
+		scope.run((effect) => this.#reflect(effect, "captions", effect.get(this.controls.text.target)));
+		scope.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
+		scope.run((effect) => {
 			const delay = effect.get(this.controls.delay);
 			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
 		});
-		this.signals.run((effect) =>
-			this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "stretch", formatDuration(effect.get(this.controls.stretch))),
-		);
+		scope.run((effect) => this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))));
+		scope.run((effect) => this.#reflect(effect, "stretch", formatDuration(effect.get(this.controls.stretch))));
 
 		// Track the element's rendered size and feed it into the rendition picker,
 		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
@@ -428,7 +420,7 @@ export default class MoqWatch extends HTMLElement {
 			updateDimensions(entry.contentRect.width, entry.contentRect.height);
 		});
 		resizeObserver.observe(this);
-		this.signals.cleanup(() => resizeObserver.disconnect());
+		scope.cleanup(() => resizeObserver.disconnect());
 
 		// Seed with the current size in case the observer doesn't fire immediately
 		// (e.g. the element is still 0x0 when we attach).
@@ -440,6 +432,7 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
 		this.style.display = "block";
@@ -461,7 +454,8 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
-		// Stop everything but don't actually cleanup just in case we get added back to the DOM.
+		this.#unmount?.();
+		this.#unmount = undefined;
 		this.#connected = false;
 		this.#update();
 	}
@@ -666,7 +660,7 @@ export default class MoqWatch extends HTMLElement {
 	set delay(value: Delay) {
 		if (!Duration.is(value) && value !== "auto" && value !== "instant")
 			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
-		this.controls.delay.set(parseDelay(Duration.is(value) ? formatDuration(value) : value));
+		this.controls.delay.set(value);
 		this.#accept("delay");
 	}
 
@@ -686,7 +680,7 @@ export default class MoqWatch extends HTMLElement {
 
 	set lookahead(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("lookahead", value, "a Duration");
-		this.controls.lookahead.set(parseLookahead(formatDuration(value)));
+		this.controls.lookahead.set(value);
 		this.#accept("lookahead");
 	}
 
@@ -704,7 +698,7 @@ export default class MoqWatch extends HTMLElement {
 
 	set stretch(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("stretch", value, "a Duration");
-		this.controls.stretch.set(parseStretch(formatDuration(value)));
+		this.controls.stretch.set(value);
 		this.#accept("stretch");
 	}
 

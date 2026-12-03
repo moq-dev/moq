@@ -121,6 +121,13 @@ describe("sign", () => {
 		expect(conflict.exitCode).not.toBe(0);
 	});
 
+	test("preserves an issued time of zero and rejects partial timestamps", () => {
+		expect(payload("--issued", "0").iat).toBe(0);
+		for (const value of ["1day", "1.5", "1e2"]) {
+			expect(Bun.spawnSync(["bun", CLI, "sign", "--key", key, "--issued", value]).exitCode).not.toBe(0);
+		}
+	});
+
 	test("writes a jti only when --id gives one", () => {
 		expect(payload()).not.toHaveProperty("jti");
 		expect(payload("--id", "t-1").jti).toBe("t-1");

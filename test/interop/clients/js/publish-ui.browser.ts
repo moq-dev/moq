@@ -950,6 +950,44 @@ test("watch property and UI state reflects without resetting a selected publish 
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		const properties = await page.evaluate(async () => {
+			await customElements.whenDefined("moq-watch-support");
+			const support = document.createElement("moq-watch-support");
+			support.setAttribute("details", "false");
+			const parsed = support.details;
+			support.details = true;
+			const reflected = support.getAttribute("details");
+			support.details = false;
+			support.show = "never";
+
+			const watch = document.createElement("moq-watch");
+			try {
+				await new Promise<void>((resolve) => queueMicrotask(resolve));
+				const defaults = watch.getAttributeNames();
+				const duration = watch.stretch.mul(1e23);
+				watch.delay = duration;
+				watch.lookahead = duration;
+				watch.stretch = duration;
+				return {
+					parsed,
+					reflected,
+					removed: !support.hasAttribute("details"),
+					show: support.getAttribute("show"),
+					defaults,
+					preserved: [watch.delay, watch.lookahead, watch.stretch].every((value) => value === duration),
+				};
+			} finally {
+				watch.signals.close();
+			}
+		});
+		expect(properties).toEqual({
+			parsed: false,
+			reflected: "",
+			removed: true,
+			show: "never",
+			defaults: [],
+			preserved: true,
+		});
 		await page.evaluate(async () => {
 			await customElements.whenDefined("moq-watch");
 			const watch = document.createElement("moq-watch");

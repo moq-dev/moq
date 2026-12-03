@@ -37,6 +37,8 @@ const MIN_AUDIO_BPS = 6_000;
 
 /** How to reach OBS. */
 export interface ConnectProps {
+	/** Cancel the connection attempt, including its startup requests. Use AbortSignal.timeout for a deadline. */
+	signal?: AbortSignal;
 	/** The password set in OBS under Tools > WebSocket Server Settings. */
 	password?: string;
 	/** The obs-websocket port on this machine. Defaults to {@link PORT}. */
@@ -183,8 +185,11 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 	const port = props.port ?? PORT;
 	if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`invalid port: ${port}`);
 
-	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password);
+	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password, props.signal);
+	const cancel = () => session.close();
+	props.signal?.addEventListener("abort", cancel, { once: true });
 	try {
+		props.signal?.throwIfAborted();
 		const version = VersionResponse.parse(await session.request("GetVersion"));
 		const kinds = InputKinds.parse(await session.request("GetInputKindList", { unversioned: true }));
 		const status = StreamStatus.parse(await session.request("GetStreamStatus"));
@@ -196,7 +201,10 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		);
 	} catch (error) {
 		session.close();
+		props.signal?.throwIfAborted();
 		throw error;
+	} finally {
+		props.signal?.removeEventListener("abort", cancel);
 	}
 }
 

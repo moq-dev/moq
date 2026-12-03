@@ -277,6 +277,7 @@ export namespace Source {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type FileOutput = {
+		error: Signals.Getter<Error | undefined>;
 		source: Signals.Getter<Source.Media | undefined>;
 	};
 	export interface FileProps extends Signals.Inputs<Source.FileInput> {

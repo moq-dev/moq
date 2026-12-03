@@ -251,6 +251,7 @@ export default class MoqPublish extends HTMLElement {
 	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
 	 */
 	readonly signals = new Effect();
+	#unmount?: () => void;
 
 	constructor() {
 		super();
@@ -325,17 +326,21 @@ export default class MoqPublish extends HTMLElement {
 			video: { enabled: this.#videoEnabled, source: this.#videoSource, settled: this.video.settled },
 			audio: { enabled: this.#audioEnabled, source: this.#audioSource, settled: this.audio.settled },
 		});
+		this.signals.run(this.#runSource.bind(this));
+	}
 
+	#mount(scope: Effect) {
 		// Watch to see if the preview element is added or removed.
 		const setPreview = () => {
-			this.#preview.set(this.querySelector("video, canvas") as HTMLVideoElement | HTMLCanvasElement | undefined);
+			this.#preview.set(this.querySelector<HTMLVideoElement | HTMLCanvasElement>("video, canvas") ?? undefined);
 		};
 		const observer = new MutationObserver(setPreview);
 		observer.observe(this, { childList: true, subtree: true });
-		this.signals.cleanup(() => observer.disconnect());
+		scope.cleanup(() => observer.disconnect());
 		setPreview();
+		scope.cleanup(() => this.#preview.set(undefined));
 
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			const preview = effect.get(this.#preview);
 			if (!preview) return;
 			// A <canvas> renders the decoded frames; a <video> shows the raw source via srcObject.
@@ -438,43 +443,41 @@ export default class MoqPublish extends HTMLElement {
 
 		// `encoded` decodes the wire output to a <canvas>; a <video> can only show the raw source.
 		// Warn once per state change rather than on every source/frame update.
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			if (!(effect.get(this.#preview) instanceof HTMLVideoElement)) return;
 			if (effect.get(this.controls.preview) !== "encoded") return;
 			console.warn('moq-publish: preview="encoded" requires a <canvas> element; showing the raw source.');
 		});
 
 		// Reflect state without replaying its setters through attributeChangedCallback.
-		this.signals.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		this.signals.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.muted) ? "" : undefined));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "invisible", effect.get(this.controls.invisible) ? "" : undefined),
-		);
-		this.signals.run((effect) => {
+		scope.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
+		scope.run((effect) => this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")));
+		scope.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
+		scope.run((effect) => this.#reflect(effect, "muted", effect.get(this.controls.muted) ? "" : undefined));
+		scope.run((effect) => this.#reflect(effect, "invisible", effect.get(this.controls.invisible) ? "" : undefined));
+		scope.run((effect) => {
 			const source = effect.get(this.controls.source);
 			this.#reflect(effect, "source", source instanceof File ? "file" : source);
 		});
-		this.signals.run((effect) => this.#reflect(effect, "preview", effect.get(this.controls.preview)));
-		this.signals.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.backend)));
-		this.signals.run((effect) => this.#reflect(effect, "announce", effect.get(this.controls.announce)));
-		this.signals.run((effect) => this.#reflect(effect, "stats", effect.get(this.controls.stats) ? "" : undefined));
-		this.signals.run((effect) => this.#reflect(effect, "echo-path", effect.get(this.controls.echoPath)));
-		this.signals.run((effect) => this.#reflect(effect, "idle", effect.get(this.controls.idle)));
-		this.signals.run(this.#runSource.bind(this));
+		scope.run((effect) => this.#reflect(effect, "preview", effect.get(this.controls.preview)));
+		scope.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.backend)));
+		scope.run((effect) => this.#reflect(effect, "announce", effect.get(this.controls.announce)));
+		scope.run((effect) => this.#reflect(effect, "stats", effect.get(this.controls.stats) ? "" : undefined));
+		scope.run((effect) => this.#reflect(effect, "echo-path", effect.get(this.controls.echoPath)));
+		scope.run((effect) => this.#reflect(effect, "idle", effect.get(this.controls.idle)));
 	}
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#root.set(this.getRootNode() as Document | ShadowRoot);
 		this.#update();
 	}
 
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
+		this.#unmount?.();
+		this.#unmount = undefined;
 		this.#root.set(undefined);
 		this.#update();
 	}
