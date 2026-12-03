@@ -216,8 +216,10 @@ where
 	/// re-emitted verbatim on its PID at its own cadence. Opaque: export never
 	/// parses a table it carries.
 	si: BTreeMap<(u16, u8), SiTrack>,
-	/// Timestamp of the last emitted frame, stamped onto the trailing SI flush.
-	last_timestamp: Option<Timestamp>,
+	/// Presentation time through which clock SI revisions may be flushed.
+	last_pts: Option<Timestamp>,
+	/// Timestamp of the last returned grid slot, shared by its trailing SI frame.
+	last_output: Option<Timestamp>,
 	/// The trailing SI flush ran (once, just before end of stream).
 	si_flushed: bool,
 
@@ -1649,7 +1651,8 @@ where
 			program_descriptors: Vec::new(),
 			program: None,
 			si: BTreeMap::new(),
-			last_timestamp: None,
+			last_pts: None,
+			last_output: None,
 			si_flushed: false,
 			psi: None,
 			last_psi: None,
@@ -1798,19 +1801,7 @@ where
 		if self.pending.is_some() {
 			loop {
 				if let Err(err) = self.with_pending(|next| next.prepare(waiter)) {
-					// A replacement that leaves before it commits is no switch: the old program
-					// plays on, and a later replacement gets its own follow window.
-					if self.jitter.is_committed()
-						|| matches!(self.program.feed, Feed::Retired(_))
-						|| !(self.jitter.pending_failed() || super::follower::left(&err))
-					{
-						return Poll::Ready(Err(err));
-					}
-					tracing::warn!(%err, "replacement failed before it went out, keeping the old program");
-					self.cancel_pending();
-					self.program.source.priority(0)?;
-					self.follow_until = None;
-					self.follow_timer = None;
+					self.reject_pending(err)?;
 					break;
 				}
 				self.stop_old(waiter)?;
@@ -2066,7 +2057,7 @@ where
 		{
 			psi.out = Some(tables);
 		}
-		self.program.last_timestamp = Some(out.timestamp);
+		self.program.last_output = Some(out.timestamp);
 		self.program.emitted_epoch = self.program.epoch;
 		let (pcr, discontinuity) = tally.pcr;
 		if discontinuity {
@@ -2088,14 +2079,14 @@ where
 		if self.program.psi.is_none() {
 			return Ok(None);
 		}
-		let timestamp = self.program.last_timestamp.unwrap_or(Timestamp::ZERO);
+		let media = self.program.last_pts.unwrap_or(Timestamp::ZERO);
 		let pending: Vec<(u16, Vec<Bytes>)> = self
 			.program
 			.si
 			.iter_mut()
 			.filter_map(|((pid, _), si)| {
 				let sections = if si.clock {
-					si.emit(timestamp)?
+					si.emit(media)?
 				} else if !si.active.is_empty() {
 					si.active.sections().cloned().collect()
 				} else {
@@ -2115,7 +2106,7 @@ where
 		}
 		self.number(&mut out);
 		Ok(Some(Frame {
-			timestamp,
+			timestamp: self.program.last_output.unwrap_or(Timestamp::ZERO),
 			decode: None,
 			duration: None,
 			payload: Bytes::from(out),
@@ -2377,7 +2368,7 @@ where
 			return Ok(());
 		}
 		let mut next = self.pending.take().expect("checked above");
-		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "adopt", now = ?kio::clock::now(), old = self.program.id, new = next.id, generation = ready.generation, old_pts = ?self.program.last_timestamp, new_pts = ?ready.item.frame.timestamp, new_key = ?ready.item.key);
+		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "adopt", now = ?kio::clock::now(), old = self.program.id, new = next.id, generation = ready.generation, old_pts = ?self.program.last_pts, new_pts = ?ready.item.frame.timestamp, new_key = ?ready.item.key);
 		let out = self
 			.program
 			.psi
@@ -3158,7 +3149,9 @@ where
 				self.pending = Some(Box::new(next));
 			} else {
 				self.pending = Some(pending);
-				self.with_pending(|next| next.resume(catalog))?;
+				if let Err(err) = self.with_pending(|next| next.resume(catalog)) {
+					self.reject_pending(err)?;
+				}
 			}
 			return Ok(());
 		}
@@ -3175,6 +3168,22 @@ where
 			return Ok(());
 		}
 		self.resume(catalog)
+	}
+
+	/// Restore the old publisher if the replacement leaves or its independent clock fails.
+	fn reject_pending(&mut self, err: crate::Error) -> crate::Result<()> {
+		if self.jitter.is_committed()
+			|| matches!(self.program.feed, Feed::Retired(_))
+			|| !(self.jitter.pending_failed() || super::follower::left(&err))
+		{
+			return Err(err);
+		}
+		tracing::warn!(%err, "replacement failed before it went out, keeping the old program");
+		self.cancel_pending();
+		self.program.source.priority(0)?;
+		self.follow_until = None;
+		self.follow_timer = None;
+		Ok(())
 	}
 
 	fn cancel_pending(&mut self) {
@@ -3813,6 +3822,7 @@ where
 			bill,
 			..
 		} = queued;
+		self.program.last_pts = Some(frame.timestamp);
 		let charge = (bill, frame.payload.len() as u64);
 		let track = self.program.tracks.get(name).context("missing track")?;
 		let kind = &track.kind;

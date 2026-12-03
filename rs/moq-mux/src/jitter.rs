@@ -34,11 +34,11 @@ pub(crate) struct Buffer<K, T> {
 
 enum Handoff<K, T> {
 	Pending(Pending<K, T>),
+	Rejected,
 	Committed(Committed<K, T>),
 }
 
 struct Pending<K, T> {
-	failed: bool,
 	keys: BTreeSet<K>,
 	engine: Engine<K, T>,
 	held: BTreeMap<K, Ready<K, T>>,
@@ -93,6 +93,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		match self.handoff.as_deref()? {
 			Handoff::Pending(pending) => Some(&pending.engine),
 			Handoff::Committed(_) => Some(&self.active),
+			Handoff::Rejected => None,
 		}
 	}
 
@@ -111,7 +112,6 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		engine.max_bytes = self.active.max_bytes;
 		engine.expect(expect);
 		self.handoff = Some(Box::new(Handoff::Pending(Pending {
-			failed: false,
 			keys: keys.into_iter().collect(),
 			engine,
 			held: BTreeMap::new(),
@@ -153,16 +153,21 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		{
 			return Err(Error::Retired);
 		}
-		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut()
+		if let Some(handoff) = self.handoff.as_deref_mut()
+			&& let Handoff::Pending(pending) = handoff
 			&& pending.keys.contains(&key)
 		{
-			return pending.engine.push(key, arrival).inspect_err(|_| pending.failed = true);
+			let result = pending.engine.push(key, arrival);
+			if result.is_err() {
+				*handoff = Handoff::Rejected;
+			}
+			return result;
 		}
 		self.active.push(key, arrival)
 	}
 	/// Whether the acquiring publisher's own clock refused a frame.
 	pub fn pending_failed(&self) -> bool {
-		self.pending().is_some_and(|pending| pending.failed)
+		matches!(self.handoff.as_deref(), Some(Handoff::Rejected))
 	}
 	pub fn full<Q: Ord + ?Sized>(&mut self, key: &Q, waiter: &kio::Waiter) -> bool
 	where
@@ -269,7 +274,6 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			keys,
 			mut engine,
 			mut held,
-			..
 		}) = *self.handoff.take().expect("an acquiring publisher")
 		else {
 			unreachable!("an acquiring publisher");
@@ -1864,6 +1868,7 @@ mod tests {
 			while buffer.poll_pending(&kio::Waiter::noop()).is_ready() {}
 		}
 		assert!(buffer.pending_failed());
+		assert!(buffer.poll_pending(&kio::Waiter::noop()).is_pending());
 		buffer.cancel();
 		assert!(!buffer.pending_failed());
 		buffer.push(0, arrival(clock.now(), 0, "active")).unwrap();

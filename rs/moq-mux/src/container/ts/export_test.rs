@@ -7232,6 +7232,48 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
+	let mut rig = si_cadence_rig((0x14, 0x70), Duration::ZERO, timed()).await;
+	rig.catalog
+		.modify(rig.catalog.next_timestamp())
+		.unwrap()
+		.video
+		.renditions
+		.values_mut()
+		.next()
+		.unwrap()
+		.reorder = Some(2);
+	for (index, millis) in [1000, 1160, 1080, 1040, 1120].into_iter().enumerate() {
+		let keyframe = index == 0;
+		rig.producer
+			.write(Frame {
+				timestamp: Timestamp::from_millis(millis).unwrap(),
+				decode: None,
+				duration: None,
+				keyframe,
+				payload: length_prefixed(&[&[if keyframe { 0x65 } else { 0x41 }, 0xab, 0xcd]]),
+			})
+			.unwrap();
+	}
+	let pts = Timestamp::from_millis(1120).unwrap();
+	let _finished = rig.producer.finish().unwrap();
+	let frames = drain_frames(&mut rig.exporter).await;
+	let last_slot = frames.last().unwrap().timestamp;
+	assert!(last_slot < pts, "last slot {last_slot:?}, final PTS {pts:?}");
+	rig.si_track
+		.write_frame(moq_net::frame::Frame::new(
+			pts,
+			Bytes::from(make_short_section(0x70, &[0xc0, 1, 0x12, 0x34, 0x56])),
+		))
+		.unwrap();
+	let _si = rig.si_track.finish().unwrap();
+	rig.catalog.finish().unwrap();
+	let tail = drain_frames(&mut rig.exporter).await;
+	assert_eq!(count_pid(&tail, 0x14), 1);
+	assert_eq!(tail[0].timestamp, last_slot);
+}
+
 /// A whole burst arrives without polling between writes. The contract: every clock revision
 /// that stays within the export's delay and the publisher's max age reaches its stamped slot,
 /// and a superseded revision outside either bound may be skipped. With a budget longer than
