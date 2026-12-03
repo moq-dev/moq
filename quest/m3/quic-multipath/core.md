@@ -65,8 +65,14 @@ merges `main` and keeps the many-path route (`Conn<Many>`, `PathMap`,
 `Spaces`, `PathFrames`, promotion), the path state machine in
 `multipath.rs` and its hooks in `connection/mod.rs`, the public `path` API
 and config, and the end-to-end, fuzz, and negotiated bench coverage. If the
-1% check then fails, optimize here before landing. An independent outside
-review runs on the result before it is marked ready.
+1% check then fails, optimize here before landing. Of this PR's hot-path
+splits, `main` kept only those a one-path count needed (the control-frame
+check, credit accrual, and STREAM frames written in place); the rest (qlog's
+guards, the PATH_RESPONSE pops, ACK_FREQUENCY acks, packet number skips, the
+sent history's eviction, and four inline hints) counted under 0.1% a row
+without the many-path route, so re-add one only where a count shows this
+PR's routes need it. An independent outside review runs on the result
+before it is marked ready.
 
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) is this
 quest's PR and stays it; its head `540565525` is the reference every piece
@@ -79,8 +85,8 @@ nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
-`ResetToken` and hot-path splits ([hot-path](/quest/m3/quic-multipath/hot-path.md)),
-the real-TLS rows ([tls-bench](/quest/m3/quic-multipath/tls-bench.md)), and
+`ResetToken` and the hot-path splits a count needed on `main`
+([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows ([tls-bench](/quest/m3/quic-multipath/tls-bench.md)), and
 the per-path state on the one-path route
 ([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
 
