@@ -40,9 +40,7 @@ use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
 use kodecs_rtmp::amf0::Amf0Value;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{
-	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
-};
+use kodecs_rtmp::sessions::{FourCcSupport, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
@@ -54,6 +52,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::Result;
 use crate::flv;
+use crate::session::ServerSession;
 use rand::RngExt;
 
 /// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
@@ -1273,8 +1272,9 @@ async fn pump<S: Stream>(
 					ServerSessionEvent::PublishStreamFinished { .. } => finished = true,
 					// onMetaData and other script data: the FLV importer reads codec
 					// config from the sequence headers, so script data isn't forwarded.
-					ServerSessionEvent::StreamMetadataChanged { .. }
-					| ServerSessionEvent::UnhandleableAmf0Data { .. } => publisher.metadata.record(),
+					ServerSessionEvent::DataReceived { .. } | ServerSessionEvent::UnhandleableAmf0Data { .. } => {
+						publisher.metadata.record()
+					}
 					other => tracing::trace!(%peer, ?other, "ignoring RTMP event"),
 				},
 				ServerSessionResult::UnhandleableMessageReceived(_) => {
@@ -1758,13 +1758,12 @@ mod tests {
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
-		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(
-			ServerSessionEvent::StreamMetadataChanged {
-				app_name: "live".into(),
-				stream_key: "metadata".into(),
-				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
-			},
-		)]);
+		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
+			app_name: "live".into(),
+			stream_key: "metadata".into(),
+			data: bytes::Bytes::new(),
+			timestamp: RtmpTimestamp::new(0),
+		})]);
 		// A custom script message goes through the session's own parser.
 		work.extend(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
 		work.push_back(ServerSessionResult::RaisedEvent(
@@ -1802,9 +1801,9 @@ mod tests {
 		});
 	}
 
-	use kodecs_rtmp::sessions::{
-		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-	};
+	use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+
+	use crate::session::ClientSession;
 
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
@@ -2247,7 +2246,7 @@ mod tests {
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted) => {
 						return Some("NetStream.Play.Start".to_string());
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code }) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, .. }) => {
 						return Some(code);
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { .. })

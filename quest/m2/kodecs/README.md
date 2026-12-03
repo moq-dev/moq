@@ -73,8 +73,8 @@ Decided 2026-11-29 (maintainer, /quest-plan):
   on every landing, and an automated PR bumps this
   repository. A change
   spanning both repositories lands in kodecs first, then this repository
-  bumps to the published version (the `rs/AGENTS.md` rule
-  [no Cargo patches](/quest/m3/no-cargo-patch.md) adds).
+  bumps to the published version (an `rs/AGENTS.md` rule; `just check`
+  rejects any tracked `[patch]`).
 - ✅ The existing kixelated/k264 repository (licenses and a README only)
   becomes kodecs.
 - ✅ Everything here lands before the `0.22.0` cut, in m2 (rejected: names
