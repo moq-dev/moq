@@ -98,6 +98,16 @@ test("reports a loopback prompt the user refused or left unanswered as denied", 
 	}
 });
 
+test("aborting a silent connection releases the handshake", async () => {
+	obs({ silent: true });
+	const abort = new AbortController();
+	const pending = connect({ signal: abort.signal });
+	await Promise.resolve();
+	abort.abort(new Error("cancel connection"));
+	await expect(pending).rejects.toThrow("cancel connection");
+	await expect(connect({ signal: abort.signal })).rejects.toThrow("cancel connection");
+});
+
 test("gives up on a server that never says Hello", async () => {
 	obs({ silent: true });
 	const pending = reason(connect());
@@ -475,11 +485,39 @@ test("polls stats only while live", async () => {
 	client.close();
 });
 
+test("an empty URL credential conflicts with a separate token", async () => {
+	obs();
+	const client = await connect();
+	for (const url of ["https://relay.example/?jwt=", "unix:///relay?path=%2F%3Fa%3Db%23c%26jwt%3D"]) {
+		await expect(client.addSource({ url, broadcast: "guest", token: "token" })).rejects.toThrow(
+			"Remove the jwt parameter",
+		);
+	}
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
+test("an older plugin cannot create an authenticated source", async () => {
+	obs({ sourceToken: false });
+	const client = await connect();
+	await expect(
+		client.addSource({ url: "https://relay.example", broadcast: "guest", token: "token" }),
+	).rejects.toThrow("Update the MoQ Source plugin");
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
 test("adds a MoQ Source to the program scene", async () => {
 	obs();
 	const client = await connect();
 	await client.addSource({ url: "https://relay.example", broadcast: "bbb.hang" });
-	await client.addSource({ url: new URL("https://relay.example"), broadcast: "x", name: "Guest", scene: "Other" });
+	await client.addSource({
+		url: new URL("https://relay.example"),
+		broadcast: "x",
+		token: "secret",
+		name: "Guest",
+		scene: "Other",
+	});
 	const created = fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
 	expect(created).toEqual([
 		{
@@ -493,7 +531,7 @@ test("adds a MoQ Source to the program scene", async () => {
 			sceneName: "Other",
 			inputName: "Guest",
 			inputKind: "moq_source",
-			inputSettings: { url: "https://relay.example/", broadcast: "x" },
+			inputSettings: { url: "https://relay.example/", broadcast: "x", bearer_token: "secret" },
 			sceneItemEnabled: true,
 		},
 	]);

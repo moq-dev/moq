@@ -53,10 +53,15 @@ pub struct MoqRouteOptions {
 	/// splices unrelated groups into their tracks. Naming an identity grants nothing:
 	/// publishing still needs the path's grant.
 	#[uniffi(default = None)]
-	pub identity: Option<Arc<MoqIdentity>>,
-	/// Which run of a stable `identity` this is: only its highest epoch is eligible, cheaper
-	/// or not. Ignored without one.
-	#[uniffi(default = 0)]
+	pub identity: Option<MoqStableIdentity>,
+}
+
+/// A continuous stream and the publisher run serving it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqStableIdentity {
+	/// The stream whose group starts continue across runs.
+	pub id: Arc<MoqIdentity>,
+	/// Only the highest epoch of this stream is eligible.
 	pub epoch: u64,
 }
 
@@ -70,7 +75,7 @@ impl TryFrom<MoqRouteOptions> for moq_net::origin::RouteOptions {
 		}
 		.with_cost(options.cost);
 		if let Some(identity) = options.identity {
-			out = out.with_identity(identity.0.clone(), options.epoch);
+			out = out.with_identity(identity.id.0.clone(), identity.epoch);
 		}
 		Ok(out)
 	}

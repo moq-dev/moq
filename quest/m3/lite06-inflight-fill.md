@@ -42,5 +42,4 @@ empty.
 
 ## Related
 
-- [Sparse-key lite-06 skips](/quest/m1/lite06-sparse-skips.md) - other lite-06 gap behavior
 - [Fetch a reset group](/quest/m3/fetch-preempted-group.md) - another fill a live group's fate decides

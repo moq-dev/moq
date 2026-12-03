@@ -36,6 +36,7 @@ export function pace<S extends Sample, T extends { close(): void }>(
 	timeline: Timeline,
 	convert: (sample: S) => T,
 	signal: AbortSignal,
+	onError: (error: unknown) => void,
 ): ReadableStream<T> {
 	let samples = sink.samples();
 	let loop = 0;
@@ -48,7 +49,7 @@ export function pace<S extends Sample, T extends { close(): void }>(
 	const cancelled = new AbortController();
 	const stop = AbortSignal.any([signal, cancelled.signal]);
 
-	return new ReadableStream<T>(
+	return decodedStream<T>(
 		{
 			async pull(controller) {
 				// Seek at most once per pull, so a decoder that can't keep up drains instead of reseeking forever.
@@ -134,7 +135,28 @@ export function pace<S extends Sample, T extends { close(): void }>(
 				await samples.return();
 			},
 		},
-		// Prefetching would park a stale sample in the queue while nothing reads, and hand it out on resume.
+		onError,
+	);
+}
+
+/** Report a failed decoder pull to the source as well as the reader. */
+export function decodedStream<T>(
+	source: {
+		pull(controller: ReadableStreamDefaultController<T>): Promise<void>;
+		cancel?(): Promise<void>;
+	},
+	onError: (error: unknown) => void,
+): ReadableStream<T> {
+	return new ReadableStream<T>(
+		{
+			pull(controller) {
+				return source.pull(controller).catch((error) => {
+					onError(error);
+					throw error;
+				});
+			},
+			cancel: source.cancel,
+		},
 		{ highWaterMark: 0 },
 	);
 }

@@ -202,6 +202,7 @@ void main() {
       ));
     }
     expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
+    expect(read.index(), 2);
     expect(await meta.recvGroup().timeout(timeout), isNull);
     meta.cancel();
     broadcast.close();
@@ -988,7 +989,7 @@ void main() {
     expect(camera.isMinted(), isFalse);
     final second = origin.route(
       path: 'identity',
-      options: RouteOptions(identity: camera, epoch: 1),
+      options: RouteOptions(identity: StableIdentity(id: camera, epoch: 1)),
     );
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
@@ -1331,7 +1332,10 @@ void main() {
       broadcast: consumer,
       id: 'camera',
       catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(),
+      output: moq_video.DecoderOutput(
+        delay: Delay(max: null),
+        backend: moq_video.SoftwareDecoder(),
+      ),
     ).timeout(timeout);
 
     // Keep the encoder fed so the decoder sees frames after it joined.

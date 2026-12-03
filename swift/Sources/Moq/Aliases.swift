@@ -21,6 +21,9 @@ public typealias Datagram = MoqFFI.MoqDatagram
 /// Names one continuous stream at a path: `Identity.parse(text:)` names one, only a session mints
 /// one, and `==` also compares `isMinted()`, so pin a reported stream with the identity, not its text.
 public typealias Identity = MoqFFI.MoqIdentity
+
+/// A continuous stream and its publisher epoch.
+public typealias StableIdentity = MoqFFI.MoqStableIdentity
 /// The read-only facts on a received route: the `Identity` of the stream it serves, its static
 /// production and link cost, lower wins, and whether a usable path reaches it.
 public typealias RouteInfo = MoqFFI.MoqRouteInfo
@@ -76,6 +79,9 @@ public typealias ServerTls = MoqFFI.MoqServerTls
 
 /// QUIC transport tuning, such as the peer's inbound stream cap.
 public typealias QuicConfig = MoqFFI.MoqQuicConfig
+
+/// The idle timeout each transport uses while `QuicConfig.idleTimeout` is nil.
+public typealias IdleTimeouts = MoqFFI.MoqIdleTimeouts
 
 /// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
 /// `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.

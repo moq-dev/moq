@@ -596,7 +596,7 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 
 #### `Packaging` gains `Raw` and `Cts` ([#9553](https://github.com/moq-dev/moq/pull/9553))
 
-`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so an exhaustive `match` needs arms for them.
+`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so match them where you matched `Unknown`. `Packaging`, `Role`, and `hang::catalog::Container` are `#[non_exhaustive]`: add a wildcard arm (`_ =>`) to each exhaustive `match`.
 Those strings used to parse as `Packaging::Unknown("raw")` and `Unknown("cts")`: match the new variants where you matched those.
 
 ### Disposition

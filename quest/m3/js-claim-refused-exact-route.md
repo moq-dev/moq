@@ -21,7 +21,10 @@ carried over a lite-07 session, a refusal by identity, then the exact route's
 announcement, in either order; the Rust integration test
 `rs/moq-net/tests/integration/claim_refused_exact_route.rs` is the model. Pass
 the path winner's identity into the slot's selection (the Rust `superseded`) and
-end the stranded reads the claim refused, in both announcement orders.
+end the stranded reads the claim refused, in both announcement orders. Judge the
+winner over every route the origin holds, not the reader's split horizon or
+upstream view, which hide a winner held by the peer that asked, as the Rust
+front does since the node-uplinked case in that integration test.
 
 Decided 2026-11-30 (maintainer, [moq-dev/moq#10008](https://github.com/moq-dev/moq/pull/10008#issuecomment-7272393016)):
 ✅ the Rust front's fix lands first and the JS front follows in this quest, with

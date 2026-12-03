@@ -2695,8 +2695,10 @@ impl<R: Route> Conn<R> {
 			}
 			self.arm_keep_alive();
 		}
-		self.reset_idle_timeout(now, space_id);
-		self.permit_idle_reset = true;
+		if packet.is_some() || self.is_handshaking() {
+			self.reset_idle_timeout(now, space_id);
+			self.permit_idle_reset = true;
+		}
 		self.receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
 			let space = &mut self.spaces[space_id];
@@ -3349,7 +3351,7 @@ impl<R: Route> Conn<R> {
 			}
 			State::Closed(closed) => {
 				let send_close = closed.send_close;
-				for result in frame::Iter::new(packet.payload.freeze())? {
+				for result in frame::Iter::new(packet.payload.freeze(), false)? {
 					let frame = match result {
 						Ok(frame) => frame,
 						Err(err) => {
@@ -3567,7 +3569,7 @@ impl<R: Route> Conn<R> {
 		let read = self.spaces[space].crypto_stream.bytes_read();
 		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
-		for result in frame::Iter::new(packet.payload.freeze())? {
+		for result in frame::Iter::new(packet.payload.freeze(), false)? {
 			let frame = result?;
 			let span = match frame {
 				Frame::Padding => continue,
@@ -3651,7 +3653,7 @@ impl<R: Route> Conn<R> {
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload)?;
+		let mut frames = frame::Iter::new(payload, false)?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
 			let span = match frame {
@@ -3801,7 +3803,7 @@ impl<R: Route> Conn<R> {
 							.push((id, reliable_size));
 					}
 				}
-				Frame::RetireConnectionId { sequence } => {
+				Frame::RetireConnectionId(frame::RetireConnectionId { path: None, sequence }) => {
 					let allow_more_cids = self
 						.local_cid_state
 						.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
@@ -3817,7 +3819,7 @@ impl<R: Route> Conn<R> {
 						None => self.timers.stop(Timer::PushNewCid),
 					}
 				}
-				Frame::NewConnectionId(frame) => {
+				Frame::NewConnectionId(frame @ NewConnectionId { path: None, .. }) => {
 					trace!(
 						sequence = frame.sequence,
 						id = %frame.id,
@@ -3933,11 +3935,31 @@ impl<R: Route> Conn<R> {
 					if self.side.is_server() {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent HANDSHAKE_DONE"));
 					}
+					// The client discards its Initial keys when it first sends a Handshake packet (RFC
+					// 9001 section 4.9.1), which it never does once the Handshake keys go here, so a
+					// server that sends this first must not leave them held for the connection's life
+					if self.spaces[SpaceId::Initial].crypto.is_some() {
+						self.discard_space(now, SpaceId::Initial);
+					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
 					}
 					self.streams.waits.confirmed();
 					trace!("handshake confirmed");
+				}
+				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
+				// negotiates yet
+				Frame::PathAck(_)
+				| Frame::PathAbandon(_)
+				| Frame::PathStatus(_)
+				| Frame::MaxPathId(_)
+				| Frame::PathsBlocked(_)
+				| Frame::PathCidsBlocked { .. }
+				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
+				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
+					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+					err.frame = Some(frame.ty());
+					return Err(err);
 				}
 			}
 		}
@@ -4309,35 +4331,38 @@ impl<R: Route> Conn<R> {
 		}
 
 		// NEW_CONNECTION_ID
-		while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
-			let Some(issued) = space.pending.new_cids.pop() else {
-				break;
+		while let Some(&issued) = space.pending.new_cids.last() {
+			let frame = NewConnectionId {
+				path: None,
+				sequence: issued.sequence,
+				retire_prior_to: self.local_cid_state.retire_prior_to(),
+				id: issued.id,
+				reset_token: issued.reset_token,
 			};
+			if buf.len() + frame.size_bound() >= max_size {
+				break;
+			}
+			space.pending.new_cids.pop();
 			trace!(
 				sequence = issued.sequence,
 				id = %issued.id,
 				"NEW_CONNECTION_ID"
 			);
-			NewConnectionId {
-				sequence: issued.sequence,
-				retire_prior_to: self.local_cid_state.retire_prior_to(),
-				id: issued.id,
-				reset_token: issued.reset_token,
-			}
-			.encode(buf);
+			frame.encode(buf);
 			sent.retransmits.get_or_create().new_cids.push(issued);
 			self.stats.frame_tx.new_connection_id += 1;
 		}
 
 		// RETIRE_CONNECTION_ID
-		while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
-			let Some(seq) = space.pending.retire_cids.pop() else {
+		while let Some(&sequence) = space.pending.retire_cids.last() {
+			let frame = frame::RetireConnectionId { path: None, sequence };
+			if buf.len() + frame.size_bound() >= max_size {
 				break;
-			};
-			trace!(sequence = seq, "RETIRE_CONNECTION_ID");
-			buf.write(frame::FrameType::RETIRE_CONNECTION_ID);
-			buf.write_var(seq);
-			sent.retransmits.get_or_create().retire_cids.push(seq);
+			}
+			space.pending.retire_cids.pop();
+			trace!(sequence, "RETIRE_CONNECTION_ID");
+			frame.encode(buf);
+			sent.retransmits.get_or_create().retire_cids.push(sequence);
 			self.stats.frame_tx.retire_connection_id += 1;
 		}
 
@@ -4383,11 +4408,13 @@ impl<R: Route> Conn<R> {
 
 		// STREAM and DATAGRAM, interleaved in schedule order
 		if space_id == SpaceId::Data {
-			let written = self
-				.streams
-				.write_frames(buf, pre_payload_len..max_size, self.config.send_fairness);
-			sent.stream_frames = written.streams;
-			sent.non_retransmits |= written.datagrams > 0;
+			let datagrams = self.streams.write_frames(
+				buf,
+				pre_payload_len..max_size,
+				self.config.send_fairness,
+				&mut sent.stream_frames,
+			);
+			sent.non_retransmits |= datagrams > 0;
 			// Only a packet with nothing new to send probes, so its STREAM frames are all
 			// duplicates
 			if bandwidth_probe {
@@ -4402,7 +4429,7 @@ impl<R: Route> Conn<R> {
 				sent.bandwidth_probe = true;
 			}
 			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
-			self.stats.frame_tx.datagram += written.datagrams;
+			self.stats.frame_tx.datagram += datagrams;
 		}
 
 		// Bundle ACK with other frames when there is room for them.
@@ -4530,6 +4557,7 @@ impl<R: Route> Conn<R> {
 		if let Some(info) = params.preferred_address {
 			self.rem_cids
 				.insert(NewConnectionId {
+					path: None,
 					sequence: 1,
 					id: info.connection_id,
 					reset_token: info.stateless_reset_token,
@@ -5308,19 +5336,57 @@ mod tests {
 		endpoint::{self, Dial, Endpoint},
 	};
 
+	fn client_config() -> client::Config {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).unwrap();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(cert.der().clone()).unwrap();
+		client::Config::with_root_certificates(Arc::new(roots)).unwrap()
+	}
+
+	#[test]
+	fn unnumbered_packets_do_not_extend_established_idle() {
+		let config = client_config();
+		let mut endpoint = Endpoint::new(endpoint::Config::default(), true).unwrap();
+		let now = Instant::ZERO;
+		let (_, mut conn) = endpoint
+			.connect(
+				now,
+				Dial {
+					config: &config,
+					remote: "[::1]:4433".parse().unwrap(),
+					server_name: "localhost",
+				},
+			)
+			.unwrap();
+		let conn = conn.one();
+		let later = Duration::from_secs(1);
+
+		// During the handshake an unnumbered packet still counts as progress.
+		let handshake_deadline = conn.timers.get(Timer::Idle);
+		let now = now.saturating_add(later);
+		conn.on_packet_authenticated(now, SpaceId::Initial, None, None, false);
+		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
+
+		conn.state = State::Established;
+		conn.idle_timeout = Some(Duration::from_secs(10));
+		conn.on_packet_authenticated(now, SpaceId::Data, None, Some(0), false);
+		let deadline = conn.timers.get(Timer::Idle).unwrap();
+		conn.permit_idle_reset = false;
+
+		// Version Negotiation and Retry go through the receive accounting without a packet number.
+		conn.on_packet_authenticated(now.saturating_add(later), SpaceId::Initial, None, None, false);
+		assert_eq!(conn.timers.get(Timer::Idle), Some(deadline));
+		assert!(!conn.permit_idle_reset);
+		conn.handle_timeout(deadline);
+		assert!(matches!(conn.error(), Some(Error::TimedOut)));
+	}
+
 	#[test]
 	fn large_initial_token_leaves_room_for_close() {
-		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
-		let mut roots = rustls::RootCertStore::empty();
-		roots.add(cert.cert.der().clone()).unwrap();
-		let config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		let config = client_config();
 		// With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
 		// a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
 		for (token_len, ack_fits) in [
@@ -5370,7 +5436,7 @@ mod tests {
 				.remote
 				.decrypt(0, &packet.header_data, &mut packet.payload)
 				.unwrap();
-			let mut frames = frame::Iter::new(packet.payload.freeze())
+			let mut frames = frame::Iter::new(packet.payload.freeze(), false)
 				.unwrap()
 				.map(Result::unwrap)
 				.filter(|frame| !matches!(frame, Frame::Padding));
@@ -5449,7 +5515,7 @@ mod tests {
 			);
 			assert_eq!(sent.largest_acked, Some(4), "room {room}, reserve {reserve}");
 			assert!(buf.len() <= room, "room {room}, reserve {reserve}");
-			let frames = frame::Iter::new(buf.into())
+			let frames = frame::Iter::new(buf.into(), false)
 				.unwrap()
 				.collect::<Result<Vec<_>, _>>()
 				.unwrap();

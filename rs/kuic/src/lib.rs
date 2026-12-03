@@ -42,6 +42,8 @@ pub use crate::connection::streams::{recv, send};
 pub mod stream;
 pub(crate) use stream::{Dir, Id as StreamId};
 
+mod path;
+
 mod config;
 mod limits;
 pub use config::{ConfigError, client, server, transport};
@@ -51,12 +53,11 @@ pub mod crypto;
 
 mod frame;
 use crate::frame::Frame;
-pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType};
+pub use crate::frame::{ApplicationClose, ConnectionClose};
 
 pub mod endpoint;
 
 mod packet;
-pub use packet::SpaceId;
 
 mod shared;
 pub use crate::shared::{ConnectionEvent, ConnectionId, EcnCodepoint, EndpointEvent};
@@ -85,7 +86,7 @@ pub(crate) const UNIX_EPOCH: Wall = Wall::UNIX_EPOCH;
 /// A QUIC version this crate speaks
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
 #[non_exhaustive]
-pub enum Version {
+pub(crate) enum Version {
 	/// QUIC version 1, [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html)
 	#[default]
 	V1,

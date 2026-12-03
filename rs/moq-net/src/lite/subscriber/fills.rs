@@ -136,6 +136,7 @@ impl RangeFills {
 
 	/// The fills of a copy whose subscription is over, each run on a subscription of its own,
 	/// which any version carries.
+	#[cfg(test)]
 	pub fn per_run() -> Self {
 		Self {
 			per_run: true,
@@ -143,9 +144,14 @@ impl RangeFills {
 		}
 	}
 
-	/// Take every held fill, which outlives the subscription that carried it.
-	pub fn take_held(&mut self) -> Vec<track::FillGroups> {
-		std::mem::take(&mut self.held)
+	/// Close the feed's fill ranges. Held fills and their separate recoveries outlive it.
+	pub fn finish_feed(mut self) -> Self {
+		self.per_run = true;
+		self.ask = FillAsk::default();
+		self.reading.clear();
+		self.draining.clear();
+		self.skipped.clear();
+		self
 	}
 
 	/// Whether no fill is held, asked for, or recovering.
@@ -261,8 +267,8 @@ impl RangeFills {
 		self.refused.insert(groups, Refusal::Skipped);
 	}
 
-	/// Whether a [`Recovery`] is still out, whose groups the subscription's tail does not wait
-	/// for.
+	/// Whether a [`Recovery`] is still out.
+	#[cfg(test)]
 	pub fn recovering(&self) -> bool {
 		!self.recoveries.is_empty()
 	}

@@ -286,7 +286,7 @@ impl BitWriter {
 mod tests {
 	use super::*;
 
-	/// The SPS moq-vaapi's encoder writes for 640x360 at 20fps: Main, picture
+	/// The SPS kodecs-vaapi's encoder writes for 640x360 at 20fps: Main, picture
 	/// order count type 0, and a VUI that rules out reordering.
 	const VAAPI_MAIN: &[u8] = &[
 		0x67, 0x4d, 0x00, 0x28, 0x88, 0x89, 0x40, 0x50, 0x17, 0xfc, 0xb8, 0x0b, 0x50, 0x60, 0x10, 0x64, 0x00, 0x00,

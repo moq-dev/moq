@@ -344,8 +344,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 );
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
-// while a recovery is still out: its subscription stays open for the run a reader is still owed, and
-// the publisher answers a range asked after the track ended. Mirrors the Rust
+// on its own subscription while a different recovery is still out. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_asks_for_a_time_it_cannot_place`.
 test("copy fill: a finished lite-07 copy asks for a time it cannot place", async () => {
 	const clock = new Manual();

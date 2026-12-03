@@ -6,7 +6,8 @@ import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } fro
 import type { VTTCue, VTTRegion } from "media-captions";
 import { subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import type { Source } from "./source.ts";
+import { renderable, type Source } from "./source.ts";
+import { TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -210,8 +211,9 @@ export type RendererProps = Inputs<RendererInput> & {
 };
 
 /**
- * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element
- * via [media-captions](https://github.com/vidstack/captions).
+ * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element.
+ * WebVTT and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
+ * revisions render as plain DOM text via `TranscriptOverlay`.
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.
@@ -230,6 +232,7 @@ export class Renderer {
 	// The captions' hold on the clock: the selected rendition's catalog delay, so cues from a
 	// rendition that trails the others still line up with them.
 	readonly #clock: Track;
+	readonly #selection: Getter<Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> | undefined>;
 
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
@@ -252,6 +255,13 @@ export class Renderer {
 		this.#clock = this.sync.track({ target });
 		this.#signals.cleanup(() => this.#clock.close());
 
+		// Catalog updates to language or delay keep the subscription and its original arrival times.
+		this.#selection = this.#signals.computed((effect) => {
+			const config = effect.get(this.source.out.config);
+			if (!config || !renderable(config)) return undefined;
+			const { broadcast, track, format, container } = config;
+			return { broadcast, track, format, container };
+		});
 		this.#signals.run(this.#run.bind(this));
 	}
 
@@ -260,7 +270,7 @@ export class Renderer {
 			this.in.enabled,
 			this.in.container,
 			this.source.out.track,
-			this.source.out.config,
+			this.#selection,
 			this.source.in.broadcast,
 		]);
 		if (!values) return;
@@ -291,19 +301,10 @@ export class Renderer {
 
 		// Each track warns of a decode failure once, not once per group.
 		let decodeWarned = false;
+		let revisionWarned = false;
 
 		const abort = effect.abort;
 		effect.spawn(async () => {
-			const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
-			if (abort.aborted) return;
-			// The media-captions stylesheet, mounted as a sibling of the overlay (its `[part]` selectors are
-			// global). It can't live inside the overlay: the renderer clears `overlay.textContent` on every
-			// track change, which would wipe it.
-			const style = document.createElement("style");
-			style.textContent = OVERLAY_CSS;
-			container.appendChild(style);
-			effect.cleanup(() => style.remove());
-
 			// A fresh overlay per selection, so cleanup is just removing it.
 			const overlay = document.createElement("div");
 			overlay.style.position = "absolute";
@@ -312,10 +313,22 @@ export class Renderer {
 			container.appendChild(overlay);
 			effect.cleanup(() => overlay.remove());
 
-			const renderer = new CaptionsRenderer(overlay);
-			// The renderer installs a ResizeObserver; destroy() disconnects it (removing the overlay alone
-			// does not), so a track switch or reconnect doesn't leak an observer.
-			effect.cleanup(() => renderer.destroy());
+			let transcript: TranscriptOverlay | undefined;
+			let renderer: import("media-captions").CaptionsRenderer | undefined;
+			if (config.format === "transcript") {
+				overlay.style.cssText +=
+					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
+			} else {
+				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
+				if (abort.aborted) return;
+				const style = document.createElement("style");
+				style.textContent = OVERLAY_CSS;
+				container.appendChild(style);
+				effect.cleanup(() => style.remove());
+				renderer = new CaptionsRenderer(overlay);
+				effect.cleanup(() => renderer?.destroy());
+			}
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
@@ -325,14 +338,15 @@ export class Renderer {
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
-			const commit = () => renderer.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			const commit = () => renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
 
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.
 			const tick = () => {
 				const now = this.sync.now();
 				if (now !== undefined) {
-					renderer.currentTime = now.asSecs();
+					if (renderer) renderer.currentTime = now.asSecs();
+					transcript?.render(now.asSecs());
 
 					if (pruneCues(store, now.asSecs() - PRUNE_BEHIND.asSecs())) commit();
 				}
@@ -370,7 +384,25 @@ export class Renderer {
 									decodeWarned = true;
 									break;
 								}
-								for (const sample of samples) await this.#ingest(config.format, sample, store);
+								for (const sample of samples) {
+									if (!transcript) {
+										await this.#ingest(config.format, sample, store);
+										continue;
+									}
+									try {
+										transcript.ingest(
+											group.start,
+											sample.payload,
+											sample.timestamp.asSecs(),
+											this.sync.now()?.asSecs(),
+											this.source.out.config.peek()?.delay,
+										);
+									} catch (err) {
+										if (!revisionWarned)
+											console.warn(`captions: invalid transcript on ${track}`, err);
+										revisionWarned = true;
+									}
+								}
 							}
 						} finally {
 							group.close();

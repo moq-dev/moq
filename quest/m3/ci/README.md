@@ -8,7 +8,10 @@ hosted runner limits, and every job spends its minutes on the work its diff
 selected rather than on setup, cold caches, or repeated builds. Concurrent local agents share
 expensive-command capacity, and retained tests earn their cost through useful
 regression signal. Valuable checks stay gated or move to an appropriate queue
-or nightly run; measured low-value redundancy may be retired.
+or nightly run; measured low-value redundancy may be retired. The epic also
+owns [moq's release checks](/quest/m3/ci/release-checks.md) and
+[scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md), which left m0
+on 2026-12-03 and gate no release from here.
 
 ## Plan
 

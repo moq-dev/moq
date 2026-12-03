@@ -4,11 +4,9 @@
  * @module
  */
 
+import { Hacks } from "@moq/hang/util";
 import { Connection } from "@moq/net";
 import type { Level } from "@moq/ui";
-
-// https://bugzilla.mozilla.org/show_bug.cgi?id=1967793
-const isFirefox = navigator.userAgent.toLowerCase().includes("firefox");
 
 /** How well a feature works: natively, through a fallback, or not at all. */
 export type { Level };
@@ -83,7 +81,11 @@ async function videoDecoderSupported(codec: keyof typeof CODECS): Promise<Codec>
 	});
 
 	// We can't reliably detect hardware encoding on Firefox: https://github.com/w3c/webcodecs/issues/896
-	const unknown = isFirefox || hardware.config?.hardwareAcceleration !== "prefer-hardware";
+	const firefox = navigator.userAgent.match(/Firefox\/(\d+)/i)?.[1];
+	const unknown =
+		Hacks.isSafari ||
+		(firefox !== undefined && Number(firefox) < 143) ||
+		hardware.config?.hardwareAcceleration !== "prefer-hardware";
 
 	return {
 		hardware: unknown ? undefined : hardware.supported === true,
@@ -102,7 +104,7 @@ export async function isSupported(): Promise<Full> {
 				aac: (await audioDecoderSupported("aac")) ? "full" : globalThis.AudioDecoder ? "none" : "partial",
 				opus: (await audioDecoderSupported("opus")) ? "full" : "partial",
 			},
-			render: typeof AudioContext !== "undefined" && typeof AudioBufferSourceNode !== "undefined",
+			render: typeof AudioContext !== "undefined" && typeof AudioWorkletNode !== "undefined",
 		},
 		video: {
 			decoding:
@@ -115,7 +117,8 @@ export async function isSupported(): Promise<Full> {
 							av1: await videoDecoderSupported("av1"),
 						}
 					: undefined,
-			render: typeof OffscreenCanvas !== "undefined" && typeof CanvasRenderingContext2D !== "undefined",
+			render:
+				typeof HTMLCanvasElement !== "undefined" && document.createElement("canvas").getContext("2d") !== null,
 		},
 	};
 }
