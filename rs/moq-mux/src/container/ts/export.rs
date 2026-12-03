@@ -216,7 +216,7 @@ where
 	/// re-emitted verbatim on its PID at its own cadence. Opaque: export never
 	/// parses a table it carries.
 	si: BTreeMap<(u16, u8), SiTrack>,
-	/// Last muxed media time, used for clock SI until video supplies a presentation time.
+	/// Last muxed media time, including audio that continues past the final video picture.
 	last_pts: Option<Timestamp>,
 	/// The importer stamps SI with the last video PTS, even when audio follows it.
 	video_pts: Option<Timestamp>,
@@ -2082,11 +2082,10 @@ where
 		if self.program.psi.is_none() {
 			return Ok(None);
 		}
-		let media = self
-			.program
-			.video_pts
-			.or(self.program.last_pts)
-			.unwrap_or(Timestamp::ZERO);
+		let media = crate::container::later(
+			self.program.video_pts.unwrap_or(Timestamp::ZERO),
+			self.program.last_pts.unwrap_or(Timestamp::ZERO),
+		);
 		let pending: Vec<(u16, Vec<Bytes>)> = self
 			.program
 			.si

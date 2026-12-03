@@ -7234,6 +7234,19 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 
 #[tokio::test(start_paused = true)]
 async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
+	// Audio decodes after the final picture's DTS but presents before its PTS.
+	let stamp = Timestamp::from_millis(61_120).unwrap();
+	let last_slot = final_clock_slot(1090, stamp).await;
+	assert!(last_slot < stamp, "last slot {last_slot:?}, final PTS {stamp:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_clock_revision_is_due_when_audio_outlasts_video() {
+	// The clock update falls between the final picture at 1120 ms and audio at 1300 ms.
+	final_clock_slot(1300, Timestamp::from_millis(61_250).unwrap()).await;
+}
+
+async fn final_clock_slot(audio_ms: u64, stamp: Timestamp) -> Timestamp {
 	let mut rig = si_cadence_rig((0x14, 0x70), Duration::ZERO, timed()).await;
 	rig.catalog
 		.modify(rig.catalog.next_timestamp())
@@ -7244,9 +7257,8 @@ async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
 		.next()
 		.unwrap()
 		.reorder = Some(2);
-	// Audio decodes after the final picture's DTS but presents before its PTS.
 	let mut audio = aac_rendition(&mut rig._broadcast, &mut rig.catalog, "audio");
-	write_aac(&mut audio, 1090);
+	write_aac(&mut audio, audio_ms);
 	let _audio = audio.finish().unwrap();
 	for (index, millis) in [1000, 1160, 1080, 1040, 1120].into_iter().enumerate() {
 		let keyframe = index == 0;
@@ -7260,14 +7272,12 @@ async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
 			})
 			.unwrap();
 	}
-	let pts = Timestamp::from_millis(61_120).unwrap();
 	let _finished = rig.producer.finish().unwrap();
 	let frames = drain_frames(&mut rig.exporter).await;
 	let last_slot = frames.last().unwrap().timestamp;
-	assert!(last_slot < pts, "last slot {last_slot:?}, final PTS {pts:?}");
 	rig.si_track
 		.write_frame(moq_net::frame::Frame::new(
-			pts,
+			stamp,
 			Bytes::from(make_short_section(0x70, &[0xc0, 1, 0x12, 0x34, 0x56])),
 		))
 		.unwrap();
@@ -7276,6 +7286,7 @@ async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
 	let tail = drain_frames(&mut rig.exporter).await;
 	assert_eq!(count_pid(&tail, 0x14), 1);
 	assert_eq!(tail[0].timestamp, last_slot);
+	last_slot
 }
 
 /// A whole burst arrives without polling between writes. The contract: every clock revision
