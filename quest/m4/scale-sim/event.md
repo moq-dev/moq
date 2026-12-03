@@ -25,8 +25,8 @@ Recommended:
 - Report what the null cipher hides beside the results: per-packet AEAD and
   header-protection cost, and per-handshake TLS cost times the join burst's
   rate, measured separately. `endpoint_tls/handshake` counts a real TLS
-  handshake; the rest of the `kuic` benches run plaintext, and the isolated
-  AEAD and header-protection benches are planned in
+  handshake and `endpoint_tls/one_rtt` real packet protection inside a
+  connection; the isolated AEAD and header-protection benches are planned in
   [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md)
   (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).
 - It never gates a merge; a regression past the series' noise files work the
