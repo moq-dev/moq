@@ -333,7 +333,11 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 		server: { host: "127.0.0.1", port: 0 },
 	});
 	await server.listen();
-	const browser = await launch();
+	// The `finally` below closes the server only once the browser launched.
+	const browser = await launch().catch(async (error: unknown) => {
+		await server.close();
+		throw error;
+	});
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");

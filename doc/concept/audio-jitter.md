@@ -81,8 +81,9 @@ delay plus its lookahead.
 Browser video keeps the shared budget, because a longer one fetches whole stale
 groups, so a broadcast with no audio measures only the lateness that budget
 lets through. Alone, that budget is the max delay. In step with a
-`<moq-sync>` group, it is a coarse bound over the max delay instead (from
-100 ms in steps of half again, at most 2.25 times it), so that every move of
+`<moq-sync>` group, it is a coarse bound over the max delay instead (never
+under 100 ms, then in steps of half again, so above that floor at most 2.25
+times the max delay), so that every move of
 the group's playhead doesn't update every member's subscriptions: a muted tile
 then measures lateness up to that bound, and waits for a group still in flight
 up to it before reporting a gap. A group the publisher drops is a gap at once

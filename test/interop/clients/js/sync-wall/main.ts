@@ -14,6 +14,8 @@ export type Packet = { timestamp: number; key: boolean; data: string };
 /** What one run measured: each sample's skew between the two tiles on the shared timeline, in milliseconds. */
 export type Result = {
 	skews: number[];
+	/** How far each tile's shown picture moved between the first sample and the last, in milliseconds. */
+	advanced: [number, number];
 	outOfSync: [boolean, boolean];
 	delays: [number, number];
 	frames: [number, number];
@@ -131,6 +133,7 @@ window.runWall = async (packets, grouped) => {
 		await sleep(LAG.add(grouped ? SETTLE.grouped : SETTLE.alone));
 		// Both tiles' shown pictures are read in the same turn, so a sample compares one instant.
 		const skews: number[] = [];
+		const shown: [number, number][] = [];
 		for (let i = 0; i < SAMPLES; i++) {
 			if (failures.length > 0) throw failures[0];
 			const [a, b] = members.map(({ decoder, zero }) => {
@@ -139,13 +142,16 @@ window.runWall = async (packets, grouped) => {
 				return timestamp.asMillis() + zero;
 			});
 			skews.push(a - b);
+			shown.push([a, b]);
 			await sleep(INTERVAL);
 		}
+		const [first, last] = [shown[0], shown[shown.length - 1]];
 		stop.abort();
 		await publishing;
 		if (failures.length > 0) throw failures[0];
 		return {
 			skews,
+			advanced: [last[0] - first[0], last[1] - first[1]],
 			outOfSync: [members[0].sync.out.outOfSync.peek(), members[1].sync.out.outOfSync.peek()],
 			delays: [members[0].sync.out.delay.peek().asMillis(), members[1].sync.out.delay.peek().asMillis()],
 			frames: [

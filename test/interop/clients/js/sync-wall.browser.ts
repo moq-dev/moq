@@ -20,6 +20,8 @@ declare global {
 const TOLERANCE = 50;
 // B's path is 300 ms slower, so tiles playing alone show about that much apart.
 const APART = 200;
+// Sampling spans about 1.9 s of playback; a tile that froze would advance by no more than a frame.
+const PLAYED = 1000;
 
 test("a group of two players presents the same capture instant despite a slower path", async () => {
 	const deadline = Date.now() + 60_000;
@@ -148,6 +150,8 @@ test("a group of two players presents the same capture instant despite a slower 
 		const grouped = await measure(true);
 		expect(grouped.outOfSync).toEqual([false, false]);
 		for (const skew of grouped.skews) expect(Math.abs(skew)).toBeLessThan(TOLERANCE);
+		// Both tiles kept playing while sampled, so the skews compare moving pictures, not frozen ones.
+		for (const advanced of grouped.advanced) expect(advanced).toBeGreaterThan(PLAYED);
 
 		// The control: the same tiles playing alone show B's slower path, so the check above can fail.
 		const alone = await measure(false);
