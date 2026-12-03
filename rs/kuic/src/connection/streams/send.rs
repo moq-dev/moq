@@ -441,6 +441,9 @@ impl<'a> Stream<'a> {
 	/// buffer has room, the peer stops the stream, or it is finished, reset, or released. Fails
 	/// with [`Error::Stopped`] once the peer stopped it, which [`Self::stopped`] gives the code
 	/// of, and with [`Error::ConnectionLost`] once the connection is lost.
+	///
+	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
+	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
 	pub fn poll_write(&mut self, waiter: &kio::Waiter, data: &mut impl Buf) -> Poll<Result<usize, Error>> {
 		if let Some(written) = self.write_now(data)? {
 			return Poll::Ready(Ok(written));

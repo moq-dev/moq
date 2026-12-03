@@ -192,9 +192,8 @@ fn busy_pings(probe: bool) -> u64 {
 		}
 		if let Some(id) = accepted {
 			let mut recv = pair.server_recv(server_ch, id);
-			let mut chunks = recv.read().unwrap();
+			let mut chunks = recv.test_reader();
 			while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-			chunks.finalize();
 		}
 		assert!(!pair.client_conn_mut(client_ch).is_stale());
 		if !pair.step() {
@@ -241,9 +240,8 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 		}
 		if let Some(id) = accepted {
 			let mut recv = pair.server_recv(server_ch, id);
-			let mut chunks = recv.read().unwrap();
+			let mut chunks = recv.test_reader();
 			while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-			chunks.finalize();
 		}
 	};
 	let busy = pair.time.saturating_add(STALE);
@@ -511,14 +509,12 @@ fn read_uni(pair: &mut Pair, server_ch: ConnectionHandle, accepted: &mut Option<
 		return 0;
 	};
 	let mut recv = pair.server_recv(server_ch, id);
-	let Ok(mut chunks) = recv.read() else {
-		return 0;
-	};
+	let mut chunks = recv.test_reader();
 	let mut read = 0;
 	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		read += chunk.bytes.len() as u64;
+		read += chunk.len() as u64;
 	}
-	chunks.finalize();
+
 	read
 }
 

@@ -1,7 +1,7 @@
 //! Incoming streams: their handles, leases, and errors.
 
-use std::collections::hash_map::{self, Entry};
-use std::{io, mem, task::Poll};
+use std::collections::hash_map;
+use std::{io, task::Poll};
 
 use thiserror::Error;
 use tracing::debug;
@@ -10,7 +10,6 @@ use super::lease::Leased;
 use super::state::get_or_insert_recv;
 use super::{Retransmits, StreamId, StreamsState};
 use crate::connection::assembler::Assembler;
-pub use crate::connection::assembler::Chunk;
 use crate::connection::waits::Wait;
 use crate::{TransportError, VarInt, frame};
 
@@ -27,11 +26,6 @@ pub struct Stream<'a> {
 }
 
 impl Stream<'_> {
-	/// Read the stream's next contiguous bytes without copying.
-	pub fn read(&mut self) -> Result<Chunks<'_>, Error> {
-		Chunks::new(self.id, self.state, self.pending)
-	}
-
 	/// Stop accepting data on the given receive stream
 	///
 	/// Discards unread and leased data, returning its credit, and notifies the peer to stop
@@ -86,62 +80,41 @@ impl Stream<'_> {
 		Ok(())
 	}
 
-	/// Check whether this stream has been reset by the peer, returning the reset error code if so
+	/// The peer's reset code, as soon as its reset arrives, or `None` while it has not
 	///
-	/// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
-	/// fail with [`Error::Closed`]. A stream evicted to free a stuck window fails with
-	/// [`Error::Evicted`] until the application stops it, so a reader that watches for a reset
-	/// instead of reading learns it too: bytes it took hold further eviction off until then.
-	pub fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		let Some(code) = self.reset_code()? else {
-			return Ok(None);
-		};
-
-		// Clean up state after application observes the reset, since there's no reason for the
-		// application to attempt to read or stop the stream once it knows it's reset. A lease still
-		// holding credit returns it here, since nothing is left to release or stop it.
-		let recv = self.state.recv.remove(&self.id).flatten();
-		let transmit = self
-			.state
-			.stream_recv_freed(self.id, recv.expect("must have recv on reset"));
-		self.pending.max_data |= transmit;
-		self.state.queue_max_stream_id(self.pending);
-		// The credit returned may only have paid a shrunk window's debt.
-		self.unstick();
-		self.state.waits.wake_transmit();
-
-		Ok(Some(code))
-	}
-
-	/// The peer's reset code, as [`Self::received_reset`] reports it, but keeping the stream
-	///
-	/// A lease that failed with [`Error::Reset`] may still have reliable bytes for a smaller
-	/// `want`, which asking for the code this way leaves leasable.
-	pub fn reset_code(&self) -> Result<Option<VarInt>, Error> {
+	/// Observing a reset discards nothing: bytes still owed before its Reliable Size stay
+	/// readable, and the stream's state stays until a read reaches the reset, which fails with
+	/// [`Error::Reset`] and frees it, or the application [`stop`](Self::stop)s it. A stream
+	/// evicted to free a stuck window fails with [`Error::Evicted`] until the application stops
+	/// it, so a reader that watches for a reset instead of reading learns it too. Fails with
+	/// [`Error::ConnectionLost`] once the connection is lost without a reset, and with
+	/// [`Error::Closed`] once the stream is gone, as when every byte up to a FIN was read.
+	pub fn received_reset(&self) -> Result<Option<VarInt>, Error> {
 		let Some(slot) = self.state.recv.get(&self.id) else {
 			return Err(Error::Closed);
 		};
-		let Some(s) = slot.as_deref() else {
-			return Ok(None);
+		let reset = match slot.as_deref() {
+			Some(recv) => match recv.reader {
+				Reader::Reading => recv.reset_code(),
+				Reader::Evicted { .. } => return Err(Error::Evicted),
+				Reader::Stopped => return Err(Error::Closed),
+			},
+			None => None,
 		};
-		match s.reader {
-			Reader::Reading => Ok(s.reset_code()),
-			Reader::Evicted { .. } => Err(Error::Evicted),
-			Reader::Stopped => Err(Error::Closed),
+		match reset {
+			None if self.state.waits.lost().is_some() => Err(Error::ConnectionLost),
+			reset => Ok(reset),
 		}
 	}
 
-	/// [`Self::received_reset`], or wait for the peer to reset the stream
+	/// [`Self::received_reset`], waiting while the peer has not reset the stream
 	///
 	/// Pending registers `waiter` until data, a FIN, or a reset arrives, after which the answer
-	/// may still be no reset. Fails with [`Error::Closed`] once the stream is gone, as when every
-	/// byte up to a FIN was read, and with [`Error::ConnectionLost`] once the connection is lost
-	/// without a reset.
+	/// may still be no reset.
 	pub fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<VarInt, Error>> {
 		match self.received_reset() {
 			Ok(Some(code)) => Poll::Ready(Ok(code)),
 			Err(err) => Poll::Ready(Err(err)),
-			Ok(None) if self.state.waits.lost().is_some() => Poll::Ready(Err(Error::ConnectionLost)),
 			Ok(None) => {
 				self.state.waits.register(self.id, Wait::Read, waiter);
 				Poll::Pending
@@ -300,7 +273,7 @@ impl Recv {
 		// Credit runs from what the reader took, not what it leased: a reader that stops taking
 		// holds at most its window of bytes it has not taken. One waiting on a unit larger than
 		// the window gets room for the unit, which the connection window bounds.
-		let taken = self.assembler.bytes_read() - self.lease.untaken();
+		let taken = self.taken();
 		let stream_receive_window = self
 			.window
 			.map_or(stream_receive_window, |window| window.min(stream_receive_window));
@@ -414,6 +387,11 @@ impl Recv {
 			return Err(TransportError::FINAL_SIZE_ERROR("lower than high water mark"));
 		}
 		let new_bytes = self.credit_consumed_by(final_offset, received, max_data)?;
+		// RFC 9000 §3.2 permits ignoring RESET_STREAM in Data Recvd. Once the
+		// application has a FIN lease, even a partial release must preserve EOF.
+		if self.lease.is_fin() {
+			return Ok(None);
+		}
 
 		// The data the application could still read before this reset
 		let owed = match self.state {
@@ -445,14 +423,27 @@ impl Recv {
 		Ok(Some((new_bytes, freed)))
 	}
 
-	/// The reset error code, once the data below the Reliable Size has been read
-	pub(super) fn reset_code(&self) -> Option<VarInt> {
+	/// The application read position, excluding bytes still available through a lease.
+	pub(super) fn taken(&self) -> u64 {
+		self.assembler.bytes_read() - self.lease.untaken()
+	}
+
+	/// The peer's reset code, whether or not its prefix was read.
+	fn reset_code(&self) -> Option<VarInt> {
+		match self.state {
+			RecvState::ResetRecvd { error_code, .. } => Some(error_code),
+			RecvState::Recv { .. } => None,
+		}
+	}
+
+	/// The reset code once the given reader has reached the reliable size.
+	pub(super) fn reset_at(&self, position: u64) -> Option<VarInt> {
 		match self.state {
 			RecvState::ResetRecvd {
 				error_code,
 				reliable_size,
 				..
-			} if self.assembler.unread_before(reliable_size) == 0 => Some(error_code),
+			} if position >= reliable_size => Some(error_code),
 			_ => None,
 		}
 	}
@@ -478,188 +469,17 @@ impl Recv {
 	}
 }
 
-/// Chunks returned from [`Stream::read()`].
-///
-/// ### Note: Finalization Needed
-/// Bytes read from the stream are not released from the receive window until
-/// either [`Self::finalize()`] is called, or this type is dropped. Returning credit wakes
-/// the connection's transmit waiter when the peer needs an update.
-///
-/// If this type is leaked, the stream will remain blocked on the remote peer until
-/// another read from the stream is done.
-pub struct Chunks<'a> {
-	id: StreamId,
-	streams: &'a mut StreamsState,
-	pending: &'a mut Retransmits,
-	state: ChunksState,
-	read: u64,
-}
-
-impl<'a> Chunks<'a> {
-	pub(super) fn new(
-		id: StreamId,
-		streams: &'a mut StreamsState,
-		pending: &'a mut Retransmits,
-	) -> Result<Self, Error> {
-		let mut entry = match streams.recv.entry(id) {
-			Entry::Occupied(entry) => entry,
-			Entry::Vacant(_) => return Err(Error::Closed),
-		};
-
-		let recv = get_or_insert_recv(entry.get_mut(), streams.initial_stream_receive_window);
-		if recv.reader != Reader::Reading {
-			return Err(Error::Closed);
-		}
-		let recv = entry.remove().unwrap(); // initialized above
-		Ok(Self {
-			id,
-			streams,
-			pending,
-			state: ChunksState::Readable(recv),
-			read: 0,
-		})
-	}
-
-	/// The next contiguous chunk of at most `max_length` bytes, or `None` once the stream finished
-	///
-	/// Pending registers `waiter` until data, a FIN, or a reset arrives. A finished stream whose
-	/// leased bytes are not all read stays pending rather than finish without them. Fails with
-	/// [`Error::Reset`] once the bytes a reset still delivers are read. Data that arrived stays
-	/// readable after the connection is lost, and only then does this fail with
-	/// [`Error::ConnectionLost`]. Call [`Self::finalize()`] when done.
-	pub fn poll_next(&mut self, waiter: &kio::Waiter, max_length: usize) -> Poll<Result<Option<Chunk>, Error>> {
-		let rs = match &mut self.state {
-			ChunksState::Readable(rs) => rs,
-			ChunksState::Finished => return Poll::Ready(Ok(None)),
-			ChunksState::Finalized => panic!("must not call poll_next() after finalize()"),
-		};
-
-		if let Some(chunk) = rs.assembler.read(max_length) {
-			self.read += chunk.bytes.len() as u64;
-			return Poll::Ready(Ok(Some(chunk)));
-		}
-
-		match rs.state {
-			// The data below the Reliable Size is still in flight.
-			RecvState::ResetRecvd { reliable_size, .. } if rs.assembler.unread_before(reliable_size) > 0 => {}
-			// The stream stays until `received_reset` reports the code, or a stop.
-			RecvState::ResetRecvd { .. } => return Poll::Ready(Err(Error::Reset)),
-			// Leased bytes left the assembler unread, so the end is not reached until they are
-			// read: freeing the stream now would discard them.
-			RecvState::Recv { size }
-				if size == Some(rs.end) && rs.assembler.bytes_read() == rs.end && !rs.lease.has_unread() =>
-			{
-				let ChunksState::Readable(recv) = mem::replace(&mut self.state, ChunksState::Finished) else {
-					unreachable!("matched Readable above");
-				};
-				self.pending.max_data |= self.streams.stream_recv_freed(self.id, recv);
-				return Poll::Ready(Ok(None));
-			}
-			RecvState::Recv { .. } => {}
-		}
-
-		// Nothing changes while this `Chunks` borrows the stream, so a retry finds the same.
-		if self.streams.waits.lost().is_some() {
-			return Poll::Ready(Err(Error::ConnectionLost));
-		}
-		self.streams.waits.register(self.id, Wait::Read, waiter);
-		Poll::Pending
-	}
-
-	/// Whether a read reached the stream's end, which frees the stream once this is finalized
-	///
-	/// Every later [`Stream::read()`] of it fails with [`Error::Closed`].
-	pub fn is_finished(&self) -> bool {
-		matches!(self.state, ChunksState::Finished)
-	}
-
-	/// [`Self::poll_next`] without waiting, for tests and the fuzz target.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn try_next(&mut self, max_length: usize) -> Poll<Result<Option<Chunk>, Error>> {
-		self.poll_next(&kio::Waiter::noop(), max_length)
-	}
-
-	/// [`Self::try_next`] when something must be ready, for tests.
-	///
-	/// # Panics
-	/// - when nothing has arrived
-	#[cfg(test)]
-	pub(crate) fn next(&mut self, max_length: usize) -> Result<Option<Chunk>, Error> {
-		match self.try_next(max_length) {
-			Poll::Ready(result) => result,
-			Poll::Pending => panic!("nothing to read"),
-		}
-	}
-
-	/// Mark the read data as consumed from the stream.
-	///
-	/// The number of read bytes will be released from the receive window,
-	/// allowing the remote peer to send more data if it was previously blocked.
-	///
-	pub fn finalize(mut self) {
-		self.finalize_inner();
-	}
-
-	fn finalize_inner(&mut self) {
-		let state = mem::replace(&mut self.state, ChunksState::Finalized);
-		if let ChunksState::Finalized = state {
-			// Noop on repeated calls
-			return;
-		}
-
-		// We issue additional stream ID credit after the application is notified that a previously
-		// open stream has finished or been reset and we've therefore disposed of its state, as
-		// recorded by `stream_freed` calls in `next`.
-		let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
-
-		// If the stream hasn't finished, we may need to issue stream-level flow control credit
-		if let ChunksState::Readable(rs) = state {
-			let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
-			should_transmit |= max_stream_data;
-			if max_stream_data {
-				self.pending.max_stream_data.insert(self.id);
-			}
-			// Return the stream to storage for future use
-			self.streams.recv.insert(self.id, Some(rs));
-		}
-
-		// Issue connection-level flow control credit for any data we read regardless of state
-		let max_data = self.streams.add_read_credits(self.read);
-		self.pending.max_data |= max_data;
-		should_transmit |= max_data;
-		// The credit may only have paid a shrunk window's debt, and the leasing readers that
-		// would rerun the stuck pass may all be waiting on this read.
-		if let Some(max_data) = self.streams.evict_if_stuck() {
-			self.pending.max_data |= max_data;
-			should_transmit = true;
-		}
-		if should_transmit {
-			self.streams.waits.wake_transmit();
-		}
-	}
-}
-
-impl Drop for Chunks<'_> {
-	fn drop(&mut self) {
-		self.finalize_inner();
-	}
-}
-
-enum ChunksState {
-	Readable(Box<Recv>),
-	Finished,
-	Finalized,
-}
-
 /// Why a read or lease failed
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-	/// The peer abandoned the stream: [`Stream::received_reset()`] gives its code and frees it
+	/// The peer reset the stream with this code, and the read reached it
 	///
-	/// The stream keeps its state, and its stream ID, until then or a [`Stream::stop()`].
-	#[error("reset by peer")]
-	Reset,
+	/// A read that wanted more than the bytes left before the reset leaves them leasable by a
+	/// smaller one. A read with nothing left before the reset frees the stream, after which it
+	/// fails with [`Error::Closed`].
+	#[error("reset by peer: {0}")]
+	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it
 	///
 	/// The peer has not been told: stop the stream with [`Stream::stop()`] and a code of the
@@ -683,7 +503,7 @@ pub enum Error {
 impl From<Error> for io::Error {
 	fn from(err: Error) -> Self {
 		let kind = match err {
-			Error::Reset | Error::Evicted => io::ErrorKind::ConnectionReset,
+			Error::Reset(_) | Error::Evicted => io::ErrorKind::ConnectionReset,
 			Error::TooLarge => io::ErrorKind::InvalidInput,
 			Error::Closed | Error::ConnectionLost => io::ErrorKind::NotConnected,
 		};
@@ -696,7 +516,7 @@ enum RecvState {
 	Recv {
 		size: Option<u64>,
 	},
-	/// Reset, once the data below `reliable_size` has been read
+	/// Reset by the peer, which still delivers the data below `reliable_size`
 	ResetRecvd {
 		size: u64,
 		error_code: VarInt,

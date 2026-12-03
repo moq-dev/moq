@@ -133,8 +133,8 @@ use timer::{Timer, TimerTable};
 /// - B. Handlers for incoming events from the network or system, named `handle_*`.
 /// - C. State machine mutators, for incoming commands from the application. For convenience we
 ///   refer to this as "performing I/O" below, however as per the design of this library none of the
-///   functions actually perform system-level I/O. For example, [`read`](recv::Stream::read),
-///   but also things like [`reset`](send::Stream::reset).
+///   functions actually perform system-level I/O. Examples include releasing a [receive lease](recv::Stream::release)
+///   and [resetting a send stream](send::Stream::reset).
 /// - D. Polling functions for outgoing events or actions for the caller to
 ///   take, named `poll_*`.
 ///
@@ -2975,8 +2975,8 @@ impl<R: Route> Conn<R> {
 			.map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
-			trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
-			if self.crypto.read_handshake(&chunk.bytes)? {
+			trace!("consumed {} CRYPTO bytes", chunk.len());
+			if self.crypto.read_handshake(&chunk)? {
 				self.streams.waits.handshake_data();
 			}
 		}
