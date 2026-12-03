@@ -14,7 +14,7 @@ Root cause (checked on `main` at `8bb6965325`): the issue blames a placeholder i
 
 Only `report.rs` `read_echo` waits the right way: it skips `Ok(None)`, logs a refusal, and waits. Factor one shared helper and use it at every call site above. `read_echo`, `media.rs`, and `archive.rs` stop by matching `moq_net::Error::Closed`, which AGENTS.md forbids ("Never match on errors"). Retrying on every error instead would spin, because `available()` returns `Closed` at once on every call after the origin closes. So the helper takes a stop signal the caller already has, such as the command's cancellation token or `moq_net::Session::closed()` (`rs/moq-net/src/session.rs`), threaded in where a caller holds only an origin. `origin::Consumer` has no closed signal of its own. If threading the session in proves impractical, adding one is public API: ask the maintainer before adding it.
 
-Test it against an in-process relay with a dynamic origin: subscribe first, wait until the export's first `available()` is pending (an awaited event, or a paused or simulated clock, never a real sleep), then publish, and check that the export serves media.
+Test it against an in-process relay with a dynamic origin whose covering claim refuses the first request. Wait until the export has received that refusal and is waiting for a route change (an awaited event, or a paused or simulated clock, never a real sleep), then publish, and check that the export serves media. Publishing while the first `available()` is still pending would let today's one-shot read pass.
 
 The reporter, [ksletmoe-aws](https://github.com/ksletmoe-aws), offered a PR. Invite them to take this quest.
 
