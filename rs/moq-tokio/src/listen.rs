@@ -140,9 +140,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -586,7 +585,7 @@ impl Config {
 			version: _,
 			// Offered by the moq-net server every listener accepts with, which no QUIC
 			// listener reads.
-			#[cfg(feature = "relay")]
+			#[cfg(feature = "_relay")]
 				ietf: _,
 			#[cfg(feature = "test-support")]
 				decline_solicit: _,

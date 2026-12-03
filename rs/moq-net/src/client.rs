@@ -200,8 +200,8 @@ impl Client {
 	/// Offer the `ietf` extension on moq-lite-07, so a hop between relays carries the
 	/// moq-transport state of a track a moq-transport publisher made. Off by default.
 	///
-	/// Behind the `relay` feature: moq-relay's door for its own links, not an API.
-	#[cfg(feature = "relay")]
+	/// The private `_relay` feature enables this for moq-relay's own links.
+	#[cfg(feature = "_relay")]
 	pub fn with_ietf(mut self, ietf: bool) -> Self {
 		self.extensions.ietf = ietf;
 		self

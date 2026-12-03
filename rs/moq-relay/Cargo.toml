@@ -64,8 +64,8 @@ kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
 moq-net = { workspace = true }
 moq-stats = { workspace = true, features = ["async"] }
-# `relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["env-filter", "relay", "toml", "watch"] }
+# `_relay` offers the lite-07 `ietf` extension on the relay's own links.
+moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
 qmux = { workspace = true }
@@ -113,7 +113,7 @@ kongest = { path = "../kongest" }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
-moq-net = { path = "../moq-net", features = ["fuzz", "relay", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_relay", "fuzz", "test-support"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
