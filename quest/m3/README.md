@@ -33,7 +33,7 @@ Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit)
 `owed-group-pass-over`,
 [go-module-proxy](/quest/m3/go-module-proxy.md), and
 `kt-ffi-maven-0428` moved back to `m0`;
-[front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) and
+`front-drop-with-next-group` and
 [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) moved back to `m2`;
 `js-listing-synced-order` was deleted (already fixed on `main`); and
 [time-placement-predecessor](/quest/m3/time-placement-predecessor.md) moved up

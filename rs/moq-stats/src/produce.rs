@@ -2020,12 +2020,23 @@ mod tests {
 			// A latest-only reader at the edge sees the next group arrive there.
 			let mut latest = remote.track("t.json").unwrap().subscribe(None).await.unwrap();
 			while latest.recv_group().await.unwrap().unwrap().start != second.start {}
+			let after_first = first.start + 1;
 			first.finish().unwrap();
 			assert!(
 				reading.read_frame().await.unwrap().is_none(),
 				"{version}: the group ends cleanly"
 			);
-			match ordered.next_item().await.unwrap().unwrap() {
+			// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+			// with a drop, which reads as superseded: a gap before the next group, never over the
+			// first.
+			let mut item = ordered.next_item().await.unwrap().unwrap();
+			if let track::Item::Gap { range, .. } = &item
+				&& version == "moq-lite-06".parse().unwrap()
+			{
+				assert_eq!(*range, after_first..second.start, "{version}");
+				item = ordered.next_item().await.unwrap().unwrap();
+			}
+			match item {
 				track::Item::Group(group) => assert_eq!(group.start, second.start, "{version}"),
 				track::Item::Gap { range, error, .. } => panic!("{version}: groups {range:?} given up: {error}"),
 				_ => panic!("{version}: unexpected item"),
