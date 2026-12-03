@@ -351,13 +351,13 @@ api-diff reports `unchanged` because the plugin's Rust surface is only its regis
 
 #### `quic-keep-alive` is `quic-ping-interval` ([#9876](https://github.com/moq-dev/moq/pull/9876), [#7449](https://github.com/moq-dev/moq/pull/7449), [#7347](https://github.com/moq-dev/moq/pull/7347))
 
-`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `quic-idle-timeout=none` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
+`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `connect-idle-timeout=none` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
 
-#### `quic-idle-timeout` takes a nullable duration string ([#10412](https://github.com/moq-dev/moq/pull/10412))
+#### `quic-idle-timeout` becomes `connect-idle-timeout` ([#10412](https://github.com/moq-dev/moq/pull/10412))
 
-Replace an explicit `quic-idle-timeout=15000` with `quic-idle-timeout=15000ms` or `quic-idle-timeout=15s`. Use `quic-idle-timeout=none` in place of `0` to disable the local timeout. Omit the property to keep the transport defaults (10 s for QUIC, 30 s for WebSocket). An explicit duration applies to both transports.
+Replace `quic-idle-timeout=15000` with `connect-idle-timeout=15000ms` or `connect-idle-timeout=15s`. Replace `quic-idle-timeout=0` with `connect-idle-timeout=none` to disable the local timeout. Omit the property to keep the transport defaults (10 s for QUIC, 30 s for WebSocket). An explicit duration applies to both transports.
 
-GObject applications must read and write this property as a nullable string. In C, use a `gchar *` result with `g_object_get()`, free it with `g_free()`, and pass a string or null to `g_object_set()`.
+GObject applications must use the new name and read and write it as a nullable string. In C, use a `gchar *` result with `g_object_get()`, free it with `g_free()`, and pass a string or null to `g_object_set()`. GLib rejects the old name before reading the argument.
 
 #### The `encoder` pad property is removed ([#6595](https://github.com/moq-dev/moq/pull/6595))
 

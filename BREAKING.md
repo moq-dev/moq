@@ -211,7 +211,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - Soundness fixes (`#9363`, `#9366`, `#9367`) and API trimming (`#8921`: `moq-vaapi` exports only what `moq-video` uses, explaining its 1,538-line diff of removed raw bindgen items). **Justification**: eliminates UB and massive bindgen leakage.
 - **`moq-gst` (`0.4.28` -> `0.22.0`)**:
   - `tls-disable-verify` becomes `connect-tls-insecure` ([#9360](https://github.com/moq-dev/moq/pull/9360)), and the `encoder` request pad property is removed. `quic-keep-alive` becomes `quic-ping-interval`. A value of `0` now derives the PING interval from the idle timeout. `api-diff` checks Rust symbols, so these GObject property changes require a separate migration note.
-  - `quic-idle-timeout` changes from unsigned milliseconds to a nullable duration string. Replace `0` with `none` and append a unit to explicit durations. Null keeps the transport defaults. [#10412](https://github.com/moq-dev/moq/pull/10412)
+  - `quic-idle-timeout` becomes `connect-idle-timeout` and takes a nullable duration string. Replace `0` with `none` and append a unit to explicit millisecond values. Null keeps the transport defaults. [#10412](https://github.com/moq-dev/moq/pull/10412)
 
 ### 3.7 Browser Media & App Packages (`@moq/signals`, `@moq/video`, `@moq/publish`, `@moq/watch`, `@moq/room`, `@moq/obs`)
 

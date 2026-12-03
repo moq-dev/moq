@@ -613,13 +613,13 @@ fn pipeline_idle_timeouts_round_trip_through_both_factories() {
 	for factory in ["moqsink", "moqsrc"] {
 		for (argument, expected) in [
 			("", None),
-			(" quic-idle-timeout=none", Some("none")),
-			(" quic-idle-timeout=10s", Some("10s")),
+			(" connect-idle-timeout=none", Some("none")),
+			(" connect-idle-timeout=10s", Some("10s")),
 		] {
 			let element = gst::parse::launch(&format!("{factory} quic-ping-interval=2000{argument}"))
 				.expect("parse the description");
 			assert_eq!(element.property::<u64>("quic-ping-interval"), 2_000);
-			let property = "quic-idle-timeout";
+			let property = "connect-idle-timeout";
 			let saved = element.property_value(property);
 			assert_eq!(saved.get::<Option<String>>().unwrap().as_deref(), expected);
 
@@ -1579,7 +1579,7 @@ fn a_failed_first_connect_errors_without_retrying() {
 fn parsed_connection_properties_are_shared_and_validated() {
 	init();
 	for factory in ["moqsink", "moqsrc"] {
-		for setting in ["connect-version=moq-lite-99", "quic-idle-timeout=15000"] {
+		for setting in ["connect-version=moq-lite-99", "connect-idle-timeout=15000"] {
 			let element = gst::parse::launch(&format!("{factory} url=https://127.0.0.1:1 broadcast=test {setting}"))
 				.expect("parse the shared property syntax");
 			assert_eq!(element.set_state(gst::State::Paused), Err(gst::StateChangeError));
