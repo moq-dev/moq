@@ -80,6 +80,7 @@ The simplest way to watch a stream:
 | `captions`       | string                     | off           | Text rendition to render. |
 | `catalog-format` | hang, msf, manual          | auto-detected | The catalog format; detected from the name suffix unless set. |
 | `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. |
+| `out-of-sync`    | boolean, set by the player | -             | Present while the player sits in a `<moq-sync>` but plays alone, out of step with it (see Playing in step). Read-only: the page styles it. |
 
 Property and built-in UI changes reflect into attributes. Invalid URLs, numbers, durations,
 version lists, echo names, and rendering/catalog modes are refused: their property setters throw, and malformed markup
