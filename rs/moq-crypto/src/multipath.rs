@@ -157,9 +157,9 @@ impl quic::Algorithm for Algorithm {
 /// The nonce of the packet numbered `packet_number` on path `path` (RFC 10069 section 2.4): the IV
 /// XORed with the path ID's 32 bits followed by the packet number's 64, both big-endian.
 ///
-/// Path 0 leaves the IV's first four bytes as they are, which is RFC 9001's nonce. Path IDs never
-/// exceed 32 bits, and packet numbers 62, so each (path, packet number) has its own nonce under one
-/// key, and a key update brings a new key and IV.
+/// Path 0 leaves the IV's first four bytes as they are, which is RFC 9001's nonce. The path ID and
+/// the packet number fill separate bytes of the 12, so no two (path, packet number) pairs share a
+/// nonce under one key, and a key update brings a new key and IV.
 fn nonce(iv: &[u8; NONCE_LEN], path: u32, packet_number: u64) -> aead::Nonce {
 	let mut nonce = *iv;
 	let (high, low) = nonce.split_at_mut(4);
@@ -185,6 +185,9 @@ struct PacketKey {
 }
 
 impl PacketKey {
+	// Forced into each entry point, so path 0's nonce folds to RFC 9001's and the tag is written in
+	// place, as rind-rustls's key does; left a call, it seals each packet in 44 more instructions.
+	#[inline(always)]
 	fn seal(&self, path: u32, packet_number: u64, header: &[u8], payload: &mut [u8]) -> Result<quic::Tag, Error> {
 		let tag = self
 			.key
@@ -193,6 +196,7 @@ impl PacketKey {
 		Ok(quic::Tag::from(tag.as_ref()))
 	}
 
+	#[inline(always)]
 	fn open<'a>(&self, path: u32, packet_number: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error> {
 		self.key
 			.open_in_place(nonce(&self.iv, path, packet_number), header, payload)

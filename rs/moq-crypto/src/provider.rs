@@ -38,8 +38,8 @@ pub fn provider() -> Provider {
 /// protection. Suites that protect no QUIC packet, or already seal per path, are kept.
 ///
 /// Refuses a provider with any other TLS 1.3 suite that protects QUIC, such as ring's or
-/// aws-lc-rs's: per-path keys from rind under its header protection would mix two providers in
-/// one connection. Without this, multipath stays unavailable on that provider.
+/// aws-lc-rs's, rather than mix rind's packet keys with its header protection in one connection.
+/// Such a provider installed as is runs QUIC without multipath.
 pub fn per_path(mut provider: CryptoProvider) -> Result<CryptoProvider, Unsupported> {
 	for suite in &mut provider.cipher_suites {
 		*suite = crate::multipath::suite(*suite).map_err(Unsupported)?;
