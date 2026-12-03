@@ -2837,8 +2837,10 @@ export class Subscriber {
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
-				// Nothing at or past the track's end will be produced.
-				const end = max(resp.end.group, groups.start);
+				// Nothing at or past the track's end will be produced. Lite-05 specified an inclusive
+				// end, which @moq/net 0.1.3 to 0.1.9 sent, so its end group may still be in flight: the
+				// tail settles it instead.
+				const end = max(this.version === Version.DRAFT_05 ? resp.end.group + 1n : resp.end.group, groups.start);
 				giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
 			} else {
 				throw new ProtocolViolation("unexpected recovery subscribe response");

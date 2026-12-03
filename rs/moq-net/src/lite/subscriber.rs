@@ -7382,7 +7382,15 @@ mod tests {
 	}
 
 	fn recovering(session: crate::lite::test_transport::ScriptedSession, missing: Missing) -> Recovering {
-		let version = Version::Lite06;
+		recovering_on(Version::Lite06, session, missing)
+	}
+
+	/// [`recovering`] over `version`.
+	fn recovering_on(
+		version: Version,
+		session: crate::lite::test_transport::ScriptedSession,
+		missing: Missing,
+	) -> Recovering {
 		let serve = serve_over(session.clone(), version);
 		let waiter = kio::Waiter::noop();
 		let copy = crate::track::Producer::new(
@@ -7561,10 +7569,7 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the stalled recovery ended");
-		assert!(
-			fills.is_empty(),
-			"the fill owing 2..4 was answered, not handed to FETCH"
-		);
+		assert!(fills.is_empty(), "the fill owing 2..4 was answered");
 	}
 
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
@@ -7601,6 +7606,42 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the drained recovery gave up group 2");
+	}
+
+	/// Lite-05 specified an inclusive SUBSCRIBE_END, which `@moq/net` 0.1.3 to 0.1.9 sent, so a
+	/// recovery there keeps owing the end group, which may still be in flight.
+	#[kio::test]
+	async fn a_lite05_recovery_keeps_owing_its_inclusive_end_group() {
+		let version = Version::Lite05;
+		let responses = encode_responses(
+			version,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: Some(3),
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 3, error: None }),
+			],
+		);
+		let Recovering {
+			serve,
+			copy,
+			mut fills,
+			held: _held,
+		} = recovering_on(
+			version,
+			crate::lite::test_transport::ScriptedSession::eof(responses),
+			Missing {
+				written: (0..6).collect(),
+				evicted: 3..4,
+				read: 3..4,
+			},
+		);
+		let waiter = kio::Waiter::noop();
+
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		assert!(fills.recovering(), "group 3 may still land");
 	}
 
 	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's

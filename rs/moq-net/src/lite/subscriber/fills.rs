@@ -972,9 +972,15 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
 							given_up(old.groups, Refusal::Stale);
 						}
-						// Nothing at or past the track's end will be produced.
+						// Nothing at or past the track's end will be produced. Lite-05 specified an
+						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
+						// still be in flight: the tail settles it instead.
 						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
-							given_up(finish.group.max(groups.start)..groups.end, Refusal::Lost);
+							let end = match version {
+								lite::Version::Lite05 => finish.group.saturating_add(1),
+								_ => finish.group,
+							};
+							given_up(end.max(groups.start)..groups.end, Refusal::Lost);
 							active.end = Some(finish);
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}

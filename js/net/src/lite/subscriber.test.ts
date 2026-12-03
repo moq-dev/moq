@@ -1893,6 +1893,43 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 	}
 });
 
+// Lite-05 specified an inclusive SUBSCRIBE_END, which @moq/net 0.1.3 to 0.1.9 sent, so a recovery there
+// keeps owing its end group, which may still be in flight.
+test("lite-05: a recovery keeps owing its inclusive end group", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const version = Version.DRAFT_05;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const consumer = subscriber.consume(Path.from("room")).track("video");
+	try {
+		const fetch = consumer.fetchGroup(0n);
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await opened(1);
+		const recovery = await opened(2);
+		const sent = new Reader(recovery.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const asked = await Subscribe.decode(sent, version);
+		await respond(recovery, version, [{ start: answer(version, 0n) }, { end: new SubscribeEnd(0n) }]);
+		await drainReactions();
+		const stream = handStream(version);
+		stream.write(
+			await Writer.collect(version, async (w) => {
+				await w.u62(0n);
+				await w.u53(1);
+				await w.write(new Uint8Array([1]));
+			}),
+		);
+		stream.finish();
+		await subscriber.runGroup(new Group({ subscribe: asked.id, key: 0n }), stream.reader);
+		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
+	} finally {
+		subscriber.close();
+		installed.close();
+	}
+});
+
 // Lite-06: a Group Stream still delivering past the subscription's end, each frame within the grace of
 // the one before, is waited for and finishes whole.
 test("lite-06: a group stream still delivering after the end finishes whole", async () => {
