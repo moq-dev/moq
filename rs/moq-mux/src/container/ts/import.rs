@@ -461,7 +461,6 @@ impl<E: catalog::Catalog> Import<E> {
 		loop {
 			for pid in self.restarts.drain(..) {
 				demux.restart(pid);
-				self.steps.forget(pid);
 			}
 			let streams = &self.streams;
 			let timed = |pid: u16| {
@@ -485,6 +484,9 @@ impl<E: catalog::Catalog> Import<E> {
 				timed: &timed,
 				now: self.liveness.now(),
 				switched: &switched,
+				pmt: self.pmt.as_ref(),
+				program: identity.map(|(_, number)| number),
+				listed: &self.listed,
 			};
 			match self.steps.judge(demux, &routes) {
 				super::step::Verdict::Route => {}
@@ -797,7 +799,12 @@ impl<E: catalog::Catalog> Import<E> {
 
 	fn handle_pmt(&mut self, pmt: Pmt) -> Result<()> {
 		// PMTs of several programs may share one PID; only the chosen one maps streams.
-		if self.program.is_some_and(|program| program != pmt.program_number) {
+		if self
+			.identity
+			.map(|(_, n)| n)
+			.or(self.program)
+			.is_some_and(|program| program != pmt.program_number)
+		{
 			return Ok(());
 		}
 		self.claims_changed = true;
@@ -818,15 +825,6 @@ impl<E: catalog::Catalog> Import<E> {
 			self.settle_placement()?;
 		}
 
-		// SCTE-35 is announced by a program-level registration descriptor with
-		// format_identifier 'CUEI' (ITU-T J.181). The stream itself uses
-		// stream_type 0x86, which is also a DTS audio variant, so detection keys
-		// off the CUEI descriptor, not the stream type alone.
-		let cuei = pmt
-			.program_info
-			.iter()
-			.any(|d| d.tag == 0x05 && d.data.len() >= 4 && &d.data[0..4] == b"CUEI");
-
 		// Record the program-level descriptors as the PMT revises them; export re-emits them
 		// verbatim, including the original CUEI.
 		if self.supports_mpegts && self.program_info != pmt.program_info {
@@ -838,18 +836,8 @@ impl<E: catalog::Catalog> Import<E> {
 
 		// A stream the PMT no longer lists, or lists as something else, ends here, so every
 		// track name keeps meaning one elementary stream; a revised one opens under a new name.
-		let listed: HashMap<Pid, Listing> = pmt
-			.streams
-			.iter()
-			.map(|es| {
-				let listing = Listing {
-					stream_type: es.stream_type,
-					descriptors: es.descriptors.clone(),
-					sections: section_framed(es.stream_type, cuei),
-				};
-				(es.pid, listing)
-			})
-			.collect();
+		let listed = Listing::table(&pmt);
+		self.steps.revise(&self.listed, &listed, pmt.pcr_pid);
 		let mut ended: Vec<Pid> = self
 			.listed
 			.iter()
@@ -874,7 +862,7 @@ impl<E: catalog::Catalog> Import<E> {
 			}
 			// Section-framed data is reassembled as sections, never PES-parsed. Everything else
 			// routes through ensure_stream (a decoded codec, whole PES, or refused).
-			if section_framed(es.stream_type, cuei) {
+			if self.listed[&es.pid].sections {
 				self.ensure_section(es.pid, es.stream_type, &es.descriptors)?;
 			} else {
 				self.ensure_stream(es.pid, es.stream_type, &es.descriptors)?;
@@ -2056,11 +2044,35 @@ fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Associati
 
 /// What a PMT says of one elementary stream. A route lasts as long as its PID's listing does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Listing {
+pub(super) struct Listing {
 	stream_type: u8,
 	descriptors: Vec<catalog::Descriptor>,
 	/// Reassembled as sections: [`section_framed`] under the program descriptors it came with.
 	sections: bool,
+}
+
+impl Listing {
+	pub(super) fn table(pmt: &Pmt) -> HashMap<Pid, Self> {
+		// SCTE-35 is announced by a program-level registration descriptor with
+		// format_identifier 'CUEI' (ITU-T J.181). The stream itself uses
+		// stream_type 0x86, which is also a DTS audio variant, so detection keys
+		// off the CUEI descriptor, not the stream type alone.
+		let cuei = pmt
+			.program_info
+			.iter()
+			.any(|d| d.tag == 0x05 && d.data.len() >= 4 && &d.data[0..4] == b"CUEI");
+		pmt.streams
+			.iter()
+			.map(|es| {
+				let listing = Listing {
+					stream_type: es.stream_type,
+					descriptors: es.descriptors.clone(),
+					sections: section_framed(es.stream_type, cuei),
+				};
+				(es.pid, listing)
+			})
+			.collect()
+	}
 }
 
 /// Whether a stream of `stream_type` carries sections rather than PES: private sections (0x05),
@@ -11676,6 +11688,60 @@ pub(super) mod test {
 				..
 			}
 		));
+	}
+
+	#[test]
+	fn a_remapped_program_needs_both_clocks_to_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for pmt_first in [false, true] {
+			for stepped in [false, true] {
+				let (_consumer, _catalog, mut import) = import_new();
+				let mut mux = Mux::default();
+				mux.pat(&[(1, 0x20)])
+					.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+					.packet(PCR_PID, Flags::pcr(500 * MS));
+				mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+				import.decode(&std::mem::take(&mut mux.out)).unwrap();
+				if !pmt_first {
+					mux.packet(PCR_PID, Flags::pcr(0));
+				}
+				mux.pmt_at(1, 0x20, 1, 0x111, &[(MP2, 0x62, &[])], 200)
+					.packet(0x111, Flags::pcr(if !pmt_first && !stepped { 540 * MS } else { MS }));
+				mux.out
+					.extend(mp2_pes(0x62, 0, if stepped { 45_000 } else { 93_600 }, [0xaa, 0xbb]));
+				let split = if pmt_first { 188 } else { 376 };
+				assert!(import.decode_or_restart(&mux.out[..split]).unwrap().is_none());
+				let restart = import.decode_or_restart(&mux.out[split..]).unwrap();
+				assert_eq!(restart.is_some(), stepped, "PMT first: {pmt_first}");
+				if let Some(restart) = restart {
+					assert!(matches!(
+						restart.step,
+						super::super::Step::Rewind { flagged: false, .. }
+					));
+				} else {
+					assert_eq!(import.demux.held(), 0);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn indistinguishable_remapped_streams_cannot_confirm_a_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61), (MP2, 0x62)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x62, 0, 90_000, [0xcc, 0xdd]));
+		mux.packet(PCR_PID, Flags::pcr(0))
+			.pmt_at(1, 0x20, 1, PCR_PID, &[(MP2, 0x63, &[]), (MP2, 0x64, &[])], 0);
+		mux.out.extend(mp2_pes(0x63, 0, 45_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x64, 0, 45_000, [0xcc, 0xdd]));
+		mux.packet(PCR_PID, Flags::pcr(800 * MS));
+		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
+		assert_eq!(import.demux.held(), 0);
 	}
 
 	#[test]
