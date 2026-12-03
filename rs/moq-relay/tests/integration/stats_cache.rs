@@ -8,9 +8,6 @@ use moq_relay::sim;
 
 use crate::memory::{self, connect, newest};
 
-/// Long enough that only a hang reaches it; simulated time skips straight there.
-const TIMEOUT: Duration = Duration::from_secs(60);
-
 /// The relay's cache target, a few seconds of the track.
 const CAPACITY: u64 = 2 << 20;
 
@@ -91,40 +88,55 @@ async fn peak(version: moq_net::Version) -> u64 {
 		)
 		.await
 		.expect("subscriber connects");
-		// Read everything until the session closes, as a player would.
-		drop(kio::clock::sim::spawn(async move {
-			let Some(broadcast) = subscriber
+		let deadline = kio::clock::now() + REJOIN;
+		let (mut track, mut group) = kio::clock::timeout_at(deadline, async {
+			let broadcast = subscriber
 				.consume()
 				.follow("cam", None)
 				.expect("follow")
 				.available()
 				.await
 				.expect("broadcast")
-			else {
-				return;
-			};
-			let Ok(mut track) = broadcast.track("video").expect("track").subscribe(None).await else {
-				return;
-			};
-			while let Ok(Some(mut group)) = track.recv_group().await {
+				.expect("broadcast available");
+			let mut track = broadcast
+				.track("video")
+				.expect("track")
+				.subscribe(None)
+				.await
+				.expect("subscribe");
+			let mut group = track.recv_group().await.expect("receive group").expect("video group");
+			group
+				.read_frame()
+				.await
+				.expect("read frame")
+				.expect("first video frame");
+			(track, group)
+		})
+		.await
+		.expect("replacement receives video before the next rejoin");
+		drop(previous.replace(session));
+		// Drain the first group and subsequent groups until the session closes.
+		drop(kio::clock::sim::spawn(async move {
+			loop {
 				while let Ok(Some(_)) = group.read_frame().await {}
+				let Ok(Some(next)) = track.recv_group().await else {
+					break;
+				};
+				group = next;
 			}
 		}));
-		drop(previous.replace(session));
-		kio::clock::timeout(TIMEOUT, kio::clock::sleep(REJOIN))
-			.await
-			.expect("sleep");
+		kio::clock::sleep_until(deadline).await;
 		if rejoin >= WARMUP {
 			peak = peak.max(pool.used());
 		}
 	}
-	drop(writer);
+	writer.abort();
 	peak
 }
 
 /// Stats session tagging never keeps the cache from paying down to its capacity while a
 /// subscriber rejoins every few seconds ([moq-dev/moq#10330]), so its memory never grows at
-/// the ingest rate. Covers the newest and oldest lite versions a player may rejoin on.
+/// the ingest rate. Exercises both lite-06 and lite-03 subscribers.
 ///
 /// [moq-dev/moq#10330]: https://github.com/moq-dev/moq/issues/10330
 #[kio::test]
