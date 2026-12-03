@@ -388,9 +388,8 @@ candidate:
   `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
   notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
   0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
-- The cut's candidate runs Released wire compatibility in moq's release checks
-  ([release checks](/quest/m0/release-checks.md)), which backports run too. Read that result
-  on the candidate rather than repeating it by hand. The moq-transport matrix is Interop,
+- Run Released wire compatibility (`just test wire-compat`) on the cut's candidate, or read it
+  from moq's [release checks](/quest/m3/ci/release-checks.md) if they run on the candidate by then. The moq-transport matrix is Interop,
   signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
   Interop run covering the candidate's `main` commit for context, not as a gate.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
@@ -400,6 +399,8 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ `relay-lost-range-update` no lo
 
 Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed `relay-lost-range-update`, so the quest is deleted rather than moved to m3.
 
+Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) no longer gate the 0.22.0 cut and moved from m0 to m3's ci epic; its open claim lands whenever it is done (rejected: keeping the cut on it without the `Release blockers / Quest` job; starting kixel-ai/quest's m0-gate ahead of its ordering; unparking kixel-ai/quest's stable chain). Until it lands, `release`'s queue keeps running `just gate` and `just api-diff --deny` as decided above, and the maintainer confirms at the cut that main's `quest/m0/` holds no quest. Backports and release-plz PRs into `release` get no Released wire compatibility run on that path, so a backport touching the wire runs `just test wire-compat` by hand.
+
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
@@ -407,5 +408,4 @@ Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
-- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the cut is a `main -> release` PR, which lands only after `release-checks.yml` passes on its own candidate (decided 2026-12-01; Interop is never a release gate, so interop green no longer blocks the cut)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

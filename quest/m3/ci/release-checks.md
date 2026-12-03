@@ -59,6 +59,8 @@ What moq has today, and what changes:
 
 `sh/gh/ts-paths.py` and its `ts_paths` module went with `release-gate.yml` (the release checks run TS on every candidate; [nightly batch](/quest/m3/ci/nightly-batch.md) gives the TS suite's inputs that guard back). Add `release-checks.yml` assertions to `sh/gh/queue.test.ts`.
 
+Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ moved from m0 to m3 and no longer a 0.22.0 cut blocker; it keeps its plan and waits on kixel-ai/quest as before (rejected: keeping it a cut gate without the `Release blockers / Quest` job).
+
 Docs the implementing PR updates: `RELEASE.md`'s backport rule (which names `just gate`, `just api-diff`, and the manual `just rs features` and `platform.yml` steps) points at `release-checks.yml` instead.
 
 Tests: a backport and a promotion into `release` each land only after `release-checks.yml` passes on their candidate; a release-plz PR does too; a red or cancelled run drops the pick; a candidate is refused while `main`'s `quest/m0/` holds a quest; a tag publisher dispatched on a commit without passing release checks runs them, and publishes nothing when they fail; a tag on a commit the queue checked publishes without rerunning them; a direct cut without queue evidence of a commit `main` does not contain fails before any job reaches a moq-queue runner; a tag on a promotion's merge commit publishes on its queue evidence; a `release` merge group's ordinary CI reaches `just ci`; Gate runs in both a `release` merge group and a direct cut; a backport that breaks public API fails api-diff in the queue; a PR into `main` runs no release check; `actionlint` accepts the call graph with no cycle.
@@ -67,6 +69,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
+- moq-dev/moq: [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) holds this quest under its pre-move branch `quest/m0/release-checks`; don't claim it again. Its branch still edits the old path, so before it lands it merges main and deletes this file at its new path
 - kixel-ai/quest: `quest/m0/ci/release-check-target.md` lands (`stable`'s `release-gate` merge queue, `quest check --release` on every candidate, and the bump-only classifier); check it is deleted on kixel-ai/quest's main
 
 ## Related

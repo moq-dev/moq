@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every scheduled run of a suite [moq's release checks](/quest/m0/release-checks.md)
+Every scheduled run of a suite [moq's release checks](/quest/m3/ci/release-checks.md)
 also run passes on `main`, so a red run, and the alert it raises, means a new
 break instead of noise: Nightly's member jobs and the members
 [its batches](/quest/m3/ci/nightly-batch.md) call (TS, Instructions, Video).
@@ -10,7 +10,7 @@ Signal-only suites gate no release and live in m3: Interop's failures belong to
 [interop green](/quest/m3/interop-green/README.md), and Smoke, Cache, the
 weekly tier (benches, TLA+, miri), and the GStreamer image and Smoke toolchain
 updaters to the ci epic. Since 2026-12-01 no release reads a scheduled
-run: every release candidate runs [moq's release checks](/quest/m0/release-checks.md)
+run: every release candidate runs [moq's release checks](/quest/m3/ci/release-checks.md)
 itself, and those share most of their suites with Nightly. Nightly is the
 backstop for what the PR gate skips on purpose (benches, examples, feature
 shapes; see [moq-dev/moq#5531](https://github.com/moq-dev/moq/pull/5531)), and
@@ -545,7 +545,7 @@ Fixed on `main` since: scheduled Interop [46510847564](https://github.com/moq-de
 
 Decided 2026-11-30 (maintainer, cross-repo CI planning): the Goal widens from Nightly to every scheduled workflow on `main`. There is no quarantine list, so every red scheduled workflow or job is fixed or deliberately removed.
 
-Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-11-30 rule that a red scheduled job blocks releases: batches are signal and alerts only, each suite runs only when its inputs changed, weekly suites stay weekly, and Interop is never a release gate. A release instead runs [moq's release checks](/quest/m0/release-checks.md) on its own candidate, and a red suite in them blocks that release, which is why the suites they share with Nightly matter most here. Scheduled runs from 11-23 to 11-30 passed Nightly 0 of 7, Interop 0 of 7, TS 2 of 7, and Smoke 5 of 7; Video, the GStreamer CI image, and the Smoke toolchain update passed every one, and Instructions every one since 11-22.
+Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-11-30 rule that a red scheduled job blocks releases: batches are signal and alerts only, each suite runs only when its inputs changed, weekly suites stay weekly, and Interop is never a release gate. A release instead runs [moq's release checks](/quest/m3/ci/release-checks.md) on its own candidate, and a red suite in them blocks that release, which is why the suites they share with Nightly matter most here. Scheduled runs from 11-23 to 11-30 passed Nightly 0 of 7, Interop 0 of 7, TS 2 of 7, and Smoke 5 of 7; Video, the GStreamer CI image, and the Smoke toolchain update passed every one, and Instructions every one since 11-22.
 
 Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow beside the Nightly triage above:
 
@@ -554,7 +554,7 @@ Triaged 2026-11-30 (agent, run unattended; recommendations for review), the late
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
-Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m0/release-checks.md) joined m0 and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and [Cache's cadence](/quest/m3/ci/cache-per-batch.md). Interop green and test-flakes-5 moved to m3.
+Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m3/ci/release-checks.md) joined m0 (moved to m3 on 2026-12-03) and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and [Cache's cadence](/quest/m3/ci/cache-per-batch.md). Interop green and test-flakes-5 moved to m3.
 
 Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 [46804888103](https://github.com/moq-dev/moq/actions/runs/46804888103) (`8d36b4c11a`), scheduled Interop
