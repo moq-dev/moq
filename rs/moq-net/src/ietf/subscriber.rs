@@ -6081,9 +6081,16 @@ impl LearnTrackStatus {
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
 							return Poll::Ready(Ok(Self::accept(this, asked, ok)));
 						}
-						// Every fetch ended without a FETCH_OK, or the session did.
-						_ if this.poll_drain(group_fetches, waiter).is_ready() => return asked.reject(err),
 						_ => {
+							// The session ending fails it with the session's reason, as while the
+							// status was pending, not the refusal.
+							if let Poll::Ready(closed) = this.session.poll_closed(waiter) {
+								return asked.reject(this.version.transport_error(closed));
+							}
+							// Every fetch ended without a FETCH_OK.
+							if this.poll_drain(group_fetches, waiter).is_ready() {
+								return asked.reject(err);
+							}
 							self.step = LearnStep::Fetching { asked, err, fetched };
 							return Poll::Pending;
 						}
@@ -20067,7 +20074,7 @@ mod joining_fetch_tests {
 	#[kio::test]
 	async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 		const GROUP: u64 = 4;
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			let draft20 = Filter::is_draft20(version);
 			let refused = message_bytes(
 				ietf::RequestError::ID,
@@ -20078,16 +20085,18 @@ mod joining_fetch_tests {
 				},
 				version,
 			);
+			// Draft-23 answers with REQUEST_OK, its Largest Object ending the group.
+			let whole = ietf::Location {
+				group: GROUP,
+				object: if draft20 { 1 } else { 0 },
+			};
 			let ok = message_bytes(
-				ietf::FetchOk::ID,
+				ietf::FetchOk::id(version),
 				&ietf::FetchOk {
 					end_of_track: false,
 					// The whole group, as each draft names it.
-					end_location: ietf::Location {
-						group: GROUP,
-						object: if draft20 { 1 } else { 0 },
-					},
-					largest: None,
+					end_location: whole,
+					largest: (version == Version::Draft23).then_some(whole),
 					properties: ietf::Properties {
 						priority: Some(5),
 						..Default::default()
