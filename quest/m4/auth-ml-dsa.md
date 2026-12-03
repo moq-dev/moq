@@ -10,7 +10,7 @@ Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10444](https://g
 
 Changed 2026-12-03 (maintainer, review of [moq-dev/moq#10453](https://github.com/moq-dev/moq/pull/10453)): ✅ Rust uses `rind`'s `ml-dsa` feature, the crypto library `moq-auth` already runs on (rejected: `aws-lc-rs`, which left the workspace in the move to pure-Rust crypto; RustCrypto `ml-dsa`, a second crypto stack beside rind).
 
-Placed in `m4` (additive feature behind the `0.22.0` cut).
+Placed in `m4` (behind the `0.22.0` cut). It is a Rust API break (see Public API), so it lands only in a cycle's API-break phase: the cut's re-sort of `m4` by kind moves it to the API-break milestone, and it never lands while `version.json`'s `phase` is `additive`.
 
 Guidance:
 
