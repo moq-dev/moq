@@ -1928,11 +1928,14 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
-		// Lite-07: the narrowest Max Age as each outcome was given up before the first START.
-		// Keep it for stream failures queued while the START write was still blocked.
+		// Lite-07: the narrowest Max Age as each outcome was given up before the first START. A held
+		// OLD keeps it even once queued behind the START write; any other unjudged OLD is capped by it
+		// only until the held drops go out (`pendingNarrowest`), as the Rust `Ranges::held_narrowest`.
 		let heldNarrowest: number | undefined;
+		let pendingNarrowest: number | undefined;
 		const holdMaxAge = (maxAge: number | undefined) => {
 			heldNarrowest = narrower(heldNarrowest, maxAge);
+			pendingNarrowest = narrower(pendingNarrowest, maxAge);
 		};
 		// Use the budget when the outcome is accepted (`asked`, if captured earlier), before a control
 		// update can retune it. Every outcome held before the first START contributes to its shared minimum.
@@ -1965,6 +1968,7 @@ export class Publisher {
 				const msg = holeMessage(low, high, hole);
 				if (!(await controls.response(encodeSubscribeResponse(stream, msg, this.version)))) return false;
 			}
+			pendingNarrowest = undefined;
 			return true;
 		};
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
@@ -2051,6 +2055,8 @@ export class Publisher {
 			if (!(await reportStarted(false))) return false;
 			const resolved = answerFrom(answer);
 			if (resolved !== undefined && !(await nameSkipped(resolved, skipped))) return false;
+			// Sent now unless still withheld for the first START, which releases them then.
+			if (answer.kind !== "withheld" || answer.held.length === 0) pendingNarrowest = undefined;
 			return true;
 		};
 
@@ -2233,11 +2239,12 @@ export class Publisher {
 			answer = { kind: "answered", from: 0n };
 		};
 
-		// An unjudged OLD names the narrowest live budget, and a held one had a finite Max Age when
-		// queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
+		// An unjudged OLD names the narrowest live budget, capped while drops are held. A held OLD had a
+		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
-			const unjudged = narrower(requested.narrowest(), heldNarrowest);
-			return givenUp(start, end, hole.reason === "held-old" ? { reason: "old" } : hole, unjudged, this.version);
+			if (hole.reason !== "held-old")
+				return givenUp(start, end, hole, narrower(requested.narrowest(), pendingNarrowest), this.version);
+			return givenUp(start, end, { reason: "old" }, narrower(heldNarrowest, requested.narrowest()), this.version);
 		};
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
