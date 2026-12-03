@@ -269,10 +269,15 @@ impl Stream {
 			return Poll::Ready(Ok(None));
 		}
 		drop(lease);
-		// Registers for the connection's loss or an eviction, the only ends that need no read. A
-		// reset keeps the leased bytes, so reads through this handle still reach it.
+		// Only the connection's loss or an eviction ends the stream without a read: a reset keeps
+		// the leased bytes, so reads through this handle still reach it. Before a reset, this
+		// registers for all three; after one, for the loss alone.
 		match ready!(self.poll_received_reset(waiter)) {
-			Ok(_) => Poll::Pending,
+			Ok(None) => Poll::Pending,
+			Ok(Some(_)) => {
+				ready!(self.shared.conn.borrow_mut().poll_closed(waiter));
+				Poll::Ready(Err(Error::Connection(self.shared.lost())))
+			}
 			Err(err) => Poll::Ready(Err(err)),
 		}
 	}

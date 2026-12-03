@@ -3913,12 +3913,11 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				// Decoded as `stream.closed` decodes the same reset.
-				const end = await raceAborted(
-					[settled, stream.closed.then(() => settled), ...feed],
-					stream.resetSignal,
-					fromTransport,
-				);
+				// Only a failure of this stream ends the wait; its clean end, as the cancel after a reset
+				// is, waits on nothing new, so nothing stays on the copy past this race. The reset is
+				// decoded as `stream.closed` decodes it.
+				const failed = stream.closed.then(() => new Promise<never>(() => {}));
+				const end = await raceAborted([settled, failed, ...feed], stream.resetSignal, fromTransport);
 				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}
 			counted.resume();
