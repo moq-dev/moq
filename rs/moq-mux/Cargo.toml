@@ -33,6 +33,7 @@ ebml-iterable = { workspace = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 kodecs-h264 = { workspace = true }
+kodecs-h265 = { workspace = true }
 memchr = "2"
 moq-json = { workspace = true }
 moq-loc = { workspace = true }

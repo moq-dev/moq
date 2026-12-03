@@ -16165,6 +16165,29 @@ rec {
         ];
 
       };
+      "kodecs-h265" = rec {
+        crateName = "kodecs-h265";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "19abck8riw00miyszql9d925d8bhh7m5dv6r9qhdg6w98pjsihjr";
+        libName = "kodecs_h265";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
         version = "0.1.0";
@@ -20218,6 +20241,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "memchr";
             packageId = "memchr";
           }
@@ -22492,6 +22519,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "libloading";
             packageId = "libloading 0.9.1";
           }
@@ -22595,6 +22626,10 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+          }
+          {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
           }
           {
             name = "kodecs-nvenc";
