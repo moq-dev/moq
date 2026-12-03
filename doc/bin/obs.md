@@ -9,7 +9,7 @@ The plugin adds a **MoQ** streaming service and a **MoQ Source** to a stock
 OBS Studio install.
 
 - **Publish**: in the **MoQ** dock, enter the relay URL (with `?jwt=` if needed) and broadcast name, Go Live. OBS's own Start Streaming publishes over MoQ once obs-websocket sets the stream service, as [simulcast renditions](#simulcast-renditions) shows.
-- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene.
+- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene. An authenticated relay takes its token in the source's password-masked **Bearer token** field, which needs a secure URL without a `jwt` parameter.
 - **Dock**: a **MoQ** dock with Go Live, encoding that uses the OBS Output settings or custom settings for this stream only, and live stats (protocol, RTT, bandwidth, loss), and the reason while a stream connects or reconnects.
 
 Each Start Streaming publishes under a fresh identity, which the dock shows. The client's automatic
