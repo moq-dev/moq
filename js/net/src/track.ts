@@ -1565,6 +1565,8 @@ export class Producer {
 	#wire?: Wire;
 	// Lite-07: the wire names every start, so a gap waits for it however long that takes.
 	#proven = false;
+	// Told as this producer is released, before its track closes; see `hooks.onTrackRelease`.
+	#onRelease: ((finished: boolean) => void)[] = [];
 	// A copy some wire subscription fed, which knows the live feed only from its upstream's answer,
 	// even between feeds; never set on a track's own publisher.
 	#copy = false;
@@ -1985,6 +1987,7 @@ export class Producer {
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
+		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
 		hooks.loseTrackGroups = (producer, start, end) => producer.#lose(start, end);
@@ -3677,6 +3680,10 @@ export class Producer {
 	// content.
 	#close(abort: Error | undefined) {
 		if (this.#state.closed.peek() !== undefined) return;
+		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
+		// when released cleanly at a declared end, and an abort never did.
+		const finished = abort === undefined && this.#state.end.peek() !== undefined;
+		for (const listener of this.#onRelease.splice(0)) listener(finished);
 		// A gap past the grace was lost before the abort rather than cut off by it.
 		if (abort && this.#state.end.peek()?.tail === "pending") this.#arrivals.expire(now(), this.#grace());
 		let hidden: Error | undefined;
