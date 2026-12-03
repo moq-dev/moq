@@ -240,6 +240,10 @@ export class Clock {
 	// even when the next frame restores the same reference value.
 	readonly epoch = new Signal(0);
 
+	// Bumped with every new timeline, and when a departing track hands the reference to a later anchor,
+	// whose arrivals may still be a backlog: a group judges its member's place over again from then.
+	readonly timeline = new Signal(0);
+
 	// The furthest playhead a skip has jumped to on this timeline. A frame below it was passed over.
 	floor: number | undefined;
 
@@ -430,6 +434,9 @@ export class Clock {
 		const current = this.out.reference.peek();
 		const reference = earliest.anchor;
 		this.out.reference.set(reference);
+		// A later anchor is the survivor's own, which may still be a backlog, as when a tile's audio
+		// restarts just after its picture returns: its arrivals settle again before it places anything.
+		if (current !== undefined && reference > current) this.restart(wall());
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
@@ -441,11 +448,22 @@ export class Clock {
 		}
 	}
 
+	// Start the wait for this timeline's arrivals to settle over, from `at`, and have a group judge the
+	// member's place again.
+	restart(at: number): void {
+		this.settled.set(false);
+		this.#drop = at;
+		this.#last = at;
+		this.#instants = 1;
+		this.timeline.update((timeline) => timeline + 1);
+	}
+
 	// Clear the reference so the next frame anchors a new timeline. Every parked frame belongs to
 	// the old one.
 	unanchor(): void {
 		for (const part of this.parts.peek()) part.window = undefined;
 		this.epoch.update((epoch) => epoch + 1);
+		this.timeline.update((timeline) => timeline + 1);
 		this.floor = undefined;
 		this.owner = undefined;
 		this.phase.set(this.out.buffered.peek() ? "starting" : "idle");
@@ -1003,7 +1021,8 @@ export class Sync {
 	// matter, so the viewer's own wall clock never enters, and a step in it moves nothing. A catalog
 	// known to carry no clock, or a refusal, puts the member apart; so does media playing with no
 	// clock known, unless it was placed on one whose catalog is only gone for now. A placed member
-	// whose timeline ends (its clock's epoch moves, even when its next frame lands in the same turn),
+	// whose timeline ends (even when its next frame lands in the same turn) or whose reference passes to
+	// a later anchor,
 	// that stops showing video, or whose clock changes starts over. `fresh` is where its own arrivals
 	// put it now.
 	#seat(effect: Effect, member: Member) {
@@ -1012,7 +1031,8 @@ export class Sync {
 		const clock = effect.get(sync.in.clock);
 		const reference = effect.get(sync.#clock.out.reference);
 		const settled = effect.get(sync.#clock.settled);
-		const epoch = effect.get(sync.#clock.epoch);
+		// Its timeline as the group judges it: a new one, or its reference handed to a later anchor.
+		const epoch = effect.get(sync.#clock.timeline);
 		const video = effect.get(sync.in.video);
 		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
 

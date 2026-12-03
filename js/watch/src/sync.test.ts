@@ -1842,6 +1842,42 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("lets a tile whose audio restarts just after its picture returns follow until its video settles", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		const audio = b.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		steady(audio, 4100, 5000, 2100);
+		await flush();
+		// Hidden, B's audio plays on, settled, and follows the playhead A places.
+		b.shows.set(false);
+		b.video.reset();
+		steady(a.video, 4000, 7140, 900);
+		steady(audio, 4100, 7140, 900);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// Shown again on a backlog 1s old; its audio restarts at the live edge just after the first picture,
+		// handing the reference to the backlog's anchor.
+		b.shows.set(true);
+		b.video.received(Duration.millis(3000), at(8100));
+		await flush();
+		audio.reset();
+		for (let i = 1; i < 25; i++) b.video.received(Duration.millis(3000 + 40 * i), at(8100 + 4 * i));
+		await flush();
+		// The backlog moves no one: B follows, unflagged, until its arrivals settle.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		steady(a.video, 4000, 8100, 2300);
+		steady(b.video, 4100, 8240, 2300);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("doesn't settle a tile shown again on a stale reference when its link stalls and resumes a tick apart", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
