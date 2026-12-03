@@ -337,10 +337,10 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
   > which can be awaited for acknowledgement or a peer stop; `reset(self, code)` and
   > `stop(self, code)` consume their stream. Each stream exposes its ID as `id()`.
   >
-  > `web::Request` dereferences to `web_transport_proto::ConnectRequest`: read `url` and
+  > `web::Request::request()` returns a `web::ConnectRequest`: read `url` and
   > `protocols` there instead of `Request::url()` and `protocols()`. `Request::connection()`
   > names the underlying QUIC connection. `Request::respond` takes
-  > `impl Into<web_transport_proto::ConnectResponse>` and requires status OK, replacing
+  > `impl Into<web::ConnectResponse>` and requires status OK, replacing
   > `web::Response`; `reject(status: u16)` takes a 4xx or 5xx status code, replacing
   > `web::Rejected`.
   >

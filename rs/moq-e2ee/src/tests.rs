@@ -9,7 +9,7 @@ use bytes::Bytes;
 use rind::{aead, hmac};
 use serde_json::Value;
 
-use crate::credential::{Config, Credential};
+use crate::credential::{self, Config, Credential};
 use crate::datagram::Datagram;
 use crate::error::Error;
 use crate::generation::{Consumer, Producer, name_key_info, name_mac_info};
@@ -59,7 +59,7 @@ fn credential_from(row: &Value) -> Result<Credential, String> {
 	let kid = row["kid"].as_u64().ok_or("identity")?;
 	let secret =
 		<[u8; SECRET_LEN]>::try_from(unhex(row["secret"].as_str().unwrap_or(""))).map_err(|_| "invalid_secret")?;
-	Credential::new(Config::new(Profile::E2ee01, context, kid, secret)).map_err(|err| code(&err))
+	Credential::new(Config::new(Profile::E2ee01, context, credential::Key { kid, secret })).map_err(|err| code(&err))
 }
 
 /// A vector's instance, refused as moq-net refuses it.
@@ -315,10 +315,12 @@ fn negative_vectors() {
 				let data = String::from_utf8(vec![b'a'; len]).unwrap();
 				let instance = instance_from(&v["generation"]).unwrap();
 				match row["field"].as_str().unwrap() {
-					"context" => Credential::new(Config::new(Profile::E2ee01, data, 7, secret))
-						.map(|_| ())
-						.map_err(|err| code(&err))
-						.unwrap_err(),
+					"context" => {
+						Credential::new(Config::new(Profile::E2ee01, data, credential::Key { kid: 7, secret }))
+							.map(|_| ())
+							.map_err(|err| code(&err))
+							.unwrap_err()
+					}
 					"broadcast" => {
 						let produced = code(&cred.produce(&data, instance.clone()).unwrap_err());
 						assert_eq!(code(&cred.consume(&data, instance).unwrap_err()), produced);
@@ -354,8 +356,10 @@ fn test_credential() -> Credential {
 	Credential::new(Config::new(
 		Profile::E2ee01,
 		Bytes::from_static(b"example.com/meeting-123"),
-		7,
-		test_secret(),
+		credential::Key {
+			kid: 7,
+			secret: test_secret(),
+		},
 	))
 	.unwrap()
 }

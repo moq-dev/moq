@@ -18,10 +18,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [A steady sparse-key broadcast stops growing over moq-lite-06](/quest/m1/lite06-sparse-skips.md) - single-front lite-06 sparse-key record fix
-
 ## Closes
 
 - [#10320](https://github.com/moq-dev/moq/issues/10320)

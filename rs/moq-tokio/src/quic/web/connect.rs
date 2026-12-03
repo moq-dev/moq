@@ -1,6 +1,6 @@
 use std::ops::Deref;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, VarInt};
+use super::{ConnectRequest, ConnectResponse};
 
 /// CONNECT headers can carry credentials under any name, so log only routing metadata.
 struct Request<'a>(&'a ConnectRequest);
@@ -30,7 +30,10 @@ impl Connecting {
 		// If they try to send any other type of HTTP request, we will error out.
 		let (send, mut recv) = conn.accept_bi().await?;
 
-		let request = web_transport_proto::ConnectRequest::read(&mut recv).await?;
+		let request = web_transport_proto::ConnectRequest::read(&mut recv)
+			.await
+			.map_err(super::Error::connect)?;
+		let request = ConnectRequest::from_proto(request);
 		tracing::debug!(request = ?Request(&request), "received CONNECT request");
 
 		// The request was successfully decoded, so we can send a response.
@@ -49,7 +52,11 @@ impl Connecting {
 		}
 
 		tracing::debug!(?response, "sending CONNECT response");
-		response.write(&mut self.send).await?;
+		response
+			.to_proto()
+			.write(&mut self.send)
+			.await
+			.map_err(super::Error::connect)?;
 
 		Ok(Connected {
 			request: self.request,
@@ -101,9 +108,16 @@ impl Connected {
 		let (mut send, mut recv) = conn.open_bi(Default::default()).await?;
 
 		tracing::debug!(request = ?Request(&request), "sending CONNECT request");
-		request.write(&mut send).await?;
+		request
+			.to_proto()
+			.write(&mut send)
+			.await
+			.map_err(super::Error::connect)?;
 
-		let response = web_transport_proto::ConnectResponse::read(&mut recv).await?;
+		let response = web_transport_proto::ConnectResponse::read(&mut recv)
+			.await
+			.map_err(super::Error::connect)?;
+		let response = ConnectResponse::from_proto(response);
 		tracing::debug!(?response, "received CONNECT response");
 
 		// Throw an error if we didn't get a 200 OK.
@@ -127,10 +141,10 @@ impl Connected {
 	}
 
 	// The session ID is the stream ID of the CONNECT request.
-	pub fn session_id(&self) -> VarInt {
+	pub fn session_id(&self) -> web_transport_proto::VarInt {
 		// Convert from the QUIC VarInt to the WebTransport VarInt, since web-transport-proto
 		// doesn't depend on kuic.
 		let stream_id = crate::quic::driver::VarInt::from(self.send.id());
-		VarInt::try_from(stream_id.into_inner()).unwrap()
+		web_transport_proto::VarInt::try_from(stream_id.into_inner()).unwrap()
 	}
 }

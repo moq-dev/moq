@@ -4,10 +4,12 @@ use bytes::{Buf, Bytes};
 use tracing::{debug, trace};
 
 use super::{Error, StreamsState, paths::PathData, send, spaces::PacketSpace};
+#[cfg(any(test, feature = "fuzz"))]
+use crate::frame::FrameStruct;
 use crate::{
 	TransportError,
 	cid_queue::CidQueue,
-	frame::{Datagram, FrameStruct, OutgoingDatagram},
+	frame::{Datagram, OutgoingDatagram},
 	transport,
 	transport_parameters::TransportParameters,
 };
@@ -114,6 +116,7 @@ impl Datagrams<'_> {
 	///
 	/// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
 	/// guaranteed not to cause queued datagrams to be dropped.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub fn send_buffer_space(&self) -> usize {
 		self.config
 			.datagram

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One steady broadcast through the passthrough chain, judged for memory growth after warm-up.
+# One steady broadcast through the passthrough chain, judged for memory growth after warm-up, over
+# lite-07 and then lite-06 unless `--version` picks one.
 #
 #   ffmpeg (live, every frame a keyframe) | moq import ts --passthrough -> moq-relay
 #       -> moq export ts --passthrough > /dev/null
@@ -7,6 +8,41 @@
 # Each frame starts a group, so a minute of the run is an hour of a broadcast cutting a group a
 # second. See README.md.
 set -euo pipefail
+
+# Without `--version`, one run over each version: lite-07, then lite-06, which clients still
+# negotiate by default. The second run's build finds the first's output. A usage error (2) or a
+# signal (128 and up) stops the loop, so neither repeats nor starts the next run.
+if [[ " $* " != *" --version "* ]]; then
+    status=0
+    child=
+    # Each run gets its own process group (`set -m`), so a signal to this shell runs its trap at
+    # once, and the trap sends TERM to the whole group: the run's foreground build or sampler dies,
+    # its shell's teardown trap fires, and this shell waits for that before exiting.
+    set -m
+    # shellcheck disable=SC2329  # invoked indirectly via the traps below
+    stop() {
+        if [[ -n $child ]]; then
+            kill -TERM -- "-$child" 2>/dev/null || true
+            wait "$child" || true
+        fi
+        exit "$1"
+    }
+    trap 'stop 130' INT
+    trap 'stop 143' TERM
+    for version in moq-lite-07-wip moq-lite-06; do
+        echo "── $version ──"
+        "${BASH_SOURCE[0]}" "$@" --version "$version" &
+        child=$!
+        code=0
+        wait "$child" || code=$?
+        child=
+        if ((code != 0)); then
+            ((code == 2 || code >= 128)) && exit "$code"
+            status=1
+        fi
+    done
+    exit $status
+fi
 
 STEADY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORKSPACE=$(cd "$STEADY_DIR/../.." && pwd)
@@ -16,8 +52,8 @@ source "$STEADY_DIR/../lib/harness.sh"
 
 RERUN="$(harness_env STEADY_PROFILE RELAY_BIN MOQ_BIN)just test steady$(harness_argv "$@")"
 
-# lite-07, which carries each group's skips. lite-06 still grows: /quest/m1/lite06-sparse-skips.md.
-VERSION=moq-lite-07-wip
+# Always given by now: the loop above passes it.
+VERSION=
 
 # Release code with line tables, so a failing run's heap dumps name their stacks.
 PROFILE="${STEADY_PROFILE:-profiling}"
