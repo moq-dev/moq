@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+    secrets: inherit
 
   swift:
     name: Release Swift FFI
