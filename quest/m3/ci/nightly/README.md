@@ -628,7 +628,3 @@ Not filed, re-check if it repeats: `Gate`'s `check py` failed once on `uniffi-bi
 
 Signal only, not release checks: `Nightly (Rust bench targets)`, `Nightly (Rust supplemental benchmarks)`,
 `Tests (test drill-sensitivity)`, and `Shipping sizes`.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) holds this quest under its pre-move branch `quest/m0/nightly/README`, since it moved the quest itself; don't claim it again. Delete this item once that PR merges or closes
