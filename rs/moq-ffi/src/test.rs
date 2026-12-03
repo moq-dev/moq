@@ -10881,7 +10881,7 @@ async fn audio_subscribe_configuration_boundary() {
 
 #[tokio::test]
 async fn video_subscribe_configuration_boundary() {
-	use crate::video::{MoqVideoConsumer, MoqVideoDecoderOutput};
+	use crate::video::{MoqVideoConsumer, MoqVideoDecoderBackend, MoqVideoDecoderOutput};
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let _track = broadcast.publish_track("video".into(), None).unwrap();
 	let consumer = broadcast.consume().unwrap();
@@ -10919,6 +10919,20 @@ async fn video_subscribe_configuration_boundary() {
 		.await;
 		if supported {
 			result.unwrap().cancel();
+			// The named choice must reach the decoder even when automatic selection would work.
+			let named = MoqVideoConsumer::subscribe(
+				&consumer,
+				"video".into(),
+				config.clone(),
+				MoqVideoDecoderOutput {
+					backend: Some(MoqVideoDecoderBackend::Named {
+						name: "unknown-decoder".into(),
+					}),
+					..Default::default()
+				},
+			)
+			.await;
+			assert!(matches!(named, Err(MoqError::Video { .. })), "{codec}");
 			let missing =
 				MoqVideoConsumer::subscribe(&consumer, "missing".into(), config, MoqVideoDecoderOutput::default())
 					.await;
