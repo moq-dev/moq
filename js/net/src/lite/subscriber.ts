@@ -12,6 +12,7 @@ import * as DatagramStream from "../datagram_stream.ts";
 import type { JoinAsk } from "../demand.ts";
 import { samePlaced } from "../demand.ts";
 import {
+	closeError,
 	error,
 	NotFound,
 	ProtocolViolation,
@@ -290,8 +291,9 @@ interface SubscribeEntry {
 	// among them was placed at, by index (see `wireHeld`).
 	asked: track.Range[];
 	askedPlaced: ReadonlyMap<number, bigint>;
-	// A recovery's own subscription, whose groups are cancelled once nobody wants them, as a FETCH's.
-	filling?: boolean;
+	// A recovery's own subscription. A time probe holds its group until it can place the reader
+	// that wants it.
+	filling?: "range" | "probe";
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -1715,7 +1717,8 @@ export class Subscriber {
 		const probes = new Map<bigint, TimeProbe>();
 		const answers = new Map<bigint, bigint | Error | undefined>();
 		try {
-			while (released.peek() === undefined && !this.#quicClosed.peek()) {
+			while (released.peek() === undefined) {
+				if (this.#quicClosed.peek()) throw await closeError(this.#quic);
 				const read = entry.feedEnded !== undefined && !isAbandoned(demand);
 				const asks = new Set(read ? requested.asks() : []);
 				const readingProbe = read && [...probes.values()].some(({ recovery }) => recovery.reading());
@@ -2346,7 +2349,7 @@ export class Subscriber {
 				joinBudgets: new Map(),
 				sent: 0,
 				stream: { kind: "setup" },
-				filling: true,
+				filling: "range",
 				fillIds: new Set(),
 				probeIds: new Set(),
 				fillGroups: [],
@@ -2744,7 +2747,8 @@ export class Subscriber {
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
-			filling: true,
+			filling: "time" in asked ? "probe" : "range",
+			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
 			fillGroups: [],
@@ -2938,6 +2942,7 @@ export class Subscriber {
 			} finally {
 				stall?.close();
 				left.abort();
+				entry.feedEnded?.set("ended");
 				this.#subscribes.delete(id);
 				entry.tail.close();
 			}
@@ -3909,7 +3914,7 @@ export class Subscriber {
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling,
+				fill: entry.filling !== undefined,
 			});
 			// Before lite-07 no answer says where the live feed is, so its first group does, once the
 			// copy holds it. Mirrors the Rust `Producer::edge_from_groups`.
@@ -3930,7 +3935,11 @@ export class Subscriber {
 				console.debug(`group stream stalled: group=${group.key} track=${track.name}`);
 				throw new StreamError(StreamCode.DeliveryTimeout, { message: "stalled" });
 			});
-			const end = await race([entry.filling ? untilAbandoned(producer, frames) : frames, quiet, ...feed]);
+			const end = await race([
+				entry.filling === "range" ? untilAbandoned(producer, frames) : frames,
+				quiet,
+				...feed,
+			]);
 			if (end === "ended") throw new StreamError(StreamCode.Cancel);
 
 			// Whole at a GROUP_END's end, else without one: every frame sent arrived.

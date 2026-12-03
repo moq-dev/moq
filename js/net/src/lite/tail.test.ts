@@ -525,11 +525,14 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 		expect(await settlesWithin(ended, clock)).toBe(true);
 		expect(await ended).toBeUndefined();
 	} else {
+		// The group stream can arrive before START. The probe still owns it while the reader
+		// has yet to place its time.
+		const containing = groupStream(subscriber, 2n, ask.id);
+		containing.write("2.0");
+		await settle();
 		await encodeSubscribeResponse(stream.writer, { start: answer(version, 2n, 0n, edge) }, version);
 		await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(5n) }, version);
 		await stream.writer.close();
-		const containing = groupStream(subscriber, 2n, ask.id);
-		containing.write("2.0");
 		containing.finish(4n);
 		await containing.handled;
 		expect(await settlesWithin(pending, clock)).toBe(true);
