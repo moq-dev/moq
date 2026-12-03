@@ -368,7 +368,9 @@ func (d *TrackRequests) SkipGroups(start, end uint64) error {
 // DropGroups declares that groups start up to the exclusive end, below the newest group
 // or not, will not be produced: each drops as not found, so readers move past it. Unlike
 // a skip it says nothing of whether a group ever existed, and a drop is not final:
-// CreateGroup may create one again. A group already written keeps what it is.
+// CreateGroup may create one again, though a reader the drop already moved past never
+// sees it. A group already written keeps what it is. Once the track's end is declared,
+// naming a group at or past it returns an error and records nothing.
 func (d *TrackRequests) DropGroups(start, end uint64) error {
 	return d.inner.DropGroups(start, end)
 }

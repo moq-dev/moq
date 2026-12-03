@@ -139,7 +139,7 @@ impl Publisher {
 					.create_group(Frame::new(at(key), vec![0u8; 64]))?
 					.finish()?;
 			}
-			Step::DropGroups(start, end) => self.writer()?.drop_groups(start..end),
+			Step::DropGroups(start, end) => self.writer()?.drop_groups(start..end)?,
 			Step::Append(key) => {
 				let producer = self.producer.as_ref().ok_or(moq_net::Error::Closed)?;
 				producer.append_group(Frame::new(at(key), vec![0u8; 64]))?.finish()?;
@@ -956,8 +956,9 @@ mod parity {
 		}
 
 		/// Whether the history may have dropped `key` already, by a drop or a fill handler: a group
-		/// created after its drop reaches a reader the drop settled only on the publisher's own
-		/// track (moq-dev/moq#10454).
+		/// created after its drop reaches only the readers the drop has not settled yet, which on
+		/// the publisher's own track may include one a relay's drop already settled, as
+		/// `Requests::drop_groups` documents (moq-dev/moq#10454).
 		fn recreates(&self, key: u64) -> bool {
 			let below = (self.events.iter())
 				.any(|event| matches!(event, Event::Step(Step::Append(held) | Step::Create(held)) if *held > key));
@@ -1044,9 +1045,11 @@ mod parity {
 			if event == Event::Read && self.events.contains(&Event::Read) {
 				return Err(Disabled);
 			}
-			// Known divergences, left out until they are settled: a group created after its drop
-			// (moq-dev/moq#10454), and one created below a finished track's end, which an arrival
-			// reader of the publisher's own track holds back (moq-dev/moq#10455).
+			// Known divergences: a group created after its drop, which reaches only the readers the
+			// drop has not settled, as documented (moq-dev/moq#10454), and one created below a
+			// finished track's end, which an arrival reader of the publisher's own track holds back
+			// (moq-dev/moq#10455). A drop and an end that cross are refused, so `accepted` leaves
+			// those histories out.
 			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
 				&& self.recreates(key)
 			{

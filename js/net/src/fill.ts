@@ -666,9 +666,13 @@ export class Requests {
 	 * Record that the publisher does not have `[start, end)`, at any key: a reader waiting on one
 	 * moves past it as not found, the declared end does not wait for them, and a relay serving this
 	 * track forwards the drop. Unlike a skip it is not permanent: a group created there later is
-	 * served, and a relay asks again. For a producer that knows a group existed but cannot produce
-	 * it, such as a replay whose copy was pruned; one that never will produce it says so with
-	 * {@link skipGroups}. Mirrors the Rust `Requests::drop_groups`.
+	 * served, but only to a reader that has not yet moved past it. A reader the drop already
+	 * settled, here or through a relay, never sees it: the same broadcast, track, and group key
+	 * always name the same content, so a publisher that re-creates a group it dropped breaks that
+	 * for its own broadcast alone. For a producer that knows a group existed but cannot produce it,
+	 * such as a replay whose copy was pruned; one that never will produce it says so with
+	 * {@link skipGroups}. Once the track declared its end, naming any key at or past it throws and
+	 * records nothing. Mirrors the Rust `Requests::drop_groups`.
 	 */
 	dropGroups(start: bigint, end: bigint): void {
 		checkKey(start);

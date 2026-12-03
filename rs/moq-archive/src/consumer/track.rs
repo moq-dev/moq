@@ -173,7 +173,7 @@ impl Live {
 		// The archive can't serve the group, though it may have had it.
 		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			requests.drop_groups(sequence..end);
+			requests.drop_groups(sequence..end)?;
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track

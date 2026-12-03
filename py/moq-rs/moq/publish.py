@@ -369,7 +369,9 @@ class TrackRequests(_Stream[Fill]):
 
         Below the newest group or not: each drops as not found, so readers move past it. Unlike a
         skip it says nothing of whether a group ever existed, and a drop is not final:
-        :meth:`create_group` may create one again. A group already written keeps what it is.
+        :meth:`create_group` may create one again, though a reader the drop already moved past
+        never sees it. A group already written keeps what it is. Once the track's end is
+        declared, naming a group at or past it raises and records nothing.
         """
         self._inner.drop_groups(start, end)
 

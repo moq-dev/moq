@@ -608,12 +608,15 @@ impl MoqTrackRequests {
 	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
 	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
 	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
-	/// again. A group already written keeps what it is.
+	/// again, though a reader the drop already moved past never sees it. A group already
+	/// written keeps what it is. Once the track's end is declared, naming a group at or past
+	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
 			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.

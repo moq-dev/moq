@@ -1643,6 +1643,13 @@ export class Producer {
 				return opened(group, () => group.createFrame(info));
 			},
 			dropGroups: (start, end) => {
+				// Nothing at or past the declared end exists to give up. A copy forgets a wire verdict
+				// there instead (see `#drop`), since refusing it would fail the session every broadcast on
+				// it shares.
+				const declared = this.#state.end.peek()?.at;
+				if (start < end && declared !== undefined && end > finalKey(declared)) {
+					throw new Error(`groups ${start}..${end} reach past the track's end ${declared.group}/${declared.frame}`);
+				}
 				this.#keepSettled(start, end);
 				this.#drop(start, end, dropHole(), true);
 			},
@@ -3419,7 +3426,8 @@ export class Producer {
 	 * at or past it is refused. Unlike {@link close} it is not terminal: call `close()` once
 	 * the remaining groups are written. Readers end once the live edge reaches the end's
 	 * group, independently of closure. Throws if the track is closed, already has an end, or
-	 * `end` would orphan a group or frame already produced.
+	 * `end` would orphan a group or frame already produced or sit at or below a group
+	 * {@link Requests.dropGroups} gave up.
 	 *
 	 * Always a clean end; {@link fail} ends the track in error.
 	 */
@@ -3427,7 +3435,19 @@ export class Producer {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		const declared = this.#state.end.peek()?.at;
 		if (declared !== undefined) throw new Error(`track already ends at ${declared.group}/${declared.frame}`);
+		this.#refuseDropsPast(end);
 		this.#declareEnd(end, undefined, "local");
+	}
+
+	// This track's own publisher gave up a group at or past `end`, so the end contradicts it. A
+	// copy instead forgets a wire verdict there (see `#declareEnd`), since refusing it would fail the
+	// session every broadcast on it shares. Mirrors the Rust `declare` on a local track.
+	#refuseDropsPast(end: Position): void {
+		if (this.#copy) return;
+		const final = finalKey(end);
+		if (this.#state.drops.overlapping(final, UNBOUNDED).some((run) => run.reason !== "skip")) {
+			throw new ProtocolViolation(`track end ${end.group}/${end.frame} is below a group the publisher dropped`);
+		}
 	}
 
 	// The wire's end: repeating it is a no-op, and a mid-group end may refine the group
@@ -3611,8 +3631,8 @@ export class Producer {
 		const cut = frame === 0 ? undefined : this.#cached.get(group)?.group;
 		if (cut) hooks.limitGroup(cut, frame);
 		const declared: End = { at: { group, frame }, error, tail };
-		// Nothing at or past the end exists: a drop or stale verdict recorded there before the end was
-		// known is forgotten, or a reader would ask for what can never arrive.
+		// Nothing at or past the end exists: a copy's drop or stale verdict recorded there before the
+		// end was known is forgotten, or a reader would ask for what can never arrive.
 		if (this.#wire?.dropped) this.#wire.dropped = removeRun(this.#wire.dropped, final, UNBOUNDED);
 		for (const run of [...this.#state.drops.overlapping(final, UNBOUNDED)]) {
 			if (run.reason !== "skip") this.#setDrops(max(run.start, final), run.end);
@@ -3654,7 +3674,8 @@ export class Producer {
 	 * readers' `finished()` rejects.
 	 *
 	 * Not terminal: groups below the end may still be written. Readers end once the live edge
-	 * reaches it. A drop given at or past the end is forgotten: nothing there exists to give up.
+	 * reaches it. Throws, declaring nothing, if {@link Requests.dropGroups} gave up a group at or
+	 * past that end.
 	 */
 	finish(): Finished {
 		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
@@ -3672,8 +3693,11 @@ export class Producer {
 	 * given stands, so a cleanup path can fail whatever the track's state.
 	 */
 	fail(error: Error): Finished {
-		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
-			this.#declareEnd({ group: this.#received, frame: 0 }, error, "local");
+		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined) {
+			const end = { group: this.#received, frame: 0 };
+			this.#refuseDropsPast(end);
+			this.#declareEnd(end, error, "local");
+		}
 		return this;
 	}
 

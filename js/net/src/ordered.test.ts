@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Skipped, StreamCode, StreamError } from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
 import { manual, settlesWithin, textFrame } from "./mock.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -187,17 +187,44 @@ test("the last gap goes out before the end, and the read then ends", async () =>
 	expect(await end).toBeUndefined();
 });
 
-test("a drop past the end names nothing, as a relay past its SUBSCRIBE_END agrees", async () => {
+test("a copy's drop past the end names nothing, as a relay past its SUBSCRIBE_END agrees", async () => {
 	using clock = manual();
-	const local = new TrackProducer("test");
-	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
-	put(local, 0n);
-	drop(local, 1n, 2n);
-	local.finish();
+	const copy = receivedTrack();
+	const read = copy.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(copy, 0n, false);
+	drop(copy, 1n, 2n);
+	copy.finish();
 	expect(items(read)).toEqual(["group 0"]);
 	const end = read.nextItem();
 	expect(await settlesWithin(end, clock)).toBe(true);
 	expect(await end).toBeUndefined();
+});
+
+test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
+	const local = new TrackProducer("test");
+	const requests = local.requests();
+	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(local, 0n);
+	requests.dropGroups(2n, 3n);
+	for (const end of [1n, 2n]) {
+		expect(() => local.finishAt({ group: end, frame: 0 })).toThrow(ProtocolViolation);
+	}
+	expect(() => local.finish()).toThrow(ProtocolViolation);
+	expect(() => local.fail(new Error("failed"))).toThrow(ProtocolViolation);
+
+	// An end past the drop is the publisher's: the drop is a gap before it.
+	local.finishAt({ group: 4n, frame: 0 });
+	for (const [start, end] of [
+		[4n, 5n],
+		[6n, 7n],
+		[0n, 5n],
+	] as const) {
+		expect(() => requests.dropGroups(start, end)).toThrow();
+	}
+	requests.dropGroups(4n, 4n);
+	requests.dropGroups(1n, 2n);
+	put(local, 3n);
+	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {
