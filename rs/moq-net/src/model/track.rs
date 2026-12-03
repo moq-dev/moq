@@ -5138,21 +5138,35 @@ impl TrackState {
 		self.cut_from().filter(|&key| key < fin)
 	}
 
-	/// The lowest key in [`Self::cut`] still unresolved: no copy of it finished whole since, and
-	/// it was not given up for good. Each step passes a cached slot or a hole's run.
+	/// The lowest key in [`Self::cut`] still unresolved: no copy of it since restored every frame
+	/// the track promised ([`Self::restores`]), and it was not given up for good. Each step
+	/// passes a cached slot or a hole's run.
 	fn cut_from(&self) -> Option<u64> {
 		let cut = self.cut.as_ref()?;
 		let mut key = *cut.start();
 		while key <= *cut.end() {
 			if let Some(end) = self.hole_end(key, true) {
 				key = end;
-			} else if self.lookup.get(&key).is_some_and(Slot::finished_whole) {
+			} else if self.restores(key) {
 				key = key.checked_add(1)?;
 			} else {
 				return Some(key);
 			}
 		}
 		None
+	}
+
+	/// Whether a cached copy of group `key` finished holding every frame the track promised of
+	/// it: from frame 0, through the group's end or the declared end inside it.
+	fn restores(&self, key: u64) -> bool {
+		let frames = group::Bounds {
+			start: 0,
+			end: self
+				.declared()
+				.filter(|at| at.group == key && at.frame != 0)
+				.map(|at| at.frame),
+		};
+		(self.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.is_settled() && copy.covers(frames)))
 	}
 
 	/// Move [`Self::cut`]'s low end past the keys resolved now, before the cache or the drops
@@ -27964,6 +27978,82 @@ mod test {
 		producer.state.write().ok().expect("open").uncache(0).expect("cached");
 		producer.state.write().ok().expect("open").uncache(1).expect("cached");
 		producer.finish_at(Position::group(2)).unwrap();
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
+	}
+
+	/// A refill that starts past frame 0 restores less than the track promised, so the cut it
+	/// answers still holds the end, and a later track abort cuts the track off.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_refill_short_of_frame_zero_leaves_the_cut() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		producer
+			.create_empty(group::Info { start: 1 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		head.abort();
+		producer.finish_at(Position::group(2)).unwrap();
+
+		let _fetch = consumer.fetch_group(
+			0,
+			group::Fetch {
+				frame_start: 1,
+				..Default::default()
+			},
+		);
+		let mut fetched = dynamic
+			.requested_fill_group()
+			.await
+			.unwrap()
+			.accept(Info::timed())
+			.unwrap()
+			.expect("a fresh group");
+		fetched
+			.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"tail")))
+			.unwrap();
+		fetched.finish().unwrap();
+		assert!(producer.poll_closed(&noop).is_pending());
+
+		producer.clone().abort(Error::Timeout).unwrap();
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
+	}
+
+	/// A refill of the group the end cuts inside restores it once it reaches that end.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_refill_reaching_a_mid_group_end_resolves_the_cut() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let mut head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"a")))
+			.unwrap();
+		producer.finish_at(Position { group: 0, frame: 2 }).unwrap();
+		head.abort();
+		assert!(producer.poll_closed(&noop).is_pending());
+
+		let _fetch = consumer.fetch_group(0, None);
+		let mut fetched = dynamic
+			.requested_fill_group()
+			.await
+			.unwrap()
+			.accept(Info::timed())
+			.unwrap()
+			.expect("a fresh group");
+		for payload in [&b"a"[..], &b"b"[..]] {
+			fetched
+				.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(payload)))
+				.unwrap();
+		}
+		fetched.finish().unwrap();
 		let closed = producer.poll_closed(&noop);
 		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
 	}
