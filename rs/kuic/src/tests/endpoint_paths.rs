@@ -209,7 +209,9 @@ fn cids_share_one_space_across_paths() {
 	// Past three quarters held, by other paths' IDs, no connection starts
 	let ch = conns[0].0;
 	while endpoint.known_cids() <= 192 {
-		for id in issue(&mut endpoint, ch, PathId(1), 1) {
+		let ids = issue(&mut endpoint, ch, PathId(1), 1);
+		assert!(!ids.is_empty(), "issuance stopped at {} IDs", endpoint.known_cids());
+		for id in ids {
 			assert!(held.insert(id.id, (ch, PathId(1))).is_none(), "{} issued twice", id.id);
 		}
 	}
@@ -519,7 +521,9 @@ fn accepts_and_other_paths_never_share_an_id() {
 	let mut other = BTreeSet::new();
 	let mut fill = |pair: &mut Pair, until: usize| {
 		while pair.server.known_cids() < until {
-			for id in issue(&mut pair.server.endpoint, server_ch, PathId(1), 1) {
+			let ids = issue(&mut pair.server.endpoint, server_ch, PathId(1), 1);
+			assert!(!ids.is_empty(), "issuance stopped at {} IDs", pair.server.known_cids());
+			for id in ids {
 				assert!(other.insert(id.id), "{} issued twice", id.id);
 			}
 		}
@@ -542,6 +546,119 @@ fn accepts_and_other_paths_never_share_an_id() {
 	// The handshake completes, path 0 drawing on what is left
 	pair.drive();
 	pair.finish_connect(client_ch, accepted);
+	pair.server.assert_routes();
+}
+
+/// Eight-byte IDs counting through the first byte's `2^bits` values, so every one is drawn in
+/// turn and a peer can pick one as its Initial ID
+struct Counting {
+	next: u8,
+	bits: u32,
+}
+
+impl ConnectionIdGenerator for Counting {
+	fn generate_cid(&mut self) -> ConnectionId {
+		let cid = ConnectionId::new(&[self.next, 0, 0, 0, 0, 0, 0, 0]);
+		self.next = self.next.wrapping_add(1) & ((1u16 << self.bits) - 1) as u8;
+		cid
+	}
+	fn cid_len(&self) -> usize {
+		8
+	}
+	fn cid_lifetime(&self) -> Option<Duration> {
+		None
+	}
+	fn entropy_bits(&self) -> u32 {
+		self.bits
+	}
+}
+
+/// A pair whose server draws IDs from [`Counting`] over `bits` bits
+fn counting_pair(bits: u32) -> Pair {
+	let server = Endpoint::new(
+		crate::endpoint::Config {
+			server: Some(server_config()),
+			cid_generator: Some(Arc::new(move || Box::new(Counting { next: 0, bits }))),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(crate::endpoint::Config::default(), true).unwrap();
+	Pair::new_from_endpoint(client, server)
+}
+
+/// Starts a connection whose Initial ID is `initial`, which the server leaves waiting
+fn wait_with_initial_id(pair: &mut Pair, initial: ConnectionId) -> ConnectionHandle {
+	let mut config = client_config();
+	config.initial_dst_cid_provider = Arc::new(move || initial);
+	pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+	let ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	ch
+}
+
+/// A peer's Initial ID that the server's own generator could also produce is never issued, on
+/// any path, while it routes an attempt, so the attempt's next Initial still reaches it
+#[test]
+fn an_attempts_initial_id_is_never_issued() {
+	let _guard = subscribe();
+	for path in [PathId::ZERO, PathId(1)] {
+		let mut pair = counting_pair(8);
+		let (_, server_ch) = pair.connect();
+		// One the counter reaches while the connection draws IDs
+		let initial = ConnectionId::new(&[50, 0, 0, 0, 0, 0, 0, 0]);
+		let client_ch = wait_with_initial_id(&mut pair, initial);
+		let incoming = pair.server.pop_waiting_incoming();
+
+		while pair.server.known_cids() < 120 {
+			let ids = issue(&mut pair.server.endpoint, server_ch, path, 1);
+			assert!(!ids.is_empty(), "issuance stopped at {} IDs", pair.server.known_cids());
+			assert!(ids.iter().all(|id| id.id != initial), "{path:?} issued the Initial ID");
+		}
+		pair.server.assert_routes();
+
+		// Its next Initial is buffered for it, not handed to a connection
+		let buffered = pair.server.incoming_buffered_datagrams();
+		let received = Received {
+			remote: pair.client.addr,
+			local_ip: None,
+			ecn: None,
+			data: long_header(0, &initial, 1200).as_slice().into(),
+			arrival: None,
+		};
+		let now = pair.time;
+		assert!(pair.server.endpoint.handle(now, received, &mut Vec::new()).is_none());
+		assert_eq!(pair.server.incoming_buffered_datagrams(), buffered + 1);
+
+		let accepted = pair.server.try_accept(incoming, now).unwrap();
+		pair.server.assert_accept();
+		pair.drive();
+		pair.finish_connect(client_ch, accepted);
+		pair.server.assert_routes();
+	}
+}
+
+/// Peers whose Initial IDs fill a small generator's whole space exhaust it, rather than leave a
+/// search for a free ID that never ends
+#[test]
+fn peers_initial_ids_cannot_stall_issuance() {
+	let _guard = subscribe();
+	let mut pair = counting_pair(2);
+	for b in 0..4 {
+		wait_with_initial_id(&mut pair, ConnectionId::new(&[b, 0, 0, 0, 0, 0, 0, 0]));
+	}
+	let mut waiting = mem::take(&mut pair.server.waiting_incoming);
+	assert_eq!(waiting.len(), 4);
+	let now = pair.time;
+	assert_matches!(
+		pair.server.try_accept(waiting.pop().unwrap(), now),
+		Err(ConnectionError::CidsExhausted)
+	);
+	for incoming in waiting {
+		pair.server.endpoint.ignore(incoming);
+	}
 	pair.server.assert_routes();
 }
 
@@ -919,19 +1036,14 @@ impl Model {
 			for n in 0..3 {
 				let found = reset_to(endpoint, remote, &unheld, token(n));
 				let holders = tokens.get(&(remote, token(n)));
-				// Only a path that still holds a token matches it
-				if let Some(found) = found {
-					assert!(
-						holders.is_some_and(|holders| holders.contains(&found)),
-						"stale match {found:?}"
-					);
-				}
-				// and the one that registered it last does, while it holds it
-				if let Some(last) = self.last.get(&(remote, token(n)))
-					&& holders.is_some_and(|holders| holders.contains(last))
-				{
-					assert_eq!(found, Some(*last));
-				}
+				// The path that registered it last, while it holds it, and no other: once it lets
+				// go, an earlier holder does not get it back
+				let expected = self
+					.last
+					.get(&(remote, token(n)))
+					.filter(|last| holders.is_some_and(|holders| holders.contains(last)))
+					.copied();
+				assert_eq!(found, expected, "{remote} token {n}");
 			}
 		}
 	}
