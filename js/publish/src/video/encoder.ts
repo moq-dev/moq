@@ -444,14 +444,12 @@ export class Encoder {
 			if (config?.bitrate !== undefined) budget = config.bitrate;
 		});
 
-		// What the encoder is configured with. Quantizer mode reads the budget per frame instead, so a
-		// new grant doesn't reconfigure it.
+		// Changes other than bitrate can require reconfiguration before the next captured frame.
 		const settings = effect.computed((effect) => {
 			const live = effect.get(this.#live);
 			if (!live) return;
-			const { config, detected } = live;
-			if (!detected.scale) return { config, scale: undefined };
-			return { config: { ...config, bitrate: undefined }, scale: detected.scale };
+			const { bitrate: _, ...config } = live.config;
+			return { config, scale: live.detected.scale };
 		});
 
 		effect.spawn(async () => {
@@ -499,23 +497,26 @@ export class Encoder {
 			let configured: VideoEncoderConfig | undefined;
 			// Set when the size changed, so the next frame opens a group whose keyframe carries it.
 			let resized = false;
-			// Set while a zero grant holds a constant bitrate encoder's frames back.
-			let held = false;
+			const configure = (config: VideoEncoderConfig) => {
+				encoder.configure(config);
+				if (configured && (configured.width !== config.width || configured.height !== config.height)) {
+					resized = true;
+				}
+				configured = config;
+			};
 			effect.run((effect) => {
 				const current = effect.get(settings);
 				if (!current) return;
 				const { config, scale } = current;
 
-				// A constant bitrate can't be configured at zero, which the allocator grants once higher
-				// priorities take the estimate, so hold every frame back until the grant rises again.
-				held = !scale && config.bitrate === 0;
-				if (held) return;
-				if (configured && (configured.width !== config.width || configured.height !== config.height)) {
-					resized = true;
+				const bitrate = this.#live.peek()?.config.bitrate;
+				if (!scale && (bitrate === undefined || bitrate === 0)) {
+					// Wait for a positive grant when we can't apply new settings yet.
+					effect.get(this.#live);
+					return;
 				}
 				try {
-					encoder.configure(config);
-					configured = config;
+					configure(scale ? config : { ...config, bitrate });
 				} catch (error) {
 					this.#abort(error, track);
 					return;
@@ -528,10 +529,10 @@ export class Encoder {
 			});
 
 			// Encode `frame`, at the controlled QP in quantizer mode.
-			const encode = (frame: VideoFrame, keyFrame: boolean) => {
+			const encode = (frame: VideoFrame, keyFrame: boolean, bitrate = budget) => {
 				const options: EncodeOptions = { keyFrame };
 				if (quantizer) {
-					const qp = quantizer.control.next(frame.timestamp, keyFrame, budget);
+					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
 				encoder.encode(frame, options);
@@ -557,6 +558,8 @@ export class Encoder {
 						// Ours now: every path below has to close it.
 						try {
 							if (effect.abort.aborted) break;
+							const bitrate = this.#live.peek()?.config.bitrate ?? budget;
+							const held = !quantizer && bitrate === 0;
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
 							// growing a stale encode queue whose lateness becomes permanent catalog delay.
@@ -566,7 +569,7 @@ export class Encoder {
 							if (
 								held ||
 								encoder.encodeQueueSize > 0 ||
-								quantizer?.control.admit(frame.timestamp, budget) === false
+								quantizer?.control.admit(frame.timestamp, bitrate) === false
 							) {
 								this.#out.stats.update((stats) => ({ ...stats, skipped: stats.skipped + 1 }));
 								continue;
@@ -609,6 +612,11 @@ export class Encoder {
 								this.#cut ||
 								(wanted !== undefined && wanted > covered());
 							if (keyFrame) {
+								// Firefox emits a keyframe when the bitrate changes. Retune here to avoid
+								// creating one for every bandwidth grant.
+								if (!quantizer && configured && configured.bitrate !== bitrate) {
+									configure({ ...configured, bitrate });
+								}
 								lastKeyframe = frame.timestamp;
 								resized = false;
 								// Any keyframe serves an outstanding request and every join before it.
@@ -616,7 +624,7 @@ export class Encoder {
 								answer();
 							}
 
-							encode(frame, keyFrame);
+							encode(frame, keyFrame, bitrate);
 						} catch (error) {
 							this.#abort(error, track);
 							return;
