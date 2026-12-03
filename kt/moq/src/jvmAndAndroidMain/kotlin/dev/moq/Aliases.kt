@@ -167,7 +167,10 @@ typealias GroupConsumer = uniffi.moq.MoqGroupConsumer
  */
 typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 
-/** One group of a metadata subscription. Call `index()` for the next frame's index. */
+/**
+ * One group of a metadata subscription, yielding frame headers without payloads. Call `index()` for
+ * the next frame's index.
+ */
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.

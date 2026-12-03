@@ -7584,6 +7584,25 @@ test("a join added behind a caught-up read hands out what it reaches", () => {
 	}
 });
 
+test("a compressed frame advances the live join edge on open", () => {
+	const clock = manualTime(0);
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, compression: "deflate" });
+	try {
+		putGroup(producer, 0n, 0);
+		const live = hooks.createEmpty(producer, 100n);
+		live.writeFrame(textFrame("head", Timestamp.fromMillis(100)));
+		const frame = live.createFrame({ size: 0, timestamp: Timestamp.fromMillis(1100) });
+		const delay = Duration.millis(500);
+		const subscriber = producer.subscribe({ ranges: [{ start: { live: { min: delay, max: delay } } }] });
+		expect(subscriber.tryRecvGroup()?.start).toBe(100n);
+		frame.finish().finish();
+		subscriber.close();
+	} finally {
+		producer.close();
+		clock.installed.close();
+	}
+});
+
 // A range added behind a reader caught up at the live edge of a relay's copy holding only its
 // newest groups hands out the older group its upstream sends after the update, though the reader's
 // own budget folded that gap before any range held it. Mirrors the Rust

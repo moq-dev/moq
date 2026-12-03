@@ -8686,11 +8686,7 @@ impl GroupServe {
 											writer,
 											self.ctx.version,
 											batched.frame.timestamp,
-											Body::new(
-												self.ctx.meta,
-												batched.frame.payload.len() as u64,
-												batched.inflated,
-											),
+											Body::new(false, batched.frame.payload.len() as u64, batched.inflated),
 											self.ctx.stamp,
 											&mut self.clock,
 										)
@@ -8699,13 +8695,20 @@ impl GroupServe {
 									break 'serve Err(err);
 								}
 								let payload = std::mem::take(&mut batched.frame.payload);
-								if !payload.is_empty() && !self.ctx.meta {
+								if !payload.is_empty() {
 									*chunk = Some(payload);
 								}
 								*batch_pos += 1;
 								self.group.keep_alive();
 							} else {
-								match self.group.poll_read_objects(waiter, batch) {
+								// A header may be ready while the payload cursor is blocked on a
+								// DEFLATE slice. Only let a payload read judge that stall.
+								let batched = if self.ctx.meta {
+									Poll::Pending
+								} else {
+									self.group.poll_read_objects(waiter, batch)
+								};
+								match batched {
 									Poll::Ready(Ok(count)) if count > 0 => {
 										*batch_pos = 0;
 										continue;
@@ -10047,6 +10050,45 @@ mod serve_group_test {
 			);
 			assert_eq!(billed(), before, "{compression:?}");
 		}
+	}
+
+	/// The delay budget can give up on a stalled payload while its header is ready to serve.
+	#[kio::test]
+	async fn lite07_meta_serves_an_open_deflate_header_before_judging_the_stall() {
+		let log = Log::default();
+		let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
+		subscription.meta = true;
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed().with_compression(crate::track::Compression::Deflate),
+		);
+		let mut subscriber = track.subscribe(None);
+		let mut old = track.append_next().unwrap();
+		old.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"head".as_slice()))
+			.unwrap();
+		let group = subscriber.recv_group().await.unwrap().unwrap().compressed();
+		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+		let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
+		assert!(futures::poll!(serve.as_mut()).is_pending());
+		assert_eq!(read_meta_group(&first_stream(&log).0).1, vec![4]);
+
+		let open = old
+			.create_frame(crate::frame::Info {
+				timestamp: Timestamp::from_millis(1).unwrap(),
+				size: 1,
+			})
+			.unwrap();
+
+		kio::clock::sim::advance(Duration::from_secs(1)).await;
+		let mut edge = track.append_next().unwrap();
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
+			.unwrap();
+		edge.finish().unwrap();
+
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
+		assert_eq!(read_meta_group(&first_stream(&log).0).1, vec![4, 1]);
+		drop(open);
 	}
 
 	/// A group left open after its last frame bills that frame once the transport acknowledges

@@ -1,7 +1,5 @@
 import type { Instant } from "@moq/clock";
-import { Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "../error.ts";
-import type { Info } from "../frame.ts";
 import type { Frame } from "../group.ts";
 import { Queue } from "../queue.ts";
 import type { Timestamp } from "../time.ts";
@@ -64,8 +62,6 @@ export class Compression {
 	#base = 0;
 	#failed?: Error;
 	#finished = false;
-	/** A local streamed frame's header while its payload is still being written. */
-	readonly header = new Signal<{ index: number; info: Info } | undefined>(undefined);
 	/** Retained compressed payload bytes, separate from its optional plain copy. */
 	stored = 0;
 	/** Retained slice and shared plain bytes. */

@@ -1473,6 +1473,7 @@ impl GroupState {
 	///
 	/// A compressed group hands a plain reader each frame whole once it completes, as the
 	/// slices to inflate, and a `raw` one the stored slice, streaming one still arriving.
+	/// A header reader can also take the declared header of a local scratch frame on open.
 	/// A frame handed out counts as taken, pacing the writer (see [`Pace`]).
 	fn poll_frame_source(&self, index: usize, raw: bool, header_only: bool) -> Poll<Result<Option<Source>>> {
 		self.check_read(index, raw)?;
@@ -8578,6 +8579,25 @@ mod test {
 		}
 	}
 
+	#[test]
+	fn a_deflate_header_opens_before_its_payload_slice() {
+		let group = compressed_group(&cache::Pool::unbounded());
+		let mut headers = group.consume();
+		let mut raw = group.consume().compressed();
+		let mut plain = group.consume();
+		let mut open = group.create_frame(untimed(3)).unwrap();
+		let waiter = kio::Waiter::noop();
+
+		assert!(matches!(headers.poll_next_header(&waiter), Poll::Ready(Ok(Some(header))) if header.info.size == 3));
+		assert!(raw.poll_next_frame(&waiter).is_pending());
+		assert!(plain.poll_next_frame(&waiter).is_pending());
+		open.write(Bytes::from_static(b"abc")).unwrap();
+		open.finish().unwrap().finish().unwrap();
+		assert!(matches!(raw.poll_next_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+		assert_eq!(read_plain(&mut plain).unwrap(), Some(Bytes::from_static(b"abc")));
+		assert!(matches!(headers.poll_next_header(&waiter), Poll::Ready(Ok(None))));
+	}
+
 	/// A compressed group sheds its stored slices like a plain one. Its plain copy inflates
 	/// them first once a plain reader started, so that reader carries on past the shed
 	/// front, and sheds its own front past the tail; a plain or raw reader that starts after
@@ -8878,7 +8898,7 @@ mod test {
 		group
 			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
-		// A chunked frame is invisible until its last chunk, then compressed whole.
+		// A chunked frame's payload is compressed whole after its last chunk.
 		let mut frame = group.create_frame(untimed(verbose(1).len())).unwrap();
 		for chunk in verbose(1).chunks(100) {
 			frame.write(Bytes::copy_from_slice(chunk)).unwrap();
