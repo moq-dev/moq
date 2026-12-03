@@ -128,6 +128,8 @@ kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
+# H.265 bitstream syntax, published from moq-dev/kodecs.
+kodecs-h265 = "0.1.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.1.0"

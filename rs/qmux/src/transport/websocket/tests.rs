@@ -95,7 +95,7 @@ fn try_recv(transport: &mut WsTransport<Mock>) -> Poll<Result<Bytes, Error>> {
 
 const PING: Ping = Ping {
 	interval: Duration::from_millis(10),
-	timeout: Duration::from_millis(50),
+	timeout: Some(Duration::from_millis(50)),
 };
 
 /// A silent peer is gone once the ping timeout passes.
@@ -147,6 +147,19 @@ async fn pings_each_interval() {
 	kio::clock::sleep(Duration::from_millis(10)).await;
 	assert!(step(&mut transport).is_ready());
 	assert_eq!(pings(&transport), 2);
+}
+
+/// Without an idle timeout it still pings, and a silent peer never closes it.
+#[tokio::test(start_paused = true)]
+async fn pings_without_a_deadline() {
+	let ping = Ping { timeout: None, ..PING };
+	let (_peer, mut transport) = transport(Some(ping), 16382);
+	kio::clock::sleep(Duration::from_millis(105)).await;
+	assert!(
+		step(&mut transport).is_ready(),
+		"closed a silent peer with no idle timeout"
+	);
+	assert_eq!(pings(&transport), 1);
 }
 
 /// A Ping that comes due while the socket is full goes out with the flush that finds room.
@@ -252,7 +265,7 @@ async fn a_record_pins_none_of_the_sockets_buffer() {
 }
 
 /// Only draft-00, which has no QX_PING and negotiates no idle timeout, runs WebSocket Pings, on
-/// the session's PING interval against its idle timeout
+/// the session's PING interval against its idle timeout, if any
 #[test]
 fn only_draft00_pings() {
 	let secs = Duration::from_secs;
@@ -265,10 +278,14 @@ fn only_draft00_pings() {
 		assert!(Ping::for_session(&config(version)).is_none(), "{version:?}");
 	}
 	let ping = Ping::for_session(&config(crate::Version::QMux00)).expect("draft-00 pings");
-	assert_eq!((ping.interval, ping.timeout), (secs(9), secs(30)));
-	let quiet = Config {
+	assert_eq!((ping.interval, ping.timeout), (secs(9), Some(secs(30))));
+	let mut quiet = Config {
 		idle_timeout: None,
 		..config(crate::Version::QMux00)
 	};
 	assert!(Ping::for_session(&quiet).is_none());
+	// An explicit interval still pings, with no deadline to close on.
+	quiet.limits.ping_interval = Some(secs(5));
+	let ping = Ping::for_session(&quiet).expect("an explicit interval pings");
+	assert_eq!((ping.interval, ping.timeout), (secs(5), None));
 }
