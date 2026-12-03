@@ -56,7 +56,7 @@ which covers only NVIDIA.
     (`VK_EXT_physical_device_drm`), so each run stays on one GPU.
   - The H.265 decode tests gain an open-GOP stream with RASL pictures, and
     a Main 10 stream holding 8-bit samples that decodes. They also gain a
-    10-bit stream, which is refused, since moq-vaapi has no P010 output
+    10-bit stream, which is refused, since kodecs-vaapi has no P010 output
     ([moq-dev/vaapi#11](https://github.com/moq-dev/vaapi/pull/11)).
   - Not chosen: dropping either gap.
 

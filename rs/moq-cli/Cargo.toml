@@ -75,7 +75,7 @@ nvidia = ["moq-video?/nvidia", "moq-transcode?/nvidia"]
 # moq-video.
 openh264 = ["moq-video?/openh264", "moq-transcode?/openh264"]
 # Intel/AMD VAAPI hardware codecs (Linux), on by default like the moq-video
-# feature it turns on: libva is dlopen'd at runtime and moq-vaapi checks its
+# feature it turns on: libva is dlopen'd at runtime and kodecs-vaapi checks its
 # bindings in, so nothing is needed on the build host. Only bites when
 # `capture`, `transcode`, or `play` pulls in moq-video.
 vaapi = ["moq-video?/vaapi", "moq-transcode?/vaapi"]

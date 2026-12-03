@@ -34,9 +34,9 @@ prerequisite inside this quest.
 
 - Learn the minimum rather than hard-coding 384. libva exposes
   `VASurfaceAttribMinWidth` and `VASurfaceAttribMinHeight`
-  (`rs/moq-vaapi/src/bindings/libva.rs`): query both on the selected encode
-  `VaConfig`, as `alignment()` in `rs/moq-vaapi/src/encode/h265.rs` queries
-  the alignment, and treat an omitted attribute as unknown. No failed-open
+  (kodecs-vaapi's `src/bindings/libva.rs` in moq-dev/kodecs): query both on the selected encode
+  `VaConfig`, as `alignment()` in kodecs-vaapi's `src/encode/h265.rs` queries
+  the alignment (that half lands in kodecs first, then this repository bumps to the published version), and treat an omitted attribute as unknown. No failed-open
   parsing or per-driver table (found re-reviewing
   [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)). Check what
   NVENC and VideoToolbox report for the same case.

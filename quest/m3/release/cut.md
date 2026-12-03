@@ -326,7 +326,8 @@ full-codebase audit): ✅ the cut waits on the release-pipeline and packaging
 bugs found in m0: simultaneous apt/rpm/brew tag cancellation and npm publish
 propagation retries, while
 [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) adds
-`moq-vaapi` after the cut first-publishes it by token (rejected: putting all
+`moq-vaapi` after the cut first-publishes it by token (since moved to
+moq-dev/kodecs as `kodecs-vaapi`, which owns its publisher) (rejected: putting all
 pipeline fixes in m1 without gating the cut; fixing only 3 publish-breaking
 bugs and dropping the rest).
 

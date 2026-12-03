@@ -1,6 +1,6 @@
-//! Intel/AMD VAAPI hardware backend via the `moq-vaapi` crate on Linux.
+//! Intel/AMD VAAPI hardware backend via the `kodecs-vaapi` crate on Linux.
 //!
-//! `moq-vaapi` is a focused VA-API H.264 and H.265 encoder vendored and trimmed
+//! `kodecs-vaapi` is a focused VA-API H.264 and H.265 encoder forked and trimmed
 //! from cros-libva + discord/cros-codecs. It emits an Annex-B elementary stream
 //! with the parameter sets in band, matching avc3 and hev1, and labels the color
 //! space in the VUI. H.265 is the Main profile.
@@ -44,7 +44,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use bytes::Bytes;
-use moq_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
+use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
 
 use super::super::encoder::{Applied, Codec, Config, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
@@ -78,7 +78,7 @@ impl Vaapi {
 	fn new(config: &Config) -> Result<Self, Error> {
 		let bitrate = config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32;
 		let interval = config.keyframe_interval();
-		// moq-vaapi derives the VUI's primaries and transfer from the matrix, the
+		// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
 		// way SD and HD video pair them, so any other pairing is refused.
 		let color = config.resolved_color();
 		let paired = match color.matrix {
@@ -89,8 +89,8 @@ impl Vaapi {
 			return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
 		}
 		let codec = match config.codec {
-			Codec::H264 => moq_vaapi::Codec::H264,
-			Codec::H265 => moq_vaapi::Codec::H265,
+			Codec::H264 => kodecs_vaapi::Codec::H264,
+			Codec::H265 => kodecs_vaapi::Codec::H265,
 		};
 		let vaapi = VaapiConfig {
 			device: vaapi::device(codec, config.device.render()),
@@ -184,7 +184,7 @@ impl Backend for Vaapi {
 
 		// Submitted and read back within the call, so this is that frame's output.
 		if !annexb.is_empty() {
-			// moq-vaapi places the IDRs but reports only the bytes.
+			// kodecs-vaapi places the IDRs but reports only the bytes.
 			let keyframe = keyframe_annexb(self.codec, &annexb);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(annexb), keyframe));
@@ -219,7 +219,7 @@ impl Backend for Vaapi {
 	}
 
 	fn applied(&self) -> Applied {
-		// moq-vaapi codes IDR and P pictures one frame at a time and exposes no
+		// kodecs-vaapi codes IDR and P pictures one frame at a time and exposes no
 		// effort control, so every preset gets the same controls.
 		let rate = match self.encoder.rate_control() {
 			RateControl::Variable => "VBR",
