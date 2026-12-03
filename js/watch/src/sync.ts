@@ -138,8 +138,9 @@ export type SyncOutput = {
 	// would sit further than `maxDelay` ahead of the playhead. See `reset()`.
 	buffered: Getter<boolean>;
 
-	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Feeds the
-	// transport subscription and the container consumer, which bound the same span. Always finite.
+	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Bounds the
+	// container consumer, and the transport subscription through `budget`, which equals it alone and
+	// sits above it in step with a group. Always finite.
 	maxDelay: Getter<Duration>;
 
 	/**
