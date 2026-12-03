@@ -1,5 +1,5 @@
 import { sleepUntil as clockSleepUntil, Duration, type Instant, now } from "@moq/clock";
-import type { Timeline } from "./timeline";
+import type { Timeline } from "./timeline.ts";
 
 // Not exported from `source/index.ts`: this is an implementation detail of the file source.
 

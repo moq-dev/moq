@@ -4,13 +4,13 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
-import { Estimator, type Order } from "../order";
-import { Slot } from "../publication";
-import { hardwareReliable } from "../support/video";
-import type { Capture } from "./capture";
-import { codecKey, type EncodeOptions, probeScale, Quantizer, type Scale } from "./quantizer";
-import { normalizeSource, type Source } from "./types";
+import type { Broadcast } from "../broadcast.ts";
+import { Estimator, type Order } from "../order.ts";
+import { Slot } from "../publication.ts";
+import { hardwareReliable } from "../support/video.ts";
+import type { Capture } from "./capture.ts";
+import { codecKey, type EncodeOptions, probeScale, Quantizer, type Scale } from "./quantizer.ts";
+import { normalizeSource, type Source } from "./types.ts";
 
 // The keyframe interval when the config sets none.
 const DEFAULT_JOIN = Duration.secs(2);

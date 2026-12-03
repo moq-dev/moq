@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
-import { Peak, ringCapacity, ringHold, ringSamples, target } from "./latency";
+import { Peak, ringCapacity, ringHold, ringSamples, target } from "./latency.ts";
 
 const ms = (value: number) => Duration.millis(value);
 

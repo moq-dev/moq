@@ -26,7 +26,7 @@ Decided 2026-12-01 (maintainer, [comment](https://github.com/moq-dev/moq/pull/10
 
 Members, with minutes from Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) and the other 11-30 scheduled runs:
 
-- Gate (26), Features (60+, cancelled; [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md)), and every `Tests` lane but the weekly ones below: doctest, multicast, quic-sim, quic-stress, render-sw, rung-disable, sweep, tsan, uring, v4l2, audio-devices, cli-export, hls-conformance, drain, drill impaired, json-properties, qmux, resume-model, route-race (25), route-sweep (30), `gh test-integration`, and `js worklet-matrix`.
+- Gate (26), Features (60+, cancelled; split into five parallel shards since), and every `Tests` lane but the weekly ones below: doctest, multicast, quic-sim, quic-stress, render-sw, rung-disable, sweep, tsan, uring, v4l2, audio-devices, cli-export, hls-conformance, drain, drill impaired, json-properties, qmux, resume-model, route-race (25), route-sweep (30), `gh test-integration`, and `js worklet-matrix`.
 - Platform macOS (79) and Windows (47), X11 (10), C (6), C++ (5), Android's build (4), OBS (10), OBS TSan (12), libmoq C fixtures (11), BBB rendition alignment (8), the Firefox player's media lane (11), audio-replay (1), the Agda route proof (5), and the Verus kio log proof (1).
 - api-diff, run with the release kind (below), TS (49), Video (1), and Instructions over its range.
 - Released wire compatibility (`just test wire-compat`), moved out of `interop.yml` into a suite of its own.
@@ -37,7 +37,7 @@ Not members, and why:
 - Interop (68), quic-interop (53 to 65), and ietf-conformance (30): Interop never gates.
 - Smoke (27): its registry and upstream lanes test what is published and other implementations.
 - The emulated legs: `android / Android emulator` (an x86_64 AVD under KVM, 3 min) runs moq-video's MediaCodec tests, and no Android phone is attached to a runner (`just rs android-test` runs on a local one); `runner-vm / check` (a NixOS VM test under qemu, 4 min) tests the runner image, not a candidate. No other leg emulates: the aarch64 Linux legs run on native `ubuntu-24.04-arm`, and the armv7 moq-cli build cross-compiles without running anything.
-- Slow signal-only work, weekly in [nightly batch](/quest/m3/ci/nightly-batch.md): TLA+ (72, 46), Audio quality (61), miri (55, 31), fuzz (up to 29 a target), the benches and Benchmark site, `Tests (test route-bench)` (35), `Tests (test steady)` (34), `Tests (test drill-sensitivity)` (19), Rust (27) and JS coverage, the mesh replays (22, 19), and the time-based audits.
+- Slow signal-only work, weekly in [nightly batch](/quest/m3/ci/nightly-batch.md): TLA+ (72, 46), Audio quality (61), miri (55, 31), fuzz (up to 29 a target), the benches and Benchmark site, `Tests (test route-bench)` (35), `Tests (test steady)` (about 65 over lite-07 and lite-06), `Tests (test drill-sensitivity)` (19), Rust (27) and JS coverage, the mesh replays (22, 19), and the time-based audits.
 - Cache, Shipping sizes, and the OSS scanner build: batch signal.
 
 Agent: released wire compatibility is a member. It checks this tree against moq's own published releases, which `AGENTS.md` requires wire changes to stay compatible with, so it is not the Interop the maintainer excluded.

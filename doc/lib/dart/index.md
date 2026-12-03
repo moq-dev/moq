@@ -12,7 +12,14 @@ description: Futures and streams for Flutter via the moq package
 The [`moq`](https://pub.dev/packages/moq) package on pub.dev wraps the
 generated [`moq_ffi`](https://pub.dev/packages/moq_ffi) bindings in Dart
 futures and streams. A Native Assets hook supplies the Rust core for Android
-(API 26+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
+(API 26+), iOS (16+), Linux, macOS, and Windows. On Apple platforms it ships
+arm64 only: there is no library for Intel Macs or an `x86_64` iOS simulator,
+and the build hook fails any build that includes `x86_64`. A Flutter macOS
+release build is universal by default, so set `EXCLUDED_ARCHS = x86_64` on the
+macOS Runner target (in `macos/Runner/Configs/Release.xcconfig` and
+`Debug.xcconfig`). For iOS simulator builds, build only the active arch or set
+`EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`.
+Flutter web is not supported,
 since it can't load a native library. The iOS library ships but has not yet
 been run in an iOS app, so treat iOS as untested.
 

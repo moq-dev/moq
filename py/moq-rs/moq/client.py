@@ -17,7 +17,7 @@ from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implemen
 from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
-from .types import Identity
+from .types import Identity, StableIdentity
 
 CongestionControl = MoqCongestionControl
 
@@ -163,14 +163,12 @@ class Client:
             self._state = None
             state.inner.cancel()
 
-    def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
-    ) -> Route:
+    def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
 
         See :meth:`OriginProducer.route`.
         """
-        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity, epoch=epoch)
+        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity)
 
     def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
         """Async-iterate broadcasts at or beneath ``prefix``.

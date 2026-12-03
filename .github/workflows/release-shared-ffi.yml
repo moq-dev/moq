@@ -54,6 +54,7 @@ jobs:
     needs: [build, blockers]
     if: ${{ !cancelled() && needs.blockers.result == 'success' && needs.build.outputs.go-ok == 'true' }}
     uses: ./.github/workflows/publish-go-ffi.yml
+    secrets: inherit
     with:
       version: ${{ needs.build.outputs.go-version }}
 
@@ -62,6 +63,7 @@ jobs:
     needs: [build, blockers]
     if: ${{ !cancelled() && needs.blockers.result == 'success' && needs.build.outputs.swift-ok == 'true' }}
     uses: ./.github/workflows/publish-swift-ffi.yml
+    secrets: inherit
     with:
       version: ${{ needs.build.outputs.swift-version }}
     permissions:
@@ -86,6 +88,8 @@ jobs:
     with:
       reuse-native: true
       publish: true
+    # Pass the signing and Maven credentials to Kotlin's publisher.
+    secrets: inherit
     permissions:
       contents: read
       actions: read

@@ -6,11 +6,11 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast";
-import { serveCatalog } from "../catalog";
-import { Estimator, Order } from "../order";
-import { Slot } from "../publication";
-import { type Config, Encoder } from "./encoder";
+import { Broadcast } from "../broadcast.ts";
+import { serveCatalog } from "../catalog.ts";
+import { Estimator, Order } from "../order.ts";
+import { Slot } from "../publication.ts";
+import { type Config, Encoder } from "./encoder.ts";
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
@@ -392,7 +392,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		using _videoEncoder = installFakeVideoEncoder();
 		FakeVideoEncoder.quantizer = quantizer;
 
-		const { Fanout } = await import("../fanout");
+		const { Fanout } = await import("../fanout.ts");
 		let controller!: ReadableStreamDefaultController<VideoFrame>;
 		const fanout = new Fanout(
 			new ReadableStream<VideoFrame>({
@@ -986,7 +986,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1336,7 +1336,7 @@ async function installRecording() {
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1978,7 +1978,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({

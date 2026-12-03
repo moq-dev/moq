@@ -93,8 +93,6 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 # io-uring ships prebuilt kernel bindings for; build.rs sets `cfg(uring)` to match.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 moq-uring = { workspace = true, features = ["quic"] }
-# The WebTransport CONNECT response the io_uring listener answers with.
-web-transport-proto = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The reuseport group and descriptor passing a handoff carries the sockets with.
@@ -128,8 +126,6 @@ tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
-# The CONNECT requests the WebTransport tests dial with.
-web-transport-proto = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]

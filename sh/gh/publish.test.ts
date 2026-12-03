@@ -9,6 +9,7 @@ import { YAML } from "bun";
 // stops starting once `main` leaves its deployment policy.
 
 type Job = {
+	secrets?: string | Record<string, string>;
 	if?: string;
 	uses?: string;
 	needs?: string[];
@@ -52,6 +53,12 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	// on `release`, a ref the `publish` Environment admits.
 	const shared = await read("release-shared-ffi");
 	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true, publish: true });
+	for (const language of ["go", "swift", "kotlin"]) expect(shared.jobs[language].secrets).toBe("inherit");
+	for (const language of ["go", "swift"]) {
+		const manual = await read(`release-${language}-ffi`);
+		expect(manual.jobs.publish.secrets).toBe("inherit");
+	}
+	expect(shared.jobs.build.secrets).toBeUndefined();
 	const ffi = await read("release-kt-ffi");
 	expect(Object.keys(ffi.on).sort()).toEqual(["workflow_call", "workflow_dispatch"]);
 	expect(ffi.jobs.package.environment).toBe("${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}");

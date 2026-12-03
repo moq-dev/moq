@@ -150,7 +150,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   - Consumers lose what rust2 rejected in #915: the hook's `user_defines`
     override of the library (a checkout builds from source instead), the
     `x86_64-apple-ios` simulator library (Intel Macs; [drop x86_64
-    macOS](/quest/m2/drop-x86-macos.md) drops it first, decided 2026-12-01),
+    macOS](https://github.com/moq-dev/moq/pull/10302) drops it first, decided 2026-12-01),
     and the `.sha256` release assets (`release.json` pins them).
     Floors are not Flutter's defaults: the build carries moq's Android API 26
     (MediaCodec, checked today in `dart/moq_ffi/hook/build.dart`) and iOS 16.0

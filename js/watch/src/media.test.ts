@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, Once, Signal } from "@moq/signals";
-import { nextMedia, subscribeMedia } from "./media";
+import { nextMedia, subscribeMedia } from "./media.ts";
 
 const flush = () => yieldNow();
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
-import { Resampler } from "./resampler";
+import type { AudioFrame } from "./capture.ts";
+import { Resampler } from "./resampler.ts";
 
 const micro = (value: number): Duration => Duration.micros(value);
 

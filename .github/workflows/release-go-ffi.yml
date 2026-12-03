@@ -58,5 +58,6 @@ jobs:
     needs: [build, blockers]
     if: github.ref_type == 'tag'
     uses: ./.github/workflows/publish-go-ffi.yml
+    secrets: inherit
     with:
       version: ${{ needs.build.outputs.version }}

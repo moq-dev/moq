@@ -25,6 +25,8 @@ release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
 gated on the outside world, or speculative work with no named consumer.
 
+Decided 2026-12-02 (maintainer, `/quest-import` of the remaining 70 unlabeled open issues): ✅ every open GitHub issue is triaged into a quest (with the `quest` label) or closed, never left open unlabeled (superseding earlier `Leave open` deferrals in [moq-dev/moq#10292](https://github.com/moq-dev/moq/pull/10292), [moq-dev/moq#10357](https://github.com/moq-dev/moq/pull/10357), and [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178); upstream workflow fix filed in [kixel-ai/quest#1279](https://github.com/kixel-ai/quest/issues/1279)).
+
 Decided 2026-12-01 (maintainer, `/quest-plan` of
 [landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
 every release: the cut, a release-plz patch, and a backport (rejected: only the
@@ -67,7 +69,9 @@ moves to m3 once the claim ends. The exceptions are liveness knobs, which
 the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer),
 and [SRT handshake panics](/quest/m1/srt-handshake-panics.md), which stop a
 whole SRT listener (decided 2026-12-01, maintainer, `/quest-import` of
-[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)).
+[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)), and
+[the sparse-poll cliff](/quest/m1/track-sparse-poll.md), a regression in code
+no release has shipped yet (decided 2026-12-02, maintainer, `/quest-plan`).
 Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)

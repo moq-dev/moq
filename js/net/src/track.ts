@@ -860,9 +860,8 @@ class TrackState {
 	first?: bigint;
 	// Set once {@link largest} can no longer advance while the track stays open.
 	largestEnded = new Signal(false);
-	// Whether {@link largest}'s group ended there: it closed cleanly, or its source said so. An
-	// aborted one stays open, since it can be recreated or fetched.
-	largestFinished = false;
+	// An aborted copy stays open, since the group can be recreated or fetched.
+	largestGroup: "open" | "finished" | "skipped" = "open";
 
 	constructor(subscription?: Subscription) {
 		this.update = new Prefs(subscription === undefined ? undefined : subscriptionDefaults(subscription));
@@ -1672,6 +1671,12 @@ export class Producer {
 	// `TrackState::change_drops`.
 	#setDrops(start: bigint, end: bigint, hole?: Hole): void {
 		this.#state.drops.set(start, end, hole);
+		if (hole?.reason === "skip") {
+			const largest = this.#state.largest.peek()?.group;
+			if (largest !== undefined && start <= largest && largest < end && this.#state.largestGroup === "open") {
+				for (const state of [this.#state, ...this.#sinks]) state.largestGroup = "skipped";
+			}
+		}
 		const pool = this.#account.pool;
 		const window = pool.expiryTicks;
 		if (!hole) this.#dropsBorn.set(start, end);
@@ -1696,9 +1701,19 @@ export class Producer {
 			.map(({ start, end }) => ({ start, end: min(end, kept) }));
 		// In one pass: runs given up in the same quarter of the window expire together.
 		if (expired.length > 0) {
+			// Read before the drop set forgets which keys were skipped.
+			const forgotten = expired.map((run) => ({
+				...run,
+				skipped: this.#proven
+					? this.#state.drops
+							.overlapping(run.start, run.end)
+							.filter((held) => held.reason === "skip")
+							.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
+					: [],
+			}));
 			this.#state.drops.clear(expired);
 			this.#dropsBorn.clear(expired);
-			this.#forgot(expired);
+			this.#forgot(forgotten);
 		}
 		this.#dropsOldest = undefined;
 		for (const run of this.#dropsBorn.all) {
@@ -1727,23 +1742,47 @@ export class Producer {
 	// the gap below it too, given up early as a fold would. Nothing below the tail's floor is
 	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
 	// declared start the lowest arrival stands in for that floor, which a lower one still moves
-	// down, so a run reaching it extends it down instead: that opens no gap. Mirrors the Rust
-	// `TrackState::forget_drops`.
-	#forgot(forgotten: readonly Run[]): void {
+	// down, so a run reaching it extends it down instead: that opens no gap. A proven copy accounts
+	// the keys of each run's `skipped`, its skips, under its floor too, leaving the lowest arrival where
+	// the feed began: a start moved below them owes the live feed none of them, since the publisher
+	// reported them already. Only a skip, which is final: a newer upstream subscription
+	// judges a drop there afresh. Mirrors the Rust `TrackState::forget_drops`.
+	#forgot(forgotten: readonly (Run & { skipped: readonly Run[] })[]): void {
+		const at = now();
+		let accounted = false;
 		for (const run of forgotten) {
 			const floor = this.#tailFloor();
 			const lowest = this.#arrivals.lowest();
 			const reaches =
 				this.#feedStart() === undefined && lowest !== undefined && run.start < lowest && lowest <= run.end;
 			let start = reaches ? run.start : max(run.start, floor);
-			if (start >= run.end) continue;
-			// The highest run starting at or below the run's end touches it when it ends at or past
-			// its start; otherwise it is the run below.
-			const below = this.#arrivals.endBelow(run.end);
-			if (!this.#proven && (below === undefined || below < start))
-				start = below === undefined ? floor : max(below, floor);
-			this.#arrive(start, run.end);
+			if (start < run.end) {
+				// The highest run starting at or below the run's end touches it when it ends at or past
+				// its start; otherwise it is the run below.
+				const below = this.#arrivals.endBelow(run.end);
+				if (!this.#proven && (below === undefined || below < start))
+					start = below === undefined ? floor : max(below, floor);
+			}
+			const cut = min(run.end, floor);
+			const under = run.skipped
+				.filter((skip) => skip.start < cut)
+				.map((skip) => ({ start: skip.start, end: min(skip.end, cut) }));
+			// A skip reaching the run joins it in one insertion: inserted alone at the arrivals' bound,
+			// it would be the lowest run, forgotten at once with every key under it.
+			let joined = start;
+			for (let last = under.at(-1); start < run.end && last && last.end >= joined; last = under.at(-1)) {
+				joined = min(joined, last.start);
+				under.pop();
+			}
+			if (start < run.end) under.push({ start: joined, end: run.end });
+			// Only the keys from the start of the run itself move the lowest arrival.
+			for (const keys of under) this.#arrivals.accountUnder(keys.start, keys.end, start, at);
+			accounted ||= under.length > 0;
 		}
+		if (!accounted) return;
+		// Only a gap folds, so an in-order feed never reads the subscription.
+		if (this.#arrivals.hasGaps()) this.#arrivals.expire(at, this.#grace());
+		this.#owe();
 	}
 
 	// Where the runs a reclaim may forget end: every run on a received copy, but only those below an
@@ -1994,6 +2033,7 @@ export class Producer {
 			const current = producer.#state.largest.peek();
 			if (finished && current && current.group === largest?.group && current.frame === largest.frame)
 				producer.#finishLargest(largest.group);
+			else if (producer.#state.largestGroup === "skipped") producer.#endLargest();
 		};
 		hooks.reportedGroup = (producer, group) => producer.#advanceLargest({ group, frame: 0 });
 		objectLargest = (producer) => producer.#objectLargest;
@@ -2519,7 +2559,7 @@ export class Producer {
 		sink.largest.set(this.#state.largest.peek());
 		sink.first = this.#state.largest.peek()?.group;
 		sink.largestEnded.set(this.#state.largestEnded.peek());
-		sink.largestFinished = this.#state.largestFinished;
+		sink.largestGroup = this.#state.largestGroup;
 		sink.dropsAnchors.set(this.#state.dropsAnchors.peek());
 
 		const closed = this.#state.closed.peek();
@@ -2890,10 +2930,15 @@ export class Producer {
 		if (!largest) return;
 		const current = this.#state.largest.peek();
 		if (current && !after(largest, current)) return;
+		// A later report about a skipped group cannot reopen it.
+		const skipped =
+			current?.group === largest.group
+				? this.#state.largestGroup === "skipped"
+				: this.#state.drops.at(largest.group)?.reason === "skip";
 		for (const state of [this.#state, ...this.#sinks]) {
 			state.first ??= largest.group;
 			state.largest.set(largest);
-			state.largestFinished = false;
+			state.largestGroup = skipped ? "skipped" : "open";
 		}
 	}
 
@@ -3550,14 +3595,14 @@ export class Producer {
 	// Group `key` holds every frame it will have: it closed cleanly, its stream finished.
 	// A group name fixes its content, so no legal write raises the largest past it.
 	#finishLargest(key: bigint): void {
-		if (this.#state.largest.peek()?.group === key)
-			for (const state of [this.#state, ...this.#sinks]) state.largestFinished = true;
+		if (this.#state.largest.peek()?.group === key && this.#largestOpen)
+			for (const state of [this.#state, ...this.#sinks]) state.largestGroup = "finished";
 		this.#endLargest();
 	}
 
-	// The largest group may still grow until it closes cleanly; an aborted one can be recreated.
+	// The largest group may still grow until it closes cleanly or is skipped.
 	get #largestOpen(): boolean {
-		return this.#state.largest.peek() !== undefined && !this.#state.largestFinished;
+		return this.#state.largest.peek() !== undefined && this.#state.largestGroup === "open";
 	}
 
 	// End the largest stream while the track stays open, once it can no longer advance: the
@@ -5155,7 +5200,13 @@ export class Subscriber {
 			priority: () => this.#state.update.policy().priority,
 			order: () => this.#state.update.policy().order,
 			refuse: (start, end, error) => {
-				this.#state.refused.update((runs) => insertDrop(runs, start, end, { ...holeOf(error), own: true }));
+				this.#state.refused.update((runs) =>
+					insertDrop(runs, start, end, {
+						...holeOf(error),
+						own: true,
+						refusal: this.#fetch ? error : undefined,
+					}),
+				);
 			},
 		};
 		return this.#state.asker;
@@ -6181,16 +6232,19 @@ export class Subscriber {
 				return subscriber.#nextInRange(key) === key && !subscriber.#delivered.has(key);
 			};
 		};
+		// A front's subscriber buffers nothing itself: its copies hold the groups.
 		hooks.hasUnreadGroup = (subscriber, start, end, delivered) =>
-			subscriber.#state.groups
-				.peek()
-				.some(
-					(group) =>
-						group.start >= start &&
-						(end === undefined || group.start < end) &&
-						!delivered.has(group.start) &&
-						!hooks.groupFailed(group),
-				);
+			subscriber.#resume
+				? subscriber.#resume.hasUnreadGroup(start, end, delivered)
+				: subscriber.#state.groups
+						.peek()
+						.some(
+							(group) =>
+								group.start >= start &&
+								(end === undefined || group.start < end) &&
+								!delivered.has(group.start) &&
+								!hooks.groupFailed(group),
+						);
 		hooks.spent = (subscriber, start, end, delivered) =>
 			(subscriber.#state.closed.peek() !== undefined || subscriber.#complete()) &&
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);
@@ -6340,7 +6394,11 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.largestFinished(position);
 			const state = subscriber.#state;
 			const largest = state.largest.peek();
-			return state.largestFinished && largest?.group === position.group && largest.frame === position.frame;
+			return (
+				state.largestGroup === "finished" &&
+				largest?.group === position.group &&
+				largest.frame === position.frame
+			);
 		};
 		hooks.peekLargest = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.peekLargest();
@@ -6919,7 +6977,7 @@ export class Subscriber {
 	#report(
 		from: bigint,
 		to: bigint,
-		hole: Hole & { own?: boolean; failed?: boolean },
+		hole: Hole & { failed?: boolean; refusal?: Error },
 	): (Recv & { kind: "drop" }) | undefined {
 		const { start, end } = this.#cursor.peek();
 		for (const run of this.#window.runs(max(from, start), min(to, end ?? to))) {
@@ -6934,7 +6992,7 @@ export class Subscriber {
 	#reportRun(
 		from: bigint,
 		to: bigint,
-		hole: Hole & { own?: boolean; failed?: boolean },
+		hole: Hole & { failed?: boolean; refusal?: Error },
 	): (Recv & { kind: "drop" }) | undefined {
 		const start = max(from, this.#floor);
 		if (start >= to) return undefined;
@@ -6943,6 +7001,7 @@ export class Subscriber {
 		this.#reported.set(gap.start, gap.end, { start: gap.start, end: gap.end });
 		const dropped: Recv & { kind: "drop" } = { kind: "drop", ...gap, reason: hole.reason, maxAge: hole.maxAge };
 		if (hole.failed) dropped.failed = true;
+		if (hole.refusal) dropped.refusal = hole.refusal;
 		return dropped;
 	}
 

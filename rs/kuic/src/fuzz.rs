@@ -42,8 +42,22 @@ pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
 }
 
+/// Counts send streams whose frames may still be unacknowledged.
+pub fn send_streams(conn: &mut crate::connection::Connection) -> usize {
+	conn.streams().send_streams()
+}
+
+/// Counts remote streams still occupying receive state in the given direction.
+pub fn remote_open_streams(conn: &mut crate::connection::Connection, dir: Dir) -> u64 {
+	conn.streams().remote_open_streams(dir)
+}
+
 /// Pins every packet to `mtu`, so black hole detection cannot shrink them.
+///
+/// # Panics
+/// When `mtu` is outside the valid UDP payload range for QUIC.
 pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
+	assert!((crate::INITIAL_MTU..=crate::MAX_UDP_PAYLOAD).contains(&mtu));
 	transport.initial_mtu = mtu;
 	transport.min_mtu = mtu;
 }

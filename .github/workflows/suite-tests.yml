@@ -54,8 +54,6 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
-        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on
-        # a heap slope after warm-up, too long for a pull request (see test/steady).
         recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix"]
         include:
           # TSan's shadow layout works on a native x86 runner.
@@ -105,7 +103,7 @@ jobs:
       # failure-based triage sees it, instead of cancelling it.
       - name: Test
         id: test
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.recipe == 'test steady' && 80 || 55 }}
         run: nix develop --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: ci
@@ -126,7 +124,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: ${{ inputs.sha && 250 || 90 }}
+    # Steady samples lite-07 and lite-06 for 15 minutes each after building.
+    timeout-minutes: ${{ matrix.recipe == 'test steady' && 115 || 90 }}
     strategy:
       fail-fast: false
       matrix:

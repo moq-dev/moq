@@ -16,7 +16,7 @@ use crate::{
 
 /// A QUIC frame type
 #[derive(Copy, Clone, Eq, PartialEq)]
-pub struct FrameType(u64);
+pub(crate) struct FrameType(u64);
 
 impl FrameType {
 	fn stream(self) -> Option<StreamInfo> {
@@ -263,7 +263,7 @@ pub struct ConnectionClose {
 	/// Class of error as encoded in the specification
 	pub error_code: TransportErrorCode,
 	/// Type of frame that caused the close
-	pub frame_type: Option<FrameType>,
+	pub(crate) frame_type: Option<FrameType>,
 	/// Human-readable reason for the close, with invalid UTF-8 replaced
 	pub reason: String,
 }
@@ -1103,7 +1103,7 @@ pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 9;
 
 /// An unreliable datagram
 #[derive(Debug, Clone)]
-pub struct Datagram {
+pub(crate) struct Datagram {
 	/// Payload
 	pub data: Bytes,
 }

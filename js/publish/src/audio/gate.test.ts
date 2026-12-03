@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
-import { Gate } from "./gate";
+import type { AudioFrame } from "./capture.ts";
+import { Gate } from "./gate.ts";
 
 const RATE = 48_000;
 

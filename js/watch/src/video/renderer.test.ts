@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
-import { Renderer } from "./renderer";
+import type { Decoder } from "./decoder.ts";
+import { Renderer } from "./renderer.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 

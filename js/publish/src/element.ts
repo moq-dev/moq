@@ -7,14 +7,14 @@
  */
 import * as Moq from "@moq/net";
 import { Effect, readonlys, Signal } from "@moq/signals";
-import * as Announce from "./announce";
-import * as Audio from "./audio";
-import { Broadcast } from "./broadcast";
-import * as Preview from "./preview";
-import * as Source from "./source";
-import { clearSourceState } from "./source-state";
-import * as Video from "./video";
-import { normalizeSource } from "./video/types";
+import * as Announce from "./announce.ts";
+import * as Audio from "./audio/index.ts";
+import { Broadcast } from "./broadcast.ts";
+import * as Preview from "./preview.ts";
+import * as Source from "./source/index.ts";
+import { clearSourceState } from "./source-state.ts";
+import * as Video from "./video/index.ts";
+import { normalizeSource } from "./video/types.ts";
 
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-publish: invalid ${name}="${value}", expected ${expected}`);

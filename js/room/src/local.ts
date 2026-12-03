@@ -295,7 +295,8 @@ export class Local {
 			});
 		});
 
-		serve(cameraBroadcast, this.user, this.#preview, this.#signals);
+		const metadata = serve(cameraBroadcast, { user: this.user, preview: this.#preview });
+		this.#signals.cleanup(() => metadata.close());
 	}
 
 	/** Latest preview.json value this participant is publishing. */
