@@ -3806,6 +3806,8 @@ function opened<T>(group: GroupProducer, write: () => T): T {
 type Drift = {
 	// How long each group stays worth delivering, clamped to the track's max age.
 	budget: Budget;
+	// The reader's own budget, which it names when it gives up a group.
+	named: Budget;
 	// The track's max age in milliseconds, which no widening passes: a verdict at it is final.
 	bound?: number;
 	// The live edge: its group, and the newest time it presents, in milliseconds. A scale-less
@@ -4084,6 +4086,11 @@ export class Subscriber {
 	// `Filter::refused`.
 	#refusal?: Error;
 
+	// A fetch has no budget of its own. The publisher's Max Age can still expire it.
+	#expiryBudget(): Budget {
+		return this.#fetch ? Budget.uniform(NO_MAX_DELAY) : this.#window.budget();
+	}
+
 	#drift(scope = this.#fetch ? WHOLE : undefined, end = scope ? undefined : this.#cursor.peek().end): Drift {
 		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
 		// newer group outside its one-group window still supersedes it. A moved group's scope
@@ -4105,17 +4112,17 @@ export class Subscriber {
 			break;
 		}
 
-		// A fetch has no budget of its own, so only the publisher's max age applies.
-		const budget = this.#fetch ? Budget.uniform(NO_MAX_DELAY) : this.#window.budget();
 		const bound = info?.maxAge?.asMillis();
-		return { budget: budget.clamped(bound), bound, presentation, end, scope };
+		const named = this.#expiryBudget();
+		return { budget: named.clamped(bound), named, bound, presentation, end, scope };
 	}
 
 	// {@link #drift} as a fetch judges its group, against the whole track, bounded by the track's
 	// max age alone.
 	#driftFetched(): Drift {
 		const bound = this.#state.info.peek()?.maxAge?.asMillis();
-		return { ...this.#drift(WHOLE), budget: Budget.uniform(NO_MAX_DELAY).clamped(bound), bound };
+		const named = Budget.uniform(NO_MAX_DELAY);
+		return { ...this.#drift(WHOLE), budget: named.clamped(bound), named, bound };
 	}
 
 	// The group after `key` that bounds it: the first servable one below `end` that
@@ -4437,7 +4444,9 @@ export class Subscriber {
 		});
 		hooks.expireGroup(group, {
 			expired: () => this.#staleAt(group.start, this.#drift(), true, held),
-			budget: () => this.#drift().budget.at(group.start),
+			// Only the subscription's budget is named, even when the publisher's limit
+			// decided when to expire the group.
+			budget: () => this.#expiryBudget().at(group.start),
 			aged: (budget) => this.#agedPast(group.start, this.#drift(), budget, held),
 			changed: this.#expiryChanged(),
 		});
@@ -6316,13 +6325,15 @@ export class Subscriber {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
 					const own = subscriber.#drift(within.contains, within.end());
-					return { ...own, budget: within.budget().clamped(own.bound) };
+					const named = within.budget();
+					return { ...own, budget: named.clamped(own.bound), named };
 				};
 				changed = [...changed, ...within.changed];
 			}
 			return {
 				expired: () => subscriber.#staleAt(key, drift(), true, held),
-				budget: () => drift().budget.at(key),
+				budget: () =>
+					within ? within.budget().at(key) : fetched ? NO_MAX_DELAY : subscriber.#expiryBudget().at(key),
 				aged: (budget) => subscriber.#agedPast(key, drift(), budget, held),
 				changed,
 			};
@@ -6924,10 +6935,10 @@ export class Subscriber {
 			if (!ascending) index--;
 			const failed = hooks.groupFailed(group);
 			if (dispositions === true && failed) {
-				// A group expired under this subscription's budget is a stale verdict.
-				const hole =
-					toStreamCode(failed) === StreamCode.Old ? staleHole(drift.budget.at(group.start)) : holeOf(failed);
-				const dropped = this.#report(group.start, group.start + 1n, { ...hole, failed: true });
+				// A reset supplies no verdict unless this reader judged the group itself.
+				const hole = holeOf(failed);
+				const maxAge = hole.reason === "old" ? group.staleUnder : undefined;
+				const dropped = this.#report(group.start, group.start + 1n, { ...hole, maxAge, failed: true });
 				if (dropped) return dropped;
 				continue;
 			}
@@ -7016,12 +7027,13 @@ export class Subscriber {
 	#writeOff(group: GroupConsumer, drift: Drift, dispositions: Dispositions): (Recv & { kind: "drop" }) | undefined {
 		group.close();
 		const budget = drift.budget.at(group.start);
+		const named = drift.named.at(group.start);
 		let dropped: (Recv & { kind: "drop" }) | undefined;
 		if (dispositions) {
-			dropped = this.#report(group.start, group.start + 1n, staleHole(budget));
+			dropped = this.#report(group.start, group.start + 1n, staleHole(named));
 		} else if (this.#dropsSeen) {
 			// A cursor #tryDrop reads reports it there.
-			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(budget));
+			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(named));
 		}
 		// Stale at the bound is final: settled as handed out, compacted the same way, as the
 		// Rust `retire_written_off` does, so nothing counts on this reader to hand it out once
@@ -7987,7 +7999,7 @@ export class Subscriber {
 				if (this.#waitTimeStart(start, group.start, drift)) return { kind: "idle" };
 				if (this.#waitWider(start, group.start, drift, drift.budget.at(group.start))) return { kind: "idle" };
 				this.#passOwed(start, group.start, drift);
-				this.#giveUp({ start: group.start, end: group.start + 1n }, staleHole(drift.budget.at(group.start)));
+				this.#giveUp({ start: group.start, end: group.start + 1n }, staleHole(drift.named.at(group.start)));
 				const passed = this.#nextKey;
 				this.#pass(groups, index);
 				// The cursor passed what lies below it, which a fill no longer owes this reader.
