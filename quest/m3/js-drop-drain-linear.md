@@ -21,10 +21,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [A JS front's ordered reader reports a drop that lands with the group above it](/quest/m2/js-front-drop-with-next-group.md) - adds the front path this quest benches and fixes
-
 ## Closes
 
 - [#10498](https://github.com/moq-dev/moq/issues/10498)

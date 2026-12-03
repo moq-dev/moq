@@ -6,7 +6,7 @@ In `@moq/net`, a plain ordered reader of a received copy (`copy.subscribe(budget
 
 ## Plan
 
-Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/m5/rs2ts-js.md), as for the sibling [js-front-drop-with-next-group](/quest/m2/js-front-drop-with-next-group.md)).
+Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/m5/rs2ts-js.md), as for the sibling js-front-drop-with-next-group, since landed in [moq-dev/moq#10496](https://github.com/moq-dev/moq/pull/10496)).
 
 The divergence table is in [#10497](https://github.com/moq-dev/moq/issues/10497). There are two separate gaps:
 - **Time start placement on a received copy.** Rust places a time start at the group below it as soon as the copy holds that group. JS waits for a group above, and never places it when nothing is below.
@@ -17,10 +17,6 @@ Compare like for like first. The Rust fixture's `received_copy()` calls only `re
 To reproduce, take "a front's ordered read reports a drop landing with the group above it" in `js/net/src/resume.test.ts` (added by [moq-dev/moq#10496](https://github.com/moq-dev/moq/pull/10496)) and assert the Rust sequence for every case. That PR asserts it only where JS already agrees. Fix each remaining gap at its root, and make the test assert the like-for-like Rust sequence for every case.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [A JS front's ordered reader reports a drop that lands with the group above it](/quest/m2/js-front-drop-with-next-group.md) - lands the shared test this quest widens
 
 ## Closes
 
