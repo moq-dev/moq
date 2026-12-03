@@ -4115,7 +4115,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = written(&mut stream.state, &mut buf, 0..100, true);
+		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 		assert!(pending.reset_stream.is_empty());
 		assert_eq!(server.buffered_data, 4);
@@ -4192,7 +4192,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = written(&mut stream.state, &mut buf, 0..100, true);
+		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 
 		server.reset_acked(id, 4);
@@ -4266,7 +4266,7 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let mut buf = Vec::new();
-		let sent = written(&mut stream.state, &mut buf, 0..100, true);
+		let sent = written(stream.state, &mut buf, 0..100, true);
 		assert_eq!(sent[0].offsets, 0..11);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 		// Nobody was refused an open, so the stream credit freed below wakes nobody
@@ -4312,7 +4312,7 @@ mod tests {
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		let end = stream.offset();
 		let mut buf = Vec::new();
-		let sent = written(&mut stream.state, &mut buf, 0..100, true);
+		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.state.received_ack_of(sent[0].clone());
 		assert_eq!(stream.acked(end), Ok(true));
 
