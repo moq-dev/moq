@@ -5047,6 +5047,7 @@ impl SubscribeOnce {
 					requested,
 					Later::Known(live.timing),
 					Some(Heading { request_id: req.id }),
+					None,
 				));
 				Served::Continue
 			}
@@ -5358,6 +5359,7 @@ impl Linger {
 						track_name.to_owned(),
 						fill,
 						Later::Known(ObjectTiming::from_properties(&idle.properties, this.version)),
+						None,
 						None,
 					));
 				}
@@ -5748,10 +5750,12 @@ impl JoinFetch {
 
 /// Learns a track nobody subscribes to from TRACK_STATUS, accepting an idle copy that
 /// [`Linger`] serves fetches from and subscribes once someone does. `None` once refused or
-/// abandoned: a refused status fails the query-only or fetch-only request.
+/// abandoned.
 ///
 /// Fetches go out meanwhile into `group_fetches`, reading their objects only once the
-/// status says the timescale, and failing with it.
+/// status says the timescale. A FETCH_OK carries the same Track Properties, so a refused
+/// status still learns the track from one: many relays answer FETCH but not TRACK_STATUS.
+/// Only once every fetch ends unanswered does the refusal fail the request.
 struct TrackStatus {
 	timing: crate::util::Learning<ObjectTiming>,
 	step: StatusStep,
@@ -5814,6 +5818,9 @@ struct LearnTrackStatus {
 	validity: crate::model::broadcast::RequestValidity,
 	/// The object timing the fetches sent alongside read their objects in.
 	timing: Later<ObjectTiming>,
+	/// The Track Properties of the first FETCH_OK the fetches sent alongside get, which a
+	/// refused status learns the track from instead.
+	fetched: crate::util::Learning<ietf::Properties>,
 	messages: super::request_stream::Messages,
 	step: LearnStep,
 }
@@ -5859,6 +5866,13 @@ enum LearnStep {
 		stream: Stream<Transport, Version>,
 		response: Result<ietf::TrackStatusOk, Error>,
 	},
+	/// The status was refused with `err`: waiting for a fetch sent alongside to learn the
+	/// track from its FETCH_OK, failing with `err` once none is left to.
+	Fetching {
+		asked: Asked,
+		err: Error,
+		fetched: Later<ietf::Properties>,
+	},
 	/// Over: polled no more.
 	Done,
 }
@@ -5868,6 +5882,7 @@ impl LearnTrackStatus {
 		Self {
 			validity: this.validity.start(),
 			timing,
+			fetched: crate::util::Learning::new(),
 			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
 			step: LearnStep::Open {
 				asked: Asked {
@@ -5959,16 +5974,7 @@ impl LearnTrackStatus {
 						Some(SetupResponse::Cancelled(this.version.transport_error(err)))
 					} else {
 						// A fetch needs nothing from the status to go out, only to read its objects.
-						while let Poll::Ready(Ok(fill)) = asked.dynamic.poll_requested_fill(waiter) {
-							group_fetches.push(ServeFill::new(
-								this.clone(),
-								broadcast_path.clone(),
-								track_name.to_owned(),
-								fill,
-								self.timing.clone(),
-								None,
-							));
-						}
+						self.queue_fills(&asked, this, broadcast_path, track_name, group_fetches, waiter);
 						let _ = group_fetches.poll(waiter);
 						if crate::util::poll_unwanted(&mut demand, waiter).is_pending() {
 							self.step = LearnStep::Response { asked, stream, demand };
@@ -6034,35 +6040,99 @@ impl LearnTrackStatus {
 						Ok(ok) => ok,
 						Err(err) => {
 							tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
-							return asked.reject(err);
+							drop(stream);
+							self.step = LearnStep::Fetching {
+								asked,
+								err,
+								fetched: self.fetched.later(),
+							};
+							continue;
 						}
 					};
-
-					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status known");
-					let Asked { request, dynamic } = asked;
-					// Nothing feeds this copy live: what it caches is fetched, never the live edge.
-					// Idle from the accept, so no reader takes it as live in between.
-					let track = request.idle().stage(accepted_info(&ok.properties, this.version));
-					// Marked received before any reader sees it, so none resolves an anchor this
-					// wire dropped.
-					track.received();
-					track.anchored();
-					track.starts_at_keys();
-					if let Some(largest) = ok.largest {
-						track.report_object(largest.group, largest.object);
-					}
-					let track = track.commit();
 					drop(stream);
-					return Poll::Ready(Ok(Idle {
-						demand: track.demand(),
-						track,
-						dynamic,
-						properties: ok.properties,
-						finished: false,
-					}));
+					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status known");
+					return Poll::Ready(Ok(Self::accept(this, asked, ok)));
+				}
+				LearnStep::Fetching { asked, err, fetched } => {
+					self.queue_fills(&asked, this, broadcast_path, track_name, group_fetches, waiter);
+					match fetched.poll(waiter) {
+						Poll::Ready(Ok(properties)) => {
+							// Refused, as above, when it needs a property we do not understand.
+							let flate = match this.peer_setup.poll_get(waiter) {
+								Poll::Ready(peer) => peer.flate,
+								Poll::Pending => {
+									self.step = LearnStep::Fetching { asked, err, fetched };
+									return Poll::Pending;
+								}
+							};
+							if let Some(err) = refused(&properties, this.version, flate) {
+								return asked.reject(err);
+							}
+							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
+							let ok = ietf::TrackStatusOk {
+								largest: None,
+								properties,
+							};
+							return Poll::Ready(Ok(Self::accept(this, asked, ok)));
+						}
+						// Every fetch ended without a FETCH_OK, or the session did.
+						_ if this.poll_drain(group_fetches, waiter).is_ready() => return asked.reject(err),
+						_ => {
+							self.step = LearnStep::Fetching { asked, err, fetched };
+							return Poll::Pending;
+						}
+					}
 				}
 				LearnStep::Done => return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			};
+		}
+	}
+
+	/// Send a fetch for each fill a reader asks for meanwhile: a fetch needs nothing from the
+	/// track's answer to go out, only to read its objects.
+	fn queue_fills(
+		&self,
+		asked: &Asked,
+		this: &Subscriber,
+		broadcast_path: &Path,
+		track_name: &str,
+		group_fetches: &mut TaskSet,
+		waiter: &kio::Waiter,
+	) {
+		while let Poll::Ready(Ok(fill)) = asked.dynamic.poll_requested_fill(waiter) {
+			group_fetches.push(ServeFill::new(
+				this.clone(),
+				broadcast_path.clone(),
+				track_name.to_owned(),
+				fill,
+				self.timing.clone(),
+				None,
+				Some(self.fetched.clone()),
+			));
+		}
+	}
+
+	/// Accept the idle copy the answer describes.
+	fn accept(this: &Subscriber, asked: Asked, ok: ietf::TrackStatusOk) -> Idle {
+		let Asked { request, dynamic } = asked;
+		// Nothing feeds this copy live: what it caches is fetched, never the live edge.
+		// Idle from the accept, so no reader takes it as live in between.
+		let track = request.idle().stage(accepted_info(&ok.properties, this.version));
+		// Marked received before any reader sees it, so none resolves an anchor this
+		// wire dropped.
+		track.received();
+		track.anchored();
+		track.starts_at_keys();
+		if let Some(largest) = ok.largest {
+			track.report_object(largest.group, largest.object);
+		}
+		let track = track.commit();
+		Idle {
+			demand: track.demand(),
+			track,
+			dynamic,
+			properties: ok.properties,
+			finished: false,
 		}
 	}
 }
@@ -7274,6 +7344,7 @@ impl Subscriber {
 			std::sync::Arc::new(fill),
 			run,
 			Later::Known(timing),
+			None,
 		);
 		kio::wait(|waiter| fetch.poll(waiter)).await
 	}
@@ -7301,6 +7372,8 @@ struct ServeFill {
 	fill: std::sync::Arc<track::FillGroups>,
 	timing: Later<ObjectTiming>,
 	heading: Option<Heading>,
+	/// Told the Track Properties of each FETCH_OK while the track is still being learned.
+	fetched: Option<crate::util::Learning<ietf::Properties>>,
 	/// The run fetched last, which coming back means it went unanswered.
 	last: Option<std::ops::Range<u64>>,
 	step: ServeStep,
@@ -7327,6 +7400,7 @@ impl ServeFill {
 		fill: track::FillGroups,
 		timing: Later<ObjectTiming>,
 		heading: Option<Heading>,
+		fetched: Option<crate::util::Learning<ietf::Properties>>,
 	) -> Self {
 		Self {
 			_working: this.session.work().start(),
@@ -7336,6 +7410,7 @@ impl ServeFill {
 			fill: std::sync::Arc::new(fill),
 			timing,
 			heading,
+			fetched,
 			last: None,
 			step: ServeStep::Next,
 		}
@@ -7395,6 +7470,7 @@ impl kio::Task for ServeFill {
 						fill.clone(),
 						run,
 						self.timing.clone(),
+						self.fetched.clone(),
 					));
 				}
 				ServeStep::Head { run, head } => {
@@ -7438,6 +7514,8 @@ struct FetchRun {
 	fill: std::sync::Arc<track::FillGroups>,
 	run: std::ops::Range<u64>,
 	timing: Later<ObjectTiming>,
+	/// Told this run's FETCH_OK Track Properties while the track is still being learned.
+	fetched: Option<crate::util::Learning<ietf::Properties>>,
 	validity: crate::model::broadcast::RequestValidity,
 	/// The run's last group.
 	last: u64,
@@ -7491,6 +7569,7 @@ impl FetchRun {
 		fill: std::sync::Arc<track::FillGroups>,
 		run: std::ops::Range<u64>,
 		timing: Later<ObjectTiming>,
+		fetched: Option<crate::util::Learning<ietf::Properties>>,
 	) -> Self {
 		// On timed tracks with moq-timestamp Object IDs, `fill.frame_start` is a frame ordinal,
 		// not a wire Object ID, so fetch from Object ID 0 and let the group position by ordinal.
@@ -7511,6 +7590,7 @@ impl FetchRun {
 			fill,
 			run,
 			timing,
+			fetched,
 			slot: kio::Producer::new(GroupFetch::Pending),
 			step: FetchRunStep::Open(Default::default()),
 			spared: false,
@@ -7559,7 +7639,12 @@ impl FetchRun {
 					}
 				},
 				FetchRunStep::Answer(mut req) => match self.poll_answer(waiter, &mut req) {
-					Poll::Ready(SetupResponse::Response(Ok(ok))) => FetchRunStep::Timescale(req, ok),
+					Poll::Ready(SetupResponse::Response(Ok(ok))) => {
+						if let Some(fetched) = &self.fetched {
+							fetched.resolve(Ok(ok.properties.clone()));
+						}
+						FetchRunStep::Timescale(req, ok)
+					}
 					Poll::Ready(SetupResponse::Cancelled(err)) => self.cancel(req, err),
 					Poll::Ready(SetupResponse::Response(Err(err))) => {
 						tracing::debug!(%err, groups = ?self.run, "group fetch refused");
@@ -7725,8 +7810,8 @@ impl FetchRun {
 	/// The timescale the objects are stamped in, or why the fetch ends without it.
 	fn poll_timescale(&mut self, waiter: &kio::Waiter) -> Poll<Result<ObjectTiming, Error>> {
 		// The objects are stamped in the track's timescale, which the TRACK_STATUS sent
-		// alongside may still owe: they wait unread in their stream until it lands, and
-		// its failure fails the fetch.
+		// alongside may still owe: they wait unread in their stream until it lands, or a
+		// refused one learns it from this or another FETCH_OK, and its failure fails the fetch.
 		Poll::Ready(if let Err(err) = self.validity.check(waiter) {
 			Err(err)
 		} else if let Poll::Ready(err) = self.fill.poll_aborted(waiter) {
@@ -10978,6 +11063,7 @@ mod tests {
 
 	/// Query-only and fetch-only demand fail with the peer's TRACK_STATUS refusal,
 	/// including NOT_SUPPORTED and undefined codes, without opening a subscription.
+	/// A fetch still goes out, as its FETCH_OK would tell the track, and is refused too.
 	#[kio::test]
 	async fn a_refused_track_status_never_subscribes() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
@@ -10992,7 +11078,9 @@ mod tests {
 						},
 						version,
 					);
-					let session = crate::lite::test_transport::ScriptedSession::new(refused);
+					// The FETCH is refused alike.
+					let session =
+						crate::lite::test_transport::ScriptedSession::per_stream(vec![refused.clone(), refused]);
 					let log = session.log.clone();
 					let (tasks, _task_set) = crate::util::TaskSet::new();
 					let mut subscriber = Subscriber::new(
@@ -11022,22 +11110,20 @@ mod tests {
 					});
 					assert!(futures::poll!(pending.as_mut()).is_pending());
 					let request = dynamic.requested_track().await.expect("no track requested");
-					let mut serving =
-						Box::pin(subscriber.run_subscribe(Path::from_static("broadcast"), dynamic, None, request));
-					assert!(
-						futures::poll!(serving.as_mut()).is_ready(),
-						"{version}: refusal was not terminal"
-					);
+					// Ends once the refused status and the fetch sent alongside are done with.
+					subscriber
+						.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+						.await;
 					match pending.await.expect_err("TRACK_STATUS was refused") {
 						Error::Unsupported => assert_eq!(code, 3),
 						Error::Remote(value) => assert_eq!(u64::from(value), code),
 						err => panic!("{version}, fetching: {fetching}: wrong refusal: {err:?}"),
 					}
-					assert_eq!(
-						control_message_types(&log, version),
-						[ietf::TrackStatus::ID],
-						"{version}"
-					);
+					let sent: &[u64] = match fetching {
+						true => &[ietf::TrackStatus::ID, ietf::Fetch::ID],
+						false => &[ietf::TrackStatus::ID],
+					};
+					assert_eq!(control_message_types(&log, version), sent, "{version}");
 				}
 			}
 		}
@@ -18104,6 +18190,7 @@ mod stitch_tests {
 			fill.clone(),
 			0..3,
 			timing,
+			None,
 		);
 		kio::wait(|waiter| fetch.poll(waiter)).await;
 		assert!(fetch.spared, "the run may come back without being left unanswered");
@@ -19898,6 +19985,122 @@ mod joining_fetch_tests {
 			for stage in [FetchStage::Credit, FetchStage::CreditRetired, FetchStage::CreditGranted] {
 				abandon_group_fetch(version, stage).await;
 			}
+		}
+	}
+
+	/// A refused TRACK_STATUS still learns the track from the FETCH_OK of a fetch sent for it,
+	/// as many relays answer FETCH but not TRACK_STATUS, and the fetch reads its group.
+	#[kio::test]
+	async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
+		const GROUP: u64 = 4;
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22] {
+			let draft20 = Filter::is_draft20(version);
+			let refused = message_bytes(
+				ietf::RequestError::ID,
+				&ietf::RequestError {
+					error_code: 3,
+					reason_phrase: "TRACK_STATUS is not supported".into(),
+					retry_interval: 0,
+				},
+				version,
+			);
+			let ok = message_bytes(
+				ietf::FetchOk::ID,
+				&ietf::FetchOk {
+					end_of_track: false,
+					// The whole group, as each draft names it.
+					end_location: ietf::Location {
+						group: GROUP,
+						object: if draft20 { 1 } else { 0 },
+					},
+					largest: None,
+					properties: ietf::Properties {
+						priority: Some(5),
+						..Default::default()
+					},
+				},
+				version,
+			);
+			// The fetch stream answering the FETCH, the request after the TRACK_STATUS.
+			const FETCH_ID: RequestId = RequestId(3);
+			let mut objects = Vec::new();
+			crate::coding::Encoder::new(&mut objects, version.into())
+				.varint(ietf::FetchHeader::TYPE)
+				.unwrap();
+			ietf::FetchHeader { request_id: FETCH_ID }
+				.encode(&mut crate::coding::Encoder::new(&mut objects, version.into()), version)
+				.unwrap();
+			for (index, payload) in [b"a", b"b"].iter().enumerate() {
+				let first = index == 0;
+				ietf::FetchObject::Object {
+					subgroup: ietf::FetchSubgroup::Zero,
+					group: first.then_some(GROUP),
+					object: first.then_some(0),
+					priority: first.then_some(0),
+					properties: None,
+				}
+				.encode(&mut crate::coding::Encoder::new(&mut objects, version.into()), version)
+				.unwrap();
+				crate::coding::Encoder::new(&mut objects, version.into())
+					.varint(1u64)
+					.unwrap();
+				objects.extend_from_slice(&payload[..]);
+			}
+
+			let session = ScriptedSession::per_stream_eof(vec![refused, ok, objects]);
+			let (tasks, _task_set) = crate::util::TaskSet::new();
+			let subscriber = Subscriber::new(
+				crate::clock::sim(),
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				Control::new(false),
+				None,
+				peer::PeerSetup::declared(peer::Peer::default()),
+				crate::Hop::new(1).unwrap(),
+				None,
+				version,
+				tasks,
+				Default::default(),
+			);
+
+			let producer = crate::broadcast::Info::default().produce();
+			let mut dynamic = producer.requests();
+			let consumer = producer.consume();
+			let track = consumer.track("video").unwrap();
+			let mut fetch = std::pin::pin!(track.fetch_group(GROUP, None));
+			assert!(futures::poll!(fetch.as_mut()).is_pending());
+			let request = dynamic.requested_track().await.expect("no track requested");
+			let mut running = subscriber.clone();
+			let _serving = kio::clock::sim::spawn(async move {
+				running
+					.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+					.await
+			});
+			settle().await;
+
+			let messages = decode_messages(&session.log, version);
+			let types: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
+			assert_eq!(types, [ietf::TrackStatus::ID, ietf::Fetch::ID], "{version}");
+			let sent = ietf::Fetch::decode_msg(&mut Decoder::new(&messages[1].1, version.into()), version).unwrap();
+			assert_eq!(sent.request_id, FETCH_ID, "{version}");
+
+			// The fetch stream, as the peer would open it.
+			let (_, recv) = session.clone().open_bi(Default::default()).await.unwrap();
+			let mut stream = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
+			subscriber
+				.clone()
+				.recv_fill(&mut stream)
+				.await
+				.unwrap_or_else(|err| panic!("{version}: {err:?}"));
+
+			let mut group = fetch.await.unwrap_or_else(|err| panic!("{version}: {err:?}"));
+			let mut payloads = Vec::new();
+			while let Some(frame) = group.read_frame().await.expect("complete") {
+				payloads.push(frame.payload.to_vec());
+			}
+			assert_eq!(payloads, [b"a".to_vec(), b"b".to_vec()], "{version}");
+			let info = track.info().await.expect("the track was accepted");
+			assert_eq!(info.priority, super::super::priority::from_wire(5), "{version}");
 		}
 	}
 
