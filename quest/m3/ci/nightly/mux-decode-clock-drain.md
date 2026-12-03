@@ -21,9 +21,12 @@ First rerun the original pair: `BENCH_BASE=8d36b4c11a` with
 `just gh criterion -p moq-mux --bench decode_clock -- decode_clock_drain/flat`
 on a checkout of `a23ea8cc17`. Also compare `decode_clock`'s instruction counts
 across the same pair (`nix develop --command just rs instructions compare
-8d36b4c11a` from `a23ea8cc17`; the target is counted). If that paired rerun
-passes and the counts are flat, record the result as drift in the
-[nightly epic](/quest/m3/ci/nightly/README.md) and delete this quest. Otherwise,
-find which dependency or build change moved the generated code.
+8d36b4c11a` from `a23ea8cc17`; the target is counted). The command's exit
+status is not the verdict: read `decode_clock_drain/flat/4096B/10000`'s entry in
+the run's `paired.json`. If that entry measured no regression and the counts are
+flat, record the result as drift in the
+[nightly epic](/quest/m3/ci/nightly/README.md) and delete this quest. If the entry is missing or unconfirmed, rerun it.
+If it is a regression, find which dependency or build change moved the
+generated code.
 
 Public API: none expected. Wire: none.
