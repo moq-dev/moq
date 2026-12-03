@@ -1277,14 +1277,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				series.pop_front();
 			}
 		};
-		self.steer.phase.push_back((at, phase));
+		sample(&mut self.steer.phase, (at, phase));
 		window(&mut self.steer.phase);
 		for (key, &(track, decode)) in &floor.tracks {
-			self.steer
-				.tracks
-				.entry(key.clone())
-				.or_default()
-				.push_back((decode, track));
+			sample(self.steer.tracks.entry(key.clone()).or_default(), (decode, track));
 		}
 		self.steer.tracks.values_mut().for_each(window);
 		self.steer.tracks.retain(|_, series| !series.is_empty());
@@ -1740,27 +1736,40 @@ fn since(from: Instant, to: Instant) -> i128 {
 	}
 }
 
-/// The upper envelope of `points`: the slope of its edge over their mean
+/// Keep the window in decode order for expiry and the hull. A change in which track sets
+/// the floor can put its next sample before the previous one.
+fn sample(series: &mut VecDeque<(f64, f64)>, point: (f64, f64)) {
+	if series.back().is_none_or(|&(x, _)| x <= point.0) {
+		series.push_back(point);
+	} else {
+		let index = series.partition_point(|&(x, _)| x <= point.0);
+		series.insert(index, point);
+	}
+}
+
+/// The upper envelope of the decode-ordered samples: the slope of its edge over their mean
 /// time, and where that edge's line is at `now`. A point below the envelope, as queueing
 /// leaves the floor, moves neither unless it lasts past the mean.
 fn envelope(points: &VecDeque<(f64, f64)>, now: f64) -> Option<(f64, f64)> {
-	// Floors arrive in measurement order. Their decode times may cross when the floor changes tracks.
-	let mut hull: Vec<_> = points.iter().copied().collect();
-	hull.sort_unstable_by(|(x, y), (u, v)| x.total_cmp(u).then_with(|| v.total_cmp(y)));
-	let mean = points.iter().map(|(x, _)| x).sum::<f64>() / points.len() as f64;
-	hull.dedup_by(|a, b| a.0 == b.0);
-	let mut n = 0;
-	for i in 0..hull.len() {
-		let (x, y) = hull[i];
-		while let [.., (x1, y1), (x2, y2)] = hull[..n]
+	let mut hull = Vec::with_capacity(points.len());
+	for &(x, y) in points {
+		if let Some(&(last, height)) = hull.last()
+			&& x == last
+		{
+			if y <= height {
+				continue;
+			}
+			hull.pop();
+		}
+		while let [.., (x1, y1), (x2, y2)] = hull[..]
 			&& (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1)
 		{
-			n -= 1;
+			hull.pop();
 		}
-		hull[n] = (x, y);
-		n += 1;
+		hull.push((x, y));
 	}
-	let ((x1, y1), (x2, y2)) = hull[..n]
+	let mean = points.iter().map(|(x, _)| x).sum::<f64>() / points.len() as f64;
+	let ((x1, y1), (x2, y2)) = hull
 		.windows(2)
 		.map(|edge| (edge[0], edge[1]))
 		.find(|((x1, _), (x2, _))| *x1 <= mean && mean <= *x2 && x2 > x1)?;
@@ -1783,7 +1792,10 @@ mod tests {
 
 	#[test]
 	fn envelope_keeps_the_upper_floor_when_sample_times_cross() {
-		let points = VecDeque::from([(0.0, 0.0), (3.0, 3.0), (1.0, 2.0), (1.0, -1.0)]);
+		let mut points = VecDeque::new();
+		for point in [(0.0, 0.0), (3.0, 3.0), (1.0, 2.0), (1.0, -1.0)] {
+			sample(&mut points, point);
+		}
 		assert_eq!(envelope(&points, 3.0), Some((0.5, 3.0)));
 	}
 
