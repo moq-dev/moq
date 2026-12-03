@@ -53,11 +53,11 @@ pub enum HandshakeError {
 
 	/// The SETTINGS were malformed.
 	#[error("settings: {0}")]
-	Settings(SettingsError),
+	Settings(#[source] SettingsError),
 
 	/// The CONNECT request was malformed, or the response could not be encoded.
 	#[error("connect: {0}")]
-	Connect(ConnectError),
+	Connect(#[source] ConnectError),
 
 	/// An HTTP status that does not fit the answer: accepting with anything but 200, or
 	/// rejecting with one outside 400 to 599.

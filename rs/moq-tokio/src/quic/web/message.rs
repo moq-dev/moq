@@ -25,9 +25,9 @@ pub struct ConnectRequest {
 
 impl ConnectRequest {
 	/// A request for `url`, offering no subprotocols and carrying no headers.
-	pub fn new(url: Url) -> Self {
+	pub fn new(url: impl Into<Url>) -> Self {
 		Self {
-			url,
+			url: url.into(),
 			protocols: Vec::new(),
 			headers: http::HeaderMap::new(),
 		}
