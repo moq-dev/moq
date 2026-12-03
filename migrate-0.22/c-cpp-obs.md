@@ -283,11 +283,11 @@ The advanced **Congestion control** setting (`quic_congestion_control`) stores `
 
 #### The keep-alive interval is the PING interval, and 0 is automatic ([#7449](https://github.com/moq-dev/moq/pull/7449), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. 0 now derives the interval from the effective idle timeout and is the new default instead of 3000. QUIC always sends pings. Set a positive interval for a fixed cadence. Over the WebSocket fallback, select **Custom** for **Idle timeout** and set both **Custom idle timeout (ms)** and **PING interval (ms)** to 0. The connection then sends no pings if the relay also has no idle timeout and leaves `quic.ping_interval` unset.
+The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. The new default is 0, which derives the interval from the effective idle timeout. QUIC also derives the cadence when the configured interval is at least as long as the effective idle timeout. Over the WebSocket fallback, select **Custom** for **Idle timeout** and set both **Custom idle timeout (ms)** and **PING interval (ms)** to 0. The connection then sends no pings if the relay also has no idle timeout and leaves `quic.ping_interval` unset.
 
 #### The idle timeout is per transport unless set to Custom ([#10367](https://github.com/moq-dev/moq/pull/10367))
 
-The advanced **Idle timeout** is a menu: **Per transport**, the default, keeps 10 s over QUIC and 30 s over the WebSocket fallback, and **Custom** applies **Custom idle timeout (ms)** (stored as `quic_idle_timeout_ms`, 0 never drops an idle connection) to both. A saved `quic_idle_timeout_ms` of 10000, the old default, becomes **Per transport**; any other saved value, 0 included, becomes **Custom** with that value.
+The advanced **Idle timeout** is a menu: **Per transport**, the default, keeps 10 s over QUIC and 30 s over the WebSocket fallback, and **Custom** applies **Custom idle timeout (ms)** (stored as `quic_idle_timeout_ms`) to both. A value of 0 disables the local idle timeout. The relay can still enforce its own limit. A saved `quic_idle_timeout_ms` of 10000, the old default, becomes **Per transport**. Any other saved value, including 0, becomes **Custom** with that value.
 
 #### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 
