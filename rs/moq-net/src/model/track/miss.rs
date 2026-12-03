@@ -155,7 +155,7 @@ struct Expiry {
 	budget: Budget,
 	edge: super::Edge,
 	wall: Option<crate::clock::Instant>,
-	idle: Option<Box<Idle>>,
+	idle: kio::Bridge<Option<Box<Idle>>>,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -1535,7 +1535,7 @@ impl Misses {
 				budget: drift.budget.clone(),
 				edge: drift.edge.clone(),
 				wall: None,
-				idle: None,
+				idle: kio::Bridge::default(),
 			})
 		});
 		if expiry.budget != drift.budget || expiry.edge != drift.edge {
@@ -1543,24 +1543,29 @@ impl Misses {
 			expiry.edge = drift.edge.clone();
 			expiry.track.reset();
 		}
-		if !Idle::parked(&expiry.idle, (), waiter)
-			|| expiry.wall.is_some_and(|at| state.read().cache.pool().now_wall() >= at)
-		{
-			expiry.track.reset();
-		}
-		// The cursor already waits for the track changes it needs. Inspect its revision
-		// without waking it for unrelated writes. Groups and clocks notify the nested waiter.
-		let _ = expiry.track.poll(&kio::Waiter::noop(), |state| {
-			let mut idle = Idle::start(&mut expiry.idle, waiter);
-			expiry.wall = None;
-			let parked = idle.waiter();
-			let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
-			if let Some(at) = expiry.wall {
-				state.cache.watch_wall(at, parked);
+		// Group and drop reads share the scan. Either can park on it before the
+		// other runs, and both must still wake when the same fill expires.
+		expiry.idle.poll(waiter, |slot, cx| {
+			let task = kio::Waiter::new(cx.waker().clone());
+			if !Idle::parked(slot, (), &task)
+				|| expiry.wall.is_some_and(|at| state.read().cache.pool().now_wall() >= at)
+			{
+				expiry.track.reset();
 			}
-			self.settle_expired(state, drift, given_up, stale, arrived);
-			idle.finish(&mut expiry.idle, (), reusable);
-			Poll::<()>::Pending
+			// The cursor already waits for the track changes it needs. Inspect its revision
+			// without waking it for unrelated writes. Groups and clocks notify the nested waiter.
+			let _ = expiry.track.poll(&kio::Waiter::noop(), |state| {
+				let mut idle = Idle::start(slot, &task);
+				expiry.wall = None;
+				let parked = idle.waiter();
+				let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
+				if let Some(at) = expiry.wall {
+					state.cache.watch_wall(at, parked);
+				}
+				self.settle_expired(state, drift, given_up, stale, arrived);
+				idle.finish(slot, (), reusable);
+				Poll::<()>::Pending
+			});
 		});
 		self.expiry = self.is_waiting().then_some(expiry);
 	}
