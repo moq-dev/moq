@@ -828,15 +828,6 @@ function enclosingSync(element: Element): MoqSync | undefined {
 		const root = node.getRootNode();
 		// A shadow root is never the node itself; a detached `<a href>` is its own root, with a string `host`.
 		const shadow = root !== node && "host" in root ? (root as ShadowRoot) : undefined;
-		// A child of an open shadow host that no slot takes isn't rendered, so no group holds it, as one
-		// named for a slot a `<moq-sync>` doesn't have. A closed host can't be told apart, so its children
-		// are walked through it.
-		const inner = node.parentElement?.shadowRoot;
-		if (!node.assignedSlot && inner) {
-			// Its component may render a slot for it later, which only its own shadow root hears.
-			hear(inner);
-			return undefined;
-		}
 		const parent = node.assignedSlot ?? node.parentElement ?? shadow?.host ?? null;
 		if (!parent) return undefined;
 		if (parent instanceof MoqSync) return parent;
@@ -852,17 +843,6 @@ const connectedWatches = new Set<MoqWatch>();
 
 function relinkAll(): void {
 	for (const watch of connectedWatches) watch.relink();
-}
-
-// The shadow roots whose slot changes relink every watch: a `slotchange` stays in the tree it fires
-// in, so a component inside a `<moq-sync>` that renders a slot for a waiting `<moq-watch>` only later
-// tells no `<moq-sync>`. A listener lives as long as its root.
-const heard = new WeakSet<ShadowRoot>();
-
-function hear(root: ShadowRoot): void {
-	if (heard.has(root)) return;
-	heard.add(root);
-	root.addEventListener("slotchange", relinkAll);
 }
 
 // `<moq-sync>`'s default style, one constructed sheet per document, which needs no inline-style
