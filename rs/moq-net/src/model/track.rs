@@ -2494,6 +2494,7 @@ impl TrackState {
 		if hole == Some(Hole::Skip) {
 			let lent = self.lent.get_mut().unwrap_or_else(PoisonError::into_inner);
 			lent.retain(|key| !groups.contains(&key));
+			self.cache.skip_largest(&groups);
 		}
 		if hole.as_ref().is_none_or(|hole| hole.stale_budget().is_none())
 			&& self
@@ -5230,7 +5231,8 @@ impl TrackState {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn report_answer(&self, largest: Option<Position>, finished: Option<bool>) {
 		if let (Some(largest), Some(finished)) = (largest, finished) {
-			self.cache.report_largest(largest, finished);
+			self.cache
+				.report_largest(largest, finished, self.skipped(largest.group));
 		}
 	}
 
@@ -7168,7 +7170,7 @@ impl Producer {
 	/// hint about the edge: it never makes the frame readable.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn report_largest(&self, largest: Position, finished: bool) {
-		self.state.read().cache.report_largest(largest, finished);
+		self.state.read().report_answer(Some(largest), Some(finished));
 	}
 
 	/// Whether readers may take from the cache; see [`Self::set_idle`].
@@ -18050,6 +18052,23 @@ mod test {
 			Poll::Ready(Some(Position { group: 0, frame: 1 }))
 		);
 		again.finish().unwrap();
+		assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
+	}
+
+	#[test]
+	fn skipping_the_largest_settles_the_reader_at_the_end() {
+		let mut producer = track_producer("test", Info::default());
+		let group = framed(&producer, 0, 1);
+		producer.finish_at(Position::group(1)).unwrap();
+
+		let mut reader = producer.consume();
+		let noop = kio::Waiter::noop();
+		assert_eq!(reader.poll_largest(&noop), Poll::Ready(Some(Position::group(0))));
+		let (flag, waiter) = Flag::waiter();
+		assert!(reader.poll_largest(&waiter).is_pending());
+
+		group.skip();
+		assert!(flag.take(), "the skip woke the reader");
 		assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 	}
 
@@ -44521,6 +44540,28 @@ mod test {
 		fill.refuse_groups(1..2, Error::Unsupported);
 		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
+	}
+
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		let dynamic = producer.requests();
+		producer.set_idle();
+		producer.set_fed(Fed::none());
+		let mut reader = producer.subscribe(replay().ordered(Order::Descending).with_range(0..2));
+		assert_eq!(read_now(&mut reader, false), None);
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the holes are asked at once")
+			.unwrap();
+		assert_eq!(fill.next_run(), Some(0..2));
+		assert_eq!(fill.wanted(), Some(1));
+
+		fill.group(1).reject_old(Duration::from_secs(1));
+
+		assert_eq!(fill.wanted(), Some(0));
 	}
 
 	/// A fetch of a group above the newest held, below the largest the upstream reported, that

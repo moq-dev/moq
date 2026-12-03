@@ -439,6 +439,8 @@ export interface DropRun extends Run, Hole {
 	received?: boolean;
 	/** The reader's own fill refused it: a verdict for it whatever it reads, until it widens. */
 	own?: boolean;
+	/** The fill's original error, which its fetch caller reads. */
+	refusal?: Error;
 }
 
 /** A group a subscriber holds unread, and whether it is whole from the frame asked. */
@@ -463,6 +465,7 @@ export function sameHole(a: DropRun, b: DropRun): boolean {
 		a.reason === b.reason &&
 		a.maxAge === b.maxAge &&
 		a.cap === b.cap &&
+		a.refusal === b.refusal &&
 		!a.received === !b.received &&
 		!a.own === !b.own
 	);
@@ -477,7 +480,7 @@ export function insertDrop(
 	drops: readonly DropRun[],
 	start: bigint,
 	end: bigint,
-	hole: Hole & { received?: boolean; own?: boolean },
+	hole: Omit<DropRun, keyof Run>,
 ): DropRun[] {
 	if (start >= end) return [...drops];
 	const next = removeRun(drops, start, end);
@@ -491,6 +494,7 @@ export function insertDrop(
 		cap: hole.cap,
 		received: hole.received,
 		own: hole.own,
+		refusal: hole.refusal,
 	});
 	const merged: DropRun[] = [];
 	for (const run of next) {
@@ -589,7 +593,7 @@ export type Recv =
 	 * the group this cursor held failed: the copy's word, which another route or fill may still
 	 * answer, not a verdict the track recorded.
 	 */
-	| ({ kind: "drop"; start: bigint; end: bigint; failed?: boolean } & Hole)
+	| ({ kind: "drop"; start: bigint; end: bigint; failed?: boolean; refusal?: Error } & Hole)
 	/** Nothing readable, but the track is live and may produce more. */
 	| { kind: "idle" }
 	/** The producer finished, yet groups above the cap are still held: raising it releases them. */
@@ -772,6 +776,8 @@ export interface ResumeSource {
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
 	 */
 	exhausted(delivered: Delivered, ordered: boolean): boolean;
+	/** Whether any copy holds a group in `[start, end)` that `delivered` lacks. Mirrors the Rust `Subscriber::has_unread_group`. */
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean;
 	/**
 	 * Whether every key of `gaps`, which the logical reader (`delivered`) lacks, is accounted for:
 	 * under the serving copy's resume point by the copies it replaced, and above it by the serving

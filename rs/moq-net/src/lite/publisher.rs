@@ -14045,26 +14045,33 @@ mod serve_group_test {
 	}
 
 	/// SUBSCRIBE_START says whether its largest group ended: one closed or finished here, or one
-	/// the source said ended, but not one still open.
+	/// the source said ended. Open and skipped groups both report Largest Ended = 0.
 	#[kio::test]
 	async fn lite07_start_says_whether_the_largest_ended() {
-		for (case, ended) in [("open", false), ("closed", true), ("reported", true)] {
-			let track = track::Producer::new(
+		for (case, ended) in [
+			("open", false),
+			("closed", true),
+			("reported", true),
+			("skipped", false),
+		] {
+			let mut track = track::Producer::new(
 				Arc::new(broadcast::Info::default()),
 				"test",
 				crate::track::Info::timed(),
 			);
-			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			write_group(&mut track, 0, 0);
+			let position = track::Position::group(4);
+			let mut group = track.create_empty(group::Info { start: position.group }).unwrap();
 			group
-				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
 				.unwrap();
 			match case {
 				"closed" => drop(group.finish().unwrap()),
-				"reported" => track.report_largest(track::Position { group: 0, frame: 0 }, true),
+				"reported" => track.report_largest(position, true),
+				"skipped" => group.skip(),
 				_ => {}
 			}
-			let subscriber = track.subscribe(None);
-			let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+			let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(Some(0), 0, None, None)]);
 			while run.answer.resolved().is_none() {
 				assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 			}
@@ -14075,11 +14082,12 @@ mod serve_group_test {
 			let lite::SubscribeResponse::Start(start) = msg else {
 				panic!("expected SUBSCRIBE_START, got {msg:?}");
 			};
-			let largest = lite::Largest {
-				position: track::Position { group: 0, frame: 0 },
-				ended,
-			};
-			assert_eq!(start.largest, lite::Edge::Largest(largest), "{case}");
+			assert_eq!(start.start, Some(0), "{case}");
+			assert_eq!(
+				start.largest,
+				lite::Edge::Largest(lite::Largest { position, ended }),
+				"{case}"
+			);
 		}
 	}
 

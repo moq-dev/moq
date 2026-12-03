@@ -813,8 +813,8 @@ struct Copy {
 	backfill: bool,
 	/// Asked only for groups under the serving copy's resume point. They come as fills under
 	/// where the track's live feed starts, which [`track::Consumer::may_land`] never waits
-	/// for, so a bounded reader waits for what only they may deliver until its own
-	/// subscription accounts for it, it fails, or the reader's budget passes.
+	/// for, so the reader waits for what only they may deliver until its own subscription
+	/// accounts for it, it fails, or the reader's budget passes.
 	fills: bool,
 	/// The frames of the group at `floor` the reader already held when this copy was asked,
 	/// so it asks for that group from the next frame; see [`Reader::resume_at`].
@@ -1296,9 +1296,9 @@ struct Retain<'a> {
 	edge: Option<u64>,
 	delivered: &'a Delivered,
 	out: &'a [(u64, Weak<()>)],
-	/// What a bounded reader lacks under the serving copy's resume point that only a fill may
-	/// still deliver: no copy holds it, no other replaced copy still feeds it, and no copy
-	/// declared it skipped. Empty for an unbounded reader, which no gap ends early.
+	/// What the reader lacks under the serving copy's resume point that only a fill may still
+	/// deliver: no copy holds it, no other replaced copy still feeds it, and no copy declared
+	/// it skipped. Empty while no copy fills.
 	owed: &'a RangeSet<u64>,
 	/// What the reader recorded skipped or a copy declared skipped, under the replaced copies'
 	/// caps: no copy waits for it.
@@ -3018,9 +3018,9 @@ impl Reader {
 				.max_by_key(|(_, copy)| copy.end().unwrap_or(u64::MAX))
 				.map(|(index, _)| index)
 		});
-		// Only a bounded window ends on what it was handed out, so only there may a fill let
-		// go early lose a group for good.
-		let owed = match self.window.end().is_some() && self.copies.iter().any(|copy| copy.fills) {
+		// Only a fill may still deliver what the reader lacks under the resume point: let go
+		// early, nothing asks the route for it again, bounded window or not.
+		let owed = match self.copies.iter().any(|copy| copy.fills) {
 			true => self.owed(delivered, waiter),
 			false => RangeSet::new(),
 		};
@@ -3654,11 +3654,10 @@ impl Reader {
 			{
 				self.refused = Some((copy.generation, floor..end));
 			}
-			// A bounded window ends on what it was handed out, so a replaced copy that ran out
-			// short of a group the reader lacks under its bound has that group asked again: a
-			// fill let go while that copy still fed it would otherwise leave it unasked.
-			let ran_short =
-				copy.replaced && !copy.fills && matches!(copy.done, Some(Ok(_))) && self.window.end().is_some();
+			// A replaced copy that ran out short of a group the reader lacks has that group
+			// asked again: a fill let go while that copy still fed it would otherwise leave it
+			// unasked.
+			let ran_short = copy.replaced && !copy.fills && matches!(copy.done, Some(Ok(_)));
 			let rearm = (late && serving && copy.floor.is_some()) || failed || ran_short;
 			// A walk of the whole route: one an edit queued for its own ranges starts above what
 			// this copy was left to drain.
@@ -11136,6 +11135,69 @@ mod test {
 		assert_eq!(read, [1, 2, 3]);
 	}
 
+	/// A history range an edit adds under the serving copy's resume point, beside an unbounded
+	/// one, keeps its backfill until the route answers it. That route's feed starts at the
+	/// resume point, so nothing below it lands live: only the backfill's answer says what the
+	/// added range, already placed below the resume point, holds.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_history_range_added_beside_an_unbounded_one_keeps_its_backfill() {
+		const K: u64 = 1_000_000;
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let join = Subscription::default().with_ranges([track::Range {
+			start: crate::track::Start::Live {
+				min: Some(Duration::from_secs(30)),
+				max: None,
+			},
+			end: None,
+			order: track::Order::Ascending,
+			..Default::default()
+		}]);
+		let mut sub = logical.consume().subscribe(join).now_or_never().unwrap().unwrap();
+		write(&a, K);
+		assert_eq!(drain(&mut sub, false), [K]);
+		let mut b = received_copy();
+		routes.serve(b.consume());
+		write(&b, K + 1);
+		assert_eq!(drain(&mut sub, false), [K + 1]);
+		assert!(!asked_for(&b, K - 1), "{:?}", b.subscription());
+		b.start_at(K).unwrap();
+		sub.edit(track::Edit {
+			placed: Default::default(),
+			retire: vec![0],
+			add: vec![
+				(
+					1,
+					track::Range {
+						order: track::Order::Ascending,
+						..track::Range::ALL
+					},
+				),
+				(
+					2,
+					track::Range {
+						start: crate::track::Start::Time(0),
+						end: Some(K - 1),
+						order: track::Order::Ascending,
+						..Default::default()
+					},
+				),
+			],
+		})
+		.unwrap();
+		for _ in 0..3 {
+			assert!(sub.poll_recv_group(&fresh()).is_pending());
+			assert!(asked_for(&b, 0), "{:?}", b.subscription());
+		}
+		// The route's answer accounts for the range, and the backfill goes.
+		b.skip_groups(0..K);
+		assert!(sub.poll_recv_group(&fresh()).is_pending());
+		assert!(!asked_for(&b, 0), "{:?}", b.subscription());
+	}
+
 	/// A range an edit adds asks the serving route only from its own start: a gap an older range
 	/// still has under the resume point was judged when the route changed, and its answer
 	/// stands.
@@ -16459,6 +16521,36 @@ mod test {
 			sub.poll_recv_group(&fresh()).is_pending(),
 			"only the fill may deliver 3"
 		);
+		write(&b, 3);
+		assert_eq!(drain(&mut sub, false), [3]);
+	}
+
+	/// An unbounded read asks the serving route again for a group a replaced copy gave up and
+	/// then ran out past, as a bounded one does: its downstream reader may still be owed it.
+	#[test]
+	fn an_unbounded_read_asks_again_for_a_group_a_drained_replaced_copy_lacks() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		for key in [0, 1, 2, 4] {
+			write(&a, key);
+		}
+		let mut got = drain(&mut sub, false);
+		got.sort_unstable();
+		assert_eq!(got, [0, 1, 2, 4]);
+		let mut b = received_copy();
+		routes.serve(b.consume());
+		// Its live feed starts at the resume point, so 3 comes only as a fill.
+		b.start_at(4).unwrap();
+		write(&b, 5);
+		assert_eq!(drain(&mut sub, false), [5]);
+		// The old route gives 3 up and finishes, so it ran out under its cap without it.
+		a.drop_groups(3..4);
+		let _finished = a.finish().unwrap();
+		assert!(sub.poll_recv_group(&fresh()).is_pending());
+		assert!(asked_for(&b, 3), "{:?}", b.subscription());
 		write(&b, 3);
 		assert_eq!(drain(&mut sub, false), [3]);
 	}

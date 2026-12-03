@@ -7440,6 +7440,74 @@ mod tests {
 		bytes
 	}
 
+	#[kio::test]
+	async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
+		let version = Version::Lite07;
+		let ceiling = Duration::from_secs(2);
+		let info = track::Info::default().with_max_age(None);
+		for (bound, age) in [
+			(Some(ceiling), Duration::from_secs(1)),
+			(Some(ceiling), Duration::from_secs(3)),
+			(None, Duration::from_secs(1)),
+		] {
+			let responses = encode_responses(
+				version,
+				[
+					lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: Some(4),
+						largest: lite::Edge::Unknown,
+					}),
+					lite::SubscribeResponse::Old(lite::SubscribeOld {
+						groups: 4..5,
+						max_age: age,
+					}),
+				],
+			);
+			let session = crate::lite::test_transport::ScriptedSession::eof(responses);
+			let serve = serve_over(session, version);
+			let copy = track::Producer::new(
+				Arc::new(crate::broadcast::Info {
+					cache_duration: bound,
+					..Default::default()
+				}),
+				"video",
+				info.clone(),
+			);
+			copy.received();
+			copy.anchored();
+			copy.answers_joins();
+			copy.set_fed(track::Fed::none());
+			let dynamic = copy.requests();
+			let fetch = copy.consume().fetch_group(4, None);
+			let request = dynamic.requested_fill_group().await.unwrap();
+			let mut run = SubFillRun::new(serve, request, FetchInfo::Known(info.clone()));
+			let waiter = kio::Waiter::noop();
+			assert!(kio::Task::poll(&mut run, &waiter).is_ready());
+			assert!(matches!(fetch.await, Err(Error::Stream(crate::StreamError::Old))));
+
+			let lag = Some(Duration::from_secs(10));
+			let reader = |max| {
+				let reader = copy.subscribe(track::Subscription::default().with_ranges([track::Range::from(
+					track::Start::Live {
+						min: lag,
+						max: Some(max),
+					},
+				)]));
+				copy.answer_join(lag, None, Some(4), Duration::MAX);
+				reader
+			};
+			let judged = bound.map_or(age, |bound| bound.min(age));
+			assert_eq!(
+				reader(judged).poll_drop(&waiter),
+				Poll::Ready((4..5, track::Hole::stale(judged)))
+			);
+			if age < ceiling {
+				assert!(reader(ceiling).poll_drop(&waiter).is_pending());
+			}
+		}
+	}
+
 	/// A recovery asks at its reader's priority, oldest first: the policy its range carries,
 	/// which the SUBSCRIBE's own priority and order are read off.
 	#[kio::test]
@@ -18050,12 +18118,8 @@ impl kio::Task for SubFillRun {
 								req.drop_groups(dropped.groups);
 							}
 						}
-						// A stale verdict holds only under the max age it was judged by, as does every
-						// drop before lite-07, which only ever named staleness.
-						Recv::Message(
-							lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups })
-							| lite::SubscribeResponse::Old(lite::SubscribeOld { groups, .. }),
-						) => {
+						// Before lite-07, a drop only ever named staleness, without a Max Age.
+						Recv::Message(lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups })) => {
 							if let Ok(mut tail) = self.tail.write() {
 								tail.account(groups.clone(), now);
 							}
@@ -18063,6 +18127,16 @@ impl kio::Task for SubFillRun {
 								&& let Some(req) = self.take_unaccepted()
 							{
 								req.reject(Error::Stream(crate::StreamError::Old));
+							}
+						}
+						Recv::Message(lite::SubscribeResponse::Old(old)) => {
+							if let Ok(mut tail) = self.tail.write() {
+								tail.account(old.groups.clone(), now);
+							}
+							if old.groups.contains(&key)
+								&& let Some(req) = self.take_unaccepted()
+							{
+								req.reject_old(old.max_age);
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {

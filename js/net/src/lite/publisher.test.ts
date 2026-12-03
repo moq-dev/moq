@@ -5414,9 +5414,9 @@ test.each([0, 1])("lite draft-07 reports the cached largest position when starti
 // A relay that holds only the first group of a backlog answers with the largest its source
 // reported, so a live joiner downstream starts at the newest group rather than the oldest one
 // the budget serves, and says whether the source reported that group ended.
-test.each([false, true])(
-	"lite draft-07 reports the source's largest position past what a relay holds, ended %p",
-	async (ended) => {
+test.each(["open", "ended", "skipped"])(
+	"lite draft-07 reports the source's %s largest position past what a relay holds",
+	async (state) => {
 		const version = Version.DRAFT_07;
 		const pair = createMockTransportPair(ALPN_07_WIP);
 		const origin = new OriginProducer();
@@ -5424,7 +5424,9 @@ test.each([false, true])(
 		const broadcast = publish(origin, Path.from("relayed"));
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 		// The source answered with group 4 as its largest; only group 0 has landed.
+		const ended = state === "ended";
 		hooks.reportedLargest(track, { group: 4n, frame: 0 }, ended);
+		if (state === "skipped") hooks.skipTrackGroups(track, 4n, 5n);
 		const group = hooks.createEmpty(track, 0n);
 		group.writeFrame(textFrame("oldest"));
 		group.finish();
@@ -5432,7 +5434,7 @@ test.each([false, true])(
 		const server = await Stream.accept(pair.server, version);
 		if (!server) throw new Error("missing subscribe stream");
 		const running = publisher.runSubscribe(
-			replaySubscribe({ id: 0n, broadcast: Path.from("relayed"), track: "video", priority: 0 }),
+			replaySubscribe({ id: 0n, broadcast: Path.from("relayed"), track: "video", priority: 0, startGroup: 0n }),
 			server,
 		);
 		try {

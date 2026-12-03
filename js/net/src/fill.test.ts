@@ -634,8 +634,7 @@ test("fill: a refusal fails the readers waiting now, and a later reader asks aga
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(2n, 3n, refusal);
 	fill.close();
-	// A refusal holds no code of its own: the reader reads the keys not found.
-	await expect(waiting).rejects.toBeInstanceOf(NotFound);
+	await expect(waiting).rejects.toBe(refusal);
 
 	const later = wireOf(broadcast).fetchGroup("video", 2n);
 	const again = await requests.requestedFill();
