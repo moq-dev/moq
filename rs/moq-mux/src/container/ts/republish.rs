@@ -414,10 +414,9 @@ mod tests {
 		assert!(delivered(&finished.stats()));
 	}
 
-	/// A switch the input ends while judging is found by `finish`, which republishes the
-	/// broadcast after it rather than drop it.
+	/// The new PAT resolves a switch even when none of the old clock or media PIDs return.
 	#[test]
-	fn a_switch_found_at_the_end_republishes() {
+	fn a_pid_changing_switch_republishes_on_decode() {
 		let origin = crate::source::produce_origin();
 		let mut republish = Republish::new(
 			origin,
@@ -428,9 +427,15 @@ mod tests {
 		.unwrap();
 		let first = republish.identity();
 		let decoded = republish.decode(&flagged_switch()).unwrap();
-		assert!(decoded.is_none(), "the switch is still judged: {decoded:?}");
+		assert!(matches!(
+			decoded.unwrap().step,
+			Step::Identity {
+				transport_stream_id: 7,
+				program_number: 1
+			}
+		));
 		let finished = republish.finish().unwrap();
-		assert_ne!(finished.route.identity(), first, "the finish republished");
+		assert_ne!(finished.route.identity(), first, "the switch republished");
 		assert!(
 			delivered(&finished.stats()),
 			"the next identity read the input after the step"
