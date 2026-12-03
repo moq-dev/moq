@@ -58,9 +58,9 @@ focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
 only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
 needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
-blockers: moq's release checks, which every release candidate runs on itself
-(decided 2026-12-01), the failures and flakes that turn them red, and the
-cut's other m0 `Required` entries. m2 holds the breaking changes
+blockers: the failures and flakes that turn moq's release checks red, and the
+cut's other m0 `Required` entries (the release checks themselves left m0 and
+the cut on 2026-12-03). m2 holds the breaking changes
 and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a

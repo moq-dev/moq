@@ -5,9 +5,8 @@
 Everything that blocks a release, of any kind: the cut, a release-plz patch,
 or a backport waits while m0 holds a quest (decided 2026-12-01, see the
 [questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
-operational work: moq's release checks, which every release candidate runs on
-itself (decided 2026-12-01), the scheduled suites they share with Nightly
-passing, and the regressions and flakes a Nightly batch or release check finds
+operational work: the scheduled suites moq's release checks share with Nightly
+passing (the release checks themselves moved to m3 on 2026-12-03), and the regressions and flakes a Nightly batch or release check finds
 in one of those suites.
 Interop gates no release. CI cost and `release`-line work that need not block a
 release live in m3, including the ci epic.
