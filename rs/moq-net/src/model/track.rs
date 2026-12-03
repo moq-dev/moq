@@ -5441,12 +5441,23 @@ impl TrackState {
 
 	/// Reclaim group `key` at once, which its producer gave up for now: a reader owed it
 	/// misses it now rather than once a scan reclaims it, and a reader that judged it
-	/// cached would otherwise pass over it unread.
+	/// cached would otherwise pass over it unread. A copy held on it may still take the
+	/// group, so it stays until the last [`Hold`] goes.
 	pub(super) fn abandon_group(producer: &kio::Producer<Self>, key: u64) {
-		if let Ok(mut state) = Self::modify(producer)
-			&& state.lookup.get(&key).is_some_and(Slot::is_abandoned)
-		{
-			state.reclaim_aborted(key);
+		if let Ok(mut state) = Self::modify(producer) {
+			state.reclaim_abandoned(key);
+		}
+	}
+
+	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now, no copy held
+	/// on it may still take the group, and no unsettled end waits on it: there the slot keeps
+	/// the end from settling clean, leaving the outcome to the track's own abort or drop (see
+	/// [`Self::poll_outcome`]).
+	fn reclaim_abandoned(&mut self, key: u64) {
+		let holds_end =
+			self.outcome.end().is_some_and(|end| !end.settled()) && self.final_key().is_some_and(|fin| key < fin);
+		if !holds_end && !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
+			self.reclaim_aborted(key);
 		}
 	}
 
@@ -6107,6 +6118,8 @@ impl Drop for Hold {
 			}
 			if holds.get().is_empty() {
 				holds.remove();
+				// No copy took the group, so one given up for now is lost now.
+				state.reclaim_abandoned(self.key);
 			}
 		}
 	}
@@ -12747,14 +12760,18 @@ impl Cursor {
 				false => slots.rev().find(|slot| slot.is_walked()),
 			}
 			.map(Slot::serving);
-			let Some(group) = found else {
-				// Abandoned before it went out: lost to the cache, so a miss to judge again.
+			// What it passes over abandoned before it went out is lost to the cache, so a miss
+			// to judge again.
+			let mut pass = |span: ops::RangeInclusive<u64>| {
 				if let Some(misses) = &mut self.misses {
-					for (&key, _) in state.lookup.range(run.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+					for (&key, _) in state.lookup.range(span.clone()).filter(|(_, slot)| slot.is_abandoned()) {
 						misses.reopen(key..key.saturating_add(1));
 					}
 				}
-				self.filter.owed.remove(run);
+				self.filter.owed.remove(span);
+			};
+			let Some(group) = found else {
+				pass(run);
 				continue;
 			};
 			let scanned = match ascending {
@@ -12762,7 +12779,7 @@ impl Cursor {
 				false => group.start.checked_add(1).map(|above| above..=*run.end()),
 			};
 			if let Some(scanned) = scanned.filter(|scanned| !scanned.is_empty()) {
-				self.filter.owed.remove(scanned);
+				pass(scanned);
 			}
 			return Some(group.clone());
 		}

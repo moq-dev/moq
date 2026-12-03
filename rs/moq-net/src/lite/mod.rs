@@ -13,7 +13,7 @@
 	)
 )]
 
-#[cfg(test)]
+#[cfg(all(test, feature = "async"))]
 mod accounting_model;
 mod announce;
 mod auth;

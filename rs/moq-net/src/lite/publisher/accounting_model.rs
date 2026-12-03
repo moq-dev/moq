@@ -110,6 +110,8 @@ enum Op {
 	Skip,
 	/// The publisher abandons the open group (`group::Producer::abort`).
 	Abort,
+	/// The open group's stream from upstream resets (`recv::Group::abort`), as a relay's copy's does.
+	Reset,
 	/// The publisher drops the open group's producer, which abandons it too.
 	Drop,
 	/// A SUBSCRIBE_UPDATE adding a range.
@@ -315,6 +317,9 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 			}
 			Op::Skip => open.take()?.skip(),
 			Op::Abort => open.take()?.abort(),
+			Op::Reset => crate::recv::Group::new(open.take()?)
+				.abort(Error::Stream(StreamError::Cancel))
+				.ok()?,
 			Op::Drop => drop(open.take()?),
 			Op::Add(preset) => {
 				if live.len() >= RANGES {
@@ -605,6 +610,7 @@ impl Explore for Accounting {
 			Op::Finish,
 			Op::Skip,
 			Op::Abort,
+			Op::Reset,
 			Op::Grant,
 		]);
 		out.extend(Preset::ALL.map(Op::Add));
@@ -722,8 +728,8 @@ fn the_histories_reach_every_outcome() {
 	assert!(lost.streams.iter().any(|stream| stream.reset == Some(None)), "{lost:?}");
 }
 
-/// A group the subscription owes but has not handed out yet, aborted by its producer, is
-/// named in SUBSCRIBE_DROP rather than passed over: before, the run never named it, so the
+/// A group the subscription owes but has not handed out yet, aborted by its producer or reset
+/// upstream, is named in SUBSCRIBE_DROP rather than passed over: before, the run never named it, so the
 /// subscriber waited on it for good. Whether it waited for credit and gave way to a newer
 /// group, or arrived behind one waiting in the subscription's order.
 #[test]
@@ -735,6 +741,8 @@ fn an_owed_group_aborted_unread_is_dropped() {
 	};
 	let gave_way = quiet(&[Op::Open, Op::Write, Op::Abort], peer);
 	assert_eq!(dropped(&gave_way), [(0, 1)]);
+	let reset = quiet(&[Op::Open, Op::Write, Op::Reset], peer);
+	assert_eq!(dropped(&reset), [(0, 1)]);
 	let behind = quiet(
 		&[
 			Op::Add(Preset::Time),
