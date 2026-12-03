@@ -49,13 +49,6 @@ impl Version {
 		)
 	}
 
-	/// Whether a copy received over this version resolves relative and time range anchors
-	/// as its publisher would: the start resolves from the budget and the answer reports the
-	/// largest. Added in lite-07; an earlier copy refuses them.
-	pub(crate) fn resolves_anchors(self) -> bool {
-		self.resolves_start() && self.has_largest()
-	}
-
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
 	/// layout changes.
 	///

@@ -2596,10 +2596,7 @@ impl Request for SubscribeServe {
 							.max(track.latest_key())
 							.max(track.peek_largest().map(|largest| largest.group)),
 					};
-					// A legacy start serves from the first group at or after it, so the cursor
-					// never hands out the one before it: dropped here, it would stay consumed
-					// when an update lowers the floor to reach it.
-					let floor = cursor_floor(shared.version, bounds.groups().start(), latest).max(bounds.frames.floor);
+					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, steer_tx);
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
 					if let Some(update) = update {
@@ -4747,7 +4744,7 @@ fn position_group(group: group::Consumer, frames: &Frames, capped: bool) -> Opti
 
 /// Whether [`position_group`] can serve `group` at all.
 fn servable(group: &group::Consumer, frames: &Frames) -> bool {
-	group.start >= frames.floor && group.fetches_from(frames.start(group.start))
+	group.fetches_from(frames.start(group.start))
 }
 
 /// The frame bounds of a subscription, which the model leaves to the publisher: it reads
@@ -4761,9 +4758,6 @@ struct Frames {
 	first: Vec<(u64, u64)>,
 	/// Each group a range ends partway through, and the frame it stops before, by group.
 	stops: Vec<(u64, u64)>,
-	/// The lowest group a legacy wire's start serves: its start names the first group at or
-	/// after it, where the model's time start includes the group containing it.
-	floor: u64,
 }
 
 impl Frames {
@@ -4803,10 +4797,8 @@ impl Bounds {
 	/// time anchor both name a start. Lite-07 carries times, both ends inclusive, and a start
 	/// partway through a group as an absolute one.
 	///
-	/// A `legacy` wire (one without ranges) means its start as the first group starting at
-	/// or after it, never one before it that contains it, so the frames narrow to that
-	/// floor (see [`Frames::floor`]); and its range with no start takes the start
-	/// [`Self::legacy`] gives.
+	/// A `legacy` wire (one without ranges) carries only absolute anchors, and its range with
+	/// no start takes the start [`Self::legacy`] gives.
 	fn new(ranges: &[lite::Range], legacy: Option<crate::track::Start>) -> Self {
 		use crate::track::{Range, Start};
 
@@ -4851,23 +4843,17 @@ impl Bounds {
 					max,
 				},
 			};
-			if legacy.is_some()
-				&& let Some(lite::Anchor::Absolute(start)) = range.start
-			{
-				bounds.frames.floor = bounds.frames.floor.max(start.group);
-			}
 			let position = match range.start {
 				Some(lite::Anchor::Absolute(start) | lite::Anchor::Joined { at: start, .. }) if start.frame != 0 => {
 					Some((start.group, start.frame))
 				}
 				_ => None,
 			};
+			// A position matches the exact group, never falling back to an earlier group whose span
+			// contains it, so place it directly: a legacy start names the first group at or after
+			// it alike.
 			let joined = match range.start {
-				Some(lite::Anchor::Joined { at, .. }) => Some(at.group),
-				// Lite-07 Position matches the exact group (never falling back to an earlier group
-				// whose span contains it), so place it directly. Pre-lite-07 named starts without a
-				// max age are history floors, not exact placements.
-				Some(lite::Anchor::Absolute(at)) if legacy.is_none() || legacy_max.is_some() => Some(at.group),
+				Some(lite::Anchor::Joined { at, .. } | lite::Anchor::Absolute(at)) => Some(at.group),
 				_ => None,
 			};
 			let mut stop = None;
@@ -8850,30 +8836,20 @@ mod serve_group_test {
 		assert_eq!(joined(0).frames, Frames::default());
 	}
 
-	/// A wire without ranges means its start as the first group at or after it, so the
-	/// frames floor there; lite-07 names the group containing it, with no floor.
+	/// A wire without ranges means its start as the first group at or after it, which is
+	/// where a lite-07 Position places its range: never at an earlier group containing it.
 	#[test]
-	fn a_legacy_start_floors_at_its_group() {
+	fn a_legacy_start_is_placed_at_its_group() {
 		let start = [lite::Range {
 			start: Some(lite::Anchor::Absolute(track::Position { group: 5, frame: 0 })),
 			end: None,
 			..lite::Range::OPEN
 		}];
 		let legacy = Bounds::new(&start, Some(crate::track::Start::Oldest));
-		assert_eq!(legacy.ranges[0].start, crate::track::Start::Time(5));
-		assert_eq!(legacy.frames.floor, 5);
-		assert_eq!(Bounds::new(&start, None).frames.floor, 0);
-
-		// Sparse starts 4 and 7 with a legacy start of 5 serve 7, never 4 which contains 5.
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info::timed(),
-		);
-		let four = track.append_empty(Timestamp::from_millis(4).unwrap()).unwrap();
-		let seven = track.append_empty(Timestamp::from_millis(7).unwrap()).unwrap();
-		assert!(position_group(four.consume(), &legacy.frames, true).is_none());
-		assert!(position_group(seven.consume(), &legacy.frames, true).is_some());
+		let ranged = Bounds::new(&start, None);
+		assert_eq!(legacy.ranges, ranged.ranges);
+		assert_eq!(legacy.placed, [(0, 5)].into());
+		assert_eq!(legacy.placed, ranged.placed);
 	}
 
 	/// Before lite-07, one max age bounds a named start too, so the start is a live join placed
@@ -8900,7 +8876,6 @@ mod serve_group_test {
 		);
 		assert_eq!(legacy.ranges, joined.ranges);
 		assert_eq!(legacy.placed, joined.placed);
-		assert_eq!(legacy.frames.floor, 5);
 	}
 
 	/// A range inside one group keeps both of its bounds there.

@@ -16205,25 +16205,18 @@ impl ServeLoop {
 		// nor reads the live edge from what lands before the upstream says where it is.
 		let serving = request.stage(info);
 		serving.received();
-		match serve.subscriber.version.has_ranges() {
-			true => serving.await_edge(),
-			false => serving.edge_from_groups(),
-		}
-		if serve.subscriber.version.resolves_anchors() {
-			serving.anchored();
-		}
-		// Lite-07 names every start, so the copy waits for its wire rather than a grace.
-		if serve.subscriber.version.has_skip() {
-			serving.proven();
-		}
-		// A wire whose ranges carry each live join answers where each starts, which alone
-		// places a reader's.
 		if serve.subscriber.version.has_ranges() {
+			serving.await_edge();
+			serving.anchored();
+			// Lite-07 names every start, so the copy waits for its wire rather than a grace.
+			serving.proven();
+			// Its ranges carry each live join and answer where each starts, which alone places
+			// a reader's.
 			serving.answers_joins();
-		}
-		// A wire without ranges starts a time anchor at the first group at or after it, so
-		// its readers do too, rather than at an earlier group the copy happens to hold.
-		if !serve.subscriber.version.has_ranges() {
+		} else {
+			serving.edge_from_groups();
+			// The wire's publisher starts a time at the first group at or after it, so its
+			// readers do too, rather than at an earlier group the copy happens to hold.
 			serving.starts_at_keys();
 		}
 		if serve.subscriber.version.fills_from_start() {
