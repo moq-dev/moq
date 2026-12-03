@@ -336,12 +336,10 @@ fn bench_reset_debt(c: &mut Criterion<ThreadCpu>) {
 							// Read the resets, freeing the streams, and restore the window.
 							let conn = pair.server.conn();
 							while let Some(id) = conn.streams().accept(Dir::Uni) {
-								let mut stream = conn.recv_stream(id);
 								assert!(matches!(
-									stream.poll_lease(&kio::Waiter::noop(), 1),
-									Poll::Ready(Err(recv::Error::Reset))
+									conn.recv_stream(id).poll_lease(&kio::Waiter::noop(), 1),
+									Poll::Ready(Err(recv::Error::Reset(_)))
 								));
-								assert!(stream.received_reset().unwrap().is_some());
 							}
 							let mut limits = kuic::Limits::default();
 							limits.receive_window = std::num::NonZeroU64::new(window as u64);

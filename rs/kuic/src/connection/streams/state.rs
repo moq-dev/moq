@@ -1775,9 +1775,12 @@ mod tests {
 								recv(&mut server, &mut pending, id).stop(0u32.into()).unwrap();
 							} else {
 								let _ = server.received_reset(reset_at(id, 7, packets as u32, None)).unwrap();
+								let mut stream = recv(&mut server, &mut pending, id);
+								assert_eq!(stream.received_reset(), Ok(Some(7u32.into())));
+								// Reading to the reset frees the stream.
 								assert_eq!(
-									recv(&mut server, &mut pending, id).received_reset(),
-									Ok(Some(7u32.into()))
+									stream.test_reader().next(usize::MAX),
+									Err(recv::Error::Reset(7u32.into()))
 								);
 							}
 							assert!(server.recv.capacity() <= server.recv.len() * 4);
@@ -2546,9 +2549,8 @@ mod tests {
 		assert_eq!(recv.state.local_max_data - initial_max, 3072);
 		recv.release(tail);
 		assert_eq!(recv.state.local_max_data - initial_max, 4096);
-		assert_eq!(recv.lease(1).err(), Some(crate::recv::Error::Reset));
-
-		assert_eq!(recv.received_reset(), Ok(Some(0u32.into())));
+		assert_eq!(recv.lease(1).err(), Some(crate::recv::Error::Reset(0u32.into())));
+		assert_eq!(recv.received_reset(), Err(crate::recv::Error::Closed));
 		assert_eq!(client.data_recvd, 4096);
 		assert_eq!(client.local_max_data - initial_max, 4096);
 	}
@@ -3900,8 +3902,12 @@ mod tests {
 		};
 
 		let end = end.map(|err| {
-			assert_eq!(err, recv::Error::Reset);
-			recv.received_reset().unwrap().expect("reset")
+			let recv::Error::Reset(code) = err else {
+				panic!("read failed: {err}");
+			};
+			// The read that reached the reset freed the stream.
+			assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
+			code
 		});
 		(read, end)
 	}
@@ -3949,7 +3955,12 @@ mod tests {
 		let mut lease = stream.lease(1).unwrap();
 		lease.advance(3);
 		stream.release(lease);
-		assert!(stream.poll_received_reset(&kio::Waiter::noop()).is_pending());
+		// Observed at once, and again, without taking the rest of the prefix.
+		assert_eq!(
+			stream.poll_received_reset(&kio::Waiter::noop()),
+			Poll::Ready(Ok(7u32.into()))
+		);
+		assert_eq!(stream.received_reset(), Ok(Some(7u32.into())));
 		assert_eq!(drain(&mut client, id), (7, Poll::Ready(7u32.into())));
 	}
 
@@ -4495,7 +4506,10 @@ mod tests {
 
 			if reset_first {
 				reset(&mut client, id, 128);
-				assert_eq!(wait(&mut client, id, 33), Poll::Ready(Err(recv::Error::Reset)));
+				assert_eq!(
+					wait(&mut client, id, 33),
+					Poll::Ready(Err(recv::Error::Reset(0u32.into())))
+				);
 				assert_eq!(client.local_max_data, initial + 128 - 32, "all but the lease");
 			}
 			let _ = stop(&mut client, id, 0);
@@ -4998,7 +5012,7 @@ mod tests {
 		assert_eq!(client.credit_stats().evicted, 0);
 		assert_eq!(
 			wait(&mut client, ids[0], WINDOW as usize + 1),
-			Poll::Ready(Err(recv::Error::Reset))
+			Poll::Ready(Err(recv::Error::Reset(0u32.into())))
 		);
 	}
 
@@ -5482,7 +5496,10 @@ mod tests {
 		assert!(matches!(wait(&mut client, waiting, room), Poll::Pending));
 		assert_eq!(client.credit_stats().evicted, 1);
 		assert_eq!(wait(&mut client, waiting, 1), Poll::Ready(Err(recv::Error::Evicted)));
-		assert_eq!(wait(&mut client, reset_id, 1), Poll::Ready(Err(recv::Error::Reset)));
+		assert_eq!(
+			wait(&mut client, reset_id, 1),
+			Poll::Ready(Err(recv::Error::Reset(0u32.into())))
+		);
 	}
 
 	/// A reset below what a lease already read and partly took leaves those bytes leased, and
@@ -5499,7 +5516,10 @@ mod tests {
 
 		let _ = client.received_reset(reset_at(id, 7, 200, Some(50))).unwrap();
 		assert_eq!(client.local_max_data, initial + 100, "the abandoned tail");
-		assert_eq!(wait(&mut client, id, 41), Poll::Ready(Err(recv::Error::Reset)));
+		assert_eq!(
+			wait(&mut client, id, 41),
+			Poll::Ready(Err(recv::Error::Reset(7u32.into())))
+		);
 		assert_eq!(client.leased(id).unwrap().len(), 40, "read before the reset");
 
 		release(&mut client, id, 0);
@@ -5583,32 +5603,56 @@ mod tests {
 		);
 		assert!(pending.max_stream_data.is_empty());
 		let mut stream = recv(&mut client, &mut pending, id);
-		let mut lease = stream.lease(0).unwrap();
-		lease.advance(64);
-		stream.release(lease);
+		let mut leased = stream.lease(0).unwrap();
+		leased.advance(64);
+		stream.release(leased);
 		assert!(
 			pending.max_stream_data.contains(&id),
 			"taking the bytes returns their credit"
 		);
 
+		// Wanting more than the leased bytes left before a reset frees nothing.
 		let id = StreamId::new(Side::Server, Dir::Uni, 1);
 		data(&mut client, id, 0, 10, false);
+		assert_eq!(lease(&mut client, id), 10);
 		reset(&mut client, id, 10);
 		let mut pending = Retransmits::default();
 		assert_eq!(
 			recv(&mut client, &mut pending, id).peek(11),
-			(Poll::Ready(Err(recv::Error::Reset)), false)
+			(Poll::Ready(Err(recv::Error::Reset(0u32.into()))), false)
 		);
 		assert!(!pending.max_stream_id[Dir::Uni as usize]);
 		let pending = stop(&mut client, id, 0);
 		assert!(pending.max_stream_id[Dir::Uni as usize], "the stop frees it");
 		assert!(pending.stop_sending.is_empty(), "the peer already reset it");
+
+		// A read with nothing left before the reset frees the stream, and reports the stream
+		// credit that queues.
+		let mut client = StreamsState::new(
+			Side::Client,
+			2u32.into(),
+			2u32.into(),
+			1024 * 1024,
+			1000u32.into(),
+			64u32.into(),
+		);
+		let id = StreamId::new(Side::Server, Dir::Uni, 0);
+		data(&mut client, id, 0, 10, false);
+		reset(&mut client, id, 10);
+		let mut pending = Retransmits::default();
+		assert_eq!(
+			recv(&mut client, &mut pending, id).peek(1),
+			(Poll::Ready(Err(recv::Error::Reset(0u32.into()))), true)
+		);
+		assert!(!client.recv.contains_key(&id), "the read frees it");
+		assert!(pending.max_stream_id[Dir::Uni as usize]);
 	}
 
-	/// Observing a reset frees the stream, so the credit its lease still held is announced then:
-	/// nothing is left to release or stop that could announce it later.
+	/// A read reaching a reset frees the stream, so the credit its lease still held is announced
+	/// then: nothing is left to release or stop that could announce it later. Observing the reset
+	/// first frees nothing.
 	#[test]
-	fn observed_reset_announces_leased_credit() {
+	fn read_reset_announces_leased_credit() {
 		let mut client = make(Side::Client);
 		let initial = client.local_max_data;
 		let len = (client.receive_window / 8) as usize;
@@ -5619,11 +5663,24 @@ mod tests {
 		assert_eq!(client.credit_stats().leased, len as u64);
 
 		let mut pending = Retransmits::default();
-		assert_eq!(recv(&mut client, &mut pending, id).received_reset(), Ok(None));
+		assert_eq!(
+			recv(&mut client, &mut pending, id).received_reset(),
+			Ok(Some(0u32.into()))
+		);
 		recv(&mut client, &mut pending, id).advance(len);
 		assert_eq!(
 			recv(&mut client, &mut pending, id).received_reset(),
 			Ok(Some(0u32.into()))
+		);
+		assert_eq!(client.credit_stats().leased, len as u64);
+		assert!(!pending.max_data);
+		assert_eq!(
+			recv(&mut client, &mut pending, id).peek(1).0,
+			Poll::Ready(Err(recv::Error::Reset(0u32.into())))
+		);
+		assert_eq!(
+			recv(&mut client, &mut pending, id).received_reset(),
+			Err(recv::Error::Closed)
 		);
 		client.check_leases();
 		assert_eq!(client.local_max_data, initial + len as u64);

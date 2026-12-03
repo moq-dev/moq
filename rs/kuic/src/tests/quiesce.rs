@@ -52,11 +52,13 @@ fn reset_seen(pair: &mut Pair, client_ch: ConnectionHandle, s: StreamId) -> (Vec
 	let mut recv = pair.client_recv(client_ch, s);
 	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
-	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		data.extend_from_slice(&chunk);
+	loop {
+		match chunks.try_next(usize::MAX) {
+			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk),
+			Poll::Ready(Err(recv::Error::Reset(code))) => return (data, Some(code)),
+			_ => return (data, None),
+		}
 	}
-
-	(data, recv.received_reset().unwrap())
 }
 
 /// Every stream the server writes is reset, and every stream the peer writes is stopped once,
@@ -121,10 +123,15 @@ fn waits_for_every_reset() {
 	assert_eq!(pair.client_send(client_ch, kept).end(), Ok(None));
 	// The reader still holds its stream, and learns of the reset by reading.
 	let mut recv = pair.server_recv(server_ch, uni);
-	let mut chunks = recv.test_reader();
-	while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-
 	assert_eq!(recv.received_reset(), Ok(Some(CODE)));
+	let mut chunks = recv.test_reader();
+	let end = loop {
+		match chunks.try_next(usize::MAX) {
+			Poll::Ready(Ok(Some(_))) => {}
+			end => break end,
+		}
+	};
+	assert_eq!(end, Poll::Ready(Err(recv::Error::Reset(CODE))));
 }
 
 /// What the server wrote reaches the peer before any stream ends, whatever its packets do: the

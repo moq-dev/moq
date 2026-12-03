@@ -541,28 +541,22 @@ fn receive(
 		}
 		let mut stream = conn.recv_stream(id);
 		let mut chunks = stream.test_reader();
-		let reset = loop {
+		loop {
 			match chunks.try_next(usize::MAX) {
 				Poll::Ready(Ok(Some(chunk))) => reading.read += chunk.len() as u64,
 				Poll::Ready(Ok(None)) => {
 					reading.done = true;
-					break false;
+					break;
 				}
-				Poll::Pending => break false,
-				Poll::Ready(Err(_)) => {
+				Poll::Pending => break,
+				// Only an expiry ends a read early, and the read that reaches its reset frees the
+				// stream and the stream ID credit the sender opens later groups with.
+				Poll::Ready(Err(err)) => {
+					assert!(matches!(err, recv::Error::Reset(_)), "{err}");
 					reading.done = true;
-					break true;
+					break;
 				}
 			}
-		};
-
-		// A read that reaches an expired group's reset keeps its stream, and the stream ID credit
-		// the sender opens later groups with, until the reset's code is asked for.
-		if reset {
-			assert!(
-				stream.received_reset().expect("an expiry ends a read early").is_some(),
-				"only an expiry ends a read early"
-			);
 		}
 
 		// The sender opens each group's stream in order, after any it opened before the media

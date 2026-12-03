@@ -221,35 +221,42 @@ impl Stream {
 
 	/// Completes when the stream has been reset by the peer or otherwise closed
 	///
-	/// Yields `Some` with the reset error code when the stream is reset by the peer. Yields `None`
-	/// when the stream was [`finish()`](crate::quic::driver::send::Stream::finish)ed by the peer
-	/// and all data has been read, after which it is no longer meaningful for the stream to
-	/// be reset. Fails with [`Error::Evicted`] once the stream was evicted to free a stuck receive
-	/// window, until it is stopped.
+	/// Yields `Some` with the reset error code as soon as the peer's reset arrives, discarding
+	/// nothing: bytes the reset still delivers stay readable, and reads reach the reset after
+	/// them. Yields `None` when the stream was
+	/// [`finish()`](crate::quic::driver::send::Stream::finish)ed by the peer and all data has
+	/// been read, after which it is no longer meaningful for the stream to be reset. Fails with
+	/// [`Error::Evicted`] once the stream was evicted to free a stuck receive window, until it is
+	/// stopped.
 	///
 	/// This operation is cancel-safe.
 	pub async fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		kio::wait(|waiter| self.reader.poll_received_reset(waiter, true)).await
+		kio::wait(|waiter| self.poll_received_reset(waiter)).await
 	}
 
 	/// Poll form of [`Self::received_reset`]. It takes no bytes, so a lease in progress is
 	/// left as it was.
 	pub(crate) fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
-		self.reader.poll_received_reset(waiter, true)
+		self.reader.poll_received_reset(waiter)
 	}
-	/// Observe FIN without consuming application bytes, including an empty stream's end.
+
+	/// Resolves once every byte up to the stream's end was read: `None` at a finish, including
+	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
+	///
+	/// It takes no bytes, so it stays pending while the reader has bytes left to take; taking them
+	/// is up to the caller, through this handle, which polls this again.
 	pub(crate) fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
-		// An empty read takes no bytes, but reaches a finish or a reset once every byte before
-		// it was read.
-		match ready!(self.poll_lease(waiter, 1)) {
+		Poll::Ready(match ready!(self.poll_lease(waiter, 1)) {
+			// Only a finish hands out an empty lease.
 			Ok(lease) if !lease.has_remaining() => {
 				lease.release();
-				return Poll::Ready(Ok(None));
+				Ok(None)
 			}
-			Ok(_) | Err(Error::Reset(_)) => {}
-			Err(err) => return Poll::Ready(Err(err)),
-		}
-		self.reader.poll_received_reset(waiter, false)
+			Ok(_) => return Poll::Pending,
+			// Nothing was left before the reset, so the read reached it.
+			Err(Error::Reset(code)) => Ok(Some(code)),
+			Err(err) => Err(err),
+		})
 	}
 }
 
@@ -265,7 +272,7 @@ impl Reader {
 		if self.end == End::Finished {
 			return Poll::Ready(Ok(None));
 		}
-		// kuic freed the stream once it gave the reset's code to a read.
+		// kuic freed the stream once a read reached its reset.
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Err(Error::Reset(code)));
 		}
@@ -278,16 +285,13 @@ impl Reader {
 		Poll::Ready(Err(match err {
 			kuic::recv::Error::Evicted => Error::Evicted,
 			kuic::recv::Error::TooLarge => Error::TooLarge,
-			err @ kuic::recv::Error::Reset => {
-				let mut stream = conn.inner.recv_stream(self.id);
-				if let Ok(Some(code)) = stream.received_reset() {
+			kuic::recv::Error::Reset(code) => {
+				// A read with nothing left before the reset freed the stream, while one wanting
+				// more than is left keeps it for a smaller read.
+				if conn.inner.recv_stream(self.id).received_reset().is_err() {
 					self.end = End::Reset(code);
-					Error::Reset(code)
-				} else if let Ok(Some(code)) = stream.reset_code() {
-					Error::Reset(code)
-				} else {
-					lost(conn, err)
 				}
+				Error::Reset(code)
 			}
 			err => lost(conn, err),
 		}))
@@ -304,11 +308,7 @@ impl Reader {
 		Poll::Ready(Ok((n > 0).then_some(n)))
 	}
 
-	fn poll_received_reset(
-		&mut self,
-		waiter: &kio::Waiter,
-		observe_prefix: bool,
-	) -> Poll<Result<Option<VarInt>, Error>> {
+	fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
 		if self.end == End::Finished {
 			return Poll::Ready(Ok(None));
 		}
@@ -316,24 +316,15 @@ impl Reader {
 			return Poll::Ready(Ok(Some(code)));
 		}
 		let mut conn = self.conn.state.lock();
-		let mut stream = conn.inner.recv_stream(self.id);
-		if observe_prefix && let Ok(Some(code)) = stream.reset_code() {
-			if stream.received_reset() == Ok(Some(code)) {
-				self.end = End::Reset(code);
-			}
-			return Poll::Ready(Ok(Some(code)));
-		}
-		Poll::Ready(match ready!(stream.poll_received_reset(waiter)) {
-			Ok(error_code) => {
-				// Stream state has just now been freed, so later reads fail with the cached code.
-				self.end = End::Reset(error_code);
-				Ok(Some(error_code))
-			}
-			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
-			Err(kuic::recv::Error::Evicted) => Err(Error::Evicted),
-			Err(kuic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
-			Err(_) => Ok(None),
-		})
+		Poll::Ready(
+			match ready!(conn.inner.recv_stream(self.id).poll_received_reset(waiter)) {
+				Ok(code) => Ok(Some(code)),
+				// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
+				Err(kuic::recv::Error::Evicted) => Err(Error::Evicted),
+				Err(kuic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
+				Err(_) => Ok(None),
+			},
+		)
 	}
 }
 

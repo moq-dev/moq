@@ -140,7 +140,8 @@ impl Transfer {
 					break;
 				}
 				Poll::Pending => break,
-				Poll::Ready(Err(recv::Error::Reset)) => {
+				Poll::Ready(Err(recv::Error::Reset(code))) => {
+					prop_assert_eq!(code, CODE);
 					reset = true;
 					break;
 				}
@@ -149,7 +150,8 @@ impl Transfer {
 		}
 
 		if reset {
-			prop_assert_eq!(stream.received_reset(), Ok(Some(CODE)));
+			// The read that reached the reset freed the stream.
+			prop_assert_eq!(stream.received_reset(), Err(recv::Error::Closed));
 			prop_assert!(matches!(self.end, End::Reset | End::ReliableReset));
 			prop_assert!(self.read <= self.cut);
 			if matches!(self.end, End::ReliableReset) {

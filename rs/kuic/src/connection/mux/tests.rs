@@ -487,8 +487,9 @@ fn reset_stream_at_delivers_the_prefix() {
 	let data = lease.copy_to_bytes(lease.remaining());
 	recv.release(lease);
 	assert!(data.starts_with(b"header"));
-	assert_eq!(recv.lease(1).unwrap_err(), recv::Error::Reset);
 	assert_eq!(recv.received_reset(), Ok(Some(VarInt::from_u32(9))));
+	assert_eq!(recv.lease(1).unwrap_err(), recv::Error::Reset(VarInt::from_u32(9)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the

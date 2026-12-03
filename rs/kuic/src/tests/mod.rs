@@ -960,9 +960,8 @@ fn reset_stream() {
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.test_reader();
-	assert_matches!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-
-	assert_eq!(recv.received_reset(), Ok(Some(ERROR)));
+	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset(ERROR)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 	// The reset stream ends reset, never finished.
 	assert_eq!(
 		peek(|waiter| pair.client_send(client_ch, s).poll_end(waiter)),
@@ -2538,9 +2537,7 @@ fn test_flow_control(config: transport::Config, window_size: usize) {
 
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.test_reader();
-	assert_eq!(chunks.next(usize::MAX).err(), Some(recv::Error::Reset));
-
-	assert_eq!(recv.received_reset(), Ok(Some(VarInt(42))));
+	assert_eq!(chunks.next(usize::MAX).err(), Some(recv::Error::Reset(VarInt(42))));
 
 	// Happy path
 	info!("writing");

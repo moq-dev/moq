@@ -420,11 +420,14 @@ fn received_reset_waits_for_the_reset() {
 		pair.server_recv(server_ch, s).poll_received_reset(&waiter),
 		Poll::Ready(Ok(VarInt(5)))
 	);
-	// Observing the reset discards the stream.
+	// Observing the reset discards nothing, until a read reaches it.
 	assert_eq!(
 		pair.server_recv(server_ch, s).poll_received_reset(&waiter),
-		Poll::Ready(Err(recv::Error::Closed))
+		Poll::Ready(Ok(VarInt(5)))
 	);
+	let mut recv = pair.server_recv(server_ch, s);
+	assert_eq!(recv.test_reader().next(usize::MAX), Err(recv::Error::Reset(VarInt(5))));
+	assert_eq!(recv.poll_received_reset(&waiter), Poll::Ready(Err(recv::Error::Closed)));
 }
 
 /// A stream the connection's loss ends without a reset fails the wait.

@@ -826,8 +826,9 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 				.expect("an evicted stream stops once");
 			return;
 		}
-		Poll::Ready(Err(recv::Error::Reset)) if want == 1 => {
-			assert!(conn.recv_stream(id).received_reset().expect("reset").is_some());
+		// Nothing was left before the reset, so the read freed the stream.
+		Poll::Ready(Err(recv::Error::Reset(_))) if want == 1 => {
+			assert_eq!(conn.recv_stream(id).received_reset(), Err(recv::Error::Closed));
 			return;
 		}
 		// A smaller lease can still read the reliable prefix after a reset.

@@ -10,6 +10,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use super::StreamId;
 use super::recv::{Error, Reader, Stream};
 use super::{StreamsState, state::Holder, state::get_or_insert_recv};
+use crate::VarInt;
 use crate::connection::ConnectionTag;
 use crate::connection::assembler::Assembler;
 use crate::connection::waits::Wait;
@@ -64,7 +65,8 @@ fn unlooked(unread: u64, lease: &Leased) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum End {
 	Fin,
-	Reset,
+	/// The peer's reset, with its code
+	Reset(VarInt),
 }
 
 impl Leased {
@@ -307,8 +309,9 @@ impl Stream<'_> {
 	/// an eviction fails it. Recording the `want` lets a connection window every reader is
 	/// waiting on be recovered by evicting the stream ranked lowest by [`Self::set_priority()`].
 	/// Bytes that arrived stay leasable after the connection is lost, and only then does this fail
-	/// with [`Error::ConnectionLost`]. Fails with [`Error::Reset`] once the stream was reset and
-	/// fewer than `want` bytes are left.
+	/// with [`Error::ConnectionLost`]. Fails with the peer's [`Error::Reset`] once the stream was
+	/// reset and fewer than `want` bytes are left before it; a failure with none left frees the
+	/// stream, as releasing a consumed FIN lease does.
 	///
 	/// Nothing is evicted while the peer has connection credit left, so while the leased and
 	/// unread bytes of every stream together stay below the connection receive window. A receiver
@@ -398,9 +401,21 @@ impl Stream<'_> {
 		}
 		match lease.end {
 			Some(End::Fin) => unreachable!("handed out above"),
-			Some(End::Reset) => {
+			Some(End::Reset(code)) => {
 				debug_assert!(!transmit, "a reset stream takes no credit");
-				(Some(Err(Error::Reset)), transmit)
+				// With nothing left to read, the stream is done: free it, returning the credit of
+				// bytes taken and not released. A read wanting more than is left frees nothing, so
+				// a smaller one can still take the rest.
+				if lease.len > 0 {
+					return (Some(Err(Error::Reset(code))), false);
+				}
+				let recv = self.state.recv.remove(&self.id).flatten().expect("filled above");
+				let credit = self.state.stream_recv_freed(self.id, recv);
+				self.pending.max_data |= credit;
+				let ids = self.state.queue_max_stream_id(self.pending);
+				// The credit returned may only have paid a shrunk window's debt.
+				let evicted = self.unstick();
+				(Some(Err(Error::Reset(code))), credit || ids || evicted)
 			}
 			None => {
 				lease.want = Some(want);
@@ -535,17 +550,12 @@ impl Stream<'_> {
 		}
 		// An out lease holds eviction off, and nothing fills a lease while it is out.
 		debug_assert!(!recv.reader.is_evicted() && state.chunks.is_empty());
-		let advanced = state.lent > lease.len as u64;
 		state.chunks = lease.chunks;
 		state.len = lease.len as u64;
 		state.lent = 0;
 		// Before the grant the bytes taken queue, which the driver builds from this window.
 		if let Some(window) = lease.window {
 			recv.set_window(window);
-		}
-		// A close observer may be waiting for the application to take the reliable prefix.
-		if advanced && recv.reset_at(recv.taken()).is_some() {
-			self.state.waits.wake(self.id, Wait::Read);
 		}
 		// What the reader took returns its stream credit.
 		self.queue_max_stream_data()
@@ -607,8 +617,8 @@ impl Stream<'_> {
 			self.state.ranks.extend(recv.lease.rank_once(self.id));
 		}
 		if recv.lease.end.is_none() {
-			recv.lease.end = if recv.reset_at(recv.assembler.bytes_read()).is_some() {
-				Some(End::Reset)
+			recv.lease.end = if let Some(code) = recv.reset_at(recv.assembler.bytes_read()) {
+				Some(End::Reset(code))
 			} else if recv.is_read() {
 				Some(End::Fin)
 			} else {

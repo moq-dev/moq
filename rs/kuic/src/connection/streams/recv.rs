@@ -80,70 +80,41 @@ impl Stream<'_> {
 		Ok(())
 	}
 
-	/// Check whether this stream has been reset by the peer, returning the reset error code if so
+	/// The peer's reset code, as soon as its reset arrives, or `None` while it has not
 	///
-	/// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
-	/// fail with [`Error::Closed`]. A stream evicted to free a stuck window fails with
-	/// [`Error::Evicted`] until the application stops it, so a reader that watches for a reset
-	/// instead of reading learns it too: bytes it took hold further eviction off until then.
-	pub fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		let Some(code) = self
-			.reading()?
-			.filter(|s| s.lease.untaken() == 0)
-			.and_then(|s| s.reset_at(s.taken()))
-		else {
-			return Ok(None);
-		};
-
-		// Clean up state after application observes the reset, since there's no reason for the
-		// application to attempt to read or stop the stream once it knows it's reset. A lease still
-		// holding credit returns it here, since nothing is left to release or stop it.
-		let recv = self.state.recv.remove(&self.id).flatten();
-		let transmit = self
-			.state
-			.stream_recv_freed(self.id, recv.expect("must have recv on reset"));
-		self.pending.max_data |= transmit;
-		self.state.queue_max_stream_id(self.pending);
-		// The credit returned may only have paid a shrunk window's debt.
-		self.unstick();
-		self.state.waits.wake_transmit();
-
-		Ok(Some(code))
-	}
-
-	/// Observe the peer's reset immediately, leaving any reliable prefix readable.
-	pub fn reset_code(&self) -> Result<Option<VarInt>, Error> {
-		Ok(self.reading()?.and_then(|s| match s.state {
-			RecvState::ResetRecvd { error_code, .. } => Some(error_code),
-			RecvState::Recv { .. } => None,
-		}))
-	}
-
-	fn reading(&self) -> Result<Option<&Recv>, Error> {
+	/// Observing a reset discards nothing: bytes still owed before its Reliable Size stay
+	/// readable, and the stream's state stays until a read reaches the reset, which fails with
+	/// [`Error::Reset`] and frees it, or the application [`stop`](Self::stop)s it. A stream
+	/// evicted to free a stuck window fails with [`Error::Evicted`] until the application stops
+	/// it, so a reader that watches for a reset instead of reading learns it too. Fails with
+	/// [`Error::ConnectionLost`] once the connection is lost without a reset, and with
+	/// [`Error::Closed`] once the stream is gone, as when every byte up to a FIN was read.
+	pub fn received_reset(&self) -> Result<Option<VarInt>, Error> {
 		let Some(slot) = self.state.recv.get(&self.id) else {
 			return Err(Error::Closed);
 		};
-		let Some(s) = slot.as_deref() else {
-			return Ok(None);
+		let reset = match slot.as_deref() {
+			Some(recv) => match recv.reader {
+				Reader::Reading => recv.reset_code(),
+				Reader::Evicted { .. } => return Err(Error::Evicted),
+				Reader::Stopped => return Err(Error::Closed),
+			},
+			None => None,
 		};
-		match s.reader {
-			Reader::Reading => Ok(Some(s)),
-			Reader::Evicted { .. } => Err(Error::Evicted),
-			Reader::Stopped => Err(Error::Closed),
+		match reset {
+			None if self.state.waits.lost().is_some() => Err(Error::ConnectionLost),
+			reset => Ok(reset),
 		}
 	}
 
-	/// [`Self::received_reset`], or wait for the peer to reset the stream
+	/// [`Self::received_reset`], waiting while the peer has not reset the stream
 	///
 	/// Pending registers `waiter` until data, a FIN, or a reset arrives, after which the answer
-	/// may still be no reset. Fails with [`Error::Closed`] once the stream is gone, as when every
-	/// byte up to a FIN was read, and with [`Error::ConnectionLost`] once the connection is lost
-	/// without a reset.
+	/// may still be no reset.
 	pub fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<VarInt, Error>> {
 		match self.received_reset() {
 			Ok(Some(code)) => Poll::Ready(Ok(code)),
 			Err(err) => Poll::Ready(Err(err)),
-			Ok(None) if self.state.waits.lost().is_some() => Poll::Ready(Err(Error::ConnectionLost)),
 			Ok(None) => {
 				self.state.waits.register(self.id, Wait::Read, waiter);
 				Poll::Pending
@@ -457,6 +428,14 @@ impl Recv {
 		self.assembler.bytes_read() - self.lease.untaken()
 	}
 
+	/// The peer's reset code, whether or not its prefix was read.
+	fn reset_code(&self) -> Option<VarInt> {
+		match self.state {
+			RecvState::ResetRecvd { error_code, .. } => Some(error_code),
+			RecvState::Recv { .. } => None,
+		}
+	}
+
 	/// The reset code once the given reader has reached the reliable size.
 	pub(super) fn reset_at(&self, position: u64) -> Option<VarInt> {
 		match self.state {
@@ -494,12 +473,13 @@ impl Recv {
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-	/// The peer abandoned the stream. [`Stream::reset_code()`] gives the code without consuming bytes.
+	/// The peer reset the stream with this code, and the read reached it
 	///
-	/// A smaller lease can still take the remaining prefix. Once drained, [`Stream::received_reset()`]
-	/// frees the stream, or [`Stream::stop()`] discards it immediately.
-	#[error("reset by peer")]
-	Reset,
+	/// A read that wanted more than the bytes left before the reset leaves them leasable by a
+	/// smaller one. A read with nothing left before the reset frees the stream, after which it
+	/// fails with [`Error::Closed`].
+	#[error("reset by peer: {0}")]
+	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it
 	///
 	/// The peer has not been told: stop the stream with [`Stream::stop()`] and a code of the
@@ -523,7 +503,7 @@ pub enum Error {
 impl From<Error> for io::Error {
 	fn from(err: Error) -> Self {
 		let kind = match err {
-			Error::Reset | Error::Evicted => io::ErrorKind::ConnectionReset,
+			Error::Reset(_) | Error::Evicted => io::ErrorKind::ConnectionReset,
 			Error::TooLarge => io::ErrorKind::InvalidInput,
 			Error::Closed | Error::ConnectionLost => io::ErrorKind::NotConnected,
 		};
@@ -536,7 +516,7 @@ enum RecvState {
 	Recv {
 		size: Option<u64>,
 	},
-	/// Reset, once the data below `reliable_size` has been read
+	/// Reset by the peer, which still delivers the data below `reliable_size`
 	ResetRecvd {
 		size: u64,
 		error_code: VarInt,

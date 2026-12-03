@@ -2409,8 +2409,8 @@ async fn held_lease_does_not_stall_the_connection() {
 	lease.release();
 }
 
-/// Once `received_reset` reports a reset, kuic has freed the stream, so later reads and
-/// leases fail with the same reset instead of finding no stream.
+/// Once a read reaches the reset, kuic has freed the stream, so later reads, leases and
+/// `received_reset` report the same reset instead of finding no stream.
 #[tokio::test]
 async fn reads_after_a_received_reset_fail_with_it() {
 	let _guard = subscribe();
@@ -3132,6 +3132,53 @@ async fn closed_waits_for_the_close_to_be_sent() {
 		wait_closed(&server).await,
 		crate::quic::driver::connection::Error::ApplicationClosed(_)
 	));
+}
+
+/// Observing a reset frees nothing: the bytes before it stay readable, and the stream keeps its
+/// slot until a read reaches the reset, or the reader stops or drops it.
+#[tokio::test]
+async fn observed_reset_holds_the_stream_slot_until_released() {
+	#[derive(Debug, Clone, Copy)]
+	enum Release {
+		Read,
+		Stop,
+		Drop,
+	}
+	for release in [Release::Read, Release::Stop, Release::Drop] {
+		let _guard = subscribe();
+		let mut config = transport::Config::default();
+		config.limits.max_streams = NonZeroU64::new(1);
+		let endpoint = endpoint_with_config(config);
+		let (client, server) = connect_self(&endpoint).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		let offset = send.offset();
+		send.reset_at(offset, VarInt::from_u32(7));
+
+		let reset = timeout(Duration::from_secs(10), recv.received_reset()).await.unwrap();
+		assert_eq!(reset.unwrap(), Some(VarInt::from_u32(7)), "{release:?}");
+		assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+		assert!(recv.poll_closed(&kio::Waiter::noop()).is_pending(), "{release:?}");
+		match release {
+			Release::Read => {
+				let read = recv.read_to_end(3).await;
+				assert!(matches!(read, Err(recv::Error::Reset(code)) if code == VarInt::from_u32(7)));
+				assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+				let mut lease = recv.lease(0).await.unwrap_err();
+				assert!(matches!(lease, recv::Error::Reset(code) if code == VarInt::from_u32(7)));
+				lease = recv.lease(1).await.unwrap_err();
+				assert_eq!(lease, recv::Error::Reset(VarInt::from_u32(7)));
+			}
+			Release::Stop => {
+				assert_eq!(recv.read_chunk(8).await.unwrap().unwrap(), &b"abc"[..]);
+				recv.stop(VarInt::from_u32(0));
+			}
+			Release::Drop => drop(recv),
+		}
+		let next = timeout(Duration::from_secs(10), client.open_uni(Default::default())).await;
+		assert!(next.unwrap().is_ok(), "{release:?}");
+	}
 }
 
 #[tokio::test]

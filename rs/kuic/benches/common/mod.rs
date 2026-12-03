@@ -373,8 +373,8 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 			}
 			Poll::Pending => return false,
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
-			Poll::Ready(Err(recv::Error::Reset)) => {
-				stream.received_reset().expect("reset code");
+			// A read that reaches the reset frees the stream.
+			Poll::Ready(Err(recv::Error::Reset(_))) => {
 				received.reset += 1;
 				return true;
 			}
@@ -397,7 +397,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset => received.reset += 1,
+					recv::Error::Reset(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}

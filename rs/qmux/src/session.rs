@@ -738,8 +738,8 @@ enum RecvEnd {
 	Finished,
 	/// The connection keeps the stream, and answers for it.
 	Open,
-	/// The peer reset the stream with this code. Observing it frees the connection's stream
-	/// state, so later calls report it from here.
+	/// The peer reset the stream with this code. A read reaching it frees the connection's
+	/// stream state, so later calls report it from here.
 	Reset(u64),
 	/// We stopped the stream; it is gone.
 	Stopped,
@@ -778,25 +778,22 @@ impl RecvStream {
 		// kuic wakes the driver for any credit the lease frees, and the reader of any stream
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
-		match ready!(result) {
+		let code = match ready!(result) {
 			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(recv::Error::Evicted) => return Poll::Ready(Err(Error::Evicted)),
 			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
-			Err(recv::Error::Reset) => {}
+			Err(recv::Error::Reset(code)) => code.into_inner(),
+			// The connection was lost, once everything that arrived before it was taken. The
+			// stream being gone means the same, since only a lost connection does that to one
+			// we hold.
 			Err(_) => return Poll::Ready(Err(state.lost())),
+		};
+		// A read with nothing left before the reset freed the stream, while one wanting more
+		// than is left keeps it for a smaller read.
+		if state.conn.recv_stream(self.id).received_reset().is_err() {
+			self.end = RecvEnd::Reset(code);
 		}
-		let mut stream = state.conn.recv_stream(self.id);
-		if let Ok(Some(code)) = stream.received_reset() {
-			self.end = RecvEnd::Reset(code.into_inner());
-			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
-		}
-		// A smaller lease can still read the reliable prefix after this request failed.
-		if let Ok(Some(code)) = stream.reset_code() {
-			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
-		}
-		// The connection was lost, once everything that arrived before it was taken. The stream
-		// being gone means the same, since only a lost connection does that to one we hold.
-		Poll::Ready(Err(state.lost()))
+		Poll::Ready(Err(Error::StreamReset(code)))
 	}
 }
 
@@ -841,18 +838,10 @@ impl poll::RecvStream for RecvStream {
 			return Poll::Ready(err);
 		}
 		let mut state = self.inner.lock();
-		let mut stream = state.conn.recv_stream(self.id);
-		if let Ok(Some(code)) = stream.reset_code() {
-			if stream.received_reset() == Ok(Some(code)) {
-				self.end = RecvEnd::Reset(code.into_inner());
-			}
-			return Poll::Ready(Error::StreamReset(code.into_inner()));
-		}
-		match ready!(stream.poll_received_reset(waiter)) {
-			Ok(code) => {
-				self.end = RecvEnd::Reset(code.into_inner());
-				Poll::Ready(Error::StreamReset(code.into_inner()))
-			}
+		// Observing the reset discards nothing: the bytes before it stay readable until a read
+		// reaches it or the stream is stopped or dropped.
+		match ready!(state.conn.recv_stream(self.id).poll_received_reset(waiter)) {
+			Ok(code) => Poll::Ready(Error::StreamReset(code.into_inner())),
 			Err(recv::Error::Evicted) => Poll::Ready(Error::Evicted),
 			Err(recv::Error::ConnectionLost) => Poll::Ready(state.lost()),
 			Err(_) => Poll::Pending,
