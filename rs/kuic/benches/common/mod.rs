@@ -358,26 +358,28 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 		}
 		return true;
 	}
-	match stream.poll_lease(waiter, 1) {
-		Poll::Ready(Ok(mut lease)) => {
-			let len = lease.remaining();
-			let finished = lease.is_fin();
-			received.bytes += len as u64;
-			lease.advance(len);
-			stream.release(lease);
-			if finished {
-				received.finished += 1;
+	loop {
+		match stream.poll_lease(waiter, 1) {
+			Poll::Ready(Ok(mut lease)) => {
+				let len = lease.remaining();
+				let finished = lease.is_fin();
+				received.bytes += len as u64;
+				lease.advance(len);
+				stream.release(lease);
+				if finished {
+					received.finished += 1;
+					return true;
+				}
 			}
-			finished
+			Poll::Pending => return false,
+			Poll::Ready(Err(recv::Error::Closed)) => return true,
+			Poll::Ready(Err(recv::Error::Reset)) => {
+				stream.received_reset().expect("reset code");
+				received.reset += 1;
+				return true;
+			}
+			Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 		}
-		Poll::Pending => false,
-		Poll::Ready(Err(recv::Error::Closed)) => true,
-		Poll::Ready(Err(recv::Error::Reset)) => {
-			stream.received_reset().expect("reset code");
-			received.reset += 1;
-			true
-		}
-		Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 	}
 }
 

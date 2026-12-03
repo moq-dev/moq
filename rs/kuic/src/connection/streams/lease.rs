@@ -532,12 +532,17 @@ impl Stream<'_> {
 		}
 		// An out lease holds eviction off, and nothing fills a lease while it is out.
 		debug_assert!(!recv.reader.is_evicted() && state.chunks.is_empty());
+		let advanced = state.lent > lease.len as u64;
 		state.chunks = lease.chunks;
 		state.len = lease.len as u64;
 		state.lent = 0;
 		// Before the grant the bytes taken queue, which the driver builds from this window.
 		if let Some(window) = lease.window {
 			recv.set_window(window);
+		}
+		// A close observer may be waiting for the application to take the reliable prefix.
+		if advanced && recv.reset_at(recv.taken()).is_some() {
+			self.state.waits.wake(self.id, Wait::Read);
 		}
 		// What the reader took returns its stream credit.
 		self.queue_max_stream_data()
@@ -599,7 +604,7 @@ impl Stream<'_> {
 			self.state.ranks.extend(recv.lease.rank_once(self.id));
 		}
 		if recv.lease.end.is_none() {
-			recv.lease.end = if recv.reset_code().is_some() {
+			recv.lease.end = if recv.reset_at(recv.assembler.bytes_read()).is_some() {
 				Some(End::Reset)
 			} else if recv.is_read() {
 				Some(End::Fin)

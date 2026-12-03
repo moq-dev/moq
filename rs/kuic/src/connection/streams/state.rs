@@ -3939,6 +3939,21 @@ mod tests {
 	}
 
 	#[test]
+	fn observing_reset_preserves_the_unread_reliable_prefix() {
+		let mut client = make(Side::Client);
+		let id = StreamId::new(Side::Server, Dir::Uni, 0);
+		receive(&mut client, id, 0..10);
+		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let mut pending = Retransmits::default();
+		let mut stream = recv(&mut client, &mut pending, id);
+		let mut lease = stream.lease(1).unwrap();
+		lease.advance(3);
+		stream.release(lease);
+		assert!(stream.poll_received_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(drain(&mut client, id), (7, Poll::Ready(7u32.into())));
+	}
+
+	#[test]
 	fn reset_at_shrinks_reliable_size() {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);

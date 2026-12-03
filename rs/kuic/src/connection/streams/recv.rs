@@ -87,7 +87,7 @@ impl Stream<'_> {
 	/// [`Error::Evicted`] until the application stops it, so a reader that watches for a reset
 	/// instead of reading learns it too: bytes it took hold further eviction off until then.
 	pub fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		let Some(code) = self.reset_code()? else {
+		let Some(code) = self.reading()?.and_then(|s| s.reset_at(s.taken())) else {
 			return Ok(None);
 		};
 
@@ -112,6 +112,10 @@ impl Stream<'_> {
 	/// A lease that failed with [`Error::Reset`] may still have reliable bytes for a smaller
 	/// `want`, which asking for the code this way leaves leasable.
 	pub fn reset_code(&self) -> Result<Option<VarInt>, Error> {
+		Ok(self.reading()?.and_then(|s| s.reset_at(s.assembler.bytes_read())))
+	}
+
+	fn reading(&self) -> Result<Option<&Recv>, Error> {
 		let Some(slot) = self.state.recv.get(&self.id) else {
 			return Err(Error::Closed);
 		};
@@ -119,7 +123,7 @@ impl Stream<'_> {
 			return Ok(None);
 		};
 		match s.reader {
-			Reader::Reading => Ok(s.reset_code()),
+			Reader::Reading => Ok(Some(s)),
 			Reader::Evicted { .. } => Err(Error::Evicted),
 			Reader::Stopped => Err(Error::Closed),
 		}
@@ -294,7 +298,7 @@ impl Recv {
 		// Credit runs from what the reader took, not what it leased: a reader that stops taking
 		// holds at most its window of bytes it has not taken. One waiting on a unit larger than
 		// the window gets room for the unit, which the connection window bounds.
-		let taken = self.assembler.bytes_read() - self.lease.untaken();
+		let taken = self.taken();
 		let stream_receive_window = self
 			.window
 			.map_or(stream_receive_window, |window| window.min(stream_receive_window));
@@ -439,14 +443,19 @@ impl Recv {
 		Ok(Some((new_bytes, freed)))
 	}
 
-	/// The reset error code, once the data below the Reliable Size has been read
-	pub(super) fn reset_code(&self) -> Option<VarInt> {
+	/// The application read position, excluding bytes still available through a lease.
+	pub(super) fn taken(&self) -> u64 {
+		self.assembler.bytes_read() - self.lease.untaken()
+	}
+
+	/// The reset code once the given reader has reached the reliable size.
+	pub(super) fn reset_at(&self, position: u64) -> Option<VarInt> {
 		match self.state {
 			RecvState::ResetRecvd {
 				error_code,
 				reliable_size,
 				..
-			} if self.assembler.unread_before(reliable_size) == 0 => Some(error_code),
+			} if position >= reliable_size => Some(error_code),
 			_ => None,
 		}
 	}

@@ -31,11 +31,13 @@ Implementation notes:
 
 Public API: breaking in unpublished `kuic 0.1.0` (`recv::Stream::read`, `recv::Chunks`, `recv::Chunk` removed; `recv::Stream::release` auto-frees on consumed FIN). Wire: none.
 
+The maintainer settled partial reads on reset. Deliver the unread lease tail, then report reset, returning consumed credit on release. [Decision](https://github.com/moq-dev/moq/pull/10378#issuecomment-7362555371)
+
 ## Waiting
 
-- Maintainer: When a reset follows a partial ordinary read, should the next read deliver the unread tail already buffered by the lease?
-  - Deliver the buffered tail before the reset (Recommended) - preserves existing leases and gives ordinary reads the same behavior.
-  - Discard unread bytes beyond the reliable offset - preserves ordinary reads' current abandonment behavior and requires changing what a later lease can deliver.
+- Maintainer: If the peer resets after kuic has handed out a FIN lease but before the application releases its last byte, what should the application observe after the buffered bytes?
+  - Report reset (Recommended) - have kuic determine completion at release and return that result to the drivers, so a reset received before release reaches the reader.
+  - Report EOF - treat handing out the FIN lease as the final decision and document that a later reset cannot supersede it.
 
 ## Related
 

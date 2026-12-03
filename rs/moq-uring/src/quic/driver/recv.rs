@@ -46,7 +46,8 @@ impl Stream {
 	/// Read data contiguously from the stream into `buf`, advancing it.
 	///
 	/// Waits for some data, then reads as much as has arrived and `buf` can take. Yields the
-	/// number of bytes read, or `None` if the stream was finished.
+	/// number of bytes read, or `None` if the stream was finished. A stream evicted to free a
+	/// stuck connection window returns [`Error::Evicted`].
 	///
 	/// Cancel-safe.
 	pub async fn read(&mut self, buf: &mut impl BufMut) -> Result<Option<usize>, Error> {
@@ -85,7 +86,8 @@ impl Stream {
 
 	/// Read the next segment of data, at most `max` bytes.
 	///
-	/// Yields `None` if the stream was finished. Unlike [`Self::read()`], this does not copy.
+	/// Yields a slice of the lease buffer without an additional copy, or `None` at EOF.
+	/// A stream evicted to free a stuck connection window returns [`Error::Evicted`].
 	/// Segment boundaries do not correspond to peer writes, and hence cannot be used as framing.
 	///
 	/// Cancel-safe.
