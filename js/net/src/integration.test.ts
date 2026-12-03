@@ -1070,7 +1070,7 @@ test("integration: lite draft-07 fetches a cached group", async () => {
 });
 
 test.each(["gap", "end"])("integration: lite fetch rejects coalesced misses at %s with NotFound", async (missing) => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -1116,49 +1116,6 @@ test.each(["gap", "end"])("integration: lite fetch rejects coalesced misses at %
 	}
 });
 
-test.each(["frame", "FIN"])("integration: lite fetch waits for the publisher's first %s", async (answer) => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
-	const origin = new OriginProducer();
-	const [client, server] = await Promise.all([
-		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { publish: origin.consume() }),
-	]);
-	const broadcast = publish(origin, Path.from("test"));
-	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = hooks.appendNext(producer);
-	const remote = wireOf(client).consume(Path.from("test"));
-	try {
-		let settled = 0;
-		const fetch = () =>
-			remote
-				.track("video")
-				.fetchGroup(0n)
-				.then((consumer) => {
-					settled++;
-					return consumer;
-				});
-		const a = fetch();
-		const b = fetch();
-		// Let the in-memory peer process the request with no response available yet.
-		await yieldNow();
-		expect(settled).toBe(0);
-		if (answer === "frame") group.writeFrame(textFrame("accepted"));
-		else group.finish();
-		const consumers = await Promise.all([a, b]);
-		for (const consumer of consumers) {
-			expect(await consumer.readString()).toBe(answer === "frame" ? "accepted" : undefined);
-			consumer.close();
-		}
-	} finally {
-		group.finish();
-		broadcast.close();
-		remote.close();
-		client.abort();
-		server.abort();
-		origin.close();
-	}
-});
-
 test("integration: lite draft-05 coalesces concurrent fetches of one group", async () => {
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
@@ -1181,7 +1138,7 @@ test("integration: lite draft-05 coalesces concurrent fetches of one group", asy
 	const remote = wireOf(client).consume(Path.from("test"));
 	const trackConsumer = remote.track("video");
 
-	// Two concurrent fetches of the same group coalesce onto one FETCH stream; each reads an
+	// Two concurrent fetches of the same group coalesce onto one upstream copy; each reads an
 	// independent mirror that still sees the full group.
 	const [a, b] = await Promise.all([trackConsumer.fetchGroup(0n), trackConsumer.fetchGroup(0n)]);
 
@@ -1328,7 +1285,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 	},
 );
 
-// FETCH reads the same cache to decide the timescale it serves frames in, so a stale entry
+// A fetch reads the same cache to decide the timescale it serves frames in, so a stale entry
 // quantizes the successor's timestamps to the predecessor's resolution.
 test("integration: lite draft-07 fetch uses the republished track's timescale", async () => {
 	const enc = new TextEncoder();
@@ -1497,7 +1454,7 @@ test("integration: ietf subscriber teardown on last unsubscribe", async () => {
 });
 
 // A fetched group can stay open indefinitely (a catalog track, a JSON stream), so abandoning the
-// fetch must cancel the FETCH stream rather than wait for a stream end that never comes.
+// fetch must cancel its upstream rather than wait for a stream end that never comes.
 test("integration: lite fetch teardown when the reader abandons an open group", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
@@ -1518,7 +1475,7 @@ test("integration: lite fetch teardown when the reader abandons an open group", 
 	// The publisher is now serving the still-open group.
 	await waitFor(group.demand().wanted, (wanted) => wanted);
 
-	// Abandoning the fetch cancels the FETCH stream, so the publisher stops serving instead of
+	// Abandoning the fetch cancels its upstream, so the publisher stops serving instead of
 	// pumping an open group to a reader that left.
 	fetched.close();
 	await waitFor(group.demand().wanted, (wanted) => !wanted);
@@ -1604,7 +1561,7 @@ test("integration: lite re-subscribe re-opens the upstream after each teardown",
 	server.abort();
 });
 
-// Coalesced fetches of one open group share a single FETCH stream: closing one keeps it flowing
+// Coalesced fetches of one open group share a single upstream: closing one keeps it flowing
 // for the other, and only the last abandon cancels it.
 test("integration: lite coalesced fetch stays until every reader abandons the open group", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
@@ -1626,13 +1583,13 @@ test("integration: lite coalesced fetch stays until every reader abandons the op
 	expect(await f2.readString()).toBe("hello");
 	await waitFor(group.demand().wanted, (wanted) => wanted);
 
-	// Closing one coalesced reader keeps the shared FETCH flowing for the other.
+	// Closing one coalesced reader keeps the shared upstream flowing for the other.
 	f1.close();
 	group.writeFrame(textFrame("more"));
 	expect(await f2.readString()).toBe("more");
 	expect(group.demand().wanted.peek()).toBe(true);
 
-	// The last abandon cancels the FETCH.
+	// The last abandon cancels the upstream.
 	f2.close();
 	await waitFor(group.demand().wanted, (wanted) => !wanted);
 
@@ -1643,12 +1600,12 @@ test("integration: lite coalesced fetch stays until every reader abandons the op
 	server.abort();
 });
 
-// A fetch that coalesces after the last reader left, but before the FETCH is cancelled, re-arms
-// the demand watch. The frame read in flight across that re-arm must still reach the group. The
-// window is a few microtasks wide, so the late reader arrives after every delay across it.
+// A fetch that coalesces after the last reader left, but before its SUBSCRIBE is cancelled,
+// re-arms the demand watch. The frame read in flight across that re-arm must still reach the group.
+// The window is a few microtasks wide, so the late reader arrives after every delay across it.
 test("integration: lite fetch re-armed by a late reader keeps every frame", async () => {
 	using clock = manual();
-	const pair = createMockTransportPair(Lite.ALPN_06);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -1661,7 +1618,9 @@ test("integration: lite fetch re-armed by a late reader keeps every frame", asyn
 
 	for (let delay = 0; delay <= 12; delay++) {
 		const group = hooks.appendNext(video); // open
-		group.writeFrame(textFrame("hello"));
+		// Lite-07 keys a group by its start time.
+		const at = Timestamp.fromMillis(Number(group.start));
+		group.writeFrame(textFrame("hello", at));
 
 		const f1 = await remote.track("video").fetchGroup(group.start);
 		expect(await f1.readString()).toBe("hello");
@@ -1671,7 +1630,7 @@ test("integration: lite fetch re-armed by a late reader keeps every frame", asyn
 		const f2 = await remote.track("video").fetchGroup(group.start);
 		expect(await f2.readString()).toBe("hello");
 
-		group.writeFrame(textFrame("more"));
+		group.writeFrame(textFrame("more", at));
 		const more = f2.readString();
 		expect(`${delay}: ${await settlesWithin(more, clock, Duration.millis(500))}`).toBe(`${delay}: true`);
 		expect(await more).toBe("more");
@@ -3139,11 +3098,11 @@ function qmuxPair(protocol: string, maxStreams: bigint, qmux = "qmux-01"): { cli
 }
 
 // On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
-// TOO_FAR_BEHIND, and a reader that wants the rest FETCHes it whole. The reset still delivers the
+// TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the
 // group's header, as a RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01. Mirrors the
 // Rust `a_reset_group_is_fetched_whole`.
 test.each(["qmux-01", "qmux-02"])(
-	"integration: lite-07 over %s ends a group reset to make room, and a FETCH reads it whole",
+	"integration: lite-07 over %s ends a group reset to make room, and a fetch reads it whole",
 	async (qmux) => {
 		using clock = manual();
 		// Advance the clock until `work` settles: a waiting open makes room once it has waited about a
@@ -3188,7 +3147,7 @@ test.each(["qmux-01", "qmux-02"])(
 
 			older.writeFrame(textFrame("b"));
 			older.finish();
-			const fetched = await settled(remote.track("0").fetchGroup(0n), "the FETCH of the dropped group");
+			const fetched = await settled(remote.track("0").fetchGroup(0n), "the fetch of the dropped group");
 			const frames: string[] = [];
 			for (;;) {
 				const frame = await settled(fetched.readString(), "the fetched group");

@@ -7059,7 +7059,7 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 				for (const [key, r] of add) pick.keys.set(key, r);
 				hooks.editSubscriber(pick.subscriber, { retire, add });
 			} else if (op === 5 && !pick.fetch) {
-				hooks.fetchFrom(pick.subscriber);
+				hooks.asFetch(pick.subscriber);
 				pick.fetch = true;
 			} else if (op >= 6) {
 				pick.subscriber.close();

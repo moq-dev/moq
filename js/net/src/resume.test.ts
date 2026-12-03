@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { race, Signal } from "@moq/signals";
-import { Consumer as BroadcastConsumer, Producer as BroadcastProducer, type FetchFrom } from "./broadcast.ts";
+import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
@@ -4532,35 +4532,6 @@ test.each([
 		a.close();
 		installed.close();
 	}
-});
-
-test("a held fetch lets go of the route it resumed onto once its reader releases the group", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	const ta = copy(a);
-	const tb = copy(b);
-	const stalled = ta.write(5n, 1, false);
-	front.serve(a.consume());
-	// Held, as the lite publisher asks while a FETCH reply waits for its acknowledgement.
-	const held: track.FetchGroupOptions & FetchFrom = { held: true };
-	const group = await front.consumer.track("seq").fetchGroup(5n, held);
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
-
-	tb.write(5n, 2);
-	front.serve(b.consume());
-	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.1");
-	expect(await group.readFrame()).toBeUndefined();
-	await settle();
-	expect(tb.producer.demand().wanted.peek()).toBe(true);
-
-	group.close();
-	await unwanted(tb.producer.demand());
-
-	front.consumer.close();
-	a.close();
-	b.close();
 });
 
 test("a replacement spliced before the first copy answers is still checked against it", async () => {

@@ -6,7 +6,7 @@ import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
 import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
-import { SessionCode, SessionError } from "../error.ts";
+import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
@@ -17,7 +17,6 @@ import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
 import { Connection, probeLevel } from "./connection.ts";
-import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
@@ -184,10 +183,9 @@ for (const [alpn, version] of [
 	});
 }
 
-// Once enabled, hold the FIN acknowledgement of every stream `transport` writes on (unidirectional
-// streams it opens, or bidirectional streams the peer opens) after the bytes and FIN reached the
-// peer: a group stream or withdrawal whose tail is still in flight.
-function holdFins(transport: MockTransport, streams: "uni" | "incoming-bidi") {
+// Once enabled, hold the FIN acknowledgement of every unidirectional stream `transport` opens after
+// the bytes and FIN reached the peer: a group stream or withdrawal whose tail is still in flight.
+function holdFins(transport: MockTransport) {
 	const reached = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	let enabled = false;
@@ -204,20 +202,8 @@ function holdFins(transport: MockTransport, streams: "uni" | "incoming-bidi") {
 			},
 		});
 	};
-	if (streams === "uni") {
-		const create = transport.createUnidirectionalStream.bind(transport);
-		transport.createUnidirectionalStream = async (options) => wrap(await create(options));
-	} else {
-		Object.defineProperty(transport, "incomingBidirectionalStreams", {
-			value: transport.incomingBidirectionalStreams.pipeThrough(
-				new TransformStream<WebTransportBidirectionalStream, WebTransportBidirectionalStream>({
-					transform(stream, controller) {
-						controller.enqueue({ readable: stream.readable, writable: wrap(stream.writable) });
-					},
-				}),
-			),
-		});
-	}
+	const create = transport.createUnidirectionalStream.bind(transport);
+	transport.createUnidirectionalStream = async (options) => wrap(await create(options));
 	return {
 		reached: reached.promise,
 		enable: () => {
@@ -351,7 +337,7 @@ for (const [alpn, version] of [
 	// A publisher that finishes a track and closes must not cut the final group short.
 	test(`close delivers a finished track's final group over ${versionName(version)}`, async () => {
 		const pair = createMockTransportPair(alpn);
-		const fin = holdFins(pair.server, "uni");
+		const fin = holdFins(pair.server);
 		const origin = new Producer();
 		const broadcastRoute = origin.route(Path.from("room"));
 		const broadcast = broadcastRoute.broadcast;
@@ -409,7 +395,7 @@ for (const [alpn, version] of [
 	if (keepsSubscribeOpen(version)) {
 		test(`a subscriber FIN during the end's write still drains the final group over ${versionName(version)}`, async () => {
 			const pair = createMockTransportPair(alpn);
-			const fin = holdFins(pair.server, "uni");
+			const fin = holdFins(pair.server);
 			const replies = yieldReplies(pair.server);
 			const origin = new Producer();
 			const broadcastRoute = origin.route(Path.from("room"));
@@ -724,56 +710,6 @@ test("abort during the close drain ends the session at once", async () => {
 	}
 });
 
-// A served FETCH stays owed until the peer acknowledges its FIN, so close cannot discard its tail.
-test("close waits for a served FETCH to be acknowledged", async () => {
-	const deadline = mockDeadline();
-	const version = Version.DRAFT_05;
-	const pair = createMockTransportPair(ALPN_05);
-	const fin = holdFins(pair.server, "incoming-bidi");
-	const origin = new Producer();
-	const broadcastRoute = origin.route(Path.from("room"));
-	const broadcast = broadcastRoute.broadcast;
-	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = hooks.appendNext(producer);
-	group.writeFrame(textFrame("last", Timestamp.fromMillis(Number(group.start))));
-	group.finish();
-	const server = new Connection({
-		url: new URL("https://relay.example/"),
-		quic: pair.server,
-		version,
-		publish: origin.consume(),
-	});
-	let closed = false;
-	void pair.server.closed.then(() => {
-		closed = true;
-	});
-	try {
-		fin.enable();
-		const fetch = await Stream.open(pair.client, { version });
-		await fetch.writer.u53(StreamId.Fetch);
-		await new Fetch({ broadcast: Path.from("room"), track: "video", priority: 0, group: 0n }).encode(
-			fetch.writer,
-			version,
-		);
-		await fetch.reader.readAll();
-		await fin.reached;
-
-		const closing = server.close();
-		await settle();
-		expect(closed).toBe(false);
-
-		fin.release();
-		await closing;
-		expect(closed).toBe(true);
-	} finally {
-		deadline.installed.close();
-		fin.release();
-		server.abort();
-		broadcast.close();
-		origin.close();
-	}
-});
-
 // A request that arrives while the withdrawals are still in flight is owed too, even though
 // nothing was owed when close began.
 test("close waits for a request served while withdrawals are in flight", async () => {
@@ -781,7 +717,7 @@ test("close waits for a request served while withdrawals are in flight", async (
 	const version = Version.DRAFT_07;
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	// Lite-07 withdraws on its unidirectional Announce Stream.
-	const fin = holdFins(pair.server, "uni");
+	const fin = holdFins(pair.server);
 	const source = new Producer();
 	const destination = new Producer();
 	const broadcastRoute = source.route(Path.from("room"));
@@ -1409,51 +1345,59 @@ test("a bidirectional stream of the Announce type is unknown to moq-lite-07", as
 	}
 });
 
-// Lite-07 removes FETCH (bidi 0x3): it resets only that stream while keeping the session alive
-// so subsequent SUBSCRIBE requests still succeed.
-test("a bidirectional stream of the Fetch type is unknown to moq-lite-07", async () => {
-	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const origin = new Producer();
-	const route = origin.route(Path.from("room"));
-	const producer = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const g0 = hooks.appendNext(producer);
-	g0.writeFrame(textFrame("ok", Timestamp.fromMillis(0)));
-	g0.finish();
+// FETCH (bidi 0x3) is served on no version: it resets only that stream with NOT_SUPPORTED, keeping
+// the session, and a fetch still gets the group (lite-05/06 through a copy's subscription, lite-07
+// through a one-shot SUBSCRIBE).
+for (const [alpn, version] of [
+	[ALPN_05, Version.DRAFT_05],
+	[ALPN_06, Version.DRAFT_06],
+	[ALPN_07_WIP, Version.DRAFT_07],
+] as const) {
+	test(`a bidirectional stream of FETCH's type 3 is refused with NOT_SUPPORTED: ${alpn}`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const origin = new Producer();
+		const route = origin.route(Path.from("room"));
+		const producer = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+		const g0 = hooks.appendNext(producer);
+		g0.writeFrame(textFrame("ok", Timestamp.fromMillis(0)));
+		g0.finish();
 
-	const server = new Connection({
-		url: new URL("https://relay.example/"),
-		quic: pair.server,
-		version,
-		publish: origin.consume(),
-	});
-	const client = new Connection({
-		url: new URL("https://relay.example/"),
-		quic: pair.client,
-		version,
-	});
-	let closed = false;
-	void pair.server.closed.then(() => {
-		closed = true;
-	});
-	try {
-		const stream = await Stream.open(pair.client, { version });
-		await stream.writer.u53(StreamId.Fetch);
-		// Server rejects FETCH on lite-07 with both RESET_STREAM and STOP_SENDING.
-		await stream.writer.write(new Uint8Array([1, 0])).catch(() => {});
-		await expect(stream.reader.readAll()).rejects.toThrow();
-		await settle();
-		expect(closed).toBe(false);
+		const server = new Connection({
+			url: new URL("https://relay.example/"),
+			quic: pair.server,
+			version,
+			publish: origin.consume(),
+		});
+		const client = new Connection({
+			url: new URL("https://relay.example/"),
+			quic: pair.client,
+			version,
+		});
+		let closed = false;
+		void pair.server.closed.then(() => {
+			closed = true;
+		});
+		try {
+			const stream = await Stream.open(pair.client, { version });
+			await stream.writer.u53(3);
+			await stream.writer.write(new Uint8Array([1, 0])).catch(() => {});
+			const reset = await stream.reader.readAll().then(
+				() => undefined,
+				(err: unknown) => fromTransport(err),
+			);
+			expect((reset as StreamError).code).toBe(StreamCode.NotSupported);
+			await settle();
+			expect(closed).toBe(false);
 
-		// Session is still healthy and serves fetches via one-shot SUBSCRIBE.
-		const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
-		const frame = await fetched.readFrame();
-		expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
-		fetched.close();
-	} finally {
-		client.abort();
-		server.abort();
-		route.broadcast.close();
-		origin.close();
-	}
-});
+			const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
+			const frame = await fetched.readFrame();
+			expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
+			fetched.close();
+		} finally {
+			client.abort();
+			server.abort();
+			route.broadcast.close();
+			origin.close();
+		}
+	});
+}
