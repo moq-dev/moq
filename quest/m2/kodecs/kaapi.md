@@ -11,6 +11,9 @@ archived with a README pointing at kodecs-vaapi.
 kodecs-vaapi moved to moq-dev/kodecs with its history in
 [moq-dev/kodecs#79](https://github.com/moq-dev/kodecs/pull/79), and moq-video
 depends on it by version since [moq-dev/moq#10406](https://github.com/moq-dev/moq/pull/10406).
+The follow-ups that moved with it live in kodecs's quest tree:
+`quest/m2/shrink-bindgen.md`, `quest/m1/vendor-sync-vaapi.md`, and
+`quest/m2/vaapi-render-node-tests.md` (the early-returning hardware tests).
 What remains:
 
 - [moq-dev/vaapi#26](https://github.com/moq-dev/vaapi/pull/26) prepares the
