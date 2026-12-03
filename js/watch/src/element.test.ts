@@ -15,6 +15,8 @@ afterAll(() => {
 // Stand-ins for the DOM globals the module touches: the registry it writes to, and a base class
 // with just enough of an element for one to be constructed and (dis)connected.
 const registry = new Map<string, CustomElementConstructor>();
+// The default slot in a `<moq-sync>`'s own shadow root, which every unnamed child of it is assigned to.
+const slotOf = (group: unknown) => ({ parentElement: null, getRootNode: () => ({ host: group }) });
 globalThis.HTMLElement = class {
 	style = {};
 	parentElement: unknown = null;
@@ -246,6 +248,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 	const watch = new MoqWatch();
 	try {
 		watch.parentElement = group;
+		watch.assignedSlot = slotOf(group);
 		watch.connectedCallback();
 
 		// Inside the group, "instant" is a valid delay the group can't honor: it plays alone and says why.
@@ -263,18 +266,30 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		const outside = { parentElement: null, getRootNode: () => document };
 		watch.disconnectedCallback();
 		watch.parentElement = null;
-		const host = { parentElement: group, getRootNode: () => document };
+		watch.assignedSlot = undefined;
+		const host = { parentElement: group, assignedSlot: slotOf(group), getRootNode: () => document };
 		(watch as unknown as { root: unknown }).root = { host };
 		watch.connectedCallback();
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
 		(watch as unknown as { root: unknown }).root = undefined;
 
+		// Named for a slot the group doesn't have, it isn't rendered, so the group doesn't hold it.
+		watch.disconnectedCallback();
+		watch.parentElement = group;
+		watch.connectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+
 		// Slotted into a component whose shadow root holds the group: it finds it through its slot,
 		// though its own ancestors hold none.
 		watch.disconnectedCallback();
 		watch.parentElement = { parentElement: null, getRootNode: () => document };
-		watch.assignedSlot = { parentElement: group, getRootNode: () => ({ host: outside }) };
+		watch.assignedSlot = {
+			parentElement: group,
+			assignedSlot: slotOf(group),
+			getRootNode: () => ({ host: outside }),
+		};
 		watch.connectedCallback();
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
@@ -321,7 +336,7 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 		expect(watch.sync.in.sync.peek()).toBeUndefined();
 
 		// The component renders `<moq-sync><slot>`: the slot's assignment changes, and the group hears it.
-		watch.assignedSlot = { parentElement: group, getRootNode: () => document };
+		watch.assignedSlot = { parentElement: group, assignedSlot: slotOf(group), getRootNode: () => document };
 		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [watch] } });
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
@@ -362,7 +377,7 @@ test("a <moq-watch> in a slotted component's shadow root joins late, and leaves 
 		expect(watch.sync.in.sync.peek()).toBeUndefined();
 
 		// The wall renders `<moq-sync><slot>` later: the slot it hears about holds only `<x-tile>`.
-		tile.assignedSlot = { parentElement: group, getRootNode: () => document };
+		tile.assignedSlot = { parentElement: group, assignedSlot: slotOf(group), getRootNode: () => document };
 		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [tile] } });
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
@@ -423,6 +438,7 @@ test("a <moq-sync> closed and then connected again holds its players in a fresh 
 	};
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
+		assignedSlot?: unknown;
 		sync: { in: { sync: { peek(): unknown } } };
 		connectedCallback(): void;
 		disconnectedCallback(): void;
@@ -433,6 +449,7 @@ test("a <moq-sync> closed and then connected again holds its players in a fresh 
 	try {
 		group.connectedCallback();
 		watch.parentElement = group;
+		watch.assignedSlot = slotOf(group);
 		watch.connectedCallback();
 		await yieldNow();
 		const first = group.sync;

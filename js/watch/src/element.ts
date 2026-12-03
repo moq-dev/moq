@@ -828,11 +828,10 @@ function enclosingSync(element: Element): MoqSync | undefined {
 		const root = node.getRootNode();
 		// A shadow root is never the node itself; a detached `<a href>` is its own root, with a string `host`.
 		const shadow = root !== node && "host" in root ? (root as ShadowRoot) : undefined;
-		// A child of an open shadow host that no slot takes isn't rendered, so no group holds it. A closed
-		// one can't be told apart, so its children are walked through the host; a `<moq-sync>`'s default
-		// slot takes every child not named for another.
-		const host = node.parentElement;
-		if (!node.assignedSlot && host?.shadowRoot && !(host instanceof MoqSync)) return undefined;
+		// A child of an open shadow host that no slot takes isn't rendered, so no group holds it, as one
+		// named for a slot a `<moq-sync>` doesn't have. A closed host can't be told apart, so its children
+		// are walked through it.
+		if (!node.assignedSlot && node.parentElement?.shadowRoot) return undefined;
 		const parent = node.assignedSlot ?? node.parentElement ?? shadow?.host ?? null;
 		if (!parent) return undefined;
 		if (parent instanceof MoqSync) return parent;

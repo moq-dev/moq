@@ -378,6 +378,21 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 			// Both at once: the late slot holds a component whose <moq-watch> sits in its shadow root.
 			document.body.insertAdjacentHTML("beforeend", "<x-wall><x-tile></x-tile></x-wall>");
 			const tiled = document.body.lastElementChild as HTMLElement;
+			// Named for a slot nothing renders, directly in a group or in a component inside one: not rendered,
+			// so in no group.
+			customElements.define(
+				"x-panel",
+				class extends HTMLElement {
+					connectedCallback() {
+						this.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>";
+					}
+				},
+			);
+			document.body.insertAdjacentHTML(
+				"beforeend",
+				"<moq-sync><moq-watch slot='unused'></moq-watch><x-panel><moq-watch slot='unused'></moq-watch></x-panel></moq-sync>",
+			);
+			const unrendered = [...(document.body.lastElementChild as HTMLElement).querySelectorAll("moq-watch")];
 			await settle();
 			await new Promise((resolve) => setTimeout(resolve, 50));
 			const late = wall.shadowRoot?.querySelector("moq-sync") as Group | null;
@@ -399,6 +414,9 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 				left: [wall.firstElementChild as Linked, lateTile].every(
 					(watch) => watch.sync.in.sync.peek() === undefined,
 				),
+				unrendered:
+					unrendered.length === 2 &&
+					unrendered.every((watch) => (watch as Linked).sync.in.sync.peek() === undefined),
 				display: getComputedStyle(direct).display,
 			};
 		});
@@ -408,6 +426,7 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 			late: true,
 			lateShadowed: true,
 			left: true,
+			unrendered: true,
 			display: "contents",
 		});
 	} finally {
