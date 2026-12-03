@@ -213,8 +213,11 @@ test("custom roles map only when the codec identifies text", () => {
 		const catalog = toHang({ tracks: [{ name: "track", packaging: "legacy", role, codec: "opus" }] });
 		expect(catalog.text).toBeUndefined();
 	}
-	const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec: "utf8" }] });
-	expect(text.text?.renditions.text?.role).toBe("commentary");
+	for (const codec of ["utf8", "transcript"]) {
+		const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec }] });
+		expect(text.text?.renditions.text?.role).toBe("commentary");
+		expect(text.text?.renditions.text?.format).toBe(codec);
+	}
 });
 
 test("a track without a role, or with the audiodescription or signlanguage role, is no rendition", () => {
