@@ -40,11 +40,13 @@ use super::{
 	recv, send, server, transport,
 };
 
-/// Paused: nobody answers the dial, so only the handshake timer can end it.
-#[tokio::test(start_paused = true)]
+/// Nobody answers the dial, so only the handshake timer can end it.
+#[tokio::test]
 async fn handshake_timeout() {
 	let _guard = subscribe();
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+	let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
@@ -59,29 +61,27 @@ async fn handshake_timeout() {
 	roots.add(cert.cert.into()).unwrap();
 
 	let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
-	const IDLE_TIMEOUT: Duration = Duration::from_millis(500);
-	let mut transport_config = transport::Config::default();
-	transport_config.idle_timeout = Some(IDLE_TIMEOUT);
-	transport_config.handshake_timeout = IDLE_TIMEOUT;
-	transport_config.initial_rtt = Duration::from_millis(10);
-	client_config.transport = transport_config;
+	// Make the configured deadline longer than the three-probe minimum at the initial RTT.
+	const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+	client_config.transport.handshake_timeout = HANDSHAKE_TIMEOUT;
 
-	let start = kio::clock::now();
-	match client
-		.connect(
-			&client_config,
-			SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-			"localhost",
-		)
-		.unwrap()
-		.await
-	{
+	let mut connecting = pin!(
+		client
+			.connect(&client_config, peer.local_addr().unwrap(), "localhost")
+			.unwrap()
+	);
+	// Keep time at zero until the first Initial arms the handshake timer.
+	handshake_watchdog(peer.recv_from(&mut [0; 2048])).await.unwrap();
+	let tick = Duration::from_millis(1);
+	clock.advance(HANDSHAKE_TIMEOUT - tick).unwrap();
+	tokio::task::yield_now().await;
+	assert!(futures::poll!(&mut connecting).is_pending());
+	clock.advance(tick).unwrap();
+	match handshake_watchdog(connecting).await {
 		Err(crate::quic::driver::connection::Error::HandshakeTimeout) => {}
 		Err(e) => panic!("unexpected error: {e:?}"),
 		Ok(_) => panic!("unexpected success"),
 	}
-	let dt = start.elapsed();
-	assert!(dt >= IDLE_TIMEOUT && dt < 2 * IDLE_TIMEOUT, "timed out after {dt:?}");
 }
 
 #[tokio::test]
@@ -448,6 +448,7 @@ fn blocking_server_pair(
 	client_alpn: &[u8],
 	server_socket: Box<dyn AsyncUdpSocket>,
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let factory = EndpointFactory::new();
 	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
 	let provider = Arc::new(default_provider());
@@ -462,12 +463,7 @@ fn blocking_server_pair(
 			blocker: blocker.clone(),
 		}));
 	server_crypto.alpn_protocols = vec![server_alpn.to_vec()];
-	let mut server_config = crate::quic::driver::server::Config::new(Arc::new(server_crypto));
-	// Loopback answers in microseconds. The default 333 ms initial RTT would hold every
-	// connection closed before its handshake in draining for three seconds.
-	let mut transport = transport::Config::default();
-	transport.initial_rtt = Duration::from_millis(10);
-	server_config.transport = transport.clone();
+	let server_config = crate::quic::driver::server::Config::new(Arc::new(server_crypto));
 
 	let server = Endpoint::new(
 		factory.endpoint_config.clone().with_server(server_config),
@@ -499,8 +495,7 @@ fn blocking_server_pair(
 		.with_root_certificates(roots)
 		.with_no_client_auth();
 	client_crypto.alpn_protocols = vec![client_alpn.to_vec()];
-	let mut client_config = client::Config::new(Arc::new(client_crypto));
-	client_config.transport = transport;
+	let client_config = client::Config::new(Arc::new(client_crypto));
 	client.set_default_client_config(client_config);
 
 	(client, server, blocker)
@@ -533,6 +528,14 @@ struct BlockedHandshake {
 	connect: tokio::task::JoinHandle<
 		Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error>,
 	>,
+}
+
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the protocol clock is held while real socket I/O completes"
+)]
+async fn handshake_watchdog<F: Future>(future: F) -> F::Output {
+	tokio::time::timeout(Duration::from_secs(5), future).await.unwrap()
 }
 
 fn blocked_handshake(server_alpn: &[u8], client_alpn: &[u8]) -> BlockedHandshake {
@@ -571,7 +574,7 @@ async fn await_connection(
 		Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error>,
 	>,
 ) -> Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error> {
-	timeout(Duration::from_secs(5), task).await.unwrap().unwrap()
+	handshake_watchdog(task).await.unwrap()
 }
 
 /// Idleness is the endpoint's own state, so one poll reads it.
@@ -584,8 +587,17 @@ fn assert_wait_idle_pending(endpoint: &Endpoint) {
 	);
 }
 
+fn advance_close_timer() {
+	// The close timer can take three probe timeouts at the initial RTT during a handshake.
+	kio::clock::Installed::current()
+		.unwrap()
+		.advance(Duration::from_secs(5))
+		.unwrap();
+}
+
 async fn wait_idle(endpoint: &Endpoint) {
-	timeout(Duration::from_secs(5), endpoint.wait_idle()).await.unwrap();
+	advance_close_timer();
+	handshake_watchdog(endpoint.wait_idle()).await;
 }
 
 /// A parked `wait_idle` must not hang when the endpoint driver is dropped.
@@ -1082,8 +1094,8 @@ async fn split_accept_wait_idle_and_open_connections() {
 	assert_eq!(server.open_connections(), 1);
 
 	client_conn.close(0u32.into(), "done");
-	let _ = wait_closed(&client_conn).await;
-	let _ = wait_closed(&server_conn).await;
+	let _ = handshake_watchdog(client_conn.closed()).await;
+	let _ = handshake_watchdog(server_conn.closed()).await;
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
@@ -1119,7 +1131,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
 	// Repolling wait_idle alone would hide a missing notification now that the endpoint is
 	// idle. Verify that the waiter registered before the failure was actually woken.
 	assert!(wake_counter.wakes() > 0);
-	timeout(Duration::from_secs(5), idle).await.unwrap();
+	handshake_watchdog(idle).await;
 	assert_eq!(server.open_connections(), 0);
 
 	assert!(await_connection(connect).await.is_err());
@@ -1149,7 +1161,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(accept).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::LocallyClosed { .. }
@@ -1163,7 +1175,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(connect).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::ConnectionClosed(_)
@@ -1204,11 +1216,12 @@ async fn split_accept_close_holds_off_all_draining() {
 	assert!(draining.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
 
 	blocker.release();
-	// The waiter parked above resolves only if the accept's close is accounted for and announced.
-	timeout(Duration::from_secs(5), draining).await.unwrap();
-	assert!(await_connection(connect).await.is_err());
-
 	let _ = await_connection(accept).await;
+	assert!(await_connection(connect).await.is_err());
+	// The waiter parked above resolves only if the accept's close is accounted for and announced.
+	advance_close_timer();
+	handshake_watchdog(draining).await;
+
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
@@ -1328,12 +1341,7 @@ async fn split_accept_driver_lost_during_handshake() {
 	// Fail the server socket, which ends the endpoint driver while the handshake is blocked.
 	// `accept` yields `None` once the driver is gone.
 	failure.trigger();
-	assert!(
-		timeout(Duration::from_secs(5), server.accept())
-			.await
-			.unwrap()
-			.is_none()
-	);
+	assert!(handshake_watchdog(server.accept()).await.is_none());
 
 	// Register an idle waiter while the accept is still pending. Nothing but the accept's
 	// completion can wake it now that the driver is gone.
@@ -1346,7 +1354,7 @@ async fn split_accept_driver_lost_during_handshake() {
 	// Without the fix this waits for the handshake timeout, well past `await_connection`'s limit.
 	assert!(await_connection(accept).await.is_err());
 	assert!(wake_counter.wakes() > 0);
-	timeout(Duration::from_secs(5), idle).await.unwrap();
+	handshake_watchdog(idle).await;
 
 	drop(client.close(0u32.into(), "done"));
 	assert!(await_connection(connect).await.is_err());
@@ -1878,6 +1886,7 @@ async fn stream_stop_survives_freed_reset() {
 	let (conn, server) = connect_self(&endpoint).await;
 	let mut send = conn.open_uni(Default::default()).await.unwrap();
 	send.write_all(&b"hello"[..]).await.unwrap();
+	let id = send.id();
 	let stopped = send.closed();
 	let recv = server.accept_uni().await.unwrap();
 	recv.stop(5u32.into());
@@ -1885,7 +1894,7 @@ async fn stream_stop_survives_freed_reset() {
 
 	send.reset(7u32.into());
 	timeout(Duration::from_secs(10), async {
-		while conn.send_streams() > 0 {
+		while conn.has_send_stream(id) {
 			tokio::task::yield_now().await;
 		}
 	})
