@@ -1146,6 +1146,8 @@ pub struct moq_route_options {
 	pub cost: u64,
 	/// NULL mints a fresh identity. Supply a stable identity only when forwarding a stream
 	/// or continuing its group starts across publisher restarts with an increasing epoch.
+	/// A route keeps its identity across withdraw and announce. Readers stitch routes of
+	/// one identity together, so restarting group starts under it splices unrelated groups.
 	pub identity: *const moq_stable_identity,
 	/// Create the route or claim hidden: it exists for nobody until [moq_route_announce] or
 	/// [moq_claim_announce]. For a publisher that fills its catalog first.

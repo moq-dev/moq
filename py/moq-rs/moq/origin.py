@@ -356,7 +356,8 @@ class OriginProducer:
         Visible at once unless ``hidden``: a hidden route is invisible and unroutable, for
         this origin's consumers and peers alike, until :meth:`Route.announce`, so create it
         hidden to fill the catalog first. ``cost`` prices it: lower wins. The route serves a
-        fresh identity unless ``identity`` names a stable one, whose runs raise ``epoch``.
+        fresh identity by default. A publisher continuing the same group starts passes a
+        ``StableIdentity`` and raises its epoch on each restart.
         Hold the route: dropping or cancelling it retracts it, and
         :meth:`BroadcastProducer.close` ends both.
         """

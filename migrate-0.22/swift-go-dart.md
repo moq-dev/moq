@@ -75,7 +75,7 @@ Replace with:
 >
 > A route is visible at once unless created `hidden: true`; to keep the 0.5 create-then-announce order, create it hidden, fill the catalog, then call `announce()`. Hold the `Route` or `Claim` while it should stay announced: releasing or cancelling it retracts it, and a `BroadcastProducer` alone no longer keeps it announced. `BroadcastProducer.close()` still ends both.
 >
-> `identity` is an `Identity` (`Identity.parse(text:)`; a route mints a fresh one when `nil`), and `Route.identity` / `Claim.identity` report the stream served. Pin a reported stream with the `Identity` value, not its text.
+> Pass `identity: StableIdentity(id: camera, epoch: run)` to publish a stable stream, or omit it for a fresh one. `Route.identity` and `Claim.identity` report the `Identity` to pass when pinning a subscriber to that stream.
 >
 > ### Announcements are a listing
 >
