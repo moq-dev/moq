@@ -111,12 +111,12 @@ fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
 	group.finish();
 }
 
-/// TLS 1.3 on the process's rustls provider: handshakes, and 1-RTT packets sealed and opened on a
-/// warmed connection, since the other benches run plaintext crypto.
+/// TLS 1.3 on the process's rustls provider: handshakes, and full 1-RTT packets sealed and opened
+/// on a warmed connection, since the other benches run plaintext crypto.
 fn bench_tls(c: &mut Criterion<ThreadCpu>) {
 	const HANDSHAKES: usize = 16;
 	const WARM: usize = 64;
-	const COUNTED: usize = 64;
+	const COUNTED: usize = 16;
 	let setup = || Setup {
 		tls: true,
 		..Setup::default()
@@ -124,14 +124,16 @@ fn bench_tls(c: &mut Criterion<ThreadCpu>) {
 	let mut group = c.benchmark_group("endpoint_tls");
 	group.throughput(Throughput::Elements(HANDSHAKES as u64));
 	group.bench_function("handshake", |b| {
+		// Each pair builds its own configs, so no handshake resumes a session an earlier one cached.
 		b.iter_batched(
 			|| (),
 			|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(setup())),
 			BatchSize::PerIteration,
 		);
 	});
-	// One stream of one packet's data at a time, so each round seals and opens a few 1-RTT packets
-	let data = bytes::Bytes::from(vec![0x5a; 1000]);
+	// Streams of full packets, as `send_write_counted` sends on plaintext crypto, so sealing and
+	// opening them is most of what is counted.
+	let data = bytes::Bytes::from(vec![0x5a; 64 << 10]);
 	let mut pair = None;
 	group.throughput(Throughput::Bytes((COUNTED * data.len()) as u64));
 	group.bench_function("one_rtt", |b| {
@@ -140,6 +142,10 @@ fn bench_tls(c: &mut Criterion<ThreadCpu>) {
 			for _ in 0..WARM {
 				stream(&mut pair, &data);
 			}
+			// A connection's first key update comes within its first 1000 1-RTT packets, at a count
+			// its seed picks (`key_phase_size`), so warm well past it to keep it out of the count.
+			let sent = pair.client().stats().path.sent_packets;
+			assert!(sent > 2000, "warmed by only {sent} packets");
 			pair
 		});
 		// CodSpeed counts one call, so put the steady-state loop inside it.

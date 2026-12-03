@@ -471,11 +471,7 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		let mut server_config = server_config(setup.server_receive_window);
-		if setup.tls {
-			server_config = tls::server(server_config.transport);
-		}
-		server_endpoint.server = Some(server_config);
+		server_endpoint.server = Some(server_config(setup.server_receive_window, setup.tls));
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -489,10 +485,7 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
-		if setup.tls {
-			client_config = tls::client(client_config.transport);
-		}
+		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -793,14 +786,14 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport
 }
 
-fn server_config(receive_window: VarInt) -> server::Config {
-	let mut config = Plaintext::server();
+fn server_config(receive_window: VarInt, tls: bool) -> server::Config {
+	let mut config = if tls { tls::server() } else { Plaintext::server() };
 	config.transport = transport(receive_window, SEND_WINDOW, false);
 	config
 }
 
-fn client_config(send_window: u64, probe: bool) -> client::Config {
-	let mut config = Plaintext::client();
+fn client_config(send_window: u64, probe: bool, tls: bool) -> client::Config {
+	let mut config = if tls { tls::client() } else { Plaintext::client() };
 	config.transport = transport(VarInt::MAX, send_window, probe);
 	config
 }
@@ -810,7 +803,7 @@ fn client_config(send_window: u64, probe: bool) -> client::Config {
 mod tls {
 	use std::sync::{Arc, LazyLock};
 
-	use kuic::{client, server, transport};
+	use kuic::{client, server};
 	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 	/// A self-signed certificate for `localhost`, the server name every client dials, and its key.
@@ -822,20 +815,16 @@ mod tls {
 		(cert.der().clone(), key.serialize_der())
 	});
 
-	pub(super) fn server(transport: transport::Config) -> server::Config {
+	pub(super) fn server() -> server::Config {
 		let (cert, key) = &*IDENTITY;
 		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
-		let mut config = server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS");
-		config.transport = transport;
-		config
+		server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS")
 	}
 
-	pub(super) fn client(transport: transport::Config) -> client::Config {
+	pub(super) fn client() -> client::Config {
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(IDENTITY.0.clone()).expect("root");
-		let mut config = client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS");
-		config.transport = transport;
-		config
+		client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS")
 	}
 }
 
