@@ -42,12 +42,19 @@ function upper(values: ArrayLike<number>, t: number): number {
 	return lo;
 }
 
+// Whether `text[i]` may end a page.
+function space(text: string, i: number): boolean {
+	return /\s/.test(text[i]);
+}
+
 /**
  * Where a revision's timed words sit in its text, and what to show and highlight at a time.
  *
  * Lookups binary-search running maxima of the word times, so one frame costs O(log n) however many
  * words a revision carries. With word times in order, as in any real transcript, the highlight is
- * exactly the words playing; otherwise it stays bounded and merely approximate.
+ * exactly the words playing; otherwise it stays bounded and merely approximate. Text that no word
+ * times, such as a revision without `words` or a tail its words miss, plays at an even pace across
+ * the rest of the revision.
  *
  * @internal
  */
@@ -60,10 +67,14 @@ export class Timeline {
 	// Running maxima of the matched words' start and end times, so both sort ascending.
 	readonly #start: Float64Array;
 	readonly #end: Float64Array;
+	// The text after the last matched word, which plays evenly from its end until the revision's.
+	readonly #tail: { from: number; start: number; end: number };
 
-	#page: { start: number; end: number };
+	// `from` is where the page was asked to start, before skipping whitespace to `start`.
+	#page: { from: number; start: number; end: number };
 
-	constructor(text: string, words: readonly { text: string; start: number; end: number }[] = []) {
+	constructor(revision: Pick<Transcript, "text" | "words" | "start" | "end">) {
+		const { text, words = [] } = revision;
 		this.text = text;
 		const from = new Uint32Array(words.length);
 		const to = new Uint32Array(words.length);
@@ -86,7 +97,8 @@ export class Timeline {
 		this.#to = to.slice(0, count);
 		this.#start = start.slice(0, count);
 		this.#end = end.slice(0, count);
-		this.#page = this.#turn(-1);
+		this.#tail = { from: at, start: count > 0 ? end[count - 1] : revision.start, end: revision.end };
+		this.#page = this.#turn(0);
 	}
 
 	/** The characters to show at `t` on the revision's own clock. */
@@ -94,10 +106,27 @@ export class Timeline {
 		// The last word to have started, and the first still playing.
 		const last = upper(this.#start, t) - 1;
 		const first = Math.min(upper(this.#end, t), last + 1);
-		const focus = Math.min(first, last);
-		const focusStart = focus < 0 ? 0 : this.#from[focus];
-		const focusEnd = last < 0 ? 0 : this.#to[last];
-		if (focusStart < this.#page.start || focusEnd > this.#page.end) this.#page = this.#turn(focus);
+		let focusStart: number;
+		let focusEnd: number;
+		const tail = this.#tail;
+		if (first === this.#from.length && t >= tail.start && tail.from < this.text.length) {
+			// Past every timed word: read the rest of the text at an even pace.
+			const pace = tail.end > tail.start ? (t - tail.start) / (tail.end - tail.start) : 1;
+			const at = Math.floor(tail.from + Math.min(pace, 1) * (this.text.length - tail.from));
+			focusStart = Math.min(at, this.text.length - 1);
+			focusEnd = focusStart + 1;
+		} else {
+			const focus = Math.min(first, last);
+			focusStart = focus < 0 ? 0 : this.#from[focus];
+			focusEnd = last < 0 ? 0 : this.#to[last];
+		}
+		const page = this.#page;
+		// A focus longer than a page needs only its start on screen.
+		if (focusStart < page.from || Math.min(focusEnd, focusStart + PAGE_CHARS) > page.end) {
+			// Read on from the page's end when the focus fits there, so no text between pages goes unseen.
+			const next = focusStart >= page.start ? this.#turn(page.end) : undefined;
+			this.#page = next && focusStart >= next.from && focusEnd <= next.end ? next : this.#turn(focusStart);
+		}
 
 		const { start, end } = this.#page;
 		const clamp = (offset: number) => Math.min(Math.max(offset, start), end);
@@ -105,15 +134,29 @@ export class Timeline {
 		return { start, end, markStart: clamp(this.#from[first]), markEnd: clamp(this.#to[last]) };
 	}
 
-	// The page starting at word `index`, or at the text's start before the first word.
-	#turn(index: number): { start: number; end: number } {
-		const start = index <= 0 ? 0 : this.#from[index];
+	// The page from `at`, past any leading whitespace, ending before the first word that does not fit.
+	#turn(at: number): { from: number; start: number; end: number } {
+		const text = this.text;
+		let start = at;
+		while (start < text.length && start < at + PAGE_CHARS && space(text, start)) start++;
 		const limit = start + PAGE_CHARS;
-		if (limit >= this.text.length) return { start, end: this.text.length };
-		// The page ends just before the first word that does not fit, unless that is its first word.
+		if (limit >= text.length) return { from: at, start, end: text.length };
+
+		// End before the first matched word that runs past the limit, or else at the last whitespace.
 		const next = upper(this.#to, limit);
-		const end = next < this.#to.length && next > index ? Math.min(this.#from[next], limit) : limit;
-		return { start, end: end > start ? end : limit };
+		const floor = Math.max(start, next > 0 ? this.#to[next - 1] : start);
+		const fits = next < this.#to.length && this.#from[next] <= limit;
+		let end = fits ? this.#from[next] : floor;
+		if (!fits) {
+			for (let i = limit; i > floor; i--) {
+				if (space(text, i)) {
+					end = i;
+					break;
+				}
+			}
+		}
+		// A word longer than a page is cut at the limit.
+		return { from: at, start, end: end > start ? end : limit };
 	}
 }
 
@@ -157,7 +200,7 @@ export class TranscriptOverlay {
 
 		this.#segments.set(key, {
 			revision: { start: revision.start, end: revision.end, speaker: revision.speaker },
-			timeline: new Timeline(revision.text, revision.words),
+			timeline: new Timeline(revision),
 			bytes: payload.byteLength,
 			start,
 			arrival,

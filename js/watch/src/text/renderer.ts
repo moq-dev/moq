@@ -211,8 +211,9 @@ export type RendererProps = Inputs<RendererInput> & {
 };
 
 /**
- * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element
- * via [media-captions](https://github.com/vidstack/captions).
+ * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element.
+ * WebVTT and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
+ * revisions render as plain DOM text via `TranscriptOverlay`.
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.

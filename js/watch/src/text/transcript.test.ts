@@ -47,8 +47,8 @@ describe("Timeline", () => {
 	test("highlights exactly the words playing, matching a linear scan", () => {
 		const next = random(7);
 		const { text, words, at } = build(next, 2000, true);
-		const timeline = new Timeline(text, words);
 		const last = words[words.length - 1].end;
+		const timeline = new Timeline({ text, words, start: 0, end: last });
 		// A forward sweep, then seeks in both directions.
 		const times = [
 			...Array.from({ length: 10_000 }, (_, i) => (i / 10_000) * (last + 1) - 0.5),
@@ -70,7 +70,7 @@ describe("Timeline", () => {
 
 	test("pages through every word of a long revision in order", () => {
 		const words = Array.from({ length: 10_000 }, (_, i) => ({ text: `word${i}`, start: i, end: i + 0.5 }));
-		const timeline = new Timeline(words.map((w) => w.text).join(" "), words);
+		const timeline = new Timeline({ text: words.map((w) => w.text).join(" "), words, start: 0, end: words.length });
 		let pages = 0;
 		let previous = -1;
 		for (const [i, word] of words.entries()) {
@@ -94,20 +94,59 @@ describe("Timeline", () => {
 			[text, words.map((w) => ({ ...w, text: `${w.text}?` }))],
 		];
 		for (const [text, words] of cases) {
-			const timeline = new Timeline(text, words);
+			const timeline = new Timeline({ text, words, start: 0, end: 3000 });
 			for (let i = 0; i < 2000; i++) bounded(timeline.view(next() * 3010 - 5), text);
 		}
-		const view = new Timeline(`${giant} tail`, [{ text: giant, start: 0, end: 1 }]).view(0.5);
+		const view = new Timeline({
+			text: `${giant} tail`,
+			words: [{ text: giant, start: 0, end: 1 }],
+			start: 0,
+			end: 2,
+		}).view(0.5);
 		expect([view.start, view.markStart, view.markEnd, view.end]).toEqual([0, 0, PAGE_CHARS, PAGE_CHARS]);
 	});
 
+	test("shows every character of a long revision as it plays, timed or not", () => {
+		const next = random(13);
+		const { text, words } = build(next, 400, true);
+		const span = words[words.length - 1].end;
+		const untimed = "u".repeat(40).concat(" ").repeat(60);
+		// Shorter than the matching slack, so the words after each gap still match.
+		const gap = " u".repeat(90);
+		const gapped = [0, 600, 1200, 1800, 2400].map((at, i, all) => text.slice(at, all[i + 1])).join(gap);
+		const cases: [string, string, Word[]][] = [
+			["timed", text, words],
+			["no words", text, []],
+			["no matched words", text, words.map((w) => ({ ...w, text: `${w.text}?` }))],
+			["untimed tail", `${text} ${untimed}`, words],
+			["untimed gaps", gapped, words],
+		];
+		for (const [name, text, words] of cases) {
+			const timeline = new Timeline({ text, words, start: 0, end: span * 2 });
+			const seen = new Uint8Array(text.length);
+			for (let i = 0; i <= 20_000; i++) {
+				const view = timeline.view((i / 20_000) * span * 2);
+				bounded(view, text);
+				seen.fill(1, view.start, view.end);
+			}
+			// Whitespace at a page break may go unshown.
+			const unseen = [...text].findIndex((c, i) => !seen[i] && c.trim());
+			expect([name, unseen]).toEqual([name, -1]);
+		}
+	});
+
 	test("skips a word the text spells differently and keeps matching after it", () => {
-		const timeline = new Timeline("I have 20 dogs", [
-			{ text: "I", start: 0, end: 1 },
-			{ text: "have", start: 1, end: 2 },
-			{ text: "twenty", start: 2, end: 3 },
-			{ text: "dogs", start: 3, end: 4 },
-		]);
+		const timeline = new Timeline({
+			text: "I have 20 dogs",
+			words: [
+				{ text: "I", start: 0, end: 1 },
+				{ text: "have", start: 1, end: 2 },
+				{ text: "twenty", start: 2, end: 3 },
+				{ text: "dogs", start: 3, end: 4 },
+			],
+			start: 0,
+			end: 4,
+		});
 		const marked = (t: number) => {
 			const view = timeline.view(t);
 			return timeline.text.slice(view.markStart, view.markEnd);
