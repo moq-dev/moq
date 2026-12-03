@@ -30,6 +30,10 @@ export interface Report {
  */
 export type Show = "always" | "warning" | "error" | "never";
 
+function isShow(value: string): value is Show {
+	return value === "always" || value === "warning" || value === "error" || value === "never";
+}
+
 /** The attributes the element observes. */
 const OBSERVED = ["show", "details"] as const;
 
@@ -76,7 +80,7 @@ export abstract class Support extends HTMLElement {
 	attributeChangedCallback(name: (typeof OBSERVED)[number], _oldValue: string | null, newValue: string | null) {
 		if (name === "show") {
 			const show = newValue ?? "warning";
-			if (show === "always" || show === "warning" || show === "error" || show === "never") {
+			if (isShow(show)) {
 				this.#show.set(show);
 			} else {
 				throw new Error(`Invalid show: ${show}`);
@@ -96,6 +100,8 @@ export abstract class Support extends HTMLElement {
 	}
 
 	set show(show: Show) {
+		// Checked first so an invalid value never lands in the DOM.
+		if (!isShow(show)) throw new Error(`Invalid show: ${show}`);
 		this.setAttribute("show", show);
 	}
 

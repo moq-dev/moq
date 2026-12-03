@@ -779,7 +779,7 @@ int main()
 		CHECK(moq_source_client_config(*ctx).quic.keylog != true);
 
 		CHECK(moq_source_client_config(*ctx).tokens.empty());
-		g_settings.token = "source-token";
+		g_settings.token = " source-token\n";
 		g_settings.keylog = true;
 		g_info.update(source, settingsData());
 		CHECK(ctx->keylog);

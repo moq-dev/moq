@@ -326,7 +326,12 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	const std::string url = url_value ? url_value : "";
 	const std::string broadcast = broadcast_value ? broadcast_value : "";
 	const char *token_value = obs_data_get_string(settings, "bearer_token");
-	const std::string token = token_value ? token_value : "";
+	// Trimmed like the publish dock's token, since a pasted token often carries a stray newline.
+	std::string token = token_value ? token_value : "";
+	const auto token_start = token.find_first_not_of(" \t\r\n");
+	token = token_start == std::string::npos
+			? std::string()
+			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
 	const bool keylog = obs_data_get_bool(settings, "quic_keylog");
 
 	bool settings_changed;
