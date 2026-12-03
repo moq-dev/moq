@@ -103,6 +103,11 @@ impl Clock {
 			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
+				// Only parameter sets and slices bear on timing; a damaged SEI or extension unit must
+				// not cost the access unit its clock.
+				if !matches!(bytes.first().map(|byte| byte & 0x1f), Some(1 | 5 | 7 | 8)) {
+					continue;
+				}
 				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)
 					.map_err(|err| err.to_string())?
 					.header;
@@ -512,6 +517,46 @@ mod tests {
 			clock.stamp(None, 1, None, false).is_err(),
 			"a missing clock never repeats an earlier PTS"
 		);
+	}
+
+	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
+	/// costs no access unit its clock. A field-coded stream, which kodecs-h264 does not parse,
+	/// gets no POC clock, so an access unit of it without a PTS fails.
+	#[test]
+	fn avc_skips_a_damaged_sei_and_needs_a_pts_for_field_coding() {
+		// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
+		const SPS: [u8; 23] = [
+			0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+			0x00, 0xf0, 0x3c, 0x48, 0x99, 0x20,
+		];
+		const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+		const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
+		let unit = |nals: &[&[u8]], pts: Option<Timestamp>| {
+			let mut data = Vec::new();
+			for nal in nals {
+				data.extend_from_slice(&[0, 0, 0, 1]);
+				data.extend_from_slice(nal);
+			}
+			Unit {
+				data: data.into(),
+				pts,
+				reorder: None,
+				end_sequence: false,
+				parameters: false,
+				_retained: super::super::Retained::new(Arc::default()),
+			}
+		};
+		let pts = Some(Timestamp::from_micros(0).unwrap());
+
+		// An SEI setting forbidden_zero_bit.
+		let mut clock = Clock::default();
+		clock.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR], pts), std::iter::empty()).unwrap();
+		assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
+
+		let field = crate::codec::h264::fixtures::SPS_FIELD;
+		let mut clock = Clock::default();
+		assert!(clock.avc(&unit(&[field, &PPS, &IDR], None), std::iter::empty()).is_err());
+		assert!(clock.avc_ctx.is_none());
 	}
 
 	#[test]
