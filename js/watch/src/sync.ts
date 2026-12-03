@@ -27,10 +27,12 @@ export const DELAY_MAX = Container.DELAY_MAX;
 // estimator's window, so the clock and the target measure lateness against the same fastest frame.
 const FOLLOW = 2000;
 
-// How many distinct arrival instants, over a whole `FOLLOW` window, show a timeline's arrivals have
+// How many arrival instants, spread over a whole `FOLLOW` window, show a timeline's arrivals have
 // settled: more than a link that stalls after its first frame delivers, as few as a source sending
-// one burst per GOP does.
+// one burst per GOP does. An instant counts only `SPREAD` after the last one counted, so frames
+// landing a tick apart after a stall count once, and the instants cover the window rather than its end.
 const SETTLE = 3;
+const SPREAD = FOLLOW / (SETTLE - 1);
 
 /** Signals the sync reads. */
 export type SyncInput = {
@@ -251,15 +253,15 @@ export class Clock {
 	// lasting step in its path delay is measured against.
 	readonly need = new Signal<Duration>(Duration.ZERO);
 
-	// Whether the current timeline's arrivals have settled: arrivals at `SETTLE` distinct instants
-	// spanning a whole `FOLLOW` window passed with no track's anchor dropping in total by more than
+	// Whether the current timeline's arrivals have settled: arrivals at `SETTLE` instants `SPREAD`
+	// apart, spanning a whole `FOLLOW` window passed with no track's anchor dropping in total by more than
 	// half the need, as a join's backlog makes it drop while it drains toward the live edge, however
 	// slowly. Evidence the reference stopped moving, not time elapsed: a link that stalls after its
 	// first frame has too few instants to show it, and a source sending sparse bursts, as GOP-sized
 	// fragments, settles once enough of them agree. Cleared with the reference.
 	readonly settled = new Signal(false);
 	// The arrival at which the current timeline began or its anchors last dropped that much, the
-	// latest arrival, and how many distinct arrival instants came since that drop.
+	// last instant counted, and how many instants were counted since that drop.
 	#drop: number | undefined;
 	#last: number | undefined;
 	#instants = 0;
@@ -325,10 +327,10 @@ export class Clock {
 		const before = part.anchor;
 		part.anchor = this.fold(part.anchor, ref);
 		// A track's first arrival, or its anchor dropping in total more than half the need, restarts the
-		// wait for the arrivals to settle; enough distinct arrival instants over a whole window without
-		// either settles them.
+		// wait for the arrivals to settle; enough instants spread over a whole window without either
+		// settles them.
 		const at = millis(arrival);
-		if (this.#last === undefined || at > this.#last) {
+		if (this.#last === undefined || at - this.#last >= SPREAD) {
 			this.#last = at;
 			this.#instants++;
 		}
@@ -336,6 +338,7 @@ export class Clock {
 		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
 			this.#drop = at;
+			this.#last = at;
 			this.#instants = 1;
 		} else if (this.#drop !== undefined && at - this.#drop >= FOLLOW && this.#instants >= SETTLE) {
 			this.settled.set(true);

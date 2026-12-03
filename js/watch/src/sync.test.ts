@@ -1842,6 +1842,32 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("doesn't settle a tile shown again on a stale reference when its link stalls and resumes a tick apart", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		await flush();
+		b.shows.set(false);
+		b.video.reset();
+		await flush();
+		// Shown again, B's first frame opens a GOP 800ms old, then its link stalls 2.5s and two frames land
+		// a tick apart: three arrival instants over the window, though only one before the stall.
+		b.shows.set(true);
+		b.video.received(Duration.millis(3200), at(8100));
+		steady(a.video, 4000, 7140, 3500);
+		b.video.received(Duration.millis(3240), at(10600));
+		b.video.received(Duration.millis(3280), at(10601));
+		await flush();
+		// B's reference is still the backlog's: it follows without moving the wall 800ms later.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("lets a member restarted on a slower path catch up unflagged, then places it there", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
