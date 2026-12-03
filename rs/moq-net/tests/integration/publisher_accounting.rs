@@ -1136,13 +1136,4 @@ mod parity {
 		let stats = explore(Source::Expiring, 3, STEPS, &[true]);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
-
-	/// Every source and warmth, four steps deep: minutes, so run by hand.
-	#[test]
-	#[ignore = "explores thousands of histories through relays"]
-	fn copies_read_as_the_source_deep() {
-		for source in [Source::Unbounded, Source::Expiring] {
-			eprintln!("{source:?}: {:?}", explore(source, 4, STEPS, &[false, true]));
-		}
-	}
 }

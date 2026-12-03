@@ -8934,11 +8934,9 @@ mod test {
 			b.finish_at(Position::group(5)).unwrap();
 			let mut items = drain_items(&mut late);
 			assert_eq!(items, [] as [&str; 0], "waits for the route, naming nothing");
-			let fill = requests
-				.requested_fill()
-				.now_or_never()
-				.expect("the serving route is asked")
-				.unwrap();
+			let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+				panic!("the serving route is asked");
+			};
 			assert_eq!((fill.start().group, fill.end()), (0, 3), "asked for what it lacks");
 			let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
 			group.write_frame(Frame::new(ts(0), b"x".as_ref())).unwrap();

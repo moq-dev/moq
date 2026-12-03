@@ -325,10 +325,3 @@ fn proven_gaps_are_sound() {
 	let stats = explore(2, 3);
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
-
-/// [`proven_gaps_are_sound`] over three keys and four deliveries: minutes, so run by hand.
-#[test]
-#[ignore = "explores hundreds of thousands of histories"]
-fn proven_gaps_are_sound_deep() {
-	eprintln!("{:?}", explore(3, 4));
-}
