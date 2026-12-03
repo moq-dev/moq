@@ -449,7 +449,7 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
 ### Missing notes
 
 - [#10066](https://github.com/moq-dev/moq/pull/10066) renames the crate. Add, first:
-  > `moq-sock` is now `kuic-sock`, on its own version line from `0.1.0`; `moq-sock` stops at
+  > `moq-sock` is now `kuic-sock`, sharing `kuic`'s minor from `0.1.0`; `moq-sock` stops at
   > `0.2.x`. Depend on `kuic-sock = "0.1"` and replace `moq_sock::` paths with `kuic_sock::`.
   > moq-tokio and moq-uring items that name its types (`server::Admission`,
   > `worker::Workers::sockets`, `udp::Bound::Member`, and the rest `BREAKING.md` lists) now

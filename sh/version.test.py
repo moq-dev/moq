@@ -117,6 +117,10 @@ class Versions(unittest.TestCase):
     def check(self, ok=True):
         return self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), ok=ok)
 
+    def group_cut(self, group, target, ok=True):
+        args = (sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "--group", group, target)
+        return self.call(*args, ok=ok)
+
     def cut(self, ok=True):
         return self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "0.22.0", ok=ok)
 
@@ -321,17 +325,45 @@ class Versions(unittest.TestCase):
         groups = {"rust": {"pair": ["independent", "grouped"]}}
         exemptions = {"rust": ["independent", "grouped"]}
         self.write("version.json", json.dumps({**self.config, "exemptions": exemptions, "groups": groups}))
-        self.assertIn("pair each share a minor", self.check().stdout)
+        # Groups are enforced even before the shared minor is.
+        output = self.check().stdout
+        self.assertIn("pair each share a minor", output)
+        self.assertIn("disabled", output)
         self.crate("grouped", "0.7.0")
         self.assertIn("must share a minor", self.check(ok=False).stderr)
         # Members must be exempt and present; groups are Rust-only.
         for groups, error in (
             (groups, "must be exempt"),
-            ({"rust": {"pair": ["independent", "missing"]}}, "missing crates"),
+            ({"rust": {"pair": ["independent", "missing"]}}, "missing or unpublished"),
+            ({"rust": {"pair": ["independent", "private"]}}, "missing or unpublished"),
+            ({"rust": {"a": ["independent"], "b": ["independent"]}}, "more than one version group"),
             ({"npm": {"pair": ["@moq/qmux"]}}, "only rust"),
         ):
             self.write("version.json", json.dumps({**self.config, "groups": groups}))
             self.assertIn(error, self.check(ok=False).stderr)
+
+    def test_group_cut_sets_every_member_and_keeps_changelogs(self):
+        self.crate("grouped", "0.6.2", '[dependencies]\nindependent = { path = "../independent", version = "0.6.0" }\n')
+        self.call("cargo", "generate-lockfile", "--offline")
+        changelog = "# Changelog\n\n## [Unreleased]\n\n## [0.6.0] - 2026-01-01\n"
+        self.write("rs/independent/CHANGELOG.md", changelog)
+        exemptions = {"rust": ["independent", "grouped"]}
+        groups = {"rust": {"pair": ["independent", "grouped"]}}
+        self.write("version.json", json.dumps({**self.config, "exemptions": exemptions, "groups": groups}))
+        self.commit("chore: group")
+        for target in ("0.6.0", "0.5.0", "0.7.1"):
+            self.assertNotEqual(self.group_cut("pair", target, ok=False).returncode, 0)
+        self.assertNotEqual(self.group_cut("missing", "0.7.0", ok=False).returncode, 0)
+        self.group_cut("pair", "0.7.0")
+        for name in ("independent", "grouped"):
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())
+            self.assertEqual(manifest["package"]["version"], "0.7.0")
+        self.assertIn('version = "0.7.0"', (self.root / "rs/grouped/Cargo.toml").read_text().split("[dependencies]")[1])
+        self.assertEqual((self.root / "rs/independent/CHANGELOG.md").read_text(), changelog)
+        self.assertFalse((self.root / "rs/grouped/CHANGELOG.md").exists())
+        # Other crates keep their versions.
+        shared = tomllib.loads((self.root / "rs/shared/Cargo.toml").read_text())
+        self.assertEqual(shared["package"]["version"], "0.21.3")
 
 
 if __name__ == "__main__":
