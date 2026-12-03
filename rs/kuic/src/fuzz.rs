@@ -475,8 +475,8 @@ mod tests {
 		assert!(missing.is_empty(), "no frame seed decodes for {missing:02x?}");
 	}
 
-	/// Every one- and two-byte frame type, RFC 10069's among them, decodes alike with
-	/// multipath and without, but for RFC 10069's: `frame` checks that.
+	/// Multipath changes how no one- or two-byte frame type decodes but RFC 10069's, which fail
+	/// without it as unknown types; `frame` asserts both.
 	#[test]
 	fn multipath_changes_only_its_frames() {
 		for ty in 0..=0x3fff {
