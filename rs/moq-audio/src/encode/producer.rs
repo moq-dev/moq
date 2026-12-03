@@ -407,7 +407,7 @@ impl Producer {
 	fn fail_track(&mut self) {
 		let _ = self.track.cut(None);
 		let mut track = self.track.track().clone();
-		let at = track.largest().map_or(0, |largest| largest.group.saturating_add(1));
+		let at = track.next_key();
 		let _ = track.abort_at(
 			moq_net::track::Position::group(at),
 			moq_net::StreamError::Internal.into(),

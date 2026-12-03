@@ -7564,6 +7564,61 @@ mod tests {
 		);
 	}
 
+	/// A lite-07 recovery answered with an empty start owes its fill until the request ends:
+	/// a SUBSCRIBE_ABORT may still follow, and its cutoff's error answers the fill.
+	#[kio::test]
+	async fn an_empty_recovery_start_waits_for_its_cutoff() {
+		let version = Version::Lite07;
+		let start = lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: None,
+			largest: lite::Edge::Unknown,
+		});
+		let abort = lite::SubscribeResponse::Abort(lite::SubscribeAbort {
+			group: 2,
+			error: crate::StreamError::App(7),
+		});
+		let waiter = kio::Waiter::noop();
+		for (responses, ended) in [(vec![start.clone()], false), (vec![start, abort], true)] {
+			let responses = encode_responses(version, responses);
+			let session = match ended {
+				true => crate::lite::test_transport::ScriptedSession::eof(responses),
+				false => crate::lite::test_transport::ScriptedSession::new(responses),
+			};
+			let serve = serve_over(session, version);
+			let copy = crate::track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+			);
+			let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+			// The first poll establishes the subscription, which may already read its answer.
+			let mut polled = recovery.poll(&waiter);
+			if polled.is_pending() {
+				polled = recovery.poll(&waiter);
+			}
+			match ended {
+				false => {
+					assert!(polled.is_pending());
+					assert!(recovery.fresh().is_empty(), "answered early: {:?}", recovery.fresh());
+				}
+				true => {
+					let Poll::Ready(Ok(refused)) = polled else {
+						panic!("the request ended: {polled:?}");
+					};
+					let refused: Vec<_> = refused
+						.iter()
+						.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+						.collect();
+					assert!(
+						matches!(refused[..], [(ref groups, Error::Stream(crate::StreamError::App(7)))] if *groups == (2..6)),
+						"{refused:?}"
+					);
+				}
+			}
+		}
+	}
+
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
 	/// it opened land. Nothing names a key after that FIN, so one that never lands is given up
 	/// after the grace, even when no max delay bounds the copy's own.

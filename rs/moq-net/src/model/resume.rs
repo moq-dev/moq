@@ -1940,6 +1940,20 @@ impl Subscriber {
 		self.reader().set_range(start, end, delivered)
 	}
 
+	/// The final key of the serving copy's cutoff, once that copy drained at it: a read ending
+	/// there gets the cutoff's error only if its range reaches that key.
+	pub(super) fn cutoff_key(&self) -> Option<u64> {
+		let reader = self.reader();
+		let copy = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)?;
+		if !matches!(copy.done, Some(Err(_))) {
+			return None;
+		}
+		copy.track.cutoff()?.0.final_key()
+	}
+
 	/// Whether any subscribed copy still has a group matching `unread`.
 	pub(super) fn has_unread_group(&self, unread: &track::Unread<'_>) -> bool {
 		self.reader().copies.iter().any(|copy| match &copy.sub {
@@ -6052,6 +6066,27 @@ mod test {
 			sub.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::App(7)))
 		));
+	}
+
+	/// An ordered read capped below a copy's cutoff ends cleanly once the front gives up: the
+	/// cutoff's error is only for a read that reaches it.
+	#[kio::test]
+	async fn a_read_capped_below_a_cutoff_ends_cleanly() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut a = copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical).ordered().with_range(..1);
+		write(&a, 0);
+		write(&a, 1);
+		a.abort_at(Position::group(2), Error::App(7)).unwrap();
+		let noop = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(group))) = sub.poll_next_group(&noop) else {
+			panic!("group 0")
+		};
+		assert_eq!(group.start, 0);
+		routes.end(Err(Error::App(7)));
+		assert!(matches!(sub.poll_next_group(&noop), Poll::Ready(Ok(None))));
 	}
 
 	/// The first end any copy declares stands, refined only by a mid-group end just before

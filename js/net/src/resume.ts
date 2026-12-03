@@ -738,6 +738,15 @@ class Reader implements ResumeSource {
 			return !copy.cutOff && !(cut && route.passed(cut.at));
 		});
 		const [returning] = index === -1 ? [] : this.#copies.splice(index, 1);
+		// A copy cut off that this move replaces keeps its cutoff for this reader until a later copy
+		// delivers, as #cutoffVerdict does for the reader that met it: one replaced before draining
+		// to it still ends there if nothing continues.
+		if (!this.#prior) {
+			for (const copy of this.#copies) {
+				const cut = copy.replaced ? undefined : hooks.subscriberCutoff(copy.sub);
+				if (cut) this.#prior = { cut, copy };
+			}
+		}
 		if (boundary !== undefined) {
 			for (const copy of this.#copies) {
 				// Harvested as it is replaced, so a reader joining now finds its skips too.
@@ -3002,7 +3011,8 @@ class Reader implements ResumeSource {
 			}
 			// A copy's cutoff, once it settles, is judged as a read meeting it would be: no group need
 			// be read for a route to be asked past it, or for the track to end there.
-			const cut = serving && hooks.reachedCutoff(serving.sub) && hooks.subscriberCutoff(serving.sub);
+			// Settled whatever this reader's cap: the track's end is not the read's.
+			const cut = serving && hooks.settledCutoff(serving.sub);
 			if (serving && cut) {
 				const verdict = this.#cutoffVerdict(serving, cut);
 				if (verdict) {

@@ -4513,9 +4513,10 @@ struct TrackIo {
 	/// subscription that query made.
 	copy: Option<(u64, track::Consumer, track::Resolving)>,
 	held: Option<super::resume::Held>,
-	/// Where the copy that ended last was cut off, if it was: a front failing the track then
-	/// cuts the logical track off there too, so its readers keep its history across a hop.
-	cutoff: Option<track::Position>,
+	/// Where the copy that ended last was cut off, and with what error, until a later copy
+	/// delivers past it: a front failing the track then cuts the logical track off there too,
+	/// so its readers keep its history across a hop.
+	cutoff: Option<(track::Position, Error)>,
 	/// Whether the track had a reader as of the last demand edge.
 	wanted: bool,
 }
@@ -4568,8 +4569,21 @@ impl TrackIo {
 			self.logical.accept(info);
 		}
 		self.routes.splice(asked.copy.clone(), asked.staged);
+		if let Some((_, copy, _)) = &self.copy {
+			self.passed(copy.latest_key());
+		}
 		self.copy = Some((asked.source, asked.copy, asked.query));
 		self.held = asked.sub;
+	}
+
+	/// Forget the cutoff a copy that delivered up to `latest` moved past: readers already read
+	/// beyond it, so it no longer ends the track.
+	fn passed(&mut self, latest: Option<u64>) {
+		if let (Some((at, _)), Some(latest)) = (&self.cutoff, latest)
+			&& at.final_key().is_some_and(|fin| latest >= fin)
+		{
+			self.cutoff = None;
+		}
 	}
 
 	/// End the track: cleanly with `Ok`, or failed for good. Readers drain what the
@@ -4592,13 +4606,15 @@ impl TrackIo {
 				}
 			}
 			Logical::Accepted(mut accepted) => {
-				let _ = match (&result, self.cutoff) {
+				let _ = match (&result, self.cutoff.take()) {
 					(Ok(()), _) => accepted.finish().map(drop),
 					// No route continued past the copy's cutoff: the track is cut off there too, its
 					// history still read, and a hop downstream is told so.
-					(Err(err), Some(at)) => match accepted.abort_at(at, err.clone()) {
+					// With the cutoff's own error: a retry failing past it, say because the
+					// source no longer serves the track, fails for its own reason.
+					(Err(_), Some((at, cut))) => match accepted.abort_at(at, cut.clone()) {
 						Ok(()) => Ok(()),
-						Err(_) => accepted.abort(err.clone()),
+						Err(_) => accepted.abort(cut),
 					},
 					// A failed track refuses newcomers too, so they ask afresh.
 					(Err(err), None) => accepted.abort(err.clone()),
@@ -4828,7 +4844,13 @@ enum FrontStep {
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
-	Ended(track::Key, u64, Result<(), Error>, bool, Option<track::Position>),
+	Ended(
+		track::Key,
+		u64,
+		Result<(), Error>,
+		Option<u64>,
+		Option<(track::Position, Error)>,
+	),
 	Demand(track::Key),
 	Holders,
 	/// The broadcast closed: nobody can hold it again.
@@ -5195,9 +5217,14 @@ impl FrontServe {
 							Err(Error::Stream(crate::StreamError::Cancel))
 						}
 					};
-					let delivered = copy.latest_key().is_some();
-					let cutoff = copy.cutoff().map(|(at, _)| at).filter(|_| result.is_err());
-					return Some(FrontStep::Ended(name.clone(), *source, result, delivered, cutoff));
+					let cutoff = copy.cutoff().filter(|_| result.is_err());
+					return Some(FrontStep::Ended(
+						name.clone(),
+						*source,
+						result,
+						copy.latest_key(),
+						cutoff,
+					));
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -5796,7 +5823,7 @@ impl kio::Task for FrontServe {
 						result,
 					}
 				}
-				FrontStep::Ended(name, source, result, delivered, cutoff) => {
+				FrontStep::Ended(name, source, result, latest, cutoff) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					io.copy = None;
@@ -5805,7 +5832,10 @@ impl kio::Task for FrontServe {
 					// where it was is its verdict, not one to ask again.
 					// A retry that fails without one, such as the cut-off source no longer serving the
 					// track, leaves the cutoff it moved past to end the track at.
-					let moved = cutoff.map(|at| io.cutoff.is_none_or(|last| at > last));
+					io.passed(latest);
+					let moved = cutoff
+						.as_ref()
+						.map(|(at, _)| io.cutoff.as_ref().is_none_or(|(last, _)| at > last));
 					if cutoff.is_some() {
 						io.cutoff = cutoff;
 					}
@@ -5821,7 +5851,7 @@ impl kio::Task for FrontServe {
 						source,
 						closing,
 						result,
-						delivered,
+						delivered: latest.is_some(),
 						cutoff: moved,
 					}
 				}

@@ -7296,6 +7296,34 @@ test("a reader behind a cutoff another asked past continues on the fresh copy", 
 	}
 });
 
+// A reader whose cut copy another reader's ask past the cutoff replaced, before it drained to the
+// cutoff, still ends there when the copy asked past it fails undelivered.
+test("a reader behind a cutoff keeps it when the copy asked past it fails", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const ahead = front.consumer.track("seq").subscribe();
+	const behind = front.consumer.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
+		ta.producer.close();
+		a.removeTrack("seq");
+		expect((await ahead.recvGroup())?.start).toBe(0n);
+		await expect(ahead.recvGroup()).rejects.toBe(failed);
+		expect((await behind.recvGroup())?.start).toBe(0n);
+		await expect(behind.recvGroup()).rejects.toBe(failed);
+		expect(hooks.subscriberCutoff(behind)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+	} finally {
+		ahead.close();
+		behind.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
 // A copy drained to its cutoff while the route is parked waits for the next route, and once no
 // front is left to name one, the read ends at that cutoff rather than as lost.
 test("a cutoff met while parked ends the read at the cutoff once the route concludes", async () => {
@@ -7360,6 +7388,28 @@ test("finished settles at a received copy's cutoff without a group read", async 
 		ta.producer.abortAt({ group: 1n, frame: 0 }, failed);
 		await expect(sub.finished()).rejects.toBe(failed);
 		expect(hooks.subscriberCutoff(sub)).toEqual({ at: { group: 1n, frame: 0 }, error: failed });
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
+
+// A reader capped below the cutoff still learns the track's end from finished(): the cap limits
+// its reads, not the track.
+test("finished settles at a cutoff past the reader's cap", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	sub.withRange({ end: { excluded: 1n } });
+	try {
+		ta.write(0n);
+		ta.write(1n);
+		const failed = new StreamError(StreamCode.app(7));
+		ta.producer.abortAt({ group: 2n, frame: 0 }, failed);
+		await expect(sub.finished()).rejects.toBe(failed);
 	} finally {
 		sub.close();
 		front.consumer.close();

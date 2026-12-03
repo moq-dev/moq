@@ -6087,6 +6087,7 @@ export class Subscriber {
 		hooks.subscriberHoldings = (subscriber) => subscriber.#holdings();
 		hooks.subscriberCutoff = (subscriber) => subscriber.#cutoff();
 		hooks.reachedCutoff = (subscriber) => subscriber.#reachedCutoff()?.error;
+		hooks.settledCutoff = (subscriber) => subscriber.#settledCutoff();
 		hooks.askSubscriber = (subscriber, ask) => {
 			if (subscriber.#resume) subscriber.#resume.ask(ask);
 			else if (subscriber.#state.producer) hooks.askProducer(subscriber.#state.producer, ask);
@@ -6902,11 +6903,17 @@ export class Subscriber {
 		return { at: end.at, error: end.cutoff };
 	}
 
+	// The cutoff, once the track settled at it, whatever this reader's range.
+	#settledCutoff(): Cutoff | undefined {
+		const cut = this.#cutoff();
+		return cut && (this.#resume || this.#complete()) ? cut : undefined;
+	}
+
 	// The cutoff, once the track reached it and this reader's range does. Mirrors the Rust
 	// `reached_cutoff`.
 	#reachedCutoff(): Cutoff | undefined {
-		const cut = this.#cutoff();
-		if (!cut || (!this.#resume && !this.#complete())) return undefined;
+		const cut = this.#settledCutoff();
+		if (!cut) return undefined;
 		const cap = this.#cursor.peek().end;
 		return cap !== undefined && cap < finalKey(cut.at) ? undefined : cut;
 	}

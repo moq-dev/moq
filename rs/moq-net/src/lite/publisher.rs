@@ -3639,7 +3639,7 @@ mod test {
 
 	/// Without SUBSCRIBE_ABORT on the wire, a cutoff is never sent as a clean boundary, which
 	/// the subscriber would keep as the track's end: a local cutoff, reached at once, resets,
-	/// and a range capped below it finishes at its cap.
+	/// and a range capped below it stays open.
 	#[kio::test]
 	async fn recv_next_resets_at_a_cutoff_without_subscribe_abort() {
 		use futures::FutureExt;
@@ -3658,7 +3658,7 @@ mod test {
 			};
 			match next(&mut subscriber) {
 				Some(Ok(Recv::Boundary(Boundary::Abort(7, StreamError::App(7))))) if abort => {}
-				Some(Ok(Recv::Finished)) if capped => {}
+				None if capped => {}
 				Some(Err(Error::App(7))) if !abort && !capped => {}
 				other => panic!(
 					"abort={abort} capped={capped}: unexpected {:?}",
@@ -4986,9 +4986,10 @@ fn poll_recv_next(
 				(Ok(end), _) => Some(Boundary::End(final_key(end))),
 				(Err(_), Some((at, err))) if abort => Some(Boundary::Abort(final_key(at), StreamError::from(&err))),
 				// Without SUBSCRIBE_ABORT on the wire, a cutoff is only the reset reaching it. No
-				// end goes out: the subscriber would keep it as the track's, past which another
-				// route may continue, and a range capped below it finishes at its cap.
-				(Err(_), Some(_)) => None,
+				// end goes out, which the subscriber would keep as the track's, nor a bare FIN, which
+				// it takes as a violation: a range capped below it stays open until it is widened to
+				// reach the reset, or cancelled.
+				(Err(_), Some(_)) => return Poll::Pending,
 				(Err(err), None) => return Poll::Ready(Err(err)),
 			};
 			if let Some(boundary) = boundary {

@@ -1509,10 +1509,7 @@ where
 		match err {
 			None => drop(self.inner.clone().finish()?),
 			Some(err) => {
-				let at = self
-					.inner
-					.largest()
-					.map_or(0, |largest| largest.group.saturating_add(1));
+				let at = self.inner.next_key();
 				self.inner.abort_at(moq_net::track::Position::group(at), err)?;
 			}
 		}
@@ -1993,8 +1990,18 @@ mod tests {
 			unreachable!("one rendition")
 		};
 		failed.write(frame(1_000_000, true)).unwrap();
+		// A newest group aborted unfinished still holds its key, so the cutoff lands past it.
+		let newest = failed
+			.inner
+			.append_group(moq_net::frame::Frame::new(
+				Timestamp::from_secs(5).unwrap(),
+				Bytes::from_static(b"x"),
+			))
+			.unwrap();
+		let at = failed.next_key();
+		drop(newest);
 		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
-		assert!(failed.cutoff().is_some());
+		assert_eq!(failed.cutoff(), Some(moq_net::track::Position::group(at)));
 		failed.end().unwrap();
 	}
 

@@ -21,6 +21,7 @@ import {
 	toStreamCode,
 	toTransport,
 } from "../error.ts";
+import { FillGroups } from "../fill.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -4348,6 +4349,62 @@ test("a recovery's SUBSCRIBE_ABORT refuses its span for that request alone", asy
 		expect(streams).toHaveLength(4);
 	} finally {
 		for (const reader of readers) reader.close();
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// An empty SUBSCRIBE_START answers a recovery's fill only once the request ends: a SUBSCRIBE_ABORT
+// may still follow with the cutoff's error. Mirrors the Rust
+// `an_empty_recovery_start_waits_for_its_cutoff`.
+test("an empty recovery start waits for its cutoff", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = { track: Producer };
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	let reader: ReturnType<Producer["subscribe"]> | undefined;
+	const refusals = spyOn(FillGroups.prototype, "refuseGroups");
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const stream = await opened(1);
+		await stream.reading;
+		await respond(stream, version, [
+			{ start: answer(version, 0n) },
+			{ old: new SubscribeOld({ start: 2n, end: 3n, maxAge: 1000 }) },
+		]);
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		await drainReactions();
+		if (!entry) throw new Error("no subscription");
+		reader = entry.track.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 2n, end: 2n }] }));
+		void reader.recvGroup().catch(() => undefined);
+		const recovery = await opened(2);
+		await recovery.reading;
+		await respond(recovery, version, [{ start: answer(version, undefined) }]);
+		await drainReactions();
+		expect(refusals.mock.calls).toHaveLength(0);
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(recovery, version, [{ abort: new SubscribeAbort(2n, toStreamCode(failed)) }], true);
+		await drainReactions();
+		expect(refusals.mock.calls.map(([start, end, error]) => [start, end, (error as StreamError).code])).toEqual([
+			[2n, 3n, failed.code],
+		]);
+	} finally {
+		refusals.mockRestore();
+		reader?.close();
 		responses.mockRestore();
 		track.close();
 		broadcast.close();

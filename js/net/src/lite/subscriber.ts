@@ -127,6 +127,7 @@ import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import { decodeTracksEventMaybe, Tracks as TracksMessage } from "./tracks.ts";
 import {
 	fillsFromStart,
+	hasAbort,
 	hasAnnounceId,
 	hasAnnounceOk,
 	hasDatagrams,
@@ -2997,25 +2998,31 @@ export class Subscriber {
 		fin: () => boolean,
 	): Promise<void> {
 		let started = false;
+		let empty = false;
 		let finished = false;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
 				// The publisher FINs in reply to ours, or once it finished the track.
-				if (fin() || finished) return;
-				throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
+				if (!fin() && !finished) throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
+				// An empty start that no SUBSCRIBE_END or SUBSCRIBE_ABORT followed: none of the run comes.
+				if (empty && !finished)
+					giveUp(groups.start, groups.end, passing(new NotFound(`group ${groups.start}`)));
+				return;
 			}
 			if ("start" in resp) {
 				// One start, for its one range.
 				if (started || resp.start.id !== 0n) throw new ProtocolViolation("unexpected recovery SUBSCRIBE_START");
 				started = true;
-				// Below its start the publisher, asked with no max delay, lacks them.
-				const from = resp.start.start ?? groups.end;
-				giveUp(
-					groups.start,
-					max(groups.start, min(from, groups.end)),
-					passing(new NotFound(`group ${groups.start}`)),
-				);
+				// Below its start the publisher, asked with no max delay, lacks them. An empty start is
+				// answered once the request ends: a SUBSCRIBE_ABORT may still name its cutoff's error.
+				if (resp.start.start === undefined && hasAbort(this.version)) empty = true;
+				else
+					giveUp(
+						groups.start,
+						max(groups.start, min(resp.start.start ?? groups.end, groups.end)),
+						passing(new NotFound(`group ${groups.start}`)),
+					);
 				onStart(resp.start.start);
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.

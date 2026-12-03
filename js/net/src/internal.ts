@@ -1128,6 +1128,8 @@ export const hooks: {
 	 * Mirrors the Rust `Subscriber::reached_cutoff`; assigned by `track.ts`.
 	 */
 	reachedCutoff: (subscriber: Subscriber) => Error | undefined;
+	/** The cutoff once the track settled at it, whatever this subscriber's range. Assigned by `track.ts`. */
+	settledCutoff: (subscriber: Subscriber) => Cutoff | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**
@@ -1951,6 +1953,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	reachedCutoff: () => {
+		throw new Error("track.ts not loaded");
+	},
+	settledCutoff: () => {
 		throw new Error("track.ts not loaded");
 	},
 	subscriberHoldings: () => {

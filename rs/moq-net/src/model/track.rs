@@ -7394,6 +7394,12 @@ impl Producer {
 		self.state.read().finished()
 	}
 
+	/// One past every key this track holds, aborted groups included, or 0 on an empty track: the
+	/// lowest group [`Self::finish_at`] or [`Self::abort_at`] accepts.
+	pub fn next_key(&self) -> u64 {
+		self.state.read().next_key()
+	}
+
 	/// Where [`Self::abort_at`] cut the track off, if it did: like [`Self::finished`], it
 	/// rejects a second bound, so callers that may have already declared one check here first.
 	pub fn cutoff(&self) -> Option<Position> {
@@ -14848,6 +14854,13 @@ impl Subscriber {
 		self.count_stale(&self.stats.meter());
 		match res {
 			Poll::Ready(Ok(None)) => Poll::Ready(self.ended()),
+			// A front's read failing at a copy's cutoff ends cleanly when its range stops short.
+			Poll::Ready(Err(Failure::Ended(err))) => match &self.inner {
+				Inner::Resume(resume, _) if resume.cutoff_key().is_some_and(|fin| !self.reaches(fin)) => {
+					Poll::Ready(Ok(None))
+				}
+				_ => Poll::Ready(Err(err)),
+			},
 			// Refused: it stays unread. Picked first, so nothing it stays ahead of is admitted
 			// either: by rank for a ranked read, or in the subscription's order.
 			Poll::Ready(Ok(Some(_))) => Poll::Pending,
