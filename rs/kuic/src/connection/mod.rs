@@ -3961,6 +3961,12 @@ impl<R: Route> Conn<R> {
 					if self.side.is_server() {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent HANDSHAKE_DONE"));
 					}
+					// The client discards its Initial keys when it first sends a Handshake packet (RFC
+					// 9001 section 4.9.1), which it never does once the Handshake keys go here, so a
+					// server that sends this first must not leave them held for the connection's life
+					if self.spaces[SpaceId::Initial].crypto.is_some() {
+						self.discard_space(now, SpaceId::Initial);
+					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
 					}
@@ -4431,11 +4437,13 @@ impl<R: Route> Conn<R> {
 
 		// STREAM and DATAGRAM, interleaved in schedule order
 		if space_id == SpaceId::Data {
-			let written = self
-				.streams
-				.write_frames(buf, pre_payload_len..max_size, self.config.send_fairness);
-			sent.stream_frames = written.streams;
-			sent.non_retransmits |= written.datagrams > 0;
+			let datagrams = self.streams.write_frames(
+				buf,
+				pre_payload_len..max_size,
+				self.config.send_fairness,
+				&mut sent.stream_frames,
+			);
+			sent.non_retransmits |= datagrams > 0;
 			// Only a packet with nothing new to send probes, so its STREAM frames are all
 			// duplicates
 			if bandwidth_probe {
@@ -4450,7 +4458,7 @@ impl<R: Route> Conn<R> {
 				sent.bandwidth_probe = true;
 			}
 			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
-			self.stats.frame_tx.datagram += written.datagrams;
+			self.stats.frame_tx.datagram += datagrams;
 		}
 
 		// Bundle ACK with other frames when there is room for them.

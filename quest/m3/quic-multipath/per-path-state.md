@@ -76,7 +76,6 @@ fallback, and the order timers fire in.
 ## Required
 
 - [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the packet builder seals with a path
-- [The hot-path splits](/quest/m3/quic-multipath/hot-path.md) - the splits this keeps intact
 
 ## Related
 

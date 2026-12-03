@@ -221,8 +221,14 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   quest whose binaries can negotiate, adds a workload that mixes one-path
   and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
-  also measures a handshake and a packet seal and open with real TLS, since
-  kuic's benches run on `fuzz::Plaintext`.
+  also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
+  kuic rows on real TLS (the rest run `fuzz::Plaintext`). Both are exact
+  run to run, since swole pins `getrandom` and the harness seeds every
+  endpoint, but a change that draws randomness differently still moves
+  them through key material, heap history, and where ACKs fall: by up to
+  0.2% on `handshake` for TLS randomness, and across 16 endpoint seeds by
+  up to 0.23% on `handshake` and 0.9% on `one_rtt`. Attribute such a move
+  before counting it as cost.
 
 Decided 2026-12-01 (maintainer, on
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
@@ -253,11 +259,9 @@ caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what, so tls-bench and hot-path can start at once):
-[real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
+waits for what, so path-nonce can start at once):
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
-[the hot-path splits](/quest/m3/quic-multipath/hot-path.md),
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
