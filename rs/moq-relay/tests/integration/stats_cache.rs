@@ -88,7 +88,7 @@ async fn peak(version: moq_net::Version) -> u64 {
 		)
 		.await
 		.expect("subscriber connects");
-		let deadline = kio::clock::now() + REJOIN;
+		let deadline = kio::clock::now().saturating_add(REJOIN);
 		let (mut track, mut group) = kio::clock::timeout_at(deadline, async {
 			let broadcast = subscriber
 				.consume()
