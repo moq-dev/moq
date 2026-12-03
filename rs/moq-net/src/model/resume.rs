@@ -1796,6 +1796,20 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
+	/// The budget covering an ordered gap about to go out, as in `Reader::take_drops_below`.
+	pub(super) fn gap_budget(&self) -> Budget {
+		let mut reader = self.reader();
+		let bound = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)
+			.and_then(|copy| match &copy.sub {
+				Sub::Ready(sub) => sub.max_age_bound(),
+				_ => None,
+			});
+		reader.budget().clamped(bound)
+	}
+
 	/// When the latest group any copy caches at `keys` landed: a group a replaced copy
 	/// delivered landed all the same.
 	pub(super) fn landed(&self, keys: std::ops::Range<u64>) -> Option<crate::clock::Instant> {
@@ -10699,6 +10713,33 @@ mod test {
 		assert_eq!(read(&mut sub), ["gap 3..4 (old, landed true)"]);
 		write(&a, 6);
 		assert_eq!(read(&mut sub), ["group 6"]);
+	}
+
+	/// A wider budget withdraws a stale gap buffered behind the one already returned.
+	#[test]
+	fn a_front_withdraws_a_buffered_old_gap_on_widening() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		write(&a, 0);
+		let narrow = Duration::from_millis(100);
+		let mut sub = subscribe(&logical, narrow).ordered();
+		let waiter = kio::Waiter::noop();
+		assert!(matches!(sub.poll_next_item(&waiter), Poll::Ready(Ok(Some(track::Item::Group(g)))) if g.start == 0));
+		a.give_up(1..2, track::Hole::stale(narrow));
+		a.skip_groups(2..3);
+		a.give_up(3..4, track::Hole::stale(narrow));
+		write(&a, 4);
+		assert!(
+			matches!(sub.poll_next_item(&waiter), Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) if range == (1..2))
+		);
+		sub.update(Subscription::default().with_max(HOUR)).unwrap();
+		match sub.poll_next_item(&waiter) {
+			Poll::Ready(Ok(Some(track::Item::Group(g)))) => assert_eq!(g.start, 4),
+			Poll::Ready(Ok(Some(track::Item::Gap { range, error, .. }))) => panic!("unexpected gap {range:?}: {error}"),
+			_ => panic!("expected group"),
+		}
 	}
 
 	/// A front's ordered read reports an `OLD` verdict its copy received under the copy's own

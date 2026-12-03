@@ -1650,14 +1650,17 @@ export class Subscriber {
 			if (tailSettled) {
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
+				entry.fills?.finishFeed();
 			}
-			// A run recovered on a subscription of its own outlives this one, as in Rust's finished
-			// copy: the copy and its datagrams end now, but releasing it would cancel the run before
-			// upstream answered.
-			if (tailSettled && entry.fills?.recovering) {
+			// Keep the finished copy's request handler available while a lite-07 reader can still
+			// ask for a dropped group. A recovery already in flight can outlive any original feed.
+			const scoped = tailSettled && hooks.hasScopedDrops(producer);
+			if (tailSettled && entry.fills && (scoped || entry.fills.recovering)) {
 				if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
-				while (entry.fills?.recovering && hooks.trackReleased(producer).peek() === undefined)
-					await race([Signal.race(entry.fillsChanged), hooks.trackReleased(producer)]);
+				const released = hooks.trackReleased(producer);
+				while (released.peek() === undefined && (entry.fills.recovering || (scoped && !isAbandoned(demand)))) {
+					await Signal.race(entry.fillsChanged, demand.wanted, released);
+				}
 			}
 			hooks.releaseTrack(producer);
 		} catch (err) {
@@ -2537,8 +2540,8 @@ export class Subscriber {
 	async #driveFills(entry: SubscribeEntry, fills: RangeFills): Promise<void> {
 		const demand = entry.track.demand();
 		while (!fills.closed) {
-			// A stream still arriving on a recovery is kept only for someone reading it. A recovery
-			// ending is a change too, which the subscription's end waits on.
+			// A stream still arriving on a recovery is kept only for someone reading it. The
+			// finished copy can release its request handler when the last recovery ends.
 			const recovering = fills.recovering;
 			if (fills.poll(entry.tail, !isAbandoned(demand)) || fills.recovering !== recovering)
 				entry.fillsChanged.update((revision) => revision + 1);
@@ -3217,9 +3220,8 @@ export class Subscriber {
 			// The copy's own tail settles with the subscription's, which its readers wait on, whatever
 			// fill is still out.
 			hooks.settleTail(entry.track);
-			// Fills still ask through this subscription, which a FIN would leave no way to update.
-			if (!entry.fills || entry.fills.isEmpty() || hooks.trackReleased(entry.track).peek() !== undefined) break;
-			await race([Signal.race(entry.fillsChanged), hooks.trackReleased(entry.track)]);
+			entry.fills?.finishFeed();
+			break;
 		}
 		this.#fin(stream, entry);
 	}

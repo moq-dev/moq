@@ -9889,6 +9889,7 @@ impl Subscribing {
 					state: self.state.clone(),
 					record: Record::default(),
 					dropping: false,
+					key_order: false,
 				},
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
@@ -10331,6 +10332,7 @@ struct Logical {
 	/// Whether a publisher polled this reader's drops: only then does its record report what
 	/// it hands out. A debt fold raising the floor is no sign of it.
 	dropping: bool,
+	key_order: bool,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -15305,10 +15307,13 @@ impl Subscriber {
 	/// The two advance independently, and interleaving them produces a group stream that
 	/// is neither, which is why the choice is a handle rather than a method.
 	pub fn ordered(mut self) -> Ordered {
-		if let Inner::Plain(cursor) = &mut self.inner {
-			cursor.withdrawn = Some(RangeSet::new());
-			cursor.key_order = true;
-			cursor.count_admitted();
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.withdrawn = Some(RangeSet::new());
+				cursor.key_order = true;
+				cursor.count_admitted();
+			}
+			Inner::Resume(_, logical) => logical.key_order = true,
 		}
 		Ordered {
 			inner: self,
@@ -15538,7 +15543,7 @@ impl Subscriber {
 				taken
 			}
 			Inner::Resume(resume, logical) => {
-				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending()).collect();
+				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending(logical.key_order)).collect();
 				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
 				taken
 			}
@@ -15950,7 +15955,7 @@ impl Subscriber {
 				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
 					return Poll::Ready(next);
 				}
-				if let Some(next) = logical.record.next_pending() {
+				if let Some(next) = logical.record.next_pending(logical.key_order) {
 					return Poll::Ready(next);
 				}
 				// Letting a copy go may keep its skips, which the next turn reports.
@@ -16614,9 +16619,8 @@ pub struct Ordered {
 	inner: Subscriber,
 	/// A group read and not yet returned, because a gap below it goes first.
 	held: Option<Box<group::Consumer>>,
-	/// The gaps found and not yet returned, as `start => (end, error)`. They never overlap, and
-	/// a drop found while others wait goes in order among them.
-	gaps: BTreeMap<u64, (u64, Error)>,
+	/// The gaps found and not yet returned, with the verdict that may still be withdrawn.
+	gaps: BTreeMap<u64, (u64, Hole)>,
 	/// One past the highest key returned, as a group or the end of a gap.
 	at: u64,
 	/// Whether the drop record exists. It holds only what happened after it began, so it
@@ -16850,32 +16854,47 @@ impl Ordered {
 	fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
 		// The fields borrow apart, so the map is walked in place and the walk stops at the
 		// first gap the ranges cover.
-		let Self { inner, gaps, .. } = self;
-		gaps.iter().find_map(|(start, (end, _))| {
-			let runs = inner.placed_in_range(*start, *end);
-			Some((*start, runs.into_iter().next()?))
-		})
+		let mut budget = None;
+		loop {
+			let (at, mut span, stale) = self.gaps.iter().find_map(|(start, (end, hole))| {
+				let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
+				Some((*start, span, hole.stale_budget()))
+			})?;
+			// A front can buffer several of its copy's OLD reports before returning any of
+			// them. The copy has already moved past those keys, so it cannot withdraw them
+			// for us as a plain cursor does. Judge the head again before returning it.
+			if let (Some(stale), Inner::Resume(resume, logical)) = (stale, &mut self.inner.inner) {
+				let (within, end) = budget.get_or_insert_with(|| resume.gap_budget()).stretch(span.start);
+				span.end = end.map_or(span.end, |end| span.end.min(end));
+				if within > stale {
+					logical.record.untell(span.clone());
+					self.cut_gap(at, span.start, span.end);
+					continue;
+				}
+			}
+			return Some((at, span));
+		}
 	}
 
 	/// Take `given` from the gap `lowest_gap` found, as an item. What lies from `resume` on stays
 	/// a gap, to be clipped and returned later, as does what lies below `given`.
 	fn take_gap(&mut self, at: u64, given: ops::Range<u64>, resume: u64) -> Item {
-		let error = self.cut_gap(at, given.start, resume);
-		self.give(given, error)
+		let hole = self.cut_gap(at, given.start, resume);
+		self.give(given, hole.error().into())
 	}
 
 	/// Remove `from..resume` from the gap held at `at`, returning its error. What lies below
 	/// `from`, which the ranges leave out, and from `resume` on stay gaps, to be clipped and
 	/// returned later.
-	fn cut_gap(&mut self, at: u64, from: u64, resume: u64) -> Error {
-		let (end, error) = self.gaps.remove(&at).expect("the lowest gap is held");
+	fn cut_gap(&mut self, at: u64, from: u64, resume: u64) -> Hole {
+		let (end, hole) = self.gaps.remove(&at).expect("the lowest gap is held");
 		if at < from {
-			self.gaps.insert(at, (from, error.clone()));
+			self.gaps.insert(at, (from, hole.clone()));
 		}
 		if end > resume {
-			self.gaps.insert(resume, (end, error.clone()));
+			self.gaps.insert(resume, (end, hole.clone()));
 		}
-		error
+		hole
 	}
 
 	/// Look for every drop recorded, in whatever order they come.
@@ -16897,7 +16916,7 @@ impl Ordered {
 				Hole::Drop | Hole::Old { .. } => {
 					// A final drop replaces a stale one still waiting, rather than overlap it.
 					self.forget_gaps(range.clone());
-					self.gaps.insert(range.start, (range.end, hole.error().into()));
+					self.gaps.insert(range.start, (range.end, hole));
 				}
 				// A skip was never a group: nothing was given up, and it replaces a drop
 				// still waiting.
@@ -29274,9 +29293,9 @@ mod test {
 	fn a_buffered_gap_gives_way_to_what_replaces_it() {
 		let producer = received_producer(None);
 		let mut ordered = producer.subscribe(replay()).ordered();
-		ordered.gaps.insert(4, (8, StreamError::Old.into()));
+		ordered.gaps.insert(4, (8, Hole::superseded()));
 		ordered.forget_gaps(5..7);
-		ordered.gaps.insert(5, (7, StreamError::DeliveryTimeout.into()));
+		ordered.gaps.insert(5, (7, Hole::Drop));
 		let held: Vec<_> = ordered.gaps.iter().map(|(start, (end, _))| (*start, *end)).collect();
 		assert_eq!(held, [(4, 5), (5, 7), (7, 8)]);
 		ordered.forget_gaps(0..100);

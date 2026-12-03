@@ -1987,6 +1987,7 @@ export class Producer {
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
 		hooks.loseTrackGroups = (producer, start, end) => producer.#lose(start, end);
+		hooks.hasScopedDrops = (producer) => scopedDrops(producer).length > 0;
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
 		hooks.createGroup = (producer, frame) => producer.#create(frame);
@@ -5252,16 +5253,7 @@ export class Subscriber {
 			const budget = drift.budget;
 			const coverage = this.#coverage();
 			this.#reopen(producer, fills, budget, coverage);
-			let scoped = scopedDrops(producer);
-			const declared = this.#state.end.peek();
-			// Keep filling the dropped keys for bounded reads and while the feed
-			// still owes groups. An accounted tail can finish before its FIN arrives.
-			if (scoped.length && this.#window.end() === undefined && declared) {
-				const owesGroups =
-					declared.tail === "pending" &&
-					!unsettledFeedRuns(producer, this.#window.floor() ?? 0n, finalKey(declared.at)).next().done;
-				if (!owesGroups) scoped = [];
-			}
+			const scoped = scopedDrops(producer);
 			const timeline = this.#state.timeline;
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
 			const floor = fillFloor(producer, this.#window.start());

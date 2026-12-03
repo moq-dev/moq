@@ -1037,6 +1037,8 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/** Whether the received feed left a scoped drop that its copy can still recover. */
+	hasScopedDrops: (producer: Producer) => boolean;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
@@ -1868,6 +1870,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	loseTrackGroups: () => {
+		throw new Error("track.ts not loaded");
+	},
+	hasScopedDrops: () => {
 		throw new Error("track.ts not loaded");
 	},
 	dropTrackGroups: () => {
