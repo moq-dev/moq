@@ -374,3 +374,75 @@ test("a <moq-watch> in a slotted component's shadow root joins late, and leaves 
 		group.sync.close();
 	}
 });
+
+test("a <moq-watch> under a detached <a href> isn't mistaken for one in a shadow root", async () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		sync: { close(): void };
+		disconnectedCallback(): void;
+	};
+	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
+		parentElement: unknown;
+		sync: { in: { sync: { peek(): unknown } } };
+		connectedCallback(): void;
+		disconnectedCallback(): void;
+		signals: { close(): void };
+	};
+	const group = new MoqSync();
+	const watch = new MoqWatch();
+	try {
+		watch.parentElement = { parentElement: null, getRootNode: () => document };
+		watch.connectedCallback();
+		// `<a href>` was removed with both inside: it is its own root, and its `host` is a string.
+		const link: { parentElement: null; host: string; getRootNode(): unknown } = {
+			parentElement: null,
+			host: "example.com",
+			getRootNode: () => link,
+		};
+		watch.parentElement = link;
+		expect(() => group.disconnectedCallback()).not.toThrow();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+	} finally {
+		watch.disconnectedCallback();
+		watch.signals.close();
+		group.sync.close();
+	}
+});
+
+test("a <moq-sync> closed and then connected again holds its players in a fresh group", async () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		sync: { close(): void; out: { delay: { peek(): unknown } } };
+		connectedCallback(): void;
+		close(): void;
+	};
+	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
+		parentElement: unknown;
+		sync: { in: { sync: { peek(): unknown } } };
+		connectedCallback(): void;
+		disconnectedCallback(): void;
+		signals: { close(): void };
+	};
+	const group = new MoqSync();
+	const watch = new MoqWatch();
+	try {
+		group.connectedCallback();
+		watch.parentElement = group;
+		watch.connectedCallback();
+		await yieldNow();
+		const first = group.sync;
+		expect(watch.sync.in.sync.peek()).toBe(first);
+
+		// A framework's cleanup closes it, then mounts the same node again.
+		group.close();
+		group.connectedCallback();
+		await yieldNow();
+		expect(group.sync).not.toBe(first);
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+	} finally {
+		watch.disconnectedCallback();
+		watch.signals.close();
+		group.close();
+	}
+});

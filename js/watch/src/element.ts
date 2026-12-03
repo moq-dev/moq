@@ -826,7 +826,9 @@ function enclosingSync(element: Element): MoqSync | undefined {
 	let node = element;
 	for (;;) {
 		const root = node.getRootNode();
-		const parent = node.assignedSlot ?? node.parentElement ?? ("host" in root ? (root as ShadowRoot).host : null);
+		// A shadow root is never the node itself; a detached `<a href>` is its own root, with a string `host`.
+		const shadow = root !== node && "host" in root ? (root as ShadowRoot) : undefined;
+		const parent = node.assignedSlot ?? node.parentElement ?? shadow?.host ?? null;
 		if (!parent) return undefined;
 		if (parent instanceof MoqSync) return parent;
 		node = parent;
@@ -864,8 +866,18 @@ export class MoqSync extends HTMLElement {
 		cap: new Signal<Duration>(DELAY_MAX),
 	};
 
-	/** The shared clock every enclosed `<moq-watch>` joins. */
-	readonly sync: Sync = new Sync({ delay: this.controls.delay, cap: this.controls.cap });
+	#sync = this.#open();
+	// Whether `close()` ended `#sync`, which a later connect then replaces.
+	#closed = false;
+
+	/** The shared clock every enclosed `<moq-watch>` joins: a fresh one once connected again after `close()`. */
+	get sync(): Sync {
+		return this.#sync;
+	}
+
+	#open(): Sync {
+		return new Sync({ delay: this.controls.delay, cap: this.controls.cap });
+	}
 
 	// Reflects the controls back to their attributes, whoever writes them, from the first connect on.
 	#signals?: Effect;
@@ -894,7 +906,13 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		// A `<moq-sync>` rendered around players already connected, as a component's new template.
+		// Mounted again after `close()`, as a framework's cleanup and remount: a closed clock syncs no one.
+		if (this.#closed) {
+			this.#closed = false;
+			this.#sync = this.#open();
+		}
+		// A `<moq-sync>` rendered around players already connected, as a component's new template, and
+		// the players of a group opened again.
 		relinkAll();
 		if (this.#signals) return;
 		this.#signals = new Effect();
@@ -912,11 +930,14 @@ export class MoqSync extends HTMLElement {
 
 	/**
 	 * Release the group's clock and effects, as when a page discards a camera wall for good: its
-	 * members then play alone. Removing the element alone keeps them, in case it is added back.
+	 * members then play alone. Removing the element alone keeps them, in case it is added back;
+	 * connecting it again after `close()` opens a fresh group its players join.
 	 */
 	close(): void {
 		this.#signals?.close();
-		this.sync.close();
+		this.#signals = undefined;
+		this.#sync.close();
+		this.#closed = true;
 	}
 
 	/** Called by the browser when an observed attribute changes. */
