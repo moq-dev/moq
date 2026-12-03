@@ -38,6 +38,7 @@ enum Handoff<K, T> {
 }
 
 struct Pending<K, T> {
+	failed: bool,
 	keys: BTreeSet<K>,
 	engine: Engine<K, T>,
 	held: BTreeMap<K, Ready<K, T>>,
@@ -110,6 +111,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		engine.max_bytes = self.active.max_bytes;
 		engine.expect(expect);
 		self.handoff = Some(Box::new(Handoff::Pending(Pending {
+			failed: false,
 			keys: keys.into_iter().collect(),
 			engine,
 			held: BTreeMap::new(),
@@ -151,7 +153,16 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		{
 			return Err(Error::Retired);
 		}
-		self.writing(&key).push(key, arrival)
+		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut()
+			&& pending.keys.contains(&key)
+		{
+			return pending.engine.push(key, arrival).inspect_err(|_| pending.failed = true);
+		}
+		self.active.push(key, arrival)
+	}
+	/// Whether the acquiring publisher's own clock refused a frame.
+	pub fn pending_failed(&self) -> bool {
+		self.pending().is_some_and(|pending| pending.failed)
 	}
 	pub fn full<Q: Ord + ?Sized>(&mut self, key: &Q, waiter: &kio::Waiter) -> bool
 	where
@@ -258,6 +269,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			keys,
 			mut engine,
 			mut held,
+			..
 		}) = *self.handoff.take().expect("an acquiring publisher")
 		else {
 			unreachable!("an acquiring publisher");
@@ -1728,21 +1740,27 @@ fn since(from: Instant, to: Instant) -> i128 {
 	}
 }
 
-/// The upper envelope of `points`, sorted by time: the slope of its edge over their mean
+/// The upper envelope of `points`: the slope of its edge over their mean
 /// time, and where that edge's line is at `now`. A point below the envelope, as queueing
 /// leaves the floor, moves neither unless it lasts past the mean.
 fn envelope(points: &VecDeque<(f64, f64)>, now: f64) -> Option<(f64, f64)> {
-	let mut hull: Vec<(f64, f64)> = Vec::with_capacity(points.len());
-	for &(x, y) in points {
-		while let [.., (x1, y1), (x2, y2)] = hull[..]
+	// Floors arrive in measurement order. Their decode times may cross when the floor changes tracks.
+	let mut hull: Vec<_> = points.iter().copied().collect();
+	hull.sort_unstable_by(|(x, y), (u, v)| x.total_cmp(u).then_with(|| v.total_cmp(y)));
+	let mean = points.iter().map(|(x, _)| x).sum::<f64>() / points.len() as f64;
+	hull.dedup_by(|a, b| a.0 == b.0);
+	let mut n = 0;
+	for i in 0..hull.len() {
+		let (x, y) = hull[i];
+		while let [.., (x1, y1), (x2, y2)] = hull[..n]
 			&& (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1)
 		{
-			hull.pop();
+			n -= 1;
 		}
-		hull.push((x, y));
+		hull[n] = (x, y);
+		n += 1;
 	}
-	let mean = points.iter().map(|(x, _)| x).sum::<f64>() / points.len() as f64;
-	let ((x1, y1), (x2, y2)) = hull
+	let ((x1, y1), (x2, y2)) = hull[..n]
 		.windows(2)
 		.map(|edge| (edge[0], edge[1]))
 		.find(|((x1, _), (x2, _))| *x1 <= mean && mean <= *x2 && x2 > x1)?;
@@ -1762,6 +1780,12 @@ mod tests {
 	use super::*;
 
 	const DELAY: Duration = Duration::from_millis(100);
+
+	#[test]
+	fn envelope_keeps_the_upper_floor_when_sample_times_cross() {
+		let points = VecDeque::from([(0.0, 0.0), (3.0, 3.0), (1.0, 2.0), (1.0, -1.0)]);
+		assert_eq!(envelope(&points, 3.0), Some((0.5, 3.0)));
+	}
 
 	/// A pending publisher cannot clobber active expected tracks or automatic clock jumps.
 	#[kio::test]
@@ -1809,6 +1833,30 @@ mod tests {
 			panic!("A restart ready");
 		};
 		assert_eq!((next.item, next.generation), ("A restart", 1));
+	}
+
+	#[kio::test]
+	async fn a_drifting_pending_clock_can_be_discarded_independently() {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let mut buffer = Buffer::new(Duration::from_millis(500));
+		buffer.start([1], [1]);
+		for frame in 0..3600 {
+			let decode = frame * 500;
+			let at = start.saturating_add(Duration::from_micros(decode * 1001));
+			clock.advance(at);
+			if buffer.push(1, arrival(at, decode, "replacement")).is_err() {
+				break;
+			}
+			while buffer.poll_pending(&kio::Waiter::noop()).is_ready() {}
+		}
+		assert!(buffer.pending_failed());
+		buffer.cancel();
+		assert!(!buffer.pending_failed());
+		buffer.push(0, arrival(clock.now(), 0, "active")).unwrap();
+		clock.advance(clock.now().saturating_add(Duration::from_millis(500)));
+		assert_eq!(due(&mut buffer), ["active"]);
 	}
 
 	/// A caller can hold B's first issued item, cancel before adoption, and resume A on its clock.
