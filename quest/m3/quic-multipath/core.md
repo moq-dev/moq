@@ -67,11 +67,15 @@ merges `main` and keeps the many-path route (`Conn<Many>`, `PathMap`,
 and config, and the end-to-end, fuzz, and negotiated bench coverage. If the
 1% check then fails, optimize here before landing. Of this PR's hot-path
 splits, `main` kept only those a one-path count needed (the control-frame
-check, credit accrual, and STREAM frames written in place); the rest (qlog's
-guards, the PATH_RESPONSE pops, ACK_FREQUENCY acks, packet number skips, the
-sent history's eviction, and four inline hints) counted under 0.1% a row
-without the many-path route, so re-add one only where a count shows this
-PR's routes need it. An independent outside review runs on the result
+check with its body out of line, the credit check with its accrual in a
+function of its own, and STREAM frames written in place). The rest counted
+under 0.1% a row without the many-path route: qlog's three guards, the
+PATH_RESPONSE pops, the ACK_FREQUENCY ack search, packet number skips, the
+sent history's cold eviction, the out-of-line DATAGRAM writer, `#[inline(never)]`
+on `populate_packet` and on the credit accrual, `pto_count` as `u16`, and the
+`#[inline]` hints on `can_send`, `packet_received`, `unprotect_header`,
+`MtuDiscovery::on_acked`, and the frame writers. Re-add one only where a count
+shows this PR's routes need it. An independent outside review runs on the result
 before it is marked ready.
 
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) is this
