@@ -571,7 +571,7 @@ describe("restart", () => {
 		await settle();
 	});
 
-	it("plays a claim's job on the identity it resolved", async () => {
+	it("plays a claim's job on the job's own identity", async () => {
 		const owner = new Origin.Producer();
 		const name = Path.from("pool/job.hang");
 		const pool = owner.claim(Path.from("pool"));
@@ -583,9 +583,10 @@ describe("restart", () => {
 		});
 		await settle();
 		const active = source.out.active.peek();
-		expect(active?.identity).toBe(pool.identity);
+		expect(active).toBeDefined();
+		expect(active?.identity).not.toBe(pool.identity);
 
-		// The job's exact route carries the pool's identity, so the player never restarts.
+		// The pool hands the player nothing before its job's route lands, so it never restarts.
 		for (let i = 0; i < 5; i++) await settle();
 		expect(handed).toEqual([active]);
 		expect(source.out.error.peek()).toBeUndefined();

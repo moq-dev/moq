@@ -1777,8 +1777,8 @@ pub(super) struct ServeState {
 	closed: bool,
 
 	// Whether an application handles the requests, which may answer one with a broadcast
-	// published on this origin, under that broadcast's own identity: such a claim never
-	// asks its handler for a path this origin publishes. See [`Claim::poll_requested`].
+	// published on this origin under that broadcast's own identity: such a claim never asks
+	// its handler while one of those wins the path. See [`Claim::poll_requested`].
 	publishing: bool,
 }
 
@@ -3581,8 +3581,8 @@ impl Claim {
 				publisher: self.publisher.clone(),
 			};
 			if self.publisher.is_some() && self.publishes(&request.path) {
-				// Only a request pinned to this claim's identity reaches it past a broadcast
-				// this origin publishes at the path, such as the job answering it: that
+				// Only a request pinned to this claim's identity reaches it while a broadcast
+				// this origin publishes wins the path, such as the job answering it: that
 				// stream is not the claim's, so the claim refuses rather than start another.
 				request.reject(Error::Unroutable);
 				continue;
@@ -3591,10 +3591,11 @@ impl Claim {
 		}
 	}
 
-	/// Whether this origin publishes a broadcast at exactly `path`. Read without the queue's
-	/// lock, which the table's is never taken under.
+	/// Whether a broadcast this origin publishes under another identity wins `path`. Read
+	/// without the queue's lock, which the table's is never taken under.
 	fn publishes(&self, path: &Path) -> bool {
-		publishes(&self.state.announcement.shared.read(), path)
+		let identity = self.state.identity();
+		publishes(&self.state.announcement.shared.read(), path, &identity)
 	}
 
 	/// The claim metadata as advertised, or `None` while hidden.
@@ -4694,9 +4695,13 @@ impl kio::Task for FrontServeRun {
 	}
 }
 
-/// Whether the origin publishes a broadcast at exactly `path`, visible to its readers.
-fn publishes(table: &OriginState, path: &Path) -> bool {
-	table.routes.at(path).any(|entry| entry.local && entry.live())
+/// Whether a broadcast published on this origin under another identity than `identity` wins
+/// `path`: a claim of `identity` is then asked only by a request pinned to it, which it cannot
+/// answer without starting a second stream there.
+fn publishes(table: &OriginState, path: &Path, identity: &Identity) -> bool {
+	table
+		.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+		.is_some_and(|winner| winner.local && winner.identity != *identity)
 }
 
 /// The route a front may serve from. `resolved` is the identity the front first
@@ -5174,7 +5179,10 @@ impl kio::Task for FrontServe {
 										let identity = (entry.identity.clone(), entry.epoch);
 										(entry.source.clone(), entry.server.clone(), identity)
 									});
-								(found, publishes(&table, &self.path))
+								let published = found
+									.as_ref()
+									.is_some_and(|(_, _, (identity, _))| publishes(&table, &self.path, identity));
+								(found, published)
 							};
 							let Some((source, server, identity)) = found else {
 								self.events.push_back(Event::Resolved {
@@ -5206,8 +5214,8 @@ impl kio::Task for FrontServe {
 							};
 							let mut serve = server.lock();
 							// Retracted under us, its handler dropped while the announcement
-							// stands, or an application claim reached past the broadcast this
-							// origin publishes at the path (see [`Claim::poll_requested`]): it
+							// stands, or an application claim asked while a broadcast this
+							// origin publishes wins the path (see [`Claim::poll_requested`]): it
 							// cannot serve.
 							if serve.closed || (serve.publishing && published) {
 								// A retraction leaves the table before it closes the
