@@ -30,6 +30,10 @@ typedef Client = MoqClient;
 /// [TokensSet.set].
 typedef Tokens = MoqTokens;
 
+/// The idle timeout each transport uses while `QuicConfig.idleTimeout` is
+/// null.
+typedef IdleTimeouts = MoqIdleTimeouts;
+
 /// Replaces a [Tokens]' credentials under a name Dart allows.
 extension TokensSet on MoqTokens {
   /// Replace the credentials: the next dial presents [tokens], and a live

@@ -333,6 +333,7 @@ export default class MoqWatch extends HTMLElement {
 			enabled: this.#enabled,
 			name: this.#echo,
 			probe: this.connection.probe,
+			sample: this.connection.sample,
 			sources: [this.#player.video, this.#player.audio],
 		});
 		this.signals.cleanup(() => echo.close());

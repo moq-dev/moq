@@ -10,6 +10,8 @@ from moq_ffi import (
     MoqClient,
     MoqClientConfig,
     MoqCongestionControl,
+    MoqIdleTimeouts,
+    moq_idle_timeout_defaults,
     moq_versions,
 )
 
@@ -20,6 +22,7 @@ from .subscribe import BroadcastConsumer
 from .types import Identity, StableIdentity
 
 CongestionControl = MoqCongestionControl
+IdleTimeouts = MoqIdleTimeouts
 
 
 class _Connected(NamedTuple):
@@ -34,6 +37,12 @@ class _Connected(NamedTuple):
 def versions() -> list[str]:
     """The protocol versions offered by default, most preferred first, as ``versions`` spells them."""
     return moq_versions()
+
+
+def idle_timeout_defaults() -> IdleTimeouts:
+    """The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+    ``QuicConfig.idle_timeout`` is unset."""
+    return moq_idle_timeout_defaults()
 
 
 class Client:

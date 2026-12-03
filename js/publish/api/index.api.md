@@ -141,6 +141,7 @@ export type BroadcastInput = {
 	origin: Signals.Getter<Net.Origin.Table | undefined>;
 	probe: Signals.Getter<Net.Connection.Probe | undefined>;
 	rotation: Signals.Getter<number>;
+	sample: Signals.Getter<Net.Connection.Sample | undefined>;
 	stats: Signals.Getter<boolean>;
 };
 

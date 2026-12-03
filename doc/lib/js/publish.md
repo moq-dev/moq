@@ -58,10 +58,11 @@ state off and on to retry after a refusal.
 With `stats`, the catalog names a `stats.json` track that reports, about once a
 second while someone subscribes, what each rendition has sent under its catalog
 ID: frames, bytes, keyframes, frames skipped because the encoder was still
-busy, and the target bitrate. Its `transport` carries only the PROBE round-trip
-time. The encoders' `out.stats` and the stats panel read the same counters, and
-a custom producer reports through its rendition's `stats` signal. The
-`Broadcast` takes the same options as `stats`, `probe`, and `echoPath` inputs.
+busy, and the target bitrate. Its `transport` carries uptime, PROBE round-trip
+time, and any send rate and counters WebTransport supplies. The encoders'
+`out.stats` and the stats panel read the same counters, and a custom producer
+reports through its rendition's `stats` signal. The `Broadcast` takes the same
+options as `stats`, `probe`, and `echoPath` inputs.
 
 `echo-path` only asks for feedback: a `<moq-watch echo="alice">` that reads the
 catalog publishes `room/viewers/alice.echo`, and `moq export echo` or a dashboard

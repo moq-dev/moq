@@ -193,6 +193,10 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
 
 ### Missing notes
 
+#### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+`moq_client_defaults()` leaves `quic.idle_timeout` unset so each transport uses its own idle timeout. Display the `quic` and `qmux` fields from `moq_idle_timeout_defaults()`, Python's `idle_timeout_defaults()`, or Kotlin's `idleTimeoutDefaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets. Set the config field only for a user override, which applies to both transports.
+
 #### Groups are created from their first frame ([#9848](https://github.com/moq-dev/moq/pull/9848))
 
 0.4.28's `MoqTrackProducer::append_group()` and `create_group(sequence)` are `append_group(frame)` and `create_group(frame)`, taking the group's first `MoqFrame`: no group exists without one. A group is keyed by its first frame's timestamp, which `MoqGroupProducer::start()` and `MoqGroupConsumer::start()` return (was `sequence()`); on an untimed track write `MoqTimestamp::unscaled(key)`, choosing a key past the newest group. The same rename applies to `MoqMediaGroupConsumer::start()`, `MoqMediaGroupConfig.start`, `fetch_group(name, start)`, and `MoqTrackProducer::finish_at(final_start)`. A start at or before a group the track holds fails with `TimestampMismatch`.

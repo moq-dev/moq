@@ -1,4 +1,4 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Instant } from "@moq/clock";
 import type { Session } from "./session.ts";
 import { transportOf } from "./transport.ts";
 /**
@@ -59,6 +59,12 @@ export interface Stats {
 	 * moq-transport and moq-lite before 05.
 	 */
 	datagramsUnrouted?: number;
+}
+
+/** Transport counters with their sampling instant. @public */
+export interface Sample extends Stats {
+	/** When the request for these counters began on the monotonic clock. */
+	at: Instant;
 }
 
 /**
