@@ -13,6 +13,8 @@
 	)
 )]
 
+#[cfg(test)]
+mod accounting_model;
 mod announce;
 mod auth;
 #[cfg(test)]

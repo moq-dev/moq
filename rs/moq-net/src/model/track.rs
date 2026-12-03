@@ -2745,7 +2745,8 @@ impl TrackState {
 	}
 
 	/// Remove an aborted slot: like an evicted group, it leaves nothing behind, and one given
-	/// up for now is lost to the cache as an evicted one is.
+	/// up for now is lost to the cache as an evicted one is, so the readers that judged it
+	/// cached judge it again.
 	fn reclaim_aborted(&mut self, key: u64) {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
@@ -2755,6 +2756,10 @@ impl TrackState {
 			// Its frames are gone, so it holds nothing a fill could not hold again.
 			self.lost.evicted(key, now, 0);
 			self.bill_lost();
+			let landed = (self.inboxes.get_mut().unwrap_or_else(PoisonError::into_inner)).evicted(key, slot.cached);
+			if landed {
+				self.evictions += 1;
+			}
 		}
 	}
 
@@ -5432,6 +5437,17 @@ impl TrackState {
 			Err(closed) if closed.is_complete() => closed.ended().map(|_: Option<()>| ()),
 			Err(closed) => Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped)),
 		})
+	}
+
+	/// Reclaim group `key` at once, which its producer gave up for now: a reader owed it
+	/// misses it now rather than once a scan reclaims it, and a reader that judged it
+	/// cached would otherwise pass over it unread.
+	pub(super) fn abandon_group(producer: &kio::Producer<Self>, key: u64) {
+		if let Ok(mut state) = Self::modify(producer)
+			&& state.lookup.get(&key).is_some_and(Slot::is_abandoned)
+		{
+			state.reclaim_aborted(key);
+		}
 	}
 
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not
@@ -12732,6 +12748,12 @@ impl Cursor {
 			}
 			.map(Slot::serving);
 			let Some(group) = found else {
+				// Abandoned before it went out: lost to the cache, so a miss to judge again.
+				if let Some(misses) = &mut self.misses {
+					for (&key, _) in state.lookup.range(run.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+						misses.reopen(key..key.saturating_add(1));
+					}
+				}
 				self.filter.owed.remove(run);
 				continue;
 			};
@@ -13237,7 +13259,11 @@ impl Cursor {
 		let arrived = (self.state.read().lookup.get(&key)).is_none_or(Slot::is_walked);
 		match &mut self.misses {
 			Some(misses) if !arrived => misses.refill(key),
-			_ => {
+			misses => {
+				// Owed again, so judged again: lost before it goes out again, it is a miss.
+				if let Some(misses) = misses {
+					misses.reopen(key..key.saturating_add(1));
+				}
 				self.filter.owed.insert(key..=key);
 			}
 		}
@@ -40161,8 +40187,8 @@ mod test {
 		append_at(&mut producer, 1000);
 		let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
 		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
-		let state = producer.state.read();
-		assert!(state.lookup.get(&500).unwrap().group.is_aborted());
+		// Aborted, so the track reclaims it at once.
+		assert!(!producer.state.read().lookup.contains_key(&500));
 	}
 
 	/// Groups land out of key order, so a start is bounded from above as well as below.

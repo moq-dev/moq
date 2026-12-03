@@ -2823,7 +2823,11 @@ impl Producer {
 	/// for it again, or reads it as not found once no handler is left to serve it. Use
 	/// [`Self::skip`] for a group that will never exist.
 	pub fn abort(self) {
-		self.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		if self.handle.abort_unfinished(Error::Stream(StreamError::Cancel))
+			&& let Some(track) = self.handle.cache.track()
+		{
+			track::TrackState::abandon_group(&track, self.start);
+		}
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with
