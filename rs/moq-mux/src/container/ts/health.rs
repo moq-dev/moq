@@ -783,9 +783,8 @@ impl Sync {
 	}
 
 	fn drained(&mut self, buf: &[u8], off: usize, errors: &mut Errors) {
-		self.walk(buf, buf.len(), errors);
-		// Every position before the end of `buf` has been checked, so the next is at or past
-		// `off`.
+		// Held packets are graded when they route.
+		self.walk(buf, off, errors);
 		self.next = self.next.map(|next| next - off);
 	}
 
@@ -1700,6 +1699,22 @@ mod test {
 		let stats = feed.stats();
 		assert_eq!(stats.transport_error, 2, "{stats:?}");
 		assert_eq!(stats.health().iter().sum::<u64>(), 2, "{stats:?}");
+	}
+
+	#[test]
+	fn a_held_packet_is_graded_only_when_consumed() {
+		let mut sync = super::Sync::default();
+		let mut errors = super::Errors::default();
+		let good = [0x47; 188];
+		for _ in 0..super::SYNC_ACQUIRED {
+			sync.routed(&good, 0, &mut errors);
+			sync.drained(&good, 188, &mut errors);
+		}
+		let bad = [0; 188];
+		sync.drained(&bad, 0, &mut errors);
+		assert_eq!(errors.sync_byte_error, 0);
+		sync.drained(&bad, 188, &mut errors);
+		assert_eq!(errors.sync_byte_error, 1);
 	}
 
 	/// One corrupt sync byte is an error without losing sync; two in a row lose it, and five

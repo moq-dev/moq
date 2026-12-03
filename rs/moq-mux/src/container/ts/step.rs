@@ -27,7 +27,9 @@ use mpeg2ts::ts::{Pid, TsPacket};
 use super::demux::Demux;
 use super::error::Result;
 use super::health::{Continuation, Continuity, Delta, PTS_LIMIT};
-use super::import::{Framer, Payload, STAGING_BYTES_MAX, adaptation_valid, discontinuity_indicator, payload, pcr};
+use super::import::{
+	Framer, PatReader, Payload, STAGING_BYTES_MAX, adaptation_valid, discontinuity_indicator, payload, pcr,
+};
 use super::mux_rate::PCR_WRAP;
 use super::passthrough::PCR_HZ;
 use super::psi::{Pat, PesStart};
@@ -303,6 +305,8 @@ struct Ahead {
 	/// The next input offset to read, never before `at`, and the framer's state there.
 	scan: u64,
 	framer: Framer,
+	/// PAT sections completed while reading ahead, including across input chunks.
+	pat: Option<PatReader>,
 	/// The step, once every clock confirmed it.
 	confirmed: Option<Step>,
 }
@@ -320,7 +324,7 @@ impl Steps {
 		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
 		// The PAT never routes, so every later call peeks it again and repeats the restart.
 		if pid == Pid::PAT
-			&& let Some(step) = demux.pat_after(pkt).as_ref().and_then(routes.switched)
+			&& let Some(step) = demux.pat_reader().push(pkt, &mut 0).as_ref().and_then(routes.switched)
 		{
 			return Verdict::Restart(step);
 		}
@@ -420,6 +424,7 @@ impl Steps {
 			since: None,
 			scan: at,
 			framer,
+			pat: None,
 			confirmed: None,
 		})
 	}
@@ -455,6 +460,14 @@ impl Ahead {
 			let (at, pkt) = demux.peek(&mut self.scan, &mut self.framer)?;
 			let end = at + TsPacket::SIZE as u64;
 			let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+			if pid == Pid::PAT
+				&& let Some(pat) = self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
+				&& (routes.switched)(&pat).is_some()
+			{
+				// Only the PAT proves a new identity. Route the unconfirmed prefix,
+				// then let judge restart at the packet that completed the PAT.
+				return Some(Err(at));
+			}
 			let marks = Marks::read(pkt, routes, &self.headers);
 
 			if self.pcr

@@ -1,16 +1,11 @@
-# [M] Fix TS import clock breaks, Steps, Sync, and section initialization
+# [M] Detect an encoder switch that keeps its PAT identity
 
 ## Goal
 
-`ts::Import`, `ts::Steps`, `ts::Sync`, and `ts::Health` update liveness and mux-rate meters on flagged PCR packets without double-firing breaks, keep non-cadenced `PesPacket` streams out of `Steps` timing, detect PAT/PMT PID-changing encoder switches in `Ahead::scan`, avoid double-counting `Sync::drained`, and never mark refused unclocked sections initialized.
+Resolve a suspected MPEG-TS clock step when a PMT remaps the clock or elementary PIDs while the transport stream ID and program number stay the same. Ordinary PMT revisions must continue to work.
 
-## Plan
+## Waiting
 
-Defects to fix across `rs/moq-mux/src/container/ts/import.rs`, `step.rs`, and `health.rs` (each with a regression test):
-1. **Flagged PCR liveness & break accounting**: feed `liveness.pcr` and `mux_rate.pcr` on flagged PCR packets and avoid double-firing `broken()` / `lost()` on the same packet (`import.rs`, `health.rs`).
-2. **Non-cadenced `PesPacket` in `Steps`**: exclude non-cadenced `PesPacket` streams from `Steps` `timed` accounting (`step.rs`).
-3. **PAT/PMT PID-changing encoder switches**: detect PAT/PMT PID remaps during encoder switches inside `Ahead::scan` (`step.rs`).
-4. **`Sync::drained` double-counting**: cap `Sync::drained` to `off` so frames held under `Verdict::Hold` are not double-counted (`import.rs`).
-5. **Refused unclocked section initialization**: fix `ensure_section` marking refused unclocked streams `initialized = true` (`import.rs`).
-
-Public API: none. Wire: none.
+- Maintainer: What should confirm the clock step when the PMT moves the old PIDs during lookahead?
+  - Require corroborating timestamps (Recommended) - Compare clocks across the remap where streams can be matched unambiguously. A routine PMT revision alongside one bad timestamp can then stay on the current identity.
+  - Use the remap as corroboration - End the identity on a clock step and a PID remap alone, including when no old and new elementary streams can be matched.

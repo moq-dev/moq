@@ -468,7 +468,7 @@ impl<E: catalog::Catalog> Import<E> {
 				Pid::new(pid)
 					.ok()
 					.and_then(|pid| streams.get(&pid))
-					.is_some_and(|stream| !matches!(stream, Stream::Ignored))
+					.is_some_and(Stream::cadenced)
 			};
 			let (program, identity) = (self.program, self.identity);
 			// A PAT whose selection fails switches nothing; routing it reports the failure.
@@ -636,11 +636,13 @@ impl<E: catalog::Catalog> Import<E> {
 		// A packet the demodulator flagged corrupt (`transport_error_indicator`) is not
 		// read: its adaptation field is as untrustworthy as its payload, and taking a bit
 		// out of it would break every track in the program on line noise.
-		if self.pcr_pid.is_some_and(|p| p.as_u16() == pid) && pkt[1] & 0x80 == 0 {
+		let clock_packet = self.pcr_pid.is_some_and(|p| p.as_u16() == pid) && pkt[1] & 0x80 == 0;
+		let clock_break = clock_packet && discontinuity_indicator(pkt);
+		if clock_packet {
 			if pcr(pkt).is_some() {
 				self.flush_partial()?;
 			}
-			if discontinuity_indicator(pkt) {
+			if clock_break {
 				// A PES this packet starts ends the one before it on its PID whole, on the old
 				// clock; only the other PIDs' are cut short by the break. An adaptation-only
 				// packet starts none whatever its PUSI says, as `pes_packet` treats it.
@@ -651,12 +653,8 @@ impl<E: catalog::Catalog> Import<E> {
 					self.flush(pid)?;
 				}
 				self.timebase_break()?;
-				// The new timebase starts with the PCR the flag rides, if it rides one.
-				if let Some(pcr) = pcr(pkt) {
-					self.place_pcr(pcr, offset)?;
-					self.si.pcr(pcr, packet.count);
-				}
-			} else if let Some(pcr) = pcr(pkt) {
+			}
+			if let Some(pcr) = pcr(pkt) {
 				self.place_pcr(pcr, offset)?;
 				self.liveness.pcr(pcr);
 				self.si.pcr(pcr, packet.count);
@@ -716,13 +714,13 @@ impl<E: catalog::Catalog> Import<E> {
 					self.damage(pid, &malformed!("transport error indicator"))?;
 					return Ok(());
 				}
-				Continuation::Broken => {
+				Continuation::Broken if !clock_break => {
 					self.broken(pid)?;
 					// This packet still routes normally: a PUSI opens a fresh PES, while a
 					// continuation finds no pending entry and is dropped, so the stream
 					// resumes at the next PES start rather than mid-frame.
 				}
-				Continuation::Contiguous => {}
+				Continuation::Contiguous | Continuation::Broken => {}
 			}
 		}
 		let Ok(pid) = Pid::new(pid) else {
@@ -1166,7 +1164,6 @@ impl<E: catalog::Catalog> Import<E> {
 				self.unclocked.insert(pid, stream_type);
 			}
 			self.liveness.register(pid.as_u16());
-			self.initialized = true;
 			return Ok(());
 		}
 		if self.sections.contains_key(&pid.as_u16()) {
@@ -11625,6 +11622,74 @@ pub(super) mod test {
 				"{err}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_flagged_pcr_starts_both_clock_meters() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[], 0)
+			.packet(PCR_PID, Flags::pcr(100 * MS).discontinuity());
+		import.decode(&mux.out).unwrap();
+		assert!(import.mux_rate.started());
+		mux.out.clear();
+		mux.packet(PCR_PID, Flags::pcr(140 * MS));
+		import.decode(&mux.out).unwrap();
+		assert_eq!(import.liveness.now(), Some(40 * MS));
+	}
+
+	#[test]
+	fn a_refused_section_does_not_initialize_the_import() {
+		let (_, _, mut import) = import_new();
+		import.ensure_section(Pid::new(0x21).unwrap(), 0x05, &[]).unwrap();
+		assert!(!import.initialized);
+	}
+
+	#[test]
+	fn a_changed_program_resolves_a_held_clock_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, import) = import_new();
+		let mut import = import.with_program(1);
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		import.decode(&mux.out).unwrap();
+		mux.out.clear();
+		mux.packet(PCR_PID, Flags::pcr(0));
+		import.decode(&mux.out).unwrap();
+		mux.out.clear();
+		let programs: Vec<_> = (1..=60).map(|n| (n, 0x30 + n)).collect();
+		mux.pat_in(2, &programs).pmt(0x31, 1, 0x101, &[], 0);
+		import.decode(&mux.out[..188]).unwrap();
+		let restart = import
+			.decode_or_restart(&mux.out[188..])
+			.unwrap()
+			.expect("new transport stream");
+		assert_eq!(restart.remainder.as_ref(), &mux.out[188..]);
+		assert!(matches!(
+			restart.step,
+			super::super::Step::Identity {
+				transport_stream_id: 2,
+				..
+			}
+		));
+	}
+
+	#[test]
+	fn a_sparse_private_pes_cannot_confirm_a_clock_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(0x06, 0x120)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS))
+			.pes(0x120, Flags::default(), 90_000)
+			.packet(PCR_PID, Flags::pcr(0))
+			.pes(0x120, Flags::default(), 45_000);
+		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
 	}
 
 	/// A PAT that moves the PMT to another PID moves the import with it: the catalog records
