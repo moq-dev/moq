@@ -2817,13 +2817,16 @@ impl Producer {
 		})
 	}
 
-	/// Give up this copy of the group for now, as dropping the writer does: its readers end
-	/// with [`StreamError::Cancel`], and the track stops caching it as if it were evicted,
-	/// recording nothing of the group. A reader still owed it asks the track's [`track::Requests`]
+	/// Give up this copy of the group for now: its readers end with [`StreamError::Cancel`],
+	/// and the track stops caching it at once as if it were evicted, recording nothing of the
+	/// group. Dropping the writer ends readers the same way but leaves the slot for a later
+	/// scan, so prefer this. A reader still owed it asks the track's [`track::Requests`]
 	/// for it again, or reads it as not found once no handler is left to serve it. Use
 	/// [`Self::skip`] for a group that will never exist.
 	pub fn abort(self) {
-		self.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		if self.handle.abort_unfinished(Error::Stream(StreamError::Cancel)) {
+			self.handle.abandoned();
+		}
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with
@@ -3106,7 +3109,9 @@ impl Handle {
 	/// Abort the group without taking ownership of its writer.
 	// Sessions cancel a group while its writer is in a frame.
 	pub(crate) fn abort(&self, err: Error) -> Result<()> {
-		self.close_aborted(err)
+		self.close_aborted(err)?;
+		self.abandoned();
+		Ok(())
 	}
 
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
@@ -3116,10 +3121,24 @@ impl Handle {
 	pub(crate) fn abort_received(&self, err: Error) -> Result<()> {
 		let skipped = matches!(err, Error::Stream(StreamError::Skip));
 		self.close_aborted(Abort::Received(err))?;
-		if skipped && let Some(track) = self.cache.track() {
-			track::TrackState::skip_group(&track, self.start);
+		match skipped {
+			true => {
+				if let Some(track) = self.cache.track() {
+					track::TrackState::skip_group(&track, self.start);
+				}
+			}
+			false => self.abandoned(),
 		}
 		Ok(())
+	}
+
+	/// Tell the track this copy was given up for now, so it reclaims the slot at once: a
+	/// reader owed it misses it now rather than once a scan reclaims it. Takes the track lock,
+	/// so never from a path that may already hold it, as `Drop for Producer` may.
+	fn abandoned(&self) {
+		if let Some(track) = self.cache.track() {
+			track::TrackState::abandon_group(&track, self.start);
+		}
 	}
 
 	/// Abort the group with `err` unless it already holds every frame: the publisher gave
