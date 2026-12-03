@@ -5818,9 +5818,9 @@ struct LearnTrackStatus {
 	validity: crate::model::broadcast::RequestValidity,
 	/// The object timing the fetches sent alongside read their objects in.
 	timing: Later<ObjectTiming>,
-	/// The Track Properties of the first FETCH_OK the fetches sent alongside get, which a
-	/// refused status learns the track from instead.
-	fetched: crate::util::Learning<ietf::Properties>,
+	/// What the first FETCH_OK the fetches sent alongside get says of the track (its
+	/// properties, and draft-23's Largest Object), which a refused status learns it from instead.
+	fetched: crate::util::Learning<ietf::TrackStatusOk>,
 	messages: super::request_stream::Messages,
 	step: LearnStep,
 }
@@ -5871,7 +5871,7 @@ enum LearnStep {
 	Fetching {
 		asked: Asked,
 		err: Error,
-		fetched: Later<ietf::Properties>,
+		fetched: Later<ietf::TrackStatusOk>,
 	},
 	/// Over: polled no more.
 	Done,
@@ -6032,10 +6032,6 @@ impl LearnTrackStatus {
 						},
 						Err(_) => false,
 					};
-					let response = response.and_then(|ok| match refused(&ok.properties, this.version, flate) {
-						Some(err) => Err(err),
-						None => Ok(ok),
-					});
 					let ok = match response {
 						Ok(ok) => ok,
 						Err(err) => {
@@ -6050,13 +6046,27 @@ impl LearnTrackStatus {
 						}
 					};
 					drop(stream);
+					// The peer answered: a track it describes with a property we do not
+					// understand stays refused, whatever a FETCH_OK might leave out.
+					if let Some(err) = refused(&ok.properties, this.version, flate) {
+						tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
+						return asked.reject(err);
+					}
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status known");
 					return Poll::Ready(Ok(Self::accept(this, asked, ok)));
 				}
 				LearnStep::Fetching { asked, err, fetched } => {
+					// A revoked grant or an ended request fails at once, as while the status
+					// was pending, and the fetches cancel with it.
+					if gate.poll_denied(waiter).is_ready() {
+						return asked.reject(Error::Stream(crate::StreamError::Unauthorized));
+					}
+					if let Err(err) = self.validity.check(waiter) {
+						return asked.reject(err);
+					}
 					self.queue_fills(&asked, this, broadcast_path, track_name, group_fetches, waiter);
 					match fetched.poll(waiter) {
-						Poll::Ready(Ok(properties)) => {
+						Poll::Ready(Ok(ok)) => {
 							// Refused, as above, when it needs a property we do not understand.
 							let flate = match this.peer_setup.poll_get(waiter) {
 								Poll::Ready(peer) => peer.flate,
@@ -6065,14 +6075,10 @@ impl LearnTrackStatus {
 									return Poll::Pending;
 								}
 							};
-							if let Some(err) = refused(&properties, this.version, flate) {
+							if let Some(err) = refused(&ok.properties, this.version, flate) {
 								return asked.reject(err);
 							}
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
-							let ok = ietf::TrackStatusOk {
-								largest: None,
-								properties,
-							};
 							return Poll::Ready(Ok(Self::accept(this, asked, ok)));
 						}
 						// Every fetch ended without a FETCH_OK, or the session did.
@@ -7372,8 +7378,8 @@ struct ServeFill {
 	fill: std::sync::Arc<track::FillGroups>,
 	timing: Later<ObjectTiming>,
 	heading: Option<Heading>,
-	/// Told the Track Properties of each FETCH_OK while the track is still being learned.
-	fetched: Option<crate::util::Learning<ietf::Properties>>,
+	/// Told what each FETCH_OK says of the track while the track is still being learned.
+	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	/// The run fetched last, which coming back means it went unanswered.
 	last: Option<std::ops::Range<u64>>,
 	step: ServeStep,
@@ -7400,7 +7406,7 @@ impl ServeFill {
 		fill: track::FillGroups,
 		timing: Later<ObjectTiming>,
 		heading: Option<Heading>,
-		fetched: Option<crate::util::Learning<ietf::Properties>>,
+		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
 		Self {
 			_working: this.session.work().start(),
@@ -7514,8 +7520,8 @@ struct FetchRun {
 	fill: std::sync::Arc<track::FillGroups>,
 	run: std::ops::Range<u64>,
 	timing: Later<ObjectTiming>,
-	/// Told this run's FETCH_OK Track Properties while the track is still being learned.
-	fetched: Option<crate::util::Learning<ietf::Properties>>,
+	/// Told what this run's FETCH_OK says of the track while the track is still being learned.
+	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	validity: crate::model::broadcast::RequestValidity,
 	/// The run's last group.
 	last: u64,
@@ -7569,7 +7575,7 @@ impl FetchRun {
 		fill: std::sync::Arc<track::FillGroups>,
 		run: std::ops::Range<u64>,
 		timing: Later<ObjectTiming>,
-		fetched: Option<crate::util::Learning<ietf::Properties>>,
+		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
 		// On timed tracks with moq-timestamp Object IDs, `fill.frame_start` is a frame ordinal,
 		// not a wire Object ID, so fetch from Object ID 0 and let the group position by ordinal.
@@ -7641,7 +7647,10 @@ impl FetchRun {
 				FetchRunStep::Answer(mut req) => match self.poll_answer(waiter, &mut req) {
 					Poll::Ready(SetupResponse::Response(Ok(ok))) => {
 						if let Some(fetched) = &self.fetched {
-							fetched.resolve(Ok(ok.properties.clone()));
+							fetched.resolve(Ok(ietf::TrackStatusOk {
+								largest: ok.largest,
+								properties: ok.properties.clone(),
+							}));
 						}
 						FetchRunStep::Timescale(req, ok)
 					}
@@ -11058,6 +11067,71 @@ mod tests {
 				"{version}: a subscribing reader sent TRACK_STATUS"
 			);
 			assert!(result.is_ok(), "{version}: the catalog reader was refused");
+		}
+	}
+
+	/// A TRACK_STATUS_OK describing a track we cannot process refuses it for good: no FETCH_OK
+	/// that leaves the property out gets to accept it instead.
+	#[kio::test]
+	async fn a_track_status_ok_we_cannot_process_stays_refused() {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22] {
+			// Compressed, while the peer never negotiated the extension.
+			let status_ok = message(
+				ietf::TrackStatusOk::ID,
+				&ietf::TrackStatusOk {
+					largest: None,
+					properties: ietf::Properties {
+						compress: true,
+						..Default::default()
+					},
+				},
+				version,
+			);
+			// A fetch sent alongside, whose answer leaves the property out.
+			let fetch_ok = message(
+				ietf::FetchOk::ID,
+				&ietf::FetchOk {
+					end_of_track: false,
+					end_location: ietf::Location { group: 0, object: 0 },
+					largest: None,
+					properties: Default::default(),
+				},
+				version,
+			);
+			let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![status_ok, fetch_ok]);
+			let (tasks, _task_set) = crate::util::TaskSet::new();
+			let subscriber = Subscriber::new(
+				crate::clock::sim(),
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				Control::new(false),
+				None,
+				peer::PeerSetup::declared(peer::Peer::default()),
+				crate::Hop::new(1).unwrap(),
+				None,
+				version,
+				tasks,
+				Default::default(),
+			);
+
+			let producer = crate::broadcast::Info::default().produce();
+			let mut dynamic = producer.requests();
+			let consumer = producer.consume();
+			let track = consumer.track("video").unwrap();
+			let mut fetch = Box::pin(track.fetch_group(0, None));
+			assert!(futures::poll!(fetch.as_mut()).is_pending());
+			let request = dynamic.requested_track().await.expect("no track requested");
+			let mut running = subscriber;
+			let _serving = kio::clock::sim::spawn(async move {
+				running
+					.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+					.await
+			});
+			let info = kio::clock::timeout(Duration::from_secs(1), track.info()).await;
+			assert!(
+				matches!(info, Ok(Err(Error::UnsupportedExtension))),
+				"{version}: the track was not refused: {info:?}"
+			);
 		}
 	}
 
