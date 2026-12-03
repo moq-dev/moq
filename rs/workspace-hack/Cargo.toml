@@ -261,7 +261,6 @@ objc2-core-video = { version = "0.3" }
 objc2-foundation = { version = "0.3" }
 objc2-metal = { version = "0.3" }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMediaTiming", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
-proc-macro2 = { version = "1" }
 regex = { version = "1" }
 rustix = { version = "1", features = ["fs", "termios"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }

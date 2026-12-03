@@ -260,7 +260,16 @@ mod tests {
 	use super::*;
 
 	/// Packet numbers at the edges of each encoded width, up to beyond QUIC's 2^62
-	const PACKET_NUMBERS: [u64; 8] = [0, 1, 0xff, 0x1_0000, 0xffff_ffff, 0x1_0000_0000, (1 << 62) - 1, u64::MAX];
+	const PACKET_NUMBERS: [u64; 8] = [
+		0,
+		1,
+		0xff,
+		0x1_0000,
+		0xffff_ffff,
+		0x1_0000_0000,
+		(1 << 62) - 1,
+		u64::MAX,
+	];
 
 	/// Path IDs at the edges of RFC 10069's 32 bits
 	const PATHS: [u32; 6] = [0, 1, 2, 3, 0x100, u32::MAX];
@@ -338,7 +347,9 @@ mod tests {
 				let by_nonce = sealed(
 					|p| {
 						let nonce = aead::Nonce::assume_unique_for_key(nonce);
-						Ok(quic::Tag::from(key.key.seal_in_place_separate_tag(nonce, b"", p).unwrap().as_ref()))
+						Ok(quic::Tag::from(
+							key.key.seal_in_place_separate_tag(nonce, b"", p).unwrap().as_ref(),
+						))
 					},
 					b"x",
 				);
@@ -358,7 +369,11 @@ mod tests {
 			assert_eq!(per_path.quic.aead_key_len(), rind.quic.aead_key_len());
 			assert_eq!(per_path.quic.fips(), rind.quic.fips());
 			for (version, side, cid) in [
-				(Version::V1, Side::Client, &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08][..]),
+				(
+					Version::V1,
+					Side::Client,
+					&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08][..],
+				),
 				(Version::V1, Side::Server, &[1, 2, 3, 4]),
 				(Version::V2, Side::Client, &[]),
 			] {
@@ -461,8 +476,15 @@ mod tests {
 		let twice = crate::provider::per_path(first.clone()).unwrap();
 		assert_eq!(addresses(&again), addresses(&first));
 		assert_eq!(addresses(&twice), addresses(&first));
-		assert_eq!(first.cipher_suites, rind.cipher_suites, "the same suites, in rind-rustls's order");
-		let tls13: Vec<_> = first.cipher_suites.iter().filter_map(SupportedCipherSuite::tls13).collect();
+		assert_eq!(
+			first.cipher_suites, rind.cipher_suites,
+			"the same suites, in rind-rustls's order"
+		);
+		let tls13: Vec<_> = first
+			.cipher_suites
+			.iter()
+			.filter_map(SupportedCipherSuite::tls13)
+			.collect();
 		assert_eq!(tls13.len(), SUITES.len());
 		for suite in tls13 {
 			assert!(SUITES.iter().any(|per_path| std::ptr::eq(suite, &per_path.suite)));
@@ -513,7 +535,7 @@ mod tests {
 		};
 
 		let foreign = with(rind_with(Some(&FOREIGN), CipherSuite::TLS13_AES_128_GCM_SHA256));
-		let err = foreign.err().expect("another provider's QUIC protection is refused");
+		let err = foreign.expect_err("another provider's QUIC protection is refused");
 		assert!(err.to_string().contains("TLS13_AES_128_GCM_SHA256"), "{err}");
 
 		// rind-rustls's QUIC protection under another suite's ID is not rind-rustls's suite

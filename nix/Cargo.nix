@@ -19377,6 +19377,11 @@ rec {
             usesDefaultFeatures = false;
             features = [ "std" ];
           }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            optional = true;
+          }
         ];
         devDependencies = [
           {
@@ -19390,6 +19395,7 @@ rec {
             "cpu"
             "dep:rind-rustls"
             "dep:rustls"
+            "dep:thiserror"
           ];
         };
         resolvedDefaultFeatures = [
@@ -61094,11 +61100,6 @@ rec {
           {
             name = "portable-atomic";
             packageId = "portable-atomic";
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
             name = "proc-macro2";
