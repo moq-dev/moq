@@ -1715,7 +1715,7 @@ export class Subscriber {
 		const released = hooks.trackReleased(entry.track);
 		const scoped = hooks.hasScopedDrops(entry.track);
 		const probes = new Map<bigint, TimeProbe>();
-		const answers = new Map<bigint, bigint | Error | undefined>();
+		const answers = new Map<bigint, bigint | undefined>();
 		try {
 			while (released.peek() === undefined) {
 				if (this.#quicClosed.peek()) throw await closeError(this.#quic);
@@ -1732,6 +1732,7 @@ export class Subscriber {
 				const current = requested.peek();
 				const priority = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges).priority;
 				let moved = false;
+				let refused = false;
 				for (const time of answers.keys()) {
 					if (!asks.has(time)) moved = answers.delete(time) || moved;
 				}
@@ -1751,17 +1752,24 @@ export class Subscriber {
 							answers.set(time, start.group);
 							moved = true;
 						} else if (done) {
-							answers.set(time, done[0]?.refusal.error ?? new NotFound(`time ${time}`));
-							moved = true;
+							requested.refuseTime(time, done[0]?.refusal.error ?? new NotFound(`time ${time}`));
+							refused = true;
 						}
 					}
 					if (done) probes.delete(time);
 				}
-				for (const time of asks) {
+				// A refused reader stops requesting all its starts.
+				for (const time of refused ? requested.asks() : asks) {
 					if (answers.has(time) || probes.has(time)) continue;
-					if (time >= RESERVED) {
-						answers.set(time, new RangeError("time probe exceeds the last group key"));
+					if (entry.end === 0n) {
+						// The exclusive end proves every time is empty, even without a SUBSCRIBE_START.
+						answers.set(time, undefined);
 						moved = true;
+						continue;
+					}
+					if (time >= RESERVED) {
+						requested.refuseTime(time, new RangeError("time probe exceeds the last group key"));
+						refused = true;
 						continue;
 					}
 					const start = new Once<{ group: bigint | undefined }>();
@@ -1771,6 +1779,8 @@ export class Subscriber {
 					probes.set(time, { recovery, start, done });
 				}
 				if (moved) hooks.timeStarts(entry.track, answers);
+				// A refusal may leave other probes without readers. Recheck before parking.
+				if (refused) continue;
 				await Signal.race(
 					requested,
 					released,

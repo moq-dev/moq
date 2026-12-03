@@ -420,8 +420,8 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 	// Exact-group Position ranges (see {@link Subscription.placed} with a bigint start), by group,
 	// end, and policy, counted separately from time-containment ranges in {@link #ranges}.
 	#exact = new Map<string, { group: bigint; end: bigint | undefined; policy: Policy; count: number }>();
-	// The time starts a received copy's readers wait on, by time, counted: see {@link asks}.
-	#asks = new Map<bigint, number>();
+	// Each time start a received copy's readers wait on, and who to notify if it is refused.
+	#asks = new Map<bigint, Set<(error: Error) => void>>();
 	// The live joins a received copy's readers wait on, by lag and end, each budget they wait under
 	// and the answer tick each began waiting at counted: see {@link joins}.
 	#joins = new Map<
@@ -501,19 +501,31 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 	}
 
 	/**
-	 * Count a reader waiting on time start `time` once more when `waits`, else once less. Returns
-	 * whether {@link asks} changed, the first starting or the last stopping waiting on it, which wakes
-	 * every watcher as any change to the aggregate does. Mirrors the Rust `Subscriptions::ask`.
+	 * Register or withdraw a reader waiting on `time`. The first or last reader changes {@link asks}
+	 * and wakes the aggregate's watchers. Mirrors the Rust `Subscriptions::ask`.
 	 */
-	ask(time: bigint, waits: boolean): boolean {
-		const held = this.#asks.get(time) ?? 0;
-		if (!waits && held === 0) return false;
-		const count = held + (waits ? 1 : -1);
-		if (count === 0) this.#asks.delete(time);
-		else this.#asks.set(time, count);
-		const changed = waits ? held === 0 : count === 0;
-		if (changed) this.#revision.update((revision) => revision + 1);
-		return changed;
+	ask(time: bigint, refuse: (error: Error) => void, waits: boolean): void {
+		const held = this.#asks.get(time);
+		if (waits) {
+			if (held) {
+				held.add(refuse);
+				return;
+			}
+			this.#asks.set(time, new Set([refuse]));
+		} else {
+			if (!held?.delete(refuse) || held.size > 0) return;
+			this.#asks.delete(time);
+		}
+		this.#revision.update((revision) => revision + 1);
+	}
+
+	/** Refuse a probe only for the readers already waiting at `time`. A later reader asks anew. */
+	refuseTime(time: bigint, error: Error): void {
+		const held = this.#asks.get(time);
+		if (!held) return;
+		this.#asks.delete(time);
+		for (const refuse of held) refuse(error);
+		this.#revision.update((revision) => revision + 1);
 	}
 
 	/**

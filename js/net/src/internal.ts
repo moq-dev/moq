@@ -1169,11 +1169,10 @@ export const hooks: {
 	 * with no group to deliver at or before its time, replacing the last set. A reader's time start
 	 * the copy cannot place among its own groups resolves to the range asked from it: a start at or
 	 * before the time names the group containing it, one past the time starts the range there, and
-	 * no start says no group at or before the time is left. An Error refuses a probe of that time
-	 * for its current readers.
+	 * no start says no group at or before the time is left.
 	 * Mirrors the Rust `track::Producer::time_starts`; assigned by `track.ts`.
 	 */
-	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | Error | undefined]>) => void;
+	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
 	 * Record how the upstream publisher answered a range of a lite-07 copy asking the live join `min`
 	 * milliseconds behind the live edge through the time `end`: at group `start`, or undefined for

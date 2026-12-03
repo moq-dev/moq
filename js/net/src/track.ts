@@ -824,6 +824,8 @@ class TrackState {
 	// joins it waits on; see `countAsks`.
 	asks: bigint[] = [];
 	joins: JoinAsk[] = [];
+	// The stable callback its reader registers for each outstanding time start.
+	refuseTime?: (error: Error) => void;
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
@@ -1148,7 +1150,7 @@ function reached(key: bigint, time: bigint, end: bigint | undefined): bigint {
 // producer's static block. See `hooks.startsAtKeys` and `hooks.timeStarts`.
 let timeAnchors: (producer: Producer) => {
 	atKeys: boolean;
-	starts: ReadonlyMap<bigint, TimeStart | Error>;
+	starts: ReadonlyMap<bigint, TimeStart>;
 	/** How the publisher answered the newest range asking each live join, by {@link joinKey}. */
 	joins: ReadonlyMap<string, JoinAnswer>;
 	/**
@@ -1196,8 +1198,7 @@ type TimeStart = { start?: bigint; past: boolean };
 
 // Where `time` falls by what `reported` answered for it, undefined when no answer proves it.
 // Mirrors the Rust `TimeStart::containing`.
-function timeStartContaining(reported: TimeStart | Error | undefined, time: bigint): Containing | undefined {
-	if (reported instanceof Error) return undefined;
+function timeStartContaining(reported: TimeStart | undefined, time: bigint): Containing | undefined {
 	if (reported?.start !== undefined && reported.start <= time) return { at: reported.start };
 	if (!reported?.past) return undefined;
 	// A start past the time is where a range from it starts: not before every group, since a whole
@@ -1505,7 +1506,7 @@ export class Producer {
 	#startsAtKeys = false;
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
-	#timeStarts = new Map<bigint, TimeStart | Error>();
+	#timeStarts = new Map<bigint, TimeStart>();
 	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges asking each
 	// live join, by `joinKey`: only that answer places a reader's join, the live edge being the
 	// upstream's. Holds only the joins its live ranges still ask. Mirrors the Rust
@@ -1933,14 +1934,9 @@ export class Producer {
 			producer.#placing++;
 		};
 		hooks.timeStarts = (producer, starts) => {
-			const merged = new Map<bigint, TimeStart | Error>();
+			const merged = new Map<bigint, TimeStart>();
 			for (const [time, start] of starts) {
-				if (start instanceof Error) {
-					merged.set(time, start);
-					continue;
-				}
-				const previous = merged.get(time);
-				const held = previous && !(previous instanceof Error) ? previous : { past: false };
+				const held = merged.get(time) ?? { past: false };
 				merged.set(time, held);
 				if (start !== undefined) held.start = held.start === undefined ? start : min(held.start, start);
 				if (start === undefined || start > time) held.past = true;
@@ -1950,14 +1946,7 @@ export class Producer {
 				merged.size === last.size &&
 				[...merged].every(([time, held]) => {
 					const was = last.get(time);
-					return (
-						was === held ||
-						(was !== undefined &&
-							!(was instanceof Error) &&
-							!(held instanceof Error) &&
-							was.start === held.start &&
-							was.past === held.past)
-					);
+					return was?.start === held.start && was?.past === held.past;
 				});
 			if (same) return;
 			producer.#timeStarts = merged;
@@ -2675,9 +2664,10 @@ export class Producer {
 		const times = [...new Set(asked)];
 		const joins = asking.filter((join, i) => asking.findIndex((other) => sameJoin(other, join)) === i);
 		const held = sink.asks;
-		if (times.length !== held.length || !times.every((ask, i) => ask === held[i])) {
-			for (const ask of times) if (!held.includes(ask)) this.#requested.ask(ask, true);
-			for (const ask of held) if (!times.includes(ask)) this.#requested.ask(ask, false);
+		const refuse = sink.refuseTime;
+		if (refuse && (times.length !== held.length || !times.every((ask, i) => ask === held[i]))) {
+			for (const ask of times) if (!held.includes(ask)) this.#requested.ask(ask, refuse, true);
+			for (const ask of held) if (!times.includes(ask)) this.#requested.ask(ask, refuse, false);
 			sink.asks = [...times];
 		}
 		const waiting = sink.joins;
@@ -4768,6 +4758,11 @@ export class Subscriber {
 		this.name = name;
 		this.#state = state;
 		state.reads = (key) => this.#reading(key);
+		state.refuseTime = (error) => {
+			this.#refusal = error;
+			this.#ask();
+			state.timelineChanged.update((revision) => revision + 1);
+		};
 		// Each reader filters locally even when another reader widens upstream demand.
 		this.#resolve();
 	}
@@ -5085,16 +5080,6 @@ export class Subscriber {
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
 		const looked = this.#lookUp();
 		const placed = this.#window.settle(latest, this.#holdings());
-		const producer = this.#state.producer;
-		if (producer && !this.#refusal) {
-			const starts = timeAnchors(producer).starts;
-			for (const time of this.#window.asks()) {
-				const answer = starts.get(time);
-				if (!(answer instanceof Error)) continue;
-				this.#refusal = answer;
-				break;
-			}
-		}
 		if (placed || looked) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();

@@ -505,7 +505,8 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 	expect(await settlesWithin(subscriberFin(), clock, Duration.ZERO)).toBe(true);
 
 	// The original publisher half is still open. Time 3 can only be placed by a new request.
-	const late = track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+	const subscribe = () => track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+	const late = subscribe();
 	const pending = late.recvGroup();
 	const opening = accept();
 	expect(await settlesWithin(opening, clock, Duration.ZERO)).toBe(true);
@@ -518,9 +519,29 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 	expect(ask.ranges?.[0].end).toEqual({ time: 3n });
 	expect(await stream.reader.done()).toBe(true);
 	if (result === "refusal") {
+		// Both readers already waiting share the refusal, even if one has not polled it.
+		const waiting = subscribe();
+		await settle();
 		stream.writer.reset(new StreamError(StreamCode.NotFound));
 		expect(await settlesWithin(pending, clock)).toBe(true);
 		await expect(pending).rejects.toMatchObject({ code: StreamCode.NotFound });
+
+		const later = subscribe();
+		const retry = accept();
+		expect(await settlesWithin(retry, clock)).toBe(true);
+		const fresh = await retry;
+		if (!fresh) throw new Error("the later reader never opened a fresh probe");
+		expect(await fresh.reader.u53()).toBe(StreamId.Subscribe);
+		const askedAgain = await Subscribe.decode(fresh.reader, version);
+		expect(askedAgain.id).not.toBe(ask.id);
+		expect(askedAgain.ranges).toEqual(ask.ranges);
+		expect(await fresh.reader.done()).toBe(true);
+		fresh.writer.reset(new StreamError(StreamCode.Cancel));
+		await expect(later.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(waiting.recvGroup()).rejects.toMatchObject({ code: StreamCode.NotFound });
+		later.close();
+		waiting.close();
+
 		const ended = reader.recvGroup();
 		expect(await settlesWithin(ended, clock)).toBe(true);
 		expect(await ended).toBeUndefined();
@@ -545,6 +566,30 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 	late.close();
 	reader.close();
 	subscriber.close();
+});
+
+test("lite-07 a late bounded time reader ends on an empty track without START", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version);
+	try {
+		await respond({ end: new SubscribeEnd(0n) });
+		expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+		// Attach after the subscriber's FIN, while the original publisher half is still open.
+		const late = track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+		const pending = late.recvGroup();
+		expect(await settlesWithin(accept(), clock)).toBe(false);
+		await fin();
+		expect(await settlesWithin(pending, clock)).toBe(true);
+		expect(await pending).toBeUndefined();
+		expect(await late.closed).toBeNull();
+		expect(hooks.subscriberEnd(late)).toEqual({ group: 0n, frame: 0 });
+		late.close();
+	} finally {
+		reader.close();
+		subscriber.close();
+	}
 });
 
 for (const mode of ["asked after FIN", "already open", "open across a reset"] as const) {
