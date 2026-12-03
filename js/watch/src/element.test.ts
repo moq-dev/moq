@@ -330,7 +330,30 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 	try {
 		// Its component, inside the group, has an open shadow root that renders no slot yet: the watch
 		// isn't rendered, so the group above doesn't hold it.
-		watch.parentElement = { parentElement: group, shadowRoot: {}, getRootNode: () => document };
+		const inner = new Map<string, (event: unknown) => void>();
+		const component = {
+			parentElement: group,
+			assignedSlot: slotOf(group),
+			getRootNode: () => document,
+			shadowRoot: {
+				addEventListener: (type: string, listener: (event: unknown) => void) => inner.set(type, listener),
+			},
+		};
+		watch.parentElement = component;
+		watch.connectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+
+		// The component renders a slot for it: only the component's own shadow root hears it.
+		watch.assignedSlot = { parentElement: null, getRootNode: () => ({ host: component }) };
+		inner.get("slotchange")?.({});
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+
+		// Back to the start: a component outside the group, rendering no slot yet.
+		watch.disconnectedCallback();
+		watch.assignedSlot = undefined;
+		watch.parentElement = { parentElement: null, getRootNode: () => document };
 		watch.connectedCallback();
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBeUndefined();
