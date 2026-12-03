@@ -35,6 +35,10 @@ Re-grep the workspace and any downstream pins before hiding each item, in case a
 
 Public API: breaking in unpublished `kuic 0.1.0` (listed above). Wire: none.
 
+## Waiting
+
+- moq-dev/moq: The macOS `just ci` gate stops at the RTMP receive-buffer assertion. The same test fails on `main`. Resume when the test passes on `main`, then rerun `just ci` before pushing. [Tracked macOS failures](https://github.com/moq-dev/moq/issues/10146).
+
 ## Related
 
 - [Finalize kuic 0.1 public API for MoQ](/quest/m2/kuic-api/README.md) - parent epic
