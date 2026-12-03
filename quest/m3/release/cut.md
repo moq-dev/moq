@@ -399,7 +399,7 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ `relay-lost-range-update` no lo
 
 Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed `relay-lost-range-update`, so the quest is deleted rather than moved to m3.
 
-Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) no longer gate the 0.22.0 cut and moved from m0 to m3's ci epic; its open claim lands whenever it is done (rejected: keeping the cut on it without the `Release blockers / Quest` job; starting kixel-ai/quest's m0-gate ahead of its ordering; unparking kixel-ai/quest's stable chain). Until it lands, `release`'s queue keeps running `just gate` and `just api-diff --deny` as decided above, and the maintainer confirms at the cut that main's `quest/m0/` holds no quest.
+Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) no longer gate the 0.22.0 cut and moved from m0 to m3's ci epic; its open claim lands whenever it is done (rejected: keeping the cut on it without the `Release blockers / Quest` job; starting kixel-ai/quest's m0-gate ahead of its ordering; unparking kixel-ai/quest's stable chain). Until it lands, `release`'s queue keeps running `just gate` and `just api-diff --deny` as decided above, and the maintainer confirms at the cut that main's `quest/m0/` holds no quest. Backports and release-plz PRs into `release` get no Released wire compatibility run on that path, so a backport touching the wire runs `just test wire-compat` by hand.
 
 ## Required
 
