@@ -676,7 +676,7 @@ fn wait_idle_returns_when_the_driver_is_dropped() {
 }
 
 async fn wait_closed(conn: &crate::quic::driver::connection::Connection) -> crate::quic::driver::connection::Error {
-	handshake_watchdog(conn.closed()).await
+	timeout(Duration::from_secs(5), conn.closed()).await.unwrap()
 }
 
 #[test]
@@ -1089,8 +1089,8 @@ async fn split_accept_wait_idle_and_open_connections() {
 	assert_eq!(server.open_connections(), 1);
 
 	client_conn.close(0u32.into(), "done");
-	let _ = wait_closed(&client_conn).await;
-	let _ = wait_closed(&server_conn).await;
+	let _ = handshake_watchdog(client_conn.closed()).await;
+	let _ = handshake_watchdog(server_conn.closed()).await;
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
@@ -1156,7 +1156,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(accept).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::LocallyClosed { .. }
@@ -1170,7 +1170,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(connect).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::ConnectionClosed(_)
