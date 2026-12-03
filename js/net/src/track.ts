@@ -6215,16 +6215,19 @@ export class Subscriber {
 				return subscriber.#nextInRange(key) === key && !subscriber.#delivered.has(key);
 			};
 		};
+		// A front's subscriber buffers nothing itself: its copies hold the groups.
 		hooks.hasUnreadGroup = (subscriber, start, end, delivered) =>
-			subscriber.#state.groups
-				.peek()
-				.some(
-					(group) =>
-						group.start >= start &&
-						(end === undefined || group.start < end) &&
-						!delivered.has(group.start) &&
-						!hooks.groupFailed(group),
-				);
+			subscriber.#resume
+				? subscriber.#resume.hasUnreadGroup(start, end, delivered)
+				: subscriber.#state.groups
+						.peek()
+						.some(
+							(group) =>
+								group.start >= start &&
+								(end === undefined || group.start < end) &&
+								!delivered.has(group.start) &&
+								!hooks.groupFailed(group),
+						);
 		hooks.spent = (subscriber, start, end, delivered) =>
 			(subscriber.#state.closed.peek() !== undefined || subscriber.#complete()) &&
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);
