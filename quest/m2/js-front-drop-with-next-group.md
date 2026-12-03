@@ -6,7 +6,7 @@ In `@moq/net`, an ordered reader of a logical track a front serves reports a run
 
 ## Plan
 
-Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m2 beside the Rust counterpart, [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) ([moq-dev/moq#10448](https://github.com/moq-dev/moq/pull/10448)), since the newest-first default makes this the common case on fronts (rejected: m3; waiting for rs2ts to replace js/net in m5).
+Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m2 beside the Rust counterpart, `front-drop-with-next-group` ([moq-dev/moq#10448](https://github.com/moq-dev/moq/pull/10448)), since the newest-first default makes this the common case on fronts (rejected: m3; waiting for rs2ts to replace js/net in m5).
 
 Reproduction: the test in [moq-dev/moq#10458](https://github.com/moq-dev/moq/issues/10458), added to `js/net/src/resume.test.ts`, mirrors the Rust `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it` and fails at its first case.
 
@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Rust counterpart](/quest/m2/front-drop-with-next-group.md) - same bug in `rs/moq-net`
+- Rust counterpart `front-drop-with-next-group` - same bug in `rs/moq-net`
