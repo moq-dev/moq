@@ -53,12 +53,6 @@ export type TracksEvent =
 /** A producer whose track the listing lists. */
 type Own = { datagrams?: false; producer: track.Producer } | { datagrams: true; producer: datagram.Producer };
 
-/** Whether `own`'s producer was released, aborted, or ended, so it no longer lists the track. */
-function released(own: Own): boolean {
-	if (own.datagrams) return own.producer.closed.peek() !== undefined;
-	return hooks.trackReleased(own.producer).peek() !== undefined;
-}
-
 /**
  * Whether `own` leaves the listing as finished: it closed cleanly, or a track of groups declared
  * its end and is still open, as the Rust listing counts a producer that finished but still holds
@@ -269,11 +263,6 @@ export class Listing {
 		if (this.#closed.peek() !== undefined) {
 			throw new StreamError(StreamCode.Unroutable, { message: "broadcast is closed" });
 		}
-		// A producer released since it queued its unlist has already left: a listing opened right
-		// after its `close()` never reports it, as a dropped Rust producer unlists at once.
-		for (const entry of [...this.#live.values()]) {
-			if (entry.own && released(entry.own)) this.unlistOwn(entry.own.producer, entry.own.datagrams);
-		}
 		const queue = new Queue();
 		for (const [key, entry] of this.#live) queue.pending.set(key, { kind: "add", listed: entry.listed });
 		if (this.#synced()) queue.sync = new Set(queue.pending.keys());
@@ -326,13 +315,16 @@ export class Listing {
 		}
 	}
 
-	/** Unlist the track `producer` created, as it ended, unless a later one took its name. */
-	unlistOwn(producer: track.Producer | datagram.Producer, datagrams = false) {
+	/**
+	 * Unlist the track `producer` created, as one that `finished` or left unfinished (by default,
+	 * as it ended), unless a later one took its name.
+	 */
+	unlistOwn(producer: track.Producer | datagram.Producer, datagrams = false, done?: boolean) {
 		const entry = this.#live.get(keyOf(producer.name, datagrams));
 		if (!entry?.own || entry.own.producer !== producer) return;
 		const own = entry.own;
 		entry.own = undefined;
-		if (!entry.answered) this.#remove(keyOf(producer.name, datagrams), finished(own));
+		if (!entry.answered) this.#remove(keyOf(producer.name, datagrams), done ?? finished(own));
 	}
 
 	/** Lister support; see {@link Lister}. */

@@ -952,6 +952,11 @@ export const hooks: {
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/**
+	 * Call `listener` as the datagram track ends, before it closes, with whether it finished
+	 * rather than aborted. Assigned by `datagram.ts`.
+	 */
+	onDatagramsEnd: (producer: datagram.Producer, listener: (finished: boolean) => void) => void;
 	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
 	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
@@ -1015,6 +1020,11 @@ export const hooks: {
 	demandSubscribed: (demand: Demand) => boolean;
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
+	/**
+	 * Call `listener` as the producer is released, before its track closes, with whether it
+	 * finished: released cleanly at a declared end. Assigned by `track.ts`.
+	 */
+	onTrackRelease: (producer: Producer, listener: (finished: boolean) => void) => void;
 	/**
 	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
 	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the
@@ -1813,6 +1823,9 @@ export const hooks: {
 	datagramInfo: () => {
 		throw new Error("datagram module not loaded");
 	},
+	onDatagramsEnd: () => {
+		throw new Error("datagram module not loaded");
+	},
 	pendingDatagrams: () => {
 		throw new Error("datagram module not loaded");
 	},
@@ -1865,6 +1878,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	trackFinished: () => {
+		throw new Error("track.ts not loaded");
+	},
+	onTrackRelease: () => {
 		throw new Error("track.ts not loaded");
 	},
 	loseTrackGroups: () => {

@@ -117,7 +117,7 @@ function createDatagrams(
 		const accepted = hooks.datagramInfo(producer);
 		if (!accepted) throw new Error("datagram track has not been accepted");
 		state.listing.listDatagrams(producer, accepted);
-		void producer.closed.then(() => state.listing.unlistOwn(producer, true));
+		hooks.onDatagramsEnd(producer, (finished) => state.listing.unlistOwn(producer, true, finished));
 	}
 	return producer;
 }
@@ -443,12 +443,13 @@ function metaView(state: BroadcastState, view: Produced): () => Broadcast | unde
 function adopt(state: BroadcastState, producer: track.Producer, info: track.Info): void {
 	state.tracks.set(producer.name, producer);
 	state.listing.listTrack(producer, info);
+	// Released, it leaves the listing at once, finished if it declared its end, as a dropped Rust
+	// producer does.
+	hooks.onTrackRelease(producer, (finished) => state.listing.unlistOwn(producer, false, finished));
 
-	// Released, it leaves the listing, finished if it declared its end, as a dropped Rust producer
-	// does. A finished track keeps serving its cache, so only an abort evicts it from the table.
+	// A finished track keeps serving its cache, so only an abort evicts it from the table.
 	void hooks.trackReleased(producer).then((closed) => {
 		if (closed instanceof Error && state.tracks.get(producer.name) === producer) state.tracks.delete(producer.name);
-		state.listing.unlistOwn(producer);
 	});
 }
 

@@ -182,6 +182,20 @@ test("a listing opened right after a release never reports the released track", 
 	expect(await list(broadcast).drain()).toEqual(["+b", "synced"]);
 });
 
+test("released tracks leave the listing in release order", async () => {
+	const broadcast = new BroadcastProducer();
+	const a = defined(broadcast.createTrack("a"));
+	const b = defined(broadcast.createTrack("b"));
+	const tracks = list(broadcast);
+	expect(await tracks.drain()).toEqual(["+a", "+b", "synced"]);
+	b.finish();
+	b.close();
+	a.finish();
+	a.close();
+	list(broadcast);
+	expect(await tracks.drain()).toEqual(["~b", "~a"]);
+});
+
 test("a finished track leaves the listing once released, and still serves its cache", async () => {
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
@@ -298,7 +312,8 @@ test("a clean end follows the removals before it", async () => {
 	broadcast.close();
 	expect(await tracks.drain()).toEqual(["~a", "-b", "~live", "end"]);
 
-	// The producer's finished track is what a handler's answer of its name served.
+	// A handler's answer of the name keeps it listed past its producer's release, so the
+	// broadcast's end ends it unfinished, as in Rust.
 	const both = new BroadcastProducer();
 	const handler = wireOf(both).lister();
 	handler.add("a", { info: INFO });
@@ -309,7 +324,7 @@ test("a clean end follows the removals before it", async () => {
 	own.finish();
 	own.close();
 	both.close();
-	expect(await served.drain()).toEqual(["~a", "end"]);
+	expect(await served.drain()).toEqual(["end"]);
 
 	// A reader that closes itself reads nothing more, even what was queued before the end.
 	const closing = new BroadcastProducer();
