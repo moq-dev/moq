@@ -183,10 +183,7 @@ impl Connection {
 	/// This does not ensure delivery of outstanding data. It is the application's responsibility to
 	/// call this only when all important communications have been completed, e.g. by calling
 	/// [`send::Stream::finish`] on outstanding streams and waiting for
-	/// [`send::Stream::poll_stopped`].
-	///
-	/// If [`Streams::send_streams`] returns 0, all outstanding stream data has been
-	/// delivered. There may still be data from the peer that has not been received.
+	/// [`send::Stream::poll_stopped`]. There may still be data from the peer to receive.
 	///
 	/// A connection not already closed reports [`Error::LocallyClosed`] with `error_code` and
 	/// `reason` from [`poll_closed`](Self::poll_closed), and fails every other wait.

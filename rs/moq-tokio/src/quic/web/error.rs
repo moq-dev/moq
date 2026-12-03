@@ -53,11 +53,11 @@ pub enum HandshakeError {
 
 	/// The SETTINGS were malformed.
 	#[error("settings: {0}")]
-	Settings(#[from] web_transport_proto::SettingsError),
+	Settings(#[source] SettingsError),
 
 	/// The CONNECT request or response was malformed.
 	#[error("connect: {0}")]
-	Connect(#[from] web_transport_proto::ConnectError),
+	Connect(#[source] ConnectError),
 
 	/// An HTTP status that does not fit the exchange: a client answered with anything but 200,
 	/// or a server asked to accept with a status other than 200, or to reject with one outside
@@ -70,15 +70,25 @@ pub enum HandshakeError {
 	Protocol(String),
 }
 
-impl From<web_transport_proto::SettingsError> for Error {
-	fn from(err: web_transport_proto::SettingsError) -> Self {
-		HandshakeError::from(err).into()
-	}
-}
+/// Malformed or unencodable HTTP/3 SETTINGS.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct SettingsError(web_transport_proto::SettingsError);
 
-impl From<web_transport_proto::ConnectError> for Error {
-	fn from(err: web_transport_proto::ConnectError) -> Self {
-		HandshakeError::from(err).into()
+/// A malformed CONNECT request or response, or one that could not be encoded.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct ConnectError(web_transport_proto::ConnectError);
+
+impl Error {
+	/// Wrap the SETTINGS codec's error without exposing its type.
+	pub(crate) fn settings(err: web_transport_proto::SettingsError) -> Self {
+		HandshakeError::Settings(SettingsError(err)).into()
+	}
+
+	/// Wrap the CONNECT codec's error without exposing its type.
+	pub(crate) fn connect(err: web_transport_proto::ConnectError) -> Self {
+		HandshakeError::Connect(ConnectError(err)).into()
 	}
 }
 

@@ -21021,22 +21021,6 @@ rec {
               "config"
             ];
           }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
-            target =
-              { target, features }:
-              (
-                ("linux" == target."os" or null)
-                && (
-                  ("x86_64" == target."arch" or null)
-                  || ("aarch64" == target."arch" or null)
-                  || ("riscv64" == target."arch" or null)
-                  || ("loongarch64" == target."arch" or null)
-                  || ("powerpc64" == target."arch" or null)
-                )
-              );
-          }
         ];
         devDependencies = [
           {
@@ -21150,10 +21134,6 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
-          }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
           }
           {
             name = "workspace-hack";

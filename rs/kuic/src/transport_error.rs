@@ -18,7 +18,7 @@ pub struct Error {
 	/// Type of error
 	pub code: Code,
 	/// Frame type that triggered the error
-	pub frame: Option<frame::FrameType>,
+	pub(crate) frame: Option<frame::FrameType>,
 	/// Human-readable explanation of the reason
 	pub reason: String,
 	/// An underlying crypto (e.g. TLS) layer error
