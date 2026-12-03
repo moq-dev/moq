@@ -43,9 +43,9 @@ bytes it writes to each rendition, and video keyframes; an export counts what
 it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
-received, decoded, and played, with only the PROBE round-trip time as its
-transport. A browser publisher likewise reports no `sentBytes`, so it grades on
-RTT alone. See the
+received, decoded, and played. Both reporters include uptime, PROBE RTT when
+available, and the send rate, sent bytes and loss counters their browser’s
+WebTransport implementation exposes. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -171,9 +171,11 @@ counters are cached samples that the session refreshes after a read, so a reader
 polling once a second reads samples about a second old, which `age` reports.
 Native QUIC counts overhead and retransmissions in `sentBytes` and a
 browser's WebTransport does not. The transport limits were measured on one paced TS feed
-through a shaped link over five-second intervals, dividing by media bytes. The rendition limits are not
-measured against real traffic, and no CLI viewer reports `late`, `errors`, or
-`stalled`.
+through a shaped link over five-second intervals, dividing by media bytes. In a browser test with 30 fps video targeting 1.5 Mb/s,
+a 1 Mb/s uplink with 40 ms one-way delay and a 100 ms queue yielded 17% and
+3% late frames in successive five-second windows. On loopback both
+intervals had zero late frames. The CLI viewer does not report `late`,
+`errors`, or `stalled`.
 
 A publisher whose link falls below its media rate sends no report at all,
 since its report track sits below every media track. Its health goes stale

@@ -988,7 +988,7 @@ void main() {
     expect(camera.isMinted(), isFalse);
     final second = origin.route(
       path: 'identity',
-      options: RouteOptions(identity: camera, epoch: 1),
+      options: RouteOptions(identity: StableIdentity(id: camera, epoch: 1)),
     );
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();

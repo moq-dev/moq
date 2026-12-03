@@ -170,6 +170,7 @@ export namespace Report {
 		readonly track: Net.Track.Producer;
 		update(value: I): void;
 	}
+	export function transport(started: Net.Clock.Instant, probe?: Net.Connection.Probe, sample?: Net.Connection.Sample): Stats.SnapshotInput["transport"];
 }
 
 export * as Signals from "@moq/signals";

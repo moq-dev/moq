@@ -264,8 +264,8 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 - **`OriginProducer(*, cache_capacity_bytes=None)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin.
   - `.consume() → OriginConsumer`
-  - `.route(path, *, hidden=False, cost=0, identity=None, epoch=0) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity unless `identity` names an `Identity`.
-  - `.claim(prefix, *, hidden=False, cost=0, identity=None, epoch=0) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
+  - `.route(path, *, hidden=False, cost=0, identity=None) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity by default. For a stable stream, pass `identity=moq.StableIdentity(id=camera, epoch=run)` to `.route()` or `.claim()`.
+  - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
 - **`Route`**. An exact route on an origin, owning one broadcast. Hold it: dropping or cancelling it retracts it, and so does closing its broadcast.
   - `.broadcast → BroadcastProducer`. The broadcast the route owns.
   - `.identity → Identity | None`. The stream it serves now, kept across `withdraw()` and `announce()`, or `None` once cancelled without one. Unless one is named, a job's route takes its claim's when it first announces or when `.identity` first reads it. Read first, the job announces under it, and `announce()` fails with `Unroutable` once the claim has moved past it.
