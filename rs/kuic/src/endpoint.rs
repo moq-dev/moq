@@ -1420,7 +1420,7 @@ impl Endpoint {
 		}
 
 		let space = 1u64 << bits;
-		// At least one ID stays free, or a search for one would never end in a space of 2 or 4
+		// A search runs only while at least one ID is free, or it would never end in a space of 2 or 4
 		let reserve = (space >> shift).max(1);
 		let len = (self.index.connection_ids.len() + self.index.path_cids.len()) as u64;
 
