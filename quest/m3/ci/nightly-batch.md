@@ -40,7 +40,7 @@ Agent: m3, in the ci epic, since batches are signal and block no release.
 
 - TLA+ (72, 46), miri (55) and miri-seeds (31), fuzz (up to 29 a target), Audio quality (61), the mesh replays (22, 19), Rust coverage (27) and JS coverage (2), and the Rust, JS, Go, and Python audits, which are time-based.
 - Every paired bench and the Benchmark site: Rust supplemental (49), shared (47), targets (44), application tests (38), benchmark tests (25), relay session (21), io_uring (20), browser smoke (42), binding runners (42), and JS (13).
-- `Tests (test route-bench)` (35), `Tests (test steady)` (34, a heap-growth soak of one broadcast), and `Tests (test drill-sensitivity)` (19, a mutation sweep).
+- `Tests (test route-bench)` (35), `Tests (test steady)` (34 over one version; about 65 now that it soaks lite-07 and lite-06, a heap-growth soak of one broadcast), and `Tests (test drill-sensitivity)` (19, a mutation sweep).
 - Mutants already left Nightly in [moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913).
 
 The weekly GStreamer CI image and Smoke toolchain update are updaters that open PRs, not suites. They keep their own weekly schedules.

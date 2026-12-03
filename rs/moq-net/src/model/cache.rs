@@ -1193,11 +1193,28 @@ struct Readers {
 #[derive(Default)]
 struct Largest {
 	position: Option<Position>,
-	// The largest group's content may still grow: no copy of the whole group finished. An
-	// aborted one stays open, since it can be recreated or fetched.
-	open: bool,
+	status: LargestGroup,
 	// The track ended, so no newer position can follow.
 	ended: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum LargestGroup {
+	// An aborted copy stays open, since the group can be recreated or fetched.
+	#[default]
+	Open,
+	Finished,
+	Skipped,
+}
+
+impl Largest {
+	fn advance(&mut self, position: Position) {
+		// A later report about a skipped group cannot reopen it.
+		if self.status != LargestGroup::Skipped || self.position.is_none_or(|current| current.group != position.group) {
+			self.status = LargestGroup::Open;
+		}
+		self.position = Some(position);
+	}
 }
 
 impl Track {
@@ -1205,8 +1222,7 @@ impl Track {
 	pub(super) fn advance_largest(&self, position: Position) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
 	}
 
@@ -1214,8 +1230,20 @@ impl Track {
 	/// fixes its content, so no legal write raises the largest past it.
 	pub(super) fn finish_largest(&self, key: u64) {
 		let mut largest = self.largest.lock();
-		if largest.position.is_some_and(|position| position.group == key) {
-			largest.open = false;
+		if largest.status == LargestGroup::Open && largest.position.is_some_and(|position| position.group == key) {
+			largest.status = LargestGroup::Finished;
+		}
+	}
+
+	/// Permanently settle a skipped largest group while keeping Largest Ended clear on the wire.
+	pub(super) fn skip_largest(&self, groups: &std::ops::Range<u64>) {
+		let mut largest = self.largest.lock();
+		if largest.status == LargestGroup::Open
+			&& largest
+				.position
+				.is_some_and(|position| groups.contains(&position.group))
+		{
+			largest.status = LargestGroup::Skipped;
 		}
 	}
 
@@ -1224,26 +1252,30 @@ impl Track {
 		self.largest.read().position
 	}
 
-	/// Whether the largest group's content may still grow; see [`Self::finish_largest`].
+	/// Whether the largest group's content may still grow.
 	pub(super) fn largest_open(&self) -> bool {
-		self.largest.read().open
+		let largest = self.largest.read();
+		largest.position.is_some() && largest.status == LargestGroup::Open
 	}
 
 	/// Whether `position` is the largest and its group ended there; see [`Self::finish_largest`].
 	pub(super) fn largest_finished(&self, position: Position) -> bool {
 		let largest = self.largest.read();
-		largest.position == Some(position) && !largest.open
+		largest.position == Some(position) && largest.status == LargestGroup::Finished
 	}
 
 	/// The source reported `position` as its largest, its group ended there when `finished`.
-	pub(super) fn report_largest(&self, position: Position, finished: bool) {
+	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
-		if finished && largest.position == Some(position) {
-			largest.open = false;
+		if largest.position == Some(position) && largest.status == LargestGroup::Open {
+			if skipped {
+				largest.status = LargestGroup::Skipped;
+			} else if finished {
+				largest.status = LargestGroup::Finished;
+			}
 		}
 	}
 

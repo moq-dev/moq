@@ -15,10 +15,7 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	// MTU discovery is enabled by default; disable it unless asked.
-	if !quic.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = quic.mtu_discovery;
 	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
