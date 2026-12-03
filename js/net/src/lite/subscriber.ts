@@ -12,6 +12,7 @@ import * as DatagramStream from "../datagram_stream.ts";
 import type { JoinAsk } from "../demand.ts";
 import { samePlaced } from "../demand.ts";
 import {
+	closeError,
 	error,
 	NotFound,
 	ProtocolViolation,
@@ -52,7 +53,7 @@ import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
 import { Deadline } from "../util/deadline.ts";
 import { isAbandoned, unwanted } from "../util/demand.ts";
-import { max, min, UNBOUNDED } from "../util/key.ts";
+import { max, min, RESERVED, UNBOUNDED } from "../util/key.ts";
 import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
 import { Sorted } from "../util/sorted.ts";
 import { Budget } from "../util/yield.ts";
@@ -248,6 +249,8 @@ interface SubscribeEntry {
 	// The group streams received, so the subscription can wait for the ones still owed
 	// after the publisher ends it.
 	tail: Tail;
+	// The original lite-07 feed may close while the copy still serves recoveries.
+	feedEnded?: Once<"ended">;
 	// The first group the SUBSCRIBE asked for, if any.
 	requested?: bigint;
 	// Pre-07: an update had the publisher place its join afresh, which its START predates.
@@ -266,9 +269,9 @@ interface SubscribeEntry {
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
-	// The narrowest max in milliseconds each live join range was asked under up to its answer, or
-	// each placed one ever, by Range ID, beside the one it asks now: its publisher starts it past the groups that max
-	// expired, so the answer places only readers within it.
+	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
+	// for a placed range. That max may have bounded the relay's own copy, so its answer
+	// places only readers within it.
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
@@ -288,8 +291,9 @@ interface SubscribeEntry {
 	// among them was placed at, by index (see `wireHeld`).
 	asked: track.Range[];
 	askedPlaced: ReadonlyMap<number, bigint>;
-	// A recovery's own subscription, whose groups are cancelled once nobody wants them, as a FETCH's.
-	filling?: boolean;
+	// A recovery's own subscription. A time probe holds its group until it can place the reader
+	// that wants it.
+	filling?: "range" | "probe";
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -343,6 +347,12 @@ type SubscribeStream =
 	// The publisher's FIN finished the track, as only it does before lite-05, where our side
 	// never FINs.
 	| { kind: "finished"; responses: Promise<void> };
+
+interface TimeProbe {
+	recovery: RecoveryHandle & { arrived(): boolean };
+	start: Once<{ group: bigint | undefined }>;
+	done: Once<Refused[]>;
+}
 
 // A lite-05+ SUBSCRIBE waiting for its first response.
 interface Unanswered {
@@ -1599,13 +1609,28 @@ export class Subscriber {
 			// rejects instead, so the track ends with that error rather than a clean tail.
 			const responses = this.#read(stream, entry);
 			let tailSettled = false;
-			const closed = responses.then(async () => {
-				await this.#settleTail(entry);
-				tailSettled = true;
-			});
-			// A reset that lands after the race below settled is moot; the race observes one before.
+			const responsesEnded = new Once<null>();
+			const closed = responses.then(
+				async () => {
+					if (entry.feedEnded?.peek()) return;
+					await this.#settleTail(entry);
+					tailSettled = true;
+				},
+				(err: unknown) => {
+					// After we acknowledge its tail, a reset ends only the original feed.
+					if (entry.feedEnded?.peek() && err instanceof StreamError && !this.#quicClosed.peek()) return;
+					throw err;
+				},
+			);
+			void responses.then(
+				() => responsesEnded.set(null),
+				() => responsesEnded.set(null),
+			);
 			void closed.catch((err: unknown) => {
-				closeViolation(this.#quic, err);
+				const violation = closeViolation(this.#quic, err);
+				// The finished copy can already be serving new requests by the time this arrives.
+				if (entry.feedEnded?.peek() && hooks.trackReleased(producer).peek() === undefined)
+					producer.abort(violation ?? error(err));
 			});
 			const subscriptionUpdates =
 				this.version === Version.DRAFT_01 || this.version === Version.DRAFT_02
@@ -1617,6 +1642,7 @@ export class Subscriber {
 			// Updates stop quietly at the FIN or a failed write, either of which can land before the
 			// responses ahead of it are decoded, so only a refused update is terminal on its own.
 			const terminal: PromiseLike<unknown>[] = [closed, hooks.trackReleased(producer)];
+			if (entry.feedEnded) terminal.push(entry.feedEnded);
 			if (subscriptionUpdates !== undefined) terminal.push(subscriptionUpdates.then(() => closed));
 			const done = race(terminal);
 
@@ -1632,6 +1658,7 @@ export class Subscriber {
 					continue;
 				break;
 			}
+			tailSettled ||= entry.feedEnded?.peek() !== undefined;
 
 			// A settled lite-05+ tail acknowledges completion with FIN, without cancelling
 			// the publisher's already-finished receive half. On lite-07, a clean FIN means
@@ -1648,16 +1675,14 @@ export class Subscriber {
 			// Only a received SUBSCRIBE_END, or before lite-05 a FIN, declares the track's end: a
 			// subscription nobody wants anymore is a released copy, not finished content.
 			if (tailSettled) {
+				if (entry.feedEnded?.peek() === undefined) entry.feedEnded?.set("ended");
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
-			}
-			// A run recovered on a subscription of its own outlives this one, as in Rust's finished
-			// copy: the copy and its datagrams end now, but releasing it would cancel the run before
-			// upstream answered.
-			if (tailSettled && entry.fills?.recovering) {
-				if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
-				while (entry.fills?.recovering && hooks.trackReleased(producer).peek() === undefined)
-					await race([Signal.race(entry.fillsChanged), hooks.trackReleased(producer)]);
+				entry.fills?.finishFeed();
+				if (entry.feedEnded || (entry.fills && !entry.fills.isEmpty())) {
+					if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
+					await this.#serveFinished(broadcast, consumed, entry, demand, responsesEnded);
+				}
 			}
 			hooks.releaseTrack(producer);
 		} catch (err) {
@@ -1667,12 +1692,111 @@ export class Subscriber {
 			stream.abort(e);
 		} finally {
 			answering?.removeEventListener("abort", replaced);
+			if (entry.feedEnded?.peek()) stream.reader.stop(StreamCode.Cancel);
 			entry.tail.close();
 			entry.unanswered?.held.close();
 			entry.datagramDemand?.();
 			if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 
 			this.#subscribes.delete(id);
+		}
+	}
+
+	// A finished lite-07 copy places unresolved time starts on separate subscriptions. Keep it
+	// while readers or fills still need it, without changing the original feed's ranges after FIN.
+	async #serveFinished(
+		broadcast: Path.Valid,
+		consumed: Consumed,
+		entry: SubscribeEntry,
+		demand: track.Demand,
+		responsesEnded: Once<null>,
+	) {
+		const requested = hooks.requested(entry.track);
+		const released = hooks.trackReleased(entry.track);
+		const scoped = hooks.hasScopedDrops(entry.track);
+		const probes = new Map<bigint, TimeProbe>();
+		const answers = new Map<bigint, bigint | undefined>();
+		try {
+			while (released.peek() === undefined) {
+				if (this.#quicClosed.peek()) throw await closeError(this.#quic);
+				const read = entry.feedEnded !== undefined && !isAbandoned(demand);
+				const asks = new Set(read ? requested.asks() : []);
+				const readingProbe = read && [...probes.values()].some(({ recovery }) => recovery.reading());
+				if (
+					(entry.fills?.isEmpty() ?? true) &&
+					!readingProbe &&
+					asks.size === 0 &&
+					!(read && (scoped || responsesEnded.peek() === undefined))
+				)
+					return;
+				const current = requested.peek();
+				const priority = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges).priority;
+				let moved = false;
+				let refused = false;
+				for (const time of answers.keys()) {
+					if (!asks.has(time)) moved = answers.delete(time) || moved;
+				}
+				for (const [time, probe] of probes) {
+					if (!asks.has(time) && (!read || !probe.recovery.reading())) {
+						probe.recovery.cancel();
+						probes.delete(time);
+						continue;
+					}
+					const done = probe.done.peek();
+					const start = probe.start.peek();
+					if (asks.has(time) && !answers.has(time)) {
+						if (
+							start &&
+							(start.group === undefined || start.group > time || probe.recovery.arrived() || done)
+						) {
+							answers.set(time, start.group);
+							moved = true;
+						} else if (done) {
+							requested.refuseTime(time, done[0]?.refusal.error ?? new NotFound(`time ${time}`));
+							refused = true;
+						}
+					}
+					if (done) probes.delete(time);
+				}
+				// A refused reader stops requesting all its starts.
+				for (const time of refused ? requested.asks() : asks) {
+					if (answers.has(time) || probes.has(time)) continue;
+					if (entry.end === 0n) {
+						// The exclusive end proves every time is empty, even without a SUBSCRIBE_START.
+						answers.set(time, undefined);
+						moved = true;
+						continue;
+					}
+					if (time >= RESERVED) {
+						requested.refuseTime(time, new RangeError("time probe exceeds the last group key"));
+						refused = true;
+						continue;
+					}
+					const start = new Once<{ group: bigint | undefined }>();
+					const done = new Once<Refused[]>();
+					const recovery = this.#recover(broadcast, consumed, entry, { time, start }, priority);
+					void recovery.done.then((refused) => done.set(refused));
+					probes.set(time, { recovery, start, done });
+				}
+				if (moved) hooks.timeStarts(entry.track, answers);
+				// A refusal may leave other probes without readers. Recheck before parking.
+				if (refused) continue;
+				await Signal.race(
+					requested,
+					released,
+					demand.wanted,
+					entry.fillsChanged,
+					responsesEnded,
+					this.#quicClosed,
+					...[...probes.values()].flatMap(({ start, done, recovery }) => [
+						start,
+						done,
+						recovery.readingChanged,
+					]),
+				);
+			}
+		} finally {
+			for (const probe of probes.values()) probe.recovery.cancel();
 		}
 	}
 
@@ -1868,6 +1992,7 @@ export class Subscriber {
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
 			}),
+			feedEnded: hasSkip(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
@@ -2234,7 +2359,7 @@ export class Subscriber {
 				joinBudgets: new Map(),
 				sent: 0,
 				stream: { kind: "setup" },
-				filling: true,
+				filling: "range",
 				fillIds: new Set(),
 				probeIds: new Set(),
 				fillGroups: [],
@@ -2537,8 +2662,8 @@ export class Subscriber {
 	async #driveFills(entry: SubscribeEntry, fills: RangeFills): Promise<void> {
 		const demand = entry.track.demand();
 		while (!fills.closed) {
-			// A stream still arriving on a recovery is kept only for someone reading it. A recovery
-			// ending is a change too, which the subscription's end waits on.
+			// A stream still arriving on a recovery is kept only for someone reading it. The
+			// finished copy can release its request handler when the last recovery ends.
 			const recovering = fills.recovering;
 			if (fills.poll(entry.tail, !isAbandoned(demand)) || fills.recovering !== recovering)
 				entry.fillsChanged.update((revision) => revision + 1);
@@ -2578,13 +2703,13 @@ export class Subscriber {
 		broadcast: Path.Valid,
 		consumed: Consumed,
 		copy: SubscribeEntry,
-		asked: Run,
+		asked: Run | { time: bigint; start: TimeProbe["start"] },
 		priority: number,
-	): RecoveryHandle {
+	): TimeProbe["recovery"] {
 		const producer = copy.track;
 		const id = this.#subscribeNext++;
 		// Narrowed in place once the first group before lite-07 settles how far it reaches.
-		const groups = { ...asked };
+		const groups = "time" in asked ? { start: asked.time, end: asked.time + 1n } : { ...asked };
 		// Before lite-07 the subscription proves only the keys below its start, so the range stays open
 		// until the first group that arrives caps it: only upstream knows which group it still holds
 		// past the run, and a relay's start may be its floor, which names no group.
@@ -2600,10 +2725,12 @@ export class Subscriber {
 		if (hasRanges(this.version)) {
 			msg.ranges = [
 				withPolicy(
-					{
-						start: { absolute: groups.start, frame: 0 },
-						end: { absolute: groups.end, frame: 0 },
-					},
+					"time" in asked
+						? probe(asked.time)
+						: {
+								start: { absolute: groups.start, frame: 0 },
+								end: { absolute: groups.end, frame: 0 },
+							},
 					msg,
 				),
 			];
@@ -2630,7 +2757,8 @@ export class Subscriber {
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
-			filling: true,
+			filling: "time" in asked ? "probe" : "range",
+			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
 			fillGroups: [],
@@ -2723,7 +2851,16 @@ export class Subscriber {
 					opened,
 					entry,
 					groups,
-					(from) => {
+					(group) => {
+						if ("time" in asked) {
+							if (group !== undefined && group < asked.time) {
+								// The time is inside this group, whose start is the only key owed.
+								groups.start = group;
+								groups.end = group + 1n;
+							}
+							asked.start.set({ group });
+						}
+						const from = group ?? groups.end;
 						started = true;
 						// Starting past the run answers all of it, so nothing more is asked.
 						if (!capped && from >= groups.end) cap();
@@ -2815,6 +2952,7 @@ export class Subscriber {
 			} finally {
 				stall?.close();
 				left.abort();
+				entry.feedEnded?.set("ended");
 				this.#subscribes.delete(id);
 				entry.tail.close();
 			}
@@ -2833,6 +2971,7 @@ export class Subscriber {
 		};
 		return {
 			groups: () => groups,
+			arrived: () => entry.tail.first !== undefined,
 			done,
 			takeRefused,
 			changed,
@@ -2849,7 +2988,7 @@ export class Subscriber {
 		stream: Stream,
 		entry: SubscribeEntry,
 		groups: Run,
-		onStart: (from: bigint) => void,
+		onStart: (from: bigint | undefined) => void,
 		giveUp: (start: bigint, end: bigint, refusal: Refusal) => void,
 		fin: () => boolean,
 	): Promise<void> {
@@ -2873,7 +3012,7 @@ export class Subscriber {
 					max(groups.start, min(from, groups.end)),
 					passing(new NotFound(`group ${groups.start}`)),
 				);
-				onStart(from);
+				onStart(resp.start.start);
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
 				const { start, end } = resp.skip;
@@ -3050,6 +3189,8 @@ export class Subscriber {
 					throw new ProtocolViolation("subscribe stream ended without SUBSCRIBE_END");
 				return;
 			}
+			// Once its tail is accounted for, this feed no longer owns the copy's placement.
+			if (entry.feedEnded?.peek()) continue;
 
 			if ("ok" in resp) throw new ProtocolViolation("duplicate SUBSCRIBE_OK");
 			if ("start" in resp) {
@@ -3213,15 +3354,17 @@ export class Subscriber {
 				stream.abort(e);
 				return;
 			}
-			if (entry.sent !== sent) continue;
+			if (hooks.trackReleased(entry.track).peek() !== undefined) return;
+			if (entry.sent !== sent || !this.#covered(entry)) continue;
 			// The copy's own tail settles with the subscription's, which its readers wait on, whatever
 			// fill is still out.
+			if (entry.stream.kind !== "reading") return;
+			this.#fin(stream, entry);
 			hooks.settleTail(entry.track);
-			// Fills still ask through this subscription, which a FIN would leave no way to update.
-			if (!entry.fills || entry.fills.isEmpty() || hooks.trackReleased(entry.track).peek() !== undefined) break;
-			await race([Signal.race(entry.fillsChanged), hooks.trackReleased(entry.track)]);
+			entry.fills?.finishFeed();
+			entry.feedEnded?.set("ended");
+			return;
 		}
-		this.#fin(stream, entry);
 	}
 
 	// FIN our side once, acknowledging a settled tail without cancelling the publisher's half.
@@ -3320,7 +3463,11 @@ export class Subscriber {
 	): Promise<void> {
 		const track = entry.track;
 		// A reset stops updates too; the responses decide how the track ends.
-		const stopped: Promise<null> = race([hooks.trackReleased(track), stream.reader.closed]).then(
+		const stopped: Promise<null> = race([
+			hooks.trackReleased(track),
+			stream.reader.closed,
+			...(entry.feedEnded ? [entry.feedEnded] : []),
+		]).then(
 			() => null,
 			() => null,
 		);
@@ -3351,7 +3498,7 @@ export class Subscriber {
 		});
 		const asked = hooks.demandAsked(track.demand());
 		const edge = hooks.producerLargest(track);
-		for (;;) {
+		while (entry.stream.kind === "reading") {
 			const largest = edge.peek()?.group;
 			const wanted = asked.peek();
 			const refresh =
@@ -3420,6 +3567,7 @@ export class Subscriber {
 					order: demandPolicy.order,
 					maxDelay: maxAge(ranges),
 				});
+				if (entry.stream.kind !== "reading") return;
 				const budget = Fit.budget(
 					fields,
 					entry.live.next(),
@@ -3512,6 +3660,7 @@ export class Subscriber {
 			});
 			// Encoded apart from the write, so a bound the wire can't carry still fails the track.
 			const encoded = await Writer.collect(this.version, (w) => update.encode(w, this.version));
+			if (entry.stream.kind !== "reading") return;
 			if (!restates(this.version, update, live)) {
 				// A failed write means the publisher stopped reading, as it does once it finishes the
 				// track. The responses decide how the track ends, cleanly at the FIN or with a reset's error.
@@ -3721,7 +3870,12 @@ export class Subscriber {
 			return;
 		}
 
-		const { track, timescale, tail } = entry;
+		const { track, timescale, tail, feedEnded } = entry;
+		if (feedEnded?.peek()) {
+			stream.stop(StreamCode.Cancel);
+			return;
+		}
+		const feed = feedEnded ? [feedEnded] : [];
 		// Lite-07: a drop that overtook the header, rather than a gap the grace gave up on.
 		const overtaken = hasSkip(this.version) && tail.dropped(group.key);
 		let producer: netGroup.Producer | undefined;
@@ -3758,17 +3912,21 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				await untilAborted(race([settled, stream.closed.then(() => settled)]), stream.resetSignal);
+				const end = await untilAborted(
+					race([settled, stream.closed.then(() => settled), ...feed]),
+					stream.resetSignal,
+				);
+				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}
 			counted.resume();
 			// The drop already named this stream's group on the wire, so the stream holds no end, even
 			// once it takes the group from a copy that failed: its reset, which a browser can lose, may
-			// be all that is left of it. It reads on until its own end, or the track's release cuts it.
+			// be all that is left of it. It reads on until its own end or the feed closes.
 			if (overtaken) counted.done();
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling,
+				fill: entry.filling !== undefined,
 			});
 			// Before lite-07 no answer says where the live feed is, so its first group does, once the
 			// copy holds it. Mirrors the Rust `Producer::edge_from_groups`.
@@ -3789,7 +3947,12 @@ export class Subscriber {
 				console.debug(`group stream stalled: group=${group.key} track=${track.name}`);
 				throw new StreamError(StreamCode.DeliveryTimeout, { message: "stalled" });
 			});
-			const end = await race([entry.filling ? untilAbandoned(producer, frames) : frames, quiet]);
+			const end = await race([
+				entry.filling === "range" ? untilAbandoned(producer, frames) : frames,
+				quiet,
+				...feed,
+			]);
+			if (end === "ended") throw new StreamError(StreamCode.Cancel);
 
 			// Whole at a GROUP_END's end, else without one: every frame sent arrived.
 			if (end === undefined) producer.finish();
@@ -3823,7 +3986,7 @@ export class Subscriber {
 	// A SUBSCRIBE_DROP named `[start, end)`: a stream still reading a group it names holds the
 	// subscription's end no longer, since the drop accounts for the group and a browser can lose
 	// that stream's reset. A final drop ends the read through the track, which aborts the group. A
-	// stale one leaves it reading until its own end or the track's release, which cuts a group still
+	// stale one leaves it reading until its own end or this feed closes, which cuts a group still
 	// arriving: lite-07 waits out no timer for a group the publisher already gave up.
 	#dropped(entry: SubscribeEntry, start: bigint, end: bigint): void {
 		for (const [counted, key] of entry.reading ?? []) {
@@ -4269,9 +4432,9 @@ function probes(asks: readonly bigint[], ranges: readonly WireRange[]): WireRang
 // `ranges`, and the live probes to ask afresh: one answered before a reader began waiting.
 //
 // A live range asking the join answers it when it is still unanswered under a max as wide as the
-// waiting readers', or was answered after every waiting reader began under one: its publisher starts
-// the join past the groups that max expired. So does a demand range asking it that this edit adds,
-// which its answer comes after. A probe answering it stays until its readers stop waiting, so its
+// waiting readers', or was answered after every waiting reader began under one. The max asked
+// may have bounded the answering relay's copy. A demand range added by this edit also qualifies
+// because its answer comes after the edit. A probe stays until its readers stop waiting, so its
 // answer outlives their placing, and asks the widest max they wait with, retuned in place as that
 // moves. Mirrors the Rust `join_probes`.
 /** @internal */

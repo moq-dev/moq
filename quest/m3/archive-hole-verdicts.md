@@ -18,10 +18,6 @@ Steps:
 
 Public API: none. Wire: none (on-disk object version bump with backward-compatible `2..=CURRENT` reader).
 
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - settles publisher gap semantics first
-
 ## Related
 
 - [HLS archive VOD](/quest/m3/hls-archive-vod.md) - notes post-cut skip persistence via per-object version bump

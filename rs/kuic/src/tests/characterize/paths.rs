@@ -444,7 +444,7 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut server = server_config();
-	server.transport.mtu = None;
+	server.transport.mtu_discovery = false;
 	let server = Endpoint::new(
 		crate::endpoint::Config {
 			server: Some(server),
@@ -454,7 +454,7 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu = None));
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu_discovery = false));
 	pair.drive();
 	let client = pair.client.addr;
 

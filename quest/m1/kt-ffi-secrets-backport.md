@@ -16,4 +16,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) rewrites this coordinator; its Kotlin call needs the same `secrets: inherit`
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) rewrites this coordinator; its Kotlin call needs the same `secrets: inherit`

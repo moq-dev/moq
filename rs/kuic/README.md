@@ -144,14 +144,14 @@ What only a route needs lives behind its `Route` type, so another route's state 
 ### ACK frequency
 
 The extension follows [draft-ietf-quic-ack-frequency-14](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-14.html), with the codepoints draft-07 assigned: the `min_ack_delay` transport parameter (`0xff04de1b`, always advertised as 1 ms), `ACK_FREQUENCY` (`0xaf`), and `IMMEDIATE_ACK` (`0x1f`).
-A Requested Max Ack Delay we send is capped at the greater of the RTT and 25 ms, then raised to the peer's `min_ack_delay` (quicly's is 25 ms), so a larger peer minimum exceeds the cap.
+kuic advertises support for peer `ACK_FREQUENCY` requests and honors them. Internal tests also exercise sending requests. In that path, the Requested Max Ack Delay is capped at the greater of the RTT and 25 ms, then raised to the peer's `min_ack_delay` (quicly's is 25 ms), so a larger peer minimum exceeds the cap.
 
 The Ack-Eliciting Threshold counts the packets a receiver may hold without acknowledging them. Section 4: "A receiving endpoint SHOULD send at least one ACK frame after receiving more than this many ack-eliciting packets. \[...] By default, an endpoint sends an ACK frame for every other ack-eliciting packet, as specified in Section 13.2.2 of \[QUIC-TRANSPORT], which corresponds to a value of 1."
-Drafts 01 to 14 agree, and so do both directions here: we send 1 by default, and acknowledge a threshold T after T + 1 packets.
+Drafts 01 to 14 agree. The sender's default threshold is 1, and the receiver acknowledges a threshold T after T + 1 packets.
 [Draft-00](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-00.html) section 4 counted the packets that trigger the ACK instead: "A value of 1 will result in an acknowledgement being sent for every ack-eliciting packet received. A value of 0 is invalid."
 Draft-00 also had its own `min_ack_delay` codepoint (`0xff02de1a`), so a draft-00 peer never negotiates the extension with us, but quicly keeps that meaning, as its packet tolerance, under draft-07's codepoints:
 
-- quicly reads our default threshold of 1 as "ACK every packet", doubling its ACK rate over its own default of 2. We send `ACK_FREQUENCY` only when `transport::Config::ack_frequency` is set.
+- When an internal test sends the default threshold of 1, quicly reads it as "ACK every packet", doubling its ACK rate over its own default of 2.
 - We acknowledge a tolerance T from quicly after T + 1 packets, one more than it asks for.
 
 The receiver departs from section 6.2 twice, left for a later change:

@@ -1121,33 +1121,34 @@ pub struct moq_section {
 	pub json_len: usize,
 }
 
+/// A continuous stream and the publisher run serving it.
+#[repr(C)]
+pub struct moq_stable_identity {
+	/// A live identity handle, borrowed for the call.
+	pub id: u32,
+	/// Only the highest epoch of this stream is eligible.
+	pub epoch: u64,
+}
+
 /// How a route advertises itself: its visibility at creation, a static cost and, optionally,
 /// a stable identity.
 ///
 /// Pass one to [moq_origin_route], [moq_origin_claim], or [moq_broadcast_request_route].
 /// The hop chain is the origin's to build, so a local publisher cannot claim relay hops it
 /// never took. Zeroed (or NULL) is the default: visible at once, cost 0, under a fresh
-/// identity. The `identity` handle is borrowed for the duration of the call.
+/// identity. A non-NULL `identity` must point to a readable record for the duration of the call.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct moq_route_options {
 	/// Preference among routes covering the same prefix: lower wins. A publisher
 	/// sets its production cost here: zero for content it is already producing,
 	/// larger for content it would have to start producing on demand.
 	pub cost: u64,
-	/// A stable identity for the stream, as an identity handle ([moq_identity_parse], or one a
-	/// route or announcement reported, to forward that stream as is), or 0 to mint a fresh one
-	/// when the route is created.
-	///
-	/// A route keeps its identity for its lifetime, across [moq_route_withdraw] and
-	/// [moq_route_announce], so a new route is a new stream viewers restart onto. Set one only
-	/// for a publisher that continues its group starts across restarts and raises `epoch`
-	/// on each: readers stitch every route of one identity together, so restarting the
-	/// starts under an old identity splices unrelated groups into their tracks.
-	pub identity: u32,
-	/// Which run of a stable `identity` this is: only its highest epoch is eligible, cheaper
-	/// or not. Ignored without one.
-	pub epoch: u64,
+	/// NULL mints a fresh identity. Supply a stable identity only when forwarding a stream
+	/// or continuing its group starts across publisher restarts with an increasing epoch.
+	/// A route keeps its identity across withdraw and announce. Readers stitch routes of
+	/// one identity together, so restarting group starts under it splices unrelated groups.
+	pub identity: *const moq_stable_identity,
 	/// Create the route or claim hidden: it exists for nobody until [moq_route_announce] or
 	/// [moq_claim_announce]. For a publisher that fills its catalog first.
 	pub hidden: bool,
@@ -1172,7 +1173,7 @@ pub struct moq_route_info {
 /// Parse [moq_route_options], treating NULL as the default.
 ///
 /// # Safety
-/// `options` may be NULL, or must point at a readable [moq_route_options].
+/// `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.
 unsafe fn parse_route_options(options: *const moq_route_options) -> Result<moq_net::origin::RouteOptions, Error> {
 	let hidden = unsafe { options.as_ref() }.is_some_and(|options| options.hidden);
 	unsafe { route_options(options, hidden) }
@@ -1204,8 +1205,10 @@ unsafe fn route_options(
 		return Ok(out);
 	};
 	out = out.with_cost(options.cost);
-	if let Some(identity) = lookup_identity(options.identity)? {
-		out = out.with_identity(identity, options.epoch);
+	if let Some(stable) = unsafe { options.identity.as_ref() } {
+		let id = ffi::parse_id(stable.id)?;
+		let identity = State::lock().origin.identity(id)?.clone();
+		out = out.with_identity(identity, stable.epoch);
 	}
 	Ok(out)
 }
@@ -1691,8 +1694,9 @@ pub struct moq_client_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is present.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
-	/// WebSocket fallback.
+	/// The idle timeout in microseconds; zero turns idle expiry off. Present, it
+	/// governs the WebSocket fallback too; absent keeps each transport's own default,
+	/// which [moq_idle_timeout_defaults] reports.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
@@ -1756,9 +1760,9 @@ pub struct moq_client_config {
 /// ones that go stale when a default is retuned. The knobs whose default depends
 /// on the backend (GSO, path MTU discovery, congestion control, the TLS root
 /// store) come back with their `has_*` flag false, since there is no single value
-/// to report. `quic_idle_timeout_us` reports QUIC's 10 s; set, it also governs the
-/// WebSocket fallback, whose own default is 30 s, so pass back only what the user
-/// changed.
+/// to report. The idle timeout comes back absent too, since its default differs per
+/// transport and a present value governs both; [moq_idle_timeout_defaults] reports
+/// each.
 ///
 /// Returned by value because there is nothing to fail: no handle to look up and
 /// no pointer to reject. Prefer a zeroed struct when you only mean to set a knob
@@ -1809,8 +1813,7 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 		let quic = config.quic.resolve();
 		dst.quic_max_streams = quic.max_streams;
 		dst.has_quic_max_streams = true;
-		dst.quic_idle_timeout_us = micros(quic.idle_timeout.unwrap_or_default());
-		dst.has_quic_idle_timeout = true;
+		// The idle timeout stays absent: QUIC and the WebSocket fallback each keep their own.
 		if let Some(interval) = quic.ping_interval {
 			dst.quic_ping_interval_us = micros(interval);
 			dst.has_quic_ping_interval = true;
@@ -1824,6 +1827,26 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 	}
 
 	dst
+}
+
+/// The idle timeout each transport uses while `has_quic_idle_timeout` is false.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct moq_idle_timeouts {
+	/// Over QUIC, in microseconds.
+	pub quic_us: u64,
+	/// Over QMux (WebSocket, TCP, TLS, and Unix sockets), in microseconds.
+	pub qmux_us: u64,
+}
+
+/// The idle timeout each transport defaults to, for a settings UI to show without
+/// setting `quic_idle_timeout_us`, which would apply one value to both.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_idle_timeout_defaults() -> moq_idle_timeouts {
+	moq_idle_timeouts {
+		quic_us: micros(moq_tokio::quic::DEFAULT_IDLE_TIMEOUT),
+		qmux_us: micros(moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT),
+	}
 }
 
 /// Resolve handles under the global lock, prepare the client without it, then insert
@@ -2045,8 +2068,8 @@ pub struct moq_server_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is set.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
-	/// WebSocket fallback.
+	/// The QUIC idle timeout in microseconds; zero turns idle expiry off, and absent
+	/// uses 10s.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,
@@ -2354,7 +2377,7 @@ pub extern "C" fn moq_origin_create() -> i32 {
 ///
 /// # Safety
 /// - The caller must ensure that path is a valid pointer to path_len bytes of data.
-/// - `options` may be NULL, or must point at a readable [moq_route_options].
+/// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_origin_route(
 	origin: u32,
@@ -2390,7 +2413,7 @@ pub unsafe extern "C" fn moq_origin_route(
 ///
 /// # Safety
 /// - The caller must ensure that prefix is a valid pointer to prefix_len bytes of data.
-/// - `options` may be NULL, or must point at a readable [moq_route_options].
+/// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.
 /// - `on_request` must be non-NULL; a missing callback is refused before the claim is advertised.
 /// - The caller must keep `user_data` valid until the terminal (`<= 0`) `on_request` callback.
 #[unsafe(no_mangle)]
@@ -2662,7 +2685,7 @@ pub extern "C" fn moq_broadcast_request_serve(request: u32, broadcast: u32) -> i
 /// this path. Unreadable `options` fail without consuming the request.
 ///
 /// # Safety
-/// - `options` may be NULL, or must point at a readable [moq_route_options].
+/// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_broadcast_request_route(request: u32, options: *const moq_route_options) -> i32 {
 	ffi::enter(move || {

@@ -18,10 +18,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - finalizes Rust publisher accounting and test matrix
-
 ## Related
 
 - [JS lite-07 added range starts](/quest/m3/js-lite07-added-range-starts.md) - also ports `SourceStart` to `js/net/src/lite/publisher.ts`

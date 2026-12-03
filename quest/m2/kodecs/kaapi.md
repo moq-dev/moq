@@ -13,6 +13,11 @@ Decided 2026-12-01 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ the
 crate is named `kodecs-vaapi` and restarts at 0.1.0 (rejected: `kaapi`).
 
+During the move, drop the positional encoder config constructor and use the
+existing config literal in the moq-video backend and crate tests. Naming
+width, height, fps, bitrate and GOP at each call prevents swapping adjacent
+integer arguments. [Maintainer decision](https://github.com/moq-dev/moq/pull/10380#issuecomment-7362170249)
+
 Agent decisions (2026-11-29, /quest-plan):
 
 - Move after kodecs-h264 and kodecs-h265 land, so kodecs-vaapi arrives using them instead of
@@ -42,6 +47,6 @@ Agent decisions (2026-11-29, /quest-plan):
   steps), and moq-video's and moq-transcode's switch to it waits for that
   publish (2026-12-01, [#10163](https://github.com/moq-dev/moq/issues/10163)).
 
-Public API: `moq-vaapi` is replaced by `kodecs-vaapi`, with the same API under the
-new crate name. Wire: none.
+Callers migrate from `moq-vaapi` to `kodecs-vaapi` and replace encoder
+`Config::new(...)` with a struct literal. The move preserves the wire format.
 

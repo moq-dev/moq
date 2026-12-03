@@ -64,6 +64,7 @@ use crate::{Error, Result, StreamError, group, stats, track};
 
 use super::delivered::Delivered;
 use super::idle::{Idle, Walk};
+use super::record::{Pending, Record, Report};
 use super::skips::Skips;
 use super::subscription::{
 	Accounted, Budget, Containing, Cover, Holdings, Joining, Position, Resolved, Subscription, Unheld, Window,
@@ -1381,7 +1382,7 @@ impl Subscriber {
 		ordered: bool,
 		pick: track::Pick,
 		parks: bool,
-		delivered: &mut Delivered,
+		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Candidate>, Failure>> {
 		let walk = Walk::new(ordered);
@@ -1396,7 +1397,7 @@ impl Subscriber {
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
 			let polled = loop {
-				if let Some(result) = reader.poll_first(ordered, pick, parks, delivered, waiter) {
+				if let Some(result) = reader.poll_first(ordered, pick, parks, &mut record.delivered, waiter) {
 					break result;
 				}
 			};
@@ -1407,7 +1408,13 @@ impl Subscriber {
 			let window = reader.window();
 			let end = window.end().filter(|_| !window.is_pending());
 			if let (true, Poll::Ready(Ok(None)), Some(end)) = (ordered, &polled, end) {
-				delivered.forget_below(cap.map_or(end, |cap| cap.min(end)));
+				let end = cap.map_or(end, |cap| cap.min(end));
+				// Passing the end counts every key below it as handed out. Keep the
+				// serving copy's gaps first, as when an ordered read takes a group.
+				for (run, hole) in reader.take_drops_below(end, &record.delivered) {
+					record.pending.insert(run, Pending::own(hole));
+				}
+				record.delivered.forget_below(end);
 			}
 			polled
 		};
@@ -1789,6 +1796,20 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
+	/// The budget covering an ordered gap about to go out, as in `Reader::take_drops_below`.
+	pub(super) fn gap_budget(&self) -> Budget {
+		let mut reader = self.reader();
+		let bound = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)
+			.and_then(|copy| match &copy.sub {
+				Sub::Ready(sub) => sub.max_age_bound(),
+				_ => None,
+			});
+		reader.budget().clamped(bound)
+	}
+
 	/// When the latest group any copy caches at `keys` landed: a group a replaced copy
 	/// delivered landed all the same.
 	pub(super) fn landed(&self, keys: std::ops::Range<u64>) -> Option<crate::clock::Instant> {
@@ -1837,15 +1858,17 @@ impl Subscriber {
 	}
 
 	/// Poll for keys the serving copy gave up that no copy may still deliver; see
-	/// [`track::Subscriber::poll_drop`].
+	/// [`track::Subscriber::poll_drop`]. `record` is the logical reader's, read in key order
+	/// when `key_order` (see [`Reader::next_drop`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_drop(
 		&mut self,
-		delivered: &Delivered,
+		record: &mut Record,
+		key_order: bool,
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().poll_drop(delivered, probe, waiter)
+		self.reader().poll_drop(record, key_order, probe, waiter)
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
@@ -1863,7 +1886,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_skip(
 		&mut self,
-		record: &mut super::record::Record,
+		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.reader().poll_skip(record, waiter)
@@ -3108,11 +3131,7 @@ impl Reader {
 	/// poll, or every one once the bounds or the ranges take in more, or `record` forgot what
 	/// it reported.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn poll_skip(
-		&mut self,
-		record: &mut super::record::Record,
-		waiter: &kio::Waiter,
-	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
+	fn poll_skip(&mut self, record: &mut Record, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.window();
 		let (start, end) = self.groups;
 		let span = start..end.unwrap_or(u64::MAX).max(start);
@@ -3928,12 +3947,13 @@ impl Reader {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn poll_drop(
 		&mut self,
-		delivered: &Delivered,
+		record: &mut Record,
+		key_order: bool,
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.collect_drops(probe, waiter);
-		self.next_drop(delivered, waiter)
+		self.next_drop(record, key_order, waiter)
 	}
 
 	/// Queue what the serving copy gave up since the last look, judging its live edge first
@@ -4016,9 +4036,11 @@ impl Reader {
 		// Only what the serving copy already queued: polling for the serving route here would
 		// take a wake meant for the read.
 		let serving = self.generation;
+		let mut bound = None;
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
+			bound = sub.max_age_bound();
 			let route_failed = sub.route_failed();
 			for (run, hole) in sub.take_queued_drops(below) {
 				// As in `collect_drops`.
@@ -4035,18 +4057,34 @@ impl Reader {
 			}
 		}
 		let feeding = self.feeding();
+		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
+		let budget = self.budget().clamped(bound);
 		let (start, end) = self.groups;
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
 			let run = run.start.max(start)..run.end.min(below).min(end.unwrap_or(u64::MAX));
-			// An OLD drop is passed as before: it may be a skip, which a version with no drop code
-			// says only that way, or a verdict under a budget other than the read's.
-			if run.is_empty() || hole.error() == crate::StreamError::Old {
+			if run.is_empty() {
 				continue;
 			}
-			for gap in delivered.gaps(run) {
-				for open in feeding.gaps(&gap) {
-					taken.push((open, hole.clone()));
+			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
+			// the copy received it as its upstream's verdict on groups there: a live join reaching
+			// back past groups its max expired is told of each, and reads them as gaps directly too.
+			// Only for a reader within the budget it was judged under, as the copy bounds it: one
+			// widened since waits for the groups its wider budget asks upstream for again.
+			let runs: Vec<_> = match hole.error() == crate::StreamError::Old {
+				true => (self.received.overlapping(&run))
+					.map(|held| held.start.max(run.start)..held.end.min(run.end))
+					.flat_map(|held| budget.runs(held))
+					.filter(|(_, within)| hole.stale_budget().is_some_and(|stale| *within <= stale))
+					.map(|(held, _)| held)
+					.collect(),
+				false => vec![run],
+			};
+			for run in runs {
+				for gap in delivered.gaps(run) {
+					for open in feeding.gaps(&gap) {
+						taken.push((open, hole.clone()));
+					}
 				}
 			}
 		}
@@ -4056,18 +4094,26 @@ impl Reader {
 		taken
 	}
 
-	/// The next queued run that `delivered` lacks and no other copy may still deliver.
+	/// The next queued run that `record` has not delivered and no other copy may still
+	/// deliver. A drop of keys the reader already handed out or passed goes unreported (see
+	/// [`Self::pass_drop`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn next_drop(&mut self, delivered: &Delivered, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
+	fn next_drop(
+		&mut self,
+		record: &mut Record,
+		key_order: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		// A delivered run goes once a scan reaches it, never in a pass over the whole queue:
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
-		while let Some((run, hole)) = self.drops.first_range_value().map(|(run, hole)| (run.clone(), hole))
+		while let Some((run, hole)) = (self.drops.first_range_value()).map(|(run, hole)| (run.clone(), hole.clone()))
 			&& !matches!(hole, track::Hole::Skip)
-			&& delivered.covers(run.clone())
+			&& record.delivered.covers(run.clone())
 		{
-			self.remove_drop(run);
+			self.pass_drop(record, key_order, run, &hole);
 		}
+		let delivered = &record.delivered;
 		// The common case: nothing to report on one route, and the serving copy's own poll
 		// above wakes this for the next run it gives up. A replaced copy is still judged:
 		// dropping the last group handed out from it wakes nothing else that lets it go.
@@ -4085,7 +4131,7 @@ impl Reader {
 			// an ordered read's `forget_below` or debt compaction), so the logical `reported`
 			// map still receives and coalesces them rather than fragmenting per group.
 			if !matches!(err, track::Hole::Skip) && delivered.covers(run.clone()) {
-				passed.push(run.clone());
+				passed.push((run.clone(), err.clone()));
 				return None;
 			}
 			let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
@@ -4101,8 +4147,8 @@ impl Reader {
 			};
 			Some((open, err.clone()))
 		});
-		for run in passed {
-			self.remove_drop(run);
+		for (run, hole) in passed {
+			self.pass_drop(record, key_order, run, &hole);
 		}
 		let Some((open, err)) = next else {
 			return Poll::Pending;
@@ -4232,6 +4278,28 @@ impl Reader {
 	fn remove_drop(&mut self, run: std::ops::Range<u64>) {
 		self.received.remove(run.clone());
 		self.drops.remove(run);
+	}
+
+	/// Drop `run`, which `record` already handed out or passed, unreported. A key-order
+	/// reader also tells it in `record` when `hole` gave it up as superseded under no budget,
+	/// so it coalesces with the reports around it.
+	///
+	/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between
+	/// a sparse track's groups: left untold, they keep a run per group in `reported` for as
+	/// long as an ordered read lives. No wider budget reverses such a verdict, so all that is
+	/// told away is the gap for a group that still lands there after the read passed it,
+	/// which only a new upstream subscription can bring. A run the reader's own budget judged
+	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
+	/// reader's record is a publisher's wire record, which only what its wire was told may
+	/// enter.
+	fn pass_drop(&mut self, record: &mut Record, key_order: bool, run: std::ops::Range<u64>, hole: &track::Hole) {
+		self.remove_drop(run.clone());
+		if !key_order || !matches!(hole, track::Hole::Old { max_age: None, .. }) {
+			return;
+		}
+		while let Some(gap) = record.first_untold(run.clone()) {
+			record.tell(gap, Report::Final);
+		}
 	}
 
 	/// The serving copy's subscription, once it answered; `None` once the track ended
@@ -10680,6 +10748,70 @@ mod test {
 		assert_eq!(read(&mut sub), ["group 6"]);
 	}
 
+	/// A wider budget withdraws a stale gap buffered behind the one already returned.
+	#[test]
+	fn a_front_withdraws_a_buffered_old_gap_on_widening() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		write(&a, 0);
+		let narrow = Duration::from_millis(100);
+		let mut sub = subscribe(&logical, narrow).ordered();
+		let waiter = kio::Waiter::noop();
+		assert!(matches!(sub.poll_next_item(&waiter), Poll::Ready(Ok(Some(track::Item::Group(g)))) if g.start == 0));
+		a.give_up(1..2, track::Hole::stale(narrow));
+		a.skip_groups(2..3);
+		a.give_up(3..4, track::Hole::stale(narrow));
+		write(&a, 4);
+		assert!(
+			matches!(sub.poll_next_item(&waiter), Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) if range == (1..2))
+		);
+		sub.update(Subscription::default().with_max(HOUR)).unwrap();
+		match sub.poll_next_item(&waiter) {
+			Poll::Ready(Ok(Some(track::Item::Group(g)))) => assert_eq!(g.start, 4),
+			Poll::Ready(Ok(Some(track::Item::Gap { range, error, .. }))) => panic!("unexpected gap {range:?}: {error}"),
+			_ => panic!("expected group"),
+		}
+	}
+
+	/// A front's ordered read reports an `OLD` verdict its copy received under the copy's own
+	/// max age bound, below a reader's wider budget: the copy asks upstream no wider, so the
+	/// verdict answers that reader too.
+	#[test]
+	fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let broadcast = broadcast::Info {
+			cache_duration: Some(Duration::from_secs(2)),
+			..Default::default()
+		};
+		let info = crate::track::Info {
+			max_age: Some(HOUR),
+			..crate::track::Info::timed()
+		};
+		let a = track::Producer::new(Arc::new(broadcast), "video", info);
+		a.received();
+		routes.serve(a.consume());
+		write(&a, 0);
+		let mut sub = subscribe(&logical, Duration::from_secs(5)).ordered();
+		let waiter = kio::Waiter::noop();
+		let mut read = || -> Vec<String> {
+			let mut items = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = sub.poll_next_item(&waiter) {
+				items.push(match item {
+					track::Item::Group(group) => format!("group {}", group.start),
+					track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+				});
+			}
+			items
+		};
+		assert_eq!(read(), ["group 0"]);
+		a.give_up(1..3000, track::Hole::stale(Duration::from_secs(2)));
+		write(&a, 3000);
+		assert_eq!(read(), ["gap 1..3000 (old)", "group 3000"]);
+	}
+
 	/// A front's ordered read that ends past a group its copy gave up, as one missing its head
 	/// with no fill to ask, returns that gap before the end.
 	#[test]
@@ -15625,9 +15757,9 @@ mod test {
 			let preferences = track::Preferences::from(placed(vec![join]));
 			let mut sub = routes.consume().subscribe(preferences.clone());
 			// Peeked, not taken: the reader handed out nothing, so no boundary raises the join.
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
@@ -15666,9 +15798,9 @@ mod test {
 		};
 		let preferences = track::Preferences::from(ranges(5));
 		let mut sub = routes.consume().subscribe(preferences.clone());
-		let mut delivered = Delivered::default();
+		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -15721,9 +15853,9 @@ mod test {
 		};
 		let preferences = track::Preferences::from(ranges(5));
 		let mut sub = routes.consume().subscribe(preferences.clone());
-		let mut delivered = Delivered::default();
+		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -15774,9 +15906,9 @@ mod test {
 					.ordered(track::Order::Ascending),
 			);
 			let mut sub = routes.consume().subscribe(preferences.clone());
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
@@ -15804,7 +15936,7 @@ mod test {
 				true => {
 					routes.serve(b.consume());
 					assert!(matches!(
-						sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop()),
+						sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop()),
 						Poll::Ready(Ok(Some(_)))
 					));
 				}
@@ -15849,10 +15981,10 @@ mod test {
 					.ordered(track::Order::Ascending),
 			);
 			let mut sub = routes.consume().subscribe(preferences.clone());
-			let mut delivered = Delivered::default();
+			let mut record = Record::default();
 			let mut next = |sub: &mut Subscriber| {
 				let Poll::Ready(Ok(Some(candidate))) =
-					sub.poll_peek_group(false, track::Pick::Next, false, &mut delivered, &kio::Waiter::noop())
+					sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
 				else {
 					panic!("a group to reserve")
 				};
@@ -19348,52 +19480,93 @@ mod test {
 		);
 	}
 
-	/// An ordered reader over a front (as `moq export` uses) coalesces declared skips into the
-	/// logical `reported` map even after `delivered.forget_below(key)` passes them, so neither
-	/// the logical record nor the copy's record grows on a steady sparse live track.
+	/// An ordered reader over a front (as `moq export` uses) coalesces the keys between a sparse
+	/// live track's groups into the logical `reported` map even after `delivered.forget_below(key)`
+	/// passes them, so neither the logical record nor the copy's record grows. The keys come
+	/// declared skipped (lite-07) or given up as superseded, as a lite-05/06 upstream names them
+	/// with no SUBSCRIBE_SKIP: after the group above them lands, or before it, which a read in
+	/// between returns as a gap.
 	#[test]
 	#[cfg(feature = "async")]
-	fn an_ordered_front_reader_coalesces_skips_in_logical_reported() {
+	fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported() {
 		const BASE: u64 = 1_000_003;
 		const SPACING: u64 = 17;
-		let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
-		let broadcast = Arc::new(broadcast::Info {
-			pool: pool.clone(),
-			..Default::default()
-		});
-		let routes = Producer::new();
-		let logical = track::Request::new(broadcast.clone(), "video")
-			.routes(routes.consume())
-			.accept(crate::track::Info::timed());
-		let source = track::Producer::new(broadcast, "video", crate::track::Info::timed());
-		source.received();
-		routes.serve(source.consume());
-
-		let mut ordered = match logical
-			.consume()
-			.subscribe(Subscription::default().with_max(Duration::from_millis(200)))
-			.poll_ok(&kio::Waiter::noop())
-		{
-			Poll::Ready(Ok(sub)) => sub.ordered(),
-			_ => panic!("logical subscription should resolve"),
-		};
-		let mut most = 0;
-		for n in 0..500u64 {
-			let key = BASE + n * SPACING;
-			let mut group = source.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
-			group.finish_at(key + SPACING).unwrap();
-			source.skip_groups(key + 1..key + SPACING);
-			assert!(matches!(
-				ordered.poll_next_item(&kio::Waiter::noop()),
-				Poll::Ready(Ok(Some(track::Item::Group(g)))) if g.start == key
-			));
-			most = most.max(pool.recorded() / crate::model::record::RUN_OVERHEAD);
+		#[derive(Clone, Copy, Debug)]
+		enum Between {
+			Skipped,
+			DroppedBefore,
+			DroppedAfter,
 		}
-		assert!(
-			most <= 60,
-			"ordered front reader record grew to {most} runs (logical reported did not coalesce)"
-		);
+		for between in [Between::Skipped, Between::DroppedBefore, Between::DroppedAfter] {
+			let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+			let routes = Producer::new();
+			let logical = track::Request::new(broadcast.clone(), "video")
+				.routes(routes.consume())
+				.accept(crate::track::Info::timed());
+			let source = track::Producer::new(broadcast, "video", crate::track::Info::timed());
+			source.received();
+			routes.serve(source.consume());
+
+			let mut ordered = match logical
+				.consume()
+				.subscribe(Subscription::default().with_max(Duration::from_millis(200)))
+				.poll_ok(&kio::Waiter::noop())
+			{
+				Poll::Ready(Ok(sub)) => sub.ordered(),
+				_ => panic!("logical subscription should resolve"),
+			};
+			let mut most = 0;
+			for n in 0..500u64 {
+				let key = BASE + n * SPACING;
+				// The keys between the previous group and this one.
+				let below = key - SPACING + 1..key;
+				if let (Between::DroppedBefore, true) = (between, n > 0) {
+					source.give_up(below.clone(), track::Hole::superseded());
+					let mut read = Vec::new();
+					while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+						read.push(match item {
+							track::Item::Gap { range, .. } => range,
+							track::Item::Group(group) => panic!("{between:?}: group {}", group.start),
+						});
+					}
+					assert_eq!(read, std::slice::from_ref(&below), "{between:?}");
+				}
+				let mut group = source.create_empty(group::Info { start: key }).unwrap();
+				group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
+				match between {
+					Between::Skipped => {
+						group.finish_at(key + SPACING).unwrap();
+						source.skip_groups(key + 1..key + SPACING);
+					}
+					Between::DroppedBefore => {
+						group.finish().unwrap();
+					}
+					Between::DroppedAfter => {
+						group.finish().unwrap();
+						if n > 0 {
+							source.give_up(below, track::Hole::superseded());
+						}
+					}
+				}
+				let mut read = Vec::new();
+				while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+					read.push(match item {
+						track::Item::Group(group) => group.start,
+						track::Item::Gap { range, .. } => panic!("{between:?}: gap {range:?}"),
+					});
+				}
+				assert_eq!(read, [key], "{between:?}");
+				most = most.max(pool.recorded() / crate::model::record::RUN_OVERHEAD);
+			}
+			assert!(
+				most <= 60,
+				"{between:?}: ordered front reader record grew to {most} runs (logical reported did not coalesce)"
+			);
+		}
 	}
 
 	/// Two nested fronts reading a sparse stream whose serving source retains only the last few

@@ -153,7 +153,7 @@ fn burst(pair: &mut Pair, mode: Mode, streams: usize, packets: usize) -> isize {
 			pair.drive_until(|pair| {
 				pair.clients
 					.iter_mut()
-					.all(|client| client.conn().streams().send_streams() == 0)
+					.all(|client| kuic::fuzz::send_streams(client.conn()) == 0)
 			});
 			let start = cpu_time::ThreadTime::now();
 			for conn in pair.server.conns.values_mut() {
@@ -242,7 +242,7 @@ fn settle(pair: &mut Pair) {
 	pair.settle();
 	for conn in pair.server.conns.values_mut() {
 		assert_eq!(
-			conn.streams().remote_open_streams(Dir::Uni),
+			kuic::fuzz::remote_open_streams(conn, Dir::Uni),
 			0,
 			"a burst stream outlived it"
 		);

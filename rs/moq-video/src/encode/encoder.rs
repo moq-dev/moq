@@ -243,8 +243,11 @@ pub struct Config {
 	/// The hardware the encoder opens. [`Device::Auto`] (the default) picks
 	/// one: VA-API the first render node that encodes, decodes, and scales, so a
 	/// DMA-BUF moves between them without a copy; NVENC the first CUDA device, or
-	/// the one behind [`input`](Self::input); V4L2 the first node that encodes
-	/// H.264, which a driver whose format enumeration is wrong can defeat.
+	/// the one behind
+	#[cfg_attr(target_os = "linux", doc = "[`input`](Self::input);")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`input`;")]
+	/// V4L2 the first node that encodes H.264, which a driver whose format
+	/// enumeration is wrong can defeat.
 	///
 	/// A render node an NVIDIA driver runs that is not the device behind
 	/// `input` is refused.

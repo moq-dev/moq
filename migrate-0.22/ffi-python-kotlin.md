@@ -31,10 +31,10 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
   >
   > - `MoqOriginProducer::create_broadcast(path)` is `route(path, MoqRouteOptions)`, returning a `MoqRoute`. `MoqRoute::broadcast()` is the `MoqBroadcastProducer` to fill.
   > - `MoqBroadcastProducer::announce(MoqRoute)` and `unannounce()` are `MoqRoute::announce()` and `withdraw()`; re-pricing is `set_cost(cost)`. A route is visible at once unless `MoqRouteOptions.hidden`: pass `hidden: true` and call `announce()` after filling the catalog to keep the old create-then-announce order.
-  > - `MoqRouteOptions { hidden, cost, identity, epoch }` replaces the `MoqRoute` record you announced with: the origin builds the hop chain, so `hops` and `anonymous` are gone, and `cold` is gone with no replacement.
+  > - `MoqRouteOptions { hidden, cost, identity }` replaces the `MoqRoute` record you announced with: the origin builds the hop chain, so `hops` and `anonymous` are gone, and `cold` is gone with no replacement.
   > - `MoqOriginProducer::dynamic(prefix, route)` and `MoqOriginDynamic` are `claim(prefix, MoqRouteOptions)` and `MoqClaim`. `requested_broadcast()` is `requested()`, which returns `None` once the claim is retracted or the origin closes instead of `Closed`. `update(route)` is gone; use `set_cost`, `announce`, and `withdraw`.
   > - `MoqBroadcastRequest::accept(broadcast)` is `route(options)`, which returns a `MoqRoute` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(broadcast)` to answer with a broadcast you already hold under the claim's identity.
-  > - `MoqRoute::identity()` and `MoqClaim::identity()` report the stream's `MoqIdentity`, minted at creation and kept across `withdraw` and `announce`. Name a stable one in `MoqRouteOptions.identity` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
+  > - `MoqRoute::identity()` and `MoqClaim::identity()` report the stream's `MoqIdentity`, minted at creation and kept across `withdraw` and `announce`. Pass `MoqStableIdentity { id, epoch }` in `MoqRouteOptions.identity` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
   >
   > Hold the `MoqRoute` (or `MoqClaim`) for as long as the broadcast should stay announced. Dropping or cancelling it retracts the route, while `MoqBroadcastProducer::close()` still ends both; a broadcast handle alone no longer keeps it announced.
   >
@@ -193,6 +193,10 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
 
 ### Missing notes
 
+#### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+`moq_client_defaults()` leaves `quic.idle_timeout` unset so each transport uses its own idle timeout. Display the `quic` and `qmux` fields from `moq_idle_timeout_defaults()`, Python's `idle_timeout_defaults()`, or Kotlin's `idleTimeoutDefaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets. Set the config field only for a user override, which applies to both transports.
+
 #### Groups are created from their first frame ([#9848](https://github.com/moq-dev/moq/pull/9848))
 
 0.4.28's `MoqTrackProducer::append_group()` and `create_group(sequence)` are `append_group(frame)` and `create_group(frame)`, taking the group's first `MoqFrame`: no group exists without one. A group is keyed by its first frame's timestamp, which `MoqGroupProducer::start()` and `MoqGroupConsumer::start()` return (was `sequence()`); on an untimed track write `MoqTimestamp::unscaled(key)`, choosing a key past the newest group. The same rename applies to `MoqMediaGroupConsumer::start()`, `MoqMediaGroupConfig.start`, `fetch_group(name, start)`, and `MoqTrackProducer::finish_at(final_start)`. A start at or before a group the track holds fails with `TimestampMismatch`.
@@ -316,11 +320,11 @@ Published: 0.5.2 on `origin/release` (`py/moq-rs/pyproject.toml`); HEAD says 0.6
 - "Publishing goes through one `Route` handle": names `route_prefix`, `Publication`, `OriginRequests`, `BroadcastPrepared`, `AnnounceRoute`, and `instance`, none of which 0.5.2 or HEAD has. Replace with:
   > ### Publishing goes through one `Route` handle
   >
-  > - `OriginProducer.create_broadcast(path)` and `Client.create_broadcast(path)` are `route(path, *, hidden=False, cost=0, identity=None, epoch=0)`, returning a `moq.Route`; fill its `broadcast`. `Server.create_broadcast` is gone: see "Clients and servers take config records".
+  > - `OriginProducer.create_broadcast(path)` and `Client.create_broadcast(path)` are `route(path, *, hidden=False, cost=0, identity=None)`, returning a `moq.Route`; fill its `broadcast`. `Server.create_broadcast` is gone: see "Clients and servers take config records".
   > - `BroadcastProducer.announce(route)` and `unannounce()` are `Route.announce()` and `withdraw()`; re-price with `set_cost(cost)`. A route is visible at once unless `hidden=True`: pass it and call `announce()` after filling the catalog to keep the old create-then-announce order.
-  > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, *, hidden, cost, identity, epoch)` and `moq.Claim`. `await requested_broadcast()` is `await requested()`, which returns `None` once the claim is retracted or the origin closes; `update(route)` is gone, use `set_cost`, `announce`, and `withdraw`.
+  > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, *, hidden, cost, identity)` and `moq.Claim`. `await requested_broadcast()` is `await requested()`, which returns `None` once the claim is retracted or the origin closes; `update(route)` is gone, use `set_cost`, `announce`, and `withdraw`.
   > - `BroadcastRequest.accept(broadcast)` is `route(...)`, returning a `Route` for the requested path (pass `hidden=True` to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold.
-  > - `Route.identity` and `Claim.identity` are the stream's `moq.Identity`, minted at creation and kept across `withdraw()` and `announce()`. Pass a stable `identity=` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
+  > - `Route.identity` and `Claim.identity` are the stream's `moq.Identity`, minted at creation and kept across `withdraw()` and `announce()`. Pass `identity=moq.StableIdentity(id=id, epoch=epoch)` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
   >
   > Hold the `Route` (or `Claim`) while the broadcast should stay announced: dropping or cancelling it retracts it, while `broadcast.close()` still ends both.
   >
@@ -520,7 +524,7 @@ Published: 0.5.3 on `origin/release` (`kt/gradle.properties` `moq.version`) and 
   > - `BroadcastProducer.announce(route)` and `unannounce()` are `Route.announce()` and `withdraw()`; re-price with `setCost(cost)`. A route is visible at once unless `RouteOptions(hidden = true)`: set it and call `announce()` after filling the catalog to keep the old create-then-announce order.
   > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, RouteOptions())` and `Claim`. `requestedBroadcast()` is `requested()`, returning null once the claim is retracted or the origin closes, and the `requestedBroadcasts()` flow is an extension on `Claim`; cancelling it while it waits retracts the claim. `update(route)` is gone: use `setCost`, `announce`, and `withdraw`.
   > - `BroadcastRequest.accept(broadcast)` is `route(options)`, returning a `Route` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold.
-  > - `RouteOptions(hidden, cost, identity, epoch)` replaces the `Route` record you announced with: `hops` and `anonymous` are gone, and so is `cold`. `Route.identity()` and `Claim.identity()` report the stream's `Identity`, minted at creation and kept across `withdraw` and `announce`.
+  > - `RouteOptions(hidden, cost, identity)` replaces the `Route` record you announced with: `hops` and `anonymous` are gone, and so is `cold`. `Route.identity()` and `Claim.identity()` report the stream's `Identity`, minted at creation and kept across `withdraw` and `announce`.
   >
   > Hold the `Route` (or `Claim`) for as long as the broadcast should stay announced: closing or cancelling it retracts it, while `BroadcastProducer.end()` still ends both. A `BroadcastProducer` alone no longer keeps it announced.
   >

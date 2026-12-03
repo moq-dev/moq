@@ -3634,6 +3634,25 @@ test("largest ends at the declared end while the producer stays open", async () 
 	producer.close();
 });
 
+test("skipping the largest settles the reader at the declared end", async () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const subscriber = producer.subscribe();
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	producer.finishAt({ group: 1n, frame: 0 });
+	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
+	const ended = subscriber.largest();
+	expect(await isPending(ended)).toBe(true);
+
+	try {
+		group.skip();
+		expect(await isPending(ended)).toBe(false);
+		expect(await ended).toBeUndefined();
+	} finally {
+		producer.close();
+	}
+});
+
 // Every sequence below a reached end already raised the largest, so a late group below it
 // changes nothing, and the ended stream stays ended.
 test("a late group below the largest changes nothing", async () => {
@@ -6626,8 +6645,9 @@ test("track: readers with the same lag and end share one pending join", () => {
 	}
 });
 
-// Readers waiting on the same join share its answer within the max it was asked under, since the
-// publisher starts a join past the groups its max expired: a wider reader asks again. The copy asks
+// Readers waiting on the same join share its answer within the max it was asked under, since a
+// relay starts a join no lower than the groups its own copy's max age bound expired: a wider reader
+// asks again. The copy asks
 // it upstream once, under the widest. Mirrors the Rust `a_received_copy_shares_a_join_answer_within_its_budget`.
 test("track: a received copy shares a join answer within its budget", () => {
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
@@ -7038,9 +7058,9 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 			} else if (op >= 6) {
 				pick.subscriber.close();
 				held.splice(held.indexOf(pick), 1);
+				// The close signal removes this subscriber from both aggregates.
+				await pick.subscriber.closed;
 			}
-			// A close leaves the aggregates once its signal fires.
-			await yieldNow();
 			for (const { subscriber, keys } of held)
 				expect(subscriber.subscription.peek()?.ranges).toEqual([...keys.values()]);
 			const all = held.map(({ subscriber }) => subscriber.subscription.peek());

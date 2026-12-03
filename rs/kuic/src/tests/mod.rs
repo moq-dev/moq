@@ -31,8 +31,8 @@ use crate::{
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
-	frame::FrameStruct,
-	packet::{Header, InitialHeader, PacketNumber},
+	frame::{Datagram, FrameStruct, FrameType},
+	packet::{Header, InitialHeader, PacketNumber, SpaceId},
 	range_set::ArrayRangeSet,
 	transport_parameters::TransportParameters,
 };
@@ -1107,7 +1107,7 @@ fn full_initial_window() {
 	// Keep `current_mtu` pinned to `INITIAL_MTU`, which Cubic's initial window of 12000 bytes
 	// is an exact multiple of, so that the window can be filled precisely.
 	let mut transport = cubic_transport();
-	transport.mtu = None;
+	transport.mtu_discovery = false;
 	let mut config = client_config();
 	config.transport = transport.clone();
 	// A BBR3 server paces its handshake, so the client measures a nonzero RTT that its pacer
@@ -3286,7 +3286,7 @@ fn tail_loss_probe_keeps_ping_when_datagram_does_not_fit() {
 	let client_config = {
 		let mut config = client_config();
 		config.transport.initial_mtu = PATH_MTU;
-		config.transport.mtu = None;
+		config.transport.mtu_discovery = false;
 		config
 	};
 
@@ -3335,7 +3335,7 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 	let client_config = {
 		let mut config = client_config();
 		config.transport.initial_mtu = PATH_MTU;
-		config.transport.mtu = None;
+		config.transport.mtu_discovery = false;
 		config
 	};
 
@@ -3758,7 +3758,7 @@ fn datagram_max_size_fills_peer_frame_limit() {
 	};
 	let transport = transport::Config {
 		initial_mtu: 1452,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let mut client = client_config();
@@ -5307,7 +5307,7 @@ fn long_header_packets_fit_a_large_mtu() {
 	for client_min_mtu in [INITIAL_MTU, MTU] {
 		let transport = transport::Config {
 			initial_mtu: MTU,
-			mtu: None,
+			mtu_discovery: false,
 			..transport::Config::default()
 		};
 		let mut server = server_config_with_cert(cert.clone(), key.clone_key());
@@ -5338,7 +5338,7 @@ fn migrate_without_mtud_respects_peer_max_udp_payload_size() {
 	const PEER_MAX: u16 = 1200;
 	let transport = || transport::Config {
 		initial_mtu: INITIAL_MTU,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let endpoint = endpoint::Config {
@@ -5838,7 +5838,7 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
 		..transport::ack_frequency::Config::default()
 	};
 	client_config.transport.ack_frequency = Some(ack_freq_config);
-	client_config.transport.mtu = None; // To keep traffic cleaner
+	client_config.transport.mtu_discovery = false; // To keep traffic cleaner
 	client_config.transport.initial_rtt = Duration::from_millis(10); // To avoid delays from pacing
 
 	let mut pair = Pair::default_with_deterministic_pns();
@@ -6357,7 +6357,7 @@ fn pad_initial_to_min_mtu() {
 		let transport = transport::Config {
 			initial_mtu: 1452,
 			min_mtu,
-			mtu: None,
+			mtu_discovery: false,
 			..transport::Config::default()
 		};
 		let mut config = client_config();
@@ -6392,7 +6392,7 @@ fn min_mtu_does_not_pad_application_data() {
 	const MTU: u16 = 1333;
 	let transport = transport::Config {
 		min_mtu: MTU,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let mut config = client_config();
@@ -6420,7 +6420,7 @@ fn min_mtu_limits_application_loss_probes() {
 	let transport = transport::Config {
 		initial_mtu: MTU,
 		min_mtu: MIN_MTU,
-		mtu: None,
+		mtu_discovery: false,
 		pad_to_mtu: true,
 		..transport::Config::default()
 	};
@@ -6456,7 +6456,7 @@ fn pad_server_initial_to_min_mtu() {
 	let transport = transport::Config {
 		initial_mtu: 1452,
 		min_mtu: MIN_MTU,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let mut config = server_config();
@@ -6480,7 +6480,7 @@ fn min_mtu_respects_peer_max_udp_payload_size() {
 	const PEER_MAX: u16 = 1280;
 	let transport = transport::Config {
 		min_mtu: 1452,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let mut config = server_config();
@@ -6519,7 +6519,7 @@ fn handshake_with_initial_mtu_above_initial_window() {
 	const MTU: u16 = 16000;
 	let transport = || transport::Config {
 		initial_mtu: MTU,
-		mtu: None,
+		mtu_discovery: false,
 		..transport::Config::default()
 	};
 	let endpoint = endpoint::Config {
@@ -6607,7 +6607,7 @@ fn peer_max_udp_payload_size_reaches_controller() {
 	let mut config = server_config();
 	config.transport = transport::Config {
 		min_mtu: INITIAL_MTU,
-		mtu: None,
+		mtu_discovery: false,
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};
@@ -6645,7 +6645,7 @@ fn pad_to_mtu() {
 		let mut c_config = client_config();
 		let t_config = transport::Config {
 			initial_mtu: MTU,
-			mtu: None,
+			mtu_discovery: false,
 			pad_to_mtu: true,
 			..transport::Config::default()
 		};
@@ -7408,7 +7408,7 @@ fn gso_train_fits_one_udp_send() {
 	let mut client_cfg = client_config();
 	client_cfg.transport = transport::Config {
 		initial_mtu: MTU,
-		mtu: None,
+		mtu_discovery: false,
 		// Neither window, pacer, nor send quantum bounds the train, so only the byte cap bounds it.
 		congestion: Arc::new(FixedQuantumController { send_quantum: u64::MAX }),
 		..transport::Config::default()

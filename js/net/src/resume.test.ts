@@ -4395,6 +4395,69 @@ test("a parked front keeps its readers on the copy they have", async () => {
 	b.close();
 });
 
+test("a routed fetch returns a fill handler's refusal while the route stays live", async () => {
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const { producer } = copy(source);
+	const requests = producer.requests();
+	front.serve(source.consume());
+	try {
+		const fetching = front.consumer.track("seq").fetchGroup(5n);
+		void fetching.catch(() => {});
+		const fill = defined(await requests.requestedFill());
+		const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
+		fill.refuseGroups(5n, 6n, refusal);
+		fill.close();
+		expect(await isPending(fetching)).toBe(false);
+		await expect(fetching).rejects.toBe(refusal);
+	} finally {
+		requests.close();
+		front.consumer.close();
+		source.close();
+	}
+});
+
+test("a routed fetch waits for the next route after an upstream fill fails", async () => {
+	class Remote extends BroadcastConsumer {
+		// biome-ignore lint/complexity/noUselessConstructor: construct a wire-backed broadcast
+		constructor() {
+			super();
+		}
+	}
+
+	const front = new Front();
+	const remote = new Remote();
+	const replacement = new BroadcastProducer();
+	copy(replacement).write(5n);
+	front.serve(remote);
+	try {
+		const fetching = front.consumer.track("seq").fetchGroup(5n);
+		void fetching.catch(() => {});
+		const request = defined(await wireOf(remote).requested());
+		const track = request.accept(INFO);
+		hooks.receiveTrack(track);
+		const requests = track.requests();
+		try {
+			// A fetch sharing a lite-07 subscription asks that copy's fill handler.
+			const fill = defined(await requests.requestedFill());
+			fill.refuseGroups(5n, 6n, new StreamError(StreamCode.Cancel));
+			fill.close();
+			expect(await isPending(fetching)).toBe(true);
+
+			front.serve(replacement.consume());
+			const group = await fetching;
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
+			group.close();
+		} finally {
+			requests.close();
+		}
+	} finally {
+		front.consumer.close();
+		remote.close();
+		replacement.close();
+	}
+});
+
 test("a fetched group continues from the next route once its own fails", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();

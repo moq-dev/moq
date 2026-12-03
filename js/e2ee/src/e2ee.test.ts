@@ -42,8 +42,7 @@ function credential(): Credential {
 	return new Credential({
 		profile: "moq-e2ee-01",
 		context: encoder.encode("example.com/meeting-123"),
-		kid: 7,
-		secret: SECRET,
+		key: { kid: 7, secret: SECRET },
 	});
 }
 
@@ -1081,10 +1080,13 @@ test("the package surface builds generations only through a credential", () => {
 });
 
 test("credential bounds", async () => {
-	const config = { profile: "moq-e2ee-01" as const, context: new Uint8Array(), kid: 0, secret: SECRET };
-	expect(thrown(() => new Credential({ ...config, secret: new Uint8Array(31) }))).toBe("invalid_secret");
-	expect(thrown(() => new Credential({ ...config, kid: -1 }))).toBe("identity");
-	expect(thrown(() => new Credential({ ...config, kid: 0.5 }))).toBe("identity");
+	const key = { kid: 0, secret: SECRET };
+	const config: Credential.Config = { profile: "moq-e2ee-01", context: new Uint8Array(), key };
+	expect(thrown(() => new Credential({ ...config, key: { ...key, secret: new Uint8Array(31) } }))).toBe(
+		"invalid_secret",
+	);
+	expect(thrown(() => new Credential({ ...config, key: { ...key, kid: -1 } }))).toBe("identity");
+	expect(thrown(() => new Credential({ ...config, key: { ...key, kid: 0.5 } }))).toBe("identity");
 	expect(thrown(() => new Credential({ ...config, context: new Uint8Array(65536) }))).toBe("identity");
 	// A credential names the profile it follows; another is another format.
 	expect(new Credential(config).profile).toBe("moq-e2ee-01");
@@ -1093,16 +1095,15 @@ test("credential bounds", async () => {
 	}
 
 	const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]);
-	expect(thrown(() => new Credential({ ...config, secret: aes }))).toBe("invalid_secret");
+	expect(thrown(() => new Credential({ ...config, key: { ...key, secret: aes } }))).toBe("invalid_secret");
 });
 
 test("a nonextractable HKDF key derives the same names as its bytes", async () => {
-	const key = await crypto.subtle.importKey("raw", SECRET, "HKDF", false, ["deriveBits"]);
+	const secret = await crypto.subtle.importKey("raw", SECRET, "HKDF", false, ["deriveBits"]);
 	const fromKey = new Credential({
 		profile: "moq-e2ee-01",
 		context: encoder.encode("example.com/meeting-123"),
-		kid: 7,
-		secret: key,
+		key: { kid: 7, secret },
 	});
 	expect(await fromKey.path("meeting.hang")).toBe(await credential().path("meeting.hang"));
 	const generation = fromKey.produce("meeting.hang");
@@ -1116,8 +1117,7 @@ test("secrets stay out of serialization", async () => {
 	const cred = new Credential({
 		profile: "moq-e2ee-01",
 		context: encoder.encode("example.com/meeting-123"),
-		kid: 7,
-		secret,
+		key: { kid: 7, secret },
 	});
 	const generation = cred.produce("meeting.hang");
 	const net = netTrack(await generation.name("video"));

@@ -20587,7 +20587,7 @@ rec {
             packageId = "moq-net";
             usesDefaultFeatures = false;
             features = [
-              "relay"
+              "_relay"
               "test-support"
             ];
           }
@@ -20628,10 +20628,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "async"
           "default"
           "fuzz"
-          "relay"
           "test-support"
         ];
       };
@@ -20734,8 +20734,8 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [
+              "_relay"
               "fuzz"
-              "relay"
               "test-support"
             ];
           }
@@ -20887,8 +20887,8 @@ rec {
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
             features = [
+              "_relay"
               "env-filter"
-              "relay"
               "toml"
               "watch"
             ];
@@ -21021,22 +21021,6 @@ rec {
               "config"
             ];
           }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
-            target =
-              { target, features }:
-              (
-                ("linux" == target."os" or null)
-                && (
-                  ("x86_64" == target."arch" or null)
-                  || ("aarch64" == target."arch" or null)
-                  || ("riscv64" == target."arch" or null)
-                  || ("loongarch64" == target."arch" or null)
-                  || ("powerpc64" == target."arch" or null)
-                )
-              );
-          }
         ];
         devDependencies = [
           {
@@ -21077,8 +21061,8 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [
+              "_relay"
               "fuzz"
-              "relay"
               "test-support"
             ];
           }
@@ -21150,10 +21134,6 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
-          }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
           }
           {
             name = "workspace-hack";
@@ -22037,6 +22017,7 @@ rec {
           }
         ];
         features = {
+          "_relay" = [ "moq-net/_relay" ];
           "default" = [
             "env-filter"
             "toml"
@@ -22047,7 +22028,6 @@ rec {
             "dep:tikv-jemallocator"
             "dep:tikv-jemalloc-ctl"
           ];
-          "relay" = [ "moq-net/relay" ];
           "test-support" = [
             "kio/sim"
             "kuic/sim"
@@ -22057,10 +22037,10 @@ rec {
           "watch" = [ "dep:notify" ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "default"
           "env-filter"
           "jemalloc"
-          "relay"
           "test-support"
           "toml"
           "watch"

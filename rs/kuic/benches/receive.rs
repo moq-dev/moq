@@ -219,7 +219,7 @@ fn bench_evict(c: &mut Criterion<ThreadCpu>) {
 					for id in ids {
 						let _ = conn.send_stream(id).reset(VarInt::from_u32(0));
 					}
-					pair.drive_until(|pair| pair.client().streams().send_streams() == 0);
+					pair.drive_until(|pair| kuic::fuzz::send_streams(pair.client()) == 0);
 					pair.settle();
 				}
 				busy
@@ -330,7 +330,7 @@ fn bench_reset_debt(c: &mut Criterion<ThreadCpu>) {
 							for id in ids {
 								conn.send_stream(id).reset(VarInt::from_u32(0)).unwrap();
 							}
-							pair.drive_until(|pair| pair.client().streams().send_streams() == holders);
+							pair.drive_until(|pair| kuic::fuzz::send_streams(pair.client()) == holders);
 							busy += pair.server.busy;
 
 							// Read the resets, freeing the streams, and restore the window.
@@ -380,7 +380,7 @@ fn bench_stop(c: &mut Criterion<ThreadCpu>) {
 							pair.open_uni(&data);
 						}
 						pair.drive_until(|pair| {
-							pair.server.received.stopped >= target && pair.client().streams().send_streams() == 0
+							pair.server.received.stopped >= target && kuic::fuzz::send_streams(pair.client()) == 0
 						});
 						pair.settle();
 					});
