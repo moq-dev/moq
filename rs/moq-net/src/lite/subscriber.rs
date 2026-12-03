@@ -16215,9 +16215,7 @@ impl ServeLoop {
 			serving.answers_joins();
 		} else {
 			serving.edge_from_groups();
-			// The wire's publisher starts a time at the first group at or after it, so its
-			// readers do too, rather than at an earlier group the copy happens to hold.
-			serving.starts_at_keys();
+			serving.keyed();
 		}
 		if serve.subscriber.version.fills_from_start() {
 			serving.fills_from_start();
