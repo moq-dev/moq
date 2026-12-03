@@ -469,28 +469,13 @@ impl<E: catalog::Catalog> Import<E> {
 					.and_then(|pid| streams.get(&pid))
 					.is_some_and(Stream::cadenced)
 			};
-			let (program, identity) = (self.program, self.identity);
-			// A PAT whose selection fails switches nothing; routing it reports the failure.
-			let association = |pat: &psi::Pat| {
-				let Some((entry, _)) = select(program, pat).ok().flatten() else {
-					return Ok(None);
-				};
-				let (transport_stream_id, program_number) = (pat.transport_stream_id, entry.program_number);
-				if identity.is_some_and(|id| id != (transport_stream_id, program_number)) {
-					return Err(super::Step::Identity {
-						transport_stream_id,
-						program_number,
-					});
-				}
-				Ok(Some(entry.pmt_pid))
-			};
 			let routes = super::step::Routes {
 				pcr_pid: self.pcr_pid.map(|pid| pid.as_u16()),
 				timed: &timed,
 				now: self.liveness.now(),
-				association: &association,
+				identity: self.identity,
 				pmt: self.pmt.as_ref(),
-				program,
+				program: self.program,
 				listed: &self.listed,
 			};
 			match self.steps.judge(demux, &routes) {
@@ -2019,7 +2004,7 @@ impl<E: catalog::Catalog> Drop for Import<E> {
 
 /// The entry `pat` lists for `program`, or for its only program when none is selected, and
 /// whether it is the only one. `None` while an unselected PAT lists no program.
-fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
+pub(super) fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
 	// program_number 0 is the network PID association, not a program.
 	let programs: Vec<_> = pat.programs.iter().filter(|entry| entry.program_number != 0).collect();
 	let numbers = || programs.iter().map(|entry| entry.program_number).collect::<Vec<_>>();
@@ -11747,6 +11732,23 @@ pub(super) mod test {
 				assert_eq!(import.demux.held(), 0);
 			}
 		}
+	}
+
+	#[test]
+	fn a_network_only_pat_keeps_the_pending_program_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x61, 1, 45_000, [0xcc, 0xdd]));
+		mux.pat(&[(0, 0x10)]).packet(PCR_PID, Flags::pcr(0));
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
 	}
 
 	#[test]

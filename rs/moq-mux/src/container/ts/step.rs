@@ -105,11 +105,42 @@ pub(super) struct Routes<'a> {
 	pub timed: &'a dyn Fn(u16) -> bool,
 	/// The program clock: PCR ticks summed since the first, as [`Import::now`](super::Import::now).
 	pub now: Option<u64>,
-	/// The PMT PID selected by a PAT, or the identity change it establishes.
-	pub association: &'a dyn Fn(&Pat) -> Result<Option<Pid>, Step>,
+	/// The transport stream and program being read.
+	pub identity: Option<(u16, u16)>,
 	pub pmt: Option<&'a (Pid, SectionReassembler)>,
 	pub program: Option<u16>,
 	pub listed: &'a HashMap<Pid, Listing>,
+}
+
+/// How a complete PAT affects the program being scanned.
+enum Association {
+	Unchanged,
+	Follow(Pid),
+	Restart(Step),
+	Invalid,
+}
+
+impl Routes<'_> {
+	fn association(&self, pat: &Pat) -> Association {
+		match super::import::select(self.program, pat) {
+			Ok(Some((entry, _))) => {
+				let (transport_stream_id, program_number) = (pat.transport_stream_id, entry.program_number);
+				if self
+					.identity
+					.is_some_and(|id| id != (transport_stream_id, program_number))
+				{
+					Association::Restart(Step::Identity {
+						transport_stream_id,
+						program_number,
+					})
+				} else {
+					Association::Follow(entry.pmt_pid)
+				}
+			}
+			Ok(None) => Association::Unchanged,
+			Err(_) => Association::Invalid,
+		}
+	}
 }
 
 /// What to do with the next packet.
@@ -360,7 +391,7 @@ impl Steps {
 		// The PAT never routes, so every later call peeks it again and repeats the restart.
 		if pid == Pid::PAT
 			&& let Some(pat) = demux.pat_reader().push(pkt, &mut 0)
-			&& let Err(step) = (routes.association)(&pat)
+			&& let Association::Restart(step) = routes.association(&pat)
 		{
 			return Verdict::Restart(step);
 		}
@@ -512,12 +543,15 @@ impl Ahead {
 			if pid == Pid::PAT
 				&& let Some(pat) = self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
 			{
-				let Ok(Some(pmt_pid)) = (routes.association)(&pat) else {
-					// Route the prefix and judge this PAT on the actual import.
-					return Some(Err(at));
-				};
-				if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) {
-					self.pmt = Some((pmt_pid, SectionReassembler::default()));
+				match routes.association(&pat) {
+					Association::Restart(_) | Association::Invalid => {
+						// Route the prefix before the actual import processes this PAT.
+						return Some(Err(at));
+					}
+					Association::Follow(pmt_pid) if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) => {
+						self.pmt = Some((pmt_pid, SectionReassembler::default()));
+					}
+					Association::Unchanged | Association::Follow(_) => {}
 				}
 			}
 			let source = match &self.remap {
@@ -671,7 +705,7 @@ mod tests {
 			pcr_pid: Some(CLOCK),
 			timed: &timed,
 			now: None,
-			association: &|_| Ok(None),
+			identity: None,
 			pmt: None,
 			program: None,
 			listed: &HashMap::new(),
