@@ -9879,6 +9879,7 @@ impl Subscribing {
 					state: self.state.clone(),
 					record: Record::default(),
 					dropping: false,
+					key_order: false,
 				},
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
@@ -10321,6 +10322,8 @@ struct Logical {
 	/// Whether a publisher polled this reader's drops: only then does its record report what
 	/// it hands out. A debt fold raising the floor is no sign of it.
 	dropping: bool,
+	/// Whether an [`Ordered`] reads it, which passes every key below the group it hands out.
+	key_order: bool,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -15273,10 +15276,13 @@ impl Subscriber {
 	/// The two advance independently, and interleaving them produces a group stream that
 	/// is neither, which is why the choice is a handle rather than a method.
 	pub fn ordered(mut self) -> Ordered {
-		if let Inner::Plain(cursor) = &mut self.inner {
-			cursor.withdrawn = Some(RangeSet::new());
-			cursor.key_order = true;
-			cursor.count_admitted();
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.withdrawn = Some(RangeSet::new());
+				cursor.key_order = true;
+				cursor.count_admitted();
+			}
+			Inner::Resume(_, logical) => logical.key_order = true,
 		}
 		Ordered {
 			inner: self,
@@ -15922,7 +15928,8 @@ impl Subscriber {
 					return Poll::Ready(next);
 				}
 				// Letting a copy go may keep its skips, which the next turn reports.
-				let (range, hole) = std::task::ready!(resume.poll_drop(&logical.record.delivered, probe, waiter));
+				let (range, hole) =
+					std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
 				logical.record.pending.insert(range, Pending::own(hole));
 			},
 		}
