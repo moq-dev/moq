@@ -152,7 +152,7 @@ Critical fixes continue to reach the existing release through backports.
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m0/release-checks.md) lists) is filed
+another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
 in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
