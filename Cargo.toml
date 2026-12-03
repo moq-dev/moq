@@ -95,7 +95,6 @@ axum = { version = "0.8", default-features = false, features = [
 # Features off so each consumer picks its rustls provider.
 axum-server = "0.9"
 base64 = "0.23"
-bitflags = "2"
 # MSB-first bit reading for codec configs.
 bitstream-io = "4.10"
 block2 = "0.6.2"

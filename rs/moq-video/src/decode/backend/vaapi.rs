@@ -58,9 +58,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use moq_net::Timestamp;
 use kodecs_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
 use kodecs_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
+use moq_net::Timestamp;
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};

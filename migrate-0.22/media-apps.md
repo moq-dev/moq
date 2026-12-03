@@ -378,9 +378,9 @@ None.
 `rs/moq-vaapi` moved to moq-dev/kodecs as `kodecs-vaapi`
 ([#10406](https://github.com/moq-dev/moq/pull/10406)), so this crate gets no
 0.22 release; its final patch only points at `kodecs-vaapi`. `kodecs-vaapi`'s
-`MIGRATE.md` covers only the rename and the encoder `Config` literal, not
-#8235, #8921, or #9367. The note below has no guide in this repository to live
-in: put it in the cut's top-level release notes, where `doc/setup/upgrade.md`
+`MIGRATE.md` covers only the rename and the encoder `Config` literal, not the
+breaks from #8235, #8921, or #9367. The note below has no guide in this
+repository to live in: put it in the cut's top-level release notes, where `doc/setup/upgrade.md`
 links `kodecs-vaapi`'s guide.
 
 ### Missing notes
