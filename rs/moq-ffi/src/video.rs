@@ -961,7 +961,7 @@ pub struct MoqVideoDecoderBackend(moq_video::decode::Backend);
 impl MoqVideoDecoderBackend {
 	/// Prefer a platform hardware decoder, falling back to software.
 	#[uniffi::constructor]
-	pub fn auto() -> Arc<Self> {
+	pub fn automatic() -> Arc<Self> {
 		Arc::new(Self(moq_video::decode::Backend::Auto))
 	}
 

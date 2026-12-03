@@ -75,7 +75,7 @@ type Packet = ffi.MoqVideoPacket
 type DecoderBackend = *ffi.MoqVideoDecoderBackend
 
 // AutoDecoder prefers a platform hardware decoder, falling back to software.
-func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAuto() }
+func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAutomatic() }
 
 // HardwareDecoder requires a hardware decoder.
 func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware() }
