@@ -271,6 +271,7 @@ test("stream codes match the draft's Stream Error Codes table", () => {
 		Old: 0x34,
 		Evicted: 0x35,
 		Unroutable: 0x36,
+		WrongSize: 0x37,
 		FrameTooLarge: 0x38,
 		TimestampMismatch: 0x39,
 		Skip: 0x3a,
@@ -300,6 +301,7 @@ test("the code tables keep their registry ranges", () => {
 		StreamCode.Old,
 		StreamCode.Evicted,
 		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
 		StreamCode.TimestampMismatch,
 		StreamCode.Skip,
@@ -430,6 +432,7 @@ test("toStreamCode and fromTransport agree on what a code means", () => {
 		StreamCode.Old,
 		StreamCode.Evicted,
 		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
 		StreamCode.Unauthorized,
 		StreamCode.app(6),
@@ -464,6 +467,7 @@ test("toStreamCode: lite-only codes do not reach an IETF peer", () => {
 		StreamCode.Evicted,
 		StreamCode.GroupTooLarge,
 		StreamCode.Unroutable,
+		StreamCode.WrongSize,
 		StreamCode.FrameTooLarge,
 	]) {
 		expect(toStreamCode(new StreamError(code), { version: Version.DRAFT_22 })).toBe(StreamCode.Internal);

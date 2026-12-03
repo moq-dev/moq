@@ -38,6 +38,8 @@ const HEADROOM: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Input {
+	/// Per-rendition counters for missing playout time on this sink.
+	pub report: Option<Arc<moq_mux::report::Received>>,
 	/// How samples are packed in each buffer.
 	pub format: Format,
 	/// Samples per second per channel. Resampled to the device rate if they
@@ -64,6 +66,7 @@ pub struct Input {
 impl Default for Input {
 	fn default() -> Self {
 		Self {
+			report: None,
 			format: Format::F32,
 			sample_rate: 48_000,
 			layout: Layout::Stereo,
@@ -509,7 +512,7 @@ pub(super) fn new(
 
 	let (channel, cons) = self::channel(&input, rate, bus);
 	let channel = Arc::new(Mutex::new(channel));
-	let gain = Arc::new(Gain::new());
+	let gain = Arc::new(Gain::new(input.report.clone()));
 
 	let completion = Arc::new(Completion::new(engine.commands.clone()));
 	let (reply, drained) = tokio::sync::oneshot::channel();
@@ -641,7 +644,9 @@ mod tests {
 		let engine = Arc::new(super::super::Handle {
 			commands: super::super::driver::Commands::default(),
 		});
+		let report = Arc::new(moq_mux::report::Received::default());
 		let input = Input {
+			report: Some(report.clone()),
 			latency: Duration::from_millis(1),
 			..Default::default()
 		};
@@ -659,6 +664,7 @@ mod tests {
 		for _ in 0..4 {
 			mixer.fill(&mut out, Duration::ZERO, crate::ring::host());
 		}
+		assert_eq!(report.stats().underruns, 1);
 		// Running dry waits for a 30 ms window and the device period to resume.
 		let refill: Vec<_> = [0.25f32; 2 * (1440 + 512)]
 			.iter()
@@ -694,6 +700,7 @@ mod tests {
 		let ([gap], [stall]) = (&observation.gaps[..], &observation.stalls[..]) else {
 			panic!("one gap and one stall: {observation:?}");
 		};
+		assert_eq!(report.stats().underruns, 1);
 		let buffer = Duration::from_secs_f64(512.0 / 48_000.0);
 		assert!(stall.at >= tail, "{observation:?}");
 		assert!(gap.at <= stall.at && stall.at - gap.at < buffer, "{observation:?}");

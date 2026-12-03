@@ -619,11 +619,11 @@ export interface Holdings {
 	/**
 	 * Where a live join holding a nonzero `min` behind the live edge, ending at `end`, starts for a
 	 * range whose groups go stale past `budget` (see {@link containing}). Only an upstream's answer
-	 * recorded after tick `since`, under a budget at least as wide, counts: its publisher starts a
-	 * join past the groups its max expired, which a wider reader still wants. Undefined while it
-	 * can't tell yet: nothing held
-	 * measures the live edge, or a relay copy waits on upstream to answer for it. Absent where the
-	 * hop leaves its ranges to the copies it follows. Mirrors the Rust `Holdings::join`.
+	 * recorded after tick `since`, under a budget at least as wide, counts: a relay answering it
+	 * starts no lower than the groups its own copy's max age bound expired, which a wider reader still
+	 * wants. Undefined while it can't tell yet: nothing held measures the live edge, or a relay copy
+	 * waits on upstream to answer for it. Absent where the hop leaves its ranges to the copies it
+	 * follows. Mirrors the Rust `Holdings::join`.
 	 */
 	join?(min: Duration | null, end: bigint | undefined, budget: number, since: number): Join | undefined;
 	/**

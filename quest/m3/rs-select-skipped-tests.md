@@ -17,7 +17,7 @@ lists each culprit under `## Caused by` and adds a `select.test.py` case per bug
 - **Test-only moq-net diffs build without `async`.** Since the test phase takes
   `required-features` from tested targets only (`sh/rs/select.sh:351-353`), the benches'
   `moq-net/fuzz` (which turns on `async`) no longer reaches the test build, and moq-net's self
-  dev-dependency enables only `relay` and `test-support` (`rs/moq-net/Cargo.toml:66`). A diff
+  dev-dependency enables only `_relay` and `test-support` (`rs/moq-net/Cargo.toml:66`). A diff
   under `rs/moq-net/tests/` selects moq-net alone (`select.sh:57-59`), so about 115 test files
   that open with `#![cfg(feature = "async")]` (nearly all of `tests/integration/`, plus
   `tests/send.rs` and `tests/group_charge.rs`) compile to nothing and pass under

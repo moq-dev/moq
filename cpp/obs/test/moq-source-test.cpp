@@ -63,6 +63,7 @@ namespace {
 struct Settings {
 	std::string url;
 	std::string broadcast;
+	std::string token;
 	bool keylog = false;
 };
 
@@ -186,6 +187,8 @@ const char *obs_data_get_string(obs_data_t *data, const char *name)
 		return settings->url.c_str();
 	if (strcmp(name, "broadcast") == 0)
 		return settings->broadcast.c_str();
+	if (strcmp(name, "bearer_token") == 0)
+		return settings->token.c_str();
 	return "";
 }
 
@@ -506,6 +509,7 @@ void reset(std::string url, std::string broadcast = "obs/test")
 {
 	g_settings.url = std::move(url);
 	g_settings.broadcast = std::move(broadcast);
+	g_settings.token.clear();
 	g_settings.keylog = false;
 	g_output_frames = 0;
 	g_output_audio = 0;
@@ -772,12 +776,15 @@ int main()
 		void *source = createSource();
 		auto *ctx = static_cast<struct moq_source *>(source);
 		CHECK(!ctx->keylog);
-		CHECK(moq_source_client_config(ctx->keylog).quic.keylog != true);
+		CHECK(moq_source_client_config(*ctx).quic.keylog != true);
 
+		CHECK(moq_source_client_config(*ctx).tokens.empty());
+		g_settings.token = " source-token\n";
 		g_settings.keylog = true;
 		g_info.update(source, settingsData());
 		CHECK(ctx->keylog);
-		CHECK(moq_source_client_config(ctx->keylog).quic.keylog == true);
+		CHECK(moq_source_client_config(*ctx).tokens == std::vector<std::string>{"source-token"});
+		CHECK(moq_source_client_config(*ctx).quic.keylog == true);
 		destroySource(source);
 	}
 	report("key log is opt-in");

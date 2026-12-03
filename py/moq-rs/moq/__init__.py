@@ -10,7 +10,7 @@ from . import audio as audio
 # Layer namespaces stay out of __all__; json would shadow the stdlib module.
 from . import json as json
 from . import video as video
-from .client import Client, CongestionControl, connect, versions
+from .client import Client, CongestionControl, IdleTimeouts, connect, idle_timeout_defaults, versions
 from .datagram import DatagramConsumer, DatagramProducer, DatagramRequest, DatagramRequests
 from .errors import is_auth, is_shutdown, protocol_error, retry
 from .log import log_level
@@ -82,6 +82,7 @@ from .types import (
     RateTarget,
     Retry,
     RouteInfo,
+    StableIdentity,
     Subscription,
     Timestamp,
     TrackInfo,
@@ -130,6 +131,7 @@ __all__ = [
     "Following",
     "Grant",
     "Identity",
+    "IdleTimeouts",
     "GrantConsumer",
     "GroupConsumer",
     "GroupProducer",
@@ -147,6 +149,7 @@ __all__ = [
     "Reservation",
     "Route",
     "RouteInfo",
+    "StableIdentity",
     "Server",
     "Session",
     "Subscription",
@@ -164,6 +167,7 @@ __all__ = [
     "Viewers",
     "WebSocketConfig",
     "connect",
+    "idle_timeout_defaults",
     "is_auth",
     "is_shutdown",
     "log_level",

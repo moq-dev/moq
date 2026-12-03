@@ -110,7 +110,7 @@ impl ConnectionId {
 	/// Constructs cid by reading `len` bytes from a `Buf`
 	///
 	/// Callers need to assure that `buf.remaining() >= len`
-	pub fn from_buf(buf: &mut (impl Buf + ?Sized), len: usize) -> Self {
+	pub(crate) fn from_buf(buf: &mut (impl Buf + ?Sized), len: usize) -> Self {
 		debug_assert!(len <= MAX_CID_SIZE);
 		let mut res = Self {
 			len: len as u8,
@@ -177,8 +177,9 @@ pub enum EcnCodepoint {
 }
 
 impl EcnCodepoint {
-	/// Create new object from the given bits
-	pub fn from_bits(x: u8) -> Option<Self> {
+	/// Read the ECN codepoint from the low two bits.
+	#[expect(dead_code, reason = "drivers convert their socket's ECN enum directly")]
+	pub(crate) fn from_bits(x: u8) -> Option<Self> {
 		use EcnCodepoint::*;
 		Some(match x & 0b11 {
 			0b10 => Ect0,
@@ -191,7 +192,7 @@ impl EcnCodepoint {
 	}
 
 	/// Returns whether the codepoint is a CE, signalling that congestion was experienced
-	pub fn is_ce(self) -> bool {
+	pub(crate) fn is_ce(self) -> bool {
 		matches!(self, Self::Ce)
 	}
 }

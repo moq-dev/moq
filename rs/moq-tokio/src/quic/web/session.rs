@@ -12,12 +12,13 @@ use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
+use web_transport_proto::{Frame, StreamUni, VarInt};
 
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, Connected, Error, Settings, recv::Stream as RecvStream, send::Stream as SendStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	send::Stream as SendStream,
 };
 
 /// An established WebTransport session, acting like a full QUIC connection. See
@@ -340,15 +341,6 @@ impl Session {
 		self.conn
 			.max_datagram_size()
 			.unwrap_or(0)
-			.saturating_sub(self.datagram_header_len())
-	}
-
-	/// Returns the available buffer space for sending datagrams.
-	///
-	/// This value is adjusted to account for the WebTransport session header.
-	pub fn datagram_send_buffer_space(&self) -> usize {
-		self.conn
-			.datagram_send_buffer_space()
 			.saturating_sub(self.datagram_header_len())
 	}
 

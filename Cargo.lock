@@ -2939,9 +2939,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -3711,6 +3711,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h265"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c2a8e545899bd7204ed9ec56ea8170a156446a89e2af7dac00f098d1644ba5"
+dependencies = [
+ "kodecs-h264",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-nvenc"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3755,6 +3765,21 @@ checksum = "0b7b830dfe97beea2607af95e0e8d7cc109d5046d58067aa35797e1f22c6a353"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "kodecs-vaapi"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc073cfc6f6955e88a3e44699aa920deaddc563b1d417c07ca9c99e9182c0655"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "kodecs-h264",
+ "kodecs-h265",
+ "libloading 0.9.1",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -4455,7 +4480,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "uuid",
  "workspace-hack",
  "zeroize",
 ]
@@ -4629,6 +4653,7 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-h265",
  "libc",
  "memchr",
  "moq-json",
@@ -4772,7 +4797,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.0",
  "workspace-hack",
 ]
 
@@ -5017,19 +5041,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-vaapi"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "kodecs-h264",
- "libloading 0.9.1",
- "thiserror 2.0.21",
- "tracing",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-video"
 version = "0.1.10"
 dependencies = [
@@ -5048,15 +5059,16 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-h265",
  "kodecs-nvenc",
  "kodecs-v4l",
+ "kodecs-vaapi",
  "libc",
  "libloading 0.9.1",
  "libvpx-native-sys",
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
- "moq-vaapi",
  "ndk",
  "objc2 0.6.5",
  "objc2-av-foundation",
@@ -6306,9 +6318,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"

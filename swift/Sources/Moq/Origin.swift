@@ -29,12 +29,12 @@ public final class OriginProducer: Sendable {
     /// it, lower wins. Hold the route: releasing or cancelling it retracts it, and
     /// `BroadcastProducer.close()` ends both.
     public func route(
-        path: String, hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        path: String, hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
         Route(
             try ffi.route(
                 path: path,
-                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 
     /// Claim `prefix` and serve the requests beneath it.
@@ -44,12 +44,12 @@ public final class OriginProducer: Sendable {
     /// requested. Iterate the claim, or call `requested()`, to answer each request; hold
     /// it while it should stay advertised.
     public func claim(
-        prefix: String, hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        prefix: String, hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Claim {
         Claim(
             try ffi.claim(
                 prefix: prefix,
-                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+                options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 }
 
@@ -76,10 +76,10 @@ public final class BroadcastRequest: Sendable {
     /// Created visible, it announces now and answers the waiting requesters; created `hidden`, they wait until
     /// `Route.announce()`, so the job can fill its catalog first.
     public func route(
-        hidden: Bool = false, cost: UInt64 = 0, identity: Identity? = nil, epoch: UInt64 = 0
+        hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
         Route(
-            try ffi.route(options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity, epoch: epoch)))
+            try ffi.route(options: MoqRouteOptions(hidden: hidden, cost: cost, identity: identity)))
     }
 
     /// Serve held content under the claim's continuous group starts, without an exact route.

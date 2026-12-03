@@ -596,7 +596,7 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 
 #### `Packaging` gains `Raw` and `Cts` ([#9553](https://github.com/moq-dev/moq/pull/9553))
 
-`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so an exhaustive `match` needs arms for them.
+`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so match them where you matched `Unknown`. `Packaging`, `Role`, and `hang::catalog::Container` are `#[non_exhaustive]`: add a wildcard arm (`_ =>`) to each exhaustive `match`.
 Those strings used to parse as `Packaging::Unknown("raw")` and `Unknown("cts")`: match the new variants where you matched those.
 
 ### Disposition
@@ -638,7 +638,8 @@ The exported schemas are built from `zod/mini` instead of `@zod/mini`, and the `
 - "Recording format version 3 replaces version 1": wrong version and stale types since [#8932](https://github.com/moq-dev/moq/pull/8932) and [#9924](https://github.com/moq-dev/moq/pull/9924). Replace heading and body with:
   > ### Recording format version 2 replaces version 1 ([#8932](https://github.com/moq-dev/moq/pull/8932))
   >
-  > Release wrote version 1. `VERSION` is `2`, the only version written or read, and a reader refuses any other with `Error::Version`, naming the supported version. Start a new recording prefix, and keep a release build's reader to serve a retained version 1 archive. Archives written by main builds before this release (versions 2 to 4) are unsupported: discard or re-record them.
+  > Release wrote version 1. Start a new recording prefix and keep a version 1 reader to serve retained version 1 archives. Archives written by development builds of the earlier experimental layouts (versions 2 to 4) also need a fresh prefix.
+  > Version 2 objects preserve declared group ends. Track `.info` remains at version 2 as binary objects evolve. Binary readers accept versions `2..=VERSION`, and `Error::Version` reports the rejected version.
   > `Info::version` is removed, and `Info` no longer implements `Serialize`/`Deserialize`: use `Info::encode`/`Info::decode`. `Info` is `#[non_exhaustive]`, so build it with `Info::new`.
   > `Info::priority` and `Info::new` take a signed `i8` priority, higher first, with 0 unset, rather than the moq-lite byte. Subtract 128 from an old byte to keep its wire priority.
   > `Info::timescale` is `Option<moq_net::Timescale>` instead of `u64`, and `Info::new(priority, timescale)` takes one: `Some(moq_net::Timescale::new(scale)?)` for a timed track, or `None` for an untimed one, whose frames store no timestamps.
