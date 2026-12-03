@@ -720,7 +720,8 @@ impl StreamsState {
 	}
 
 	// Apart from the check above, which every drive of the connection runs (counted: as one
-	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions)
+	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions;
+	// `#[inline(never)]` here saved under 0.1%, so the compiler keeps the choice)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
 		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
 		let stalls = &mut self.send_stalls;
@@ -790,8 +791,8 @@ impl StreamsState {
 		stats: &mut FrameStats,
 		max_size: usize,
 	) {
-		// Most packets carry none, so this is all they pay. A queue left drained here keeps its
-		// capacity until `PacketSpace::can_send` finds nothing to send.
+		// Most packets carry none, so this is all they pay. Only the body drains these queues, and
+		// it resets `pending` once it is empty; QUIC's other frames can defer that to `can_send`.
 		if pending.reset_stream.is_empty()
 			&& pending.stop_sending.is_empty()
 			&& !pending.max_data

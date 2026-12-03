@@ -89,7 +89,9 @@ nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
-`ResetToken` and the hot-path splits a count needed on `main`
+`ResetToken`, the hot-path splits a count needed on `main`, and the client's
+Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
+becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
