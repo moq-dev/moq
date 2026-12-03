@@ -878,7 +878,7 @@ mod tests {
 		)
 		.unwrap();
 		live.end(End::Error(64 + 7)).unwrap();
-		let closed = tokio::time::timeout(std::time::Duration::from_secs(10), track.closed())
+		let closed = kio::clock::timeout(std::time::Duration::from_secs(10), track.closed())
 			.await
 			.expect("the track settles");
 		assert!(

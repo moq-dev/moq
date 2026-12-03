@@ -7395,6 +7395,7 @@ impl Producer {
 	}
 
 	/// Whether [`Self::abort_at`] cut the track off.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn is_cut_off(&self) -> bool {
 		self.state.read().outcome.cutoff().is_some()
 	}
