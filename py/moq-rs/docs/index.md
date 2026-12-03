@@ -248,6 +248,7 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    FetchGroupOptions
    RouteInfo
    Identity
+   StableIdentity
    ConnectionStats
 ```
 
