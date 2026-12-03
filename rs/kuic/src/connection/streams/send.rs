@@ -478,6 +478,10 @@ impl<'a> Stream<'a> {
 	/// The bytes of `data` queued, or `None` when nothing fits.
 	fn write_now(&mut self, data: &mut impl Buf) -> Result<Option<usize>, Error> {
 		if self.closed {
+			// A stop still wins over the connection's end, as it does for `finish`
+			if let Ok(Some(code)) = self.stopped() {
+				return Err(Error::Stopped(code));
+			}
 			trace!(%self.id, "write blocked; connection draining");
 			return Ok(None);
 		}
@@ -953,7 +957,7 @@ impl Group {
 #[non_exhaustive]
 pub enum Error {
 	/// The stream was stopped with this code: by the peer's STOP_SENDING, or by a quiesce
-	#[error("stopped by peer: {0}")]
+	#[error("stopped: {0}")]
 	Stopped(VarInt),
 	/// The stream was finished, reset, or released, or was never opened
 	#[error("closed stream")]

@@ -54,7 +54,7 @@ use bandwidth_probe::BandwidthProbe;
 mod cid_state;
 use cid_state::CidState;
 
-pub mod datagram;
+pub(crate) mod datagram;
 use datagram::DatagramState;
 pub use datagram::Datagrams;
 

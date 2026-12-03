@@ -9,7 +9,7 @@
 //! shared with the rest of the endpoint implementation.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::task::Poll;
@@ -55,7 +55,7 @@ pub(crate) struct Inner {
 	/// that finds no route only visits the connections dialing that peer.
 	///
 	/// Ordered rather than hashed: a server's peers pick their addresses.
-	peers: RefCell<BTreeMap<SocketAddr, Vec<ConnectionHandle>>>,
+	peers: RefCell<BTreeMap<SocketAddr, BTreeSet<ConnectionHandle>>>,
 	/// Incoming handshakes in flight. Together with the accept queue this is
 	/// bounded by [`Config::backlog`].
 	pending: Cell<usize>,
@@ -477,7 +477,7 @@ impl Inner {
 		let peer = conn.remote_address();
 		let (shared, driver) = connection::launch(&self.owner, self.socket.clone(), Rc::downgrade(self), key, conn);
 		self.conns.borrow_mut().insert(key, shared.clone());
-		self.peers.borrow_mut().entry(peer).or_default().push(key);
+		self.peers.borrow_mut().entry(peer).or_default().insert(key);
 
 		let inner = self.clone();
 		self.owner.spawn(async move {
@@ -502,7 +502,7 @@ impl Inner {
 		self.conns.borrow_mut().remove(&key);
 		let mut peers = self.peers.borrow_mut();
 		if let Some(keys) = peers.get_mut(&peer) {
-			keys.retain(|&other| other != key);
+			keys.remove(&key);
 			if keys.is_empty() {
 				peers.remove(&peer);
 			}

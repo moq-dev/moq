@@ -2067,6 +2067,10 @@ mod tests {
 			let mut chunk = Bytes::from_static(b"stopped");
 			assert_eq!(stream.write(&mut chunk), Err(send::Error::Stopped(code)));
 			assert_eq!(chunk, b"stopped"[..]);
+			// The stop still wins once the connection ended
+			stream.closed = true;
+			assert_eq!(stream.write(&mut &b"closed"[..]), Err(send::Error::Stopped(code)));
+			stream.closed = false;
 			assert!(stream.state.connection_blocked.is_empty());
 			assert_eq!(stream.state.write_limit(), 0);
 			assert_eq!(stream.state.send[&holder].as_ref().unwrap().pending.buffered(), 1);
