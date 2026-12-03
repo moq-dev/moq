@@ -476,8 +476,9 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 			if let Some(version) = root
 				.get("composition")
 				.and_then(|c| c.get("version"))
-				.and_then(|v| v.as_u64())
-				&& version <= super::MAX_SAFE_INTEGER
+				.and_then(|v| v.as_number())
+				.and_then(super::composition::safe_integer)
+				.and_then(|v| u64::try_from(v).ok())
 				&& version != u64::from(super::composition::Version)
 			{
 				tracing::warn!(version, "unsupported composition version, playing the program alone");

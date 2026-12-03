@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
+use serde_with::SerializeAs;
 
 use super::{MAX_SAFE_INTEGER, NotNull};
 use crate::snapshot::Number;
@@ -15,6 +16,19 @@ impl<'de, T: serde::de::DeserializeOwned> serde_with::DeserializeAs<'de, T> for 
 	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
 		super::deserialize_object(deserializer)
 	}
+}
+
+// JavaScript reads exponent and decimal notation as numbers too.
+pub(super) fn safe_integer(number: &serde_json::Number) -> Option<i64> {
+	let value = number.as_f64()?;
+	(value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER as f64).then_some(value as i64)
+}
+
+fn integer<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
+	use serde::de::IntoDeserializer;
+	let number = serde_json::Number::deserialize(deserializer)?;
+	let value = safe_integer(&number).ok_or_else(|| serde::de::Error::custom("expected a JSON safe integer"))?;
+	T::deserialize(value.into_deserializer())
 }
 
 /// The supported composition format.
@@ -40,12 +54,13 @@ impl TryFrom<u64> for Version {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Composition {
 	/// The composition format version.
+	#[serde(deserialize_with = "integer")]
 	pub version: Version,
 	/// The coordinate space in pixels.
 	#[serde(deserialize_with = "super::deserialize_object")]
 	pub canvas: Canvas,
 	/// The scene's start on the program clock in microseconds.
-	#[serde_as(as = "Number")]
+	#[serde(serialize_with = "Number::serialize_as", deserialize_with = "integer")]
 	pub start: u64,
 	/// The main broadcast, with zero offset.
 	#[serde(deserialize_with = "super::deserialize_object")]
@@ -64,8 +79,10 @@ pub struct Composition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Canvas {
 	/// Canvas width.
+	#[serde(deserialize_with = "integer")]
 	pub width: NonZeroU32,
 	/// Canvas height.
+	#[serde(deserialize_with = "integer")]
 	pub height: NonZeroU32,
 }
 
@@ -89,9 +106,11 @@ pub struct Child {
 	pub stream: Program,
 	/// Microseconds added to a source PTS to obtain a program PTS.
 	#[serde(default)]
+	#[serde(deserialize_with = "integer")]
 	pub offset: i64,
 	/// Adjustment to each track's normal subscription priority.
 	#[serde(default)]
+	#[serde(deserialize_with = "integer")]
 	pub priority: i8,
 	/// Whether the viewer may disable this source.
 	#[serde(default)]
@@ -106,7 +125,6 @@ pub struct Child {
 }
 
 /// A source's audio strip.
-#[serde_with::serde_as]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sound {
 	/// Linear gain, with one at unity.
@@ -119,7 +137,7 @@ pub struct Sound {
 	pub pan: f64,
 	/// Additional audio delay in microseconds.
 	#[serde(default)]
-	#[serde_as(as = "Number")]
+	#[serde(serialize_with = "Number::serialize_as", deserialize_with = "integer")]
 	pub delay: u64,
 }
 
@@ -179,6 +197,7 @@ pub struct Picture {
 	pub crop: Crop,
 	/// Filters applied in order.
 	#[serde(default)]
+	#[serde_as(deserialize_as = "Vec<Object>")]
 	pub filters: Vec<Filter>,
 	/// Poses in time order relative to the scene start.
 	#[serde(default)]
@@ -191,7 +210,7 @@ pub struct Picture {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
 	/// Microseconds since the scene start.
-	#[serde_as(as = "Number")]
+	#[serde(serialize_with = "Number::serialize_as", deserialize_with = "integer")]
 	pub at: u64,
 	/// Interpolation from the previous pose.
 	#[serde(default)]
@@ -214,6 +233,7 @@ pub struct Keyframe {
 	pub crop: Crop,
 	/// Filters following the resting picture's filters.
 	#[serde(default)]
+	#[serde_as(deserialize_as = "Vec<Object>")]
 	pub filters: Vec<Filter>,
 }
 

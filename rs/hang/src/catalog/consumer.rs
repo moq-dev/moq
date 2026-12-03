@@ -68,15 +68,18 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			false => ready!(self.inner.poll_latest(waiter)),
 		};
 		let next = next.map_err(json_error)?;
-		let Some(moq_json::Timed { value, at }) = next else {
+		let Some(moq_json::Timed { mut value, at }) = next else {
 			return Poll::Ready(Ok(None));
 		};
-		let mut catalog = Catalog::from_value(value)?;
-		catalog.check_renditions()?;
-		check_resolvable(&self.base, &catalog)?;
-		if at.scale().is_none() && catalog.composition.take().is_some() {
+		if at.scale().is_none()
+			&& let Some(root) = value.as_object_mut()
+			&& root.remove("composition").is_some()
+		{
 			tracing::warn!("composition on an untimed catalog, playing the program alone");
 		}
+		let catalog = Catalog::from_value(value)?;
+		catalog.check_renditions()?;
+		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
 }
@@ -311,7 +314,7 @@ mod composition_tests {
 	#[tokio::test]
 	async fn an_untimed_track_delivers_only_the_program() {
 		let mut info = moq_net::broadcast::Info::new();
-		info.path = Path::from_static("show/composition");
+		info.path = Path::from_static("composition");
 		let broadcast = info.produce();
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, moq_net::track::Info::default())
@@ -338,7 +341,7 @@ mod composition_tests {
 		assert!(check_resolvable(&Path::from_static("composition"), &catalog).is_err());
 
 		let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-		value["composition"] = serde_json::json!({"version": 3, "sources": false});
+		value["composition"] = serde_json::json!({"version": 3.0, "sources": false});
 		let future = Catalog::<()>::from_value(value).unwrap();
 		assert!(future.composition.is_none());
 		assert_eq!(future.video, catalog.video);

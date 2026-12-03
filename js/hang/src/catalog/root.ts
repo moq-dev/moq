@@ -293,28 +293,40 @@ export type WatchConfig = {
  * update that fails validation. `broadcast` references are checked against the handle's `path` and
  * yielded unresolved.
  */
-export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {
-	const delay = config?.delay ?? Duration.ZERO;
-	const holds = !delay.isZero();
-	const consumer = new Json.Snapshot.Consumer<Root>({
-		track: broadcast.track(TRACK),
-		schema: RootSchema,
-		priority: PRIORITY.catalog,
-		delay,
-	});
-	try {
-		for (;;) {
-			const next = await (holds ? consumer.next() : consumer.latest());
-			if (!next) return;
-			const value = checkResolvable(checkRenditions(next.value), broadcast.path);
-			if (next.at.scale === undefined && value.composition) {
-				console.warn("composition on an untimed catalog, playing the program alone");
-				yield { value: { ...value, composition: undefined }, at: next.at };
-			} else {
+export function watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {
+	let consumer: Json.Snapshot.Consumer<unknown> | undefined;
+	async function* read() {
+		const delay = config?.delay ?? Duration.ZERO;
+		const holds = !delay.isZero();
+		consumer = new Json.Snapshot.Consumer<unknown>({
+			track: broadcast.track(TRACK),
+			priority: PRIORITY.catalog,
+			delay,
+		});
+		try {
+			for (;;) {
+				const next = await (holds ? consumer.next() : consumer.latest());
+				if (!next) return;
+				const raw = next.value;
+				if (next.at.scale === undefined && raw !== null && typeof raw === "object" && "composition" in raw) {
+					console.warn("composition on an untimed catalog, playing the program alone");
+					Reflect.deleteProperty(raw, "composition");
+				}
+				const value = checkResolvable(checkRenditions(RootSchema.parse(raw)), broadcast.path);
 				yield { value, at: next.at };
 			}
+		} finally {
+			consumer.close();
 		}
-	} finally {
-		consumer.close();
 	}
+	const updates = read();
+	const iterator = {
+		next: () => updates.next(),
+		return: () => {
+			// A generator's return waits behind an in-flight next. Wake that read first.
+			consumer?.close();
+			return updates.return(undefined);
+		},
+	};
+	return { [Symbol.asyncIterator]: () => iterator };
 }

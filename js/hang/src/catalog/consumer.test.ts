@@ -129,6 +129,21 @@ test("watch on a standalone broadcast refuses any parent reference", async () =>
 	broadcast.close();
 });
 
+test("watch ignores an invalid untimed composition and can close during the next read", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, {}));
+	const producer = new Json.Snapshot.Producer({ track, deltas: false });
+	const updates = watch(broadcast.consume())[Symbol.asyncIterator]();
+	const program = catalog(1);
+	producer.update({ ...program, composition: false }, Moq.Time.Timestamp.unscaled(0));
+	expect((await updates.next()).value?.value).toEqual(program);
+	const pending = updates.next();
+	await updates.return?.();
+	expect((await pending).done).toBe(true);
+	producer.finish();
+	broadcast.close();
+});
+
 test("watch yields each catalog update with the timestamp it takes effect at", async () => {
 	const broadcast = new Moq.Broadcast.Producer();
 	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));

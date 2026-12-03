@@ -1,5 +1,4 @@
 import * as Catalog from "@moq/hang/catalog";
-import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
@@ -598,13 +597,14 @@ export class Broadcast {
 		// it compressed or not and subscribes itself; MSF stays on its own one-blob-per-group fetch.
 		let fetchNext: () => Promise<Catalog.Root | undefined>;
 		if (format === "hang") {
-			const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
-				track: broadcast.track(Catalog.TRACK),
-				schema: Catalog.RootSchema,
-				priority: Catalog.PRIORITY.catalog,
+			const updates = Catalog.watch(broadcast)[Symbol.asyncIterator]();
+			effect.cleanup(() => {
+				void updates.return?.();
 			});
-			effect.cleanup(() => consumer.close());
-			fetchNext = async () => (await consumer.latest())?.value;
+			fetchNext = async () => {
+				const next = await updates.next();
+				return next.done ? undefined : next.value.value;
+			};
 		} else {
 			const track = broadcast.track("catalog").subscribe({
 				ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
@@ -616,7 +616,9 @@ export class Broadcast {
 			const ordered = track.ordered();
 			fetchNext = async () => {
 				const update = await Msf.fetch(ordered);
-				return update ? toHang(update, name) : undefined;
+				return update
+					? Catalog.checkResolvable(Catalog.checkRenditions(toHang(update, name)), name)
+					: undefined;
 			};
 		}
 
@@ -646,7 +648,7 @@ export class Broadcast {
 
 					console.debug("received catalog", format, this.in.name.peek(), update);
 
-					this.#raw.set(Catalog.checkResolvable(Catalog.checkRenditions(update), name), true);
+					this.#raw.set(update, true);
 					this.#progress.set("live");
 					warnSkipped(name, update);
 				}

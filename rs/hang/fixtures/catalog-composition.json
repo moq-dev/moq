@@ -3,17 +3,17 @@
 		"renditions": { "main": { "broadcast": ".", "codec": "avc1.64001f", "container": { "kind": "legacy" } } }
 	},
 	"composition": {
-		"version": 2,
-		"canvas": { "width": 1280, "height": 720 },
-		"start": 3000000,
+		"version": 2.0,
+		"canvas": { "width": 1280.0, "height": 720 },
+		"start": 3e6,
 		"program": { "broadcast": ".", "instance": "program-live" },
 		"sources": {
 			"guest": {
 				"broadcast": "../guests/camera",
-				"offset": -1500,
+				"offset": -1.5e3,
 				"priority": -3,
 				"toggle": true,
-				"sound": { "gain": 0.8, "muted": false, "pan": -0.2, "delay": 80000 }
+				"sound": { "gain": 0.8, "muted": false, "pan": -0.2, "delay": 8e4 }
 			}
 		},
 		"pictures": [
@@ -22,7 +22,7 @@
 				"rect": { "x": 0, "y": 0, "width": 640, "height": 360 },
 				"filters": [{ "kind": "opacity", "amount": 0.5 }],
 				"crop": { "left": 0.2 },
-				"keyframes": [{ "at": 0 }, { "at": 1000000, "x": 640, "ease": "out" }]
+				"keyframes": [{ "at": 0 }, { "at": 1e6, "x": 640, "ease": "out" }]
 			},
 			{ "source": "guest", "rect": { "x": 640, "y": 360, "width": 640, "height": 360 }, "visible": false }
 		]
