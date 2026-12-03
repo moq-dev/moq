@@ -15,16 +15,17 @@ Where the cost is (checked on `main` at `8bb6965325`):
 - Rust already has the right shape: `take_queued_drops` (`rs/moq-net/src/model/track.rs`) drains everything at once, and `take_drops_below` (`rs/moq-net/src/model/resume.rs`) inserts each run into a range map. Mirror that shape.
 
 Steps:
-1. Add a bench over burst size (for example 16 to 16k runs) for both paths, and record the before numbers in the PR.
-2. Drain every reportable gap below the next group in one pass, and rebuild the queue once.
+1. Add a bench over burst size (for example 16 to 16k runs) for both paths. Start timing before the burst is inserted and stop after the drain, because inserting can be quadratic too: the front copies its growing drop array on each insertion, and the plain reader rebuilds `#pending` for each changed span. Record the before numbers in the PR.
+2. Batch both the insertion and the drain: drain every reportable gap below the next group in one pass, and rebuild each queue once.
 3. Record the after numbers. Keep the existing drop-ordering tests green.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [A JS front's ordered reader reports a drop that lands with the group above it](/quest/m2/js-front-drop-with-next-group.md) - adds the front path this quest benches and fixes
 
 ## Closes
 
 - [#10498](https://github.com/moq-dev/moq/issues/10498)
 
-## Related
-
-- [A JS front's ordered reader reports a drop that lands with the group above it](/quest/m2/js-front-drop-with-next-group.md) - adds the second path that reaches this cost
