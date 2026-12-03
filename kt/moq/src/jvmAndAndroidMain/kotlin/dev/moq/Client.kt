@@ -7,8 +7,8 @@ package dev.moq
 fun versions(): List<String> = uniffi.moq.moqVersions()
 
 /**
- * The idle timeout each transport defaults to, for a settings UI to show without setting
- * [QuicConfig.idleTimeout], which would apply one value to both.
+ * The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+ * [QuicConfig.idleTimeout] is unset.
  */
 fun idleTimeoutDefaults(): IdleTimeouts = uniffi.moq.moqIdleTimeoutDefaults()
 

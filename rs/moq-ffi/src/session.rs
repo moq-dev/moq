@@ -340,8 +340,8 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 pub struct MoqIdleTimeouts {
 	/// Over QUIC.
 	pub quic: Duration,
-	/// Over the WebSocket fallback, longer since its probes wait behind TCP's retransmit backoff.
-	pub websocket: Duration,
+	/// Over QMux (WebSocket, TCP, TLS, and Unix sockets).
+	pub qmux: Duration,
 }
 
 /// The idle timeout each transport defaults to, for a settings UI to show without setting
@@ -350,7 +350,7 @@ pub struct MoqIdleTimeouts {
 pub fn moq_idle_timeout_defaults() -> MoqIdleTimeouts {
 	MoqIdleTimeouts {
 		quic: moq_tokio::quic::DEFAULT_IDLE_TIMEOUT,
-		websocket: moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT,
+		qmux: moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT,
 	}
 }
 

@@ -191,7 +191,7 @@ A catalog subscription whose track is lost now ends with `MOQ_ERROR_MOQ` (or `MO
 
 #### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
 
-`moq_client_defaults()` now clears `has_quic_idle_timeout` and returns `quic_idle_timeout_us = 0`. Display the defaults from `moq_idle_timeout_defaults()` and set `has_quic_idle_timeout` only for a user override. C++ callers using `moq::client_defaults()` get an empty `quic.idle_timeout` and can display `moq::idle_timeout_defaults()`.
+`moq_client_defaults()` now clears `has_quic_idle_timeout` and returns `quic_idle_timeout_us = 0`. Display `quic_us` and `qmux_us` from `moq_idle_timeout_defaults()` and set `has_quic_idle_timeout` only for a user override. C++ callers using `moq::client_defaults()` get an empty `quic.idle_timeout` and can display the `quic` and `qmux` fields from `moq::idle_timeout_defaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets.
 
 #### Congestion control is chosen by algorithm name ([#8944](https://github.com/moq-dev/moq/pull/8944))
 

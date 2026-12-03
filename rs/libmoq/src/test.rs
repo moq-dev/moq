@@ -8347,7 +8347,7 @@ fn defaults_report_what_a_zeroed_config_dials() {
 		back.resolve().idle_timeout.map(|d| d.as_micros() as u64),
 		Some(idle.quic_us)
 	);
-	assert_eq!(idle.websocket_us, 30_000_000);
+	assert_eq!(idle.qmux_us, 30_000_000);
 	assert_eq!(
 		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
 		quic.ping_interval.map(|d| d.as_micros() as u64)

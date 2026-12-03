@@ -100,9 +100,8 @@ func Versions() []string {
 	return ffi.MoqVersions()
 }
 
-// IdleTimeoutDefaults reports the idle timeout each transport defaults to, for a
-// settings UI to show without setting QUICConfig.IdleTimeout, which would apply one
-// value to both.
+// IdleTimeoutDefaults reports the default idle timeouts for QUIC and QMux
+// (including WebSocket), for display while QUICConfig.IdleTimeout is nil.
 func IdleTimeoutDefaults() IdleTimeouts {
 	return ffi.MoqIdleTimeoutDefaults()
 }

@@ -196,8 +196,8 @@ final class WebSocketConfig {
 /// way [ConnectOptions.versions] takes them.
 List<String> versions() => moqVersions();
 
-/// The idle timeout each transport defaults to, for a settings UI to show
-/// without setting [QuicConfig.idleTimeout], which would apply one value to both.
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for
+/// display while [QuicConfig.idleTimeout] is unset.
 IdleTimeouts idleTimeoutDefaults() => moqIdleTimeoutDefaults();
 
 /// Start native logging at `error`, `warn`, `info`, `debug`, or `trace` (empty

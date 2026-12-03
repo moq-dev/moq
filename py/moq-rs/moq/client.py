@@ -40,8 +40,8 @@ def versions() -> list[str]:
 
 
 def idle_timeout_defaults() -> IdleTimeouts:
-    """The idle timeout each transport defaults to, for a settings UI to show without setting
-    ``QuicConfig.idle_timeout``, which would apply one value to both."""
+    """The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+    ``QuicConfig.idle_timeout`` is unset."""
     return moq_idle_timeout_defaults()
 
 

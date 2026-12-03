@@ -111,7 +111,7 @@ std::vector<Option> IdleTimeoutOptions()
 		const auto ms = [](auto duration) {
 			return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
 		};
-		return "Per transport (QUIC " + ms(d.quic) + " ms, WebSocket " + ms(d.websocket) + " ms)";
+		return "Per transport (QUIC " + ms(d.quic) + " ms, WebSocket " + ms(d.qmux) + " ms)";
 	}();
 	return {{automatic.c_str(), AUTO}, {"Custom", IDLE_TIMEOUT_CUSTOM}};
 }

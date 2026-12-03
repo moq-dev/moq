@@ -1832,9 +1832,8 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 pub struct moq_idle_timeouts {
 	/// Over QUIC, in microseconds.
 	pub quic_us: u64,
-	/// Over the WebSocket fallback, in microseconds; longer, since its probes wait
-	/// behind TCP's retransmit backoff.
-	pub websocket_us: u64,
+	/// Over QMux (WebSocket, TCP, TLS, and Unix sockets), in microseconds.
+	pub qmux_us: u64,
 }
 
 /// The idle timeout each transport defaults to, for a settings UI to show without
@@ -1843,7 +1842,7 @@ pub struct moq_idle_timeouts {
 pub extern "C" fn moq_idle_timeout_defaults() -> moq_idle_timeouts {
 	moq_idle_timeouts {
 		quic_us: micros(moq_tokio::quic::DEFAULT_IDLE_TIMEOUT),
-		websocket_us: micros(moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT),
+		qmux_us: micros(moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT),
 	}
 }
 

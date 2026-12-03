@@ -195,7 +195,7 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
 
 #### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
 
-`moq_client_defaults()` leaves `quic.idle_timeout` unset so each transport uses its own idle timeout. Settings UIs can display the defaults from `moq_idle_timeout_defaults()`; the Python and Kotlin wrappers expose `idle_timeout_defaults()` and `idleTimeoutDefaults()`. Set the config field only for a user override, which applies to both transports.
+`moq_client_defaults()` leaves `quic.idle_timeout` unset so each transport uses its own idle timeout. Display the `quic` and `qmux` fields from `moq_idle_timeout_defaults()`, Python's `idle_timeout_defaults()`, or Kotlin's `idleTimeoutDefaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets. Set the config field only for a user override, which applies to both transports.
 
 #### Groups are created from their first frame ([#9848](https://github.com/moq-dev/moq/pull/9848))
 

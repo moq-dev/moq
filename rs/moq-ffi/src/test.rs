@@ -7389,7 +7389,7 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	);
 	let idle = crate::session::moq_idle_timeout_defaults();
 	assert_eq!(quic.idle_timeout, Some(idle.quic));
-	assert_eq!(idle.websocket, Duration::from_secs(30));
+	assert_eq!(idle.qmux, Duration::from_secs(30));
 	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
