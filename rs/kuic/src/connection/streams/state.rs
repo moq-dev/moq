@@ -719,9 +719,8 @@ impl StreamsState {
 		self.accrue_credit(now, closed);
 	}
 
-	// Out of line, so only the check above joins every drive of the connection (counted:
-	// `receive_lease_counted::read/streams_1[packets_2]` runs 0.22% more instructions inline)
-	#[inline(never)]
+	// Apart from the check above, which every drive of the connection runs (counted: as one
+	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
 		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
 		let stalls = &mut self.send_stalls;
@@ -742,8 +741,8 @@ impl StreamsState {
 			*total += now.saturating_duration_since(since);
 		}
 		// Only an arrival spends the window, and every arrival reruns the stuck pass, so a
-		// spent window's holder is the last pass's. Recomputed rather than passed in, which
-		// counted 0.12% more on that row.
+		// spent window's holder is the last pass's. Recomputed: passed in, the body inlines back
+		// and that row counts the same 0.12% more.
 		let spent = !closed && self.window_max_data <= self.data_recvd;
 		holds.since = holds.by.filter(|_| spent).map(|holder| (now, holder));
 	}
