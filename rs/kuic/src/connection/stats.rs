@@ -65,7 +65,7 @@ impl FrameStats {
 		match frame {
 			Frame::Padding => {}
 			Frame::Ping => self.ping += 1,
-			Frame::Ack(_) => self.acks += 1,
+			Frame::Ack(_) | Frame::PathAck(_) => self.acks += 1,
 			Frame::ResetStream(_) => self.reset_stream += 1,
 			Frame::StopSending(_) => self.stop_sending += 1,
 			Frame::Crypto(_) => self.crypto += 1,
@@ -98,6 +98,13 @@ impl FrameStats {
 			Frame::AckFrequency(_) => self.ack_frequency += 1,
 			Frame::ImmediateAck => self.immediate_ack += 1,
 			Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
+			// No counter: `frame::Iter` refuses these without multipath, which no connection
+			// negotiates yet
+			Frame::PathAbandon(_)
+			| Frame::PathStatus(_)
+			| Frame::MaxPathId(_)
+			| Frame::PathsBlocked(_)
+			| Frame::PathCidsBlocked { .. } => {}
 		}
 	}
 }

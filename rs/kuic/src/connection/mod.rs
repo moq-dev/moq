@@ -3350,7 +3350,7 @@ impl<R: Route> Conn<R> {
 			}
 			State::Closed(closed) => {
 				let send_close = closed.send_close;
-				for result in frame::Iter::new(packet.payload.freeze())? {
+				for result in frame::Iter::new(packet.payload.freeze(), false)? {
 					let frame = match result {
 						Ok(frame) => frame,
 						Err(err) => {
@@ -3568,7 +3568,7 @@ impl<R: Route> Conn<R> {
 		let read = self.spaces[space].crypto_stream.bytes_read();
 		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
-		for result in frame::Iter::new(packet.payload.freeze())? {
+		for result in frame::Iter::new(packet.payload.freeze(), false)? {
 			let frame = result?;
 			let span = match frame {
 				Frame::Padding => continue,
@@ -3652,7 +3652,7 @@ impl<R: Route> Conn<R> {
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload)?;
+		let mut frames = frame::Iter::new(payload, false)?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
 			let span = match frame {
@@ -3802,7 +3802,7 @@ impl<R: Route> Conn<R> {
 							.push((id, reliable_size));
 					}
 				}
-				Frame::RetireConnectionId { sequence } => {
+				Frame::RetireConnectionId { path: None, sequence } => {
 					let allow_more_cids = self
 						.local_cid_state
 						.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
@@ -3818,7 +3818,7 @@ impl<R: Route> Conn<R> {
 						None => self.timers.stop(Timer::PushNewCid),
 					}
 				}
-				Frame::NewConnectionId(frame) => {
+				Frame::NewConnectionId(frame @ NewConnectionId { path: None, .. }) => {
 					trace!(
 						sequence = frame.sequence,
 						id = %frame.id,
@@ -3939,6 +3939,20 @@ impl<R: Route> Conn<R> {
 					}
 					self.streams.waits.confirmed();
 					trace!("handshake confirmed");
+				}
+				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
+				// negotiates yet
+				Frame::PathAck(_)
+				| Frame::PathAbandon(_)
+				| Frame::PathStatus(_)
+				| Frame::MaxPathId(_)
+				| Frame::PathsBlocked(_)
+				| Frame::PathCidsBlocked { .. }
+				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
+				| Frame::RetireConnectionId { path: Some(_), .. } => {
+					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+					err.frame = Some(frame.ty());
+					return Err(err);
 				}
 			}
 		}
@@ -4320,6 +4334,7 @@ impl<R: Route> Conn<R> {
 				"NEW_CONNECTION_ID"
 			);
 			NewConnectionId {
+				path: None,
 				sequence: issued.sequence,
 				retire_prior_to: self.local_cid_state.retire_prior_to(),
 				id: issued.id,
@@ -4336,8 +4351,7 @@ impl<R: Route> Conn<R> {
 				break;
 			};
 			trace!(sequence = seq, "RETIRE_CONNECTION_ID");
-			buf.write(frame::FrameType::RETIRE_CONNECTION_ID);
-			buf.write_var(seq);
+			frame::encode_retire_connection_id(None, seq, buf);
 			sent.retransmits.get_or_create().retire_cids.push(seq);
 			self.stats.frame_tx.retire_connection_id += 1;
 		}
@@ -4531,6 +4545,7 @@ impl<R: Route> Conn<R> {
 		if let Some(info) = params.preferred_address {
 			self.rem_cids
 				.insert(NewConnectionId {
+					path: None,
 					sequence: 1,
 					id: info.connection_id,
 					reset_token: info.stateless_reset_token,
@@ -5409,7 +5424,7 @@ mod tests {
 				.remote
 				.decrypt(0, &packet.header_data, &mut packet.payload)
 				.unwrap();
-			let mut frames = frame::Iter::new(packet.payload.freeze())
+			let mut frames = frame::Iter::new(packet.payload.freeze(), false)
 				.unwrap()
 				.map(Result::unwrap)
 				.filter(|frame| !matches!(frame, Frame::Padding));
@@ -5488,7 +5503,7 @@ mod tests {
 			);
 			assert_eq!(sent.largest_acked, Some(4), "room {room}, reserve {reserve}");
 			assert!(buf.len() <= room, "room {room}, reserve {reserve}");
-			let frames = frame::Iter::new(buf.into())
+			let frames = frame::Iter::new(buf.into(), false)
 				.unwrap()
 				.collect::<Result<Vec<_>, _>>()
 				.unwrap();
