@@ -325,7 +325,7 @@ test("watch volume controls retain the level through mute and keep zero independ
 	}
 }, 30_000);
 
-test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's shadow root and a late slot", async () => {
+test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's shadow root and a late slot, and lets go", async () => {
 	const server = await createServer({
 		configFile: false,
 		root: `${import.meta.dir}/watch-ui`,
@@ -371,20 +371,41 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 			);
 			document.body.insertAdjacentHTML("beforeend", "<x-wall><moq-watch></moq-watch></x-wall>");
 			const wall = document.body.lastElementChild as HTMLElement;
+			// Both at once: the late slot holds a component whose <moq-watch> sits in its shadow root.
+			document.body.insertAdjacentHTML("beforeend", "<x-wall><x-tile></x-tile></x-wall>");
+			const tiled = document.body.lastElementChild as HTMLElement;
 			await settle();
 			await new Promise((resolve) => setTimeout(resolve, 50));
 			const late = wall.shadowRoot?.querySelector("moq-sync") as Group | null;
 			const tile = (document.querySelector("x-tile") as HTMLElement).shadowRoot?.querySelector(
 				"moq-watch",
 			) as Linked;
+			const lateGroup = tiled.shadowRoot?.querySelector("moq-sync") as Group | null;
+			const lateTile = (tiled.firstElementChild as HTMLElement).shadowRoot?.querySelector("moq-watch") as Linked;
+			const lateShadowed = lateGroup !== null && lateTile.sync.in.sync.peek() === lateGroup.sync;
+			const lateLinked = late !== null && (wall.firstElementChild as Linked).sync.in.sync.peek() === late.sync;
+			// The wall swaps its template for a bare slot, its children staying connected: they play alone.
+			for (const host of [wall, tiled]) if (host.shadowRoot) host.shadowRoot.innerHTML = "<slot></slot>";
+			await settle();
 			return {
 				direct: (direct.firstElementChild as Linked).sync.in.sync.peek() === direct.sync,
 				shadowed: tile.sync.in.sync.peek() === shadowed.sync,
-				late: late !== null && (wall.firstElementChild as Linked).sync.in.sync.peek() === late.sync,
+				late: lateLinked,
+				lateShadowed,
+				left: [wall.firstElementChild as Linked, lateTile].every(
+					(watch) => watch.sync.in.sync.peek() === undefined,
+				),
 				display: getComputedStyle(direct).display,
 			};
 		});
-		expect(result).toEqual({ direct: true, shadowed: true, late: true, display: "contents" });
+		expect(result).toEqual({
+			direct: true,
+			shadowed: true,
+			late: true,
+			lateShadowed: true,
+			left: true,
+			display: "contents",
+		});
 	} finally {
 		await browser.close();
 		await server.close();

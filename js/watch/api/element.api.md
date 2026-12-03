@@ -26,6 +26,7 @@ export class MoqSync extends HTMLElement {
 	};
 	get delay(): Delay;
 	set delay(value: Delay);
+	disconnectedCallback(): void;
 	static observedAttributes: readonly ["delay", "cap"];
 	readonly sync: Sync;
 }

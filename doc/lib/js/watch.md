@@ -113,9 +113,10 @@ broadcast is placed on one timeline through its catalog's
 and each publisher must advertise one. A `<moq-watch>` that a component renders
 in its own shadow DOM joins the `<moq-sync>` holding that component, and one
 slotted into a component joins the `<moq-sync>` its slot sits in. The group is
-found when the `<moq-watch>` connects, and again when a slot inside the
-`<moq-sync>` is assigned, as a component rendering after its children connect;
-a slot in a closed shadow root hides its assignment and is not followed.
+found when the `<moq-watch>` connects, and again when a slot inside a
+`<moq-sync>` is assigned or a `<moq-sync>` is added or removed, as a component
+rendering after its children connect or swapping its template; a slot in a
+closed shadow root hides its assignment and is not followed.
 
 ```html
 <moq-sync style="display: grid; grid-template-columns: 1fr 1fr">

@@ -454,6 +454,7 @@ export default class MoqWatch extends HTMLElement {
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
 		this.#connected = true;
+		connectedWatches.add(this);
 		const group = enclosingSync(this);
 		this.#shared.set(group?.sync);
 		this.#update();
@@ -487,6 +488,7 @@ export default class MoqWatch extends HTMLElement {
 	disconnectedCallback() {
 		// Stop everything but don't actually cleanup just in case we get added back to the DOM.
 		this.#connected = false;
+		connectedWatches.delete(this);
 		this.#shared.set(undefined);
 		this.#update();
 	}
@@ -831,6 +833,16 @@ function enclosingSync(element: Element): MoqSync | undefined {
 	}
 }
 
+// Every connected `<moq-watch>`, which look for their group again whenever the flat tree may have
+// moved them into or out of one without disconnecting them: a slot inside a `<moq-sync>` reassigned,
+// or a `<moq-sync>` added or removed around them. Walking only a slot's assigned elements would miss
+// a `<moq-watch>` in a slotted component's shadow root, and one whose slot left the group.
+const connectedWatches = new Set<MoqWatch>();
+
+function relinkAll(): void {
+	for (const watch of connectedWatches) watch.relink();
+}
+
 // `<moq-sync>`'s default style, one constructed sheet per document, which needs no inline-style
 // permission under a strict CSP.
 const syncStyles = new WeakMap<Document, CSSStyleSheet>();
@@ -865,18 +877,10 @@ export class MoqSync extends HTMLElement {
 		const shadow = this.attachShadow({ mode: "open" });
 		shadow.append(document.createElement("slot"));
 		// A slot whose assignment changes inside this group, its own or a component's rendered within
-		// it, as a component rendering after its children connected: the `<moq-watch>` it now holds
-		// look for their group again.
-		const relink = (event: Event) => {
-			const slot = event.target as HTMLSlotElement | null;
-			for (const element of slot?.assignedElements?.({ flatten: true }) ?? []) {
-				for (const watch of [element, ...element.querySelectorAll("moq-watch")]) {
-					if (watch instanceof MoqWatch) watch.relink();
-				}
-			}
-		};
-		this.addEventListener("slotchange", relink);
-		shadow.addEventListener("slotchange", relink);
+		// it, as a component rendering after its children connected: every `<moq-watch>` looks for its
+		// group again (see `connectedWatches`).
+		this.addEventListener("slotchange", relinkAll);
+		shadow.addEventListener("slotchange", relinkAll);
 		const view = this.ownerDocument.defaultView as (Window & typeof globalThis) | null;
 		if (!view) return;
 		let sheet = syncStyles.get(this.ownerDocument);
@@ -890,6 +894,8 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A `<moq-sync>` rendered around players already connected, as a component's new template.
+		relinkAll();
 		if (this.#signals) return;
 		this.#signals = new Effect();
 		this.#signals.run((effect) => {
@@ -897,6 +903,11 @@ export class MoqSync extends HTMLElement {
 			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
 		});
 		this.#signals.run((effect) => this.#reflect(effect, "cap", formatDuration(effect.get(this.controls.cap))));
+	}
+
+	/** Called by the browser when the element leaves its document: the players it held play alone. */
+	disconnectedCallback() {
+		relinkAll();
 	}
 
 	/**

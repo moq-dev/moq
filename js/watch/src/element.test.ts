@@ -327,3 +327,50 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 		group.sync.close();
 	}
 });
+
+test("a <moq-watch> in a slotted component's shadow root joins late, and leaves when its <moq-sync> goes", async () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		sync: { close(): void };
+		listeners: Map<string, (event: unknown) => void>;
+		disconnectedCallback(): void;
+	};
+	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
+		parentElement: unknown;
+		sync: { in: { sync: { peek(): unknown } } };
+		connectedCallback(): void;
+		disconnectedCallback(): void;
+		signals: { close(): void };
+	};
+	const group = new MoqSync();
+	const watch = new MoqWatch();
+	// `<x-tile>` renders the player in its own shadow root; the slot holds `<x-tile>`, not the player.
+	const tile: { parentElement: unknown; assignedSlot?: unknown; getRootNode(): unknown } = {
+		parentElement: null,
+		getRootNode: () => document,
+	};
+	const shadow = { host: tile };
+	try {
+		watch.parentElement = null;
+		(watch as unknown as { getRootNode(): unknown }).getRootNode = () => shadow;
+		watch.connectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+
+		// The wall renders `<moq-sync><slot>` later: the slot it hears about holds only `<x-tile>`.
+		tile.assignedSlot = { parentElement: group, getRootNode: () => document };
+		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [tile] } });
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+
+		// The wall drops its `<moq-sync>` for a bare slot, the player staying connected: it plays alone.
+		tile.assignedSlot = undefined;
+		group.disconnectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBeUndefined();
+	} finally {
+		watch.disconnectedCallback();
+		watch.signals.close();
+		group.sync.close();
+	}
+});
