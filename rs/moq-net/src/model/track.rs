@@ -899,9 +899,10 @@ pub(crate) struct TrackState {
 	// The keys from the lowest through the highest whose live copy was given up unfinished
 	// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
 	// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
-	// resolves once a copy of it finishes or it is given up for good; see
-	// [`TrackState::cut_below`]. One span, so nothing grows with the groups given up; a key
-	// inside it that was never cut but left the cache holds the end too, erring toward the abort.
+	// resolves once a copy of it finishes whole or it is given up for good, which retires the
+	// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
+	// nothing grows with the groups given up; a key inside it that left the cache before the
+	// low end reached it holds the end too, erring toward the abort.
 	cut: Option<ops::RangeInclusive<u64>>,
 	// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	// so one at most per cached group and one below them all. It is still the immediate
@@ -2031,6 +2032,8 @@ impl TrackState {
 
 	/// Take group `key` out of the cache, raising the eviction watermark to its start.
 	fn uncache(&mut self, key: u64) -> Option<Slot> {
+		// Judged while the slot still shows whether a copy of it finished.
+		self.retire_cut();
 		let slot = self.remove_slot(key)?;
 		// Its copies may live on for their holders, but no longer as the live edge, nor held.
 		for group in slot.copies() {
@@ -2564,6 +2567,7 @@ impl TrackState {
 			self.drops_bill.sub(before - after);
 		}
 		self.drops_revision += 1;
+		self.retire_cut();
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
@@ -5129,22 +5133,35 @@ impl TrackState {
 			.map(|(_, slot)| slot)
 	}
 
-	/// The lowest key below `fin` whose live copy was given up unfinished and reclaimed and
-	/// that is still unresolved, so `fin` cannot settle clean: no copy of it has finished since,
-	/// and it was not given up for good. Each step passes a cached slot or a hole's run.
+	/// The lowest key below `fin` in [`Self::cut`] still unresolved, so `fin` cannot settle clean.
 	fn cut_below(&self, fin: u64) -> Option<u64> {
+		self.cut_from().filter(|&key| key < fin)
+	}
+
+	/// The lowest key in [`Self::cut`] still unresolved: no copy of it finished whole since, and
+	/// it was not given up for good. Each step passes a cached slot or a hole's run.
+	fn cut_from(&self) -> Option<u64> {
 		let cut = self.cut.as_ref()?;
 		let mut key = *cut.start();
-		while key <= *cut.end() && key < fin {
+		while key <= *cut.end() {
 			if let Some(end) = self.hole_end(key, true) {
 				key = end;
-			} else if self.lookup.get(&key).is_some_and(|slot| slot.serving().is_settled()) {
+			} else if self.lookup.get(&key).is_some_and(Slot::finished_whole) {
 				key = key.checked_add(1)?;
 			} else {
 				return Some(key);
 			}
 		}
 		None
+	}
+
+	/// Move [`Self::cut`]'s low end past the keys resolved now, before the cache or the drops
+	/// forget what resolved them.
+	fn retire_cut(&mut self) {
+		self.cut = match (self.cut_from(), self.cut.take()) {
+			(Some(from), Some(cut)) => Some(from..=*cut.end()),
+			_ => None,
+		};
 	}
 
 	/// Record that the end settled before a write that could reopen it: an abort, a late
@@ -5446,13 +5463,16 @@ impl TrackState {
 			if self.outcome.aborted().is_none()
 				&& let Some(fin) = self.final_key()
 			{
-				if let Some(cut) = self.cut_below(fin) {
-					// A copy of it finishing resolves it; one created or a hole recorded changes
-					// the track, which wakes the wait.
+				// A copy of it finishing resolves it; one created or a hole recorded changes the
+				// track, which wakes the wait. Judged again after watching, so a copy finishing
+				// meanwhile is seen.
+				while let Some(cut) = self.cut_below(fin) {
 					for group in self.lookup.get(&cut).into_iter().flat_map(Slot::copies) {
 						let _ = group.poll_closed(waiter);
 					}
-					return Poll::Pending;
+					if self.cut_below(fin) == Some(cut) {
+						return Poll::Pending;
+					}
 				}
 				for slot in self.unsettled_below(fin) {
 					// Watch every copy, since a serving head that aborts hands the slot back to
@@ -27923,6 +27943,29 @@ mod test {
 			let complete = consumer.poll_complete(&noop);
 			assert!(matches!(complete, Poll::Ready(Ok(()))), "{resolve}: {complete:?}");
 		}
+	}
+
+	/// A cut resolved by a whole copy stays resolved once the cache lets that copy go, and a
+	/// group that finished between two cuts holds nothing once the lower one resolves.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_resolved_cut_outlives_its_copy() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		producer
+			.create_empty(group::Info { start: 1 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		head.abort();
+		let refill = producer.create_empty(group::Info { start: 0 }).unwrap();
+		refill.finish().unwrap();
+		producer.state.write().ok().expect("open").uncache(0).expect("cached");
+		producer.state.write().ok().expect("open").uncache(1).expect("cached");
+		producer.finish_at(Position::group(2)).unwrap();
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
 	}
 
 	/// A group dropped for good while still open below the end no longer holds it: the end

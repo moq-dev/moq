@@ -1496,8 +1496,9 @@ export class Producer {
 	// The keys from the lowest through the highest whose live copy failed unfinished for now and left
 	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
 	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
-	// it finishes or it is given up for good (see #cutBelow). One span, so nothing grows with the
-	// groups given up. Mirrors the Rust `TrackState::cut`.
+	// it finishes or it is given up for good, which retires the low end past it while the record still
+	// shows it (#retireCut). One span, so nothing grows with the groups given up; a key inside it that
+	// left the cache before the low end reached it holds the end too. Mirrors the Rust `TrackState::cut`.
 	#cut: Run | undefined;
 	// The cached groups' checked starts, sorted by key, so a first frame finds its
 	// neighbors' with a search.
@@ -1684,6 +1685,7 @@ export class Producer {
 	// `TrackState::change_drops`.
 	#setDrops(start: bigint, end: bigint, hole?: Hole): void {
 		this.#state.drops.set(start, end, hole);
+		this.#retireCut();
 		if (hole?.reason === "skip") {
 			const largest = this.#state.largest.peek()?.group;
 			if (largest !== undefined && start <= largest && largest < end && this.#state.largestGroup === "open") {
@@ -2833,6 +2835,8 @@ export class Producer {
 
 	// Take a cached group out of the cache lookups and its track's account.
 	#uncache(entry: CachedGroup, evicted = false): void {
+		// Judged while the entry still shows whether it finished.
+		this.#retireCut();
 		this.#cache.delete(entry);
 		const key = entry.group.start;
 		if (this.#cached.get(key) === entry) {
@@ -3766,31 +3770,38 @@ export class Producer {
 		this.#evictExpired(true);
 	}
 
+	// The lowest key in #cut still unresolved: no copy of it finished since, and it was not given up
+	// for good. Each step passes a cached group or a hole's run. Mirrors the Rust `TrackState::cut_from`.
+	#cutFrom(): bigint | undefined {
+		if (!this.#cut) return undefined;
+		let key = this.#cut.start;
+		while (key < this.#cut.end) {
+			const hole = holeEnd(this.#state.drops, key, true);
+			if (hole !== undefined) key = hole;
+			else if (this.#cached.get(key)?.group.closed.peek() === null) key += 1n;
+			else return key;
+		}
+		return undefined;
+	}
+
+	// Move #cut's low end past the keys resolved now, before the cache or the drops forget what
+	// resolved them. Mirrors the Rust `TrackState::retire_cut`.
+	#retireCut(): void {
+		const from = this.#cutFrom();
+		this.#cut = from === undefined || !this.#cut ? undefined : { start: from, end: this.#cut.end };
+	}
+
 	// Whether the declared end was reached, the pending tail owes nothing below it, and every
 	// cached group below it finished, so the track already holds everything it promised. An
 	// abort over a group the tail still owed cut it off, so readers get the error rather than
 	// a clean end without it. A failed fill answer holds nothing open, since the feed never
 	// promised it. Mirrors the Rust `is_settled`.
-	// Whether a key below `final` in #cut is unresolved: no copy of it finished since, and it was not
-	// given up for good. Each step passes a cached group or a hole's run. Mirrors the Rust
-	// `TrackState::cut_below`.
-	#cutBelow(final: bigint): boolean {
-		if (!this.#cut) return false;
-		let key = this.#cut.start;
-		while (key < this.#cut.end && key < final) {
-			const hole = holeEnd(this.#state.drops, key, true);
-			if (hole !== undefined) key = hole;
-			else if (this.#cached.get(key)?.group.closed.peek() === null) key += 1n;
-			else return true;
-		}
-		return false;
-	}
-
 	#settled(): boolean {
 		const end = this.#state.end.peek();
 		if (end === undefined) return false;
 		const final = finalKey(end.at);
-		if (this.#cutBelow(final)) return false;
+		const cut = this.#cutFrom();
+		if (cut !== undefined && cut < final) return false;
 		if (!reaches(this.#received, this.#state.drops, end) || this.#owes(final)) return false;
 		for (const { group, fetched } of this.#cache) {
 			// The end does not wait for a key given up for good, whatever copy of it failed.

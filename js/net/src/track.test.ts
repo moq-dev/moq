@@ -4294,6 +4294,32 @@ test("a resolved cut releases the end", async () => {
 	}
 });
 
+// As in Rust, a cut resolved by a whole copy stays resolved once the cache lets that copy go.
+test("a resolved cut outlives its copy", async () => {
+	const clock = manualTime(10_000);
+	try {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+		const last = hooks.appendNext(producer);
+		last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+		last.finish();
+		head.abort();
+		const refill = hooks.createEmpty(producer, 0n);
+		refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+		refill.finish();
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		await settle();
+		expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+
+		producer.finishAt({ group: 2n, frame: 0 });
+		await settle();
+		expect(producer.closed.peek()).toBeNull();
+	} finally {
+		clock.installed.close();
+	}
+});
+
 test("finish is not terminal: closed settles once the groups below the end finish", async () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
