@@ -1051,6 +1051,8 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/** Whether the received feed left a scoped drop that its copy can still recover. */
+	hasScopedDrops: (producer: Producer) => boolean;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
@@ -1354,9 +1356,9 @@ export const hooks: {
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
-	 * Where a live join a subscriber placed at `placed` starts under `budget` milliseconds, as a
-	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
-	 * it. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
+	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
+	 * passes an unlimited budget so only the serving copy's own bound limits the history it
+	 * reports. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
 	 */
 	joinStart: (subscriber: Subscriber, placed: bigint, budget: number, vouch?: boolean) => bigint;
 	/**
@@ -1888,6 +1890,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	loseTrackGroups: () => {
+		throw new Error("track.ts not loaded");
+	},
+	hasScopedDrops: () => {
 		throw new Error("track.ts not loaded");
 	},
 	dropTrackGroups: () => {

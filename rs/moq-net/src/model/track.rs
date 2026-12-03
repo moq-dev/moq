@@ -743,9 +743,9 @@ pub(crate) enum SourceStart {
 struct JoinAnswer {
 	/// The group the join starts at, `None` for nothing to deliver.
 	start: Option<u64>,
-	/// The narrowest `max` the range was asked under before its answer, as a budget: the
-	/// publisher starts a join past the groups its `max` expired, so the start holds only for a
-	/// reader within it.
+	/// The narrowest `max` the range was asked under before its answer, as a budget: a relay
+	/// answering it starts no lower than the groups its own copy's max age bound expired, a bound
+	/// that `max` may have set, so the start holds only for a reader within it.
 	budget: Duration,
 	/// When it was recorded, by the join tick (see [`demand::Prefs::since`]): a reader that
 	/// began waiting later takes only a newer answer, since the live edge moved on.
@@ -2472,8 +2472,10 @@ impl TrackState {
 		});
 	}
 
-	/// Forget every run held as stale; see [`Producer::supersede_stale`].
+	/// Forget every run held as stale, and every run the replaced subscription dropped for
+	/// itself alone; see [`Producer::supersede_stale`].
 	fn supersede_stale(&mut self) -> RangeSet<u64> {
+		self.lost.forget_dropped();
 		let stale: RangeSet<u64> = self
 			.drops
 			.iter()
@@ -2731,10 +2733,8 @@ impl TrackState {
 		self.bill_arrivals();
 	}
 
-	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
-	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
-	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// Nothing below the tail's floor is accounted, since nothing waits on it.
+	/// Account `run`, which the upstream subscription dropped for itself alone: an ordered
+	/// read need not wait on those keys, and a reader still owed one asks for history.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
 		self.account_given(run.clone(), &RangeSet::new());
 		let now = self.cache.pool().now_wall();
@@ -2887,7 +2887,7 @@ impl TrackState {
 		}
 
 		// TODO once we have drop notifications, check if index == final_key.
-		if self.is_complete() {
+		if self.is_complete() && !self.awaits_time_answer(window) {
 			Poll::Ready(Ok(false))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
@@ -2936,8 +2936,9 @@ impl TrackState {
 		// Once nothing more is in range: an abort before the end settled cut the track
 		// off. One after it is a clean end (see `is_complete`), as is reaching the end.
 		let end = || match self.outcome.cut_off() {
-			Some(err) => Err(err.clone()),
-			None => Ok(None),
+			Some(err) => Poll::Ready(Err(err.clone())),
+			None if self.awaits_time_answer(window) => Poll::Pending,
+			None => Poll::Ready(Ok(None)),
 		};
 
 		// If the exclusive end is already at or below where we'd resume, no
@@ -2954,7 +2955,7 @@ impl TrackState {
 			&& cap <= next_key
 		{
 			if closed || self.final_key().is_some() {
-				return Poll::Ready(end());
+				return end();
 			}
 			return Poll::Pending;
 		}
@@ -2978,7 +2979,7 @@ impl TrackState {
 		// so an aborted track drains what finished first.
 		// This is the cursor the ordered reader uses.
 		if closed || self.is_complete() || self.final_key().is_some_and(|fin| next_key >= fin) {
-			return Poll::Ready(end());
+			return end();
 		}
 		Poll::Pending
 	}
@@ -4762,11 +4763,12 @@ impl TrackState {
 			if folds.is_some_and(|folds| now >= folds) {
 				continue;
 			}
-			let found = self
-				.drops
-				.gaps(&gap)
-				.flat_map(|open| self.outside_spans(open))
-				.find_map(|open| f(open, folds));
+			let found = self.drops.gaps(&gap).find_map(|open| {
+				self.lost
+					.not_dropped(&open)
+					.flat_map(|open| self.outside_spans(open))
+					.find_map(|open| f(open, folds))
+			});
 			if found.is_some() {
 				return found;
 			}
@@ -4959,6 +4961,15 @@ impl TrackState {
 			Outcome::Aborted { end, .. } => end.as_ref().is_some_and(End::settled),
 			Outcome::Open | Outcome::Dropped { .. } => false,
 		}
+	}
+
+	/// An ended wire copy can still place time ranges through an upstream probe.
+	fn awaits_time_answer(&self, window: &Window) -> bool {
+		self.anchors == Anchors::Wire
+			&& !self.starts_at_keys
+			&& !self.outcome.is_final()
+			&& window.asks().next().is_some()
+			&& self.fills.read().has_handlers()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
@@ -6994,8 +7005,9 @@ impl Producer {
 		self.state.read().unholdable(groups)
 	}
 
-	/// Forget every run held as stale: a new upstream subscription judges them afresh, and
-	/// may deliver them, so they are unknown again, and a reader that wants one fills it.
+	/// Forget every run held as stale, and every run the subscription it replaces dropped for
+	/// itself alone: a new upstream subscription judges them afresh, and may deliver them, so
+	/// they are unknown again, and a reader that wants one fills it.
 	/// Returns the runs forgotten; a group that arrived since its stale drop replaced it, so
 	/// it is not among them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -11766,8 +11778,11 @@ struct DropCursor {
 	/// The [`TrackState::drops_changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	seen: u64,
-	/// The window's groups as of [`Self::scanned`]'s revision, so a window that only grew
+	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew
 	/// since folds in what it gained rather than rescanning the span.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	missable: Option<Cover>,
+	/// The corresponding full window, whose keys a declared skip can settle.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	groups: Option<Cover>,
 	/// The budget and coverage of the last drift judged, which settle received stale runs
@@ -11782,6 +11797,7 @@ impl DropCursor {
 		Self {
 			scanned: None,
 			seen: 0,
+			missable: None,
 			groups: None,
 			drift: None,
 		}
@@ -11807,16 +11823,24 @@ impl DropCursor {
 		span: &ops::Range<u64>,
 	) -> Option<Vec<ops::Range<u64>>> {
 		let last = span.end.checked_sub(1).filter(|last| *last >= span.start);
-		let (groups, old) = (window.groups()?, self.groups.as_ref()?);
-		let mut grown: Vec<_> = match last {
-			// Losing a group of the span may leave a reported run no longer owed.
-			Some(last) if old.gained(groups, span.start, last).is_empty() => groups.gained(old, span.start, last),
-			Some(_) => return None,
-			None => Vec::new(),
+		// A skip proves there is no group below a time anchor, even outside its missable
+		// keys, so its scan also depends on the full window.
+		let mut grown = Vec::new();
+		if let Some(last) = last {
+			for (new, old) in [
+				(window.groups()?, self.groups.as_ref()?),
+				(window.missable_groups()?, self.missable.as_ref()?),
+			] {
+				if !old.gained(new, span.start, last).is_empty() {
+					return None;
+				}
+				grown.extend(
+					new.gained(old, span.start, last)
+						.into_iter()
+						.map(|run| *run.start()..run.end().saturating_add(1)),
+				);
+			}
 		}
-		.into_iter()
-		.map(|run| *run.start()..run.end().saturating_add(1))
-		.collect();
 		let settling = match (old_drift, &self.drift) {
 			(None, None) => None,
 			(Some((old_budget, old)), Some((budget, new))) if old_budget == budget => settling(old, new)?,
@@ -11864,6 +11888,7 @@ impl DropCursor {
 			_ => None,
 		};
 		self.scanned = Some(scan);
+		self.missable = window.missable_groups().cloned();
 		self.groups = window.groups().cloned();
 		let changed: Vec<ops::Range<u64>> = match grown {
 			Some(grown) => state.drops_changes.since(self.seen).chain(grown).collect(),
@@ -11938,7 +11963,13 @@ impl DropCursor {
 			};
 			// Only what this subscriber asked for is owed: the first run of its ranges in it,
 			// the rest of the range waiting its turn.
-			let Some(clipped) = window.clip(range.start.max(span.start)..range.end.min(span.end)) else {
+			let from = range.start.max(span.start);
+			let end = range.end.min(span.end);
+			let clipped = match pending.hole {
+				Hole::Skip => window.clip(from..end),
+				_ => window.clip_missable(from..end),
+			};
+			let Some(clipped) = clipped else {
 				continue;
 			};
 			if clipped.end < range.end {
@@ -12414,6 +12445,9 @@ impl Cursor {
 		let given_up = self.misses.as_ref().map(|misses| misses.given_up());
 		let coverage = self.coverage();
 		let state = self.state.read();
+		if state.awaits_time_answer(window) {
+			return None;
+		}
 		let budget = window.budget().clamped(state.max_age_bound());
 		let mut unproven = RangeSet::new();
 		let mut accounted = |gap: ops::Range<u64>| {
@@ -14726,7 +14760,7 @@ impl Subscriber {
 				polled
 			}
 			Inner::Resume(resume, logical) => {
-				let polled = resume.poll_peek_group(ordered, pick, self.parks, &mut logical.record.delivered, waiter);
+				let polled = resume.poll_peek_group(ordered, pick, self.parks, &mut logical.record, waiter);
 				polled.map(|res| res.map(|candidate| candidate.map(|candidate| Reserved::Resume(Box::new(candidate)))))
 			}
 		}
@@ -15528,7 +15562,7 @@ impl Subscriber {
 				taken
 			}
 			Inner::Resume(resume, logical) => {
-				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending()).collect();
+				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending(logical.key_order)).collect();
 				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
 				taken
 			}
@@ -15573,9 +15607,9 @@ impl Subscriber {
 		}
 	}
 
-	/// Where a live join this subscriber placed at `placed` starts under `budget`, as a
-	/// publisher reports it: past the groups the budget expired, unless an upstream's answer
-	/// placed it; see [`TrackState::join_start`].
+	/// Where a live join placed at `placed` starts under `budget`. A publisher passes
+	/// [`Duration::MAX`] so only the serving copy's own bound limits the history it
+	/// reports. See [`TrackState::join_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		match &self.inner {
@@ -15940,7 +15974,7 @@ impl Subscriber {
 				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
 					return Poll::Ready(next);
 				}
-				if let Some(next) = logical.record.next_pending() {
+				if let Some(next) = logical.record.next_pending(logical.key_order) {
 					return Poll::Ready(next);
 				}
 				// Letting a copy go may keep its skips, which the next turn reports.
@@ -16605,9 +16639,8 @@ pub struct Ordered {
 	inner: Subscriber,
 	/// A group read and not yet returned, because a gap below it goes first.
 	held: Option<Box<group::Consumer>>,
-	/// The gaps found and not yet returned, as `start => (end, error)`. They never overlap, and
-	/// a drop found while others wait goes in order among them.
-	gaps: BTreeMap<u64, (u64, Error)>,
+	/// The gaps found and not yet returned, with the verdict that may still be withdrawn.
+	gaps: BTreeMap<u64, (u64, Hole)>,
 	/// One past the highest key returned, as a group or the end of a gap.
 	at: u64,
 	/// Whether the drop record exists. It holds only what happened after it began, so it
@@ -16841,32 +16874,47 @@ impl Ordered {
 	fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
 		// The fields borrow apart, so the map is walked in place and the walk stops at the
 		// first gap the ranges cover.
-		let Self { inner, gaps, .. } = self;
-		gaps.iter().find_map(|(start, (end, _))| {
-			let runs = inner.placed_in_range(*start, *end);
-			Some((*start, runs.into_iter().next()?))
-		})
+		let mut budget = None;
+		loop {
+			let (at, mut span, stale) = self.gaps.iter().find_map(|(start, (end, hole))| {
+				let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
+				Some((*start, span, hole.stale_budget()))
+			})?;
+			// A front can buffer several of its copy's OLD reports before returning any of
+			// them. The copy has already moved past those keys, so it cannot withdraw them
+			// for us as a plain cursor does. Judge the head again before returning it.
+			if let (Some(stale), Inner::Resume(resume, logical)) = (stale, &mut self.inner.inner) {
+				let (within, end) = budget.get_or_insert_with(|| resume.gap_budget()).stretch(span.start);
+				span.end = end.map_or(span.end, |end| span.end.min(end));
+				if within > stale {
+					logical.record.untell(span.clone());
+					self.cut_gap(at, span.start, span.end);
+					continue;
+				}
+			}
+			return Some((at, span));
+		}
 	}
 
 	/// Take `given` from the gap `lowest_gap` found, as an item. What lies from `resume` on stays
 	/// a gap, to be clipped and returned later, as does what lies below `given`.
 	fn take_gap(&mut self, at: u64, given: ops::Range<u64>, resume: u64) -> Item {
-		let error = self.cut_gap(at, given.start, resume);
-		self.give(given, error)
+		let hole = self.cut_gap(at, given.start, resume);
+		self.give(given, hole.error().into())
 	}
 
 	/// Remove `from..resume` from the gap held at `at`, returning its error. What lies below
 	/// `from`, which the ranges leave out, and from `resume` on stay gaps, to be clipped and
 	/// returned later.
-	fn cut_gap(&mut self, at: u64, from: u64, resume: u64) -> Error {
-		let (end, error) = self.gaps.remove(&at).expect("the lowest gap is held");
+	fn cut_gap(&mut self, at: u64, from: u64, resume: u64) -> Hole {
+		let (end, hole) = self.gaps.remove(&at).expect("the lowest gap is held");
 		if at < from {
-			self.gaps.insert(at, (from, error.clone()));
+			self.gaps.insert(at, (from, hole.clone()));
 		}
 		if end > resume {
-			self.gaps.insert(resume, (end, error.clone()));
+			self.gaps.insert(resume, (end, hole.clone()));
 		}
-		error
+		hole
 	}
 
 	/// Look for every drop recorded, in whatever order they come.
@@ -16888,7 +16936,7 @@ impl Ordered {
 				Hole::Drop | Hole::Old { .. } => {
 					// A final drop replaces a stale one still waiting, rather than overlap it.
 					self.forget_gaps(range.clone());
-					self.gaps.insert(range.start, (range.end, hole.error().into()));
+					self.gaps.insert(range.start, (range.end, hole));
 				}
 				// A skip was never a group: nothing was given up, and it replaces a drop
 				// still waiting.
@@ -22834,6 +22882,51 @@ mod test {
 		}
 	}
 
+	/// A disjoint drop before an unknown feed's first arrival does not lower its tail floor.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_drop_does_not_lower_an_unknown_feed_floor() {
+		let producer = received_producer(Info::timed());
+		write_group(&producer, 4000);
+		producer.drop_received(0..3000);
+		assert_eq!(producer.state.read().tail_floor(), 4000);
+	}
+
+	/// A new upstream subscription forgets the drops its predecessor made for itself alone:
+	/// the new one may deliver those groups.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_new_subscription_forgets_its_predecessors_drops() {
+		let producer = received_producer(Info::timed());
+		write_group(&producer, 0);
+		producer.drop_received(1..3);
+		assert!(producer.state.read().lost.holds(1..=2));
+		producer.supersede_stale();
+		assert!(!producer.state.read().lost.holds(1..=2));
+	}
+
+	/// An answer below the requested time may name a key the subscription then drops.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_ordered_read_passes_its_dropped_time_start() {
+		let mut producer = received_producer(Info::timed());
+		producer.anchored();
+		producer.proven();
+		producer.start_resolved(4000).unwrap();
+		write_group(&producer, 4000);
+		let mut ordered = producer.subscribe(from_time(2500)).ordered();
+		assert_eq!(held_next(&mut ordered), None, "waits for the time answer");
+		// The publisher can give up keys before the pending time range's START
+		// reaches the relay and lowers the feed's requested floor.
+		producer.request_start(Some(2500)).unwrap();
+		producer.drop_received(0..3000);
+		producer.start_resolved(0).unwrap();
+		producer.time_starts([(2500, Some(0))]);
+		producer.skip_received(3000..4000);
+		assert_eq!(held_next(&mut ordered), Some(Err(0..3000)));
+		assert_eq!(held_next(&mut ordered), Some(Ok(4000)));
+	}
+
 	/// A lite-07 copy that evicted the group containing a time start places it where its
 	/// upstream answers the range asked from that time: an ordered read goes on rather than
 	/// wait for a group that came and went.
@@ -23670,8 +23763,8 @@ mod test {
 	}
 
 	/// Readers waiting on the same join share its answer within the `max` it was asked under,
-	/// since the publisher starts a join past the groups its `max` expired: a wider reader asks
-	/// again. The copy asks it upstream once, under the widest.
+	/// since that `max` may have bounded the answering relay's copy. A wider reader asks
+	/// again. The copy asks upstream once, under the widest.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_received_copy_shares_a_join_answer_within_its_budget() {
@@ -29237,9 +29330,9 @@ mod test {
 	fn a_buffered_gap_gives_way_to_what_replaces_it() {
 		let producer = received_producer(None);
 		let mut ordered = producer.subscribe(replay()).ordered();
-		ordered.gaps.insert(4, (8, StreamError::Old.into()));
+		ordered.gaps.insert(4, (8, Hole::superseded()));
 		ordered.forget_gaps(5..7);
-		ordered.gaps.insert(5, (7, StreamError::DeliveryTimeout.into()));
+		ordered.gaps.insert(5, (7, Hole::Drop));
 		let held: Vec<_> = ordered.gaps.iter().map(|(start, (end, _))| (*start, *end)).collect();
 		assert_eq!(held, [(4, 5), (5, 7), (7, 8)]);
 		ordered.forget_gaps(0..100);
@@ -44583,39 +44676,48 @@ mod test {
 		assert_eq!(fill.wanted(), Some(0));
 	}
 
-	/// A fetch of a group above the newest held, below the largest the upstream reported, that
-	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
-	/// rather than wait on a subscription that never delivers it.
+	/// A fetch can ask for a group above the newest held once the live feed drops it.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_fetch_asks_a_group_its_feed_dropped_stale() {
-		let (producer, _pool) = pooled_producer(1 << 40);
-		producer.received();
-		let dynamic = producer.requests();
-		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
-			.unwrap();
-		group.finish().unwrap();
-		producer.report_largest(Position::group(2), false);
-		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
-		producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
-		let mut fetch = producer.subscribe(Subscription {
-			history: true,
-			placed: [(0, 1)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(1),
-				end: Some(1),
-				..Default::default()
-			}])
-		});
-		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
-		let fill = dynamic
-			.requested_fill()
-			.now_or_never()
-			.expect("the stale group is asked")
-			.unwrap();
-		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	async fn a_fetch_asks_a_group_its_feed_dropped() {
+		for (scoped, pending) in [(false, false), (true, false), (true, true)] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+				.unwrap();
+			group.finish().unwrap();
+			producer.report_largest(Position::group(2), false);
+			producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+			if pending {
+				producer.request_start(None).unwrap();
+			}
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 1)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(1),
+					end: Some(1),
+					..Default::default()
+				}])
+			});
+			assert_eq!(read_now(&mut fetch, false), None, "the feed still brings it");
+			assert!(dynamic.requested_fill().now_or_never().is_none());
+			if scoped {
+				producer.drop_received(1..2);
+			} else {
+				producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+			}
+			assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.unwrap_or_else(|| panic!("the dropped group is asked: scoped {scoped}, pending {pending}"))
+				.unwrap();
+			assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+		}
 	}
 
 	/// A fetch waiting on a group above the newest held, below the largest the upstream
