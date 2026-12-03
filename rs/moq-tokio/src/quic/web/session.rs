@@ -12,12 +12,13 @@ use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
+use web_transport_proto::{Frame, StreamUni, VarInt};
 
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, Connected, Error, Settings, recv::Stream as RecvStream, send::Stream as SendStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	send::Stream as SendStream,
 };
 
 /// An established WebTransport session, acting like a full QUIC connection. See
