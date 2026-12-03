@@ -305,14 +305,16 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ `relay-lost-range-update` no lo
 
 Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed `relay-lost-range-update`, so the quest is deleted rather than moved to m3.
 
-Decided 2026-12-02 (maintainer, /quest-run): ✅ the two remaining lite-07 proof families ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) keep gating the freeze, and only a counterexample that needs a lite-07 wire change blocks it (implementation fixes go to m3), since this area changed the wire on 2026-12-02 ([moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307)'s history-floor start) and [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) may need another; #10346 is settled before the freeze. The release reviews that need no frozen wire (api-review, feature-review, feature-flags) start now instead of after m2 (rejected: keeping every release review behind m2; moving the proofs to m4 and freezing without them).
+Decided 2026-12-02 (maintainer, /quest-run): ✅ the two remaining lite-07 proof families ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) keep gating the freeze, and only a counterexample that needs a lite-07 wire change blocks it (implementation fixes go to m3), since this area changed the wire on 2026-12-02 ([moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307)'s history-floor start) and [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) may need another; #10346 is settled before the freeze. The release reviews that need no frozen wire (api-review, feature-review, feature-flags) start now instead of after m2 (rejected: keeping every release review behind m2; moving the proofs to m4 and freezing without them).
 
 Decided 2026-12-02 (maintainer, `/quest-import` pre-`0.22.0` triage): ✅ [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) needs no `moq-lite-07` wire change: `Joined(start, 0, max_age)` with `Position(end, 0)` `End` is already valid on the lite-07 wire and combines with a local arrival-order staleness hold in [widened-recovery-max-age](/quest/m3/widened-recovery-max-age.md) (`m3`), clearing this quest's `#10346` wait (rejected: blocking freeze on a wire change).
+
+Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10443](https://github.com/moq-dev/moq/issues/10443)): ✅ [claim-advance-race](/quest/m2/claim-advance-race.md) joins `m2` and gates freeze, stopping `claim.advance()` identity rotation on job retirement and giving each job's stream its own identity instead of lending the claim's identity (revising [moq-dev/moq#8063](https://github.com/moq-dev/moq/pull/8063); rejected: keeping `claim.advance()` with refusal tolerance).
 
 ## Required
 
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants/README.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
-- [Fix late SUBSCRIBE_DROP recovery aborts and JS drop/OLD naming](/quest/m2/lite07-drop-and-js-naming.md) - aligns late `SUBSCRIBE_DROP` handling and JS `DROP`/`OLD` naming and queued budget capture before freeze
+- [Keep a claim's routing identity stable when a job route retires](/quest/m2/claim-advance-race.md) - settles claim vs job identity semantics before lite-07 freezes
 
 
 ## Related

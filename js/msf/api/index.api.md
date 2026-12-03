@@ -6,6 +6,7 @@ import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
+import { ZodMiniInt } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
 import { ZodMiniOptional } from "zod/mini";
@@ -19,6 +20,8 @@ export type Catalog = infer<typeof CatalogSchema>;
 
 export const CatalogSchema: ZodMiniObject<{
 	ext: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, unknown>, Record<string, unknown>>>>;
+	generatedAt: ZodMiniOptional<ZodMiniInt>;
+	isComplete: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	tracks: ZodMiniArray<ZodMiniObject<{
 		altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
 		bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
@@ -65,6 +68,8 @@ export const CatalogSchema: ZodMiniObject<{
 		width: ZodMiniOptional<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>;
+
+export const DEFAULT_NAME: "catalog";
 
 export type Packaging = infer<typeof PackagingSchema>;
 

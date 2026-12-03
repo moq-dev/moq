@@ -10881,7 +10881,7 @@ async fn audio_subscribe_configuration_boundary() {
 
 #[tokio::test]
 async fn video_subscribe_configuration_boundary() {
-	use crate::video::{MoqVideoConsumer, MoqVideoDecoderOutput};
+	use crate::video::{MoqVideoConsumer, MoqVideoDecoderBackend, MoqVideoDecoderOutput};
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let _track = broadcast.publish_track("video".into(), None).unwrap();
 	let consumer = broadcast.consume().unwrap();
@@ -10919,6 +10919,20 @@ async fn video_subscribe_configuration_boundary() {
 		.await;
 		if supported {
 			result.unwrap().cancel();
+			// The named choice must reach the decoder even when automatic selection would work.
+			let named = MoqVideoConsumer::subscribe(
+				&consumer,
+				"video".into(),
+				config.clone(),
+				MoqVideoDecoderOutput {
+					backend: Some(MoqVideoDecoderBackend::Named {
+						name: "unknown-decoder".into(),
+					}),
+					..Default::default()
+				},
+			)
+			.await;
+			assert!(matches!(named, Err(MoqError::Video { .. })), "{codec}");
 			let missing =
 				MoqVideoConsumer::subscribe(&consumer, "missing".into(), config, MoqVideoDecoderOutput::default())
 					.await;
@@ -11261,11 +11275,15 @@ async fn subscribe_meta_reads_headers() {
 		.unwrap()
 		.expect("a group");
 	assert_eq!(read.start(), 0);
+	assert_eq!(read.index(), 0);
 	let mut headers = Vec::new();
 	while let Some(header) = kio::clock::timeout(TIMEOUT, read.next_header()).await.unwrap().unwrap() {
 		headers.push((header.size, micros(header.timestamp)));
+		assert_eq!(read.index(), headers.len() as u64);
 	}
 	assert_eq!(headers, [(3, 0), (0, 1)]);
+	read.cancel();
+	assert_eq!(read.index(), 2);
 
 	track.finish().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();

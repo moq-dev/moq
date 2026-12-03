@@ -43,7 +43,7 @@ Decided 2026-11-17 (maintainer, `/quest-plan`):
 - ✅ A structured transcript format replaces WebVTT as the output (rejected:
   WebVTT; WebVTT plus a JSON track). Why: WebVTT has no interim or final
   state, confidence, or machine-readable words, which AI consumers want;
-  exporters still write WebVTT. See [the format](/quest/m3/transcribe/format.md).
+  exporters still write WebVTT. See [the format](/drafts/draft-lcurley-moq-hang.md).
 - ✅ Provider backends behind one interface, and a hosted one first
   (rejected: self-hosted first). Word timing is optional, filled by backends
   that return it. A self-hosted backend follows
@@ -70,7 +70,7 @@ Decided 2026-11-23 (maintainer, `/quest-run`):
   fixed windows on the source clock; following the source video's groups;
   splitting near 10 s). This replaces "group fetches mirror the source's", as
   groups are now addressed by their start time and a source's audio groups
-  are often one packet each. [The format](/quest/m3/transcribe/format.md)
+  are often one packet each. [The format](/drafts/draft-lcurley-moq-hang.md)
   says how a late joiner gets the open utterance, and
   [the crate](/quest/m3/transcribe/crate.md) how a fetch answers a past span.
 - ✅ `role: "caption"` for the source-language transcript (rejected: a new

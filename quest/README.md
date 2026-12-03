@@ -58,9 +58,9 @@ focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
 only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
 needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
-blockers: moq's release checks, which every release candidate runs on itself
-(decided 2026-12-01), the failures and flakes that turn them red, and the
-cut's other m0 `Required` entries. m2 holds the breaking changes
+blockers: the failures and flakes that turn moq's release checks red, and the
+cut's other m0 `Required` entries (the release checks themselves left m0 and
+the cut on 2026-12-03). m2 holds the breaking changes
 and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
@@ -152,7 +152,7 @@ Critical fixes continue to reach the existing release through backports.
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m0/release-checks.md) lists) is filed
+another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
 in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or

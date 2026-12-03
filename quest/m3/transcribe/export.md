@@ -45,7 +45,3 @@ requires.
 
 Public API: new `moq export` sinks, and text renditions in each exporter's
 output. Wire: none.
-
-## Required
-
-- [A structured transcript text format](/quest/m3/transcribe/format.md) - the rendition this converts

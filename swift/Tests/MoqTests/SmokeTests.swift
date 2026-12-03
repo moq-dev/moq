@@ -735,6 +735,7 @@ final class SmokeTests: XCTestCase {
             for try await header in group {
                 headers.append(header)
             }
+            XCTAssertEqual(group.index, 2)
         }
         XCTAssertEqual(starts, [0])
         XCTAssertEqual(headers.map(\.size), [3, 0])
@@ -1247,7 +1248,10 @@ final class SmokeTests: XCTestCase {
         let catalog = try XCTUnwrap(nextCatalog)
         let rendition = try XCTUnwrap(catalog.video["camera"])
 
-        let decoder = try await Video.Consumer.subscribe(broadcast: consumer, id: "camera", rendition: rendition)
+        let delay = Delay(min: nil, max: nil)
+        let output = Video.DecoderOutput(delay: delay, backend: .software)
+        let decoder = try await Video.Consumer.subscribe(
+            broadcast: consumer, id: "camera", rendition: rendition, output: output)
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {

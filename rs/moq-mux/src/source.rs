@@ -157,7 +157,7 @@ impl Source {
 	}
 
 	/// The counters an export reading rendition `name` bumps.
-	pub(crate) fn received(&self, name: &str) -> Arc<crate::stats::Received> {
+	pub fn received(&self, name: &str) -> Arc<crate::report::Received> {
 		self.received.track(name)
 	}
 

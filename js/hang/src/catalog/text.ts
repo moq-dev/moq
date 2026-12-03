@@ -8,7 +8,7 @@ import { renditions } from "./section.ts";
  * The cue serialization format of a text track, mirroring the Rust `TextFormat`.
  *
  * Known values are `"vtt"` (WebVTT), `"ttml"` (one complete TTML/IMSC1 document per frame, clipped
- * to the frame, whose `body` begins at the frame timestamp), and `"utf8"` (raw text). Any other
+ * to the frame, whose `body` begins at the frame timestamp), `"utf8"` (raw text), and `"transcript"` (a JSON segment revision). Any other
  * string is an unrecognized format the consumer should ignore. The frame timestamp always carries
  * the cue's start time, so a relay never parses the payload.
  */
@@ -40,7 +40,7 @@ export const TextConfigSchema = z.object({
 	// catalog). Absent means the ID is the track name. Resolve it with `track`.
 	track: z.optional(z.string()),
 
-	// The cue serialization format: "vtt" | "ttml" | "utf8" | (unknown).
+	// The cue serialization format: "vtt" | "ttml" | "utf8" | "transcript" | (unknown).
 	format: TextFormatSchema,
 
 	// The accessibility role, defaulting to "subtitle".
@@ -90,3 +90,54 @@ export type Text = z.infer<typeof TextSchema>;
 export type TextConfig = z.infer<typeof TextConfigSchema>;
 /** The accessibility role of a text track. */
 export type TextRole = z.infer<typeof TextRoleSchema>;
+
+const seconds = z.number().check(z.nonnegative());
+const confidence = z.optional(z.number().check(z.gte(0), z.lte(1)));
+const index = z.int().check(z.nonnegative());
+const word = z
+	.object({
+		text: z.string(),
+		start: seconds,
+		end: seconds,
+		speaker: z.optional(index),
+		confidence,
+	})
+	.check(z.refine((w) => w.end >= w.start, "word ends before it starts"));
+
+/** One JSON revision of an utterance's segment. */
+export const TranscriptSchema = z
+	.object({
+		id: index,
+		final: z.boolean(),
+		text: z.string(),
+		start: seconds,
+		end: seconds,
+		lang: z.optional(z.string()),
+		speaker: z.optional(index),
+		words: z.optional(z.array(word)),
+		entities: z.optional(
+			z.array(
+				z.object({
+					label: z.string(),
+					value: z.string(),
+					start_word: index,
+					end_word: index,
+					confidence,
+				}),
+			),
+		),
+	})
+	.check(
+		z.refine((s) => s.end >= s.start, "segment ends before it starts"),
+		z.refine(
+			({ entities, words, final }) =>
+				!entities ||
+				(final &&
+					words !== undefined &&
+					entities.every((e) => e.start_word < e.end_word && e.end_word <= words.length)),
+			"invalid transcript entity range",
+		),
+	);
+
+/** The newest text and timing for a segment within one utterance. */
+export type Transcript = z.infer<typeof TranscriptSchema>;

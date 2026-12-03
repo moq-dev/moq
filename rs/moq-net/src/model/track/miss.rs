@@ -198,8 +198,7 @@ impl Stale {
 	}
 }
 
-/// A run of misses the reader gives up, for the drop cursor to name, with the budget it was
-/// judged stale under when that is why.
+/// A run of misses the reader gives up, with the verdict the drop cursor names.
 pub(super) type GivenUp = Vec<(ops::Range<u64>, Hole)>;
 
 /// The joins whose fills changed their answer, recorded by each join's own waiter before it
@@ -968,7 +967,8 @@ impl Misses {
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A fetch still judges the
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
-		// upstream range waiting past the live edge holds back none of them.
+		// upstream range waiting past the live edge holds back none of them. A group the
+		// subscription already dropped can also be filled.
 		let unresolved = match (&state.start, &state.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) => return asks,
@@ -982,7 +982,10 @@ impl Misses {
 		// than the upstream's budget changes none. See `TrackState::unfed`. Only runs above the newest
 		// group need a look.
 		let unknown = self.unknown(state, drift);
-		let Some(newest) = state.newest_produced.max(bound).max(unknown) else {
+		// A subscription can account for a group without delivering it. A reader still
+		// owed it asks for history even if no group has arrived on the copy yet.
+		let dropped = state.lost.dropped.iter().next_back().map(|(run, _)| run.end - 1);
+		let Some(newest) = state.newest_produced.max(bound).max(unknown).max(dropped) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
@@ -1003,7 +1006,10 @@ impl Misses {
 				.into_iter()
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
-				set.remove(run.start..=run.end - 1);
+				let run = run.start.max(fed.start)..run.end.min(fed.end);
+				for covered in state.lost.not_dropped(&run) {
+					set.remove(covered.start..=covered.end - 1);
+				}
 			}
 			set
 		};
@@ -1413,7 +1419,7 @@ impl Misses {
 			.collect();
 		for (run, budget) in stale {
 			asks.remove(run.clone());
-			self.give_up_stale(run, budget, given_up);
+			self.give_up_stale(run, budget, drift, given_up);
 		}
 		asks
 	}
@@ -1595,7 +1601,7 @@ impl Misses {
 		for run in stale.iter() {
 			self.give_up(run.start..run.end.min(floor), given_up);
 			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
-				self.give_up_stale(run, budget, given_up);
+				self.give_up_stale(run, budget, drift, given_up);
 			}
 		}
 	}
@@ -1974,20 +1980,23 @@ impl Misses {
 	}
 
 	pub(super) fn give_up(&mut self, groups: ops::Range<u64>, given_up: &mut GivenUp) {
-		self.give_up_judged(groups, None, given_up);
-	}
-
-	/// Give up `groups` as stale under `budget`, a verdict a wider budget reverses.
-	fn give_up_stale(&mut self, groups: ops::Range<u64>, budget: Duration, given_up: &mut GivenUp) {
-		self.give_up_judged(groups, Some(Stale::own(budget)), given_up);
-	}
-
-	fn give_up_judged(&mut self, groups: ops::Range<u64>, stale: Option<Stale>, given_up: &mut GivenUp) {
 		if groups.is_empty() {
 			return;
 		}
-		self.hold_verdict(groups.clone(), stale);
-		given_up.push((groups, Hole::missed(stale.map(|stale| stale.budget))));
+		self.hold_verdict(groups.clone(), None);
+		given_up.push((groups, Hole::missed(None)));
+	}
+
+	/// Keep the expiry budget for reopening the miss and the reader's budget for naming it.
+	fn give_up_stale(&mut self, groups: ops::Range<u64>, budget: Duration, drift: &Drift, given_up: &mut GivenUp) {
+		self.hold_verdict(groups.clone(), Some(Stale::own(budget)));
+		if let Some(naming) = &drift.naming {
+			for (run, named) in naming.runs(groups) {
+				given_up.push((run, Hole::missed(Some(named))));
+			}
+		} else {
+			given_up.push((groups, Hole::missed(Some(budget))));
+		}
 	}
 
 	/// Hold `groups` as given up, judged stale as `stale` if it was, so it is never asked
@@ -2231,6 +2240,9 @@ impl TrackState {
 			for (dropped, _) in self.drops.overlapping(&(from..end)) {
 				awaited.remove(dropped.clone());
 			}
+			for (dropped, _) in self.lost.dropped.overlapping(&(from..end)) {
+				awaited.remove(dropped.clone());
+			}
 		}
 		(end.checked_sub(1), awaited)
 	}
@@ -2430,6 +2442,17 @@ impl Lost {
 		}
 		self.dropped.insert(run.clone(), now);
 		self.order.push_back((now, run));
+	}
+
+	/// Forget every run the feed dropped for itself: a new subscription replacing it may
+	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped(&mut self) {
+		self.dropped.clear();
+	}
+
+	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
+	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		self.dropped.gaps(run)
 	}
 
 	/// The cache holds `key` again.
@@ -2714,6 +2737,7 @@ mod tests {
 		let coverage = |cap: u64| Some((Cover::new(std::iter::once(0..=cap - 1)), Some(cap)));
 		let drift = |cap: u64| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: coverage(cap),
@@ -2769,6 +2793,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = |groups: ops::RangeInclusive<u64>| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((Cover::new(std::iter::once(groups)), Some(5))),
@@ -2824,6 +2849,7 @@ mod tests {
 		let groups = Cover::new(std::iter::once(0..=4));
 		let drift = |budget: Budget| Drift {
 			budget,
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((groups.clone(), Some(5))),
@@ -2889,6 +2915,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3033,6 +3060,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3072,7 +3100,7 @@ mod tests {
 			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
-		assert!(state.lookup.get(&2).is_some_and(|slot| slot.is_aborted()));
+		assert!(!state.lookup.contains_key(&2), "the track reclaims it at once");
 		let asks = misses.judge(
 			&state,
 			(0, 0, None),
@@ -3116,6 +3144,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3234,6 +3263,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3346,6 +3376,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3443,6 +3474,7 @@ mod tests {
 		edge.write_frame(frame(120)).unwrap();
 		let drift = Drift {
 			budget: Budget::uniform(Duration::from_millis(50)),
+			naming: None,
 			bound: None,
 			edge: track.state.read().drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3607,6 +3639,7 @@ mod tests {
 				let state = track.state.read();
 				let drift = Drift {
 					budget: budget.clone(),
+					naming: None,
 					bound: None,
 					edge: state.drift_edge(&servable),
 					coverage: None,
@@ -3735,6 +3768,7 @@ mod tests {
 					let state = track.state.read();
 					let drift = Drift {
 						budget: Budget::uniform(budget),
+						naming: None,
 						bound: None,
 						edge: state.drift_edge(&Servable::ALL),
 						coverage: None,

@@ -581,9 +581,9 @@ of `--follow`.
 
 `import --report` names a track in the catalog's `stats` section and reports
 what each rendition has written, about once a second while someone subscribes,
-with the connection's RTT, estimated send rate, and loss. It covers the stdin imports
-and `capture`, whose renditions also report the encoder's target bitrate and the
-video frames it fell behind on; the gateways, `archive`, and `ts --program all` refuse it.
+with the connection's RTT, estimated send rate, and loss. The stdin imports, capture, and
+HLS, RTMP, SRT, RTSP, and RTC gateways publish reports. Capture includes
+the encoder target bitrate and skipped audio or video frames.
 
 `import --echo-path <path>` solicits feedback from the same imports: it sets
 the catalog's `echo` path, resolved against the broadcast like a relative URL,
@@ -593,7 +593,11 @@ viewer could publish beneath: a segment holding `*`, or past 32 segments.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports and needs a hang catalog, so MSF refuses it.
+exports. `play --echo <name>` also reports decoder and playout counters.
+Both read feedback solicitations from a hang catalog.
+
+Archive imports replay the recorded tracks verbatim, including any publisher
+reports and catalog echo path. They refuse both `--report` and `--echo-path`.
 
 The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`

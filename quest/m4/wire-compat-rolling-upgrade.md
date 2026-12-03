@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - runs `just test wire-compat`
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - runs `just test wire-compat`
 
 ## Closes
 

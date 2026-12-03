@@ -956,6 +956,11 @@ export const hooks: {
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/**
+	 * Call `listener` as the datagram track ends, before it closes, with whether it finished
+	 * rather than aborted. Assigned by `datagram.ts`.
+	 */
+	onDatagramsEnd: (producer: datagram.Producer, listener: (finished: boolean) => void) => void;
 	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
 	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
@@ -1020,6 +1025,11 @@ export const hooks: {
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
+	 * Call `listener` as the producer is released, before its track closes, with whether it
+	 * finished: released cleanly at a declared end. Assigned by `track.ts`.
+	 */
+	onTrackRelease: (producer: Producer, listener: (finished: boolean) => void) => void;
+	/**
 	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
 	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the
 	 * declared end does not wait for them, and a relay serving this track forwards the drop. A skip
@@ -1041,6 +1051,8 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/** Whether the received feed left a scoped drop that its copy can still recover. */
+	hasScopedDrops: (producer: Producer) => boolean;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
@@ -1344,9 +1356,9 @@ export const hooks: {
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
-	 * Where a live join a subscriber placed at `placed` starts under `budget` milliseconds, as a
-	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
-	 * it. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
+	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
+	 * passes an unlimited budget so only the serving copy's own bound limits the history it
+	 * reports. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
 	 */
 	joinStart: (subscriber: Subscriber, placed: bigint, budget: number, vouch?: boolean) => bigint;
 	/**
@@ -1817,6 +1829,9 @@ export const hooks: {
 	datagramInfo: () => {
 		throw new Error("datagram module not loaded");
 	},
+	onDatagramsEnd: () => {
+		throw new Error("datagram module not loaded");
+	},
 	pendingDatagrams: () => {
 		throw new Error("datagram module not loaded");
 	},
@@ -1871,7 +1886,13 @@ export const hooks: {
 	trackFinished: () => {
 		throw new Error("track.ts not loaded");
 	},
+	onTrackRelease: () => {
+		throw new Error("track.ts not loaded");
+	},
 	loseTrackGroups: () => {
+		throw new Error("track.ts not loaded");
+	},
+	hasScopedDrops: () => {
 		throw new Error("track.ts not loaded");
 	},
 	dropTrackGroups: () => {

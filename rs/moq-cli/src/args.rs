@@ -799,14 +799,13 @@ pub struct Import {
 	latency_max: Option<moq_tokio::cli::Duration>,
 
 	/// Name a media report track in the catalog's `stats` section and fill it with what each
-	/// track has written, about once a second while subscribed. The stdin imports and capture
-	/// only.
+	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
 	#[usage(long)]
 	pub report: bool,
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). The stdin imports and capture only.
+	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -885,24 +884,22 @@ impl ImportSource {
 		})
 	}
 
-	/// Why the CLI can't add a section to this source's first catalog, or `None` when it can:
-	/// a stdin import's one catalog waits for its importer's tracks, and a capture's for its
-	/// encoders.
+	pub(crate) fn is_capture(&self) -> bool {
+		#[cfg(feature = "capture")]
+		if matches!(self, Self::Capture(_)) {
+			return true;
+		}
+		false
+	}
+
+	/// Why this source cannot add a section to its published catalog.
 	fn catalog_refusal(&self) -> Option<&'static str> {
 		match self {
 			Self::Ts(args) if args.program == Some(TsProgram::All) => {
 				Some("`import ts --program all` builds a catalog per program")
 			}
-			Self::Hls(_)
-			| Self::Rtmp(_)
-			| Self::Srt(_)
-			| Self::Rtsp(_)
-			| Self::Webrtc(_)
-			| Self::Rtc(_)
-			| Self::Archive(_) => Some("the gateway and archive imports build their own catalogs"),
-			#[cfg(feature = "capture")]
-			Self::Capture(_) => None,
-			Self::H264 | Self::Fmp4(_) | Self::Ts(_) | Self::Flv => None,
+			Self::Archive(_) => Some("the archive replays the recorded catalog verbatim"),
+			_ => None,
 		}
 	}
 
@@ -1817,9 +1814,9 @@ mod tests {
 		}
 	}
 
-	/// `--report` and `--echo-path` go where the CLI builds the one catalog they add a section to.
+	/// Locally built catalogs carry both sections, including catalogs built by gateway sessions.
 	#[test]
-	fn catalog_sections_need_a_catalog_the_cli_builds() {
+	fn media_imports_accept_catalog_sections() {
 		let import = |flags: &[&str], source: &[&str]| {
 			let argv = ["moq", "--connect", "http://relay", "--broadcast", "room", "import"];
 			Invocation::try_parse_from(argv.iter().chain(flags).chain(source).copied()).unwrap()
@@ -1831,19 +1828,17 @@ mod tests {
 				&["flv"],
 				&["h264"],
 				&["ts", "--program", "1"],
+				&["hls", "http://origin/master.m3u8"],
+				&["rtmp", "--listen", "127.0.0.1:1935"],
+				&["rtsp", "--connect", "rtsp://camera/stream"],
 			] {
 				import(flags, source).validate().unwrap();
 			}
 			#[cfg(feature = "capture")]
 			import(flags, &["capture"]).validate().unwrap();
-			for source in [
-				["ts", "--program", "all"].as_slice(),
-				&["hls", "http://origin/master.m3u8"],
-				&["rtmp", "--listen", "127.0.0.1:1935"],
-				&["rtsp", "--connect", "rtsp://camera/stream"],
-			] {
+			for source in [["ts", "--program", "all"].as_slice(), &["archive", "file:///recording"]] {
 				let err = import(flags, source).validate().unwrap_err().to_string();
-				assert!(err.contains(flags[0]), "{flags:?} {source:?}: {err}");
+				assert!(err.contains(flags[0]), "{source:?} {flags:?}: {err}");
 			}
 		}
 	}

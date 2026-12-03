@@ -161,4 +161,74 @@ describe("Preview.Renderer", () => {
 			}
 		}
 	});
+
+	it("never hands the renderer a frame it already replaced", async () => {
+		const draws: unknown[] = [];
+		const canvas = { width: 300, height: 150 } as HTMLCanvasElement;
+		Object.assign(canvas, {
+			getContext: () => ({
+				canvas,
+				fillStyle: "",
+				save: () => {},
+				restore: () => {},
+				fillRect: () => {},
+				setTransform: () => {},
+				drawImage: (image: unknown) => draws.push(image),
+			}),
+		});
+
+		// A frame whose clones share its lifetime, like a real VideoFrame: cloning a closed one throws.
+		const stale: number[] = [];
+		const capture = (id: number) => {
+			let open = true;
+			const frame = {
+				id,
+				timestamp: id,
+				displayWidth: 640,
+				displayHeight: 360,
+				clone() {
+					if (!open) {
+						stale.push(id);
+						throw new DOMException("closed", "InvalidStateError");
+					}
+					return { ...frame, close() {} };
+				},
+				close() {
+					open = false;
+				},
+			};
+			return frame as unknown as VideoFrame;
+		};
+
+		let push!: (frame: VideoFrame) => void;
+		const fanout = new Fanout(
+			new ReadableStream<VideoFrame>({
+				start: (controller) => {
+					push = (value) => controller.enqueue(value);
+				},
+			}),
+		);
+
+		const errors: unknown[] = [];
+		const originalError = console.error;
+		console.error = (...args: unknown[]) => errors.push(args);
+		const renderer = new Renderer({ canvas, frames: fanout, backend: "2d" });
+		try {
+			// Sweep the gap between captures so one lands while the renderer has a draw queued.
+			for (let id = 0; id < 20; id++) {
+				push(capture(id));
+				for (let tick = 0; tick < id % 10; tick++) await Promise.resolve();
+			}
+			await settle();
+			for (const callback of callbacks.splice(0)) callback(0);
+
+			expect(stale).toEqual([]);
+			expect(errors).toEqual([]);
+			expect((draws.at(-1) as { id: number } | undefined)?.id).toBe(19);
+		} finally {
+			console.error = originalError;
+			renderer.close();
+			fanout.close();
+		}
+	});
 });

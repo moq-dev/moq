@@ -59,6 +59,7 @@ pub(super) fn channel(
 		recycle,
 		free,
 		pending_gap: false,
+		pending_samples: 0,
 		lost: Gap::default(),
 		dropped: dropped.clone(),
 		channels,
@@ -108,6 +109,7 @@ struct Buffer {
 struct Filled {
 	data: Vec<f32>,
 	gap: bool,
+	dropped_samples: u64,
 	captured: Option<Instant>,
 	slot: usize,
 	recycle: HeapProd<Vec<f32>>,
@@ -137,6 +139,7 @@ pub(super) struct Writer {
 	recycle: Vec<RecycleSlot>,
 	free: Vec<Buffer>,
 	pending_gap: bool,
+	pending_samples: u64,
 	lost: Gap,
 	dropped: Arc<AtomicU64>,
 	channels: usize,
@@ -190,7 +193,7 @@ impl Writer {
 			let captured = self.capture;
 			self.advance_capture(input.len());
 			let Some(mut output) = self.take() else {
-				self.drop_one();
+				self.drop_one(input.len());
 				continue;
 			};
 
@@ -206,25 +209,29 @@ impl Writer {
 			let filled = Filled {
 				data: output.data,
 				gap: self.pending_gap,
+				dropped_samples: self.pending_samples,
 				captured,
 				slot: output.slot,
 				recycle,
 			};
 
 			match self.filled.try_push(filled) {
-				Ok(()) => self.pending_gap = false,
+				Ok(()) => {
+					self.pending_gap = false;
+					self.pending_samples = 0;
+				}
 				Err(filled) => {
 					self.restore(filled);
 					if !self.filled.read_is_held() {
 						return;
 					}
-					self.drop_one();
+					self.drop_one(input.len());
 				}
 			}
 		}
 
 		if complete != input.len() {
-			self.drop_one();
+			self.drop_one(input.len() - complete);
 		}
 	}
 
@@ -276,7 +283,8 @@ impl Writer {
 		self.capture = captured.checked_add(Duration::from_micros(micros));
 	}
 
-	fn drop_one(&mut self) {
+	fn drop_one(&mut self, samples: usize) {
+		self.pending_samples = self.pending_samples.saturating_add(samples as u64);
 		self.pending_gap = true;
 		#[cfg(all(feature = "capture", feature = "playback"))]
 		if let Some(aec) = &self.aec {
@@ -303,6 +311,7 @@ impl Reader {
 		Some(Samples::pooled(
 			filled.data,
 			filled.gap,
+			filled.dropped_samples,
 			filled.captured,
 			filled.recycle,
 		))

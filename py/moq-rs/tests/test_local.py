@@ -627,8 +627,12 @@ async def test_subscribe_meta_reads_headers():
     group.finish()
     track.finish()
 
+    groups = []
     async with meta:
-        groups = [(group.start, [header async for header in group]) async for group in meta]
+        async for group in meta:
+            assert group.index == 0
+            groups.append((group.start, [header async for header in group]))
+            assert group.index == 2
     assert groups == [
         (
             0,
@@ -1909,7 +1913,10 @@ async def test_decode_video_frame():
     track_name = next(iter(catalog.video))
     rendition = catalog.video[track_name]
 
-    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition)
+    delay = moq.Delay(max=None)
+    backend = cast(moq.video.DecoderBackend, moq.video.DecoderBackend.SOFTWARE())
+    output = moq.video.DecoderOutput(delay=delay, backend=backend)
+    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
