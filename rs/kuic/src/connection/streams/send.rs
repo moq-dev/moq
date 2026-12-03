@@ -78,11 +78,12 @@ impl Send {
 	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
 	/// splits off without copying.
 	pub(super) fn write(&mut self, data: &mut impl Buf, limit: u64) -> Result<Option<usize>, Error> {
-		if !self.is_writable() {
-			return Err(Error::Closed);
-		}
+		// A stop wins over the finish or reset it interrupted, as in `end`
 		if let Some(stop) = self.stopped {
 			return Err(Error::Stopped(stop.code()));
+		}
+		if !self.is_writable() {
+			return Err(Error::Closed);
 		}
 		// Nothing to queue, so neither flow control nor an empty STREAM frame is involved
 		if !data.has_remaining() {
@@ -439,8 +440,9 @@ impl<'a> Stream<'a> {
 	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
 	/// splits off without copying. Pending registers `waiter` until flow control or the send
 	/// buffer has room, the peer stops the stream, or it is finished, reset, or released. Fails
-	/// with [`Error::Stopped`] and the peer's code once the peer stopped it, and with
-	/// [`Error::ConnectionLost`] once the connection is lost.
+	/// with [`Error::Stopped`] and the code from then until [`Self::release`] once the stream
+	/// was stopped, even if it was since reset, and with [`Error::ConnectionLost`] once the
+	/// connection is lost.
 	///
 	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
 	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
@@ -482,7 +484,9 @@ impl<'a> Stream<'a> {
 
 		let limit = self.state.write_limit();
 		let max_data = self.state.max_send_data(self.id);
-		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
+		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
+			return Err(self.gone());
+		};
 		let was_pending = stream.is_pending();
 		let Some(written) = stream.write(data, limit)? else {
 			if limit == 0 {
@@ -522,6 +526,15 @@ impl<'a> Stream<'a> {
 		}
 		self.state.waits.wake_transmit();
 		Ok(Some(written))
+	}
+
+	/// Why a write or finish on a stream without state fails: the stop that ended it, which is
+	/// kept until [`Self::release`], or [`Error::Closed`]
+	fn gone(&self) -> Error {
+		match self.state.ends.get(&self.id) {
+			Some(&(End::Stopped(code), _)) => Error::Stopped(code),
+			_ => Error::Closed,
+		}
 	}
 
 	/// The code of the peer's STOP_SENDING, or `None` while it sent none
@@ -600,12 +613,15 @@ impl<'a> Stream<'a> {
 
 	/// Finish the stream, signalling that no more data will be sent
 	///
-	/// Fails with [`Error::Stopped`] and the peer's code once the peer stopped it, or with
-	/// [`Error::Closed`] once it was finished, reset, or released. If this fails, the peer never
+	/// Fails with [`Error::Stopped`] and the code once the stream was stopped, as
+	/// [`Self::poll_write`] does, or with [`Error::Closed`] once it was finished, reset, or
+	/// released. If this fails, the peer never
 	/// acknowledges a finish.
 	pub fn finish(&mut self) -> Result<(), Error> {
 		let max_data = self.state.max_send_data(self.id);
-		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
+		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
+			return Err(self.gone());
+		};
 		let was_pending = stream.is_pending();
 		stream.finish()?;
 		self.state.connection_blocked.swap_remove(&self.id);

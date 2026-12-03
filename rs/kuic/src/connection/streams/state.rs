@@ -2809,8 +2809,9 @@ mod tests {
 
 		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped(error_code)));
 
+		// The stop still wins once the stream was reset
 		stream.reset(0u32.into()).unwrap();
-		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Closed));
+		assert_eq!(stream.write(&mut &[][..]), Err(send::Error::Stopped(error_code)));
 
 		// A duplicate frame is a no-op, so it wakes nobody parked on the stream
 		let (write, end) = (Counter::new(), Counter::new());
