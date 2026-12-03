@@ -105,8 +105,8 @@ pub(super) struct Routes<'a> {
 	pub timed: &'a dyn Fn(u16) -> bool,
 	/// The program clock: PCR ticks summed since the first, as [`Import::now`](super::Import::now).
 	pub now: Option<u64>,
-	/// The identity a whole PAT names for the program, when it is not the one being read.
-	pub switched: &'a dyn Fn(&Pat) -> Option<Step>,
+	/// The PMT PID selected by a PAT, or the identity change it establishes.
+	pub association: &'a dyn Fn(&Pat) -> Result<Option<Pid>, Step>,
 	pub pmt: Option<&'a (Pid, SectionReassembler)>,
 	pub program: Option<u16>,
 	pub listed: &'a HashMap<Pid, Listing>,
@@ -359,7 +359,8 @@ impl Steps {
 		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
 		// The PAT never routes, so every later call peeks it again and repeats the restart.
 		if pid == Pid::PAT
-			&& let Some(step) = demux.pat_reader().push(pkt, &mut 0).as_ref().and_then(routes.switched)
+			&& let Some(pat) = demux.pat_reader().push(pkt, &mut 0)
+			&& let Err(step) = (routes.association)(&pat)
 		{
 			return Verdict::Restart(step);
 		}
@@ -511,36 +512,12 @@ impl Ahead {
 			if pid == Pid::PAT
 				&& let Some(pat) = self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
 			{
-				if (routes.switched)(&pat).is_some() {
-					// Route the unconfirmed prefix before the packet completing the new PAT.
+				let Ok(Some(pmt_pid)) = (routes.association)(&pat) else {
+					// Route the prefix and judge this PAT on the actual import.
 					return Some(Err(at));
-				}
-				if let Some(entry) = pat
-					.programs
-					.iter()
-					.find(|entry| Some(entry.program_number) == routes.program)
-					&& self.pmt.as_ref().is_none_or(|(pid, _)| *pid != entry.pmt_pid)
-				{
-					self.pmt = Some((entry.pmt_pid, SectionReassembler::default()));
-				}
-			}
-			if let Some((pmt_pid, reader)) = &mut self.pmt
-				&& pmt_pid.as_u16() == pid
-			{
-				let mut sections = Vec::new();
-				reader.push(pkt, &mut sections);
-				for section in sections {
-					if section.first() == Some(&psi::PMT_TABLE_ID)
-						&& psi::crc_ok(&section)
-						&& let Some(pmt) = Pmt::parse(&section)
-						&& Some(pmt.program_number) == routes.program
-					{
-						if pmt.pcr_pid.is_none() && self.pcr {
-							// The outstanding PCR vote can no longer arrive.
-							return Some(Err(end));
-						}
-						self.revise(&pmt, routes);
-					}
+				};
+				if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) {
+					self.pmt = Some((pmt_pid, SectionReassembler::default()));
 				}
 			}
 			let source = match &self.remap {
@@ -598,6 +575,27 @@ impl Ahead {
 				self.back.get_or_insert(by);
 			}
 			self.headers.apply(pid, marks.chain);
+
+			// The adaptation field belongs to the old routes; this payload's PMT applies after it.
+			if let Some((pmt_pid, reader)) = &mut self.pmt
+				&& pmt_pid.as_u16() == pid
+			{
+				let mut sections = Vec::new();
+				reader.push(pkt, &mut sections);
+				for section in sections {
+					if section.first() == Some(&psi::PMT_TABLE_ID)
+						&& psi::crc_ok(&section)
+						&& let Some(pmt) = Pmt::parse(&section)
+						&& pmt.matches(routes.program)
+					{
+						if pmt.pcr_pid.is_none() && self.pcr {
+							// The outstanding PCR vote can no longer arrive.
+							return Some(Err(end));
+						}
+						self.revise(&pmt, routes);
+					}
+				}
+			}
 
 			// A clock alone, such as one corrupt PCR, needs a stream to step with it.
 			if !self.pcr && self.pids.is_empty() && (self.stepped.is_none() || !self.heard.is_empty()) {
@@ -673,7 +671,7 @@ mod tests {
 			pcr_pid: Some(CLOCK),
 			timed: &timed,
 			now: None,
-			switched: &|_| None,
+			association: &|_| Ok(None),
 			pmt: None,
 			program: None,
 			listed: &HashMap::new(),

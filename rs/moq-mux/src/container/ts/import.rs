@@ -471,21 +471,26 @@ impl<E: catalog::Catalog> Import<E> {
 			};
 			let (program, identity) = (self.program, self.identity);
 			// A PAT whose selection fails switches nothing; routing it reports the failure.
-			let switched = |pat: &psi::Pat| {
-				let entry = select(program, pat).ok().flatten()?.0;
+			let association = |pat: &psi::Pat| {
+				let Some((entry, _)) = select(program, pat).ok().flatten() else {
+					return Ok(None);
+				};
 				let (transport_stream_id, program_number) = (pat.transport_stream_id, entry.program_number);
-				(identity? != (transport_stream_id, program_number)).then_some(super::Step::Identity {
-					transport_stream_id,
-					program_number,
-				})
+				if identity.is_some_and(|id| id != (transport_stream_id, program_number)) {
+					return Err(super::Step::Identity {
+						transport_stream_id,
+						program_number,
+					});
+				}
+				Ok(Some(entry.pmt_pid))
 			};
 			let routes = super::step::Routes {
 				pcr_pid: self.pcr_pid.map(|pid| pid.as_u16()),
 				timed: &timed,
 				now: self.liveness.now(),
-				switched: &switched,
+				association: &association,
 				pmt: self.pmt.as_ref(),
-				program: identity.map(|(_, number)| number),
+				program,
 				listed: &self.listed,
 			};
 			match self.steps.judge(demux, &routes) {
@@ -799,12 +804,7 @@ impl<E: catalog::Catalog> Import<E> {
 
 	fn handle_pmt(&mut self, pmt: Pmt) -> Result<()> {
 		// PMTs of several programs may share one PID; only the chosen one maps streams.
-		if self
-			.identity
-			.map(|(_, n)| n)
-			.or(self.program)
-			.is_some_and(|program| program != pmt.program_number)
-		{
+		if !pmt.matches(self.program) {
 			return Ok(());
 		}
 		self.claims_changed = true;
@@ -11747,6 +11747,47 @@ pub(super) mod test {
 				assert_eq!(import.demux.held(), 0);
 			}
 		}
+	}
+
+	#[test]
+	fn the_withdrawing_pmt_can_carry_the_last_pcr() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, 0x20, &[(MP2, 0x61)], 0)
+			.packet(0x20, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x61, 1, 45_000, [0xcc, 0xdd]));
+		let at = mux.out.len();
+		mux.pmt_at(1, 0x20, 1, 0x1fff, &[(MP2, 0x61, &[])], 0);
+		let pkt = &mut mux.out[at..];
+		// Put a zero PCR in the adaptation field before the pointer and PMT section.
+		pkt.copy_within(4..180, 12);
+		pkt[3] |= 0x20;
+		pkt[4..12].copy_from_slice(&[7, 0x10, 0, 0, 0, 0, 0x7e, 0]);
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
+	}
+
+	#[test]
+	fn a_single_program_follows_its_pmt_pid_without_a_program_filter() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 2, PCR_PID, &[(MP2, 0x61)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.packet(PCR_PID, Flags::pcr(0))
+			.pmt_at(1, 0x20, 2, PCR_PID, &[(MP2, 0x62, &[])], 0);
+		mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
 	}
 
 	#[test]
