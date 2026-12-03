@@ -19,12 +19,13 @@ all-features = true
 # rind's DIT guard needs only rind.
 cpu = ["dep:rind"]
 # The rustls provider adds TLS without needing `moq-net`.
-provider = ["cpu", "dep:rind-rustls", "dep:rustls"]
+provider = ["cpu", "dep:rind-rustls", "dep:rustls", "dep:thiserror"]
 
 [dependencies]
 rind = { workspace = true, optional = true }
 rind-rustls = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }

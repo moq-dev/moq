@@ -19,6 +19,11 @@ on every CPU the target does:
 - `provider::provider()` returns the process default, first installing rind's when none is.
   Install another (ring, aws-lc-rs, ...) before building any config to run the transports on it:
   once MoQ has read the default, rustls refuses another install.
+- `provider::per_path()` gives a rind-based provider QUIC packet keys that also seal per path, as
+  multipath QUIC needs (RFC 10069 section 2.4); path 0 seals exactly as RFC 9001 does.
+  `provider()` installs rind's this way, so a rind-based provider you install yourself needs it
+  for multipath. It refuses a provider whose QUIC suites aren't rind-rustls's, on which multipath
+  stays unavailable.
 - `provider::rind()` returns a rind provider whatever the process installed, for crypto that stays
   on rind.
 - `provider::install_default()` installs rind as rustls' process default for libraries such as

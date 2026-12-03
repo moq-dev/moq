@@ -4462,6 +4462,7 @@ dependencies = [
  "rind",
  "rind-rustls",
  "rustls",
+ "thiserror 2.0.21",
  "workspace-hack",
 ]
 
