@@ -47,7 +47,7 @@ placeholder to reserve the name).
 | Old name | New name | Child |
 |---|---|---|
 | `k264` | `kodecs-h264` | done in [moq-dev/moq#10054](https://github.com/moq-dev/moq/pull/10054) |
-| `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
+| `k265` | `kodecs-h265` | done in [moq-dev/moq#10179](https://github.com/moq-dev/moq/pull/10179) |
 | `nvenk` | `kodecs-nvenc` | done in [moq-dev/moq#10055](https://github.com/moq-dev/moq/pull/10055); `moq-nvenc` 0.1.3 points at it ([moq-dev/moq#10056](https://github.com/moq-dev/moq/pull/10056)) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
 | `k4l` | `kodecs-v4l` | done in [moq-dev/moq#10052](https://github.com/moq-dev/moq/pull/10052); [`moq-v4l` 0.1.1](https://crates.io/crates/moq-v4l/0.1.1) points at it ([moq-dev/moq#10057](https://github.com/moq-dev/moq/pull/10057)) |
