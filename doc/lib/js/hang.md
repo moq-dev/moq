@@ -42,6 +42,9 @@ for await (const { value: root } of Catalog.watch(broadcast)) {
 
 The mapping is fixed for the life of the broadcast and does not need an
 `archive`. It says where PTS zero was on the publisher's clock, never whether
-the viewer's clock agrees. Playback never reads it: `<moq-watch>` stays
-arrival-based, so lining viewers up on wall time is the application's job and
+the viewer's clock agrees. A lone `<moq-watch>` never reads it and stays
+arrival-based. Inside a [`<moq-sync>`](/lib/js/watch#playing-in-step), several
+`<moq-watch>` on one page compare their broadcasts' clocks with each other to
+play the same capture instant, so a wrong clock moves or drops that tile there.
+Lining different viewers up on wall time is still the application's job and
 needs clocks it already knows are synchronized.
