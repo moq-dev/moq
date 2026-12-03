@@ -122,14 +122,13 @@ class BroadcastRequest:
     def route(self, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Answer with the path's own exact :class:`Route`, owning a new broadcast.
 
-        Unless ``identity`` names one, the route takes the identity its claim lends when it
-        first announces or :attr:`Route.identity` first reads it, so readers that resolved the
-        path through the claim continue on it; its end then moves the claim to a fresh
-        identity, so a job that restarts is a new stream. A claim that names its identity lends
-        none, and the route mints its own. Created visible, it announces now and answers the
-        waiting requesters; created ``hidden``, they wait until :meth:`Route.announce`, so the
-        job can fill its catalog first, and cancelling the route before then refuses them.
-        Ending the route withdraws only this path.
+        The route mints its own identity unless ``identity`` names one, so a job that restarts
+        is a new stream and the claim keeps its identity. A reader that resolved the path
+        through the claim meets the job's identity as a new stream. Created visible, it
+        announces now and releases the waiting requesters, which resolve the job; created
+        ``hidden``, they wait until :meth:`Route.announce`, so the job can fill its catalog
+        first, and cancelling the route before then refuses them. Ending the route withdraws
+        only this path.
         """
         return Route(self._inner.route(MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
@@ -167,13 +166,8 @@ class Route:
 
     @property
     def identity(self) -> Identity | None:
-        """The stream this route serves now.
-
-        A named identity never changes. A job's route takes its claim's current one when it
-        first announces or when this first reads it. Read first, the job announces under it,
-        and :meth:`announce` fails with ``Unroutable`` once the claim has moved past it, so a
-        signer built from it stays valid. Withdrawing and announcing keep it. Once cancelled,
-        it is the last one read or announced, or ``None`` for a hidden route that did neither."""
+        """The stream this route serves, minted at creation unless one was named, and kept
+        across :meth:`withdraw`, :meth:`announce`, and cancellation. Never ``None``."""
         return self._inner.identity()
 
     def announce(self) -> None:
@@ -233,8 +227,7 @@ class Claim(_Stream[BroadcastRequest]):
     def identity(self) -> Identity:
         """The stream this claim serves now.
 
-        A named identity never changes. Unnamed, the claim moves to a fresh one each time a
-        job holding its current one ends. Withdrawing and announcing keep it."""
+        Minted at creation unless one was named, and kept whatever its jobs do."""
         return self._inner.identity()
 
     def announce(self) -> None:

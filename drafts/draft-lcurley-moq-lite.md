@@ -403,7 +403,7 @@ Requests naming no `Node` resolve against claims covering the requested path:
 3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries its `Identity` at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > claims shown at exactly the requested path from a non-routing session (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`) of `requested_path_utf8 || Identity` > most recently received. (When choosing which claim to advertise for a prefix, `requested_path` is the prefix itself.)
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active (optionally under the claim's Identity, rotating the claim's Identity if that concrete announcement later ends).
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's Identity at a path its producer now serves under a concrete announcement is refused with `UNROUTABLE`, and its requester resolves the path anew.
 
 
 # Delivery
