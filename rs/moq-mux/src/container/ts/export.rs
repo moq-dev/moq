@@ -6165,7 +6165,7 @@ mod tests {
 			let mut first = schedule.next(None).unwrap().unwrap().packets;
 			assert!(!first.is_empty() && first.len() < packets.len());
 			export.number(&mut first);
-			let last = first.chunks_exact(188).last().unwrap()[3] & 0xf;
+			let last = first.as_chunks::<188>().0.last().unwrap()[3] & 0xf;
 			export.program.counters.insert(0x121, 7);
 			export.rewind();
 			export.number(&mut packets);
