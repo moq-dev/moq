@@ -2819,7 +2819,8 @@ impl Producer {
 
 	/// Give up this copy of the group for now: its readers end with [`StreamError::Cancel`],
 	/// and the track stops caching it at once as if it were evicted, though an end declared
-	/// above it then never settles clean: a later track abort still cuts the track off. Dropping the writer ends readers the same way but leaves the slot for a later
+	/// above it settles clean only once the group is created again whole, skipped, or dropped.
+	/// Dropping the writer ends readers the same way but leaves the slot for a later
 	/// scan, so prefer this. A reader still owed it asks the track's [`track::Requests`]
 	/// for it again, or reads it as not found once no handler is left to serve it. Use
 	/// [`Self::skip`] for a group that will never exist.

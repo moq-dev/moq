@@ -1493,11 +1493,12 @@ export class Producer {
 	// `detach`.
 	#detached = new Set<GroupProducer>();
 	#detachedKept = 0;
-	// The lowest key whose live copy failed unfinished for now and left the cache: an end above it
-	// never settles clean, leaving the outcome to the track's own abort or close, as the entry would
-	// have had it stayed. One key, so nothing grows with the groups given up. Mirrors the Rust
-	// `TrackState::cut`.
-	#cut: bigint | undefined;
+	// The keys from the lowest through the highest whose live copy failed unfinished for now and left
+	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
+	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
+	// it finishes or it is given up for good (see #cutBelow). One span, so nothing grows with the
+	// groups given up. Mirrors the Rust `TrackState::cut`.
+	#cut: Run | undefined;
 	// The cached groups' checked starts, sorted by key, so a first frame finds its
 	// neighbors' with a search.
 	#bounds: CheckedStart[] = [];
@@ -2777,7 +2778,9 @@ export class Producer {
 			!EVICTED.has(closed) &&
 			holeEnd(this.#state.drops, start, true) === undefined
 		)
-			this.#cut = this.#cut === undefined ? start : min(this.#cut, start);
+			this.#cut = this.#cut
+				? { start: min(this.#cut.start, start), end: max(this.#cut.end, start + 1n) }
+				: { start, end: start + 1n };
 		// Reclaiming a group the publisher never closed ends it as the gap it is, before
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
@@ -3768,14 +3771,30 @@ export class Producer {
 	// abort over a group the tail still owed cut it off, so readers get the error rather than
 	// a clean end without it. A failed fill answer holds nothing open, since the feed never
 	// promised it. Mirrors the Rust `is_settled`.
+	// Whether a key below `final` in #cut is unresolved: no copy of it finished since, and it was not
+	// given up for good. Each step passes a cached group or a hole's run. Mirrors the Rust
+	// `TrackState::cut_below`.
+	#cutBelow(final: bigint): boolean {
+		if (!this.#cut) return false;
+		let key = this.#cut.start;
+		while (key < this.#cut.end && key < final) {
+			const hole = holeEnd(this.#state.drops, key, true);
+			if (hole !== undefined) key = hole;
+			else if (this.#cached.get(key)?.group.closed.peek() === null) key += 1n;
+			else return true;
+		}
+		return false;
+	}
+
 	#settled(): boolean {
 		const end = this.#state.end.peek();
 		if (end === undefined) return false;
 		const final = finalKey(end.at);
-		if (this.#cut !== undefined && this.#cut < final) return false;
+		if (this.#cutBelow(final)) return false;
 		if (!reaches(this.#received, this.#state.drops, end) || this.#owes(final)) return false;
 		for (const { group, fetched } of this.#cache) {
-			if (group.start >= final) continue;
+			// The end does not wait for a key given up for good, whatever copy of it failed.
+			if (group.start >= final || holeEnd(this.#state.drops, group.start, true) !== undefined) continue;
 			const closed = group.closed.peek();
 			if (closed !== null && !(fetched && closed instanceof Error)) return false;
 		}

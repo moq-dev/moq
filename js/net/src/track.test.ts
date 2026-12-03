@@ -4256,6 +4256,44 @@ test("a group aborted before the end is declared still holds it once reclaimed",
 	}
 });
 
+// As in Rust, a reclaimed cut stops holding the end once its key resolves: a copy created again
+// finishes, or the key is skipped or dropped for good.
+test("a resolved cut releases the end", async () => {
+	for (const resolve of ["refill", "skip", "drop"] as const) {
+		for (const reclaimed of [false, true]) {
+			const clock = manualTime(10_000);
+			try {
+				const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+				const requests = producer.requests();
+				const head = hooks.appendNext(producer);
+				head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+				const last = hooks.appendNext(producer);
+				last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+				last.finish();
+				head.abort();
+				if (reclaimed) await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+				producer.finishAt({ group: 2n, frame: 0 });
+				await settle();
+				expect(producer.closed.peek()).toBeUndefined();
+
+				if (resolve === "refill") {
+					const refill = hooks.createEmpty(producer, 0n);
+					refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+					refill.finish();
+				} else if (resolve === "skip") requests.skipGroups(0n, 1n);
+				else requests.dropGroups(0n, 1n);
+				await settle();
+				expect([resolve, reclaimed, producer.closed.peek()]).toEqual([resolve, reclaimed, null]);
+				producer.abort(new Error("boom"));
+				expect(producer.closed.peek()).toBeNull();
+				requests.close();
+			} finally {
+				clock.installed.close();
+			}
+		}
+	}
+});
+
 test("finish is not terminal: closed settles once the groups below the end finish", async () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
