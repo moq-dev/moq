@@ -2694,9 +2694,13 @@ run_lite07_pair() {
         fi
         printf '%s\n' "$line" >&9
     done
-    harness_wait "$subscriber_pid" || true
+    local status=0
+    harness_wait "$subscriber_pid" || status=$?
     if [[ -z "$why" ]] && ! grep -qx "$want" "$LOGS/$name-sub.log"; then
         why="subscriber did not finish cleanly"
+    elif [[ -z "$why" && "$sub" == rust && "$status" -ne 0 ]]; then
+        # Like run_native, a native JS verdict survives the NAPI addon's exit crash; Rust has none.
+        why="subscriber exited $status after its clean read"
     fi
     if [[ -z "$why" ]]; then
         printf 'clean end\n' >&9

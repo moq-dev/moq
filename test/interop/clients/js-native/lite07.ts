@@ -1,7 +1,7 @@
 /**
  * moq-lite-07 delivery interop: one publisher and one subscriber session through the relay.
  *
- * The scenario, its step lines, and the expected listing match `test/interop/clients/rust/lite07.rs`,
+ * The scenario, its step lines, every range's parameters, and the expected listing match `test/interop/clients/rust/lite07.rs`,
  * which documents them; keep the two in step.
  *
  *     lite07.ts publish|subscribe URL BROADCAST
@@ -172,6 +172,7 @@ async function publish() {
 		await command("tracks");
 		// Removing a track unlists it unfinished; finishing a datagram track finishes it.
 		broadcast.removeTrack("spare");
+		spare.close();
 		datagrams.finish();
 
 		await command("end");
@@ -237,7 +238,9 @@ async function subscribe() {
 
 			// A bounded range across the retracted group ends only once its start is accounted for. It
 			// ends at the newest group's own start, the one time that group, declaring no end, provably holds.
-			seen = await drain(remote.subscribe({ ranges: [{ start: 5000n, end: LATEST, order: "ascending" }] }));
+			seen = await drain(
+				remote.subscribe({ ranges: [{ start: 5000n, end: LATEST, priority: 0, order: "ascending" }] }),
+			);
 			assert.deepEqual(seen, [5000n, 7000n], "range across the retracted group");
 			console.error("lite07 step=skip ok");
 
@@ -251,7 +254,11 @@ async function subscribe() {
 			console.error("lite07 step=latest ok");
 
 			// A live join two seconds behind the live edge (7750): the group containing 5750, then on.
-			const live: Moq.Track.Range = { start: { live: { min: Duration.millis(2000), max: null } }, priority: 2 };
+			const live: Moq.Track.Range = {
+				start: { live: { min: Duration.millis(2000), max: null } },
+				priority: 2,
+				order: "descending",
+			};
 			const track = remote.subscribe({ ranges: [live] });
 			try {
 				const joined = new Set<bigint>();
@@ -269,7 +276,7 @@ async function subscribe() {
 				track.update({
 					ranges: [
 						{ ...live, priority: 4 },
-						{ start: 1000n, end: 1000n, order: "ascending" },
+						{ start: 1000n, end: 1000n, priority: 0, order: "ascending" },
 					],
 				});
 				assert.equal(await next(track, "update ended the subscription"), 1000n, "widening");

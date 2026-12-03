@@ -10,7 +10,8 @@
 //!
 //! The subscriber prints `live`, `tracks`, and `end` on stdout for the harness to pass to the
 //! publisher's stdin, and the harness adds `clean end` once the subscriber's read is clean.
-//! Keep the scenario in step with `test/interop/clients/js-native/lite07.ts`.
+//! Keep the scenario, every range's parameters, and the listing in step with
+//! `test/interop/clients/js-native/lite07.ts`.
 //!
 //!     interop-lite07 publish|subscribe URL BROADCAST
 use std::{collections::BTreeSet, time::Duration};

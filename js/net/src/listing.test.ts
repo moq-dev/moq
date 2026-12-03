@@ -173,6 +173,15 @@ test("a lister finishes or removes a track", async () => {
 	expect(() => lister.finish("up")).toThrow();
 });
 
+test("a listing opened right after a release never reports the released track", async () => {
+	const broadcast = new BroadcastProducer();
+	const a = defined(broadcast.createTrack("a"));
+	defined(broadcast.createTrack("b"));
+	a.finish();
+	a.close();
+	expect(await list(broadcast).drain()).toEqual(["+b", "synced"]);
+});
+
 test("a finished track leaves the listing once released, and still serves its cache", async () => {
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));

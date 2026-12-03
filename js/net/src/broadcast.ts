@@ -761,7 +761,7 @@ export class Consumer {
 	 * List the broadcast's tracks: each one with its info, then `synced`, then changes as they
 	 * happen, until the broadcast ends.
 	 *
-	 * Lists the tracks its producer created (until they abort or are removed) and, for a
+	 * Lists the tracks its producer created (until they are released, abort, or are removed) and, for a
 	 * broadcast consumed from a session, the tracks the peer lists. Through a session the
 	 * peer's tracks arrive as they come and the listing syncs when the peer does; every
 	 * listing of one broadcast shares one request to the peer. A track served only
