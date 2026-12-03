@@ -2,6 +2,7 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import * as Video from "@moq/video";
 import type { Fanout } from "./fanout.ts";
 import { Transcode } from "./preview-transcode.ts";
+import { keyframeInterval } from "./video/encoder.ts";
 import type * as Encoder from "./video/index.ts";
 
 export type { Backend } from "@moq/video";
@@ -116,7 +117,11 @@ export class Renderer {
 				const transcode = new Transcode({
 					source: this.in.frames,
 					config: encoder.out.resolved,
-					settings: encoder.config,
+					interval: effect.computed((effect) => {
+						const broadcast = effect.get(encoder.in.broadcast);
+						const declared = broadcast ? effect.get(broadcast.out.join) : undefined;
+						return keyframeInterval(effect.get(encoder.config)?.join, declared);
+					}),
 				});
 				effect.cleanup(() => transcode.close());
 

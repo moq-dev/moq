@@ -20,9 +20,11 @@ class Encoder {
 	}
 	fail = false;
 	encoded = 0;
-	encode() {
+	frames: { keyFrame: boolean | undefined; bitrate: number | undefined }[] = [];
+	encode(_frame: VideoFrame, options?: VideoEncoderEncodeOptions) {
 		if (this.fail) throw new DOMException("bad frame", "DataError");
 		this.encoded++;
+		this.frames.push({ keyFrame: options?.keyFrame, bitrate: this.configs.at(-1)?.bitrate });
 	}
 	close() {
 		this.state = "closed";
@@ -84,6 +86,47 @@ test("bitrate reconfiguration keeps the codecs and last decoded frame", async ()
 		expect(closed).toBe(0);
 	} finally {
 		transcode.close();
+	}
+});
+
+test("a constant-bitrate preview retunes on its next keyframe after a late rate change", async () => {
+	let controller!: ReadableStreamDefaultController<VideoFrame>;
+	const source = new Fanout(
+		new ReadableStream<VideoFrame>({
+			start: (c) => {
+				controller = c;
+			},
+		}),
+		{ release: (frame) => frame.close() },
+	);
+	const config = new Signal<VideoEncoderConfig>({ ...base, bitrateMode: "constant" });
+	const transcode = new Transcode({ config, source });
+	const push = (timestamp: number) => controller.enqueue({ timestamp, close() {} } as unknown as VideoFrame);
+	try {
+		await settle();
+		push(0);
+		await settle();
+		push(2_000_000);
+		await settle();
+		// The publisher signaled its applied rate after the preview read the same capture frame.
+		config.set({ ...config.peek(), bitrate: 500_000 });
+		await settle();
+		push(2_033_333);
+		await settle();
+		config.set({ ...config.peek(), bitrate: 650_000 });
+		await settle();
+		push(4_000_000);
+		await settle();
+		expect(encoders[0].frames).toEqual([
+			{ keyFrame: true, bitrate: 1_000_000 },
+			{ keyFrame: true, bitrate: 1_000_000 },
+			{ keyFrame: false, bitrate: 1_000_000 },
+			{ keyFrame: true, bitrate: 650_000 },
+		]);
+		expect(encoders[0].configs.map((c) => c.bitrate)).toEqual([1_000_000, 650_000]);
+	} finally {
+		transcode.close();
+		source.close();
 	}
 });
 
