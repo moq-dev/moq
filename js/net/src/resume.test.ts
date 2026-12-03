@@ -610,6 +610,171 @@ test("an added time start over folded history below the resume point reads it", 
 	}
 });
 
+/** Whether a reader asks `producer` for every group from `key` on. */
+function askedFrom(producer: ReturnType<typeof copy>["producer"], key: bigint): boolean {
+	return (producer.subscription.peek()?.ranges ?? []).some(
+		(range) => typeof range.start === "bigint" && range.start <= key && range.end === undefined,
+	);
+}
+
+// A history range an update adds under the serving copy's resume point, beside an unbounded one,
+// keeps its backfill: the route's feed starts at the resume point, so nothing below it lands live.
+// With another reader already asking the route from below, the backfill leaves the feed's
+// requested start where it was, so only a fill answers it. Mirrors the Rust
+// `a_history_range_added_beside_an_unbounded_one_keeps_its_backfill`.
+test.each([false, true])(
+	"a history range added beside an unbounded one keeps its backfill (other reader: %p)",
+	async (other) => {
+		const K = 1_000_000n;
+		const clock = new Manual();
+		const installed = install(clock);
+		const front = new Front();
+		const sources = [new BroadcastProducer(), new BroadcastProducer()];
+		const handles = sources.map((source) => source.consume());
+		const [ta, tb] = sources.map(timedCopy);
+		for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
+		// The route holds each fill open, unanswered, as one still looking its groups up does.
+		const requests = tb.producer.requests();
+		const fills: track.FillGroups[] = [];
+		void (async () => {
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+				fills.push(fill);
+		})();
+		front.serve(handles[0]);
+		const sub = front.consumer
+			.track("seq")
+			.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+		const early = other ? tb.producer.subscribe({ ranges: [{ start: 0n, end: 10n }] }) : undefined;
+		try {
+			await clock.advance(Duration.ZERO);
+			ta.write(K);
+			await clock.advance(Duration.ZERO);
+			expect(drain(sub)).toEqual([K]);
+			front.serve(handles[1]);
+			await clock.advance(Duration.ZERO);
+			tb.write(K + 1n);
+			await clock.advance(Duration.ZERO);
+			expect(drain(sub)).toEqual([K + 1n]);
+			expect(askedFrom(tb.producer, K - 1n)).toBe(false);
+			hooks.startTrack(tb.producer, { start: K, requested: other ? 0n : K });
+			sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+			for (let i = 0; i < 3; i++) {
+				await clock.advance(Duration.ZERO);
+				expect(drain(sub)).toEqual([]);
+				expect(askedFrom(tb.producer, 0n)).toBe(true);
+			}
+		} finally {
+			early?.close();
+			for (const fill of fills) fill.close();
+			requests.close();
+			sub.close();
+			front.consumer.close();
+			for (const handle of handles) handle.close();
+			for (const source of sources) source.close();
+			installed.close();
+		}
+	},
+);
+
+// A backfill through an inner front whose route drops the history and ends cleanly owes nothing
+// more: a read closes once the track ends, though no group came from the backfill.
+test("a backfill through an inner front that ended cleanly lets the read close", async () => {
+	const K = 1_000_000n;
+	const clock = new Manual();
+	const installed = install(clock);
+	const front = new Front();
+	const inner = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(timedCopy);
+	for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
+	front.serve(handles[0]);
+	const sub = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+	try {
+		await clock.advance(Duration.ZERO);
+		ta.write(K);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K]);
+		inner.serve(handles[1]);
+		front.serve(inner.consumer);
+		await clock.advance(Duration.ZERO);
+		tb.write(K + 1n);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K + 1n]);
+		hooks.startTrack(tb.producer, { start: K, requested: K });
+		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([]);
+		// The route drops the history and ends.
+		hooks.dropTrackGroups(tb.producer, 0n, K, { reason: "drop" });
+		tb.producer.finish();
+		tb.producer.close();
+		// Nobody reads: the read closes from the copies alone.
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+		expect(sub.closed.peek()).toBeNull();
+	} finally {
+		sub.close();
+		front.consumer.close();
+		inner.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+		installed.close();
+	}
+});
+
+// As above, but the route answers one history group just before it ends: the backfill holding it
+// unread through the inner front stays until the read takes it.
+test("a backfill through an inner front that ended cleanly keeps its unread group", async () => {
+	const K = 1_000_000n;
+	const clock = new Manual();
+	const installed = install(clock);
+	const front = new Front();
+	const inner = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(timedCopy);
+	for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
+	front.serve(handles[0]);
+	const sub = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+	try {
+		await clock.advance(Duration.ZERO);
+		ta.write(K);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K]);
+		inner.serve(handles[1]);
+		front.serve(inner.consumer);
+		await clock.advance(Duration.ZERO);
+		tb.write(K + 1n);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K + 1n]);
+		hooks.startTrack(tb.producer, { start: K, requested: K });
+		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([]);
+		// The route answers 5, drops the rest of the history, and ends before anyone reads.
+		tb.write(5n);
+		hooks.dropTrackGroups(tb.producer, 0n, 5n, { reason: "drop" });
+		hooks.dropTrackGroups(tb.producer, 6n, K, { reason: "drop" });
+		tb.producer.finish();
+		tb.producer.close();
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([5n]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		inner.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+		installed.close();
+	}
+});
+
 // An ordered read holding a group for an unplaced time start still runs its cursor, so the serving
 // copy's fatal abort reaches it. Mirrors the Rust `a_fronts_held_group_sees_its_copys_fatal_abort`.
 test("a front's held group sees its serving copy's fatal abort", async () => {

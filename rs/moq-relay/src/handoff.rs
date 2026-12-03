@@ -5,9 +5,12 @@
 //! an older relay answers, the new one takes every listening socket the old one
 //! holds by file descriptor instead of binding its own: nothing queued on them is
 //! lost, and the QUIC port's reuseport group keeps the numbering its connection IDs
-//! name (see [`kuic_sock::shard`]). The new relay then serves, takes every new QUIC
-//! handshake, and tells the old one, which stops accepting and drains: each session
-//! gets a GOAWAY and stays until it leaves or the drain deadline passes. A cluster
+//! name (see
+#![cfg_attr(target_os = "linux", doc = "[`kuic_sock::shard`]).")]
+#![cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::shard`).")]
+//! The new relay then serves, takes every new QUIC handshake, and tells the old
+//! one, which stops accepting and drains: each session gets a GOAWAY and stays
+//! until it leaves or the drain deadline passes. A cluster
 //! peer that redials (see [`moq_tokio::Restart::Handoff`]) reaches the new relay, so the
 //! drain no longer waits on inbound peers.
 //!
@@ -26,7 +29,9 @@
 //! # Protocol
 //!
 //! Over the stream socket, the old relay sends a big-endian `u32` length and a JSON
-//! hello, then one byte per batch of at most [`kuic_sock::fd::MAX`] descriptors,
+//! hello, then one byte per batch of at most
+#![cfg_attr(target_os = "linux", doc = "[`kuic_sock::fd::MAX`] descriptors,")]
+#![cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::fd::MAX` descriptors,")]
 //! each batch attached to its byte, in the order the hello lists them. The new relay
 //! answers with one byte once it serves, and both hold the connection open: its end
 //! is how each learns the other exited. Both check that the peer runs as the same

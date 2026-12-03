@@ -7,7 +7,8 @@ use std::cell::RefCell;
 use std::cell::RefMut;
 use std::rc::Rc;
 
-use crate::codec::h265::parser::Sps;
+use kodecs_h265::Sps;
+
 use crate::codec::h265::picture::PictureData;
 use crate::codec::h265::picture::Reference;
 
@@ -129,12 +130,12 @@ impl<T: Clone> Dpb<T> {
 		let highest_tid = usize::from(sps.max_sub_layers_minus1);
 		let max_num_reorder_pics = sps.max_num_reorder_pics[highest_tid];
 		let max_latency_increase_plus1 = sps.max_latency_increase_plus1[highest_tid];
-		let max_latency_pictures = i32::from(max_num_reorder_pics) + i32::from(max_latency_increase_plus1) - 1;
+		let max_latency_pictures = i64::from(max_num_reorder_pics) + i64::from(max_latency_increase_plus1) - 1;
 
 		let num_needed_for_output = self.pictures().filter(|pic| pic.needed_for_output).count();
 		let pic_over_max_latency = self
 			.pictures()
-			.any(|pic| pic.needed_for_output && pic.pic_latency_cnt >= max_latency_pictures);
+			.any(|pic| pic.needed_for_output && i64::from(pic.pic_latency_cnt) >= max_latency_pictures);
 
 		num_needed_for_output > max_num_reorder_pics.into() || (max_latency_increase_plus1 != 0 && pic_over_max_latency)
 	}

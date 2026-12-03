@@ -49,7 +49,14 @@ let
       );
   };
 
-  generated = import ./Cargo.nix { inherit pkgs; };
+  # The target's baseline features (./target-features.nix). An unlisted target
+  # fails here rather than silently building rind's portable backend.
+  rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+  targetFeatures =
+    (import ./target-features.nix).${rustTarget}
+      or (throw "nix/target-features.nix lists no baseline features for ${rustTarget}; add `rustc --print cfg --target ${rustTarget}`'s");
+
+  generated = import ./Cargo.nix { inherit pkgs targetFeatures; };
 
   # crate2nix leaves out the manifest's metadata, which buildRustCrate exports
   # as CARGO_PKG_*: moq-gst's plugin description reads it, and GStreamer
@@ -131,13 +138,17 @@ let
       crate
       // {
         codegenUnits = if host then 16 else 1;
-        # Later -C flags win over buildRustCrate's own -C opt-level=3.
+        # Later -C flags win over buildRustCrate's own -C opt-level=3. Cargo.nix
+        # turns targetFeatures into `-C target-feature=+...`, which the baseline
+        # already enables, so leave rustc's invocation as cargo's.
         extraRustcOpts =
-          (crate.extraRustcOpts or [ ])
+          lib.filter (o: !lib.hasPrefix "-C target-feature=" o) (crate.extraRustcOpts or [ ])
           ++ rustflags
           ++ lib.optional host "-C opt-level=0"
           ++ lib.optional bitcode "-C linker-plugin-lto";
         extraRustcOptsForBuildRs = rustflags ++ [ "-C opt-level=0" ];
+        # Cargo exports this to build scripts; buildRustCrate does not.
+        CARGO_CFG_TARGET_FEATURE = lib.concatStringsSep "," targetFeatures;
       }
       // lib.optionalAttrs (resolved != null) {
         features = lib.filter (f: lib.elem f resolved) (crate.features or [ ]);
@@ -203,7 +214,7 @@ in
     let
       drv =
         (import ./Cargo.nix {
-          inherit pkgs;
+          inherit pkgs targetFeatures;
           buildRustCrateForPkgs = _: profile { inherit root rustflags rootAttrs; };
         }).workspaceMembers.${root}.build.override
           { features = [ "default" ] ++ features; };

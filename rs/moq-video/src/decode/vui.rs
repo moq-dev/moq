@@ -51,9 +51,8 @@ fn merge(signalled: &mut Option<Option<Color>>, nal: Option<Option<Color>>) {
 
 /// The space one NAL unit signals, when it is an SPS.
 ///
-/// An SPS this cannot read (cameras ship H.265 colour fields the parser
-/// refuses) leaves the pictures unlabelled rather than keeping the previous
-/// space, which would claim one the stream may no longer be in.
+/// An SPS this cannot read leaves the pictures unlabelled rather than keeping
+/// the previous space, which would claim one the stream may no longer be in.
 fn sps(codec: Codec, nal: &[u8]) -> Option<Option<Color>> {
 	match codec {
 		Codec::H264 => h264(nal),
@@ -92,22 +91,24 @@ fn h265(nal: &[u8]) -> Option<Option<Color>> {
 	if (nal.first()? >> 1) & 0x3f != 33 {
 		return None;
 	}
-	let Ok(sps) = moq_mux::codec::h265::Sps::parse(nal) else {
+	let Ok(sps) = kodecs_h265::Sps::parse(nal) else {
 		return Some(None);
 	};
-	let (width, height) = sps.size();
-	let size = Size::new(width, height);
-	// Absent, the range flag is 0 (limited) and the description unspecified
-	// (E.3.1); moq-mux fills an absent description with 2 itself.
-	let Some(signal) = sps.video_signal() else {
-		return Some(Color::from_code_points(None, Range::Limited, size));
-	};
-	let codes = CodePoints {
-		primaries: signal.primaries,
-		transfer: signal.transfer,
-		matrix: signal.matrix,
-	};
-	Some(Color::from_code_points(Some(codes), range(signal.full_range), size))
+	let visible = sps.visible_rectangle();
+	// Absent, the range flag is 0 (limited) and the description unspecified (E.3.1).
+	let vui = &sps.vui_parameters;
+	let signal = sps.vui_parameters_present_flag && vui.video_signal_type_present_flag;
+	let range = range(signal && vui.video_full_range_flag);
+	let codes = (signal && vui.colour_description_present_flag).then_some(CodePoints {
+		primaries: vui.colour_primaries,
+		transfer: vui.transfer_characteristics,
+		matrix: vui.matrix_coeffs,
+	});
+	Some(Color::from_code_points(
+		codes,
+		range,
+		Size::new(visible.max.x - visible.min.x, visible.max.y - visible.min.y),
+	))
 }
 
 fn range(full: bool) -> Range {
@@ -199,11 +200,11 @@ mod tests {
 		assert_eq!(both(Color::BT709, Color::BT709), Some(Some(Color::BT709)));
 	}
 
-	/// A camera's H.265 SPS with zeroed colour fields, which the parser refuses
-	/// (moq-mux's `SPS_ZERO_COLOUR`), leaves pictures unlabelled rather than
-	/// keeping whatever space came before.
+	/// A camera's H.265 SPS with zeroed colour fields (moq-mux's
+	/// `SPS_ZERO_COLOUR`), whose identity matrix [`Color`] cannot hold, leaves
+	/// pictures unlabelled rather than keeping whatever space came before.
 	#[test]
-	fn an_unreadable_sps_clears_the_label() {
+	fn a_zeroed_colour_description_clears_the_label() {
 		let mut unit = vec![0, 0, 0, 1];
 		unit.extend_from_slice(&[
 			0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,

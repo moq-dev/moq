@@ -38,4 +38,10 @@ state. The maintainer approved planning the fix from #7693's iterate.
   failure. Clear it, as Rust does (`decoder.rs:58`, `:88-90`), so a later
   delta fails instead of applying to stale state.
 
+- Folded 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10282](https://github.com/moq-dev/moq/issues/10282)): ✅ throw `SyntaxError` on invalid UTF-8 frames in `@moq/json` (`js/json/src/parse.ts`), matching unpaired surrogates, depth limits, and malformed JSON rather than letting `TextDecoder` leak a raw `TypeError`, so `Snapshot.Consumer` resync catches invalid UTF-8 with no new public API (rejected: exporting a new `InvalidUtf8` error class). Update `js/json/src/parse.test.ts` to assert `SyntaxError` specifically.
+
 Public API: at most a `skipped()` counter in `@moq/json` and `moq-json`. Wire: none.
+
+## Closes
+
+- [#10282](https://github.com/moq-dev/moq/issues/10282)
