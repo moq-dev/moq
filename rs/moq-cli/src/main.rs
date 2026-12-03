@@ -550,14 +550,18 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
 
-	let (cluster, driver) = moq.cluster()?;
 	let name = moq.broadcast.clone().unwrap_or_default();
+	anyhow::ensure!(
+		args.echo.is_none() || args.catalog_format(&name) != moq_mux::catalog::CatalogFormat::Msf,
+		"--echo follows the hang catalog’s echo section, which the MSF catalog does not carry"
+	);
+	let (cluster, driver) = moq.cluster()?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(driver.run());
 
 	let directions = Directions {
 		consume: true,
-		..Default::default()
+		publish: args.echo.is_some(),
 	};
 	let Attached {
 		origin,
@@ -567,7 +571,12 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	} = spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks).await?;
 	moq::notify_ready();
 
-	let result = play::run(origin.consume(), name, args, tasks).await;
+	let echo = args.echo.clone().map(|name| report::EchoTarget {
+		origin: origin.clone(),
+		name,
+		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
+	});
+	let result = play::run(origin.consume(), name, args, echo, tasks).await;
 	detach(connection, client, &cluster).await;
 	result
 }
@@ -627,14 +636,25 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 						claim("stdin", &mut stdin, &name)?;
 					}
 					let report = import.report;
+					let mut ingest = moq_mux::Ingest::default();
+					ingest.bandwidth = bandwidth.clone();
 					let echo = import
 						.echo_path
 						.as_deref()
 						.map(moq_net::path::Relative::new)
 						.transpose()?
 						.map(hang::catalog::Echo::new);
+					if import.source.stdin_format().is_none() && !import.source.is_capture() {
+						ingest.echo = echo.clone();
+						if report {
+							let reports = moq_mux::report::Reports::default();
+							let monitor = connection.as_ref().map(moq_tokio::Connecting::monitor);
+							tasks.spawn(crate::report::gateway(reports.clone(), monitor));
+							ingest.report = Some(reports);
+						}
+					}
 					if let Some(mut publish) =
-						spawn_import(&origin, import, name, identity.clone(), bandwidth.clone(), &mut tasks)?
+						spawn_import(&origin, import, name, identity.clone(), ingest, &mut tasks)?
 					{
 						// Before `run` declares a track, so the `stats` and `echo` sections ride the
 						// first catalog.
@@ -760,7 +780,7 @@ fn spawn_import(
 	import: Import,
 	name: String,
 	identity: moq_net::Identity,
-	bandwidth: moq_net::bandwidth::Allocator,
+	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
@@ -769,14 +789,12 @@ fn spawn_import(
 		reject_listener_cors(&webrtc.cors, "import webrtc")?;
 	}
 
-	let mut ingest = moq_mux::Ingest::default();
 	if let Some(max_age) = import.max_age {
 		ingest.max_age = Some(max_age.into());
 	}
 	if let Some(linger) = import.linger {
 		ingest.linger = linger.into();
 	}
-	ingest.bandwidth = bandwidth;
 	// The MoQ side every gateway publishes into, minted per source since each takes it
 	// by value onto its own task.
 	let target = |name: String| crate::moq::ImportTarget {
