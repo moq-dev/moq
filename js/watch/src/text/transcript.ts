@@ -7,9 +7,10 @@ const DEFAULT_DELAY_MS = 3000;
 const decoder = new Stream.Decoder<Transcript>({ schema: TranscriptSchema });
 
 type Segment = {
-	revision: Transcript;
+	revision: Pick<Transcript, "text" | "start" | "end" | "speaker" | "words">;
 	start: number;
 	arrival?: number;
+	lagSeconds: number;
 	node?: HTMLElement;
 	words: { node: HTMLElement; start: number; end: number }[];
 };
@@ -20,24 +21,25 @@ export class TranscriptOverlay {
 
 	readonly #overlay: HTMLElement;
 	readonly #limit: number;
-	readonly #lagSeconds: number;
 
-	constructor(overlay: HTMLElement, limit: number, delayMs = DEFAULT_DELAY_MS) {
+	constructor(overlay: HTMLElement, limit: number) {
 		this.#overlay = overlay;
 		this.#limit = limit;
-		this.#lagSeconds = delayMs / 1000;
 	}
 
-	ingest(group: bigint, payload: Uint8Array, start: number, arrival?: number): void {
+	ingest(group: bigint, payload: Uint8Array, start: number, arrival?: number, delayMs = DEFAULT_DELAY_MS): void {
 		const revision = decoder.decode(payload);
 		const key = `${group}/${revision.id}`;
 		this.#remove(key);
-		if (arrival !== undefined && arrival - revision.end > this.#lagSeconds) return;
+		const lagSeconds = delayMs / 1000;
+		if (arrival !== undefined && arrival - revision.end > lagSeconds) return;
 
+		const { text, end, speaker, words } = revision;
 		this.#segments.set(key, {
-			revision,
+			revision: { text, start: revision.start, end, speaker, words },
 			start,
 			arrival,
+			lagSeconds,
 			words: [],
 		});
 		if (this.#segments.size > this.#limit) {
@@ -58,7 +60,7 @@ export class TranscriptOverlay {
 			const { revision, arrival } = segment;
 			const start = arrival >= revision.end ? arrival : segment.start;
 			const offset = start - revision.start;
-			if (arrival - revision.end > this.#lagSeconds || now >= revision.end + offset) {
+			if (arrival - revision.end > segment.lagSeconds || now >= revision.end + offset) {
 				this.#remove(key);
 				continue;
 			}
@@ -70,7 +72,8 @@ export class TranscriptOverlay {
 			if (!segment.node.parentNode) this.#overlay.append(segment.node);
 			for (const word of segment.words) {
 				const active = now >= word.start + offset && now < word.end + offset;
-				word.node.style.color = active ? "yellow" : "";
+				const color = active ? "yellow" : "";
+				if (word.node.style.color !== color) word.node.style.color = color;
 			}
 		}
 	}
@@ -86,7 +89,7 @@ export class TranscriptOverlay {
 			if (!word.text) continue;
 			const index = text.indexOf(word.text, at);
 			// The transcript text is authoritative when a backend supplies a different tokenization.
-			if (index < 0) break;
+			if (index < 0) continue;
 			line.append(text.slice(at, index));
 			const node = document.createElement("span");
 			node.textContent = word.text;

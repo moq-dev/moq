@@ -27,7 +27,9 @@ sync.now = () => Duration.millis(13500);
 const container = document.body.appendChild(document.createElement("div"));
 const renderer = new Renderer({ source, sync, container });
 try {
-	// The second revision ends exactly one advertised delay behind the playhead.
+	// A malformed revision on the same group cannot prevent the live caption that follows it.
+	group.writeFrame({ timestamp: Time.Timestamp.fromSecs(10), payload: new TextEncoder().encode("{}") });
+	// The next valid revision ends exactly one advertised delay behind the playhead.
 	group.writeFrame(frame(1, 10.75, 11, "late"));
 	const visible = await new Promise<string>((resolve) => {
 		const observer = new MutationObserver(() => {

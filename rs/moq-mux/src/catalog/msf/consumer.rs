@@ -183,7 +183,9 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
-			moq_msf::Role::Unknown(_) if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8")) => {
+			moq_msf::Role::Unknown(_)
+				if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8" | "transcript")) =>
+			{
 				let mut config = text_config_from_msf(track, &mut init_cache)?;
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);

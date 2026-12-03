@@ -231,6 +231,7 @@ export class Renderer {
 	// The captions' hold on the clock: the selected rendition's catalog delay, so cues from a
 	// rendition that trails the others still line up with them.
 	readonly #clock: Track;
+	readonly #selection: Getter<Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> | undefined>;
 
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
@@ -253,6 +254,13 @@ export class Renderer {
 		this.#clock = this.sync.track({ target });
 		this.#signals.cleanup(() => this.#clock.close());
 
+		// Catalog updates to language or delay keep the subscription and its original arrival times.
+		this.#selection = this.#signals.computed((effect) => {
+			const config = effect.get(this.source.out.config);
+			if (!config || !renderable(config)) return undefined;
+			const { broadcast, track, format, container } = config;
+			return { broadcast, track, format, container };
+		});
 		this.#signals.run(this.#run.bind(this));
 	}
 
@@ -261,7 +269,7 @@ export class Renderer {
 			this.in.enabled,
 			this.in.container,
 			this.source.out.track,
-			this.source.out.config,
+			this.#selection,
 			this.source.in.broadcast,
 		]);
 		if (!values) return;
@@ -269,7 +277,7 @@ export class Renderer {
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);
-		if (!active || !renderable(config)) return;
+		if (!active) return;
 
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
@@ -292,6 +300,7 @@ export class Renderer {
 
 		// Each track warns of a decode failure once, not once per group.
 		let decodeWarned = false;
+		let revisionWarned = false;
 
 		const abort = effect.abort;
 		effect.spawn(async () => {
@@ -308,7 +317,7 @@ export class Renderer {
 			if (config.format === "transcript") {
 				overlay.style.cssText +=
 					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
-				transcript = new TranscriptOverlay(overlay, MAX_RETAINED, config.delay);
+				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
 			} else {
 				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
 				if (abort.aborted) return;
@@ -366,24 +375,32 @@ export class Renderer {
 								if (!frame) break;
 								// A decode failure is the track's framing, such as a raw or cts track without a
 								// timescale, so it drops the group and says so once rather than passing for an end.
+								let samples: Container.Frame[];
 								try {
-									const samples = format.decode(frame.payload, frame.timestamp);
-									for (const sample of samples) {
-										if (transcript) {
-											transcript.ingest(
-												group.start,
-												sample.payload,
-												sample.timestamp.asSecs(),
-												this.sync.now()?.asSecs(),
-											);
-										} else {
-											await this.#ingest(config.format, sample, store);
-										}
-									}
+									samples = format.decode(frame.payload, frame.timestamp);
 								} catch (err) {
 									if (!decodeWarned) console.warn(`captions: failed to decode track ${track}`, err);
 									decodeWarned = true;
 									break;
+								}
+								for (const sample of samples) {
+									if (!transcript) {
+										await this.#ingest(config.format, sample, store);
+										continue;
+									}
+									try {
+										transcript.ingest(
+											group.start,
+											sample.payload,
+											sample.timestamp.asSecs(),
+											this.sync.now()?.asSecs(),
+											this.source.out.config.peek()?.delay,
+										);
+									} catch (err) {
+										if (!revisionWarned)
+											console.warn(`captions: invalid transcript on ${track}`, err);
+										revisionWarned = true;
+									}
 								}
 							}
 						} finally {

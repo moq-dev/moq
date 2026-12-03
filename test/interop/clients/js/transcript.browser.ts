@@ -31,7 +31,10 @@ test("watch revises a transcript caption and highlights its words on the shifted
 					final: true,
 					text: "<tag> hello!",
 					speaker: 0,
-					words: [{ text: "hello", start: 10.5, end: 11 }],
+					words: [
+						{ text: "unmatched", start: 10, end: 10.5 },
+						{ text: "hello", start: 10.5, end: 11 },
+					],
 				},
 				14,
 			);
