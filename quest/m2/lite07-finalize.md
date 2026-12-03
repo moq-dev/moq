@@ -314,7 +314,6 @@ Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10443](https://g
 ## Required
 
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants/README.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
-- [Fix late SUBSCRIBE_DROP recovery aborts and JS drop/OLD naming](/quest/m2/lite07-drop-and-js-naming.md) - aligns late `SUBSCRIBE_DROP` handling and JS `DROP`/`OLD` naming and queued budget capture before freeze
 - [Keep a claim's routing identity stable when a job route retires](/quest/m2/claim-advance-race.md) - settles claim vs job identity semantics before lite-07 freezes
 
 

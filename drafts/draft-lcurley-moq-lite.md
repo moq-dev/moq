@@ -934,7 +934,7 @@ SUBSCRIBE_OLD Message {
 }
 ~~~
 
-Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask.
+Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask when the publisher gives up the Group.
 A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest it saw while holding it, so a widening before it is sent never claims a budget that could not have judged the Group.
 With no finite `Max Age` to name, such as an expiry under `Publisher Max Age`, or a subscription asking only unlimited live joins and history Ranges, the publisher sends `SUBSCRIBE_DROP` instead.
 
@@ -1145,6 +1145,7 @@ This document has no IANA actions.
 - Expiration adds arrival age (sole metric for scale-less tracks) and resets expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
 - A live join's `Max Age` expires Groups during delivery rather than moving its start past them.
 - Replaced `SUBSCRIBE_DROP.Error Code` with three messages: `SUBSCRIBE_DROP` (`0x2`), scoped to its subscription and never cached as a Group's absence; `SUBSCRIBE_SKIP` (`0x3`), for starts the publisher declared it will never produce, permanent, cached by relays, and superseding unfinished copies; and `SUBSCRIBE_OLD` (`0x5`), carrying the finite `Max Age` in milliseconds the Groups were judged stale under. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
+- Named Groups given up without a staleness verdict under the narrowest finite `Max Age` asked when they were given up.
 - Added stream error code `SKIP` (`0x3A`) for a Group Stream reset because its Group was retracted.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
 - A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group, and a reset that may cut a `GROUP_END` names its inner starts again in `SUBSCRIBE_SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only when stopped with `EVICTED` before its `GROUP` message was acknowledged.
