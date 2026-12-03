@@ -1381,3 +1381,54 @@ test("the watch volume slider corrects a refused volume attribute", async () => 
 		await server.close();
 	}
 }, 30_000);
+
+test("upgraded markup keeps every attribute and cancelled writes reflect the final value", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/publish-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		const state = await page.evaluate(async () => {
+			await customElements.whenDefined("moq-publish");
+			await customElements.whenDefined("moq-watch");
+			// innerHTML on a detached host leaves the elements undefined until `upgrade` queues one
+			// attribute callback per attribute, as parsing existing markup does.
+			const host = document.createElement("div");
+			host.innerHTML =
+				'<moq-publish url="https://relay.example" name="studio" source="camera"></moq-publish>' +
+				'<moq-watch url="https://relay.example" name="show" muted></moq-watch>';
+			customElements.upgrade(host);
+			const publish = host.children[0] as MoqPublish;
+			const watch = host.children[1] as HTMLElementTagNameMap["moq-watch"];
+
+			const fresh = document.createElement("moq-publish");
+			fresh.setAttribute("muted", "");
+			fresh.controls.muted.set(false);
+			watch.setAttribute("paused", "");
+			watch.controls.paused.set(false);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			const result = {
+				publish: [publish.getAttribute("url"), publish.name.toString(), publish.source],
+				watch: [watch.getAttribute("url"), watch.name.toString(), watch.muted],
+				cancelled: [fresh.hasAttribute("muted"), watch.hasAttribute("paused")],
+			};
+			for (const element of [publish, watch, fresh]) element.signals.close();
+			return result;
+		});
+		expect(state).toEqual({
+			publish: ["https://relay.example/", "studio", "camera"],
+			watch: ["https://relay.example/", "show", true],
+			cancelled: [false, false],
+		});
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);

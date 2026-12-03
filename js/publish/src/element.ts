@@ -239,7 +239,6 @@ export default class MoqPublish extends HTMLElement {
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and capture: `#update` gates it on the element's state, and the page may turn it off.
 	#enabled = new Enabled();
-	#reflecting = false;
 
 	// Whether to advertise the broadcast, driven by the `announce` mode.
 	#announcing = new Signal(false);
@@ -251,7 +250,8 @@ export default class MoqPublish extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
-	#mirrors = new Map<string, () => void>();
+	// Each mirrored attribute's value as the property currently formats it.
+	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
 	constructor() {
 		super();
@@ -344,7 +344,7 @@ export default class MoqPublish extends HTMLElement {
 	}
 
 	#mount(scope: Effect) {
-		for (const reflect of this.#mirrors.values()) reflect();
+		for (const name of this.#mirrors.keys()) this.#reconcile(name);
 
 		// Watch to see if the preview element is added or removed.
 		const setPreview = () => {
@@ -483,7 +483,15 @@ export default class MoqPublish extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (oldValue === newValue) return;
+		// Our own reflection, or a value the property already holds. Reflecting drains the element's
+		// queued callbacks (such as other attributes during upgrade), so this compares values rather
+		// than skipping every callback while a reflection runs.
+		const current = this.#mirrors.get(name);
+		if (current && (current() ?? null) === newValue) {
+			this.#accept(name);
+			return;
+		}
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -508,7 +516,7 @@ export default class MoqPublish extends HTMLElement {
 		}
 	}
 
-	#accept(name: string) {
+	#accept(name: (typeof OBSERVED)[number]) {
 		if (this.#invalid.peek().has(name)) {
 			this.#invalid.update((previous) => {
 				const next = new Set(previous);
@@ -517,7 +525,14 @@ export default class MoqPublish extends HTMLElement {
 			});
 			this.#update();
 		}
-		this.#mirrors.get(name)?.();
+		this.#reconcile(name);
+		// A later write in this task can cancel the change, and the signal then notifies nobody.
+		queueMicrotask(() => this.#reconcile(name));
+	}
+
+	#reconcile(name: (typeof OBSERVED)[number]) {
+		const current = this.#mirrors.get(name);
+		if (current) this.#reflect(name, current());
 	}
 
 	#update() {
@@ -526,20 +541,14 @@ export default class MoqPublish extends HTMLElement {
 
 	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
 		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
-		const reflect = () => this.#reflect(name, format(signal.peek()));
-		this.#mirrors.set(name, reflect);
-		this.signals.cleanup(signal.subscribe(reflect));
+		this.#mirrors.set(name, () => format(signal.peek()));
+		this.signals.cleanup(signal.subscribe(() => this.#reconcile(name)));
 	}
 
 	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
 		if (this.#invalid.peek().has(name)) return;
-		this.#reflecting = true;
-		try {
-			if (value === undefined) this.removeAttribute(name);
-			else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
-		} finally {
-			this.#reflecting = false;
-		}
+		if (value === undefined) this.removeAttribute(name);
+		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
 
 	#runSource(effect: Effect) {
