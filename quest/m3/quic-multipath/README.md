@@ -221,8 +221,11 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   quest whose binaries can negotiate, adds a workload that mixes one-path
   and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
-  also measures a handshake and a packet seal and open with real TLS, since
-  kuic's benches run on `fuzz::Plaintext`.
+  also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
+  kuic rows on real TLS (the rest run `fuzz::Plaintext`). swole pins
+  `getrandom`, so both are exact run to run, but a change that draws
+  randomness differently before a handshake moves `endpoint_tls/handshake`
+  by up to 0.2% and `one_rtt` by up to 0.03%.
 
 Decided 2026-12-01 (maintainer, on
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
@@ -253,8 +256,7 @@ caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what, so tls-bench, frames, and hot-path can start at once):
-[real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
+waits for what, so path-nonce, frames, and hot-path can start at once):
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
 [the frame codecs](/quest/m3/quic-multipath/frames.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
