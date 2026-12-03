@@ -1866,6 +1866,27 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("keeps a settled tile placed when its audio, holding its reference, stops", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		const audio = b.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		// B's path is 300ms slower for video, 250ms for audio: its audio holds its reference, and B the playhead.
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4300, 5000, 2100);
+		steady(audio, 4250, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(270));
+		// B is muted: its audio stops, and its settled video holds its reference 50ms later.
+		audio.reset();
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("lets a tile whose audio restarts just after its picture returns follow until its video settles", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);

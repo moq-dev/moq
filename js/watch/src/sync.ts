@@ -199,6 +199,10 @@ export type Part = {
 	window?: Window;
 	// The anchor when it last dropped far enough to restart the wait for its timeline to settle.
 	mark?: number;
+	// The arrivals of its first frame on this timeline and of its latest, in milliseconds: a track whose
+	// arrivals span less than a whole window can't have shown they settled.
+	first?: number;
+	last?: number;
 };
 
 /** A window of one track's arrivals: when it opened and the earliest reference among them. @internal */
@@ -339,6 +343,8 @@ export class Clock {
 			this.#instants++;
 		}
 		if (before === undefined || part.mark === undefined) part.mark = part.anchor;
+		if (before === undefined || part.first === undefined) part.first = at;
+		part.last = at;
 		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
 			this.#drop = at;
@@ -434,9 +440,14 @@ export class Clock {
 		const current = this.out.reference.peek();
 		const reference = earliest.anchor;
 		this.out.reference.set(reference);
-		// A later anchor is the survivor's own, which may still be a backlog, as when a tile's audio
-		// restarts just after its picture returns: its arrivals settle again before it places anything.
-		if (current !== undefined && reference > current) this.restart(wall());
+		// A later anchor is the survivor's own. While its arrivals span less than a whole window it may
+		// still be a backlog, as when a tile's audio restarts just after its picture returns: they settle
+		// again before it places anything. One that has played longer, as a tile's video when its audio
+		// is muted, already showed where it settles.
+		const { first, last } = earliest;
+		if (current !== undefined && reference > current && first !== undefined && last !== undefined) {
+			if (last - first < FOLLOW) this.restart(last);
+		}
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
