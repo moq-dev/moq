@@ -82,7 +82,7 @@ fn received_reset_on_closed_streams() {
 	assert!(pair.server_recv(server_ch, s).received_reset().is_err());
 }
 
-/// A plain RESET_STREAM discards whatever the reader has not read yet, delivered or not
+/// A plain RESET_STREAM leaves the unread tail of a lease available before the reset
 #[test]
 fn partial_read_ends_in_reset() {
 	let _guard = subscribe();
@@ -100,6 +100,7 @@ fn partial_read_ends_in_reset() {
 
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), &b"llo"[..]);
 	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));
 	// The end repeats until the reader asks for the reset code.
 	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));

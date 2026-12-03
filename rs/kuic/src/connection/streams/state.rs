@@ -2532,16 +2532,21 @@ mod tests {
 		);
 
 		assert_eq!(client.data_recvd, 4096);
-		assert_eq!(client.local_max_data - initial_max, 4096);
+		assert_eq!(client.local_max_data - initial_max, 3072);
 
-		// Ensure reading after a reset doesn't issue redundant credit
+		// The unread half of the lease keeps its credit until release.
 		let mut recv = recv::Stream {
 			id,
 			state: &mut client,
 			pending: &mut pending,
 		};
-		let mut chunks = recv.test_reader();
-		assert_eq!(chunks.next(1024).unwrap_err(), crate::recv::Error::Reset);
+		let mut tail = recv.lease(1024).unwrap();
+		assert_eq!(tail.remaining(), 1024);
+		tail.advance(1024);
+		assert_eq!(recv.state.local_max_data - initial_max, 3072);
+		recv.release(tail);
+		assert_eq!(recv.state.local_max_data - initial_max, 4096);
+		assert_eq!(recv.lease(1).err(), Some(crate::recv::Error::Reset));
 
 		assert_eq!(recv.received_reset(), Ok(Some(0u32.into())));
 		assert_eq!(client.data_recvd, 4096);
