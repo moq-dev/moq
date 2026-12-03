@@ -319,8 +319,8 @@ fn duplicate_reset_token_keeps_its_last_owner() {
 	assert_eq!(endpoint.known_reset_tokens(), 0);
 }
 
-/// Retiring a connection ID or a path stops its routes, and late events for a retired path
-/// bring back nothing
+/// Retiring a connection ID or a path stops its routes, and a late retirement for a retired path
+/// brings back nothing
 #[test]
 fn retiring_stops_routes() {
 	let _guard = subscribe();

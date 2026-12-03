@@ -115,7 +115,9 @@ pub(crate) enum EndpointEventInner {
 	RetireConnectionId(PathId, Instant, u64, bool),
 	/// The path is gone for good: stop routing its connection IDs and forget its reset token
 	///
-	/// Path IDs are never reused, so the connection names this path in no later event.
+	/// Path IDs are never reused, so the connection names this path in no later event: the
+	/// endpoint would record a path anew for a later `NeedIdentifiers` or `ResetToken`. Path 0's
+	/// handshake routes, its Initial ID and a zero-length ID's addresses, stay until the drain.
 	#[allow(
 		dead_code,
 		reason = "only the many-path route retires a path; the tests drive it until then"
