@@ -1,7 +1,6 @@
 import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Fanout } from "./fanout.ts";
-import type * as Encoder from "./video/index.ts";
 
 /** Signals the transcoder reads. */
 export type TranscodeInput = {
@@ -9,8 +8,8 @@ export type TranscodeInput = {
 	source: Getter<Fanout<VideoFrame> | undefined>;
 	// The resolved WebCodecs config to mirror.
 	config: Getter<VideoEncoderConfig | undefined>;
-	// The rendition's encoder settings for the preview's keyframe cadence.
-	settings: Getter<Encoder.Config | undefined>;
+	// The publisher's effective keyframe interval, which the preview's own keyframes follow.
+	interval: Getter<Duration | undefined>;
 };
 
 /** Constructor options for {@link Transcode}. */
@@ -49,7 +48,7 @@ export class Transcode {
 		this.in = {
 			source: getter(props?.source),
 			config: getter(props?.config),
-			settings: getter(props?.settings),
+			interval: getter(props?.interval),
 		};
 		this.#signals.run(this.#run.bind(this));
 		this.#signals.cleanup(() => {
@@ -189,9 +188,8 @@ export class Transcode {
 						if (inner.abort.aborted) break;
 						if (encoder.state !== "configured") continue;
 
-						// Mirror Encoder.serve: default to a 2s GOP unless the rendition overrides it.
-						const settings = this.in.settings.peek();
-						const interval = (settings?.join ?? Duration.secs(2)).asMicros();
+						// Mirror the publisher's cadence, so pending rate changes apply as often as its own.
+						const interval = (this.in.interval.peek() ?? Duration.secs(2)).asMicros();
 
 						const timestamp = frame.timestamp;
 						const keyFrame = lastKeyframe === undefined || lastKeyframe + interval <= timestamp;

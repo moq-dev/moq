@@ -15,6 +15,16 @@ import { normalizeSource, type Source } from "./types.ts";
 // The keyframe interval when the config sets none.
 const DEFAULT_JOIN = Duration.secs(2);
 
+/**
+ * The effective keyframe interval: the requested join, capped by the broadcast's declared one.
+ * The catalog's declared join interval is the longest GOP, fixed for the network broadcast, so a
+ * live raise past it stops there.
+ */
+export function keyframeInterval(requested: Duration | undefined, declared: Duration | undefined): Duration {
+	const interval = requested ?? DEFAULT_JOIN;
+	return declared === undefined ? interval : interval.min(declared);
+}
+
 type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
 
 /**
@@ -594,14 +604,10 @@ export class Encoder {
 							}
 							lastEncoded = frame.timestamp;
 
-							// The catalog's declared join interval is the longest GOP, fixed for the network
-							// broadcast, so a live raise past it stops there.
-							const requested = config?.join ?? DEFAULT_JOIN;
 							// Refused with the config (see #runDimensions), so an encoder already running stops
 							// rather than keyframing every frame.
-							if (requested.isZero()) continue;
-							const declared = join.peek();
-							const interval = (declared === undefined ? requested : requested.min(declared)).asMicros();
+							if (config?.join?.isZero()) continue;
+							const interval = keyframeInterval(config?.join, join.peek()).asMicros();
 
 							// Force a keyframe if this is the first frame (no group yet), the GOP elapsed, the
 							// caller asked for one, or a join wants a group past the largest. No spacing: the

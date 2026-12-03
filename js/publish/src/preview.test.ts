@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
+import { Signal } from "@moq/signals";
 import { Fanout } from "./fanout.ts";
 import { Renderer } from "./preview.ts";
+import type * as Encoder from "./video/index.ts";
 
 async function settle(): Promise<void> {
 	for (let i = 0; i < 5; i++) await yieldNow();
@@ -83,6 +85,80 @@ describe("Preview.Renderer", () => {
 		} finally {
 			renderer.close();
 			fanout.close();
+		}
+	});
+	it("keys the encoded preview on the publisher's effective interval", async () => {
+		const keyFrames: (boolean | undefined)[] = [];
+		const originals = ["VideoEncoder", "VideoDecoder"].map(
+			(name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+		);
+		Object.defineProperty(globalThis, "VideoEncoder", {
+			configurable: true,
+			value: class {
+				state = "unconfigured";
+				configure() {
+					this.state = "configured";
+				}
+				encode(_frame: VideoFrame, options?: VideoEncoderEncodeOptions) {
+					keyFrames.push(options?.keyFrame);
+				}
+				close() {
+					this.state = "closed";
+				}
+			},
+		});
+		Object.defineProperty(globalThis, "VideoDecoder", {
+			configurable: true,
+			value: class {
+				state = "unconfigured";
+				configure() {
+					this.state = "configured";
+				}
+				close() {
+					this.state = "closed";
+				}
+			},
+		});
+
+		let push!: (frame: VideoFrame) => void;
+		const fanout = new Fanout(
+			new ReadableStream<VideoFrame>({
+				start: (controller) => {
+					push = (value) => controller.enqueue(value);
+				},
+			}),
+			{ release: (frame) => frame.close() },
+		);
+		// A live raise to 60s while the catalog keeps declaring 2s: the publisher keys every 2s.
+		const encoder = {
+			config: new Signal({ join: Duration.secs(60) }),
+			in: { broadcast: new Signal({ out: { join: new Signal(Duration.secs(2)) } }) },
+			out: {
+				resolved: new Signal<VideoEncoderConfig>({
+					codec: "vp8",
+					width: 640,
+					height: 360,
+					bitrate: 1_000_000,
+					bitrateMode: "constant",
+				}),
+			},
+		} as unknown as Encoder.Encoder;
+
+		const renderer = new Renderer({ frames: fanout, encoder, mode: "encoded" });
+		try {
+			await settle();
+			for (const timestamp of [0, 1_000_000, 2_000_000]) {
+				push({ timestamp, close() {} } as unknown as VideoFrame);
+				await settle();
+			}
+			expect(keyFrames).toEqual([true, false, true]);
+		} finally {
+			renderer.close();
+			fanout.close();
+			for (const [name, original] of originals) {
+				if (original) Object.defineProperty(globalThis, name, original);
+				else Reflect.deleteProperty(globalThis, name);
+			}
 		}
 	});
 });
