@@ -248,8 +248,8 @@ pub fn streams(data: &[u8]) -> bool {
 ///
 /// An ACK's or PATH_ACK's ranges walk downward from its largest acknowledged packet without
 /// overlapping, which is what the decoder's block scan promises the iterator. Without
-/// multipath, the decoder yields the same frames up to the first of RFC 10069's, which fails
-/// there as an unknown type.
+/// multipath, the decoder yields the same frames, field for field, up to the first of RFC
+/// 10069's, which fails there as an unknown type.
 pub fn frame(data: &[u8]) -> bool {
 	let payload = Bytes::copy_from_slice(data);
 	let Ok(mut with) = frame::Iter::new(payload.clone(), true) else {
@@ -282,14 +282,10 @@ pub fn frame(data: &[u8]) -> bool {
 				assert!(iter.next().is_none(), "decoding went on past a refused frame");
 				without = None;
 			} else {
-				let other_ty = match &other {
-					Ok(frame) => Some(frame.ty()),
-					Err(err) => err.ty,
-				};
-				let reason = |x: &Result<Frame, frame::InvalidFrame>| x.as_ref().err().map(|err| err.reason);
+				// `Debug` shows every decoded field, or the error's type and reason
 				assert_eq!(
-					(other.is_ok(), other_ty, other_size, reason(&other)),
-					(frame.is_ok(), ty, size, reason(&frame)),
+					(format!("{other:?}"), other_size),
+					(format!("{frame:?}"), size),
 					"multipath changed how an RFC 9000 frame decodes"
 				);
 			}

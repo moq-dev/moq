@@ -505,8 +505,14 @@ impl TransportParameters {
 					if params.initial_max_path_id.is_some() {
 						return Err(Error::Malformed);
 					}
+					// Read within the declared length, so a short one never takes the next
+					// parameter's bytes for the value
+					let mut field = r.take(len);
+					let max = field.get::<VarInt>()?;
+					if field.has_remaining() {
+						return Err(Error::Malformed);
+					}
 					// RFC 10069 section 2.1: past 2^32-1 is a TRANSPORT_PARAMETER_ERROR
-					let max = r.get::<VarInt>()?;
 					params.initial_max_path_id = Some(crate::path::Id::from_varint(max).ok_or(Error::IllegalValue)?);
 				}
 				_ => {
@@ -1069,11 +1075,17 @@ mod test {
 	}
 
 	/// An `initial_max_path_id` whose length disagrees with its value is malformed, which `main`
-	/// skipped as an unknown parameter; a non-minimal encoding is valid (RFC 9000 section 16)
+	/// skipped as an unknown parameter, even where the bytes past it would read as a path ID too
+	/// large; a non-minimal encoding is valid (RFC 9000 section 16)
 	#[test]
 	fn read_initial_max_path_id_length() {
 		for (field, expected) in [
 			(&[2, 0x40, 3][..], Ok(Some(crate::path::Id(3)))),
+			(&[8, 0xc0, 0, 0, 0, 0, 0, 0, 3][..], Ok(Some(crate::path::Id(3)))),
+			// Empty, then a parameter whose ID is 2^32
+			(&[0, 0xc0, 0, 0, 1, 0, 0, 0, 0, 0][..], Err(Error::Malformed)),
+			// One byte, holding the first of an eight-byte varint of 2^32
+			(&[1, 0xc0, 0, 0, 1, 0, 0, 0, 0][..], Err(Error::Malformed)),
 			(&[0][..], Err(Error::Malformed)),
 			(&[0, 0x01, 0x01, 0x07][..], Err(Error::Malformed)),
 			(&[2, 3, 0][..], Err(Error::Malformed)),
