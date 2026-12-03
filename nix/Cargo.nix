@@ -16138,13 +16138,11 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.1.0";
+        version = "0.2.2";
         edition = "2024";
-        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        sha256 = "0bfrc0jv72p0k3nw5wnd2l3f1ylzb589790nwjkgbgcbvrqw1fim";
         libName = "kodecs_h264";
         authors = [
-          "The ChromiumOS Authors"
-          "Discord"
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
@@ -16157,9 +16155,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.1.0";
+        version = "0.2.1";
         edition = "2024";
-        sha256 = "19abck8riw00miyszql9d925d8bhh7m5dv6r9qhdg6w98pjsihjr";
+        sha256 = "0vd61dxm8c533basy1agzvcz60nv6zqj9vhxqbfcpigrdi7hmhdp";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16300,9 +16298,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.1.0";
+        version = "0.2.1";
         edition = "2021";
-        sha256 = "0m865hcfk6cwr83pqh8x7dbdrbfy42lrlsa47s5fhmb9dzy3q1yc";
+        sha256 = "1pw6pyzcgc0ma4ii2x1marpzmwpnibsf7rk5f5lanv3na7rg3hkp";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
