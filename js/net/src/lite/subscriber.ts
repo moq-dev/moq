@@ -14,6 +14,7 @@ import { samePlaced } from "../demand.ts";
 import {
 	closeError,
 	error,
+	fromTransport,
 	NotFound,
 	ProtocolViolation,
 	reason,
@@ -48,7 +49,7 @@ import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { type Counted, Tail } from "../tail.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
-import { untilAborted } from "../util/abort.ts";
+import { raceAborted, untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
 import { Deadline } from "../util/deadline.ts";
@@ -3912,9 +3913,11 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				const end = await untilAborted(
-					race([settled, stream.closed.then(() => settled), ...feed]),
+				// Decoded as `stream.closed` decodes the same reset.
+				const end = await raceAborted(
+					[settled, stream.closed.then(() => settled), ...feed],
 					stream.resetSignal,
+					fromTransport,
 				);
 				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}

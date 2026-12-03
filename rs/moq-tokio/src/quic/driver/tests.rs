@@ -2473,6 +2473,29 @@ async fn a_failed_lease_keeps_a_reset_streams_reliable_bytes() {
 	assert_eq!(reset.unwrap(), Some(VarInt::from_u32(7)));
 }
 
+/// A close wait parked behind unread bytes still fails once the connection is lost.
+#[tokio::test]
+async fn closed_behind_unread_bytes_fails_on_loss() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let (client, server) = connect_self(&endpoint).await;
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	send.write_all(&b"abc"[..]).await.unwrap();
+	let mut recv = server.accept_uni().await.unwrap();
+	// Dropping the lease leaves its bytes unread.
+	drop(timeout(Duration::from_secs(10), recv.lease(3)).await.unwrap().unwrap());
+
+	let mut closed = std::pin::pin!(kio::wait(|waiter| recv.poll_closed(waiter)));
+	std::future::poll_fn(|cx| {
+		assert!(closed.as_mut().poll(cx).is_pending());
+		Poll::Ready(())
+	})
+	.await;
+	drop(client.close(0u32.into(), "done"));
+	let res = timeout(Duration::from_secs(10), closed).await.unwrap();
+	assert!(matches!(res, Err(recv::Error::Connection(_))), "{res:?}");
+}
+
 /// A tiny datagram, and a tiny stream frame taken from a lease, each reach the application in
 /// an allocation of their own rather than as a slice of the receive batch they arrived in, which
 /// their credit does not pay for.

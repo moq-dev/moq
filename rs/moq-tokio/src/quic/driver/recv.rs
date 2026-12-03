@@ -244,19 +244,27 @@ impl Stream {
 	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
 	///
 	/// It takes no bytes, so it stays pending while the reader has bytes left to take; taking them
-	/// is up to the caller, through this handle, which polls this again.
+	/// is up to the caller, through this handle, which polls this again. Meanwhile it fails once
+	/// the connection is lost or the stream evicted.
 	pub(crate) fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
-		Poll::Ready(match ready!(self.poll_lease(waiter, 1)) {
-			// Only a finish hands out an empty lease.
-			Ok(lease) if !lease.has_remaining() => {
-				lease.release();
-				Ok(None)
-			}
-			Ok(_) => return Poll::Pending,
+		let lease = match ready!(self.poll_lease(waiter, 1)) {
+			Ok(lease) => lease,
 			// Nothing was left before the reset, so the read reached it.
-			Err(Error::Reset(code)) => Ok(Some(code)),
-			Err(err) => Err(err),
-		})
+			Err(Error::Reset(code)) => return Poll::Ready(Ok(Some(code))),
+			Err(err) => return Poll::Ready(Err(err)),
+		};
+		// Only a finish hands out an empty lease.
+		if !lease.has_remaining() {
+			lease.release();
+			return Poll::Ready(Ok(None));
+		}
+		drop(lease);
+		// Registers for the connection's loss or an eviction, the only ends that need no read. A
+		// reset keeps the leased bytes, so reads through this handle still reach it.
+		match ready!(self.poll_received_reset(waiter)) {
+			Ok(_) => Poll::Pending,
+			Err(err) => Poll::Ready(Err(err)),
+		}
 	}
 }
 
