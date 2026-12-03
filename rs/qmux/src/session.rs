@@ -42,6 +42,10 @@ pub(crate) enum Socket {
 pub(crate) struct State {
 	pub(crate) conn: mux::Connection,
 	pub(crate) socket: Socket,
+	/// The driver may be blocked on the transport when a new PING interval moves a deadline.
+	pub(crate) deadline_changed: kio::WaiterList,
+	/// Runtime PING overrides for WebSocket sessions on draft-00.
+	websocket_ping: Option<kio::Producer<Option<Duration>>>,
 
 	/// The terminal error, set exactly once. Handles report it in place of the connection's
 	/// own reason once it is set, since it can say more (the transport's I/O error, say).
@@ -180,7 +184,19 @@ impl Session {
 		side: Side,
 		config: Config,
 	) -> Result<(Session, Driver<T>), Error> {
+		Self::start_with_ping(transport, side, config, None).await
+	}
+
+	pub(crate) async fn start_with_ping<T: Transport>(
+		transport: T,
+		side: Side,
+		config: Config,
+		websocket_ping: Option<kio::Producer<Option<Duration>>>,
+	) -> Result<(Session, Driver<T>), Error> {
 		let (session, mut driver) = Self::new(transport, side, config)?;
+		if let Some(websocket_ping) = websocket_ping {
+			session.inner.lock().websocket_ping = Some(websocket_ping);
+		}
 		let session = session.established(&mut driver).await?;
 		Ok((session, driver))
 	}
@@ -197,6 +213,8 @@ impl Session {
 			state: Mutex::new(State {
 				conn,
 				socket,
+				deadline_changed: kio::WaiterList::new(),
+				websocket_ping: None,
 				closed: None,
 				closed_waiters: kio::WaiterList::new(),
 			}),
@@ -241,8 +259,8 @@ impl Session {
 		self.inner.lock().conn.version()
 	}
 
-	/// Change the windows and stream counts `limits` sets, leaving the others as they are, such
-	/// as to widen a session once its peer is known.
+	/// Apply the windows, stream counts, and PING interval in `limits`, for example once
+	/// the session's peer is known. Unspecified limits keep their previous values.
 	///
 	/// Refuses, changing nothing, a rate cap (QMux never paces, so only
 	/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), a receive window below
@@ -255,7 +273,14 @@ impl Session {
 			return Err(Error::InvalidConfig("qmux does not pace, so it takes no rate cap"));
 		}
 		// kuic wakes the driver for any MAX_DATA or MAX_STREAMS this owes the peer.
-		self.inner.lock().conn.set_limits(limits)?;
+		let mut state = self.inner.lock();
+		state.conn.set_limits(limits)?;
+		if let Some(interval) = limits.ping_interval {
+			if let Some(ping) = &state.websocket_ping {
+				*ping.write().ok().expect("the session never closes its PING settings") = Some(interval);
+			}
+			state.deadline_changed.wake();
+		}
 		Ok(())
 	}
 
