@@ -12,7 +12,7 @@ During macOS `just ci` on [moq-dev/moq#10378](https://github.com/moq-dev/moq/pul
 
 Guidance:
 
-- Replace the empty-EOF FIFO handoff in `sh/js/install.test.py` with an explicit byte write (or a parent-owned pipe / `stdin` write) so the handoff is observable and cannot lose an empty EOF on macOS.
+- Replace the empty-EOF FIFO handoff in `sh/js/install.test.py` with an explicit byte (or a parent-owned pipe / `stdin` write) and make the fake `bun` wait for that byte (`f.read(1)` or `readline()` instead of `f.read()` at lines 47-48, which returns only at EOF), so the byte itself is the signal and a lost or delayed EOF on macOS cannot stall it.
 - Keep `recipe.wait(timeout=...)` bounded only as a safety failure diagnostic if appropriate, never as a retry or sleep workaround, and verify the overlap assertion still fails when locking is disabled.
 
 Public API: none. Wire: none.

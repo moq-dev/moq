@@ -26,6 +26,10 @@ audible clicks right after onset or after a switch.
   terminating publisher B; investigate device recovery and captured PCM on
   switch as well as onset.
 
+## Hosts
+
+- linux - ALSA over PulseAudio and the native-play repro need Linux audio
+
 ## Closes
 
 - [#10440](https://github.com/moq-dev/moq/issues/10440)

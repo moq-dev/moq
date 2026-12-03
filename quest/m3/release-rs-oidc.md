@@ -38,4 +38,4 @@ authentication Action is needed.
 
 ## Related
 
-- [Replace release-plz with rust2-release](/quest/m3/release-rust2.md) - supersedes this quest's `release-plz` dependency once `kixel-ai/rust2` `m1/release` lands
+- [Replace release-plz with rust2-release](/quest/m3/release-rust2.md) - replaces this quest once `kixel-ai/rust2` `m1/release` lands: whichever lands second carries the OIDC setup over (that quest deletes this one if it lands first)

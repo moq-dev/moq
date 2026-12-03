@@ -12,10 +12,12 @@ Placed at `quest/m3/release-rust2.md` (outside `quest/m3/release/` so it does no
 
 Scope once `kixel-ai/rust2` `m1/release` lands:
 
-1. Replace `.release-plz.toml`, `.github/workflows/release-rs.yml`, and `just rs release` with `rust2-release` from the pinned `rust2` flake input.
+1. Replace `.release-plz.toml`, `.github/workflows/release-rs.yml`, and `just rs release` with `rust2-release` from the pinned `rust2` flake input, and migrate the Rust bump in `sh/version.py` (`just version` calls `release-plz set-version` there before writing the JS and binding versions) so minor cuts keep the shared version check `RELEASE.md` documents.
 2. Declare MoQ's shared-minor/independent-patch crate groups (`moq` shared minor, `kuic`/`kuic-sock`/`kongest`, `kio`/`kio-macros`), `post-bump` hook (`just rs cargo-nix`), and `[workspace.metadata.release].check` hook (`just api-diff` or `rust2-ffi --baseline` with a thin adapter or `--json` mode following `rust2-release`'s strict exit-0 JSON protocol for detected API breaks so breaks open the gated Release PR while nonzero exit stays reserved for checker/environment failures, per [kixel-ai/rust2#1260](https://github.com/kixel-ai/rust2/pull/1260)).
-3. Switch Rust crate publishing to native crates.io OIDC trusted publishing (superseding [release-rs-oidc](/quest/m3/release-rs-oidc.md)'s `release-plz` dependency; ensure `<crate>-v<version>` tags are pushed strictly after crates.io sparse-index visibility so tag-triggered binary/FFI workflows never publish for an unshipped crate version), remove `CARGO_REGISTRY_TOKEN`, and delete per-crate `CHANGELOG.md` files in favor of GitHub Releases + `MIGRATE.md` on breaking cuts.
-4. Adopt auto-published patches directly on `stable` (no Release PR) and a single gated Release PR only for minor/major cuts, aligned with `kixel-ai/quest`'s `stable` rollout.
+3. Switch Rust crate publishing to native crates.io OIDC trusted publishing (superseding [release-rs-oidc](/quest/m3/release-rs-oidc.md)'s `release-plz` dependency; ensure `<crate>-v<version>` tags are pushed strictly after crates.io sparse-index visibility so tag-triggered binary/FFI workflows never publish for an unshipped crate version), remove `CARGO_REGISTRY_TOKEN` only once [crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md) is done (first-publish crates such as `kuic` need the token until their trusted publisher is registered), and delete per-crate `CHANGELOG.md` files in favor of GitHub Releases + `MIGRATE.md` on breaking cuts.
+4. Adopt auto-published patches directly on `stable` (no Release PR) and a single gated Release PR only for minor/major cuts, aligned with `kixel-ai/quest`'s `stable` rollout. Gate the auto-publish job on `release-checks.yml` passing for the exact shipped SHA and on an empty `m0` (see [release-checks](/quest/m3/ci/release-checks.md)), so no crate version ships without its release checks.
+
+This quest replaces [release-rs-oidc](/quest/m3/release-rs-oidc.md): if that quest lands first, step 3 keeps its OIDC setup and only moves it to `rust2-release`; if this one lands first, delete that quest in the same PR.
 
 Public API: none. Wire: none.
 
@@ -27,7 +29,10 @@ Public API: none. Wire: none.
 
 - [#10400](https://github.com/moq-dev/moq/issues/10400)
 
+## Required
+
+- [crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md) - every published crate has a trusted publisher before the token is removed
+
 ## Related
 
 - [Rust releases publish through OIDC](/quest/m3/release-rs-oidc.md) - superseded once `rust2-release` ships native crates.io OIDC publishing
-- [crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md) - trusted publisher setup on crates.io

@@ -17,9 +17,7 @@ Guidance:
 
 Public API: none. Wire: none.
 
-## Hosts
-
-- macos - timed out under full workspace `just check` on macOS
+The timeout was seen on macOS, but the test runs entirely on the simulator, so any host can profile and fix it.
 
 ## Closes
 

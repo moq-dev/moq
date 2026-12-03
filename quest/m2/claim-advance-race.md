@@ -15,7 +15,8 @@ Placed in `m2` (gating [lite-07 finalization](/quest/m2/lite07-finalize.md) and 
 Guidance:
 
 - Remove claim identity lending and `claim.advance()` rotation on job route retirement in both `rs/moq-net/src/model/origin.rs` and `js/net/src/origin.ts`, giving each job's exact route its own stream identity while leaving the claim's routing identity intact.
-- Check how a client that first queried through the claim transitions to a job's exact route without hanging or splicing streams (see [moq-dev/moq#10008](https://github.com/moq-dev/moq/pull/10008) and [js-claim-refused-exact-route](/quest/m3/js-claim-refused-exact-route.md)).
+- Define how a reader routed through the claim learns the job's stream identity (for example, the claim's answer carries the job's identity) and how callers pinned with `origin.lookup(path, Some(I1))` move to it, so readers neither splice key spaces across job restarts (what `advance` prevented, `rs/moq-net/src/model/origin.rs` near the `advance` doc) nor switch identity mid-stream unannounced.
+- A first subscription can now start under the claim's identity and then meet the job's own identity when the exact route wins. Include the JS front's handoff fix in this quest (today it can keep retrying the refused claim instead of ending the read; see [moq-dev/moq#10008](https://github.com/moq-dev/moq/pull/10008) and [js-claim-refused-exact-route](/quest/m3/js-claim-refused-exact-route.md)), with Rust and JS regression coverage of that handoff, so both sides change together before lite-07 freezes, and update the lite-07 integration test that expects the same subscription to keep reading.
 - Update `doc/concept/identity.md`, `drafts/draft-lcurley-moq-lite.md`, and any bindings/tests that asserted `#8063`'s lending behavior.
 - Add multi-hop (latency-bearing relay) regression tests in Rust and JS where one job route beneath a claim retires concurrently with a new request to a sibling path under the same claim.
 
