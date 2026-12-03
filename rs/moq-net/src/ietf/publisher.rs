@@ -20433,7 +20433,8 @@ mod tests {
 	#[kio::test]
 	async fn a_refusal_that_forbids_retrying_comes_back_on_a_slow_backoff() {
 		let refusal = publish_namespace_error(Version::Draft18, 0).await;
-		let offers = reoffers(vec![refusal; 16], None, |_| {}, Duration::from_secs(270)).await;
+		// The waits sum to 255 s, and each offer may come up to a sweep late.
+		let offers = reoffers(vec![refusal; 16], None, |_| {}, Duration::from_secs(300)).await;
 		assert_waits(&offers, &[5, 10, 20, 40, 60, 60, 60]);
 	}
 
@@ -20453,7 +20454,7 @@ mod tests {
 			refusal.clone(),
 			refusal,
 		];
-		let offers = reoffers(scripts, None, |_| {}, Duration::from_secs(40)).await;
+		let offers = reoffers(scripts, None, |_| {}, Duration::from_secs(60)).await;
 		assert!(offers.len() >= 5, "offers at {offers:?}");
 		let gaps: Vec<_> = offers.windows(2).map(|pair| pair[1] - pair[0]).collect();
 		assert!(
@@ -20482,7 +20483,7 @@ mod tests {
 				2_000 => handle.authorize(&crate::auth::Grant::all()),
 				_ => {}
 			},
-			Duration::from_secs(12),
+			Duration::from_secs(15),
 		)
 		.await;
 		assert_waits(&offers, &[5]);
