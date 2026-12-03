@@ -12,6 +12,11 @@ still reaches OpenH264 when no hardware codec is available.
 ✅ enable V4L2 in both Linux artifacts to match moq-video's hardware codec
 support (rejected: keeping the current binding codec sets).
 
+[Maintainer decision](https://github.com/moq-dev/moq/pull/10434#issuecomment-7366977380):
+✅ expose decoder backend selection through UniFFI, C, and the language
+wrappers so latency-sensitive subscribers can select OpenH264 (rejected:
+keeping automatic selection as the only option).
+
 - Add `v4l2` to the explicit `moq-video` dependency features in `moq-ffi`
   and `libmoq`. Retain the release builds' OpenH264 fallback and regenerate
   the Nix Cargo plan. The generated C archive uses the `moq-ffi` native input.
@@ -23,12 +28,6 @@ support (rejected: keeping the current binding codec sets).
 - On a host without an M2M node or another usable H.264 hardware codec,
   verify automatic encode and decode through OpenH264 with the same packages.
   Run `just test interop --all` for the FFI change.
-
-## Waiting
-
-- Maintainer: Should the bindings expose software decoder selection before enabling V4L2? The [Pi 4 V4L2 decoder](/rs/moq-video/src/decode/backend/v4l2.rs) holds several hundred milliseconds of H.264 frames, and both binding APIs currently use automatic decoder selection.
-  - Expose decoder backend selection (Recommended) - mirror Rust's software choice through UniFFI, C, and the wrappers so latency-sensitive subscribers can pick OpenH264.
-  - Keep automatic decoder selection - preserve the binding API and accept the documented Pi 4 latency when V4L2 is selected.
 
 ## Hosts
 
