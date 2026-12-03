@@ -18,8 +18,9 @@ Experimental, and not yet published to npm.
 
 ## Shape
 
-The application distributes a `Credential { profile, context, kid, secret }` over its own
-authenticated channel. `credential.produce(broadcast, instance?)` binds it to the semantic
+The application distributes the credential's profile, context, and key over its own
+authenticated channel. The key pairs a `kid` with its `secret` for rotation.
+`credential.produce(broadcast, instance?)` binds the credential to the semantic
 broadcast name and the publisher's `@moq/net` identity, minting one when given none, and
 returns a `Generation.Producer`, which derives opaque track names and keys. Every group has a
 key of its own and every run of `2^16` datagram timestamps shares one, so a broadcast never runs
@@ -36,7 +37,7 @@ broadcast.
 import { Broadcast, Credential } from "@moq/e2ee";
 import { Time } from "@moq/net";
 
-const credential = new Credential({ profile: "moq-e2ee-01", context, kid, secret });
+const credential = new Credential({ profile: "moq-e2ee-01", context, key: { kid, secret } });
 const generation = credential.produce("meeting.hang");
 // The route announces the generation's instance, so subscribers bind the same one.
 const route = origin.route(await credential.path("meeting.hang"), {

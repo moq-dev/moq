@@ -13,8 +13,9 @@ Experimental: see [MIGRATE.md](MIGRATE.md) for each breaking change.
 
 ## Shape
 
-The application distributes a `Credential` (its profile, `context`, `kid`, and `secret`) over
-its own authenticated channel. `credential.produce(broadcast, instance)` binds it to the
+The application distributes the credential's profile, context, and key over its own
+authenticated channel. The key pairs a `kid` with its `secret` for rotation.
+`credential.produce(broadcast, instance)` binds the credential to the
 semantic broadcast name and the publisher's `moq_net::Identity`, minting one when given none,
 and returns a `generation::Producer`, which derives opaque track names and keys. Every group has
 a key of its own and every run of `2^16` datagram timestamps shares one, so a broadcast never
@@ -27,7 +28,8 @@ learns only its length rounded up to 16 bytes. A track served on demand is reser
 `reserve_track` and accepted once its demand shows a subscriber.
 
 ```rust
-let credential = Credential::new(credential::Config::new(Profile::E2ee01, context, kid, secret))?;
+let key = credential::Key { kid, secret };
+let credential = Credential::new(credential::Config::new(Profile::E2ee01, context, key))?;
 let generation = credential.produce("meeting.hang", None)?;
 // The route announces the generation's instance, so subscribers bind the same one.
 let options = RouteOptions::hidden().with_identity(generation.instance().clone(), 0);

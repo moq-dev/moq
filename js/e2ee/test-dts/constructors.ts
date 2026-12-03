@@ -8,7 +8,8 @@ new Producer();
 // @ts-expect-error The internal factory is not a package export, including type-only namespaces.
 export type Factory = typeof Generation.makeProducer;
 
-const config = { context: new Uint8Array(), kid: 1, secret: new Uint8Array(32) };
+const key: Credential.Key = { kid: 1, secret: new Uint8Array(32) };
+const config = { context: new Uint8Array(), key };
 const credential = new Credential({ profile: "moq-e2ee-01", ...config });
 const producer: Generation.Producer = credential.produce("meeting.hang");
 const consumer: Generation.Consumer = credential.consume("meeting.hang", producer.instance);
