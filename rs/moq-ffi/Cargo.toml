@@ -46,7 +46,7 @@ moq-tokio = { workspace = true }
 # `cfg(target_os = "android")`. On Linux NVIDIA and VAAPI dlopen the driver, so
 # the wrappers still link GPU-less and start driverless. MediaCodec needs API 26,
 # the Android floor every build here targets.
-moq-video = { workspace = true, features = ["mediacodec", "nvidia", "vaapi"] }
+moq-video = { workspace = true, features = ["mediacodec", "nvidia", "v4l2", "vaapi"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

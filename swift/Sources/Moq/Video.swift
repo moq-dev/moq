@@ -10,8 +10,10 @@ public enum Video {
     public typealias EncoderInput = MoqFFI.MoqVideoEncoderInput
     /// The codec, bitrate, join interval, and backend preference.
     public typealias EncoderOutput = MoqFFI.MoqVideoEncoderOutput
-    /// What a `Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+    /// Selects the decoder and configures what a `Consumer` delivers.
     public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
+    /// Selects a decoder. Use `DecoderBackend.software()` to choose OpenH264 for H.264.
+    public typealias DecoderBackend = MoqFFI.MoqVideoDecoderBackend
     /// One raw picture with its presentation timestamp.
     public typealias Frame = MoqFFI.MoqVideoFrame
     /// One item a `Consumer` reads, in delivery order: a decoded `.frame`, a `.gap`

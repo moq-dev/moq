@@ -70,7 +70,23 @@ type Frame = ffi.MoqVideoFrame
 // Packet is one encoded access unit from an Encoder.
 type Packet = ffi.MoqVideoPacket
 
-// DecoderOutput configures an optional resize, a delay, whether frames keep the decoder's surface (macOS only), and where to start.
+// DecoderBackend selects the decoder backend; build one with AutoDecoder, HardwareDecoder,
+// SoftwareDecoder, or NamedDecoder.
+type DecoderBackend = *ffi.MoqVideoDecoderBackend
+
+// AutoDecoder prefers a platform hardware decoder, falling back to software.
+func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAuto() }
+
+// HardwareDecoder requires a hardware decoder.
+func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware() }
+
+// SoftwareDecoder requires a software decoder, such as OpenH264 for H.264.
+func SoftwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendSoftware() }
+
+// NamedDecoder requires the named decoder, such as "openh264" or "v4l2".
+func NamedDecoder(name string) DecoderBackend { return ffi.MoqVideoDecoderBackendNamed(name) }
+
+// DecoderOutput configures the decoder and how it delivers frames.
 type DecoderOutput struct {
 	Resize *media.Dimensions
 	// Delay.Min is the playout delay, where a cold join starts; Delay.Max is how far a stalled
@@ -81,6 +97,8 @@ type DecoderOutput struct {
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
 	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
 	Start media.DecodeStart
+	// Backend selects the decoder. Nil selects it automatically.
+	Backend DecoderBackend
 }
 
 func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
@@ -89,8 +107,12 @@ func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
 	if o.Start != 0 {
 		start = &o.Start
 	}
+	var backend *DecoderBackend
+	if o.Backend != nil {
+		backend = &o.Backend
+	}
 	delay, err := bridge.Delay(o.Delay)
-	return ffi.MoqVideoDecoderOutput{Resize: o.Resize, Delay: &delay, Surface: o.Surface, Start: start}, err
+	return ffi.MoqVideoDecoderOutput{Resize: o.Resize, Delay: &delay, Surface: o.Surface, Start: start, Backend: backend}, err
 }
 
 // Producer encodes raw pictures and publishes them as a track in a broadcast's catalog.

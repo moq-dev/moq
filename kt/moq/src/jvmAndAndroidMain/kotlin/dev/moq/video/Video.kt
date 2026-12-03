@@ -21,10 +21,11 @@ typealias EncoderInput = uniffi.moq.MoqVideoEncoderInput
 /** The codec, bitrate, group mode, and backend preference. */
 typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
-/**
- * What a [Consumer] delivers: an optional resize, a delay, and the decoder's surface (macOS only).
- */
+/** Selects the decoder and configures what a [Consumer] delivers. */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
+
+/** Selects a decoder. Use `DecoderBackend.software()` to choose OpenH264 for H.264. */
+typealias DecoderBackend = uniffi.moq.MoqVideoDecoderBackend
 
 /** One raw picture with its presentation timestamp. */
 typealias Frame = uniffi.moq.MoqVideoFrame

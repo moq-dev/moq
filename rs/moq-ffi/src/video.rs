@@ -4,7 +4,7 @@
 //! [`media::MoqMediaTrackProducer`](crate::media::MoqMediaTrackProducer): that one
 //! takes already-encoded frames, this one takes raw pictures and runs the H.264
 //! / H.265 encode inside the FFI boundary (VideoToolbox on macOS and iOS, Media
-//! Foundation on Windows, MediaCodec on Android, NVENC or VAAPI on Linux, and
+//! Foundation on Windows, MediaCodec on Android, NVENC, VAAPI, or V4L2 on Linux, and
 //! openh264 as the software fallback; no ffmpeg).
 //!
 //! Pixel format, resolution, and framerate are fixed at publish time via
@@ -115,9 +115,7 @@ impl MoqVideoCodec {
 /// Which encoder implementation to use.
 ///
 /// These bindings compile VideoToolbox (macOS, iOS), Media Foundation (Windows),
-/// MediaCodec (Android), openh264 (software, everywhere), and on Linux NVENC and
-/// VAAPI, which dlopen their driver at runtime and drop out of `Auto` when it is
-/// absent.
+/// MediaCodec (Android), OpenH264 (software), and NVENC, VAAPI, and V4L2 (Linux).
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqVideoEncoderBackend {
 	/// Prefer a platform hardware encoder, falling back to software with a logged
@@ -132,7 +130,7 @@ pub enum MoqVideoEncoderBackend {
 	Software,
 	/// A specific backend that moq-ffi compiles: `"videotoolbox"` (macOS, iOS),
 	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"nvenc"` /
-	/// `"vaapi"` (Linux), or `"openh264"` (software, everywhere).
+	/// `"vaapi"` / `"v4l2"` (Linux), or `"openh264"` (software).
 	/// Naming one this build lacks fails with a no-encoder error, so reach for
 	/// this only when [`Auto`](Self::Auto) picks the wrong one.
 	Named {
@@ -955,7 +953,38 @@ impl MoqVideoProducer {
 	}
 }
 
-/// How a subscriber wants decoded video delivered.
+/// Which decoder implementation to use.
+#[derive(Debug, uniffi::Object)]
+pub struct MoqVideoDecoderBackend(moq_video::decode::Backend);
+
+#[uniffi::export]
+impl MoqVideoDecoderBackend {
+	/// Prefer a platform hardware decoder, falling back to software.
+	#[uniffi::constructor]
+	pub fn auto() -> Arc<Self> {
+		Arc::new(Self(moq_video::decode::Backend::Auto))
+	}
+
+	/// Require a hardware decoder.
+	#[uniffi::constructor]
+	pub fn hardware() -> Arc<Self> {
+		Arc::new(Self(moq_video::decode::Backend::Hardware))
+	}
+
+	/// Require a software decoder, such as OpenH264 for H.264.
+	#[uniffi::constructor]
+	pub fn software() -> Arc<Self> {
+		Arc::new(Self(moq_video::decode::Backend::Software))
+	}
+
+	/// Require the named decoder, such as `"openh264"` or `"v4l2"`.
+	#[uniffi::constructor]
+	pub fn named(name: String) -> Arc<Self> {
+		Arc::new(Self(moq_video::decode::Backend::Named(name)))
+	}
+}
+
+/// How a subscriber wants video decoded and delivered.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqVideoDecoderOutput {
 	/// Ask the decoder to emit frames at this size instead of the stream's
@@ -986,6 +1015,9 @@ pub struct MoqVideoDecoderOutput {
 	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
+	/// Which decoder to use. `None` selects it automatically.
+	#[uniffi(default = None)]
+	pub backend: Option<Arc<MoqVideoDecoderBackend>>,
 }
 
 /// A borrowed platform handle to a decoded frame's surface, from
@@ -1248,6 +1280,7 @@ impl MoqVideoConsumer {
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
 		options.decoder.output = decoder_output(output.surface, HAS_SURFACE)?;
+		options.decoder.backend = output.backend.map(|backend| backend.0.clone()).unwrap_or_default();
 		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));

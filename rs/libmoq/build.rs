@@ -36,12 +36,16 @@ const BACKEND_FIELD: &str = "  uint32_t backend;\n";
 /// Anonymous unions are C11 and C++, so pre-C11 C (MSVC without `/std:c11` included) sees
 /// only `backend`, which keeps the header building under `-std=c99 -pedantic-errors`.
 fn compat(header: &str) -> String {
+	const START: &str = "typedef struct moq_video_encoder_output {";
+	const END: &str = "} moq_video_encoder_output;";
+	let (before, rest) = header.split_once(START).expect("moq.h has no encoder output");
+	let (encoder, after) = rest.split_once(END).expect("moq.h has no encoder output end");
 	assert_eq!(
-		header.matches(BACKEND_FIELD).count(),
+		encoder.matches(BACKEND_FIELD).count(),
 		1,
 		"moq.h has no single {BACKEND_FIELD:?} to rewrite"
 	);
-	header.replacen(
+	let encoder = encoder.replace(
 		BACKEND_FIELD,
 		"\
 #if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
@@ -56,8 +60,8 @@ fn compat(header: &str) -> String {
   uint32_t backend;
 #endif
 ",
-		1,
-	)
+	);
+	format!("{before}{START}{encoder}{END}{after}")
 }
 
 /// Every `pub enum moq_*` under `dir`, which the header must declare even when no signature

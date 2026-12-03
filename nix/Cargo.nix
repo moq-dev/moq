@@ -17069,6 +17069,7 @@ rec {
             usesDefaultFeatures = false;
             features = [
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }
@@ -19524,6 +19525,7 @@ rec {
             features = [
               "mediacodec"
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }

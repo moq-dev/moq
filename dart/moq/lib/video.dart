@@ -34,8 +34,11 @@ typedef EncoderInput = MoqVideoEncoderInput;
 /// The codec, bitrate, group mode, and backend preference.
 typedef EncoderOutput = MoqVideoEncoderOutput;
 
-/// What a [Consumer] delivers: an optional resize, a delay, and whether to keep the decoder's surface (macOS and iOS).
+/// Selects the decoder and configures what a [Consumer] delivers.
 typedef DecoderOutput = MoqVideoDecoderOutput;
+
+/// Selects a decoder. Use `DecoderBackend.software()` to choose OpenH264 for H.264.
+typedef DecoderBackend = MoqVideoDecoderBackend;
 
 /// One raw picture with its presentation timestamp.
 typedef Frame = MoqVideoFrame;
