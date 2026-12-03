@@ -1544,6 +1544,30 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, c.sync, group]) sync.close();
 	});
 
+	it("keeps a member apart whose catalog said it has no clock, when that catalog goes for now", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const clock = new Signal<Catalog.Clock | null | undefined>(zero(1000));
+		const b = new Sync({ sync: group, clock });
+		const video = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(b.out.outOfSync.peek()).toBe(false);
+
+		// Its catalog now says it carries no clock: B plays apart.
+		clock.set(null);
+		await flush();
+		expect(b.out.outOfSync.peek()).toBe(true);
+		// Then the catalog goes for now while its media plays on: the clock it dropped doesn't come back.
+		clock.set(undefined);
+		await flush();
+		expect(b.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a.sync, b, group]) sync.close();
+	});
+
 	it("ranks members by when they linked, not when their clock arrived or changed", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first, though its clock arrives after B's, which reads 2s ahead of it.

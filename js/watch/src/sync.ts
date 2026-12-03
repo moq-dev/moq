@@ -1043,7 +1043,9 @@ export class Sync {
 		}
 		// Its catalog gone for now while its timeline plays on, as before its tracks end: still on the
 		// clock it was read on, placed or not.
+		// A catalog that says it carries no clock drops the one it was read on.
 		if (zero !== undefined) member.zero = zero;
+		else if (clock === null) member.zero = undefined;
 		else if (clock === undefined && !refused && reference !== undefined) zero = member.zero;
 		if (reference === undefined && clock === undefined) member.zero = undefined;
 		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
