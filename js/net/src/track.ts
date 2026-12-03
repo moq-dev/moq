@@ -1497,8 +1497,10 @@ export class Producer {
 	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
 	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
 	// it finishes or it is given up for good, which retires the low end past it while the record still
-	// shows it (#retireCut). One span, so nothing grows with the groups given up; a key inside it that
-	// left the cache before the low end reached it holds the end too. Mirrors the Rust `TrackState::cut`.
+	// shows it (#retireCut). One span, so nothing grows with the groups given up. The cost: a key
+	// inside it that resolved and left the cache before the low end reached it, as when two cuts
+	// resolve out of key order, still holds the end, so a later track abort reports its error rather
+	// than a clean end. Mirrors the Rust `TrackState::cut`.
 	#cut: Run | undefined;
 	// The cached groups' checked starts, sorted by key, so a first frame finds its
 	// neighbors' with a search.
@@ -3770,18 +3772,29 @@ export class Producer {
 		this.#evictExpired(true);
 	}
 
-	// The lowest key in #cut still unresolved: no copy of it finished since, and it was not given up
-	// for good. Each step passes a cached group or a hole's run. Mirrors the Rust `TrackState::cut_from`.
+	// The lowest key in #cut still unresolved: no copy of it since restored every frame the track
+	// promised (#restores), and it was not given up for good. Each step passes a cached group or a
+	// hole's run. Mirrors the Rust `TrackState::cut_from`.
 	#cutFrom(): bigint | undefined {
 		if (!this.#cut) return undefined;
 		let key = this.#cut.start;
 		while (key < this.#cut.end) {
 			const hole = holeEnd(this.#state.drops, key, true);
 			if (hole !== undefined) key = hole;
-			else if (this.#cached.get(key)?.group.closed.peek() === null) key += 1n;
+			else if (this.#restores(key)) key += 1n;
 			else return key;
 		}
 		return undefined;
+	}
+
+	// Whether the cached copy of group `key` finished holding every frame the track promised of it:
+	// from frame 0, through the group's end or, written, through the declared end inside it. Mirrors
+	// the Rust `TrackState::restores`.
+	#restores(key: bigint): boolean {
+		const group = this.#cached.get(key)?.group;
+		if (!group || group.closed.peek() !== null || hooks.groupOffset(group) !== 0) return false;
+		const at = this.#state.end.peek()?.at;
+		return at === undefined || at.group !== key || hooks.groupFrameCount(group) >= at.frame;
 	}
 
 	// Move #cut's low end past the keys resolved now, before the cache or the drops forget what

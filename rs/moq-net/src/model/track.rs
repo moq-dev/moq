@@ -901,8 +901,9 @@ pub(crate) struct TrackState {
 	// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
 	// resolves once a copy of it finishes whole or it is given up for good, which retires the
 	// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
-	// nothing grows with the groups given up; a key inside it that left the cache before the
-	// low end reached it holds the end too, erring toward the abort.
+	// nothing grows with the groups given up. The cost: a key inside it that resolved and left
+	// the cache before the low end reached it, as when two cuts resolve out of key order, still
+	// holds the end, so a later track abort reports its error rather than a clean end.
 	cut: Option<ops::RangeInclusive<u64>>,
 	// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	// so one at most per cached group and one below them all. It is still the immediate
@@ -5157,7 +5158,7 @@ impl TrackState {
 	}
 
 	/// Whether a cached copy of group `key` finished holding every frame the track promised of
-	/// it: from frame 0, through the group's end or the declared end inside it.
+	/// it: from frame 0, through the group's end or, written, through the declared end inside it.
 	fn restores(&self, key: u64) -> bool {
 		let frames = group::Bounds {
 			start: 0,
@@ -5166,7 +5167,7 @@ impl TrackState {
 				.filter(|at| at.group == key && at.frame != 0)
 				.map(|at| at.frame),
 		};
-		(self.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.is_settled() && copy.covers(frames)))
+		(self.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.finished_holding(frames)))
 	}
 
 	/// Move [`Self::cut`]'s low end past the keys resolved now, before the cache or the drops
@@ -28025,37 +28026,47 @@ mod test {
 		assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
 	}
 
-	/// A refill of the group the end cuts inside restores it once it reaches that end.
+	/// A refill of the group the end cuts inside restores it once it writes up to that end;
+	/// one finished short of it still holds the end, so a track abort cuts the track off.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_refill_reaching_a_mid_group_end_resolves_the_cut() {
 		let noop = kio::Waiter::noop();
-		let mut producer = track_producer("test", Info::timed());
-		let dynamic = producer.requests();
-		let consumer = producer.consume();
-		let mut head = producer.create_empty(group::Info { start: 0 }).unwrap();
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"a")))
-			.unwrap();
-		producer.finish_at(Position { group: 0, frame: 2 }).unwrap();
-		head.abort();
-		assert!(producer.poll_closed(&noop).is_pending());
-
-		let _fetch = consumer.fetch_group(0, None);
-		let mut fetched = dynamic
-			.requested_fill_group()
-			.await
-			.unwrap()
-			.accept(Info::timed())
-			.unwrap()
-			.expect("a fresh group");
-		for payload in [&b"a"[..], &b"b"[..]] {
-			fetched
-				.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(payload)))
+		for written in [2, 1] {
+			let mut producer = track_producer("test", Info::timed());
+			let dynamic = producer.requests();
+			let consumer = producer.consume();
+			let mut head = producer.create_empty(group::Info { start: 0 }).unwrap();
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"a")))
 				.unwrap();
+			producer.finish_at(Position { group: 0, frame: 2 }).unwrap();
+			head.abort();
+			assert!(producer.poll_closed(&noop).is_pending());
+
+			let _fetch = consumer.fetch_group(0, None);
+			let mut fetched = dynamic
+				.requested_fill_group()
+				.await
+				.unwrap()
+				.accept(Info::timed())
+				.unwrap()
+				.expect("a fresh group");
+			for payload in [&b"a"[..], &b"b"[..]].into_iter().take(written) {
+				fetched
+					.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(payload)))
+					.unwrap();
+			}
+			fetched.finish().unwrap();
+			if written == 2 {
+				let closed = producer.poll_closed(&noop);
+				assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
+				continue;
+			}
+			assert!(producer.poll_closed(&noop).is_pending(), "finished short of the end");
+			producer.clone().abort(Error::Timeout).unwrap();
+			let closed = producer.poll_closed(&noop);
+			assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
 		}
-		fetched.finish().unwrap();
-		let closed = producer.poll_closed(&noop);
-		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
 	}
 
 	/// A group dropped for good while still open below the end no longer holds it: the end

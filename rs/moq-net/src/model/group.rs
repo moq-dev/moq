@@ -3566,6 +3566,21 @@ impl Handle {
 			}
 	}
 
+	/// Whether the writer finished this copy holding every frame in `frames`: what it wrote,
+	/// not its transport cap, reaches `frames.end`, or the group's end when that is `None`.
+	pub(super) fn finished_holding(&self, frames: Bounds) -> bool {
+		let state = self.state.read();
+		let Some(written) = state.outcome.frames() else {
+			return false;
+		};
+		state.outcome.error().is_none()
+			&& state.offset as u64 <= frames.start
+			&& match frames.end {
+				None => state.range_end.is_none(),
+				Some(end) => written as u64 >= end,
+			}
+	}
+
 	/// Mark this copy as back-cut at its current frame count (e.g., a lite-07 stream closed
 	/// with bare FIN at a Position End without GROUP_END), so whole-group fetches do not treat
 	/// it as covering frames past its current end.
