@@ -5,9 +5,10 @@
 - `moq play`, given `--echo <name>`, publishes an `.echo` broadcast under each
   watched catalog's echo path and fills its feedback track with what it
   received, decoded, and played.
-- The gateway imports (`hls`, `rtmp`, `srt`, `rtsp`, `rtc`) and `archive` take
+- The live gateway imports (`hls`, `rtmp`, `srt`, `rtsp`, `rtc`) take
   `--report` and `--echo-path`, which set the catalog's `stats` and `echo`
-  sections as they do for the stdin imports and capture.
+  sections as they do for the stdin imports and capture. Archive replay serves
+  the recorded tracks verbatim and refuses both flags.
 - `import capture --report` counts the audio frames a microphone capture
   dropped in `skipped`, as it already does for video.
 
@@ -31,7 +32,7 @@
   - Audio capture: `capture::Samples::gap` only flags that buffers were
     dropped. Counting `skipped` needs the drop size, converted to codec frames.
 - The gateways build their catalogs in their own crates (`moq-rtmp`,
-  `moq-srt`, `moq-webrtc`, `moq-archive`; `hls` and `rtsp` build theirs in
+  `moq-srt`, `moq-webrtc`; `hls` and `rtsp` build theirs in
   `rs/moq-cli`), so each needs a way to name the stats track and the echo path
   before its first catalog, and a reporter to run beside each session's
   catalog. The report writer lives in `rs/moq-cli/src/report.rs` and reads the
@@ -64,12 +65,6 @@
   [moq-dev/moq#6654](https://github.com/moq-dev/moq/pull/6654)).
 
 Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): a gateway takes its report and echo as fields on its request struct or on `moq_mux::Ingest`, not as `with_report` and `with_echo` builders.
-
-## Waiting
-
-- Maintainer: Archive replay serves stored tracks and historical groups verbatim. It can replay an existing publisher report, a catalog without media, or a recording with no hang catalog. Should the replay process generate fresh media reports?
-  - Preserve recorded catalogs and reports (Recommended) - keep archive replay byte-for-byte, including the recorded publisher's stats and echo solicitation. Exclude archive from the two import flags.
-  - Generate a derivative hang catalog when either flag is supplied - retain raw replay by default and define how generated reports coexist with recorded tracks and how a seek contributes to replay counters.
 
 ## Related
 

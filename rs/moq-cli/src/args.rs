@@ -1836,11 +1836,10 @@ mod tests {
 			}
 			#[cfg(feature = "capture")]
 			import(flags, &["capture"]).validate().unwrap();
-			let err = import(flags, &["ts", "--program", "all"])
-				.validate()
-				.unwrap_err()
-				.to_string();
-			assert!(err.contains(flags[0]), "{flags:?}: {err}");
+			for source in [["ts", "--program", "all"].as_slice(), &["archive", "file:///recording"]] {
+				let err = import(flags, source).validate().unwrap_err().to_string();
+				assert!(err.contains(flags[0]), "{source:?} {flags:?}: {err}");
+			}
 		}
 	}
 

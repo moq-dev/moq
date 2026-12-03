@@ -596,6 +596,9 @@ its newest arrival, until the export ends. It covers the stdout container
 exports. `play --echo <name>` also reports decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
+Archive imports replay the recorded tracks verbatim, including any publisher
+reports and catalog echo path. They refuse both `--report` and `--echo-path`.
+
 The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`
 prints the same follow as [health](/concept/stats#health) instead, each report graded
