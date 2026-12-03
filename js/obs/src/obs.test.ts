@@ -485,6 +485,18 @@ test("polls stats only while live", async () => {
 	client.close();
 });
 
+test("an empty URL credential conflicts with a separate token", async () => {
+	obs();
+	const client = await connect();
+	for (const url of ["https://relay.example/?jwt=", "unix:///relay?path=%2F%3Fa%3Db%23c%26jwt%3D"]) {
+		await expect(client.addSource({ url, broadcast: "guest", token: "token" })).rejects.toThrow(
+			"Remove the jwt parameter",
+		);
+	}
+	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
+	client.close();
+});
+
 test("an older plugin cannot create an authenticated source", async () => {
 	obs({ sourceToken: false });
 	const client = await connect();

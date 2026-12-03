@@ -444,8 +444,7 @@ export class Obs {
 				url.protocol === "unix:"
 					? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
 					: url.searchParams;
-			if (params.getAll("jwt").some(Boolean))
-				throw new Error("Remove the jwt parameter before setting a bearer token");
+			if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
 			const defaults = SourceDefaults.parse(
 				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
 			);

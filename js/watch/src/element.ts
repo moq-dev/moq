@@ -290,7 +290,7 @@ export default class MoqWatch extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
-	#everMounted = new Signal(false);
+	#mirrors = new Map<string, () => void>();
 
 	constructor() {
 		super();
@@ -346,6 +346,7 @@ export default class MoqWatch extends HTMLElement {
 		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
 
+		this.signals.cleanup(() => this.#mirrors.clear());
 		this.#mirror("url", this.connection.url, (value) => value?.toString());
 		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
 		this.#mirror("name", this.#name, (value) => value.toString());
@@ -366,6 +367,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	#mount(scope: Effect) {
+		for (const reflect of this.#mirrors.values()) reflect();
+
 		// Watch to see if the canvas element is added or removed.
 		const setCanvas = () => {
 			const canvas = this.querySelector("canvas") ?? undefined;
@@ -424,7 +427,6 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		this.#everMounted.set(true);
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
@@ -455,7 +457,7 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || (this.isConnected && oldValue === newValue)) return;
+		if (this.#reflecting || oldValue === newValue) return;
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -492,13 +494,15 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	#accept(name: string) {
-		if (!this.#invalid.peek().has(name)) return;
-		this.#invalid.update((previous) => {
-			const next = new Set(previous);
-			next.delete(name);
-			return next;
-		});
-		this.#update();
+		if (this.#invalid.peek().has(name)) {
+			this.#invalid.update((previous) => {
+				const next = new Set(previous);
+				next.delete(name);
+				return next;
+			});
+			this.#update();
+		}
+		this.#mirrors.get(name)?.();
 	}
 
 	#update() {
@@ -506,20 +510,14 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
-		const initial = signal.peek();
-		let changed = false;
-		this.signals.run((effect) => {
-			const current = effect.get(signal);
-			changed ||= current !== initial;
-			if (!effect.get(this.#everMounted) && !changed) return;
-			this.#reflect(effect, name, format(current));
-		});
+		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
+		const reflect = () => this.#reflect(name, format(signal.peek()));
+		this.#mirrors.set(name, reflect);
+		this.signals.cleanup(signal.subscribe(reflect));
 	}
 
-	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {
-		// Keep refused markup observable until corrected. An echo must never reconfigure a File
-		// source or another control whose serialized value omits some of its state.
-		if (effect.get(this.#invalid).size) return;
+	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
+		if (this.#invalid.peek().has(name)) return;
 		this.#reflecting = true;
 		try {
 			if (value === undefined) this.removeAttribute(name);

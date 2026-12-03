@@ -421,7 +421,10 @@ static void moq_source_reconnect(struct moq_source *ctx)
 		}
 		// Unix dials carry the request target in the URL's path query parameter.
 		const bool unix_socket = strncasecmp(scheme.c_str(), "unix", 5) == 0;
-		if (!MoQQueryValue(unix_socket ? MoQQueryValue(ctx->url, "path") : ctx->url, "jwt").empty()) {
+		auto target = ctx->url.substr(0, ctx->url.find('#'));
+		if (unix_socket)
+			target = MoQQueryValue(target, "path").value_or("");
+		if (MoQQueryValue(target, "jwt")) {
 			LOG_ERROR("Remove the URL's jwt parameter before setting a bearer token");
 			return;
 		}

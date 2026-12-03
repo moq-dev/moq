@@ -2,6 +2,7 @@
 #pragma once
 
 #include <charconv>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -57,19 +58,18 @@ inline std::string MoQFormDecode(std::string_view input)
 	return result;
 }
 
-inline std::string MoQQueryValue(std::string_view url, std::string_view key)
+inline std::optional<std::string> MoQQueryValue(std::string_view target, std::string_view key)
 {
-	url = url.substr(0, url.find('#'));
-	auto start = url.find('?');
-	if (start == url.npos)
+	auto start = target.find('?');
+	if (start == target.npos)
 		return {};
-	auto query = url.substr(start + 1);
+	auto query = target.substr(start + 1);
 	while (!query.empty()) {
 		auto end = query.find('&');
 		auto pair = query.substr(0, end);
 		auto eq = pair.find('=');
-		if (eq != pair.npos && eq + 1 < pair.size() && MoQFormDecode(pair.substr(0, eq)) == key)
-			return MoQFormDecode(pair.substr(eq + 1));
+		if (MoQFormDecode(pair.substr(0, eq)) == key)
+			return eq == pair.npos ? std::string{} : MoQFormDecode(pair.substr(eq + 1));
 		if (end == query.npos)
 			break;
 		query.remove_prefix(end + 1);

@@ -972,7 +972,10 @@ test("watch property and UI state reflects without resetting a selected publish 
 					observer.observe(watch, { attributes: true, attributeFilter: ["name"] });
 					watch.name = "detached";
 				});
+				watch.setAttribute("muted", "");
+				watch.muted = false;
 				const clone = watch.cloneNode() as typeof watch;
+				const cloneMuted = clone.muted;
 				const clonedName = clone.name.toString();
 				clone.signals.close();
 				const duration = watch.stretch.mul(1e23);
@@ -986,6 +989,7 @@ test("watch property and UI state reflects without resetting a selected publish 
 					show: support.getAttribute("show"),
 					defaults,
 					clonedName,
+					cloneMuted,
 					preserved: [watch.delay, watch.lookahead, watch.stretch].every((value) => value === duration),
 				};
 			} finally {
@@ -999,6 +1003,7 @@ test("watch property and UI state reflects without resetting a selected publish 
 			show: "never",
 			defaults: [],
 			clonedName: "detached",
+			cloneMuted: false,
 			preserved: true,
 		});
 		await page.evaluate(async () => {
