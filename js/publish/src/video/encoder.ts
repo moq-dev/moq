@@ -174,9 +174,11 @@ export class Encoder {
 	// Kept through a re-probe, so the rendition stays in the catalog until the new probe replaces it.
 	#codec = new Signal<Detected | undefined>(undefined);
 
-	// The live config (current size, capped by the bandwidth grant) and the probe it runs under. One
-	// signal, so the catalog never pairs a new probe with the previous config.
-	#live = new Signal<{ config: VideoEncoderConfig; detected: Detected } | undefined>(undefined);
+	// The config at the current size, its bandwidth budget, and the probe it runs under.
+	#live = new Signal<{ config: VideoEncoderConfig; rate: number; detected: Detected } | undefined>(undefined);
+
+	// The configured bitrate once a constant-bitrate encoder starts its first GOP.
+	#applied = new Signal<number | undefined>(undefined);
 
 	// Uncapped target bitrate (pixels, maxBitrate), the reservation's ceiling.
 	#ceiling = new Signal<number | undefined>(undefined);
@@ -278,7 +280,10 @@ export class Encoder {
 		this.#signals.run(this.#runCaptureRecovery.bind(this));
 		this.#signals.run(this.#runRegister.bind(this));
 		this.#signals.run((effect) => {
-			const bitrate = effect.get(this.#out.resolved)?.bitrate;
+			const live = effect.get(this.#live);
+			let bitrate = live?.rate;
+			if (bitrate && !live?.detected.scale) bitrate = effect.get(this.#applied) ?? bitrate;
+			effect.set(this.#out.resolved, live && { ...live.config, bitrate });
 			this.#out.stats.update((stats) => ({ ...stats, bitrate }));
 		});
 	}
@@ -410,6 +415,7 @@ export class Encoder {
 
 		const producer = new Container.Legacy.Producer(track, new Container.Legacy.Format("video"));
 		const demand = track.demand();
+		effect.cleanup(() => this.#applied.set(undefined));
 
 		// Microseconds, as VideoFrame timestamps are.
 		let lastKeyframe: number | undefined;
@@ -434,22 +440,20 @@ export class Encoder {
 		};
 		let tearingDown = false;
 
-		// The per-frame QP control while the encoder runs in quantizer mode, and the budget it holds the
-		// output under: the resolved bitrate, the cap or a smaller grant. Kept through a disable, which
-		// clears the resolved config before the black keyframe.
+		// Keep the budget through a disable, which clears the live config before the black keyframe.
 		let quantizer: { scale: Scale; control: Quantizer } | undefined;
 		let budget = 0;
-		effect.subscribe(this.out.resolved, (config) => {
-			// Including a zero grant, which holds every frame back.
-			if (config?.bitrate !== undefined) budget = config.bitrate;
+		effect.subscribe(this.#live, (live) => {
+			if (live) budget = live.rate;
 		});
 
-		// Changes other than bitrate can require reconfiguration before the next captured frame.
+		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
+		// its budget per frame. Neither mode reconfigures for each bandwidth grant.
 		const settings = effect.computed((effect) => {
 			const live = effect.get(this.#live);
 			if (!live) return;
-			const { bitrate: _, ...config } = live.config;
-			return { config, scale: live.detected.scale };
+			const scale = live.detected.scale;
+			return { config: scale ? { ...live.config, bitrate: undefined } : live.config, scale };
 		});
 
 		effect.spawn(async () => {
@@ -503,13 +507,14 @@ export class Encoder {
 					resized = true;
 				}
 				configured = config;
+				if (lastKeyframe !== undefined) this.#applied.set(config.bitrate);
 			};
 			effect.run((effect) => {
 				const current = effect.get(settings);
 				if (!current) return;
 				const { config, scale } = current;
 
-				const bitrate = this.#live.peek()?.config.bitrate;
+				const bitrate = this.#live.peek()?.rate;
 				if (!scale && (bitrate === undefined || bitrate === 0)) {
 					// Wait for a positive grant when we can't apply new settings yet.
 					effect.get(this.#live);
@@ -558,7 +563,7 @@ export class Encoder {
 						// Ours now: every path below has to close it.
 						try {
 							if (effect.abort.aborted) break;
-							const bitrate = this.#live.peek()?.config.bitrate ?? budget;
+							const bitrate = this.#live.peek()?.rate ?? budget;
 							const held = !quantizer && bitrate === 0;
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
@@ -625,6 +630,7 @@ export class Encoder {
 							}
 
 							encode(frame, keyFrame, bitrate);
+							if (since === undefined) this.#applied.set(configured?.bitrate);
 						} catch (error) {
 							this.#abort(error, track);
 							return;
@@ -819,19 +825,19 @@ export class Encoder {
 		// The reservation's ceiling is what we can ever send at this size, not the grant: a grant that
 		// followed our own output would hand the room away on a still picture and not have it back when
 		// the picture moved. It never exceeds the probe's, which a raised knob outruns until it re-probes.
-		let bitrate = Math.min(ceiling(detected.config.codec, { width, height }, target), detected.config.bitrate);
+		const bitrate = Math.min(ceiling(detected.config.codec, { width, height }, target), detected.config.bitrate);
 		effect.set(this.#ceiling, bitrate);
 
 		const reservation = effect.get(this.#reservation);
+		let rate = bitrate;
 		if (reservation) {
 			const grant = reservation.peek();
 			effect.get(reservation.rate);
-			if (grant != null) bitrate = Math.min(bitrate, grant);
+			if (grant != null) rate = Math.min(bitrate, grant);
 		}
 
 		const config = { ...detected.config, width, height, bitrate };
-		effect.set(this.#out.resolved, config);
-		effect.set(this.#live, { config, detected });
+		effect.set(this.#live, { config, rate, detected });
 	}
 
 	#runDimensions(effect: Effect): void {

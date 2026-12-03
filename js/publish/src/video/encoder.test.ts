@@ -446,7 +446,9 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			// A grant below the cap: quantizer mode spends less immediately.
 			estimate.set(200_000);
 			await settle();
-			expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
+			const applied = mode === "quantizer" ? 200_000 : cap;
+			expect(encoder.out.resolved.peek()?.bitrate).toBe(applied);
+			expect(encoder.out.stats.peek().bitrate).toBe(applied);
 			if (mode === "quantizer") {
 				expect(live.configs).toHaveLength(1);
 				// The first keyframe, never output by this fake, still fills the smaller bucket, so the
@@ -482,7 +484,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			const recovered = mode === "constant" ? 400_000 : 10_000_000;
 			estimate.set(recovered);
 			await settle();
-			expect(encoder.out.resolved.peek()?.bitrate).toBe(Math.min(recovered, cap));
+			expect(encoder.out.resolved.peek()?.bitrate).toBe(cap);
 			controller.enqueue({ timestamp: 100_000, close: () => {} } as unknown as VideoFrame);
 			await clock.advance(PROBE);
 			expect(encoder.out.error.peek()).toBeUndefined();
@@ -499,6 +501,15 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 				expect(live.options).toHaveLength(encoded + 2);
 				expect(live.options.at(-1)?.keyFrame).toBe(true);
 				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(300_000);
+				expect(encoder.out.stats.peek().bitrate).toBe(300_000);
+
+				// A user cap still takes effect before the next frame, even without an estimate.
+				estimate.set(undefined);
+				encoder.config.set({ maxBitrate: 150_000 });
+				await settle();
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000, 150_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(150_000);
 			}
 		} finally {
 			encoder.close();
