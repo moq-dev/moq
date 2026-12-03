@@ -80,7 +80,7 @@ protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
 `ResetToken` and hot-path splits ([hot-path](/quest/m3/quic-multipath/hot-path.md)),
-the real-TLS rows ([tls-bench](/quest/m3/quic-multipath/tls-bench.md)), and
+the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
 
@@ -150,8 +150,8 @@ the budget from that measurement as a `Maintainer:` decision on this PR,
 write the accepted figure into `rs/kuic/README.md`, and add the rows to the
 counted suites so the series holds it.
 
-**Real crypto.** [tls-bench](/quest/m3/quic-multipath/tls-bench.md) adds
-the rows; hold a connection that did not negotiate to the baseline on them.
+**Real crypto.** Hold a connection that did not negotiate to the baseline
+on the `endpoint_tls/*` rows.
 
 Recommended:
 
