@@ -256,6 +256,13 @@ pub fn frame(data: &[u8]) -> bool {
 		return false;
 	};
 	let mut without = Some(frame::Iter::new(payload, false).expect("the same payload"));
+	// What any type the decoder does not know fails with
+	let unknown = frame::Iter::new(Bytes::from_static(&[0x40, 0x3d]), false)
+		.expect("not empty")
+		.next()
+		.expect("one frame")
+		.expect_err("an unknown type")
+		.reason;
 
 	let mut decoded = false;
 	while let Some((frame, size)) = with.next_with_size() {
@@ -267,7 +274,11 @@ pub fn frame(data: &[u8]) -> bool {
 			let (other, other_size) = iter.next_with_size().expect("frames end at the same place");
 			if ty.is_some_and(|ty| MULTIPATH_FRAME_TYPES.contains(&ty)) {
 				let err = other.expect_err("an RFC 10069 frame decoded without multipath");
-				assert_eq!(err.ty, ty, "refused as some other type");
+				assert_eq!(
+					(err.ty, err.reason),
+					(ty, unknown),
+					"refused other than as an unknown type"
+				);
 				assert!(iter.next().is_none(), "decoding went on past a refused frame");
 				without = None;
 			} else {
@@ -275,9 +286,10 @@ pub fn frame(data: &[u8]) -> bool {
 					Ok(frame) => Some(frame.ty()),
 					Err(err) => err.ty,
 				};
+				let reason = |x: &Result<Frame, frame::InvalidFrame>| x.as_ref().err().map(|err| err.reason);
 				assert_eq!(
-					(other.is_ok(), other_ty, other_size),
-					(frame.is_ok(), ty, size),
+					(other.is_ok(), other_ty, other_size, reason(&other)),
+					(frame.is_ok(), ty, size, reason(&frame)),
 					"multipath changed how an RFC 9000 frame decodes"
 				);
 			}
@@ -396,6 +408,7 @@ fn transport_parameters(side: Side) -> TransportParameters {
 		grease_quic_bit: true,
 		min_ack_delay: Some(2_000u32.into()),
 		reset_stream_at: true,
+		initial_max_path_id: Some(crate::path::Id(4)),
 		..TransportParameters::default()
 	};
 	if side.is_client() {

@@ -1067,4 +1067,26 @@ mod test {
 			);
 		}
 	}
+
+	/// An `initial_max_path_id` whose length disagrees with its value is malformed, which `main`
+	/// skipped as an unknown parameter; a non-minimal encoding is valid (RFC 9000 section 16)
+	#[test]
+	fn read_initial_max_path_id_length() {
+		for (field, expected) in [
+			(&[2, 0x40, 3][..], Ok(Some(crate::path::Id(3)))),
+			(&[0][..], Err(Error::Malformed)),
+			(&[0, 0x01, 0x01, 0x07][..], Err(Error::Malformed)),
+			(&[2, 3, 0][..], Err(Error::Malformed)),
+			(&[2, 0x80][..], Err(Error::Malformed)),
+		] {
+			let mut buf = Vec::new();
+			buf.write_var(TransportParameterId::InitialMaxPathId as u64);
+			buf.extend_from_slice(field);
+			assert_eq!(
+				TransportParameters::read(Side::Client, &mut buf.as_slice()).map(|p| p.initial_max_path_id),
+				expected,
+				"{field:x?}"
+			);
+		}
+	}
 }

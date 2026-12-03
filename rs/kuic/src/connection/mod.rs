@@ -3802,7 +3802,7 @@ impl<R: Route> Conn<R> {
 							.push((id, reliable_size));
 					}
 				}
-				Frame::RetireConnectionId { path: None, sequence } => {
+				Frame::RetireConnectionId(frame::RetireConnectionId { path: None, sequence }) => {
 					let allow_more_cids = self
 						.local_cid_state
 						.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?;
@@ -3949,7 +3949,7 @@ impl<R: Route> Conn<R> {
 				| Frame::PathsBlocked(_)
 				| Frame::PathCidsBlocked { .. }
 				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
-				| Frame::RetireConnectionId { path: Some(_), .. } => {
+				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
 					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
 					err.frame = Some(frame.ty());
 					return Err(err);
@@ -4324,35 +4324,38 @@ impl<R: Route> Conn<R> {
 		}
 
 		// NEW_CONNECTION_ID
-		while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
-			let Some(issued) = space.pending.new_cids.pop() else {
-				break;
-			};
-			trace!(
-				sequence = issued.sequence,
-				id = %issued.id,
-				"NEW_CONNECTION_ID"
-			);
-			NewConnectionId {
+		while let Some(&issued) = space.pending.new_cids.last() {
+			let frame = NewConnectionId {
 				path: None,
 				sequence: issued.sequence,
 				retire_prior_to: self.local_cid_state.retire_prior_to(),
 				id: issued.id,
 				reset_token: issued.reset_token,
+			};
+			if buf.len() + frame.size_bound() >= max_size {
+				break;
 			}
-			.encode(buf);
+			space.pending.new_cids.pop();
+			trace!(
+				sequence = issued.sequence,
+				id = %issued.id,
+				"NEW_CONNECTION_ID"
+			);
+			frame.encode(buf);
 			sent.retransmits.get_or_create().new_cids.push(issued);
 			self.stats.frame_tx.new_connection_id += 1;
 		}
 
 		// RETIRE_CONNECTION_ID
-		while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
-			let Some(seq) = space.pending.retire_cids.pop() else {
+		while let Some(&sequence) = space.pending.retire_cids.last() {
+			let frame = frame::RetireConnectionId { path: None, sequence };
+			if buf.len() + frame.size_bound() >= max_size {
 				break;
-			};
-			trace!(sequence = seq, "RETIRE_CONNECTION_ID");
-			frame::encode_retire_connection_id(None, seq, buf);
-			sent.retransmits.get_or_create().retire_cids.push(seq);
+			}
+			space.pending.retire_cids.pop();
+			trace!(sequence, "RETIRE_CONNECTION_ID");
+			frame.encode(buf);
+			sent.retransmits.get_or_create().retire_cids.push(sequence);
 			self.stats.frame_tx.retire_connection_id += 1;
 		}
 

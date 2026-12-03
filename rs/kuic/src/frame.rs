@@ -182,11 +182,7 @@ pub(crate) enum Frame {
 		limit: u64,
 	},
 	NewConnectionId(NewConnectionId),
-	/// A RETIRE_CONNECTION_ID, or a PATH_RETIRE_CONNECTION_ID when it names a path
-	RetireConnectionId {
-		path: Option<VarInt>,
-		sequence: u64,
-	},
+	RetireConnectionId(RetireConnectionId),
 	PathChallenge(u64),
 	PathResponse(u64),
 	Close(Close),
@@ -247,8 +243,10 @@ impl Frame {
 			StreamsBlocked { dir: Dir::Bi, .. } => FrameType::STREAMS_BLOCKED_BIDI,
 			StreamsBlocked { dir: Dir::Uni, .. } => FrameType::STREAMS_BLOCKED_UNI,
 			StopSending { .. } => FrameType::STOP_SENDING,
-			RetireConnectionId { path: None, .. } => FrameType::RETIRE_CONNECTION_ID,
-			RetireConnectionId { path: Some(_), .. } => FrameType::PATH_RETIRE_CONNECTION_ID,
+			RetireConnectionId(x) => match x.path {
+				None => FrameType::RETIRE_CONNECTION_ID,
+				Some(_) => FrameType::PATH_RETIRE_CONNECTION_ID,
+			},
 			Ack(x) => match (x.ecn.is_some(), x.timestamps.is_some()) {
 				(false, false) => FrameType::ACK,
 				(true, false) => FrameType::ACK_ECN,
@@ -929,10 +927,10 @@ impl Iter {
 				id: self.bytes.get()?,
 				error_code: self.bytes.get()?,
 			}),
-			FrameType::RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+			FrameType::RETIRE_CONNECTION_ID => Frame::RetireConnectionId(RetireConnectionId {
 				path: None,
 				sequence: self.bytes.get_var()?,
-			},
+			}),
 			FrameType::ACK
 			| FrameType::ACK_ECN
 			| FrameType::ACK_RECEIVE_TIMESTAMPS
@@ -993,6 +991,10 @@ impl Iter {
 	}
 
 	/// The rest of an ACK or a PATH_ACK of type `ty`, past its path
+	///
+	/// Forced inline: with `multipath_frame` as its second caller, LLVM moves it out of line,
+	/// which costs every ACK a call and the small send rows up to 13% more I-cache misses.
+	#[inline(always)]
 	fn ack(&mut self, ty: FrameType) -> Result<Ack, IterErr> {
 		let largest = self.bytes.get_var()?;
 		let delay = self.bytes.get_var()?;
@@ -1097,10 +1099,10 @@ impl Iter {
 				},
 			}),
 			FrameType::PATH_NEW_CONNECTION_ID => Frame::NewConnectionId(self.new_connection_id(Some(path))?),
-			FrameType::PATH_RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+			FrameType::PATH_RETIRE_CONNECTION_ID => Frame::RetireConnectionId(RetireConnectionId {
 				path: Some(path),
 				sequence: self.bytes.get_var()?,
-			},
+			}),
 			FrameType::MAX_PATH_ID => Frame::MaxPathId(path),
 			FrameType::PATHS_BLOCKED => Frame::PathsBlocked(path),
 			FrameType::PATH_CIDS_BLOCKED => Frame::PathCidsBlocked {
@@ -1311,6 +1313,16 @@ pub(crate) struct NewConnectionId {
 }
 
 impl NewConnectionId {
+	/// The most bytes it encodes to, a PATH_NEW_CONNECTION_ID's type and path taking 9 more than
+	/// a NEW_CONNECTION_ID's type
+	pub(crate) fn size_bound(&self) -> usize {
+		const BOUND: usize = 1 + 8 + 8 + 1 + MAX_CID_SIZE + RESET_TOKEN_SIZE;
+		match self.path {
+			None => BOUND,
+			Some(_) => BOUND + 1 + 8,
+		}
+	}
+
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		match self.path {
 			None => out.write(FrameType::NEW_CONNECTION_ID),
@@ -1327,42 +1339,42 @@ impl NewConnectionId {
 	}
 }
 
-impl FrameStruct for NewConnectionId {
-	/// A NEW_CONNECTION_ID's; see [`PATH_NEW_CONNECTION_ID_SIZE_BOUND`] for one naming a path
-	const SIZE_BOUND: usize = 1 + 8 + 8 + 1 + MAX_CID_SIZE + RESET_TOKEN_SIZE;
+/// A RETIRE_CONNECTION_ID, or a PATH_RETIRE_CONNECTION_ID when it names a path
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct RetireConnectionId {
+	pub(crate) path: Option<VarInt>,
+	pub(crate) sequence: u64,
 }
 
-/// Smallest number of bytes a PATH_NEW_CONNECTION_ID is guaranteed to fit within: a
-/// NEW_CONNECTION_ID's, with a type one byte longer and the path
-#[allow(
-	dead_code,
-	reason = "only tests send PATH_NEW_CONNECTION_ID until /quest/m3/quic-multipath/core.md lands"
-)]
-pub(crate) const PATH_NEW_CONNECTION_ID_SIZE_BOUND: usize = NewConnectionId::SIZE_BOUND + 1 + 8;
+impl RetireConnectionId {
+	/// The most bytes it encodes to
+	pub(crate) fn size_bound(&self) -> usize {
+		match self.path {
+			None => 1 + 8,
+			Some(_) => 2 + 8 + 8,
+		}
+	}
 
-/// Smallest number of bytes a RETIRE_CONNECTION_ID is guaranteed to fit within; a
-/// PATH_RETIRE_CONNECTION_ID needs [`PATH_FRAME_SIZE_BOUND`]
-pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 9;
+	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+		match self.path {
+			None => out.write(FrameType::RETIRE_CONNECTION_ID),
+			Some(path) => {
+				out.write(FrameType::PATH_RETIRE_CONNECTION_ID);
+				out.write(path);
+			}
+		}
+		out.write_var(self.sequence);
+	}
+}
 
-/// Smallest number of bytes each of RFC 10069's frames other than PATH_ACK and
-/// PATH_NEW_CONNECTION_ID is guaranteed to fit within: a two-byte type and up to two varints
+/// Smallest number of bytes PATH_ABANDON, PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP,
+/// MAX_PATH_ID, PATHS_BLOCKED, and PATH_CIDS_BLOCKED are guaranteed to fit within: a two-byte
+/// type and up to two varints
 #[allow(
 	dead_code,
 	reason = "only tests send these frames until /quest/m3/quic-multipath/core.md lands"
 )]
 pub(crate) const PATH_FRAME_SIZE_BOUND: usize = 2 + 8 + 8;
-
-/// Writes a RETIRE_CONNECTION_ID, or a PATH_RETIRE_CONNECTION_ID when it names a `path`
-pub(crate) fn encode_retire_connection_id<W: BufMut>(path: Option<VarInt>, sequence: u64, out: &mut W) {
-	match path {
-		None => out.write(FrameType::RETIRE_CONNECTION_ID),
-		Some(path) => {
-			out.write(FrameType::PATH_RETIRE_CONNECTION_ID);
-			out.write(path);
-		}
-	}
-	out.write_var(sequence);
-}
 
 /// A PATH_ABANDON frame
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -1415,9 +1427,9 @@ impl PathStatus {
 	dead_code,
 	reason = "only tests send MAX_PATH_ID until /quest/m3/quic-multipath/core.md lands"
 )]
-pub(crate) fn encode_max_path_id<W: BufMut>(max: VarInt, out: &mut W) {
+pub(crate) fn encode_max_path_id<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::MAX_PATH_ID);
-	out.write(max);
+	out.write(VarInt::from(max));
 }
 
 /// Writes a PATHS_BLOCKED frame, saying the peer's limit of `max` kept a path from opening
@@ -1425,9 +1437,9 @@ pub(crate) fn encode_max_path_id<W: BufMut>(max: VarInt, out: &mut W) {
 	dead_code,
 	reason = "only tests send PATHS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
 )]
-pub(crate) fn encode_paths_blocked<W: BufMut>(max: VarInt, out: &mut W) {
+pub(crate) fn encode_paths_blocked<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::PATHS_BLOCKED);
-	out.write(max);
+	out.write(VarInt::from(max));
 }
 
 /// Writes a PATH_CIDS_BLOCKED frame
@@ -1435,9 +1447,9 @@ pub(crate) fn encode_paths_blocked<W: BufMut>(max: VarInt, out: &mut W) {
 	dead_code,
 	reason = "only tests send PATH_CIDS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
 )]
-pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: VarInt, next: VarInt, out: &mut W) {
+pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: crate::path::Id, next: VarInt, out: &mut W) {
 	out.write(FrameType::PATH_CIDS_BLOCKED);
-	out.write(path);
+	out.write(VarInt::from(path));
 	out.write(next);
 }
 
@@ -1830,30 +1842,31 @@ mod test {
 		}
 	}
 
+	const ECN: EcnCounts = EcnCounts {
+		ect0: 4,
+		ect1: 2,
+		ce: 1,
+	};
+
 	/// Each of RFC 10069's frames, encoded naming `path`
-	fn multipath_frames(path: VarInt) -> Vec<Vec<u8>> {
+	fn multipath_frames(path: crate::path::Id) -> Vec<Vec<u8>> {
 		let mut ranges = ArrayRangeSet::new();
 		ranges.insert(3..9);
 		ranges.insert(12..13);
-		let ecn = EcnCounts {
-			ect0: 4,
-			ect1: 0,
-			ce: 1,
-		};
-		let id = crate::path::Id::from_varint(path).unwrap();
+		let wire = VarInt::from(path);
 		let encoders: [Encode<'_>; 10] = [
-			&|buf| PathAck::encode(id, 3, &ranges, None, buf),
-			&|buf| PathAck::encode(id, 3, &ranges, Some(&ecn), buf),
+			&|buf| PathAck::encode(path, 3, &ranges, None, buf),
+			&|buf| PathAck::encode(path, 3, &ranges, Some(&ECN), buf),
 			&|buf| {
 				PathAbandon {
-					path,
+					path: wire,
 					error_code: VarInt(0x3e),
 				}
 				.encode(buf)
 			},
 			&|buf| {
 				PathStatus {
-					path,
+					path: wire,
 					sequence: VarInt(5),
 					status: crate::path::Status::Backup,
 				}
@@ -1861,14 +1874,20 @@ mod test {
 			},
 			&|buf| {
 				PathStatus {
-					path,
+					path: wire,
 					sequence: VarInt(6),
 					status: crate::path::Status::Available,
 				}
 				.encode(buf)
 			},
-			&|buf| new_cid(Some(path)).encode(buf),
-			&|buf| encode_retire_connection_id(Some(path), 1, buf),
+			&|buf| new_cid(Some(wire)).encode(buf),
+			&|buf| {
+				RetireConnectionId {
+					path: Some(wire),
+					sequence: 1,
+				}
+				.encode(buf)
+			},
 			&|buf| encode_max_path_id(path, buf),
 			&|buf| encode_paths_blocked(path, buf),
 			&|buf| encode_path_cids_blocked(path, VarInt(3), buf),
@@ -1883,11 +1902,9 @@ mod test {
 			.collect()
 	}
 
-	/// Each of RFC 10069's frames decodes to what was encoded, naming its path
-	#[test]
-	fn multipath_coding() {
-		let path = VarInt(7);
-		let decoded: Vec<_> = multipath_frames(path).into_iter().flat_map(frames).collect();
+	/// The frames `multipath_frames(path)` encodes, field by field
+	fn check_multipath_frames(decoded: &[Frame], path: crate::path::Id) {
+		let wire = VarInt::from(path);
 		let [
 			Frame::PathAck(ack),
 			Frame::PathAck(ack_ecn),
@@ -1895,23 +1912,19 @@ mod test {
 			Frame::PathStatus(backup),
 			Frame::PathStatus(available),
 			Frame::NewConnectionId(cid),
-			Frame::RetireConnectionId {
-				path: Some(retired),
-				sequence: 1,
-			},
+			Frame::RetireConnectionId(retired),
 			Frame::MaxPathId(max),
 			Frame::PathsBlocked(blocked),
 			Frame::PathCidsBlocked {
 				path: cids_blocked,
 				next: VarInt(3),
 			},
-		] = &decoded[..]
+		] = decoded
 		else {
 			panic!("incorrect frames {decoded:?}");
 		};
-		for (ack, ecn) in [(ack, None), (ack_ecn, Some(1))] {
-			assert_eq!(ack.path, path);
-			assert_eq!(ack.ecn.map(|x| x.ce), ecn);
+		for (ack, ecn) in [(ack, None), (ack_ecn, Some(ECN))] {
+			assert_eq!((ack.path, ack.largest, ack.delay, ack.ecn), (wire, 12, 3, ecn));
 			let ack = Ack::from(PathAck {
 				additional: ack.additional.clone(),
 				..*ack
@@ -1921,23 +1934,48 @@ mod test {
 		assert_eq!(
 			abandon,
 			&PathAbandon {
-				path,
+				path: wire,
 				error_code: VarInt(0x3e)
 			}
 		);
-		assert_eq!((backup.path, backup.status), (path, crate::path::Status::Backup));
 		assert_eq!(
-			(available.sequence, available.status),
-			(VarInt(6), crate::path::Status::Available)
+			backup,
+			&PathStatus {
+				path: wire,
+				sequence: VarInt(5),
+				status: crate::path::Status::Backup
+			}
 		);
 		assert_eq!(
-			(cid.path, cid.sequence, cid.retire_prior_to, &cid.id[..]),
-			(Some(path), 2, 1, &[0xab; 8][..])
+			available,
+			&PathStatus {
+				path: wire,
+				sequence: VarInt(6),
+				status: crate::path::Status::Available
+			}
 		);
-		for x in [retired, max, blocked, cids_blocked] {
-			assert_eq!(x, &path);
+		let expected = new_cid(Some(wire));
+		assert_eq!(
+			(cid.path, cid.sequence, cid.retire_prior_to, cid.id, cid.reset_token),
+			(
+				expected.path,
+				expected.sequence,
+				expected.retire_prior_to,
+				expected.id,
+				expected.reset_token
+			)
+		);
+		assert_eq!(
+			retired,
+			&RetireConnectionId {
+				path: Some(wire),
+				sequence: 1
+			}
+		);
+		for x in [max, blocked, cids_blocked] {
+			assert_eq!(x, &wire);
 		}
-		for frame in &decoded {
+		for frame in decoded {
 			assert_eq!(
 				frame.is_ack_eliciting(),
 				!matches!(frame, Frame::PathAck(_)),
@@ -1946,17 +1984,33 @@ mod test {
 		}
 	}
 
-	/// Without multipath each of RFC 10069's frames is an unknown type, while the RFC 9000
-	/// frames that share their shape still decode
+	/// Each of RFC 10069's frames decodes to what was encoded, alone and back to back, for a
+	/// one-byte path ID and the largest
+	#[test]
+	fn multipath_coding() {
+		for path in [crate::path::Id(7), crate::path::Id(u32::MAX)] {
+			let encoded = multipath_frames(path);
+			let alone: Vec<_> = encoded.iter().cloned().flat_map(frames).collect();
+			check_multipath_frames(&alone, path);
+			check_multipath_frames(&frames(encoded.concat()), path);
+		}
+	}
+
+	/// Without multipath each of RFC 10069's frames is an unknown type, even cut short to its
+	/// type alone, while the RFC 9000 frames that share their shape still decode
 	#[test]
 	fn multipath_frames_need_multipath() {
 		let decode = |buf: Vec<u8>, multipath| Iter::new(buf.into(), multipath).unwrap().next().unwrap();
 		let unknown = decode(vec![0x40, 0x3d], false).unwrap_err();
 
-		for buf in multipath_frames(VarInt(1)) {
+		for buf in multipath_frames(crate::path::Id(1)) {
 			let ty = decode(buf.clone(), true).expect("decodes with multipath").ty();
-			let err = decode(buf, false).unwrap_err();
-			assert_eq!((err.ty, err.reason), (Some(ty), unknown.reason), "{ty:?}");
+			let mut bare = Vec::new();
+			bare.write(ty);
+			for buf in [buf, bare] {
+				let err = decode(buf, false).unwrap_err();
+				assert_eq!((err.ty, err.reason), (Some(ty), unknown.reason), "{ty:?}");
+			}
 		}
 
 		let mut ranges = ArrayRangeSet::new();
@@ -1964,17 +2018,21 @@ mod test {
 		let mut plain = Vec::new();
 		Ack::encode(0, &ranges, None, false, &mut plain);
 		new_cid(None).encode(&mut plain);
-		encode_retire_connection_id(None, 0, &mut plain);
+		RetireConnectionId {
+			path: None,
+			sequence: 0,
+		}
+		.encode(&mut plain);
 		let decoded: Vec<_> = Iter::new(plain.into(), false).unwrap().map(Result::unwrap).collect();
 		assert_matches!(
 			&decoded[..],
 			[
 				Frame::Ack(_),
 				Frame::NewConnectionId(NewConnectionId { path: None, .. }),
-				Frame::RetireConnectionId {
+				Frame::RetireConnectionId(RetireConnectionId {
 					path: None,
 					sequence: 0
-				},
+				}),
 			]
 		);
 	}
@@ -2053,22 +2111,34 @@ mod test {
 		}
 	}
 
-	/// The largest each of RFC 10069's frames encodes fits in its size bound
+	/// Each CID frame's size bound is exact for its largest encoding, with a path or without, and
+	/// RFC 10069's other frames fit theirs
 	#[test]
 	fn multipath_size_bounds() {
 		let max = VarInt::MAX;
-		let cid = NewConnectionId {
-			path: Some(max),
-			sequence: max.into_inner(),
-			retire_prior_to: max.into_inner(),
-			id: ConnectionId::new(&[0xab; MAX_CID_SIZE]),
-			reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
-		};
-		let mut buf = Vec::new();
-		cid.encode(&mut buf);
-		assert_eq!(buf.len(), PATH_NEW_CONNECTION_ID_SIZE_BOUND);
+		for path in [None, Some(max)] {
+			let cid = NewConnectionId {
+				path,
+				sequence: max.into_inner(),
+				retire_prior_to: max.into_inner(),
+				id: ConnectionId::new(&[0xab; MAX_CID_SIZE]),
+				reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
+			};
+			let mut buf = Vec::new();
+			cid.encode(&mut buf);
+			assert_eq!(buf.len(), cid.size_bound(), "{path:?}");
 
-		let encoders: [Encode<'_>; 6] = [
+			let retire = RetireConnectionId {
+				path,
+				sequence: max.into_inner(),
+			};
+			let mut buf = Vec::new();
+			retire.encode(&mut buf);
+			assert_eq!(buf.len(), retire.size_bound(), "{path:?}");
+		}
+
+		let id = crate::path::Id(u32::MAX);
+		let encoders: [Encode<'_>; 5] = [
 			&|buf| {
 				PathAbandon {
 					path: max,
@@ -2084,10 +2154,9 @@ mod test {
 				}
 				.encode(buf)
 			},
-			&|buf| encode_retire_connection_id(Some(max), max.into_inner(), buf),
-			&|buf| encode_max_path_id(max, buf),
-			&|buf| encode_paths_blocked(max, buf),
-			&|buf| encode_path_cids_blocked(max, max, buf),
+			&|buf| encode_max_path_id(id, buf),
+			&|buf| encode_paths_blocked(id, buf),
+			&|buf| encode_path_cids_blocked(id, max, buf),
 		];
 		for encode in encoders {
 			let mut buf = Vec::new();
