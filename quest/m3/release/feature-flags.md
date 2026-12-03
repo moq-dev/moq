@@ -94,8 +94,13 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on 
 
 The interim review covers `main` through
 [eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5).
-The [draft PR](https://github.com/moq-dev/moq/pull/10381) records the findings,
-the V4L2 packaging decision, and the remaining re-check.
+The [draft PR](https://github.com/moq-dev/moq/pull/10381) records the findings
+and the remaining re-check. The [maintainer approved](https://github.com/moq-dev/moq/pull/10381#issuecomment-7366278171)
+enabling V4L2 in the Linux UniFFI and C artifacts and renaming the relay-only
+IETF feature to `_relay` in moq-net and moq-tokio. The m2 plans track
+[V4L2 packaging and verification](https://github.com/moq-dev/moq/pull/10434)
+and the [private relay feature](https://github.com/moq-dev/moq/pull/10428).
+Both changes land before the final audit.
 
 ## Related
 
