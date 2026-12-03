@@ -707,7 +707,11 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	/// Poll for whether data is available on the stream: `false` once it finishes.
 	pub(crate) fn poll_has_more(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool, Error>> {
 		let lease = ready!(self.poll_lease(waiter, 1))?;
-		Poll::Ready(Ok(lease.has_remaining()))
+		if lease.has_remaining() {
+			return Poll::Ready(Ok(true));
+		}
+		lease.release();
+		Poll::Ready(Ok(false))
 	}
 
 	/// Poll until the stream fails without reading it: reset, evicted, or its session closed.

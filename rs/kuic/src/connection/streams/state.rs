@@ -5619,6 +5619,8 @@ mod tests {
 		assert_eq!(client.credit_stats().leased, len as u64);
 
 		let mut pending = Retransmits::default();
+		assert_eq!(recv(&mut client, &mut pending, id).received_reset(), Ok(None));
+		recv(&mut client, &mut pending, id).advance(len);
 		assert_eq!(
 			recv(&mut client, &mut pending, id).received_reset(),
 			Ok(Some(0u32.into()))

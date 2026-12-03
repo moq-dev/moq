@@ -278,20 +278,17 @@ impl Reader {
 		Poll::Ready(Err(match err {
 			kuic::recv::Error::Evicted => Error::Evicted,
 			kuic::recv::Error::TooLarge => Error::TooLarge,
-			// A one-byte lease exhausted the reliable prefix. Larger requests may retry smaller.
-			err @ kuic::recv::Error::Reset => match if want == 1 {
-				conn.inner.recv_stream(self.id).received_reset()
-			} else {
-				conn.inner.recv_stream(self.id).reset_code()
-			} {
-				Ok(Some(code)) => {
-					if want == 1 {
-						self.end = End::Reset(code);
-					}
+			err @ kuic::recv::Error::Reset => {
+				let mut stream = conn.inner.recv_stream(self.id);
+				if let Ok(Some(code)) = stream.received_reset() {
+					self.end = End::Reset(code);
 					Error::Reset(code)
+				} else if let Ok(Some(code)) = stream.reset_code() {
+					Error::Reset(code)
+				} else {
+					lost(conn, err)
 				}
-				_ => lost(conn, err),
-			},
+			}
 			err => lost(conn, err),
 		}))
 	}

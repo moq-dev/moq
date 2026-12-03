@@ -164,24 +164,17 @@ impl Stream {
 			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(kuic::recv::Error::Evicted) => Error::Evicted,
 			Err(kuic::recv::Error::TooLarge) => Error::TooLarge,
-			// A one-byte lease exhausted the reliable prefix. Larger requests may retry smaller.
 			Err(err @ kuic::recv::Error::Reset) => {
 				let mut conn = self.shared.conn.borrow_mut();
 				let mut stream = conn.recv_stream(self.id);
-				let reset = if want == 1 {
-					stream.received_reset()
+				if let Ok(Some(code)) = stream.received_reset() {
+					self.end = End::Reset(code);
+					Error::Reset(code)
+				} else if let Ok(Some(code)) = stream.reset_code() {
+					Error::Reset(code)
 				} else {
-					stream.reset_code()
-				};
-				drop(conn);
-				match reset {
-					Ok(Some(code)) => {
-						if want == 1 {
-							self.end = End::Reset(code);
-						}
-						Error::Reset(code)
-					}
-					_ => self.lost(err),
+					drop(conn);
+					self.lost(err)
 				}
 			}
 			Err(err) => self.lost(err),

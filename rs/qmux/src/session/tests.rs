@@ -543,25 +543,25 @@ async fn the_transport_widens_the_window() {
 	);
 }
 
-/// A reset seen through a lease frees the stream while the reader still holds it, returning
-/// its stream credit and the connection credit its partial message withheld.
+/// An oversized request after a reset leaves a partial lease readable. Once its
+/// tail is taken, observing the reset returns the stream slot even for a large request.
 #[tokio::test(start_paused = true)]
-async fn a_reset_seen_by_a_lease_frees_the_stream() {
+async fn a_reset_seen_by_a_lease_frees_the_drained_stream() {
 	let mut server = config(Version::QMux02);
 	server.limits.max_streams = std::num::NonZeroU64::new(1);
 	let (client, server) = pair(config(Version::QMux02), server).await;
 
 	let mut first = client.open_uni(SendOptions::default()).await.unwrap();
-	write_all(&mut first, payload(1000, 0)).await;
+	write_all(&mut first, Bytes::from_static(b"hello")).await;
 	let mut recv = server.accept_uni().await.unwrap();
-	assert_eq!(lease(&mut recv, 1000).await.unwrap(), 1000, "a partial message, leased");
+	assert_eq!(lease(&mut recv, 5).await.unwrap(), 5);
+	assert_eq!(read_exact(&mut recv, 2).await.unwrap(), "he");
 	first.reset(3);
-	let err = lease(&mut recv, 2000).await.expect_err("reset");
-	assert!(matches!(err, Error::StreamReset(3)), "{err}");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
+	assert_eq!(read_exact(&mut recv, 3).await.unwrap(), "llo");
+	assert!(matches!(lease(&mut recv, 4).await, Err(Error::StreamReset(3))));
 
-	// Still holding `recv`, the peer gets its stream back.
-	let opening = client.open_uni(SendOptions::default());
-	kio::clock::timeout(Duration::from_secs(1), opening)
+	kio::clock::timeout(Duration::from_secs(1), client.open_uni(SendOptions::default()))
 		.await
 		.expect("credit returned on the reset")
 		.unwrap();

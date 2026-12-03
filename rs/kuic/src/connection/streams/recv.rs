@@ -87,7 +87,11 @@ impl Stream<'_> {
 	/// [`Error::Evicted`] until the application stops it, so a reader that watches for a reset
 	/// instead of reading learns it too: bytes it took hold further eviction off until then.
 	pub fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		let Some(code) = self.reading()?.and_then(|s| s.reset_at(s.taken())) else {
+		let Some(code) = self
+			.reading()?
+			.filter(|s| s.lease.untaken() == 0)
+			.and_then(|s| s.reset_at(s.taken()))
+		else {
 			return Ok(None);
 		};
 
@@ -490,9 +494,10 @@ impl Recv {
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-	/// The peer abandoned the stream: [`Stream::received_reset()`] gives its code and frees it
+	/// The peer abandoned the stream. [`Stream::reset_code()`] gives the code without consuming bytes.
 	///
-	/// The stream keeps its state, and its stream ID, until then or a [`Stream::stop()`].
+	/// A smaller lease can still take the remaining prefix. Once drained, [`Stream::received_reset()`]
+	/// frees the stream, or [`Stream::stop()`] discards it immediately.
 	#[error("reset by peer")]
 	Reset,
 	/// The connection window was stuck and this stream was discarded to free it
