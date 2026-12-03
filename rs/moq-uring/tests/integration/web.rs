@@ -333,7 +333,9 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			assert!(matches!(acked, Ok(())), "{acked:?}");
 			// The ACK says the client's stack holds the payload, not that the client read it, and
 			// the reset below discards whatever it holds unread past the header.
-			within(&handle, "the client's read", read_rx).await.expect("client read");
+			within(&handle, "the client's read", read_rx)
+				.await
+				.expect("client read");
 
 			// The connection is driven on this thread, so nothing acknowledges this before the reset.
 			let written = SendStream::poll_write(&mut send, &kio::Waiter::noop(), b"more");
