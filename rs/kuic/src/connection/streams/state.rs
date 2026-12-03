@@ -808,7 +808,7 @@ impl StreamsState {
 	}
 
 	// Out of line, so only the check above joins each packet's path (counted:
-	// `send_write_size::streams_1[bytes_64]` runs 0.16% more instructions with it inline)
+	// `send_write_size::streams_1[bytes_64]` runs 0.31% more instructions with it inline)
 	#[inline(never)]
 	fn write_pending_control_frames(
 		&mut self,
