@@ -444,10 +444,10 @@ function adopt(state: BroadcastState, producer: track.Producer, info: track.Info
 	state.tracks.set(producer.name, producer);
 	state.listing.listTrack(producer, info);
 
-	// A finished track keeps serving its cache, so only an abort evicts it.
+	// Released, it leaves the listing, finished if it declared its end, as a dropped Rust producer
+	// does. A finished track keeps serving its cache, so only an abort evicts it from the table.
 	void hooks.trackReleased(producer).then((closed) => {
-		if (!(closed instanceof Error)) return;
-		if (state.tracks.get(producer.name) === producer) state.tracks.delete(producer.name);
+		if (closed instanceof Error && state.tracks.get(producer.name) === producer) state.tracks.delete(producer.name);
 		state.listing.unlistOwn(producer);
 	});
 }

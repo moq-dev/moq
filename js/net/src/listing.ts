@@ -1,8 +1,8 @@
 /**
  * A broadcast's track listing: the tracks it lists, reported to each reader in order.
  *
- * A track is listed while it is in the broadcast's table: created by its producer (a track of
- * groups until it aborts or is removed, a datagram track until it ends), or answered by a
+ * A track is listed while its producer holds it: created by its producer (a track of groups until
+ * it is released, aborted, or removed, a datagram track until it ends), or answered by a
  * {@link Lister}, as a session lists its peer's tracks. A track served only on request is never
  * listed, and listing never requests one.
  *
