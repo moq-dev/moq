@@ -320,6 +320,12 @@ interface RunGroup {
 	 * starts inside its span: the reset may cut the GROUP_END, so they are named again.
 	 */
 	cut?: (start: bigint, end: bigint) => void;
+
+	/**
+	 * Lite-07: called as the stream resets, before waiting on whether the reset accounts for the
+	 * group, so a failure names the budget it had then rather than one an update widened meanwhile.
+	 */
+	resetting?: () => void;
 }
 
 /**
@@ -1928,14 +1934,14 @@ export class Publisher {
 		const holdMaxAge = (maxAge: number | undefined) => {
 			heldNarrowest = narrower(heldNarrowest, maxAge);
 		};
-		// Use the budget when the outcome is accepted, before a control update can retune it.
-		// Every outcome held before the first START contributes to its shared minimum.
-		const snapshotHole = (hole: Hole): QueuedHole => {
+		// Use the budget when the outcome is accepted (`asked`, if captured earlier), before a control
+		// update can retune it. Every outcome held before the first START contributes to its shared minimum.
+		const snapshotHole = (hole: Hole, asked?: { maxAge: number | undefined }): QueuedHole => {
 			if (!hasRanges(this.version)) return hole;
 			const held = answer.kind === "unresolved" || answer.kind === "withheld";
 			const unjudged = hole.reason === "old" && hole.maxAge === undefined;
 			if (!held && !unjudged) return hole;
-			const maxAge = requested.narrowest();
+			const maxAge = asked ? asked.maxAge : requested.narrowest();
 			if (held) holdMaxAge(maxAge);
 			if (!unjudged) return hole;
 			if (maxAge === undefined) return dropHole();
@@ -2227,11 +2233,11 @@ export class Publisher {
 			answer = { kind: "answered", from: 0n };
 		};
 
-		// A held OLD had a finite Max Age when queued and shares the pre-START minimum.
+		// An unjudged OLD names the narrowest live budget, and a held one had a finite Max Age when
+		// queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
-			if (hole.reason !== "held-old") return givenUp(start, end, hole, undefined, this.version);
-			const maxAge = narrower(heldNarrowest, requested.narrowest());
-			return givenUp(start, end, { reason: "old" }, maxAge, this.version);
+			const unjudged = narrower(requested.narrowest(), heldNarrowest);
+			return givenUp(start, end, hole.reason === "held-old" ? { reason: "old" } : hole, unjudged, this.version);
 		};
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
@@ -2795,6 +2801,7 @@ export class Publisher {
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 
+				let atReset: { maxAge: number | undefined } | undefined;
 				const options: RunGroup = {
 					sub,
 					group,
@@ -2819,6 +2826,9 @@ export class Publisher {
 						pendingCuts.push({ start, end });
 						drops.update((revision) => revision + 1);
 					},
+					resetting: () => {
+						atReset ??= { maxAge: requested.narrowest() };
+					},
 				};
 				// The FIN waits for every stream to finish or reset, including one that has not opened yet.
 				// A stream reset to make room fails the group like any other reset, so it is dropped,
@@ -2837,7 +2847,7 @@ export class Publisher {
 						// A group that went stale names the budget it was judged under, a superseded or skipped
 						// one says so, and any other failure is dropped for this subscription alone.
 						const budget = group.staleUnder;
-						const hole = snapshotHole(budget === undefined ? holeOf(failed) : staleHole(budget));
+						const hole = snapshotHole(budget === undefined ? holeOf(failed) : staleHole(budget), atReset);
 						pendingDrops.push({ start: group.start, end, hole });
 						drops.update((revision) => revision + 1);
 					}
@@ -3535,6 +3545,7 @@ export class Publisher {
 			return undefined;
 		} catch (err: unknown) {
 			const e = servedError(error(err));
+			options.resetting?.();
 			stream.reset(e);
 			hooks.releaseGroupReader(group, e);
 			if (hasReliableReset(this.version) && (await accounts(stream, held))) {
