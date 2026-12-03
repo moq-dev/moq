@@ -1121,6 +1121,9 @@ func TestSubscribeMetaReadsHeaders(t *testing.T) {
 			}
 			headers = append(headers, *header)
 		}
+		if got := group.Index(); got != 2 {
+			t.Fatalf("group index = %d, want 2", got)
+		}
 	}
 	want := []moq.FrameHeader{{Size: 3, Timestamp: ts(0)}, {Size: 0, Timestamp: ts(1)}}
 	if !slices.Equal(starts, []uint64{0}) || !reflect.DeepEqual(headers, want) {

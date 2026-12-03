@@ -415,8 +415,7 @@ async fn metadata_history_fill_carries_no_payload() {
 	assert_eq!(sent(&chain.downstream), (0, 0), "the relay sent payload");
 }
 
-/// A compressed track's headers name each frame's plain size, read from a local payload copy
-/// and from a lite-07 metadata copy alike.
+/// A compressed track exposes each frame's declared plain size before its payload finishes.
 #[kio::test]
 async fn metadata_names_a_compressed_frame_by_its_plain_size() {
 	let info = timed().with_compression(crate::track::Compression::Deflate);
@@ -425,15 +424,34 @@ async fn metadata_names_a_compressed_frame_by_its_plain_size() {
 	let track = local.create_track("video", info).unwrap();
 	let mut remote = meta(&chain.remote, None).await;
 	let mut near = meta(&local.consume(), None).await;
-	for producer in [&chain.track, &track] {
-		let mut group = producer.append_next().unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'z'; BIG]))
+	for (producer, subscriber) in [(&chain.track, &mut remote), (&track, &mut near)] {
+		let timestamp = Timestamp::from_millis(0).unwrap();
+		let mut frame = producer
+			.append_frame(crate::frame::Info {
+				timestamp,
+				size: BIG as u64,
+			})
 			.unwrap();
-		group.finish().unwrap();
+		let mut read = recv(subscriber).await;
+		assert_eq!(read.end(), None);
+		let header = kio::clock::timeout(TIMEOUT, read.next_header())
+			.await
+			.expect("header should arrive before the payload")
+			.unwrap()
+			.unwrap();
+		assert_eq!((header.size, header.timestamp), (BIG as u64, timestamp));
+
+		frame.write(vec![b'z'; BIG]).unwrap();
+		let mut group = frame.finish().unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"end".as_slice()))
+			.unwrap();
+		group.finish_at(2).unwrap();
+		let header = read.next_header().await.unwrap().unwrap();
+		assert_eq!((header.size, header.timestamp.value()), (3, 1));
+		assert!(read.next_header().await.unwrap().is_none());
+		assert_eq!(read.end(), Some(2));
 	}
-	assert_eq!(read_headers(&mut remote).await, (0, vec![(BIG as u64, 0)]));
-	assert_eq!(read_headers(&mut near).await, (0, vec![(BIG as u64, 0)]));
 	drop(track.finish());
 }
 
