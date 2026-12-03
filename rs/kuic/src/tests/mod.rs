@@ -4262,7 +4262,7 @@ fn early_handshake_done_drops_initial_keys() {
 		.forge_packet(now, SpaceId::Data, &[0x1e]);
 	pair.client.inbound.push_back((now, None, done.as_slice().into()));
 	pair.client.receive_only(now, server);
-	assert!(peek(|waiter| pair.client_conn_mut(client_ch).poll_handshake_confirmed(waiter)).is_ready());
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
 
 	// An Initial PING the client still held keys for would be read
 	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
@@ -4271,10 +4271,10 @@ fn early_handshake_done_drops_initial_keys() {
 		.forge_packet(now, SpaceId::Initial, &[0x01]);
 	pair.client.inbound.push_back((now, None, ping.as_slice().into()));
 	pair.client.receive_only(now, server);
-	assert_eq!(
-		pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial),
-		largest
-	);
+	let client = pair.client_conn_mut(client_ch);
+	// A closed connection would leave it unread too
+	assert!(client.error().is_none());
+	assert_eq!(client.largest_received(SpaceId::Initial), largest);
 }
 
 /// The ack-eliciting frames the client has sent, which its probes carry
