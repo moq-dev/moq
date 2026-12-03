@@ -3564,6 +3564,22 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 		waiter: &kio::Waiter,
 	) -> bool {
+		self.poll_drifted_wall(key, servable, budget, superseded, waiter, |at| {
+			self.cache.watch_wall(at, waiter)
+		})
+	}
+
+	/// Judge drift with the caller collecting the wall deadline. A scan over fills needs
+	/// only its earliest deadline: once it fires the scan judges every outstanding fill anew.
+	fn poll_drifted_wall(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		superseded: Option<&Superseded>,
+		waiter: &kio::Waiter,
+		wall: impl FnOnce(crate::clock::Instant),
+	) -> bool {
 		// Unbounded until a group lands above. Registered before judging, so a racing abort
 		// is observed or wakes us, and armed for whichever successor this pass selected, so
 		// re-selecting re-arms it.
@@ -3578,7 +3594,7 @@ impl TrackState {
 			return false;
 		};
 		if let Some(deadline) = arrived.checked_add(budget) {
-			self.cache.watch_wall(deadline, waiter);
+			wall(deadline);
 		}
 		if self.aged(arrived, budget) {
 			return true;
@@ -10731,7 +10747,7 @@ impl group::Expiry for GroupExpiry {
 
 /// The group a poll's drift is measured against, identified well enough to tell it apart
 /// from whatever may occupy its key by the time a candidate is judged.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Edge {
 	/// This track's own edge, revalidated before it convicts anything.
 	presentation: Option<PresentationEdge>,
@@ -11360,7 +11376,7 @@ impl<'a> Above<'a> for Walk<'a> {
 }
 
 /// The newest servable group that has presented at least one frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PresentationEdge {
 	key: u64,
 	/// The slot incarnation this timestamp was read from, so an eviction or a re-served
