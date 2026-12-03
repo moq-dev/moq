@@ -1333,7 +1333,7 @@ void main() {
       catalogVideo: catalog!.video['camera']!,
       output: moq_video.DecoderOutput(
         delay: Delay(max: null),
-        backend: moq_video.DecoderBackend.software(),
+        backend: moq_video.SoftwareDecoder(),
       ),
     ).timeout(timeout);
 

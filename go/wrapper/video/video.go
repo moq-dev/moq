@@ -72,19 +72,19 @@ type Packet = ffi.MoqVideoPacket
 
 // DecoderBackend selects the decoder backend; build one with AutoDecoder, HardwareDecoder,
 // SoftwareDecoder, or NamedDecoder.
-type DecoderBackend = *ffi.MoqVideoDecoderBackend
+type DecoderBackend = ffi.MoqVideoDecoderBackend
 
 // AutoDecoder prefers a platform hardware decoder, falling back to software.
-func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAutomatic() }
+func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAuto{} }
 
 // HardwareDecoder requires a hardware decoder.
-func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware() }
+func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware{} }
 
 // SoftwareDecoder requires a software decoder, such as OpenH264 for H.264.
-func SoftwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendSoftware() }
+func SoftwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendSoftware{} }
 
 // NamedDecoder requires the named decoder, such as "openh264" or "v4l2".
-func NamedDecoder(name string) DecoderBackend { return ffi.MoqVideoDecoderBackendNamed(name) }
+func NamedDecoder(name string) DecoderBackend { return ffi.MoqVideoDecoderBackendNamed{Name: name} }
 
 // DecoderOutput configures the decoder and how it delivers frames.
 type DecoderOutput struct {

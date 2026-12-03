@@ -490,7 +490,6 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 	output := moqvideo.DecoderOutput{Surface: surface, Delay: moq.Delay{MaxUnlimited: true}}
 	if !surface {
 		output.Backend = moqvideo.SoftwareDecoder()
-		defer output.Backend.Destroy()
 	}
 	decoder, err := moqvideo.Subscribe(ctx, bc, track, rendition, output)
 	if surface && runtime.GOOS != "darwin" {

@@ -10917,7 +10917,9 @@ async fn video_subscribe_configuration_boundary() {
 				"video".into(),
 				config.clone(),
 				MoqVideoDecoderOutput {
-					backend: Some(MoqVideoDecoderBackend::named("unknown-decoder".into())),
+					backend: Some(MoqVideoDecoderBackend::Named {
+						name: "unknown-decoder".into(),
+					}),
 					..Default::default()
 				},
 			)

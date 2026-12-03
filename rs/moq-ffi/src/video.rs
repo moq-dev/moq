@@ -954,37 +954,30 @@ impl MoqVideoProducer {
 }
 
 /// Which decoder implementation to use.
-///
-/// An immutable value so adding a selection strategy does not break callers
-/// switching over a closed enum.
-#[derive(Debug, PartialEq, Eq, Hash, uniffi::Object)]
-#[uniffi::export(Debug, Eq, Hash)]
-pub struct MoqVideoDecoderBackend(moq_video::decode::Backend);
-
-#[uniffi::export]
-impl MoqVideoDecoderBackend {
+#[derive(Clone, uniffi::Enum)]
+pub enum MoqVideoDecoderBackend {
 	/// Prefer a platform hardware decoder, falling back to software.
-	#[uniffi::constructor]
-	pub fn automatic() -> Arc<Self> {
-		Arc::new(Self(moq_video::decode::Backend::Auto))
-	}
+	Auto,
+	/// Hardware only; fails if none is available.
+	Hardware,
+	/// Software only, such as OpenH264 for H.264.
+	Software,
+	/// A specific backend that moq-ffi compiles, such as `"videotoolbox"`, `"v4l2"`, or
+	/// `"openh264"`. Naming one this build lacks fails with a no-decoder error.
+	Named {
+		/// The decoder backend name to open.
+		name: String,
+	},
+}
 
-	/// Require a hardware decoder.
-	#[uniffi::constructor]
-	pub fn hardware() -> Arc<Self> {
-		Arc::new(Self(moq_video::decode::Backend::Hardware))
-	}
-
-	/// Require a software decoder, such as OpenH264 for H.264.
-	#[uniffi::constructor]
-	pub fn software() -> Arc<Self> {
-		Arc::new(Self(moq_video::decode::Backend::Software))
-	}
-
-	/// Require the named decoder, such as `"openh264"` or `"v4l2"`.
-	#[uniffi::constructor]
-	pub fn named(name: String) -> Arc<Self> {
-		Arc::new(Self(moq_video::decode::Backend::Named(name)))
+impl From<MoqVideoDecoderBackend> for moq_video::decode::Backend {
+	fn from(backend: MoqVideoDecoderBackend) -> Self {
+		match backend {
+			MoqVideoDecoderBackend::Auto => Self::Auto,
+			MoqVideoDecoderBackend::Hardware => Self::Hardware,
+			MoqVideoDecoderBackend::Software => Self::Software,
+			MoqVideoDecoderBackend::Named { name } => Self::Named(name),
+		}
 	}
 }
 
@@ -1024,7 +1017,7 @@ pub struct MoqVideoDecoderOutput {
 	/// higher-latency V4L2 decoder on a Raspberry Pi 4. Choose software for
 	/// lower-latency H.264 playback with OpenH264.
 	#[uniffi(default = None)]
-	pub backend: Option<Arc<MoqVideoDecoderBackend>>,
+	pub backend: Option<MoqVideoDecoderBackend>,
 }
 
 /// A borrowed platform handle to a decoded frame's surface, from
@@ -1295,7 +1288,7 @@ impl MoqVideoConsumer {
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
-		let backend = output.backend.map(|backend| backend.0.clone()).unwrap_or_default();
+		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 

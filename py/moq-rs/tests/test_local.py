@@ -1910,8 +1910,8 @@ async def test_decode_video_frame():
     rendition = catalog.video[track_name]
 
     delay = moq.Delay(max=None)
-    output = moq.video.DecoderOutput(delay=delay, backend=moq.video.DecoderBackend.software())
-    assert output == moq.video.DecoderOutput(delay=delay, backend=moq.video.DecoderBackend.software())
+    backend = cast(moq.video.DecoderBackend, moq.video.DecoderBackend.SOFTWARE())
+    output = moq.video.DecoderOutput(delay=delay, backend=backend)
     decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
     # Keep the encoder fed so the decoder sees frames after it joined.

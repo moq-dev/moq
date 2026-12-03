@@ -36,11 +36,23 @@ typedef EncoderOutput = MoqVideoEncoderOutput;
 
 /// Selects the decoder and configures what a [Consumer] delivers.
 /// On Raspberry Pi 4, automatic selection may pick the higher-latency V4L2 decoder.
-/// Set `backend: DecoderBackend.software()` to use OpenH264 for H.264.
+/// Set `backend: SoftwareDecoder()` to use OpenH264 for H.264.
 typedef DecoderOutput = MoqVideoDecoderOutput;
 
-/// Selects a decoder.
+/// The decoder backend preference.
 typedef DecoderBackend = MoqVideoDecoderBackend;
+
+/// Prefer a platform hardware decoder, falling back to software.
+typedef AutoDecoder = AutoMoqVideoDecoderBackend;
+
+/// Hardware only; fails if none is available.
+typedef HardwareDecoder = HardwareMoqVideoDecoderBackend;
+
+/// Software only, such as OpenH264 for H.264.
+typedef SoftwareDecoder = SoftwareMoqVideoDecoderBackend;
+
+/// A specific decoder by name, such as `videotoolbox`, `v4l2`, or `openh264`.
+typedef NamedDecoder = NamedMoqVideoDecoderBackend;
 
 /// One raw picture with its presentation timestamp.
 typedef Frame = MoqVideoFrame;

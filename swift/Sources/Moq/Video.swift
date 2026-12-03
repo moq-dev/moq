@@ -11,7 +11,7 @@ public enum Video {
     /// The codec, bitrate, join interval, and backend preference.
     public typealias EncoderOutput = MoqFFI.MoqVideoEncoderOutput
     /// Selects the decoder and configures what a `Consumer` delivers.
-    /// Set `backend: .software()` to use OpenH264 for H.264.
+    /// Set `backend: .software` to use OpenH264 for H.264.
     public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
     /// Selects a decoder.
     public typealias DecoderBackend = MoqFFI.MoqVideoDecoderBackend

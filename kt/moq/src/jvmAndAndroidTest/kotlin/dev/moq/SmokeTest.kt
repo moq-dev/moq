@@ -29,7 +29,6 @@ import dev.moq.json.valuesAs
 import dev.moq.media.*
 import dev.moq.video.Codec as VideoCodec
 import dev.moq.video.Consumer as VideoConsumer
-import dev.moq.video.DecoderBackend as VideoDecoderBackend
 import dev.moq.video.DecoderOutput as VideoDecoderOutput
 import dev.moq.video.EncoderInput as VideoEncoderInput
 import dev.moq.video.EncoderOutput as VideoEncoderOutput
@@ -1646,7 +1645,7 @@ class SmokeTest {
                             rendition,
                             VideoDecoderOutput(
                                 delay = Delay(min = null, max = null),
-                                backend = VideoDecoderBackend.software(),
+                                backend = dev.moq.video.softwareDecoder,
                             ),
                         )
 
