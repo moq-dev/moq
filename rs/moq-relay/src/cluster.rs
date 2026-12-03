@@ -2778,14 +2778,9 @@ impl Cluster {
 		#[cfg(feature = "test-support")]
 		{
 			config.sim = self.shared.sim.clone();
+			config.network = self.shared.network.clone();
 		}
-		let client = config.init()?;
-		#[cfg(feature = "test-support")]
-		let client = match &self.shared.network {
-			Some(network) => client.with_network(network.clone()),
-			None => client,
-		};
-		Ok(client)
+		Ok(config.init()?)
 	}
 
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
