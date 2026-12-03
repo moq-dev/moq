@@ -516,14 +516,13 @@ impl Endpoint {
 		for _ in 0..num {
 			// Fewer IDs than asked for leave the peer with fewer to migrate to, which beats none left
 			// for the connections still to start.
-			let Some(id) = self.unused_cid() else {
+			let Some(id) = self.unused_cid(|index, cid| index.reserve_path(ch, path, cid)) else {
 				break;
 			};
 			let meta = self.path_meta(ch, path);
 			let sequence = meta.cids_issued;
 			meta.cids_issued += 1;
 			meta.loc_cids.insert(sequence, id);
-			self.index.insert(ch, path, id);
 			ids.push(IssuedCid {
 				path,
 				sequence,
@@ -539,16 +538,16 @@ impl Endpoint {
 	/// Generate and reserve a local connection ID for path 0, or `None` once the generator's space
 	/// is nearly held, where finding a free one could take arbitrarily long
 	fn new_cid(&mut self, route_to: RouteDatagramTo) -> Option<ConnectionId> {
-		let cid = self.unused_cid()?;
-		if !cid.is_empty() {
-			self.index.connection_ids.insert(cid, route_to);
-		}
-		Some(cid)
+		self.unused_cid(|index, cid| index.reserve(cid, route_to))
 	}
 
-	/// A local connection ID no path of any connection holds, or `None` once the generator's space
-	/// is nearly held, where finding a free one could take arbitrarily long
-	fn unused_cid(&mut self) -> Option<ConnectionId> {
+	/// A local connection ID no path of any connection held, which `reserve` routes unless one
+	/// does, or `None` once the generator's space is nearly held, where finding a free one could
+	/// take arbitrarily long
+	fn unused_cid(
+		&mut self,
+		mut reserve: impl FnMut(&mut ConnectionIndex, ConnectionId) -> bool,
+	) -> Option<ConnectionId> {
 		if self.cids_full() {
 			return None;
 		}
@@ -559,7 +558,7 @@ impl Endpoint {
 				debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
 				return Some(cid);
 			}
-			if !self.index.holds(&cid) {
+			if reserve(&mut self.index, cid) {
 				return Some(cid);
 			}
 		}
@@ -1485,7 +1484,8 @@ struct ConnectionIndex {
 	/// Identifies the paths besides path 0 by the CIDs issued for them, kept apart from
 	/// `connection_ids` so path 0's datagrams route as they would without paths
 	///
-	/// No CID is in both: [`Endpoint::unused_cid`] issues only one neither holds.
+	/// No CID is in both: [`Self::reserve`] and [`Self::reserve_path`] take only one neither
+	/// holds.
 	path_cids: FxHashMap<ConnectionId, (ConnectionHandle, PathId)>,
 	/// Identifies incoming connections with zero-length CIDs
 	///
@@ -1557,24 +1557,39 @@ impl ConnectionIndex {
 		self.connection_ids.remove(&dst_cid);
 	}
 
-	/// Whether a connection ID of any path routes anywhere
-	fn holds(&self, cid: &ConnectionId) -> bool {
-		self.connection_ids.contains_key(cid) || self.path_cids.contains_key(cid)
+	/// Route `cid` to `route_to` on path 0, returning whether no path's route held it already
+	fn reserve(&mut self, cid: ConnectionId, route_to: RouteDatagramTo) -> bool {
+		use std::collections::hash_map::Entry;
+		// Empty unless a connection opened another path, and an empty map hashes nothing
+		if self.path_cids.contains_key(&cid) {
+			return false;
+		}
+		match self.connection_ids.entry(cid) {
+			Entry::Vacant(e) => {
+				e.insert(route_to);
+				true
+			}
+			Entry::Occupied(_) => false,
+		}
 	}
 
-	/// Route `cid`, just issued for path `path` of connection `ch`
-	fn insert(&mut self, ch: ConnectionHandle, path: PathId, cid: ConnectionId) {
-		if cid.is_empty() {
-			return;
+	/// Route `cid` to path `path` of connection `ch`, returning whether no path's route held it
+	/// already
+	fn reserve_path(&mut self, ch: ConnectionHandle, path: PathId, cid: ConnectionId) -> bool {
+		use std::collections::hash_map::Entry;
+		if path == PathId::ZERO {
+			return self.reserve(cid, RouteDatagramTo::Connection(ch));
 		}
-		let held = match path {
-			PathId::ZERO => self
-				.connection_ids
-				.insert(cid, RouteDatagramTo::Connection(ch))
-				.is_some(),
-			_ => self.path_cids.insert(cid, (ch, path)).is_some(),
-		};
-		debug_assert!(!held, "{cid} issued twice");
+		if self.connection_ids.contains_key(&cid) {
+			return false;
+		}
+		match self.path_cids.entry(cid) {
+			Entry::Vacant(e) => {
+				e.insert((ch, path));
+				true
+			}
+			Entry::Occupied(_) => false,
+		}
 	}
 
 	/// Stop routing `cid` of path `path` of connection `ch`, unless it routes elsewhere
