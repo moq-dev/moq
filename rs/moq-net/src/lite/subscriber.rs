@@ -17214,7 +17214,10 @@ impl Drop for FillServeRun {
 
 impl FillServeRun {
 	fn new(serve: TrackServe, fill: track::FillGroups, info: FetchInfo) -> Self {
-		debug_assert!(serve.subscriber.version.has_ranges(), "only lite-07 asks part of a group");
+		debug_assert!(
+			serve.subscriber.version.has_ranges(),
+			"only lite-07 asks part of a group"
+		);
 		Self {
 			serve,
 			fill,
