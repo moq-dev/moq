@@ -102,6 +102,8 @@ impl Closing {
 struct StatsState {
 	/// The latest sample the driver took (or the construction-time snapshot).
 	sample: Stats,
+	/// When `sample` was taken.
+	sampled: crate::clock::Instant,
 	/// A handle read the stats since the last sample: keep sampling.
 	demanded: bool,
 }
@@ -122,6 +124,14 @@ pub struct Stats {
 	pub estimated_send_rate: Option<bandwidth::Rate>,
 
 	/// Total bytes sent over the connection, including retransmissions and overhead.
+	///
+	/// A transport that exposes a wire but has no byte count of its own, such as a WebSocket
+	/// where the platform cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
+	/// samples sees no bytes moved, which grades the same as an absent counter.
+	///
+	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
+	/// diffs samples detects the reset only when the new count is lower, so one interval can
+	/// mix two sessions' counters. That costs one misgraded interval and is accepted.
 	pub bytes_sent: Option<u64>,
 
 	/// Total bytes received over the connection, including duplicates and overhead.
@@ -152,6 +162,17 @@ pub struct Stats {
 	/// Total time the sender spent blocked on the peer's connection-level credit, across
 	/// [`Self::credit_stalls`]. A wait in progress counts up to the transport's latest step.
 	pub credit_stalled: Option<Duration>,
+
+	/// How long ago the transport's counters above were sampled. A read asks the driver for a fresh
+	/// sample, so a diff of two reads spans the interval between the reads, widened by the earlier
+	/// read's age and narrowed by the later's. The session's own counters, such as
+	/// [`Self::datagrams_unrouted`], are read live. A transport that reads its byte counts lazily,
+	/// such as qmux (at most every 250 ms, and only once they moved), can hold those counts
+	/// older than this age says, so a rate over such counts can be off by about that much of
+	/// the span. The age is measured on the ambient clock ([`crate::clock::Instant::now`]), while
+	/// the driver stamps samples on the runtime's clock: a runtime whose clock is not the ambient
+	/// one, such as a test driving time from zero, reports an age that is not meaningful.
+	pub age: Option<Duration>,
 
 	/// Total datagrams received for a subscription with no datagram track: one this session
 	/// doesn't know, has ended, or whose answer it hasn't received. `None` on a version without
@@ -339,6 +360,7 @@ impl Session {
 			state.demanded = true;
 		}
 		Stats {
+			age: Some(crate::clock::Instant::now().saturating_duration_since(state.sampled)),
 			datagrams_unrouted: self
 				.datagrams_unrouted
 				.as_ref()
@@ -621,6 +643,7 @@ impl Session {
 		let closed_consumer = closed.consume();
 		let stats = kio::Shared::new(StatsState {
 			sample,
+			sampled: runtime.now(),
 			demanded: false,
 		});
 		let work = session.work().clone();
@@ -869,7 +892,16 @@ impl Supervisor {
 		// Nothing samples once this returns, but `stats()` keeps serving
 		// this cell, so leave it holding the session's final counters
 		// rather than whichever sample the last demand happened to catch.
-		self.stats.lock().sample = snapshot(&self.session);
+		//
+		// Read the transport before taking the lock: its `metrics()` is arbitrary code, and
+		// one that reads `Session::stats()` would deadlock on this cell.
+		let sample = snapshot(&self.session);
+		let sampled = self.runtime.now();
+		{
+			let mut stats = self.stats.lock();
+			stats.sample = sample;
+			stats.sampled = sampled;
+		}
 		self.wire.take();
 		let drain = match std::mem::replace(&mut self.drain, Drain::Idle) {
 			Drain::Done(res) => Some(res),
@@ -1039,6 +1071,7 @@ impl Supervisor {
 		let sample = self.sample();
 		let mut stats = self.stats.lock();
 		stats.sample = sample;
+		stats.sampled = self.runtime.now();
 		stats.demanded = false;
 		drop(stats);
 		let next = crate::clock::Deadline::after(&self.runtime, Self::POLL_INTERVAL);
@@ -1145,6 +1178,7 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S) -> Stats {
 		credit_stalls: wire.as_ref().map(crate::transport::Wire::credit_stalls),
 		credit_stalled: wire.as_ref().map(crate::transport::Wire::credit_stalled),
 		// Counted by the protocol, not the transport: filled in by `Session::stats`.
+		age: None,
 		datagrams_unrouted: None,
 	}
 }
