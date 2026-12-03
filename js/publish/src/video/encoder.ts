@@ -29,7 +29,8 @@ type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
 
 /**
  * Cumulative encoder output totals, measured from the chunks the encoder produces: the counters
- * it keeps, always present, plus the bitrate it targets, absent while none is resolved.
+ * it keeps, always present, plus the bitrate it targets, absent while none is resolved. In constant
+ * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
@@ -120,7 +121,9 @@ export type EncoderOutput = {
 	catalog: Getter<Catalog.VideoConfig | undefined>;
 	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
 	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	// `bitrateMode: "quantizer"` the encoder picks each frame's QP to keep its output under `bitrate`.
+	// constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
+	// can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
+	// frame's QP to keep its output under `bitrate`, which follows the grant immediately.
 	resolved: Getter<VideoEncoderConfig | undefined>;
 	// True while encoding: enabled and the rendition has a track, which with the broadcast's
 	// `onDemand: "all"` also takes a subscriber.
@@ -808,10 +811,12 @@ export class Encoder {
 		});
 	}
 
-	// Size the probed config to the current dimensions and cap its bitrate by the bandwidth grant.
-	// Synchronous, so a new bandwidth estimate updates the config within the same microtask instead of
-	// leaving it blank while something re-derives it. The codec comes from the probe as-is, and the size
-	// never exceeds the probe's, so the resolved config is always one the hardware accepted or smaller.
+	// Size the probed config to the current dimensions and derive the grant-capped target rate. The
+	// config keeps the ceiling as its bitrate; the encoder applies the target rate at its next keyframe
+	// in constant mode, so `resolved` reports the applied rate rather than the grant. Synchronous, so a
+	// new bandwidth estimate updates the target within the same microtask. The codec comes from the
+	// probe as-is, and the size never exceeds the probe's, so the config is always one the hardware
+	// accepted or smaller.
 	#runResolved(effect: Effect): void {
 		if (!effect.get(this.in.enabled)) return;
 

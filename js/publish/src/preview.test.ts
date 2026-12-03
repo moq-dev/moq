@@ -129,10 +129,10 @@ describe("Preview.Renderer", () => {
 			}),
 			{ release: (frame) => frame.close() },
 		);
-		// A live raise to 60s while the catalog keeps declaring 2s: the publisher keys every 2s.
+		// A live raise to 60s while the catalog keeps declaring 1s: the publisher keys every 1s, not the 2s fallback.
 		const encoder = {
 			config: new Signal({ join: Duration.secs(60) }),
-			in: { broadcast: new Signal({ out: { join: new Signal(Duration.secs(2)) } }) },
+			in: { broadcast: new Signal({ out: { join: new Signal(Duration.secs(1)) } }) },
 			out: {
 				resolved: new Signal<VideoEncoderConfig>({
 					codec: "vp8",
@@ -147,7 +147,7 @@ describe("Preview.Renderer", () => {
 		const renderer = new Renderer({ frames: fanout, encoder, mode: "encoded" });
 		try {
 			await settle();
-			for (const timestamp of [0, 1_000_000, 2_000_000]) {
+			for (const timestamp of [0, 500_000, 1_000_000]) {
 				push({ timestamp, close() {} } as unknown as VideoFrame);
 				await settle();
 			}
