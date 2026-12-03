@@ -14993,7 +14993,10 @@ impl Subscriber {
 	}
 
 	/// Pass every key below `end` for good, as an ordered read does once it returns a gap ending
-	/// there: no group below it is handed out after the gap, and no fill still owes one.
+	/// there: no group below it is handed out after the gap, and no fill still owes one. Unlike
+	/// [`Cursor::pass_end`], stale convictions below it are let go rather than committed: the read
+	/// already accounted for every key below the gap, and the gap itself names those in it, so
+	/// committing them would report the same groups twice.
 	fn pass_gap(&mut self, end: u64) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -16668,8 +16671,8 @@ impl Drop for Ticket {
 ///
 /// A group this reader gives up on is not lost silently: [`Self::poll_next_item`] returns it as an
 /// [`Item::Gap`], so a reader that paces on what was sent counts the loss instead of
-/// waiting for a group that will never come. That is every group the publisher or a relay
-/// dropped, the transport evicted, the budget aged out, a fetch could not find, or that
+/// waiting for a group that will never come. That is every group below the declared end the
+/// publisher or a relay dropped, the transport evicted, the budget aged out, a fetch could not find, or that
 /// landed after the read passed its key (reported as `Old`). A gap carries the keys it
 /// spans and is returned once, after any group the read still owes below it and before
 /// the next group above it, or when the track ends. Keys the publisher declared skipped

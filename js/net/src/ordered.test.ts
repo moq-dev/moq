@@ -174,6 +174,7 @@ test("a gap waits behind what is owed below it, and goes out before the end", ()
 	}));
 
 test("the last gap goes out before the end, and the read then ends", async () => {
+	using clock = manual();
 	const local = new TrackProducer("test");
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
@@ -181,19 +182,22 @@ test("the last gap goes out before the end, and the read then ends", async () =>
 	put(local, 2n);
 	local.finish();
 	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)", "group 2"]);
-	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
-	expect(end).toBeUndefined();
+	const end = read.nextItem();
+	expect(await settlesWithin(end, clock)).toBe(true);
+	expect(await end).toBeUndefined();
 });
 
 test("a drop past the end names nothing, as a relay past its SUBSCRIBE_END agrees", async () => {
+	using clock = manual();
 	const local = new TrackProducer("test");
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
 	drop(local, 1n, 2n);
 	local.finish();
 	expect(items(read)).toEqual(["group 0"]);
-	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
-	expect(end).toBeUndefined();
+	const end = read.nextItem();
+	expect(await settlesWithin(end, clock)).toBe(true);
+	expect(await end).toBeUndefined();
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {
