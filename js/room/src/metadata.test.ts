@@ -58,6 +58,28 @@ test("metadata updates reach existing subscribers until the serving handle close
 	}
 });
 
+test("metadata cannot restart on the same live broadcast after close", async () => {
+	const clock = new Manual().install();
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog>({});
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
+	const input = { user: userFields(), preview: new Signal<Preview>({}) };
+	const served = serve(broadcast, input);
+	try {
+		await flush();
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		served.close();
+
+		expect(() => serve(broadcast, input)).toThrow("Metadata was already served on this broadcast");
+		expect(catalog.peek().hang).toBeUndefined();
+		expect(net.closed.peek()).toBeUndefined();
+	} finally {
+		served.close();
+		net.close();
+		clock.close();
+	}
+});
+
 test("metadata clears when entries disappear or broadcast becomes inactive", async () => {
 	const net = new Net.Broadcast.Producer();
 	const catalog = new Signal<ExtendedCatalog | undefined>({

@@ -82,6 +82,7 @@ metadata.close();
 ```
 
 Closing the handle finishes the two metadata tracks and removes their catalog entries. The broadcast stays live, and app-owned `hang` entries such as a location track remain in the catalog.
+Each broadcast can serve metadata once. A second call to `Metadata.serve` on the same broadcast throws, even after closing the handle. Use a new broadcast to serve again.
 
 Room chat is the JSON window track `Chat.TRACK` (`"chat"`). `Paths` parses and builds the `{identity}/{camera|screen}.hang` paths for an app that reads announcements itself.
 

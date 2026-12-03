@@ -130,15 +130,24 @@ export type Served = {
 	close: () => void;
 };
 
+// Subscribers may skip the catalog update that removes the tracks when a publication closes.
+const servedBroadcasts = new WeakSet<Publish.Broadcast>();
+
 /**
- * Publish `user.json` and `preview.json` on `broadcast`, and advertise them in
- * the catalog's `hang` section. Extra hang keys already on the catalog are left
- * alone so an app can add its own without fighting this.
+ * Publish the fixed {@link TRACK} names and advertise them in the catalog's
+ * `hang` section, preserving app-owned entries.
+ *
+ * @throws If metadata was already served on this broadcast, even if its
+ * publication has been closed. Use a new broadcast to serve again.
  */
 export function serve(
 	broadcast: Publish.Broadcast,
 	{ user, preview }: { user: UserInput; preview: Getter<Preview> },
 ): Served {
+	if (servedBroadcasts.has(broadcast)) {
+		throw new Error("Metadata was already served on this broadcast. Use a new broadcast to serve again.");
+	}
+
 	broadcast.catalog.mutate((catalog) => {
 		const extended = catalog as ExtendedCatalog;
 		if (!extended.hang) extended.hang = {};
@@ -170,6 +179,7 @@ export function serve(
 		info: effect.get(preview),
 	}));
 
+	servedBroadcasts.add(broadcast);
 	return { close: () => signals.close() };
 }
 
