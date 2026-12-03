@@ -6,7 +6,7 @@
 
 ## Plan
 
-Imported 2026-12-03 (maintainer, `/quest-import`) as a child of `test-flakes-5`, from [moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467). It hung 120 s in Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793) on Linux ARM64 (`a23ea8cc17`). Locally on x86_64 it passed 200 of 200 runs pinned to one core.
+Imported 2026-12-03 (maintainer, `/quest-import`) as a child of `test-flakes-5`, from [moq-dev/moq#10467](https://github.com/moq-dev/moq/issues/10467). Kept in m3 rather than m0, overriding the questline's rule that a release-check flake goes to m0: the maintainer chose m3 in this triage, following their 2026-12-03 decision in [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386#issuecomment-7382273392) to cut 0.22.0 with this flake still open (rejected: m0). It hung 120 s in Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793) on Linux ARM64 (`a23ea8cc17`). Locally on x86_64 it passed 200 of 200 runs pinned to one core.
 
 Leads:
 - The test runs inside `local()`, whose `spawn_blocking` keeps paused tokio time from auto-advancing, so a wait that needs a timer hangs in real time instead of failing.

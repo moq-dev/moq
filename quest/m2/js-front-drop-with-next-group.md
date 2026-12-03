@@ -14,6 +14,10 @@ Where to start: `Subscriber.#tryResumed` calls `resume.tryDrop(delivered, 4n)` b
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- moq-dev/moq: [moq-dev/moq#10448](https://github.com/moq-dev/moq/pull/10448) (the Rust fix) merges, so the JS fix follows the approach that landed; check the PR state
+
 ## Closes
 
 - [#10458](https://github.com/moq-dev/moq/issues/10458)
