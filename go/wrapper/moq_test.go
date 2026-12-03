@@ -2068,7 +2068,7 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 		t.Fatal(err)
 	}
 	stable := parseIdentity(t, "cam")
-	second, _ := newRoute(t, origin, "identity", moq.RouteOptions{Identity: stable, Epoch: 1})
+	second, _ := newRoute(t, origin, "identity", moq.RouteOptions{Identity: &moq.StableIdentity{Id: stable, Epoch: 1}})
 	if _, err := following.Available(ctx); err != nil {
 		t.Fatalf("follow after the identity change: %v", err)
 	}
@@ -2132,13 +2132,13 @@ func TestPinnedFollowReportsTakeoverOffline(t *testing.T) {
 	}
 	defer following.Cancel()
 
-	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: pinned})
+	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: &moq.StableIdentity{Id: pinned, Epoch: 0}})
 	if broadcast, err := following.Available(ctx); err != nil || broadcast == nil {
 		t.Fatalf("first Available = %v, %v; want a broadcast", broadcast, err)
 	}
 
 	other := parseIdentity(t, "other")
-	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: other, Epoch: 1})
+	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: &moq.StableIdentity{Id: other, Epoch: 1}})
 	if broadcast, err := following.Available(ctx); err != nil || broadcast != nil {
 		t.Fatalf("Available after takeover = %v, %v; want nil", broadcast, err)
 	}

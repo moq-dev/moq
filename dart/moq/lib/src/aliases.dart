@@ -79,8 +79,11 @@ typedef OriginConsumer = MoqOriginConsumer;
 /// A requested broadcast not yet answered: serve a held broadcast, route a new one, or reject it.
 typedef BroadcastRequest = MoqBroadcastRequest;
 
-/// How a route advertises itself: hidden until announced, its static cost, and a stable [Identity].
+/// How a route advertises itself: hidden until announced, its static cost, and an optional [StableIdentity].
 typedef RouteOptions = MoqRouteOptions;
+
+/// A continuous stream and its publisher epoch.
+typedef StableIdentity = MoqStableIdentity;
 
 /// A stream of announce events under a prefix.
 typedef AnnounceConsumer = MoqAnnounceConsumer;
