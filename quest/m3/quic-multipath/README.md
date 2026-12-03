@@ -257,7 +257,6 @@ waits for what, so tls-bench and hot-path can start at once):
 [real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
-[the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
 [the hot-path splits](/quest/m3/quic-multipath/hot-path.md),
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
 [the protocol](/quest/m3/quic-multipath/core.md),

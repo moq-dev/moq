@@ -78,7 +78,8 @@ code a piece owns: the frames and transport parameter and the crate-private
 nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
-([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
+(their `#[allow(dead_code)]` on `RetirePath`, `PathDatagram`, and
+`IssuedCid::path` go once the many-path route uses them), the stack
 `ResetToken` and hot-path splits ([hot-path](/quest/m3/quic-multipath/hot-path.md)),
 the real-TLS rows ([tls-bench](/quest/m3/quic-multipath/tls-bench.md)), and
 the per-path state on the one-path route
