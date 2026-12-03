@@ -3934,6 +3934,12 @@ impl<R: Route> Conn<R> {
 					if self.side.is_server() {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent HANDSHAKE_DONE"));
 					}
+					// The client discards its Initial keys when it first sends a Handshake packet (RFC
+					// 9001 section 4.9.1), which it never does once the Handshake keys go here, so a
+					// server that sends this first must not leave them held for the connection's life
+					if self.spaces[SpaceId::Initial].crypto.is_some() {
+						self.discard_space(now, SpaceId::Initial);
+					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
 					}

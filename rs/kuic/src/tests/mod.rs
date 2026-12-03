@@ -4244,6 +4244,32 @@ fn client_probe_acknowledges_ack_only_initial() {
 	);
 }
 
+/// A server that sends HANDSHAKE_DONE before the client sent its Handshake flight leaves the client
+/// no Initial keys, which it would otherwise drop only on sending that flight
+#[test]
+fn early_handshake_done_drops_initial_keys() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let server = pair.server.addr;
+	// HANDSHAKE_DONE behind the server's flight, which the client takes without transmitting
+	let now = pair.time;
+	let done = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Data, &[0x1e]);
+	pair.client.inbound.push_back((now, None, done.as_slice().into()));
+	pair.client.receive_only(now, server);
+	assert!(peek(|waiter| pair.client_conn_mut(client_ch).poll_handshake_confirmed(waiter)).is_ready());
+
+	// An Initial PING the client still held keys for would be read
+	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
+	let ping = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Initial, &[0x01]);
+	pair.client.inbound.push_back((now, None, ping.as_slice().into()));
+	pair.client.receive_only(now, server);
+	assert_eq!(pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial), largest);
+}
+
 /// The ack-eliciting frames the client has sent, which its probes carry
 fn client_probes(pair: &mut Pair, ch: ConnectionHandle) -> u64 {
 	let stats = pair.client_conn_mut(ch).stats();
