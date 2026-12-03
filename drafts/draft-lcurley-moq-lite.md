@@ -935,7 +935,7 @@ SUBSCRIBE_OLD Message {
 ~~~
 
 Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask when the publisher gives up the Group.
-A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest it saw while holding it, so a widening before it is sent never claims a budget that could not have judged the Group.
+A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest its live joins asked as each held Group was given up, so a widening before it is sent never claims a budget that could not have judged the Group.
 With no finite `Max Age` to name, such as an expiry under `Publisher Max Age`, or a subscription asking only unlimited live joins and history Ranges, the publisher sends `SUBSCRIBE_DROP` instead.
 
 A relay settles a downstream reader with an upstream `SUBSCRIBE_OLD` only if the reader's `Max Age <=` the message's `Max Age` and its Ranges cover every Group above the named start; a wider reader asks for the Groups on a request of its own.
