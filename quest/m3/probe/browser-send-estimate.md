@@ -25,9 +25,11 @@ Decided 2026-11-06 (maintainer, /quest-unblock): how `js/net` treats Safari's st
 
 Reason: one rule decided at setup fixes the RTT, the polling, and the counters. [moq-dev/moq#8016](https://github.com/moq-dev/moq/pull/8016) implements it (`inspect` and `statsOf` in `js/net/src/connection/stats.ts`).
 
-What remains once the waits clear:
+Verified 2026-12-02: Firefox 161.0.1 reports an estimate over WebTransport and passes its changes through to the reservation and encoder. On a `moq-shaper` uplink that stepped from 4 Mb/s to 650 kb/s, the video target fell from 1.53 Mb/s to roughly 0.7 Mb/s on the same connection. Chrome for Testing 158.0.8127.107 (the stable Chrome build) left the estimate unavailable and held the video target at 1.53 Mb/s through the same step.
 
-- In stable Chrome (no flag) and Firefox, verify through a shaped link that a publisher's bitrate follows a capacity drop. Reuse the [probe epic](/quest/m3/probe/README.md)'s shaped-uplink harness if it has landed.
+What remains once the wait clears:
+
+- In stable Chrome with default settings, verify through a shaped uplink that the browser reports an estimate, `Reservation.rate` follows it, and the encoder lowers its bitrate when capacity drops. Reuse the [probe epic](/quest/m3/probe/README.md)'s shaped-uplink harness if it has landed.
 - The WebSocket fallback has no estimate whatever the browsers ship, so its publishers still hold their rate, as decided below.
 
 Decided 2026-11-07 (maintainer, /quest-unblock): Safari publishers and the WebSocket fallback get no estimate before WebKit reports one.

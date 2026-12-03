@@ -28,8 +28,7 @@ export interface Stats {
 	/**
 	 * Smoothed round-trip time estimate in milliseconds.
 	 *
-	 * Usually absent: browsers don't report an RTT yet even though the W3C dictionary
-	 * has the field. Use {@link Probe.rtt}, which the peer measures.
+	 * Use {@link Probe.rtt} when the local transport omits it.
 	 */
 	rtt?: Duration;
 
@@ -76,9 +75,8 @@ export interface Probe {
 	/**
 	 * Round-trip time in milliseconds.
 	 *
-	 * The only RTT available today, since browsers don't populate the transport's.
-	 * Measured through the peer's application layer, so it reads higher than a
-	 * transport-level RTT would.
+	 * Available on sessions whose peer reports it, even if the local transport has
+	 * no stats. It includes the peer's application-layer processing time.
 	 */
 	rtt?: Duration;
 
@@ -166,8 +164,7 @@ export async function transportStats(quic: WebTransport): Promise<Stats> {
 
 /**
  * Whether `quic` can report a send-rate estimate: only a WebTransport session with a
- * real `getStats()`. The WebSocket fallback's qmux session reports no counters, shipping
- * Chromium implements none, and Safari's is a stub.
+ * real `getStats()`. The WebSocket fallback reports no estimate.
  *
  * @internal
  */
