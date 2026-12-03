@@ -30,6 +30,10 @@ pub enum TextFormat {
 	#[display("utf8")]
 	Utf8,
 
+	/// One JSON segment revision per frame, grouped by utterance.
+	#[display("transcript")]
+	Transcript,
+
 	/// An unknown or unsupported format string, preserved verbatim so a newer format survives an
 	/// older consumer.
 	#[display("{_0}")]
@@ -44,6 +48,7 @@ impl FromStr for TextFormat {
 			"vtt" => Self::Vtt,
 			"ttml" => Self::Ttml,
 			"utf8" => Self::Utf8,
+			"transcript" => Self::Transcript,
 			_ => Self::Unknown(s.to_string()),
 		})
 	}

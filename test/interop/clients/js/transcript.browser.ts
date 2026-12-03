@@ -1,0 +1,52 @@
+import { expect, test } from "bun:test";
+import type { Transcript } from "@moq/hang/catalog";
+import { launch } from "./harness";
+
+test("watch revises a transcript caption and highlights its words on the shifted playback clock", async () => {
+	const bundle = await Bun.build({
+		entrypoints: [`${import.meta.dir}/../../../../js/watch/src/text/transcript.ts`],
+		target: "browser",
+	});
+	if (!bundle.success) throw new AggregateError(bundle.logs, "could not bundle the transcript overlay");
+	const source = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].text()).toString("base64")}`;
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		const seen = await page.evaluate(async (source) => {
+			const { TranscriptOverlay } = (await import(
+				source
+			)) as typeof import("../../../../js/watch/src/text/transcript.ts");
+			const root = document.createElement("div");
+			const overlay = new TranscriptOverlay(root, 1024);
+			const segment = { id: 2, start: 10, end: 11, final: false, text: "old" };
+			const put = (revision: Transcript, arrival?: number) =>
+				overlay.ingest(9n, new TextEncoder().encode(JSON.stringify(revision)), 10, arrival);
+			put(segment, 10);
+			overlay.render(10);
+			const interim = root.textContent;
+			put(
+				{
+					...segment,
+					final: true,
+					text: "<tag> hello!",
+					speaker: 0,
+					words: [{ text: "hello", start: 10.5, end: 11 }],
+				},
+				14,
+			);
+			overlay.render(14.6);
+			const final = [
+				root.textContent,
+				root.querySelector("tag") === null,
+				root.querySelector("span")?.style.color,
+			];
+			overlay.render(15);
+			put(segment);
+			overlay.render(15);
+			return [interim, ...final, root.textContent];
+		}, source);
+		expect(seen).toEqual(["old", "Speaker 1: <tag> hello!", true, "yellow", ""]);
+	} finally {
+		await browser.close();
+	}
+});

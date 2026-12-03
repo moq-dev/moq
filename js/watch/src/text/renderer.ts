@@ -6,7 +6,8 @@ import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } fro
 import type { VTTCue, VTTRegion } from "media-captions";
 import { subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import type { Source } from "./source.ts";
+import { renderable, type Source } from "./source.ts";
+import { TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -268,7 +269,7 @@ export class Renderer {
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);
-		if (!active) return;
+		if (!active || !renderable(config)) return;
 
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
@@ -294,16 +295,6 @@ export class Renderer {
 
 		const abort = effect.abort;
 		effect.spawn(async () => {
-			const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
-			if (abort.aborted) return;
-			// The media-captions stylesheet, mounted as a sibling of the overlay (its `[part]` selectors are
-			// global). It can't live inside the overlay: the renderer clears `overlay.textContent` on every
-			// track change, which would wipe it.
-			const style = document.createElement("style");
-			style.textContent = OVERLAY_CSS;
-			container.appendChild(style);
-			effect.cleanup(() => style.remove());
-
 			// A fresh overlay per selection, so cleanup is just removing it.
 			const overlay = document.createElement("div");
 			overlay.style.position = "absolute";
@@ -312,10 +303,22 @@ export class Renderer {
 			container.appendChild(overlay);
 			effect.cleanup(() => overlay.remove());
 
-			const renderer = new CaptionsRenderer(overlay);
-			// The renderer installs a ResizeObserver; destroy() disconnects it (removing the overlay alone
-			// does not), so a track switch or reconnect doesn't leak an observer.
-			effect.cleanup(() => renderer.destroy());
+			let transcript: TranscriptOverlay | undefined;
+			let renderer: import("media-captions").CaptionsRenderer | undefined;
+			if (config.format === "transcript") {
+				overlay.style.cssText +=
+					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
+			} else {
+				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
+				if (abort.aborted) return;
+				const style = document.createElement("style");
+				style.textContent = OVERLAY_CSS;
+				container.appendChild(style);
+				effect.cleanup(() => style.remove());
+				renderer = new CaptionsRenderer(overlay);
+				effect.cleanup(() => renderer?.destroy());
+			}
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
@@ -325,14 +328,15 @@ export class Renderer {
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
-			const commit = () => renderer.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			const commit = () => renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
 
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.
 			const tick = () => {
 				const now = this.sync.now();
 				if (now !== undefined) {
-					renderer.currentTime = now.asSecs();
+					if (renderer) renderer.currentTime = now.asSecs();
+					transcript?.render(now.asSecs());
 
 					if (pruneCues(store, now.asSecs() - PRUNE_BEHIND.asSecs())) commit();
 				}
@@ -343,6 +347,7 @@ export class Renderer {
 			// Accept groups and read each in its own task, like `Container.Consumer` does for media. A
 			// group whose stream stalls then delays only its own cue instead of every later one.
 			effect.spawn(async () => {
+				let first = true;
 				for (;;) {
 					const group = await sub.recvGroup().catch((err) => {
 						if (!(err instanceof NetError.Stream)) throw err;
@@ -350,6 +355,8 @@ export class Renderer {
 						return undefined;
 					});
 					if (!group) break;
+					const history = first && group.end !== undefined;
+					first = false;
 
 					effect.spawn(async () => {
 						try {
@@ -362,15 +369,25 @@ export class Renderer {
 								if (!frame) break;
 								// A decode failure is the track's framing, such as a raw or cts track without a
 								// timescale, so it drops the group and says so once rather than passing for an end.
-								let samples: Container.Frame[];
 								try {
-									samples = format.decode(frame.payload, frame.timestamp);
+									const samples = format.decode(frame.payload, frame.timestamp);
+									for (const sample of samples) {
+										if (transcript) {
+											transcript.ingest(
+												group.start,
+												sample.payload,
+												sample.timestamp.asSecs(),
+												history ? undefined : this.sync.now()?.asSecs(),
+											);
+										} else {
+											await this.#ingest(config.format, sample, store);
+										}
+									}
 								} catch (err) {
 									if (!decodeWarned) console.warn(`captions: failed to decode track ${track}`, err);
 									decodeWarned = true;
 									break;
 								}
-								for (const sample of samples) await this.#ingest(config.format, sample, store);
 							}
 						} finally {
 							group.close();

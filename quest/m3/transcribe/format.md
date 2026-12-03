@@ -99,3 +99,9 @@ Public API: an additive `TextFormat` value (`#[non_exhaustive]` in Rust,
 which keeps an unknown string verbatim) and its schema in `@moq/hang`. Wire:
 a new catalog `format` string, documented beside `vtt`, `ttml`, and `utf8` in
 `drafts/draft-lcurley-moq-hang.md`.
+
+## Waiting
+
+- Maintainer: A remote group opens with the same header whether the publisher is still writing or already finished. Watch can replay late captions immediately or always suppress expired history on joining during silence, but cannot guarantee both from that header. How should the first group behave?
+  - Signal the group's state at the live join (Recommended) - preserves both playback guarantees across relay and network delays. Settle the transport change before marking the format ready.
+  - Display late revisions unless the first group's end is already known - requires no transport change but can briefly replay finished speech during silence.
