@@ -4,7 +4,7 @@
  * @module
  */
 import { type Instant, now } from "@moq/clock";
-import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Charge } from "./cache.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { Compression, encodable, stored } from "./flate/group.ts";
@@ -404,8 +404,12 @@ export class Producer {
 				latest: state.unverified ? undefined : state.latestTimestamp,
 			};
 		};
-		hooks.groupUnplacedFrom = (group) => (group.#state.closed.peek() === null ? undefined : group.#highest());
-		hooks.groupWrites = (group) => group.#state.total;
+		hooks.groupUnplacedFrom = (group) =>
+			group.#state.closed.peek() === null ? undefined : group.#highest(group.#state.latestTimestamp);
+		hooks.groupWrites = (group) => {
+			const state = group.#state;
+			return state.flate ? new Derived([state.total, state.open], () => state.frameCount) : state.total;
+		};
 		hooks.groupHeadless = (group) => group.#state.index > 0 || headShed(group.#state.frames.peek().first);
 		hooks.holdGroup = (group) => {
 			group.#holds++;
@@ -901,7 +905,7 @@ export class Producer {
 	 * {@link TimestampMismatch}; one equal to either is accepted.
 	 */
 	finishAt(end: bigint): Finished {
-		if (end < this.start || end < this.#highest()) throw new TimestampMismatch();
+		if (end < this.start || end < this.#highest(this.#state.latest)) throw new TimestampMismatch();
 		if (this.#state.closed.peek() === undefined) this.#state.end = end;
 		this.#end(null);
 		return this;
@@ -909,8 +913,8 @@ export class Producer {
 
 	// The highest frame timestamp in the track's timescale, or the start when there is none to
 	// compare: no frame is timed, or no track says which timescale `end` is in.
-	#highest(): bigint {
-		const { latest, track } = this.#state;
+	#highest(latest: Timestamp | undefined): bigint {
+		const track = this.#state.track;
 		if (latest === undefined || track?.timescale == null) return this.start;
 		// A streamed frame keeps the timestamp it was created with, in any scale.
 		return BigInt(floorAt(latest, track.timescale));

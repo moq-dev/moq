@@ -6880,8 +6880,11 @@ test("track: a bounded join answered empty delivers nothing past a declared end"
 // ordered read parked on it wake then and take the group. Mirrors the Rust
 // `a_frame_or_end_placing_a_time_start_wakes_its_reads`.
 test("track: a frame or end placing a time start wakes its reads", async () => {
-	for (const place of ["frame", "finish", "finishAt"] as const) {
-		const producer = receivedTrack({ timescale: Timescale.MILLI });
+	for (const place of ["frame", "open", "finish", "finishAt"] as const) {
+		const producer = receivedTrack({
+			timescale: Timescale.MILLI,
+			compression: place === "open" ? "deflate" : undefined,
+		});
 		try {
 			const group = hooks.createEmpty(producer, 1000n);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
@@ -6901,15 +6904,18 @@ test("track: a frame or end placing a time start wakes its reads", async () => {
 				woke = true;
 			});
 			// Ending before the time leaves it in the skipped keys past the group, which reads none.
+			const open =
+				place === "open" ? group.createFrame({ size: 0, timestamp: Timestamp.fromMillis(1600) }) : undefined;
 			if (place === "frame") group.writeFrame(textFrame("x", Timestamp.fromMillis(1600)));
 			else if (place === "finish") group.finish();
-			else group.finishAt(1001n);
+			else if (place === "finishAt") group.finishAt(1001n);
 			await yieldNow();
 			dispose();
 			const taken = place === "finishAt" ? undefined : 1000n;
 			expect([place, woke]).toEqual([place, true]);
 			expect([place, arrival.tryRecvGroup()?.start]).toEqual([place, taken]);
 			expect([place, orderedTook]).toEqual([place, taken]);
+			open?.finish().finish();
 			producer.close();
 			await read.catch(() => undefined);
 		} finally {
