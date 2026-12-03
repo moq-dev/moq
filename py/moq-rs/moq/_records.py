@@ -395,7 +395,8 @@ class ClientTls:
 
 @dataclass(frozen=True)
 class QuicConfig:
-    """QUIC transport tuning for a :class:`Client` or :class:`Server`; WebSocket ignores it.
+    """QUIC transport tuning for a :class:`Client` or :class:`Server`; a client's WebSocket fallback takes only
+    ``max_streams``, ``idle_timeout``, ``idle_timeout_unlimited``, and ``ping_interval``.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it

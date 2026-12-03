@@ -21,6 +21,9 @@ MoQService::MoQService(obs_data_t *settings, obs_service_t *) : server(), path()
 
 void MoQService::Update(obs_data_t *settings)
 {
+	// Before the properties page shows these, so it can't show a choice other than the one
+	// that applies, or save one over it.
+	MoQSettings::Migrate(settings);
 	server = obs_data_get_string(settings, "server");
 	path = obs_data_get_string(settings, "key");
 	token = obs_data_get_string(settings, "bearer_token");

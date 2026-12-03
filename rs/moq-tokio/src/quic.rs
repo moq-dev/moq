@@ -706,7 +706,7 @@ pub struct Resolved {
 	pub idle_timeout: Option<Duration>,
 	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
 	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
-	pub qmux_idle_timeout: Option<Duration>,
+	pub(crate) qmux_idle_timeout: Option<Duration>,
 	/// PING interval, or `None` to derive it from the effective idle timeout with
 	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///

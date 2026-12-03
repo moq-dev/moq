@@ -2066,9 +2066,8 @@ pub struct moq_server_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is set.
 	pub has_quic_max_streams: bool,
-	/// The idle timeout in microseconds; zero turns idle expiry off. Present, it
-	/// governs the WebSocket fallback too; absent keeps each transport's own default,
-	/// which [moq_idle_timeout_defaults] reports.
+	/// The QUIC idle timeout in microseconds; zero turns idle expiry off, and absent
+	/// uses 10s.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,
