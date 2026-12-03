@@ -16,6 +16,10 @@ export const TransportSchema = z.object({
 	lostBytes: measurementSchema,
 	// Cumulative packets reported lost by the transport.
 	lostPackets: measurementSchema,
+	// Cumulative bytes the connection sent across every broadcast it carries.
+	sentBytes: measurementSchema,
+	// How long the reporter has run on its monotonic clock when the snapshot is taken, in milliseconds on the wire.
+	uptime: durationMeasurementSchema,
 	// Transport sample age at reporting time, in milliseconds on the wire.
 	age: durationMeasurementSchema,
 });

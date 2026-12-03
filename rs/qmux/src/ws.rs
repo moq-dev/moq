@@ -111,7 +111,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		Session::start(transport.for_session(&config), side, config).await
+		transport.start(side, config).await
 	}
 }
 
@@ -266,7 +266,7 @@ impl Client {
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		Session::start(transport.for_session(&config), Side::Client, config).await
+		transport.start(Side::Client, config).await
 	}
 }
 
@@ -447,8 +447,7 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let transport = WsTransport::new(ws, Address::Uri).for_session(&config);
-		Session::start(transport, Side::Server, config).await
+		WsTransport::new(ws, Address::Uri).start(Side::Server, config).await
 	}
 }
 
@@ -458,6 +457,42 @@ mod tests {
 
 	use super::*;
 	use tokio::io::AsyncWriteExt;
+
+	#[tokio::test(start_paused = true)]
+	async fn upgraded_draft00_websocket_uses_the_updated_ping_interval() {
+		use futures::{SinkExt, StreamExt};
+		use tungstenite::{Message, protocol::Role};
+
+		for initial in [None, Some(Duration::from_secs(30))] {
+			let (client, raw) = tokio::io::duplex(64 * 1024);
+			let mut config = Config::new(Version::QMux00);
+			config.idle_timeout = None;
+			config.limits.ping_interval = initial;
+			let client = Upgraded::new(client, "qmux-00").with_session_config(config);
+			let (client, mut raw) = tokio::join!(client.connect(), async {
+				let mut raw = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
+				// Both sides use the same transport parameters on draft-00.
+				let params = raw.next().await.unwrap().unwrap();
+				assert!(matches!(params, Message::Binary(_)));
+				raw.send(params).await.unwrap();
+				raw
+			});
+			let (client, driver) = client.unwrap();
+			let driver = tokio::spawn(driver);
+			tokio::task::yield_now().await;
+
+			let mut limits = kuic::Limits::default();
+			limits.ping_interval = Some(Duration::from_secs(1));
+			client.set_limits(limits).unwrap();
+			let message = kio::clock::timeout(Duration::from_secs(2), raw.next())
+				.await
+				.expect("updated WebSocket Ping deadline")
+				.unwrap()
+				.unwrap();
+			assert!(matches!(message, Message::Ping(_)));
+			driver.abort();
+		}
+	}
 
 	/// A WebSocket over loopback TCP counts the kernel's bytes: at least the payload each way,
 	/// read once the session ends and its driver publishes the last count. It waits on the
