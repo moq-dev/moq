@@ -2179,6 +2179,34 @@ test("a duplicate wait does not hold the end", async () => {
 
 		// A copy of group 0 this subscription's tail does not count, still arriving.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
+		// A reset can arrive while the first copy is still live and the duplicate holds
+		// unread reliable bytes. Its reader must cancel without pulling those bytes.
+		const reset = new AbortController();
+		let cancelled = false;
+		const parked = Object.assign(
+			new ReadableStream<Uint8Array>(
+				{
+					pull() {
+						throw new Error("parked duplicate read its prefix");
+					},
+					cancel() {
+						cancelled = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ resetSignal: reset.signal },
+		);
+		const parkedGroup = subscriber.runGroup(
+			new Group({ subscribe: 0n, key: 0n }),
+			new Reader(parked, undefined, version),
+		);
+		await drainReactions();
+		expect(cancelled).toBe(false);
+		reset.abort(toTransport(StreamCode.Cancel, "peer reset"));
+		await parkedGroup;
+		expect(cancelled).toBe(true);
+
 		const duplicate = handStream(version);
 		duplicate.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), duplicate.reader);

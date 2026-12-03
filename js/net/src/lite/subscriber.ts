@@ -3758,7 +3758,7 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				await race([settled, stream.closed.then(() => settled)]);
+				await untilAborted(race([settled, stream.closed.then(() => settled)]), stream.resetSignal);
 			}
 			counted.resume();
 			// The drop already named this stream's group on the wire, so the stream holds no end, even
