@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::codec::h265::parser::NaluType;
-use crate::codec::h265::parser::Slice;
+use kodecs_h265::{NaluType, Slice};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reference {
@@ -15,7 +14,7 @@ pub enum Reference {
 
 /// Data associated with an h.265 picture. Most fields are extracted from the
 /// slice header and kept for future processing.
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PictureData {
 	// Fields extracted from the slice header. These are the CamelCase
 	// variables, unless noted otherwise.
@@ -34,6 +33,26 @@ pub struct PictureData {
 	pub pic_latency_cnt: i32,
 	pub needed_for_output: bool,
 	pub short_term_ref_pic_set_size_bits: u32,
+}
+
+impl Default for PictureData {
+	fn default() -> Self {
+		Self {
+			nalu_type: NaluType::TrailN,
+			no_rasl_output_flag: false,
+			pic_output_flag: false,
+			valid_for_prev_tid0_pic: false,
+			slice_pic_order_cnt_lsb: 0,
+			pic_order_cnt_msb: 0,
+			pic_order_cnt_val: 0,
+			no_output_of_prior_pics_flag: false,
+			first_picture_after_eos: false,
+			reference: Reference::None,
+			pic_latency_cnt: 0,
+			needed_for_output: false,
+			short_term_ref_pic_set_size_bits: 0,
+		}
+	}
 }
 
 impl PictureData {
