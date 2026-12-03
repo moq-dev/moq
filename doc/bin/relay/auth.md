@@ -31,7 +31,9 @@ certificate. Nothing is parsed on the server's behalf: the `jwt` query parameter
 before the server is asked: a URL transport resolves those away, but a SETUP
 path arrives verbatim. The grant answers with `publish` and
 `subscribe` prefix lists, each optionally [capped](#bitrate-caps), and optionally a `root` alias, read-only `mounts`,
-`exclude_hidden` prefixes beneath which the session publishes no hidden (`.`-led) path, even through a covering claim,
+`exclude_hidden` prefixes beneath which the session publishes no hidden (`.`-led) path, even through a covering claim
+(the exclusion holds on the relay the session reaches, so whoever does serve such a path publishes it exactly, a
+route more specific than any claim covering it),
 `expires`, a `revalidate` cadence, a stats `tier` and `label`, and a `link` (`peer` or
 `upstream`) to mark another relay and an [upstream link](/bin/relay/cluster#upstream-links).
 A `tier` is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, such as `region/sjc`,
@@ -86,7 +88,7 @@ or `MalformedAuthToken` for those reasons, which stops the client's reconnect
 loop, and an unreachable auth server closes it with application code 502.
 
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
-same `root` and `mounts` resizes the live session in place, narrower or wider,
+same `root`, `mounts`, and `exclude_hidden` resizes the live session in place, narrower or wider,
 so a moderation decision lands on the session it targets and can be lifted the
 same way: what falls outside a narrower grant resets with `Unauthorized`, the
 broadcasts the session published outside it abort, and everything else keeps

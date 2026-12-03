@@ -383,7 +383,17 @@ impl TryFrom<Grant> for crate::Grant {
 			subscribe: wire.subscribe.0,
 			root: wire.root,
 			mounts: wire.mounts,
-			exclude_hidden: wire.exclude_hidden,
+			// Spelled as the publish list is, `foo/**` and `**` naming the prefix; any other
+			// wildcard names no prefix, so it is refused rather than excluding nothing.
+			exclude_hidden: wire
+				.exclude_hidden
+				.iter()
+				.map(|text| {
+					alias::read(text)
+						.map(|prefix| prefix.as_str().to_string())
+						.map_err(|err| format!("exclude_hidden {text:?}: {err}"))
+				})
+				.collect::<Result<_, _>>()?,
 			expires: wire.expires,
 			revalidate: wire.revalidate,
 			tier: wire.tier,

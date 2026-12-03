@@ -138,7 +138,7 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 export type Grant = infer<typeof GrantSchema>;
 
 export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
-	exclude_hidden: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	exclude_hidden: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 	expires: ZodMiniOptional<ZodMiniInt>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	link: ZodMiniOptional<ZodMiniEnum<{

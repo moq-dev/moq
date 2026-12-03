@@ -224,7 +224,7 @@ impl Refresh {
 		}
 		(!self.valid(grant)).then(|| {
 			format!(
-				"token must retain root {}, connection routing, and usable SETUP role permissions",
+				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
 				self.admitted.root
 			)
 		})

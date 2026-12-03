@@ -9,7 +9,7 @@
 
 import { Prefix } from "@moq/net/prefix";
 import * as z from "zod/mini";
-import { paths, UnixSecondsSchema, WireAccessSchema, writtenAccess } from "./wire.ts";
+import { paths, UnixSecondsSchema, WireAccessSchema, WirePrefixListSchema, writtenAccess } from "./wire.ts";
 
 // A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
 const PathSchema = z.string().check(
@@ -224,8 +224,8 @@ export const GrantSchema = z.pipe(
 			root: z.optional(z.string()),
 			/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
 			mounts: z.optional(z.record(z.string(), z.string())),
-			/** Prefixes, relative to the root, beneath which the session publishes no hidden path: none with a segment below the prefix that starts with `.`. */
-			exclude_hidden: z.optional(z.array(z.string())),
+			/** Prefixes, relative to the root, beneath which the session publishes no hidden path: none with a segment below the prefix that starts with `.`. Spelled as the publish list is; a wildcard is refused. */
+			exclude_hidden: z.optional(WirePrefixListSchema),
 			/** When the session closes, as whole unix seconds. */
 			expires: z.optional(UnixSecondsSchema),
 			/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
