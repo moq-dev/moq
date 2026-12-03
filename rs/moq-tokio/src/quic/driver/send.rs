@@ -338,12 +338,10 @@ impl Half {
 		let mut stream = conn.inner.send_stream(self.stream.id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
 			Ok(written) => return Poll::Ready(Ok(written)),
+			// An open stream fails only once the peer stopped it or the connection was lost.
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
 			Err(err) => err,
 		};
-		// An open stream fails only once the peer stopped it or the connection was lost.
-		if let Ok(Some(code)) = stream.stopped() {
-			return Poll::Ready(Err(Error::Stopped(code)));
-		}
 		let lost = conn.error();
 		// Panicking under the lock would poison it for every handle.
 		drop(conn);

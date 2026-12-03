@@ -456,4 +456,18 @@ fn a_peers_stop_resets_a_quiesced_stream() {
 		pair.client_conn_mut(client_ch).stats().frame_rx.reset_stream > 0,
 		"the reset never arrived"
 	);
+	// The acknowledged reset freed the stream's state, but a write or finish still carries the
+	// stop's code.
+	assert!(
+		pair.server_send(server_ch, ours).priority().is_err(),
+		"the stream was not freed"
+	);
+	assert_eq!(
+		pair.server_send(server_ch, ours).write(&mut &b"late"[..]),
+		Err(send::Error::Stopped(VarInt(1)))
+	);
+	assert_eq!(
+		pair.server_send(server_ch, ours).finish(),
+		Err(send::Error::Stopped(VarInt(1)))
+	);
 }

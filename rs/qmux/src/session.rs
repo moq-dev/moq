@@ -15,7 +15,7 @@ use kuic::stream::{Dir, Id as StreamId};
 use kuic::{
 	Side, VarInt,
 	connection::{Error as ConnectionError, mux},
-	recv, send,
+	datagram, recv, send,
 };
 use moq_net::transport::{self as net, Address, poll};
 
@@ -381,9 +381,9 @@ impl poll::Session for Session {
 		}
 		match state.conn.datagrams().send(payload, to_quic(options)) {
 			Ok(()) => {}
-			Err(send::Error::TooLarge) => return Err(Error::DatagramTooLarge),
+			Err(datagram::Error::TooLarge) => return Err(Error::DatagramTooLarge),
 			// Closing: the close goes out, but nothing more may follow it.
-			Err(send::Error::ConnectionLost) => return Err(state.lost()),
+			Err(datagram::Error::ConnectionLost) => return Err(state.lost()),
 			Err(_) => return Err(Error::DatagramsUnsupported),
 		}
 		Ok(())
@@ -442,7 +442,7 @@ impl poll::Session for Session {
 		let state = self.inner.lock();
 		Some(net::ReceiveWindow::new(
 			Some(state.conn.receive_window()),
-			state.conn.stream_receive_window(),
+			state.conn.stream_receive_window().get(),
 		))
 	}
 
@@ -623,17 +623,12 @@ impl poll::SendStream for SendStream {
 		let mut state = self.inner.lock();
 		// Takes only what the connection accepts, which for a `Bytes` source is no copy at all.
 		let mut stream = state.conn.send_stream(self.id);
-		let err = match ready!(stream.poll_write(waiter, buf)) {
-			Ok(n) => return Poll::Ready(Ok(n)),
-			Err(err) => err,
-		};
-		if let Ok(Some(code)) = stream.stopped() {
-			return Poll::Ready(Err(Error::StreamStop(code.into_inner())));
-		}
-		Poll::Ready(Err(match err {
-			send::Error::ConnectionLost => state.lost(),
-			_ => Error::StreamClosed,
-		}))
+		Poll::Ready(match ready!(stream.poll_write(waiter, buf)) {
+			Ok(n) => Ok(n),
+			Err(send::Error::Stopped(code)) => Err(Error::StreamStop(code.into_inner())),
+			Err(send::Error::ConnectionLost) => Err(state.lost()),
+			Err(_) => Err(Error::StreamClosed),
+		})
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -651,13 +646,10 @@ impl poll::SendStream for SendStream {
 			return Ok(());
 		}
 		let mut state = self.inner.lock();
-		let mut stream = state.conn.send_stream(self.id);
 		// A STOP_SENDING beat us here; carry its code like `poll_write` does. No FIN was queued,
 		// so the stream stays open for the drop to answer the stop with a reset. Any other
 		// failure means it was already finished or reset, so the FIN it wanted is out.
-		if stream.finish().is_err()
-			&& let Ok(Some(code)) = stream.stopped()
-		{
+		if let Err(send::Error::Stopped(code)) = state.conn.send_stream(self.id).finish() {
 			return Err(Error::StreamStop(code.into_inner()));
 		}
 		self.end = SendEnd::Finished;

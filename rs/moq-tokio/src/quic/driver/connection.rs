@@ -21,7 +21,6 @@ use crate::quic::driver::{
 	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
 	udp_transmit,
 };
-use kongest::Controller;
 pub use kuic::connection::{Error, Stats};
 use kuic::{
 	EndpointEvent, TransportError, TransportErrorCode, crypto,
@@ -54,7 +53,7 @@ impl Connecting {
 		runtime: &crate::runtime::Spawner,
 	) -> Self {
 		let shared = Shared {
-			probe: conn.congestion_state().probes().then(moq_net::transport::Probe::new),
+			probe: conn.bandwidth_probes().then(moq_net::transport::Probe::new),
 			..Shared::default()
 		};
 
@@ -161,7 +160,7 @@ impl ConnectionDriver {
 	fn new(conn: ConnectionRef) -> Self {
 		let span = {
 			let conn = &mut conn.state.lock();
-			debug_span!("drive", id = conn.handle.0)
+			debug_span!("drive", id = %conn.handle)
 		};
 
 		Self {
@@ -498,7 +497,7 @@ impl Connection {
 		}
 		match conn.inner.datagrams().send(data, options) {
 			Ok(()) => Ok(()),
-			Err(kuic::send::Error::TooLarge) => Err(send::Error::TooLarge),
+			Err(kuic::datagram::Error::TooLarge) => Err(send::Error::TooLarge),
 			Err(_) => Err(send::Error::Unsupported),
 		}
 	}
@@ -545,7 +544,10 @@ impl Connection {
 	/// The receive windows now in force: the connection's, and the most one stream holds.
 	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
 		let state = self.0.state.lock();
-		moq_net::transport::ReceiveWindow::new(Some(state.inner.receive_window()), state.inner.stream_receive_window())
+		moq_net::transport::ReceiveWindow::new(
+			Some(state.inner.receive_window()),
+			state.inner.stream_receive_window().get(),
+		)
 	}
 
 	/// Whether kuic still holds the send stream's state alongside any terminal result
@@ -569,11 +571,6 @@ impl Connection {
 	/// The target the driver probes up to, or `None` when the congestion controller cannot probe.
 	pub(crate) fn probe(&self) -> Option<moq_net::transport::Probe> {
 		self.0.shared.probe.clone()
-	}
-
-	/// Current state of the congestion control algorithm, for debugging purposes
-	pub fn congestion_state(&self) -> Box<dyn Controller> {
-		self.0.state.lock().inner.congestion_state().clone_box()
 	}
 
 	/// Parameters negotiated during the handshake

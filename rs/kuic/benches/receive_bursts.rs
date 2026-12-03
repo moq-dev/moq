@@ -38,7 +38,7 @@ use kuic::stream::Dir;
 )]
 mod common;
 
-use common::{Pair, Setup, Sink, ThreadCpu, WriteNow, payload};
+use common::{Pair, Setup, Sink, StreamsNow, ThreadCpu, WriteNow, payload};
 
 /// Stream data per packet, so a stream of `n` packets spans about `n` datagrams.
 const PACKET: usize = 1100;
@@ -157,7 +157,7 @@ fn burst(pair: &mut Pair, mode: Mode, streams: usize, packets: usize) -> isize {
 			});
 			let start = cpu_time::ThreadTime::now();
 			for conn in pair.server.conns.values_mut() {
-				while let Some(id) = conn.streams().accept(Dir::Uni) {
+				while let Some(id) = conn.streams().accept_now(Dir::Uni) {
 					let mut stream = conn.recv_stream(id);
 					if mode == Mode::Cancel {
 						stream.stop(0u32.into()).unwrap();
@@ -204,7 +204,7 @@ fn open(pair: &mut Pair, streams: usize, packets: usize) {
 		.map(|client| {
 			let conn = client.conn();
 			(0..streams)
-				.map(|_| conn.streams().open(Dir::Uni, Default::default()).expect("stream limit"))
+				.map(|_| conn.streams().open_now(Dir::Uni, Default::default()))
 				.collect()
 		})
 		.collect();
