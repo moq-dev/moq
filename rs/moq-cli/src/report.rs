@@ -5,7 +5,10 @@
 //! Each report is one compressed snapshot track, written about once a second while someone
 //! subscribes. See the hang draft's media statistics section for the wire.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use moq_mux::report::STATS_TRACK;
+use moq_mux::report::Track as ReportTrack;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,9 +22,6 @@ use tokio::io::AsyncWriteExt;
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
 const INTERVAL: Duration = Duration::from_secs(1);
 
-/// The publisher snapshot track an import names in its catalog's `stats` section.
-pub const STATS_TRACK: &str = "stats.json";
-
 /// Lines `export echo` queues for stdout before its readers wait for it to catch up.
 const LINES: usize = 64;
 
@@ -33,107 +33,23 @@ const MAX_REPORT: usize = 1024 * 1024;
 /// still be in flight, but the track can also outlive its route.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// Below every media track, so a report never delays the media it describes.
-const PRIORITY: i8 = i8::MIN;
-
-/// A compressed snapshot track, `None` once a write failed and closed it.
-struct ReportTrack<T> {
-	track: Option<moq_json::snapshot::Producer<T>>,
-
-	/// The track the snapshot producer writes, for its newest group. The track is scale-less, so a
-	/// write names a key: one past the newest group, where a snapshot opens the next one.
-	inner: moq_net::track::Producer,
-}
-
-impl<T: serde::Serialize> ReportTrack<T> {
-	/// Create `name` on `broadcast`.
-	fn create(broadcast: &mut moq_net::broadcast::Producer, name: &str) -> anyhow::Result<Self> {
-		// Deltas compress against the snapshot in their group, and a joiner asks for a fresh group
-		// once they outweigh eight snapshots.
-		let info = moq_net::track::Info::default()
-			.with_priority(PRIORITY)
-			.with_compression(moq_net::track::Compression::Deflate)
-			.with_refresh(moq_net::track::Refresh::default().with_ratio(8));
-		let track = broadcast
-			.create_track(name, info)
-			.ok_or_else(|| anyhow::anyhow!("the track {name} already exists"))?;
-		Ok(Self {
-			track: Some(moq_json::snapshot::Producer::new(track.clone(), Default::default())),
-			inner: track,
-		})
-	}
-
-	/// Publish `value`, unless nobody subscribes.
-	fn update(&mut self, value: &T) {
-		if self.track.as_ref().is_some_and(|track| track.demand().wanted()) {
-			self.write(value);
-		}
-	}
-
-	/// Publish `value`. A track that refuses a write would refuse every later one, so it is closed
-	/// with the cause, which its subscribers then read, and reported once.
-	///
-	/// Also restates the value in a fresh group when a joiner wants one. Reports are written every
-	/// interval, so checking here answers a joiner within one without a task of its own.
-	fn write(&mut self, value: &T) {
-		let Some(track) = &mut self.track else {
-			return;
-		};
-		let refreshed = match track.poll_refresh(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(Err(err)) => Err(err),
-			_ => Ok(()),
-		};
-		let next = self
-			.inner
-			.largest()
-			.map_or(0, |largest| largest.group.saturating_add(1));
-		let at = moq_net::Timestamp::unscaled(next);
-		if let Err(err) = refreshed.and_then(|()| track.update(value, at)) {
-			tracing::warn!(%err, "a report track failed; closing it");
-			if let Some(track) = self.track.take() {
-				let _ = track.abort(moq_net::Error::Transport(err.to_string()));
-			}
-		}
-	}
-
-	/// End the track cleanly, keeping the last snapshot.
-	fn finish(&mut self) {
-		// A clone, so the track stays to abort, refusing writes now that it finished.
-		if let Some(track) = &self.track
-			&& let Err(err) = track.clone().finish()
-		{
-			tracing::warn!(%err, "failed to finish a report");
-		}
-	}
-
-	/// Close the track with `err`, so subscribers read why the report ended.
-	fn abort(self, err: moq_net::Error) {
-		if let Some(track) = self.track {
-			let _ = track.abort(err);
-		}
-	}
-}
-
 /// Which way the reported media crosses the connection, which picks its rate estimate.
 #[derive(Clone, Copy)]
 enum Direction {
-	/// A publisher, which has run since the instant.
-	Send(kio::clock::Instant),
+	/// The connection publishing the media.
+	Send,
 	Receive,
 }
 
 /// The connection's transport measurements now, or none without a dialed connection or while
-/// it reconnects. A publisher also reports its uptime and the bytes sent, which its readers need to
+/// it reconnects. A publisher also reports the bytes sent, which its readers need to
 /// grade the counters; a viewer's grade never reads its own uplink, and a reconnect would reset it
 /// for nothing.
 fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats::Transport {
 	let mut transport = hang::stats::Transport::default();
-	if let Direction::Send(started) = direction {
-		transport.uptime = Some(started.elapsed());
-	}
 	if let Some(stats) = connection.and_then(Monitor::stats) {
 		let rate = match direction {
-			Direction::Send(_) => stats.estimated_send_rate,
+			Direction::Send => stats.estimated_send_rate,
 			// A receive estimate costs PROBE traffic, which an export does not request just to report.
 			Direction::Receive => None,
 		};
@@ -142,11 +58,20 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
 		transport.age = stats.age;
-		if matches!(direction, Direction::Send(_)) {
+		if matches!(direction, Direction::Send) {
 			transport.sent_bytes = stats.bytes_sent;
 		}
 	}
 	transport
+}
+
+/// Sample one MoQ connection for every catalog published by its gateway.
+pub async fn gateway(reports: moq_mux::report::Reports, monitor: Option<Monitor>) -> anyhow::Result<()> {
+	let mut interval = kio::clock::interval(INTERVAL);
+	loop {
+		interval.tick().await;
+		reports.update(transport(monitor.as_ref(), Direction::Send));
+	}
 }
 
 /// The MPEG-TS sections a report carries beside its media counters, as the import or export
@@ -167,75 +92,48 @@ impl Sections {
 /// An import's stats track: what each of its tracks has written, from its catalog's counters,
 /// the connection's transport, and any MPEG-TS sections.
 pub struct Stats {
-	tracks: ReportTrack<hang::stats::Snapshot<ts::stats::Report>>,
-	renditions: Box<dyn Fn() -> BTreeMap<String, hang::stats::Rendition> + Send>,
+	writer: moq_mux::report::Stats,
 	connection: Option<Monitor>,
 	sections: Sections,
-	started: kio::clock::Instant,
 }
 
 impl Stats {
-	/// Create the stats track on `broadcast` and name it in `catalog`'s `stats` section.
-	///
-	/// Call it while an importer still holds its reservation, so the section rides the first
-	/// catalog rather than announcing a catalog with no tracks.
 	pub fn new<E: moq_mux::catalog::hang::CatalogExt>(
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer<E>,
 		connection: Option<Monitor>,
 	) -> anyhow::Result<Self> {
-		let tracks = ReportTrack::create(broadcast, STATS_TRACK)?;
-		let mut catalog = catalog.clone();
-		let mut guard = catalog.modify(catalog.next_timestamp())?;
-		guard.stats = Some(hang::catalog::Stats::new(STATS_TRACK));
-		guard.commit()?;
 		Ok(Self {
-			tracks,
-			renditions: Box::new(move || catalog.stats()),
+			writer: moq_mux::report::Stats::new(broadcast, catalog)?,
 			connection,
 			sections: Sections::default(),
-			started: kio::clock::now(),
 		})
 	}
 
-	/// Where the import sets its MPEG-TS sections.
 	pub fn sections(&self) -> Sections {
 		self.sections.clone()
 	}
 
-	fn snapshot(&self) -> hang::stats::Snapshot<ts::stats::Report> {
-		let mut snapshot = hang::stats::Snapshot::default();
-		snapshot.transport = transport(self.connection.as_ref(), Direction::Send(self.started));
-		snapshot.renditions = (self.renditions)();
-		snapshot.ext = self.sections.get();
-		snapshot
-	}
-
-	fn write(&mut self) {
-		let snapshot = self.snapshot();
-		self.tracks.update(&snapshot);
-	}
-
-	/// Write a snapshot every interval, for as long as the import runs beside it.
 	pub async fn run(&mut self) -> Infallible {
 		let mut interval = kio::clock::interval(INTERVAL);
 		loop {
 			interval.tick().await;
-			self.write();
+			self.writer.update(
+				transport(self.connection.as_ref(), Direction::Send),
+				self.sections.get(),
+			);
 		}
 	}
 
-	/// Write the final counts, subscribed or not, and end the track. Hold on to it while the
-	/// import lingers, so a late subscriber still reads them.
 	pub fn finish(&mut self) {
-		let last = self.snapshot();
-		self.tracks.write(&last);
-		self.tracks.finish();
+		self.writer.finish(
+			transport(self.connection.as_ref(), Direction::Send),
+			self.sections.get(),
+		);
 	}
 
-	/// End the track with the import's failure, as its media tracks end.
-	pub fn abort(self, err: moq_net::Error) {
-		self.tracks.abort(err);
+	pub fn abort(mut self, err: moq_net::Error) {
+		self.writer.abort(err);
 	}
 }
 
@@ -261,6 +159,7 @@ impl std::str::FromStr for EchoName {
 }
 
 /// Where an `export --echo` publishes its feedback, under what name, and over which connection.
+#[derive(Clone)]
 pub struct EchoTarget {
 	/// The origin the feedback broadcast is published into.
 	pub origin: moq_net::origin::Producer,
@@ -337,7 +236,7 @@ impl Echo {
 	}
 
 	/// Publish at the path `echo` resolves to, retracting a broadcast at any other.
-	fn reconcile(&mut self, echo: Option<&hang::catalog::Echo>) {
+	pub(crate) fn reconcile(&mut self, echo: Option<&hang::catalog::Echo>) {
 		let target = echo.and_then(|echo| {
 			let prefix = self.source.resolve_reference(Some(&echo.path));
 			if prefix.is_none() {
@@ -382,7 +281,7 @@ impl Echo {
 		})
 	}
 
-	fn write(&mut self) {
+	pub(crate) fn write(&mut self) {
 		let Some(feedback) = &mut self.feedback else {
 			return;
 		};
@@ -403,6 +302,12 @@ impl Echo {
 	/// Write the final counts and retract the feedback broadcast.
 	pub fn finish(mut self) {
 		self.write();
+		self.retire();
+	}
+}
+
+impl Drop for Echo {
+	fn drop(&mut self) {
 		self.retire();
 	}
 }
@@ -706,27 +611,6 @@ mod tests {
 			)
 			.unwrap();
 		assert!(matches!(read.next().await, Err(moq_json::Error::TooLarge(MAX_REPORT))));
-	}
-
-	/// A joiner once the track's deltas outweigh its refresh ratio gets the report restated in a
-	/// fresh group on the next write.
-	#[tokio::test]
-	async fn a_late_joiner_gets_a_fresh_report_group() {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let mut report = ReportTrack::<serde_json::Value>::create(&mut broadcast, STATS_TRACK).unwrap();
-		let track = report.track.clone().unwrap();
-		let _early = track.consume();
-		for n in 0..100 {
-			report.write(&serde_json::json!({ "n": n }));
-		}
-
-		let mut late = track.consume();
-		assert!(
-			track.demand().poll_refresh(&kio::Waiter::noop()).is_ready(),
-			"the join asks for a fresh group"
-		);
-		report.write(&serde_json::json!({ "n": 100 }));
-		assert_eq!(late.largest().await.map(|position| position.group), Some(1));
 	}
 
 	/// A grade spans the time the reporter says its counters cover, over the connection's sent

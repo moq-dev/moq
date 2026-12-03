@@ -65,6 +65,12 @@
 
 Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): a gateway takes its report and echo as fields on its request struct or on `moq_mux::Ingest`, not as `with_report` and `with_echo` builders.
 
+## Waiting
+
+- Maintainer: Archive replay serves stored tracks and historical groups verbatim. It can replay an existing publisher report, a catalog without media, or a recording with no hang catalog. Should the replay process generate fresh media reports?
+  - Preserve recorded catalogs and reports (Recommended) - keep archive replay byte-for-byte, including the recorded publisher's stats and echo solicitation. Exclude archive from the two import flags.
+  - Generate a derivative hang catalog when either flag is supplied - retain raw replay by default and define how generated reports coexist with recorded tracks and how a seek contributes to replay counters.
+
 ## Related
 
 - [Encrypted native CLI](/quest/m5/e2ee/cli.md) - refuses stats and feedback on an encrypted broadcast

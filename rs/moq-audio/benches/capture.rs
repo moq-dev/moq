@@ -36,11 +36,14 @@ fn capture(c: &mut Criterion) {
 				group.bench_function(BenchmarkId::new(format!("sources_{sources}"), readers), |b| {
 					b.iter(|| {
 						for (producer, readers) in producers.iter().zip(&mut consumers) {
-							producer.write(fanout::Buffer {
-								data: data.clone(),
-								captured,
-								gap: false,
-							});
+							producer.write(
+								fanout::Buffer {
+									data: data.clone(),
+									captured,
+									gap: false,
+								},
+								0,
+							);
 							for reader in readers.iter_mut().filter(|_| drain) {
 								assert!(matches!(
 									black_box(reader.poll_read(&waiter)),
