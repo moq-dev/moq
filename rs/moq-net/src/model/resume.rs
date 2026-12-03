@@ -9203,7 +9203,7 @@ mod test {
 		// The upstream subscription feeding the copy dropped it for itself alone: the copy's
 		// handler is asked for it again.
 		let _handler = a.requests();
-		a.drop_received(1..2);
+		a.drop_received(1..2, Vec::new());
 		assert_eq!(dropped(&mut sub), []);
 		a.drop_groups(2..4);
 		assert_eq!(dropped(&mut sub), [(2..4, StreamError::NotFound)]);
@@ -9413,7 +9413,7 @@ mod test {
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
 		a.drop_groups(1..2);
-		a.drop_received(2..3);
+		a.drop_received(2..3, Vec::new());
 		let settled: Vec<_> = (settled_drops(&sub, 1..3).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();
@@ -9477,7 +9477,7 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 5);
 		assert_eq!(drain(&mut sub, false), [5]);
-		b.drop_received(1..5);
+		b.drop_received(1..5, Vec::new());
 		let skipped: Vec<_> = (settled_drops(&sub, 0..5).into_iter())
 			.filter(|(_, hole)| matches!(hole, track::Hole::Skip))
 			.map(|(run, _)| run)
@@ -9501,8 +9501,8 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 10);
 		assert_eq!(drain(&mut sub, false), [10]);
-		b.drop_received(2..3);
-		b.drop_received(5..6);
+		b.drop_received(2..3, Vec::new());
+		b.drop_received(5..6, Vec::new());
 		let settled: Vec<_> = (settled_drops(&sub, 0..10).into_iter()).map(|(run, _)| run).collect();
 		assert_eq!(settled, [0..10]);
 	}
@@ -19346,10 +19346,14 @@ mod test {
 		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 0));
 		sub.hold(Some(0));
 		// The pool runs short, and drop polls settle the records under the debt.
+		// The groups the debt evicts unread are named dropped, never the held one.
 		pool.resize(1);
+		let mut groups = Vec::new();
 		for key in 1..4 {
-			let _group = source.create_group(Frame::new(ts(key), vec![0u8; 4096])).unwrap();
-			assert!(sub.poll_drop(&waiter).is_pending());
+			groups.push(source.create_group(Frame::new(ts(key), vec![0u8; 4096])).unwrap());
+			while let Poll::Ready((dropped, _)) = sub.poll_drop(&waiter) {
+				assert!(!dropped.contains(&0), "{key}: {dropped:?}");
+			}
 		}
 		assert!(
 			!sub.resumed().copy_folded(0),

@@ -12,6 +12,17 @@ async function settle(times = 5): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
 
+test("a closed effect never calls new subscribers", async () => {
+	const effect = new Effect();
+	const signal = new Signal(1);
+	let calls = 0;
+	effect.close();
+	effect.subscribe(signal, () => calls++);
+	signal.set(2);
+	await settle();
+	expect(calls).toBe(0);
+});
+
 describe("Signal", () => {
 	test("peek returns the current value synchronously after set", () => {
 		const count = new Signal(0);

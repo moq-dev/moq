@@ -37,6 +37,8 @@ const MIN_AUDIO_BPS = 6_000;
 
 /** How to reach OBS. */
 export interface ConnectProps {
+	/** Cancel the connection attempt, including its startup requests. Use AbortSignal.timeout for a deadline. */
+	signal?: AbortSignal;
 	/** The password set in OBS under Tools > WebSocket Server Settings. */
 	password?: string;
 	/** The obs-websocket port on this machine. Defaults to {@link PORT}. */
@@ -131,6 +133,8 @@ export interface Source {
 	url: string | URL;
 	/** The broadcast path to play. */
 	broadcast: string;
+	/** Optional bearer token for the relay, stored separately from the source URL. */
+	token?: string;
 	/** The source's name in OBS. Defaults to `MoQ <broadcast>`. */
 	name?: string;
 	/** The scene to add it to. Defaults to the scene on program. */
@@ -138,6 +142,7 @@ export interface Source {
 }
 
 const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
+const SourceDefaults = z.object({ defaultInputSettings: z.object({ bearer_token: z.optional(z.string()) }) });
 const InputKinds = z.object({ inputKinds: z.array(z.string()) });
 const Profiles = z.object({ currentProfileName: z.string(), profiles: z.array(z.string()) });
 const Parameter = z.object({ parameterValue: z.nullable(z.string()) });
@@ -183,8 +188,11 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 	const port = props.port ?? PORT;
 	if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`invalid port: ${port}`);
 
-	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password);
+	const session = await Session.connect(new URL(`ws://127.0.0.1:${port}`), props.password, props.signal);
+	const cancel = () => session.close();
+	props.signal?.addEventListener("abort", cancel, { once: true });
 	try {
+		props.signal?.throwIfAborted();
 		const version = VersionResponse.parse(await session.request("GetVersion"));
 		const kinds = InputKinds.parse(await session.request("GetInputKindList", { unversioned: true }));
 		const status = StreamStatus.parse(await session.request("GetStreamStatus"));
@@ -196,7 +204,10 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		);
 	} catch (error) {
 		session.close();
+		props.signal?.throwIfAborted();
 		throw error;
+	} finally {
+		props.signal?.removeEventListener("abort", cancel);
 	}
 }
 
@@ -425,6 +436,21 @@ export class Obs {
 	/** Adds a MoQ Source playing `source.broadcast` to a scene. */
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
+		if (source.token) {
+			const url = new URL(source.url);
+			if (["http:", "ws:", "tcp:"].includes(url.protocol))
+				throw new Error("Bearer token requires a secure relay URL");
+			const params =
+				url.protocol === "unix:"
+					? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
+					: url.searchParams;
+			if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
+			const defaults = SourceDefaults.parse(
+				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
+			);
+			if (defaults.defaultInputSettings.bearer_token === undefined)
+				throw new Error("Update the MoQ Source plugin to use a bearer token");
+		}
 		const scene =
 			source.scene ??
 			ProgramScene.parse(await this.#session.request("GetCurrentProgramScene")).currentProgramSceneName;
@@ -432,7 +458,7 @@ export class Obs {
 			sceneName: scene,
 			inputName: source.name ?? `MoQ ${source.broadcast}`,
 			inputKind: "moq_source",
-			inputSettings: { url: String(source.url), broadcast: source.broadcast },
+			inputSettings: { url: String(source.url), broadcast: source.broadcast, bearer_token: source.token },
 			sceneItemEnabled: true,
 		});
 	}

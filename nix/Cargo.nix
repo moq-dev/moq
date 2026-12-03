@@ -450,16 +450,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-vaapi" = rec {
-      packageId = "moq-vaapi";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-vaapi";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-video" = rec {
       packageId = "moq-video";
       build = internal.buildRustCrateWithFeatures {
@@ -16308,6 +16298,49 @@ rec {
         ];
 
       };
+      "kodecs-vaapi" = rec {
+        crateName = "kodecs-vaapi";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0m865hcfk6cwr83pqh8x7dbdrbfy42lrlsa47s5fhmb9dzy3q1yc";
+        libName = "kodecs_vaapi";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
+        ];
+
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -17069,6 +17102,7 @@ rec {
             usesDefaultFeatures = false;
             features = [
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }
@@ -19524,6 +19558,7 @@ rec {
             features = [
               "mediacodec"
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }
@@ -20359,6 +20394,11 @@ rec {
             packageId = "libc";
             target =
               { target, features }: (("linux" == target."os" or null) && ("gnu" == target."env" or null));
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
           }
           {
             name = "moq-mux";
@@ -22491,58 +22531,6 @@ rec {
         ];
 
       };
-      "moq-vaapi" = rec {
-        crateName = "moq-vaapi";
-        version = "0.2.1";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-vaapi;
-        };
-        libName = "moq_vaapi";
-        authors = [
-          "The ChromiumOS Authors"
-          "Discord"
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "kodecs-h264";
-            packageId = "kodecs-h264";
-          }
-          {
-            name = "kodecs-h265";
-            packageId = "kodecs-h265";
-          }
-          {
-            name = "libloading";
-            packageId = "libloading 0.9.1";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-video" = rec {
         crateName = "moq-video";
         version = "0.1.10";
@@ -22644,6 +22632,12 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "kodecs-vaapi";
+            packageId = "kodecs-vaapi";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22673,12 +22667,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-vaapi";
-            packageId = "moq-vaapi";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "ndk";
@@ -22930,7 +22918,7 @@ rec {
             "objc2-core-video/objc2-metal"
           ];
           "v4l2" = [ "dep:kodecs-v4l" ];
-          "vaapi" = [ "dep:moq-vaapi" ];
+          "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
         };
         resolvedDefaultFeatures = [
@@ -38171,9 +38159,9 @@ rec {
       };
       "pin-project-lite" = rec {
         crateName = "pin-project-lite";
-        version = "0.2.17";
+        version = "0.2.19";
         edition = "2018";
-        sha256 = "1kfmwvs271si96zay4mm8887v5khw0c27jc9srw1a75ykvgj54x8";
+        sha256 = "1zhg936sbx39c5mxhs1y9b2xdg3wd2bfxmzzyb9and0v0bawh87i";
         libName = "pin_project_lite";
 
       };

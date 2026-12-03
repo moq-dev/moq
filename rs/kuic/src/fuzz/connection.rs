@@ -286,7 +286,7 @@ impl Peer {
 			let Some(len) = packet.payload.len().checked_sub(TAG_LEN) else {
 				continue;
 			};
-			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len)) else {
+			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len), false) else {
 				continue;
 			};
 			for frame in frames {

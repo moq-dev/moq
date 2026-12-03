@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
 import { Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
@@ -42,21 +42,39 @@ function stubTransport(stats: { estimatedSendRate?: number }): void {
 	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 }
 
-test("a connection samples the send rate onto the allocator", async () => {
-	stubTransport({ estimatedSendRate: 2_000_000 });
+test("a live reservation follows the transport's send estimate after a null sample", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(Lite.ALPN_06, {
+		stats: { estimatedSendRate: null, smoothedRtt: 12 },
+	});
+	const stub = function StubWebTransport() {
+		void accept(pair.server, url);
+		return pair.client;
+	};
+	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 
 	const connection = new Connection({ url });
+	const track = new TrackProducer("video").accept({ priority: 60 });
+	const subscriber = track.subscribe();
 	try {
-		await waitUntil(() => connection.status.peek() === "connected");
+		await clock.advance(Duration.ZERO);
+		expect(connection.status.peek()).toBe("connected");
 		const allocator = connection.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
+		using reservation = allocator.reserve(track.demand(), 4_000_000);
+		await clock.advance(Duration.ZERO);
+		expect(reservation.rate.peek()).toBeUndefined();
 
-		const track = new TrackProducer("video").accept({ priority: 60 });
-		track.subscribe();
-		const reserved = allocator.reserve(track.demand(), 4_000_000);
+		pair.client.stats.estimatedSendRate = 2_000_000;
+		await clock.advance(Duration.millis(100));
+		expect(reservation.rate.peek()).toBe(2_000_000);
 
-		await waitUntil(() => reserved.peek() === 2_000_000);
+		pair.client.stats.estimatedSendRate = 650_000;
+		await clock.advance(Duration.millis(100));
+		expect(reservation.rate.peek()).toBe(650_000);
 	} finally {
+		subscriber.close();
+		track.close();
 		connection.close();
 	}
 });

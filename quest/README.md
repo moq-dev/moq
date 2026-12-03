@@ -60,7 +60,9 @@ needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
 blockers: the failures and flakes that turn moq's release checks red, and the
 cut's other m0 `Required` entries (the release checks themselves left m0 and
-the cut on 2026-12-03). m2 holds the breaking changes
+the cut on 2026-12-03, and [scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md)
+followed them to m3's ci epic the same day, its three unreproduced flakes
+staying open as issues). m2 holds the breaking changes
 and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a

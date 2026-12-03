@@ -412,7 +412,15 @@ class SmokeTest {
             group.finish()
             track.finish()
 
-            val groups = meta.groupsAsArrived().map { it.start() to it.headers().toList() }.toList()
+            val groups =
+                meta
+                    .groupsAsArrived()
+                    .map { read ->
+                        val headers = read.headers().toList()
+                        assertEquals(2uL, read.index())
+                        read.start() to headers
+                    }
+                    .toList()
             assertEquals(
                 listOf(
                     0uL to
@@ -1642,7 +1650,15 @@ class SmokeTest {
                     val rendition = catalog.video["camera"]!!
 
                     val decoder =
-                        VideoConsumer.subscribe(consumer, "camera", rendition, VideoDecoderOutput())
+                        VideoConsumer.subscribe(
+                            consumer,
+                            "camera",
+                            rendition,
+                            VideoDecoderOutput(
+                                delay = Delay(min = null, max = null),
+                                backend = dev.moq.video.softwareDecoder,
+                            ),
+                        )
 
                     // Keep the encoder fed so the decoder sees frames after it joined.
                     for (i in 10 until 40) {

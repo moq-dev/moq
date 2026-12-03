@@ -487,7 +487,11 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		t.Fatalf("catalog has no %q rendition: %v", track, catalog.Video)
 	}
 
-	decoder, err := moqvideo.Subscribe(ctx, bc, track, rendition, moqvideo.DecoderOutput{Surface: surface})
+	output := moqvideo.DecoderOutput{Surface: surface, Delay: moq.Delay{MaxUnlimited: true}}
+	if !surface {
+		output.Backend = moqvideo.SoftwareDecoder()
+	}
+	decoder, err := moqvideo.Subscribe(ctx, bc, track, rendition, output)
 	if surface && runtime.GOOS != "darwin" {
 		if !errors.Is(err, moq.ErrUnsupported) {
 			t.Fatalf("surface decode off macOS: err = %v, want ErrUnsupported", err)
@@ -1116,6 +1120,9 @@ func TestSubscribeMetaReadsHeaders(t *testing.T) {
 				t.Fatal(err)
 			}
 			headers = append(headers, *header)
+		}
+		if got := group.Index(); got != 2 {
+			t.Fatalf("group index = %d, want 2", got)
 		}
 	}
 	want := []moq.FrameHeader{{Size: 3, Timestamp: ts(0)}, {Size: 0, Timestamp: ts(1)}}

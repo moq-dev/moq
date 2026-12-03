@@ -42,6 +42,8 @@ pub use crate::connection::streams::{recv, send};
 pub mod stream;
 pub(crate) use stream::{Dir, Id as StreamId};
 
+mod path;
+
 mod config;
 mod limits;
 pub use config::{ConfigError, client, server, transport};

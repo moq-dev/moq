@@ -142,7 +142,7 @@ pub(super) struct Partial {
 	// A received DEFLATE slice's inflated size, on a compressed group.
 	inflated: Option<u64>,
 	// Plain bytes a local producer streams into a compressed group: compressed when the
-	// frame commits, so no reader sees them, and uncharged until then.
+	// frame commits, so no payload reader sees them, and uncharged until then.
 	scratch: bool,
 }
 
@@ -1473,8 +1473,9 @@ impl GroupState {
 	///
 	/// A compressed group hands a plain reader each frame whole once it completes, as the
 	/// slices to inflate, and a `raw` one the stored slice, streaming one still arriving.
+	/// A header reader can also take the declared header of a local scratch frame on open.
 	/// A frame handed out counts as taken, pacing the writer (see [`Pace`]).
-	fn poll_frame_source(&self, index: usize, raw: bool) -> Poll<Result<Option<Source>>> {
+	fn poll_frame_source(&self, index: usize, raw: bool, header_only: bool) -> Poll<Result<Option<Source>>> {
 		self.check_read(index, raw)?;
 		if index < self.held()
 			&& let Some(plain) = self.plain(raw)
@@ -1501,7 +1502,7 @@ impl GroupState {
 		}
 		if index == self.committed()
 			&& let Some(p) = &self.partial
-			&& !p.scratch
+			&& (header_only || !p.scratch)
 			&& (raw || self.flate.is_none())
 		{
 			self.charge.refresh();
@@ -2817,13 +2818,16 @@ impl Producer {
 		})
 	}
 
-	/// Give up this copy of the group for now, as dropping the writer does: its readers end
-	/// with [`StreamError::Cancel`], and the track stops caching it as if it were evicted,
-	/// recording nothing of the group. A reader still owed it asks the track's [`track::Requests`]
+	/// Give up this copy of the group for now: its readers end with [`StreamError::Cancel`],
+	/// and the track stops caching it at once as if it were evicted, recording nothing of the
+	/// group. Dropping the writer ends readers the same way but leaves the slot for a later
+	/// scan, so prefer this. A reader still owed it asks the track's [`track::Requests`]
 	/// for it again, or reads it as not found once no handler is left to serve it. Use
 	/// [`Self::skip`] for a group that will never exist.
 	pub fn abort(self) {
-		self.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		if self.handle.abort_unfinished(Error::Stream(StreamError::Cancel)) {
+			self.handle.abandoned();
+		}
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with
@@ -3106,7 +3110,9 @@ impl Handle {
 	/// Abort the group without taking ownership of its writer.
 	// Sessions cancel a group while its writer is in a frame.
 	pub(crate) fn abort(&self, err: Error) -> Result<()> {
-		self.close_aborted(err)
+		self.close_aborted(err)?;
+		self.abandoned();
+		Ok(())
 	}
 
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
@@ -3116,10 +3122,24 @@ impl Handle {
 	pub(crate) fn abort_received(&self, err: Error) -> Result<()> {
 		let skipped = matches!(err, Error::Stream(StreamError::Skip));
 		self.close_aborted(Abort::Received(err))?;
-		if skipped && let Some(track) = self.cache.track() {
-			track::TrackState::skip_group(&track, self.start);
+		match skipped {
+			true => {
+				if let Some(track) = self.cache.track() {
+					track::TrackState::skip_group(&track, self.start);
+				}
+			}
+			false => self.abandoned(),
 		}
 		Ok(())
+	}
+
+	/// Tell the track this copy was given up for now, so it reclaims the slot at once: a
+	/// reader owed it misses it now rather than once a scan reclaims it. Takes the track lock,
+	/// so never from a path that may already hold it, as `Drop for Producer` may.
+	fn abandoned(&self) {
+		if let Some(track) = self.cache.track() {
+			track::TrackState::abandon_group(&track, self.start);
+		}
 	}
 
 	/// Abort the group with `err` unless it already holds every frame: the publisher gave
@@ -5254,8 +5274,21 @@ impl Consumer {
 	/// passed the [`Self::with_range`] cap.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
+		self.poll_next_frame_as::<false>(waiter)
+	}
+
+	/// Read the next frame's header without waiting for a locally compressed slice to commit.
+	pub(crate) fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Header>>> {
+		self.poll_next_frame_as::<true>(waiter)
+			.map_ok(|frame| frame.map(|frame| frame.header()))
+	}
+
+	fn poll_next_frame_as<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
 		let res = match !self.resumes() {
-			true => match self.poll_next_frame_once(waiter) {
+			true => match self.poll_next_frame_once::<HEADER>(waiter) {
 				// A frame still arriving loses its rest if the pool evicts the copy, which a
 				// flight of the group from that frame brings instead.
 				Poll::Ready(Ok(Some(frame))) if self.cursor.partial => {
@@ -5264,9 +5297,12 @@ impl Consumer {
 				}
 				res => self.ended_on(res),
 			},
-			false => match (self.poll_resumed(waiter, Self::poll_next_frame_once), self.recover()) {
+			false => match (
+				self.poll_resumed(waiter, Self::poll_next_frame_once::<HEADER>),
+				self.recover(),
+			) {
 				// A frame read from a copy that may fail too carries on the same way.
-				(Poll::Ready(Ok(Some(frame))), Some(recover)) => Poll::Ready(Ok(Some(
+				(Poll::Ready(Ok(Some(frame))), Some(recover)) if !HEADER => Poll::Ready(Ok(Some(
 					frame.with_recover(recover.clone(), self.cursor.index as u64 - 1),
 				))),
 				(res, _) => self.ended_on(res),
@@ -5278,12 +5314,6 @@ impl Consumer {
 			Idle::disarm(&mut self.idle);
 		}
 		res
-	}
-
-	/// Give up the payload of the frame last handed out, as a header-only read does, so a copy
-	/// failing partway through that frame tears nothing and the read goes on from another route.
-	pub(crate) fn forget_payload(&mut self) {
-		self.cursor.partial = false;
 	}
 
 	/// Pass a read through, releasing the track demand once it reached the group's end,
@@ -5311,11 +5341,17 @@ impl Consumer {
 		}
 	}
 
-	fn poll_next_frame_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
-		self.poll_flown(waiter, Self::poll_next_frame_copy)
+	fn poll_next_frame_once<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
+		self.poll_flown(waiter, Self::poll_next_frame_copy::<HEADER>)
 	}
 
-	fn poll_next_frame_copy(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
+	fn poll_next_frame_copy<const HEADER: bool>(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<frame::Consumer>>> {
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 		}
@@ -5323,7 +5359,7 @@ impl Consumer {
 			.expiry
 			.as_ref()
 			.map(|policy| frame::Expiry::new(policy.clone(), self.stats.clone(), self.delivery.clone()));
-		let res = self.cursor.poll_next_frame(waiter, &mut self.stats, expiry);
+		let res = self.cursor.poll_next_frame::<HEADER>(waiter, &mut self.stats, expiry);
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
@@ -6025,7 +6061,7 @@ impl Cursor {
 		self.partial = false;
 	}
 
-	fn poll_next_frame(
+	fn poll_next_frame<const HEADER: bool>(
 		&mut self,
 		waiter: &kio::Waiter,
 		stats: &mut stats::Meter,
@@ -6061,7 +6097,7 @@ impl Cursor {
 			})));
 		}
 
-		let (index, raw) = (self.index, self.raw);
+		let (index, raw) = (self.index, self.raw || HEADER);
 		// A committed frame comes from the log without the lock, unless a plain read of a
 		// compressed group has to inflate it under the lock.
 		let committed = match !self.compressed || raw {
@@ -6076,7 +6112,7 @@ impl Cursor {
 				self.refresh_if_stale();
 				read
 			}
-			None => match ready!(self.poll(waiter, |state| state.poll_frame_source(index, raw))?) {
+			None => match ready!(self.poll(waiter, |state| state.poll_frame_source(index, raw, HEADER))?) {
 				None => return Poll::Ready(Ok(None)),
 				Some(Source::Ready(info, source)) => (info, source),
 				// Inflated with the group's guard released.
@@ -6105,7 +6141,8 @@ impl Cursor {
 		};
 
 		self.index += 1;
-		self.partial = matches!(source, frame::Source::Partial(_));
+		// A header reader has no in-flight payload to lose if this copy fails.
+		self.partial = !HEADER && matches!(source, frame::Source::Partial(_));
 		// A direct read (not prefetched): count the frame here; the frame::Consumer
 		// counts its bytes per chunk as they're read out.
 		stats.frames(1);
@@ -8561,6 +8598,25 @@ mod test {
 		}
 	}
 
+	#[test]
+	fn a_deflate_header_opens_before_its_payload_slice() {
+		let group = compressed_group(&cache::Pool::unbounded());
+		let mut headers = group.consume();
+		let mut raw = group.consume().compressed();
+		let mut plain = group.consume();
+		let mut open = group.create_frame(untimed(3)).unwrap();
+		let waiter = kio::Waiter::noop();
+
+		assert!(matches!(headers.poll_next_header(&waiter), Poll::Ready(Ok(Some(header))) if header.info.size == 3));
+		assert!(raw.poll_next_frame(&waiter).is_pending());
+		assert!(plain.poll_next_frame(&waiter).is_pending());
+		open.write(Bytes::from_static(b"abc")).unwrap();
+		open.finish().unwrap().finish().unwrap();
+		assert!(matches!(raw.poll_next_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+		assert_eq!(read_plain(&mut plain).unwrap(), Some(Bytes::from_static(b"abc")));
+		assert!(matches!(headers.poll_next_header(&waiter), Poll::Ready(Ok(None))));
+	}
+
 	/// A compressed group sheds its stored slices like a plain one. Its plain copy inflates
 	/// them first once a plain reader started, so that reader carries on past the shed
 	/// front, and sheds its own front past the tail; a plain or raw reader that starts after
@@ -8861,7 +8917,7 @@ mod test {
 		group
 			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
-		// A chunked frame is invisible until its last chunk, then compressed whole.
+		// A chunked frame's payload is compressed whole after its last chunk.
 		let mut frame = group.create_frame(untimed(verbose(1).len())).unwrap();
 		for chunk in verbose(1).chunks(100) {
 			frame.write(Bytes::copy_from_slice(chunk)).unwrap();

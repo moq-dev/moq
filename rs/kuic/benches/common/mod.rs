@@ -2,10 +2,10 @@
 //! compiles on both sides of a rewrite.
 //!
 //! Both sides run the `fuzz` module's plaintext crypto, which skips TLS and leaves packets
-//! unprotected, and the congestion window is unlimited, so a benchmark measures protocol CPU
-//! rather than AES or a controller's model. Time is virtual: it only advances to
-//! the next timer once no datagram is in flight. Cases are timed in thread CPU time, so a busy
-//! host descheduling the benchmark does not inflate them.
+//! unprotected, unless a benchmark asks for TLS ([`Setup::tls`]), and the congestion window is
+//! unlimited, so a benchmark measures protocol CPU rather than AES or a controller's model. Time
+//! is virtual: it only advances to the next timer once no datagram is in flight. Cases are timed
+//! in thread CPU time, so a busy host descheduling the benchmark does not inflate them.
 
 use std::{
 	collections::{HashMap, VecDeque},
@@ -89,6 +89,9 @@ pub(crate) struct Setup {
 	/// The rate the client probes up to, in bytes per second, under a controller that always
 	/// lets it; zero never probes.
 	pub(crate) client_probe_target: u64,
+	/// Run TLS 1.3 on the process's rustls provider rather than plaintext crypto, to count the
+	/// handshake's and the packet protection's real cost.
+	pub(crate) tls: bool,
 }
 
 impl Default for Setup {
@@ -99,6 +102,7 @@ impl Default for Setup {
 			server_receive_window: VarInt::MAX,
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
+			tls: false,
 		}
 	}
 }
@@ -467,7 +471,7 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		server_endpoint.server = Some(server_config(setup.server_receive_window));
+		server_endpoint.server = Some(server_config(setup.server_receive_window, setup.tls));
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -481,7 +485,7 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -782,16 +786,46 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport
 }
 
-fn server_config(receive_window: VarInt) -> server::Config {
-	let mut config = Plaintext::server();
+fn server_config(receive_window: VarInt, tls: bool) -> server::Config {
+	let mut config = if tls { tls::server() } else { Plaintext::server() };
 	config.transport = transport(receive_window, SEND_WINDOW, false);
 	config
 }
 
-fn client_config(send_window: u64, probe: bool) -> client::Config {
-	let mut config = Plaintext::client();
+fn client_config(send_window: u64, probe: bool, tls: bool) -> client::Config {
+	let mut config = if tls { tls::client() } else { Plaintext::client() };
 	config.transport = transport(VarInt::MAX, send_window, probe);
 	config
+}
+
+/// TLS 1.3 on the process's rustls provider, `moq_crypto::provider::provider()`, which kuic's
+/// config builders read, with a certificate made once for the benches.
+mod tls {
+	use std::sync::{Arc, LazyLock};
+
+	use kuic::{client, server};
+	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A self-signed certificate for `localhost`, the server name every client dials, and its key.
+	static IDENTITY: LazyLock<(CertificateDer<'static>, Vec<u8>)> = LazyLock::new(|| {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).expect("certificate");
+		(cert.der().clone(), key.serialize_der())
+	});
+
+	pub(super) fn server() -> server::Config {
+		let (cert, key) = &*IDENTITY;
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+		server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS")
+	}
+
+	pub(super) fn client() -> client::Config {
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(IDENTITY.0.clone()).expect("root");
+		client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS")
+	}
 }
 
 /// A server connection ID generator that records every ID, so benchmarks can address them.

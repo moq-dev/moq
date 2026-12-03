@@ -2745,7 +2745,8 @@ impl TrackState {
 	}
 
 	/// Remove an aborted slot: like an evicted group, it leaves nothing behind, and one given
-	/// up for now is lost to the cache as an evicted one is.
+	/// up for now is lost to the cache as an evicted one is, so the readers that judged it
+	/// cached judge it again.
 	fn reclaim_aborted(&mut self, key: u64) {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
@@ -2755,6 +2756,10 @@ impl TrackState {
 			// Its frames are gone, so it holds nothing a fill could not hold again.
 			self.lost.evicted(key, now, 0);
 			self.bill_lost();
+			let landed = (self.inboxes.get_mut().unwrap_or_else(PoisonError::into_inner)).evicted(key, slot.cached);
+			if landed {
+				self.evictions += 1;
+			}
 		}
 	}
 
@@ -3020,13 +3025,14 @@ impl TrackState {
 	/// since upstream may still hold the group. A verdict the publisher's own max age decided
 	/// names `budget`, so a reader wider than that max age settles on it rather than ask again.
 	fn stale_name(&self, budget: Duration) -> Duration {
-		let Some(info) = self.info.as_ref() else {
-			return budget;
-		};
-		match self.broadcast.cache_duration {
-			Some(ceiling) if ceiling < budget && info.max_age.is_none_or(|age| ceiling < age) => ceiling,
-			_ => budget,
-		}
+		clamp_max_delay(budget, self.stale_naming_bound())
+	}
+
+	fn stale_naming_bound(&self) -> Option<Duration> {
+		let published = self.info.as_ref()?.max_age;
+		self.broadcast
+			.cache_duration
+			.filter(|&ceiling| published.is_none_or(|age| ceiling < age))
 	}
 
 	/// The bound on the aggregate subscription: the local cache ceiling alone, or `None`
@@ -5434,6 +5440,28 @@ impl TrackState {
 		})
 	}
 
+	/// Reclaim group `key` at once, which its producer gave up for now: a reader owed it
+	/// misses it now rather than once a scan reclaims it, and a reader that judged it
+	/// cached would otherwise pass over it unread. A copy held on it may still take the
+	/// group, so it stays until the last [`Hold`] goes.
+	pub(super) fn abandon_group(producer: &kio::Producer<Self>, key: u64) {
+		if let Ok(mut state) = Self::modify(producer) {
+			state.reclaim_abandoned(key);
+		}
+	}
+
+	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now, no copy held
+	/// on it may still take the group, and no unsettled end waits on it: there the slot keeps
+	/// the end from settling clean, leaving the outcome to the track's own abort or drop (see
+	/// [`Self::poll_outcome`]).
+	fn reclaim_abandoned(&mut self, key: u64) {
+		let holds_end =
+			self.outcome.end().is_some_and(|end| !end.settled()) && self.final_key().is_some_and(|fin| key < fin);
+		if !holds_end && !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
+			self.reclaim_aborted(key);
+		}
+	}
+
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not
 	/// finish whole; see [`group::Producer::skip`].
 	pub(super) fn skip_group(producer: &kio::Producer<Self>, key: u64) {
@@ -6091,6 +6119,8 @@ impl Drop for Hold {
 			}
 			if holds.get().is_empty() {
 				holds.remove();
+				// No copy took the group, so one given up for now is lost now.
+				state.reclaim_abandoned(self.key);
 			}
 		}
 	}
@@ -6292,34 +6322,24 @@ impl Writer<'_> {
 		cached
 	}
 
-	/// Account for `groups`, which the upstream subscription feeding this copy dropped for itself
-	/// alone: the live copy it was delivering of each is given up for now, as
-	/// [`group::Producer::abort`] gives it up, unless another copy serves the group whole, and
-	/// each key counts as an evicted group does (see [`TrackState::account_dropped`]). Records
-	/// no drop: one subscription's drop says nothing of what a fill or another route may still
-	/// deliver.
+	/// Account for this subscription's drop so readers still owed the groups can ask for them.
+	/// Give up its own writers unless a copy already finished the group whole.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn drop_received(&self, groups: ops::Range<u64>) {
+	fn drop_received(&self, groups: ops::Range<u64>, mut writers: Vec<group::Handle>) {
 		if groups.is_empty() {
 			return;
 		}
 		let Ok(mut state) = TrackState::modify(self.0) else {
 			return;
 		};
-		let open: Vec<group::Handle> = state
-			.lookup
-			.range(groups.clone())
-			.filter(|(_, slot)| slot.visible && std::ptr::eq(slot.serving(), &slot.group))
-			.filter(|(_, slot)| !slot.group.is_aborted() && !slot.group.is_settled())
-			.map(|(_, slot)| slot.group.clone())
-			.collect();
+		writers.retain(|group| !state.lookup.get(&group.start).is_some_and(Slot::finished_whole));
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
 		deferred.wake();
 		// Ended with the track guard released.
-		for group in open {
+		for group in writers {
 			group.abort_dropped(Error::Stream(StreamError::Cancel));
 		}
 	}
@@ -6987,8 +7007,8 @@ impl Producer {
 	/// Account for `groups`, which the upstream subscription feeding this copy dropped for
 	/// itself alone; see [`Writer::drop_received`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn drop_received(&self, groups: ops::Range<u64>) {
-		self.writer().drop_received(groups);
+	pub(crate) fn drop_received(&self, groups: ops::Range<u64>, writers: Vec<group::Handle>) {
+		self.writer().drop_received(groups, writers);
 	}
 
 	/// The parts of `groups` recorded skipped, never to be produced: a cost in the skipped
@@ -10433,6 +10453,8 @@ impl Taking<'_> {
 #[derive(Clone)]
 struct Drift {
 	budget: Budget,
+	/// The budget to name when a publisher limit clamps what the reader can deliver.
+	naming: Option<Budget>,
 	/// The track's max age bound, which no widening passes: a verdict at it is final.
 	bound: Option<Duration>,
 	edge: Edge,
@@ -10525,6 +10547,10 @@ fn settling(old: &Coverage, new: &Coverage) -> Option<Option<ops::Range<u64>>> {
 }
 
 impl Drift {
+	fn named(&self, key: u64) -> Duration {
+		self.naming.as_ref().unwrap_or(&self.budget).at(key)
+	}
+
 	/// Whether `hole`, over a run from `start`, settles this reader; see [`settles`].
 	fn settles(&self, start: u64, hole: &Hole) -> bool {
 		settles(&self.budget, &self.coverage, start, hole)
@@ -12731,8 +12757,18 @@ impl Cursor {
 				false => slots.rev().find(|slot| slot.is_walked()),
 			}
 			.map(Slot::serving);
+			// What it passes over abandoned before it went out is lost to the cache, so a miss
+			// to judge again.
+			let mut pass = |span: ops::RangeInclusive<u64>| {
+				if let Some(misses) = &mut self.misses {
+					for (&key, _) in state.lookup.range(span.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+						misses.reopen(key..key.saturating_add(1));
+					}
+				}
+				self.filter.owed.remove(span);
+			};
 			let Some(group) = found else {
-				self.filter.owed.remove(run);
+				pass(run);
 				continue;
 			};
 			let scanned = match ascending {
@@ -12740,7 +12776,7 @@ impl Cursor {
 				false => group.start.checked_add(1).map(|above| above..=*run.end()),
 			};
 			if let Some(scanned) = scanned.filter(|scanned| !scanned.is_empty()) {
-				self.filter.owed.remove(scanned);
+				pass(scanned);
 			}
 			return Some(group.clone());
 		}
@@ -13057,8 +13093,10 @@ impl Cursor {
 		let coverage = self.coverage();
 		self.poll(waiter, |state| {
 			let bound = state.max_age_bound();
+			let naming_bound = state.stale_naming_bound();
 			Poll::Ready(Ok(Drift {
 				budget: budget.clone().clamped(bound),
+				naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
 				bound,
 				edge: state.drift_edge(servable),
 				coverage: coverage.clone(),
@@ -13237,7 +13275,11 @@ impl Cursor {
 		let arrived = (self.state.read().lookup.get(&key)).is_none_or(Slot::is_walked);
 		match &mut self.misses {
 			Some(misses) if !arrived => misses.refill(key),
-			_ => {
+			misses => {
+				// Owed again, so judged again: lost before it goes out again, it is a miss.
+				if let Some(misses) = misses {
+					misses.reopen(key..key.saturating_add(1));
+				}
 				self.filter.owed.insert(key..=key);
 			}
 		}
@@ -13953,7 +13995,7 @@ impl Cursor {
 		{
 			self.record
 				.pending
-				.insert(key..end, Pending::own(Hole::stale(drift.budget.at(key))));
+				.insert(key..end, Pending::own(Hole::stale(drift.named(key))));
 		}
 		match drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
 			// A re-offered group stale at the bound is final.
@@ -14266,7 +14308,7 @@ impl Cursor {
 				// Re-snapshot on every re-examination so the eventual count reflects the
 				// group's latest observed content.
 				self.seek_pending
-					.insert(group.start, (group.content(), drift.budget.at(group.start)));
+					.insert(group.start, (group.content(), drift.named(group.start)));
 				floor = group.start.saturating_add(1);
 				continue;
 			}
@@ -14311,7 +14353,7 @@ impl Cursor {
 						}
 						// The budget gives it up while the fill is out, as [`Self::poll_stale`] would.
 						None if self.poll_head_stale(key, &drift, waiter) => {
-							self.seek_pending.insert(key, (group.content(), drift.budget.at(key)));
+							self.seek_pending.insert(key, (group.content(), drift.named(key)));
 							floor = key.saturating_add(1);
 							continue;
 						}
@@ -17848,7 +17890,7 @@ mod test {
 					None
 				}
 				_ => {
-					producer.drop_received(0..1);
+					producer.drop_received(0..1, vec![live.handle()]);
 					Some(live)
 				}
 			};
@@ -22888,7 +22930,7 @@ mod test {
 	fn a_drop_does_not_lower_an_unknown_feed_floor() {
 		let producer = received_producer(Info::timed());
 		write_group(&producer, 4000);
-		producer.drop_received(0..3000);
+		producer.drop_received(0..3000, Vec::new());
 		assert_eq!(producer.state.read().tail_floor(), 4000);
 	}
 
@@ -22899,7 +22941,7 @@ mod test {
 	fn a_new_subscription_forgets_its_predecessors_drops() {
 		let producer = received_producer(Info::timed());
 		write_group(&producer, 0);
-		producer.drop_received(1..3);
+		producer.drop_received(1..3, Vec::new());
 		assert!(producer.state.read().lost.holds(1..=2));
 		producer.supersede_stale();
 		assert!(!producer.state.read().lost.holds(1..=2));
@@ -22919,7 +22961,7 @@ mod test {
 		// The publisher can give up keys before the pending time range's START
 		// reaches the relay and lowers the feed's requested floor.
 		producer.request_start(Some(2500)).unwrap();
-		producer.drop_received(0..3000);
+		producer.drop_received(0..3000, Vec::new());
 		producer.start_resolved(0).unwrap();
 		producer.time_starts([(2500, Some(0))]);
 		producer.skip_received(3000..4000);
@@ -25714,6 +25756,7 @@ mod test {
 		let state = producer.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(Duration::ZERO),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -28210,9 +28253,24 @@ mod test {
 			})
 			.unwrap();
 		open.write(&b"ab"[..]).unwrap();
-		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 1);
-		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 4);
-		reader.forget_payload();
+		assert_eq!(
+			kio::wait(|waiter| reader.poll_next_header(waiter))
+				.await
+				.unwrap()
+				.unwrap()
+				.info
+				.size,
+			1
+		);
+		assert_eq!(
+			kio::wait(|waiter| reader.poll_next_header(waiter))
+				.await
+				.unwrap()
+				.unwrap()
+				.info
+				.size,
+			4
+		);
 
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
@@ -33496,7 +33554,7 @@ mod test {
 
 			let victim = Producer::new(broadcast, "victim", Info::timed());
 			for key in 0..20_000u64 {
-				victim.drop_received(2 * key..2 * key + 1);
+				victim.drop_received(2 * key..2 * key + 1, Vec::new());
 				assert!(
 					pool.used() <= capacity,
 					"{expiry:?}: drop {key} left the pool at {} of {capacity}",
@@ -35218,6 +35276,42 @@ mod test {
 		assert_eq!(next(&mut subscriber), Some(3));
 		assert_eq!(drained_drops(&mut subscriber), [(0, 2)]);
 		assert_eq!(fill.wanted(), None, "nobody waits on the stale fill");
+	}
+
+	#[test]
+	#[cfg(feature = "async")]
+	fn lite07_publisher_max_age_drops_unfilled_history() {
+		use crate::lite::{SubscribeResponse, Version};
+
+		let max_age = Duration::from_secs(1);
+		for in_flight in [false, true] {
+			let mut producer = track_producer("test", Info::timed().with_max_age(max_age));
+			let requests = producer.requests();
+			let mut reader = producer.subscribe(Subscription::default().with_range(0..));
+			producer.start_at(2).unwrap();
+			write_group(&producer, 2);
+			let waiter = kio::Waiter::noop();
+			let fill = in_flight.then(|| {
+				assert!(reader.poll_drop(&waiter).is_pending());
+				let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+					panic!("the missing history was never requested");
+				};
+				fill
+			});
+			elapse(&producer, max_age + Duration::from_millis(1));
+			let Poll::Ready((groups, hole)) = reader.poll_drop(&waiter) else {
+				panic!("the publisher's Max Age expired the missing history");
+			};
+			assert_eq!(groups, 0..2);
+			let verdict = SubscribeResponse::given_up(groups, &hole, None, Version::Lite07);
+			assert!(
+				matches!(verdict, SubscribeResponse::Drop(_)),
+				"{in_flight}: {verdict:?}"
+			);
+			if let Some(fill) = fill {
+				assert_eq!(fill.wanted(), None);
+			}
+		}
 	}
 
 	/// Groups arriving out of order inside a stalled fill judge each stretch between them by
@@ -40161,8 +40255,8 @@ mod test {
 		append_at(&mut producer, 1000);
 		let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
 		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
-		let state = producer.state.read();
-		assert!(state.lookup.get(&500).unwrap().group.is_aborted());
+		// Aborted, so the track reclaims it at once.
+		assert!(!producer.state.read().lookup.contains_key(&500));
 	}
 
 	/// Groups land out of key order, so a start is bounded from above as well as below.
@@ -44706,7 +44800,7 @@ mod test {
 			assert_eq!(read_now(&mut fetch, false), None, "the feed still brings it");
 			assert!(dynamic.requested_fill().now_or_never().is_none());
 			if scoped {
-				producer.drop_received(1..2);
+				producer.drop_received(1..2, Vec::new());
 			} else {
 				producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
 			}
