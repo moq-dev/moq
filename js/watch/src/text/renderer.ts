@@ -308,7 +308,7 @@ export class Renderer {
 			if (config.format === "transcript") {
 				overlay.style.cssText +=
 					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
-				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
+				transcript = new TranscriptOverlay(overlay, MAX_RETAINED, config.delay);
 			} else {
 				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
 				if (abort.aborted) return;
@@ -347,7 +347,6 @@ export class Renderer {
 			// Accept groups and read each in its own task, like `Container.Consumer` does for media. A
 			// group whose stream stalls then delays only its own cue instead of every later one.
 			effect.spawn(async () => {
-				let first = true;
 				for (;;) {
 					const group = await sub.recvGroup().catch((err) => {
 						if (!(err instanceof NetError.Stream)) throw err;
@@ -355,8 +354,6 @@ export class Renderer {
 						return undefined;
 					});
 					if (!group) break;
-					const history = first && group.end !== undefined;
-					first = false;
 
 					effect.spawn(async () => {
 						try {
@@ -377,7 +374,7 @@ export class Renderer {
 												group.start,
 												sample.payload,
 												sample.timestamp.asSecs(),
-												history ? undefined : this.sync.now()?.asSecs(),
+												this.sync.now()?.asSecs(),
 											);
 										} else {
 											await this.#ingest(config.format, sample, store);

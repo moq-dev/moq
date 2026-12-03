@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Transcript } from "@moq/hang/catalog";
+import { createServer } from "vite";
 import { launch } from "./harness";
 
 test("watch revises a transcript caption and highlights its words on the shifted playback clock", async () => {
@@ -41,12 +42,34 @@ test("watch revises a transcript caption and highlights its words on the shifted
 				root.querySelector("span")?.style.color,
 			];
 			overlay.render(15);
+			const expired = root.textContent;
 			put(segment);
+			overlay.render(14);
+			const firstPlayhead = root.textContent;
 			overlay.render(15);
-			return [interim, ...final, root.textContent];
+			return [interim, ...final, expired, firstPlayhead, root.textContent];
 		}, source);
-		expect(seen).toEqual(["old", "Speaker 1: <tag> hello!", true, "yellow", ""]);
+		expect(seen).toEqual(["old", "Speaker 1: <tag> hello!", true, "yellow", "", "old", ""]);
 	} finally {
 		await browser.close();
 	}
 });
+
+test("watch suppresses history and displays a late revision before the relay forwards the group end", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/transcript-relay`,
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.locator("body[data-visible]").waitFor({ state: "attached" });
+		expect(await page.locator("body").getAttribute("data-visible")).toBe("late");
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30000);

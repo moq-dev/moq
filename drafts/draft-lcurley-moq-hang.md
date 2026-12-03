@@ -362,6 +362,8 @@ Each frame replaces the preceding revision of the same segment in that group. A 
 ~~~
 
 The required members are a nonnegative integer segment `id`, boolean `final`, string `text`, and `start` and `end` in nonnegative seconds on the source broadcast clock. No word or segment ends before its start. The frame timestamp carries `start`.
+A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds.
+
 Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
 Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
 Each entity has string `label` and `value`, integer word indices, and optional `confidence` in the same range.

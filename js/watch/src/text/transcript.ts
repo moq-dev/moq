@@ -1,13 +1,15 @@
 import { type Transcript, TranscriptSchema } from "@moq/hang/catalog";
 import { Stream } from "@moq/json";
 
+// Allow late recognition results before the publisher has advertised its rendition delay.
+const DEFAULT_DELAY_MS = 3000;
+
 const decoder = new Stream.Decoder<Transcript>({ schema: TranscriptSchema });
 
 type Segment = {
 	revision: Transcript;
 	start: number;
-	end: number;
-	offset: number;
+	arrival?: number;
 	node?: HTMLElement;
 	words: { node: HTMLElement; start: number; end: number }[];
 };
@@ -18,24 +20,24 @@ export class TranscriptOverlay {
 
 	readonly #overlay: HTMLElement;
 	readonly #limit: number;
+	readonly #lagSeconds: number;
 
-	constructor(overlay: HTMLElement, limit: number) {
+	constructor(overlay: HTMLElement, limit: number, delayMs = DEFAULT_DELAY_MS) {
 		this.#overlay = overlay;
 		this.#limit = limit;
+		this.#lagSeconds = delayMs / 1000;
 	}
 
 	ingest(group: bigint, payload: Uint8Array, start: number, arrival?: number): void {
 		const revision = decoder.decode(payload);
 		const key = `${group}/${revision.id}`;
-		this.#segments.get(key)?.node?.remove();
-		this.#segments.delete(key);
-		const duration = revision.end - revision.start;
-		const show = arrival !== undefined && arrival >= start + duration ? arrival : start;
+		this.#remove(key);
+		if (arrival !== undefined && arrival - revision.end > this.#lagSeconds) return;
+
 		this.#segments.set(key, {
 			revision,
-			start: show,
-			end: show + duration,
-			offset: show - revision.start,
+			start,
+			arrival,
 			words: [],
 		});
 		if (this.#segments.size > this.#limit) {
@@ -51,18 +53,23 @@ export class TranscriptOverlay {
 
 	render(now: number): void {
 		for (const [key, segment] of this.#segments) {
-			if (now >= segment.end) {
+			// A revision received before audio/video anchors the clock uses its first playhead.
+			segment.arrival ??= now;
+			const { revision, arrival } = segment;
+			const start = arrival >= revision.end ? arrival : segment.start;
+			const offset = start - revision.start;
+			if (arrival - revision.end > this.#lagSeconds || now >= revision.end + offset) {
 				this.#remove(key);
 				continue;
 			}
-			if (now < segment.start) {
+			if (now < start) {
 				segment.node?.remove();
 				continue;
 			}
 			segment.node ??= this.#caption(segment);
 			if (!segment.node.parentNode) this.#overlay.append(segment.node);
 			for (const word of segment.words) {
-				const active = now >= word.start + segment.offset && now < word.end + segment.offset;
+				const active = now >= word.start + offset && now < word.end + offset;
 				word.node.style.color = active ? "yellow" : "";
 			}
 		}

@@ -68,23 +68,17 @@ Recommended frame shape, settled in review:
   segment, and an uncapped utterance's group grows with its text, never with
   the square of it as resending the whole utterance per revision would.
 
-A late joiner gets the current utterance whole: a live join at zero lag
-starts at the latest group, which arrives from its first frame, so the reader
-replays every segment's revisions and shows the newest at once. A join during
-silence starts at the last finished utterance, whose `end` has passed, so
-watch shows nothing until the next one opens. An open group is the newest,
-which max delay never skips and max age never ages until it finishes, so a
-long utterance stays deliverable however long it runs. The track declares the
-media max age (30 s), so a segmented exporter still finds the groups behind
-the live edge.
+A live join at zero lag starts at the latest group and receives its frames
+from the beginning. An open group is the newest, which max delay never skips
+and max age never ages until it finishes. The track declares the media max
+age (30 s), so a segmented exporter still finds groups behind the live edge.
 
-Text reaches a player after the speech it transcribes, by the backend's lag
-(a translation's more). Watch shows a segment's newest revision as soon as
-it arrives, even after its `start`, and keeps one that arrives after its
-`end` up for its own duration from arrival, so a player at the live edge
-misses no text; a player whose latency target exceeds the lag shows it
-aligned with the audio. A group that had already finished when the reader
-joined is history rather than late text, so it shows nothing, as above.
+Watch compares each revision's end with the shared playback clock. A revision
+that ends at or before the playhead, within the rendition's advertised
+`delay`, shows for its own duration from arrival. When the rendition omits
+`delay`, watch allows three seconds. Older revisions are history and stay
+hidden, including when a relay replays the last utterance during silence.
+Revisions whose end is ahead of the playhead keep their original timing.
 
 Watch highlights words when `words` is present, prefixes a segment's caption
 with `Speaker {speaker + 1}:` (a session-local label, not a persistent
@@ -99,9 +93,3 @@ Public API: an additive `TextFormat` value (`#[non_exhaustive]` in Rust,
 which keeps an unknown string verbatim) and its schema in `@moq/hang`. Wire:
 a new catalog `format` string, documented beside `vtt`, `ttml`, and `utf8` in
 `drafts/draft-lcurley-moq-hang.md`.
-
-## Waiting
-
-- Maintainer: A remote group opens with the same header whether the publisher is still writing or already finished. Watch can replay late captions immediately or always suppress expired history on joining during silence, but cannot guarantee both from that header. How should the first group behave?
-  - Signal the group's state at the live join (Recommended) - preserves both playback guarantees across relay and network delays. Settle the transport change before marking the format ready.
-  - Display late revisions unless the first group's end is already known - requires no transport change but can briefly replay finished speech during silence.
