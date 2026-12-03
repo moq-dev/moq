@@ -159,6 +159,7 @@ async fn driver_panic_fails_connecting() {
 
 #[test]
 fn local_addr() {
+	kio::clock::host_time();
 	let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
 	let addr = socket.local_addr().unwrap();
 	let runtime = rt_basic();
@@ -263,6 +264,8 @@ fn server_endpoint(config: server::Config, addr: SocketAddr) -> Result<Endpoint,
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+	// Real sockets run host timers.
+	kio::clock::host_time();
 	kuic_sock::bind::udp(kuic_sock::bind::Udp::new(addr))
 }
 
@@ -278,6 +281,8 @@ struct EndpointFactory {
 
 impl EndpointFactory {
 	fn new() -> Self {
+		// Real sockets run host timers.
+		kio::clock::host_time();
 		Self {
 			cert: (|| -> std::result::Result<_, rcgen::Error> {
 				let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -440,6 +445,8 @@ impl AsyncUdpSocket for FailingSocket {
 }
 
 fn localhost_socket() -> Box<dyn AsyncUdpSocket> {
+	// Real sockets run host timers.
+	kio::clock::host_time();
 	wrap_udp_socket(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap()).unwrap()
 }
 
