@@ -2029,14 +2029,14 @@ mod tests {
 			// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
 			// with a drop, which reads as superseded: a gap before the next group, never over the
 			// first.
-			let mut item = ordered.next_item().await.unwrap().unwrap();
-			if let track::Item::Gap { range, .. } = &item
-				&& version == "moq-lite-06".parse().unwrap()
-			{
-				assert_eq!(*range, after_first..second.start, "{version}");
-				item = ordered.next_item().await.unwrap().unwrap();
+			if version == "moq-lite-06".parse().unwrap() {
+				match ordered.next_item().await.unwrap().unwrap() {
+					track::Item::Gap { range, .. } => assert_eq!(range, after_first..second.start, "{version}"),
+					track::Item::Group(group) => panic!("{version}: group {} with no gap before it", group.start),
+					_ => panic!("{version}: unexpected item"),
+				}
 			}
-			match item {
+			match ordered.next_item().await.unwrap().unwrap() {
 				track::Item::Group(group) => assert_eq!(group.start, second.start, "{version}"),
 				track::Item::Gap { range, error, .. } => panic!("{version}: groups {range:?} given up: {error}"),
 				_ => panic!("{version}: unexpected item"),

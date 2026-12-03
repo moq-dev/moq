@@ -4287,10 +4287,11 @@ impl Reader {
 	/// so it coalesces with the reports around it.
 	///
 	/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between
-	/// a sparse track's groups: left untold, they keep a run per group in `reported` for as
-	/// long as an ordered read lives. No wider budget reverses such a verdict, so all that is
-	/// told away is the gap for a group that still lands there after the read passed it,
-	/// which only a new upstream subscription can bring. A run the reader's own budget judged
+	/// a sparse track's groups. One queued before the read passes them `take_drops_below`
+	/// reports as a gap; this is the drop that lands after, which left untold would keep a run
+	/// per group in `reported` for as long as an ordered read lives. No wider budget reverses
+	/// such a verdict, so all that is told away is the gap for a group that still lands there
+	/// after the read passed it, which only a new upstream subscription can bring. A run the reader's own budget judged
 	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
 	/// reader's record is a publisher's wire record, which only what its wire was told may
 	/// enter.
