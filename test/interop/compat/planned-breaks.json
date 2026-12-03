@@ -8,7 +8,7 @@
 		}
 	},
 	"lite-05-06-fetch": {
-		"reason": "Accepted by the maintainer (quest lite06-refuse-anchors, 2026-11-29): a current relay refuses a moq-lite 05/06 FETCH with NOT_SUPPORTED, so the released `moq fetch` through it fails. A current `moq fetch` over 05/06 asks a SUBSCRIBE instead and passes through either relay.",
+		"reason": "Accepted by the maintainer (quest lite06-refuse-anchors, 2026-11-29): a current relay refuses a moq-lite 05/06 FETCH with NOT_SUPPORTED, so the released `moq fetch` through it fails. A current `moq fetch` over 05/06 asks a SUBSCRIBE instead, which passes through either relay while the relay caches the group.",
 		"releases": {
 			"moq-cli": "0.14.20"
 		},

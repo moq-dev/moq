@@ -371,8 +371,7 @@ async function fetchGroup(
 					// the group, so a caller may ask again or elsewhere.
 					if (recv.failed && recv.reason === "drop")
 						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
-					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
-					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
+					// Rethrown with its own reason, so a stale verdict stays OLD.
 					if (recv.refusal) {
 						// A wire-backed fill can return a delivery failure through the same path.
 						if (!state.unheld) (options as FetchFrom).refused?.(recv.refusal);

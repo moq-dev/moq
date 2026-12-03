@@ -15238,8 +15238,7 @@ impl Drop for SharedDatagrams {
 )]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
-	/// TRACK stream. The timescale then flows into every FETCH without a
-	/// per-response header. A SUBSCRIBE and any fetches go out alongside, rather
+	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather
 	/// than a round trip later: they need the info only to read what they receive.
 	Info {
 		request: Option<track::Request>,
@@ -15248,8 +15247,9 @@ enum TrackRunState {
 		pipelined: Option<Pipelined>,
 		dynamic: track::Requests,
 		fetches: kio::Tasks<FillServeRun>,
-		/// Lite-07: whole-group fills that arrived while a pipelined SUBSCRIBE is already
-		/// opening; held until TRACK_INFO lands so they deduplicate onto that SUBSCRIBE.
+		/// Fills held until TRACK_INFO lands and the copy routes them: on lite-07, whole-group
+		/// fills a pipelined SUBSCRIBE may absorb; before it, every fill, since an older wire
+		/// asks them only on subscriptions of their own.
 		pending_fills: Vec<track::FillGroups>,
 		known: crate::util::Learning<track::Info>,
 		/// Holds the session busy while the request waits on its TRACK_INFO.

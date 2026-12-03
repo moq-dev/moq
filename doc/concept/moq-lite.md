@@ -271,7 +271,8 @@ budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history. Our endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED`
 and never send one: a group missed over those versions is asked whole on a
-subscription of its own, and part of a group waits for the live feed.
+subscription of its own, which a previous-release relay answers only from its
+cache, and part of a group arrives only on the live feed.
 
 Native Rust subscriptions, track queries, and announcement interest on
 QUIC, WebTransport, or qmux fail locally when the peer has granted no stream
