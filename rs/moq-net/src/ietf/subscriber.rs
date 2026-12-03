@@ -5473,13 +5473,12 @@ impl Subscriber {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Result<ietf::TrackStatusOk, Error>, Error>> {
 		let super::request_stream::Framed(type_id, body) = ready!(messages.poll_message(reader, waiter))?;
-		let mut data = body.decoder(self.version);
-
+		// Each answer fills its body exactly: one with bytes left over is not that answer.
 		let code = match type_id {
 			id if id == ietf::TrackStatusOk::ID => {
-				return Poll::Ready(Ok(Ok(ietf::TrackStatusOk::decode_msg(&mut data, self.version)?)));
+				return Poll::Ready(Ok(Ok(body.message::<ietf::TrackStatusOk>(self.version)?)));
 			}
-			ietf::RequestError::ID if true => ietf::RequestError::decode_msg(&mut data, self.version)?.error_code,
+			ietf::RequestError::ID if true => body.message::<ietf::RequestError>(self.version)?.error_code,
 			_ => return Poll::Ready(Err(Error::UnexpectedMessage)),
 		};
 		Poll::Ready(Ok(Err(request::from_code(
@@ -11215,9 +11214,36 @@ mod tests {
 			version,
 		);
 		// A FETCH_OK on the TRACK_STATUS stream answers nothing it asked.
-		let info = learned_info(version, 0, fetch_ok.clone(), fetch_ok).await;
+		let info = learned_info(version, 0, fetch_ok.clone(), fetch_ok.clone()).await;
 		assert!(
 			matches!(info, Ok(Err(Error::UnexpectedMessage))),
+			"the reply was not refused: {info:?}"
+		);
+
+		// Nor does a REQUEST_ERROR with bytes past its fields.
+		let refusal = message(
+			ietf::RequestError::ID,
+			&ietf::RequestError {
+				error_code: 3,
+				reason_phrase: "TRACK_STATUS is not supported".into(),
+				retry_interval: 0,
+			},
+			version,
+		);
+		let mut decoder = Decoder::new(&refusal[1..], version.into());
+		let size = super::super::message::decode_length(&mut decoder, version).unwrap();
+		let mut trailing = vec![refusal[0]];
+		match version.varint_length() {
+			true => crate::coding::Encoder::new(&mut trailing, version.into())
+				.varint(size as u64 + 1)
+				.unwrap(),
+			false => trailing.extend_from_slice(&u16::try_from(size + 1).unwrap().to_be_bytes()),
+		}
+		trailing.extend_from_slice(&refusal[refusal.len() - size..]);
+		trailing.push(0);
+		let info = learned_info(version, 0, trailing, fetch_ok).await;
+		assert!(
+			matches!(info, Ok(Err(Error::Decode(_)))),
 			"the reply was not refused: {info:?}"
 		);
 	}
