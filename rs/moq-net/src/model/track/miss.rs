@@ -1652,7 +1652,10 @@ impl Misses {
 				keys.end = keys.end.min(from.saturating_add(1));
 			}
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
-			reusable &= stable || (own && arrived.contains(&from));
+			// An abort before the drift check registered its watch can make it judge
+			// a different successor. Only the original one was checked for a fixed start.
+			reusable &=
+				(stable && first.is_none_or(|(_, slot)| !slot.group.is_aborted())) || (own && arrived.contains(&from));
 		}
 		(stale, arrived, reusable)
 	}
