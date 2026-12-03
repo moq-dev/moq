@@ -377,7 +377,8 @@ async function fetchGroup(
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
 					if (recv.refusal) {
-						(options as FetchFrom).refused?.(recv.refusal);
+						// A wire-backed fill can return a delivery failure through the same path.
+						if (!state.unheld) (options as FetchFrom).refused?.(recv.refusal);
 						throw recv.refusal;
 					}
 					throw holeError(recv);
@@ -408,7 +409,7 @@ export interface FetchFrom {
 	 * resets a response that goes stale meanwhile.
 	 */
 	held?: boolean;
-	/** Report an explicit fill refusal to the route issuing this fetch. */
+	/** Report an application fill's explicit refusal to the route issuing this fetch. */
 	refused?: (error: Error) => void;
 }
 
