@@ -146,6 +146,18 @@ export class Ledger {
 		while (this.#runs.size > this.#maxRuns && this.#giveUpOldest()) {}
 	}
 
+	/**
+	 * {@link account} keys `[start, end)`, of which only those from `began` on may mark where the
+	 * feed began ({@link lowest}): those under it are keys under the feed's start that its publisher
+	 * accounted for. Mirrors the Rust `Ledger::account_under`.
+	 */
+	accountUnder(start: bigint, end: bigint, began: bigint, at: Instant): void {
+		const lowest = this.#lowest;
+		this.account(start, end, at);
+		const from = max(began, start);
+		this.#lowest = from < end ? (lowest === undefined ? from : min(lowest, from)) : lowest;
+	}
+
 	// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, or on a
 	// proven ledger, which never gives up on a gap, forget the lowest run, claiming less than it
 	// was told rather than more.

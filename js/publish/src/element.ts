@@ -296,6 +296,7 @@ export default class MoqPublish extends HTMLElement {
 			rotation: this.#capture.out.rotation,
 			stats: this.controls.stats,
 			probe: this.connection.probe,
+			sample: this.connection.sample,
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -732,8 +733,8 @@ export default class MoqPublish extends HTMLElement {
 
 	/**
 	 * Whether to publish a stats track, mirrored by the `stats` attribute. The catalog names it in its
-	 * `stats` section, and it reports what each rendition has sent plus the connection's PROBE
-	 * round-trip time, about once a second while someone subscribes.
+	 * `stats` section, and it reports what each rendition has sent, PROBE RTT, and available transport
+	 * counters, about once a second while someone subscribes.
 	 */
 	get stats(): boolean {
 		return this.controls.stats.peek();

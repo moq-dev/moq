@@ -377,6 +377,20 @@ impl ExportSource {
 		Ok(Self::new(source, name, target, media, delay))
 	}
 
+	/// Read a whole-multiplex track as TS packet runs.
+	pub(crate) fn for_mpeg2ts(
+		source: &crate::Source,
+		name: &str,
+		path: moq_net::Path,
+		delay: crate::container::Delay,
+	) -> Self {
+		let target = Target {
+			path,
+			track: name.to_string(),
+		};
+		Self::new(source, name, target, HangWire::mpeg2ts(), delay)
+	}
+
 	/// A source of rendition `name` reading `target`, with no codec configuration yet.
 	fn new(
 		source: &crate::Source,
@@ -755,11 +769,13 @@ impl ExportSource {
 				Bound::Unbounded => track,
 				floor => track.with_range((floor, Bound::Unbounded)),
 			};
+			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
 			// The subscription states no min once its range starts at a time, so the consumer
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay));
+				.skipping_at(self.skip.unwrap_or(self.delay))
+				.with_opaque_groups(opaque);
 			let consumer = match live {
 				true => consumer.live(),
 				false => consumer,

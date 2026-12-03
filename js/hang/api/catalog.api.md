@@ -285,6 +285,14 @@ export const PRIORITY: {
 	readonly video: 60;
 };
 
+export type PassthroughTrack = infer<typeof PassthroughTrackSchema>;
+
+export const PassthroughTrackSchema: ZodMiniObject<{
+	pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+	randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
+	track: ZodMiniString<string>;
+}, $loose>;
+
 export type Projection = infer<typeof ProjectionSchema>;
 
 export const ProjectionSchema: ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
@@ -377,6 +385,13 @@ export const RootSchema: ZodMiniObject<{
 			track?: string | undefined;
 		}>, Record<string, unknown>>>;
 	}, $strip>>;
+	mpegts: ZodMiniOptional<ZodMiniObject<{
+		passthrough: ZodMiniOptional<ZodMiniObject<{
+			pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+			randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
+			track: ZodMiniString<string>;
+		}, $loose>>;
+	}, $loose>>;
 	stats: ZodMiniOptional<ZodMiniObject<{
 		track: ZodMiniString<string>;
 	}, $strip>>;

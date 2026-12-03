@@ -24,7 +24,7 @@ moq ... --broadcast event.hang export ts --passthrough > out.ts
 
 | | Semantic | Passthrough (`--passthrough`) |
 | --- | --- | --- |
-| On the wire | One track per elementary stream, plus the PSI and SI the import keeps, in the [`mpegts`](/draft/moq-mpegts) catalog section | One [passthrough](/concept/hang#transport-streams) track of whole 188-byte packets, named in the same section |
+| On the wire | One track per elementary stream, plus the PSI and SI the import keeps, in the [`mpegts`](/draft/moq-mpegts) catalog section | One [passthrough](/concept/hang#transport-streams) track of raw 188-byte packets, listed in either catalog format |
 | Output | A rebuilt TS: same media, programs, descriptors and kept SI; new packetization, PCR and table cadence | The source's packets, byte for byte, from the first group on |
 | Browsers and `moq play` | Watch the video and AAC or Opus audio; MP2, AC-3 and E-AC-3 play only where the player has a decoder for them, which `moq play` does not | Have nothing to decode |
 | A relay | Drops and prioritizes per track | Caches and drops whole runs of packets |
@@ -149,9 +149,14 @@ nothing else past the adaptation field, so a scrambled multiplex groups and
 paces like its clear twin. It takes the whole stream, SPTS or MPTS: it never
 extracts a program, so it refuses `--program`. To carry programs separately,
 import each as its own SPTS into its own broadcast. 192- and 204-byte packets
-are refused rather than reframed. `--pcr-pid` paces on another PID's PCR.
+are refused rather than reframed. On import, `--pcr-pid` selects an alternate
+clock PID and advertises it to exporters as the catalog's `pcrPid`. Without
+one, an exporter reads the clock PID from the first program's PAT and PMT in
+the groups it receives. A short capture whose delivered groups never repeat
+them needs `--pcr-pid`: an exporter with neither fails, naming the override,
+once the track ends or a group's worth of packets passes without them.
 
-Each frame is a run of packets that ends at the next PCR on the clock PID or at
+Each object is a run of whole 188-byte packets that ends at the next PCR on the clock PID or at
 the next group start, stamped with the PCR time of its first byte. A group
 starts at a `random_access_indicator` on the video PID (or the clock PID with
 no video), at a PCR clock break, after a second without either, or where the
@@ -175,8 +180,12 @@ delay. It takes no `--mux-rate`.
 replacements: a restarted import is a new publisher identity, so `--stitch`
 writes its packets verbatim from the first group its live subscription delivers,
 after what the old one delivered, with no overlap window. The seam shows as each PID's
-continuity break, as a splice in the source would. Only the hang catalog names the
-track, so an `.msf` broadcast needs `--catalog-format hang`. The encoding is in
+continuity break, as a splice in the source would.
+
+Use `--catalog-format hang` or `--catalog-format msf` on export to select the
+catalog. The MSF catalog advertises an MSFTS `mpeg2ts` track in
+`unmodified-program` or `unmodified-multiplex` mode. Both carry the same raw
+packets, and the exporter recovers timing from their PCRs. See
 [draft-lcurley-moq-mpegts](/draft/moq-mpegts).
 
 ## Acquisition

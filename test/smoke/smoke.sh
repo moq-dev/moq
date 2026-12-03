@@ -253,7 +253,6 @@ libmoq_fetch() {
     }
     case "$(uname -s)/$(uname -m)" in
         Darwin/arm64) target=aarch64-apple-darwin ;;
-        Darwin/x86_64) target=x86_64-apple-darwin ;;
         Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
         Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-gnu ;;
         *)
@@ -263,7 +262,7 @@ libmoq_fetch() {
     esac
     case "$(uname -s)" in
         Darwin) LIBMOQ_OS_LIBS="-framework CoreFoundation -framework Security -framework CoreServices -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit -framework CoreGraphics -lc++" ;;
-        # No -lva: moq-vaapi dlopen's libva at runtime, so libmoq.a carries no
+        # No -lva: kodecs-vaapi dlopen's libva at runtime, so libmoq.a carries no
         # libva symbols and a libva-less host just falls back to another encoder.
         *) LIBMOQ_OS_LIBS="-lpthread -ldl -lm -lstdc++" ;;
     esac
@@ -457,7 +456,6 @@ gst_prepare() {
     }
     case "$(uname -s)/$(uname -m)" in
         Darwin/arm64) target=aarch64-apple-darwin ;;
-        Darwin/x86_64) target=x86_64-apple-darwin ;;
         Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
         Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-gnu ;;
         *)

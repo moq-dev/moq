@@ -14,7 +14,7 @@ Previous run: [moq-dev/moq#6175](https://github.com/moq-dev/moq/pull/6175). Test
 
 ### Check first
 
-- Start from Nightly's `rust-coverage` and `js-coverage` artifacts (`just rs coverage`, `just js coverage`) rather than re-running the instrumented workspace. Confirm every Nightly test leg (`rs features`, `rs audio-devices`, `js coverage`) passed before calling a file untested.
+- Start from Nightly's `rust-coverage` and `js-coverage` artifacts (`just rs coverage`, `just js coverage`) rather than re-running the instrumented workspace. Confirm every Nightly test leg (every `rs features` shard, `rs audio-devices`, `js coverage`) passed before calling a file untested.
 - Uncovered `pub` functions: walk lcov `DA:` records outside tests/benches/fuzz. At `b29b90be29`, gaps clustered in `moq-ffi` (33 fns: datagram/cancel/error helpers), `libmoq` (20 fns: datagram tracks, session stats), `kuic` (20), `moq-relay` (12), and `moq-auth` (7: HTTP `serve`/`serve_unix`/`client::connect`).
 - Bun undercounts a module loaded again with a query suffix; verify JS gaps before acting, and never merge packages into one `bun test` process.
 - `just gh check` gates `#[ignore]` tests and unreachable targets against `sh/gh/test-inventory.allow`.

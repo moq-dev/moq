@@ -89,8 +89,8 @@ keeps it across `moq_route_withdraw()` and `moq_route_announce()`, so a restarte
 being a new route, is a new stream that `moq_origin_follow` hands viewers instead of a stalled
 broadcast; the path stays `MOQ_ANNOUNCE_KIND_PRESENT` throughout. The follow callback
 reports each identity as `MOQ_FOLLOW_EVENT_ONLINE` with its handle,
-`MOQ_FOLLOW_EVENT_OFFLINE` when the path goes offline, and one `MOQ_FOLLOW_EVENT_END`. Set `identity` only for a publisher that continues its group starts
-across restarts, and raise `epoch` on each: readers stitch every route of one identity
+`MOQ_FOLLOW_EVENT_OFFLINE` when the path goes offline, and one `MOQ_FOLLOW_EVENT_END`. Point `options.identity` at a `moq_stable_identity { id, epoch }` only for a publisher that continues its group starts
+across restarts, and raise the epoch on each: readers stitch every route of one identity
 together, so restarting the starts under an old identity splices unrelated groups into
 their tracks. To serve paths on demand, `moq_origin_claim()` returns a claim handle and delivers each request to
 answer with `moq_broadcast_request_serve()`, `moq_broadcast_request_route()`, or

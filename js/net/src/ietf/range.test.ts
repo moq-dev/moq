@@ -1,5 +1,5 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { NotFound, StreamCode, StreamError } from "../error.ts";
+import { StreamCode, StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
@@ -211,8 +211,7 @@ for (const version of VERSIONS) {
 		const { stream } = await fx.fetch();
 		await stream.writer.u53(RequestError.id);
 		await new RequestError({ errorCode: 0x10, reasonPhrase: "missing" }).encode(stream.writer, version);
-		// A refusal holds no code of its own: the reader reads the group not found.
-		expect(await failed).toBeInstanceOf(NotFound);
+		expect(await failed).toEqual(new Error("does_not_exist (code=16) missing"));
 		const retry = fx.broadcast.track("video").fetchGroup(1n);
 		const second = await fx.fetch(true);
 		await fx.answer(second.stream, 1n);

@@ -25,6 +25,8 @@ release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
 gated on the outside world, or speculative work with no named consumer.
 
+Decided 2026-12-02 (maintainer, `/quest-import` of the remaining 70 unlabeled open issues): ✅ every open GitHub issue is triaged into a quest (with the `quest` label) or closed, never left open unlabeled (superseding earlier `Leave open` deferrals in [moq-dev/moq#10292](https://github.com/moq-dev/moq/pull/10292), [moq-dev/moq#10357](https://github.com/moq-dev/moq/pull/10357), and [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178); upstream workflow fix filed in [kixel-ai/quest#1279](https://github.com/kixel-ai/quest/issues/1279)).
+
 Decided 2026-12-01 (maintainer, `/quest-plan` of
 [landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
 every release: the cut, a release-plz patch, and a backport (rejected: only the
@@ -56,9 +58,9 @@ focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
 only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
 needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
-blockers: moq's release checks, which every release candidate runs on itself
-(decided 2026-12-01), the failures and flakes that turn them red, and the
-cut's other m0 `Required` entries. m2 holds the breaking changes
+blockers: the failures and flakes that turn moq's release checks red, and the
+cut's other m0 `Required` entries (the release checks themselves left m0 and
+the cut on 2026-12-03). m2 holds the breaking changes
 and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
@@ -67,7 +69,9 @@ moves to m3 once the claim ends. The exceptions are liveness knobs, which
 the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer),
 and [SRT handshake panics](/quest/m1/srt-handshake-panics.md), which stop a
 whole SRT listener (decided 2026-12-01, maintainer, `/quest-import` of
-[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)).
+[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)), and
+[the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388), a regression in code
+no release has shipped yet (decided 2026-12-02, maintainer, `/quest-plan`).
 Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)
@@ -148,7 +152,7 @@ Critical fixes continue to reach the existing release through backports.
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m0/release-checks.md) lists) is filed
+another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
 in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or

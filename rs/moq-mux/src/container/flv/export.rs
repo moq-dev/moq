@@ -341,6 +341,7 @@ impl FlvTrack {
 			crate::jitter::Arrival {
 				arrived,
 				read,
+				deadline_floor: None,
 				decode: moq_net::Timestamp::from_millis(u64::from(timestamp))?.try_into()?,
 				restart,
 				sync,
@@ -567,6 +568,7 @@ impl<S: Stream> Export<S> {
 						let arrival = crate::jitter::Arrival {
 							arrived: track.empty,
 							read: kio::clock::now(),
+							deadline_floor: None,
 							decode: frame.timestamp.try_into()?,
 							restart: track.source.markers(),
 							sync: kind == 1 || frame.keyframe,
@@ -1146,10 +1148,10 @@ fn ensure_legacy(container: &Container, kind: &'static str, name: &str) -> crate
 			container: "cmaf".to_string(),
 		}
 		.into()),
-		Container::Unknown(unknown) => Err(Error::UnsupportedContainer {
+		other => Err(Error::UnsupportedContainer {
 			kind,
 			name: name.to_string(),
-			container: unknown.kind().to_string(),
+			container: crate::error::container_kind(other),
 		}
 		.into()),
 	}

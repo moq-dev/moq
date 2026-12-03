@@ -171,7 +171,7 @@ fn a_wildcard_endpoint_handshakes_on_a_secondary_address() {
 			.expect("runtime");
 		runtime.block_on(async move {
 			let request =
-				web_transport_proto::ConnectRequest::new(url::Url::parse(&format!("https://{addr}/")).expect("url"));
+				moq_tokio::quic::web::ConnectRequest::new(url::Url::parse(&format!("https://{addr}/")).expect("url"));
 			kio::clock::timeout(TIMEOUT, crate::support::web_connect(request, Default::default()))
 				.await
 				.expect("handshake stalled")
