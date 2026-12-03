@@ -599,51 +599,11 @@ fn wait_with_initial_id(pair: &mut Pair, initial: ConnectionId) -> ConnectionHan
 	ch
 }
 
-/// A peer's Initial ID that the server's own generator could also produce is never issued, on
-/// any path, while it routes an attempt, so the attempt's next Initial still reaches it
+/// A peer's Initial ID is its own pick, not this end's: attempts whose Initial IDs cover a 2-bit
+/// generator's whole space neither exhaust it nor block an accept, and an ID the accepted
+/// connection then draws that equals one of them routes to that connection and drains cleanly
 #[test]
-fn an_attempts_initial_id_is_never_issued() {
-	let _guard = subscribe();
-	for path in [PathId::ZERO, PathId(1)] {
-		let mut pair = counting_pair(8);
-		let (_, server_ch) = pair.connect();
-		// One the counter reaches while the connection draws IDs
-		let initial = ConnectionId::new(&[50, 0, 0, 0, 0, 0, 0, 0]);
-		let client_ch = wait_with_initial_id(&mut pair, initial);
-		let incoming = pair.server.pop_waiting_incoming();
-
-		while pair.server.known_cids() < 120 {
-			let ids = issue(&mut pair.server.endpoint, server_ch, path, 1);
-			assert!(!ids.is_empty(), "issuance stopped at {} IDs", pair.server.known_cids());
-			assert!(ids.iter().all(|id| id.id != initial), "{path:?} issued the Initial ID");
-		}
-		pair.server.assert_routes();
-
-		// Its next Initial is buffered for it, not handed to a connection
-		let buffered = pair.server.incoming_buffered_datagrams();
-		let received = Received {
-			remote: pair.client.addr,
-			local_ip: None,
-			ecn: None,
-			data: long_header(0, &initial, 1200).as_slice().into(),
-			arrival: None,
-		};
-		let now = pair.time;
-		assert!(pair.server.endpoint.handle(now, received, &mut Vec::new()).is_none());
-		assert_eq!(pair.server.incoming_buffered_datagrams(), buffered + 1);
-
-		let accepted = pair.server.try_accept(incoming, now).unwrap();
-		pair.server.assert_accept();
-		pair.drive();
-		pair.finish_connect(client_ch, accepted);
-		pair.server.assert_routes();
-	}
-}
-
-/// Peers whose Initial IDs fill a small generator's whole space exhaust it, rather than leave a
-/// search for a free ID that never ends
-#[test]
-fn peers_initial_ids_cannot_stall_issuance() {
+fn peer_initial_ids_take_none_of_the_space() {
 	let _guard = subscribe();
 	let mut pair = counting_pair(2);
 	for b in 0..4 {
@@ -652,14 +612,33 @@ fn peers_initial_ids_cannot_stall_issuance() {
 	let mut waiting = mem::take(&mut pair.server.waiting_incoming);
 	assert_eq!(waiting.len(), 4);
 	let now = pair.time;
-	assert_matches!(
-		pair.server.try_accept(waiting.pop().unwrap(), now),
-		Err(ConnectionError::CidsExhausted)
+	let accepted = pair.server.try_accept(waiting.pop().unwrap(), now).unwrap();
+	pair.server.assert_accept();
+
+	// The first ID counted, which the first attempt's Initials are routed by too
+	let collided = ConnectionId::new(&[0, 0, 0, 0, 0, 0, 0, 0]);
+	assert!(
+		pair.server
+			.path_cids(accepted, PathId::ZERO)
+			.values()
+			.any(|&cid| cid == collided)
+	);
+	assert_eq!(
+		route(&mut pair.server.endpoint, collided),
+		Some((accepted, PathId::ZERO))
 	);
 	for incoming in waiting {
 		pair.server.endpoint.ignore(incoming);
 	}
-	pair.server.assert_routes();
+	assert_eq!(
+		route(&mut pair.server.endpoint, collided),
+		Some((accepted, PathId::ZERO))
+	);
+	assert_eq!(pair.server.known_connections(), 1);
+
+	event(&mut pair.server.endpoint, accepted, EndpointEventInner::Drained);
+	assert_eq!(pair.server.known_connections(), 0);
+	assert_eq!(pair.server.known_cids(), 0);
 }
 
 /// A server connection retiring path 0 keeps its other paths, and its drain leaves nothing,

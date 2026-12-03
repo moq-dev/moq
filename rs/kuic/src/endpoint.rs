@@ -1028,11 +1028,9 @@ impl Endpoint {
 		incoming.improper_drop_warner.dismiss();
 
 		// First Initial
-		// The peer will use this as the DCID of its following Initials. Initial DCIDs are
-		// looked up separately from Handshake/Data DCIDs, so there is no risk of collision
-		// with established connections. In the unlikely event that a collision occurs
-		// between two connections in the initial phase, both will fail fast and may be
-		// retried by the application layer.
+		// The peer will use this as the DCID of its following Initials. It is not reserved: an
+		// Initial to an ID a connection holds routes to that connection, which drops it, so a
+		// collision only fails this attempt, which the application may retry.
 		let loc_cid = self.local_cid_generator.generate_cid();
 
 		let payload = TokenPayload::Retry {
@@ -1331,8 +1329,7 @@ impl Endpoint {
 	/// Check that the routes are exactly what the records of live connections hold, so none
 	/// outlives the path or connection it names, or names a handle a later connection reuses
 	///
-	/// An attempt not yet a connection holds path 0's IDs too, which must name its live buffer, and
-	/// no ID this end issued may be one a peer's Initials are routed by.
+	/// An attempt not yet a connection holds path 0's IDs too, which must name its live buffer.
 	#[cfg(test)]
 	pub(crate) fn assert_routes(&self) {
 		use std::collections::{HashMap, HashSet};
@@ -1364,17 +1361,9 @@ impl Endpoint {
 				!self.index.connection_ids.contains_key(&cid),
 				"{cid} routed by both maps"
 			);
-			assert!(
-				!self.index.connection_ids_initial.contains_key(&cid),
-				"{cid} routes a path and an Initial"
-			);
 			assert_eq!(held.get(&cid), Some(&owner), "{cid} routed to {owner:?}");
 		}
 		for (&cid, &route) in &self.index.connection_ids {
-			assert!(
-				!self.index.connection_ids_initial.contains_key(&cid),
-				"{cid} routes path 0 and an Initial"
-			);
 			match route {
 				RouteDatagramTo::Connection(ch) => {
 					assert_eq!(held.get(&cid), Some(&(ch, PathId::ZERO)), "{cid} routed to {ch:?}")
@@ -1433,10 +1422,7 @@ impl Endpoint {
 		let space = 1u64 << bits;
 		// At least one ID stays free, or a search for one would never end in a space of 2 or 4
 		let reserve = (space >> shift).max(1);
-		// The IDs peers chose for their Initials count too: few are ours, but an ID any of these
-		// maps holds is one a search skips, so counting them all keeps one free whatever peers pick
-		let index = &self.index;
-		let len = (index.connection_ids.len() + index.path_cids.len() + index.connection_ids_initial.len()) as u64;
+		let len = (self.index.connection_ids.len() + self.index.path_cids.len()) as u64;
 
 		len > (space - reserve)
 	}
@@ -1516,9 +1502,8 @@ struct ConnectionIndex {
 	/// Identifies the paths besides path 0 by the CIDs issued for them, kept apart from
 	/// `connection_ids` so path 0's datagrams route as they would without paths
 	///
-	/// No CID is in two of these maps and `connection_ids_initial`: [`Self::reserve`] and
-	/// [`Self::reserve_path`] take only one none holds, and an Initial whose ID a map holds
-	/// routes there before it could start an attempt.
+	/// No CID is in both: [`Self::reserve`] and [`Self::reserve_path`] take only one neither
+	/// holds.
 	path_cids: FxHashMap<ConnectionId, (ConnectionHandle, PathId)>,
 	/// Identifies incoming connections with zero-length CIDs
 	///
@@ -1593,9 +1578,8 @@ impl ConnectionIndex {
 	/// Route `cid` to `route_to` on path 0, returning whether no path's route held it already
 	fn reserve(&mut self, cid: ConnectionId, route_to: RouteDatagramTo) -> bool {
 		use std::collections::hash_map::Entry;
-		// `path_cids` is empty unless a connection opened another path, and an empty map hashes
-		// nothing. An attempt's Initial ID routes its next Initials, so issuing it would take them.
-		if self.path_cids.contains_key(&cid) || self.connection_ids_initial.contains_key(&cid) {
+		// Empty unless a connection opened another path, and an empty map hashes nothing
+		if self.path_cids.contains_key(&cid) {
 			return false;
 		}
 		match self.connection_ids.entry(cid) {
@@ -1614,7 +1598,7 @@ impl ConnectionIndex {
 		if path == PathId::ZERO {
 			return self.reserve(cid, RouteDatagramTo::Connection(ch));
 		}
-		if self.connection_ids.contains_key(&cid) || self.connection_ids_initial.contains_key(&cid) {
+		if self.connection_ids.contains_key(&cid) {
 			return false;
 		}
 		match self.path_cids.entry(cid) {
