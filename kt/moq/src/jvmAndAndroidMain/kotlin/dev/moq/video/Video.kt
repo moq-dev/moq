@@ -21,10 +21,14 @@ typealias EncoderInput = uniffi.moq.MoqVideoEncoderInput
 /** The codec, bitrate, group mode, and backend preference. */
 typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
-/** Selects the decoder and configures what a [Consumer] delivers. */
+/**
+ * Selects the decoder and configures what a [Consumer] delivers. On Raspberry Pi 4, automatic
+ * selection may pick the higher-latency V4L2 decoder. Set `backend` to `DecoderBackend.software()`
+ * to use OpenH264 for H.264.
+ */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
 
-/** Selects a decoder. Use `DecoderBackend.software()` to choose OpenH264 for H.264. */
+/** Selects a decoder. */
 typealias DecoderBackend = uniffi.moq.MoqVideoDecoderBackend
 
 /** One raw picture with its presentation timestamp. */

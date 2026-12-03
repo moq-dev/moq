@@ -34,7 +34,7 @@ use crate::{Color, Error, Frame, Output, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
 	/// Prefer a platform hardware decoder, falling back to enabled software.

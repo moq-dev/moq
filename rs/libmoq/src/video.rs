@@ -208,7 +208,10 @@ pub struct moq_video_decoder_output {
 	/// `CVPixelBufferRef` from VideoToolbox, with no software fallback; elsewhere
 	/// [`moq_decode_video`] fails with `MOQ_ERROR_UNSUPPORTED`.
 	pub surface: bool,
-	/// `moq_video_decoder_backend` discriminant. Zero selects automatically.
+	/// `moq_video_decoder_backend` discriminant. Zero selects automatically and may
+	/// pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Select SOFTWARE
+	/// to use OpenH264 for H.264. For surface output, AUTO and HARDWARE select
+	/// VideoToolbox exclusively.
 	pub backend: u32,
 	/// UTF-8 backend name, read only for `MOQ_VIDEO_DECODER_BACKEND_NAMED`.
 	pub decoder: *const c_char,

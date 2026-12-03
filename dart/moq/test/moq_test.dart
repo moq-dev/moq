@@ -1331,7 +1331,10 @@ void main() {
       broadcast: consumer,
       id: 'camera',
       catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(),
+      output: moq_video.DecoderOutput(
+        delay: Delay(max: null),
+        backend: moq_video.DecoderBackend.software(),
+      ),
     ).timeout(timeout);
 
     // Keep the encoder fed so the decoder sees frames after it joined.

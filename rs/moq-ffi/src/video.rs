@@ -954,7 +954,11 @@ impl MoqVideoProducer {
 }
 
 /// Which decoder implementation to use.
-#[derive(Debug, uniffi::Object)]
+///
+/// An immutable value so adding a selection strategy does not break callers
+/// switching over a closed enum.
+#[derive(Debug, PartialEq, Eq, Hash, uniffi::Object)]
+#[uniffi::export(Debug, Eq, Hash)]
 pub struct MoqVideoDecoderBackend(moq_video::decode::Backend);
 
 #[uniffi::export]
@@ -1007,15 +1011,18 @@ pub struct MoqVideoDecoderOutput {
 	/// [`MoqVideoDecodedFrame::pixels`] never meets a surface it cannot read.
 	///
 	/// Only a platform with a [`MoqVideoSurface`] variant accepts it (macOS and iOS
-	/// today); [`MoqVideoConsumer::subscribe`] fails with
-	/// [`MoqError::Unsupported`] elsewhere.
+	/// today). On those platforms, surface output uses VideoToolbox. Auto and
+	/// hardware select it, and software or any other named backend fails with
+	/// [`MoqError::Unsupported`].
 	#[uniffi(default = false)]
 	pub surface: bool,
 	/// Where to start on a track that already holds groups, or `None` for the oldest. Same
 	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
-	/// Which decoder to use. `None` selects it automatically.
+	/// Which decoder to use. `None` selects it automatically and may pick the
+	/// higher-latency V4L2 decoder on a Raspberry Pi 4. Choose software for
+	/// lower-latency H.264 playback with OpenH264.
 	#[uniffi(default = None)]
 	pub backend: Option<Arc<MoqVideoDecoderBackend>>,
 }
@@ -1238,16 +1245,25 @@ fn video_config(catalog_video: crate::media::MoqVideo) -> Result<hang::catalog::
 /// Whether [`MoqVideoSurface`] has a variant on this platform, so a frame can retain its surface.
 const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
-/// Where the decoder puts each picture. A caller that did not ask for the surface reads CPU
-/// pixels, so let a backend that can decode straight to system memory do that rather than hand
-/// out a surface to download later. A surface the platform has no variant for is refused, since
-/// the caller could neither view it through `surface()` nor always read it through `pixels()`.
-fn decoder_output(surface: bool, has_surface: bool) -> Result<moq_video::Output, MoqError> {
-	match (surface, has_surface) {
-		(false, _) => Ok(moq_video::Output::Cpu),
-		(true, true) => Ok(moq_video::Output::Native),
-		(true, false) => Err(MoqError::Unsupported),
+/// Select the decoder output and ensure a surface request opens VideoToolbox only.
+fn decoder_output(
+	surface: bool,
+	has_surface: bool,
+	backend: moq_video::decode::Backend,
+) -> Result<(moq_video::Output, moq_video::decode::Backend), MoqError> {
+	use moq_video::{Output, decode::Backend};
+	if !surface {
+		return Ok((Output::Cpu, backend));
 	}
+	if !has_surface {
+		return Err(MoqError::Unsupported);
+	}
+	let backend = match backend {
+		Backend::Auto | Backend::Hardware => Backend::Named("videotoolbox".into()),
+		Backend::Named(ref name) if name == "videotoolbox" => backend,
+		_ => return Err(MoqError::Unsupported),
+	};
+	Ok((Output::Native, backend))
 }
 
 #[uniffi::export]
@@ -1259,7 +1275,7 @@ impl MoqVideoConsumer {
 	/// is read from it. A codec or description this build cannot decode, or a stream every
 	/// decoder's device refuses, returns [`MoqError::UnsupportedConfig`] before decoding starts.
 	/// Also fails with [`MoqError::Unsupported`] when [`surface`](MoqVideoDecoderOutput::surface)
-	/// is set on a platform with no surface to expose.
+	/// is set on a platform or decoder that cannot deliver the surface.
 	///
 	/// A [disabled](crate::media::MoqVideo::enabled) rendition returns [`MoqError::NotFound`]: no
 	/// frames are coming.
@@ -1279,8 +1295,8 @@ impl MoqVideoConsumer {
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
-		options.decoder.output = decoder_output(output.surface, HAS_SURFACE)?;
-		options.decoder.backend = output.backend.map(|backend| backend.0.clone()).unwrap_or_default();
+		let backend = output.backend.map(|backend| backend.0.clone()).unwrap_or_default();
+		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
@@ -1365,12 +1381,29 @@ mod decode_tests {
 	}
 
 	#[test]
-	fn surface_is_refused_where_no_variant_exists() {
-		assert!(matches!(decoder_output(true, false), Err(MoqError::Unsupported)));
-		assert_eq!(decoder_output(true, true).unwrap(), moq_video::Output::Native);
-		// The CPU path never depends on a surface variant.
-		assert_eq!(decoder_output(false, false).unwrap(), moq_video::Output::Cpu);
-		assert_eq!(decoder_output(false, true).unwrap(), moq_video::Output::Cpu);
+	fn surface_decode_requires_videotoolbox() {
+		use moq_video::{Output, decode::Backend};
+		assert!(matches!(
+			decoder_output(true, false, Backend::Auto),
+			Err(MoqError::Unsupported)
+		));
+		let videotoolbox = Backend::Named("videotoolbox".into());
+		for backend in [Backend::Auto, Backend::Hardware, videotoolbox.clone()] {
+			assert_eq!(
+				decoder_output(true, true, backend).unwrap(),
+				(Output::Native, videotoolbox.clone())
+			);
+		}
+		for backend in [Backend::Software, Backend::Named("openh264".into())] {
+			assert!(matches!(
+				decoder_output(true, true, backend.clone()),
+				Err(MoqError::Unsupported)
+			));
+			assert_eq!(
+				decoder_output(false, false, backend.clone()).unwrap(),
+				(Output::Cpu, backend)
+			);
+		}
 	}
 
 	#[test]

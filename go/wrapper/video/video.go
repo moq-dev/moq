@@ -97,7 +97,8 @@ type DecoderOutput struct {
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
 	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
 	Start media.DecodeStart
-	// Backend selects the decoder. Nil selects it automatically.
+	// Backend selects the decoder. Nil selects it automatically and may pick the
+	// higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareDecoder for OpenH264.
 	Backend DecoderBackend
 }
 

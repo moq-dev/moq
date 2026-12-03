@@ -1909,7 +1909,10 @@ async def test_decode_video_frame():
     track_name = next(iter(catalog.video))
     rendition = catalog.video[track_name]
 
-    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition)
+    delay = moq.Delay(max=None)
+    output = moq.video.DecoderOutput(delay=delay, backend=moq.video.DecoderBackend.software())
+    assert output == moq.video.DecoderOutput(delay=delay, backend=moq.video.DecoderBackend.software())
+    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):

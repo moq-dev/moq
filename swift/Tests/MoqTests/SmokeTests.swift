@@ -1247,7 +1247,11 @@ final class SmokeTests: XCTestCase {
         let catalog = try XCTUnwrap(nextCatalog)
         let rendition = try XCTUnwrap(catalog.video["camera"])
 
-        let decoder = try await Video.Consumer.subscribe(broadcast: consumer, id: "camera", rendition: rendition)
+        let delay = Delay(min: nil, max: nil)
+        let output = Video.DecoderOutput(delay: delay, backend: .software())
+        XCTAssertEqual(Set([output, Video.DecoderOutput(delay: delay, backend: .software())]).count, 1)
+        let decoder = try await Video.Consumer.subscribe(
+            broadcast: consumer, id: "camera", rendition: rendition, output: output)
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {
