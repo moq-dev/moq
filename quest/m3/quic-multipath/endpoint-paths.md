@@ -55,7 +55,3 @@ known non-zero path's connection ID can cost.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [The frame codecs](/quest/m3/quic-multipath/frames.md) - `path::Id`
