@@ -16191,8 +16191,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/moq-dev/kodecs";
-          rev = "19b63f286fc89f85378290f452ca442616f302fa";
-          sha256 = "0r6c5s77lpxcadx5rr13sdri6vfzac004lhyxvy8vazqj4r0pccc";
+          rev = "9e19fd7d470e95ac32eb6168fd1058c7c766400b";
+          sha256 = "11vg3fhwxjynhhzv20rdccqhr6qqgxavvdrz2a3m17rzxsahrqyb";
         };
         libName = "kodecs_srt";
         authors = [

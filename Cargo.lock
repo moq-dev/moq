@@ -3747,7 +3747,7 @@ dependencies = [
 [[package]]
 name = "kodecs-srt"
 version = "0.1.0"
-source = "git+https://github.com/moq-dev/kodecs?rev=19b63f286fc89f85378290f452ca442616f302fa#19b63f286fc89f85378290f452ca442616f302fa"
+source = "git+https://github.com/moq-dev/kodecs?rev=9e19fd7d470e95ac32eb6168fd1058c7c766400b#9e19fd7d470e95ac32eb6168fd1058c7c766400b"
 dependencies = [
  "aes",
  "aes-kw",

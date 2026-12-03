@@ -18,11 +18,12 @@ use kodecs_srt::connection::{self, ConnectionSettings, DuplexConnection};
 use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
 };
-use kodecs_srt::options::SocketOptions;
+use kodecs_srt::options::{OptionsError, SocketOptions};
 use kodecs_srt::options::StreamId;
 use kodecs_srt::packet::{Packet, ReceivePacketResult, RejectReason};
 use kodecs_srt::protocol::pending_connection::ConnectionResult;
 use kodecs_srt::protocol::pending_connection::connect::Connect;
+use kodecs_srt::settings::ConnInitSettings;
 use kodecs_srt::statistics::SocketStatistics;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -126,6 +127,11 @@ impl Packets {
 			Self::Listener(packets) => Some(Ok(packets.recv().await?)),
 		}
 	}
+}
+
+/// Options kodecs-srt refuses, such as a latency past the handshake's 16-bit field.
+fn invalid_options(err: OptionsError) -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidInput, err)
 }
 
 /// Receive and parse one datagram on a socket bound to an IPv6 address if `ipv6`.
@@ -300,12 +306,13 @@ pub(crate) struct Listener {
 impl Listener {
 	/// Bind `addr` and start listening, with `options` for every connection.
 	pub async fn bind(addr: SocketAddr, options: SocketOptions) -> io::Result<Self> {
+		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 		let socket = Arc::new(UdpSocket::bind(addr).await?);
 		let local_addr = socket.local_addr()?;
 		let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
 		let (responses_tx, responses) = mpsc::unbounded_channel();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(Instant::now(), local_addr, options.into()),
+			listener: MultiplexListener::new(Instant::now(), local_addr, settings),
 			socket,
 			ipv6: local_addr.is_ipv6(),
 			requests: requests_tx,
@@ -479,9 +486,10 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 		SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
 		SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
 	};
-	let socket = Arc::new(UdpSocket::bind(local).await?);
 	let timeout = options.connect.timeout;
-	let mut connect = Connect::new(remote, local.ip(), options.into(), Some(stream_id), rand::random());
+	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
+	let socket = Arc::new(UdpSocket::bind(local).await?);
+	let mut connect = Connect::new(remote, local.ip(), settings, Some(stream_id), rand::random());
 
 	let ipv6 = local.is_ipv6();
 	let handshake = async {

@@ -8,5 +8,5 @@
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_pipeline@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_udl@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#weedle2@5.0.0": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
-  "git+https://github.com/moq-dev/kodecs?rev=19b63f286fc89f85378290f452ca442616f302fa#kodecs-srt@0.1.0": "0r6c5s77lpxcadx5rr13sdri6vfzac004lhyxvy8vazqj4r0pccc"
+  "git+https://github.com/moq-dev/kodecs?rev=9e19fd7d470e95ac32eb6168fd1058c7c766400b#kodecs-srt@0.1.0": "11vg3fhwxjynhhzv20rdccqhr6qqgxavvdrz2a3m17rzxsahrqyb"
 }

@@ -266,7 +266,7 @@ zeroize = { version = "1", features = ["derive"] }
 [patch.crates-io]
 kio = { path = "rs/kio" }
 # NEVER LANDS: kodecs-srt before its first publish (moq-dev/kodecs branch kodecs-srt).
-kodecs-srt = { git = "https://github.com/moq-dev/kodecs", rev = "19b63f286fc89f85378290f452ca442616f302fa" }
+kodecs-srt = { git = "https://github.com/moq-dev/kodecs", rev = "9e19fd7d470e95ac32eb6168fd1058c7c766400b" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`
