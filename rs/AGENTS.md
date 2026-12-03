@@ -11,7 +11,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 - A `Producer` writes and any number of `Consumer`s read via `kio` (clones share state, last drop closes cleanly, `abort(err)` closes with error). A consumer never keeps its producer or parent alive; a parked clone keeping something alive is a bug.
 - Track/group/frame consumers seeing `Error::Dropped` is a bug (find the unfinished producer drop and `abort` with the real cause); lifecycle watchers like `track::Demand` return `Dropped` after `close()` by design.
-- New logic is `poll_*(&kio::Waiter) -> Poll<...>` with `#[cfg_attr(feature = "async", kio::wrapper)]` (document what it resolves to, not registration). A `poll_x` and its async or non-blocking `x` behave identically; different behavior needs a different name. Builds without `async` compile no coroutines (`just rs coroutines`).
+- New logic is `poll_*(&kio::Waiter) -> Poll<...>` with `#[cfg_attr(feature = "async", kio::wrapper)]` (document what it resolves to, not registration). A `poll_x` and its async or non-blocking `x` give the same result for the same state (only waiting differs); different behavior needs a different name. Builds without `async` compile no coroutines (`just rs coroutines`).
 - Fixed-order multi-wait `poll_*` uses `#[kio::machine]` with `wait!`; hand-write when waits sit in loops/branches or yield multiple times. Libraries use `kio`, never `tokio::spawn`, `select!`, `tokio::sync`, or `pin!` inside `kio::wait` (single-value channels are a smell).
 
 # MoQ-Specific Conventions & Testing
