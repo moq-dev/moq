@@ -12,8 +12,12 @@ the slowdown with a measured reason, so the next
 Found in Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793)
 (`a23ea8cc17`), paired against 12-02's `8d36b4c11a` over 3 rounds, so the
 cause lies in one of the 77 commits between them. `protect/datagram_opus160`
-regressed by 58.7% and `protect/grouped_1k` by 16.5%. The small datagram cell
-regressed the most, which points to a fixed cost per protected object.
+regressed by 58.7% and `protect/grouped_1k` by 16.5%. The bench itself changed
+in the window: `datagram_opus160` now advances 20 ms per datagram instead of
+1 ms, and both cells clone `Bytes` inside the timed loop instead of borrowing.
+Before bisecting, run both bench versions on equivalent workloads to separate
+the measurement change from protection cost. If the measurement change explains
+the delta, accept it and delete this quest.
 
 Suspects: [moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)
 (`9ff8b85ab9`, the finished `moq-e2ee-01` format) and

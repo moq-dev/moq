@@ -11,9 +11,10 @@ reason, so the next `Nightly (Rust bench targets)` reports no regression here.
 Found in Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066307793)
 (`a23ea8cc17`), paired against 12-02's `8d36b4c11a` over 3 rounds, so the
 cause lies in one of the 77 commits between them. Of the net target's 1,744 cells, `track_fetch_budgets/history_16384/1` was the one
-confirmed regression, at 26.1%. Only the 16,384-group history regressed, so look
-for work that now scales with retained groups when a frame crosses a fetch's
-max-age deadline.
+confirmed regression, at 26.1%. Only the `history_16384` cell regressed. That cell
+completes 16,384 fetches of the same five groups that every cell builds, so
+look for work that now scales with completed fetches, such as deadlines that
+stay registered after a fetch completes.
 
 Suspects that touch `model/track` in the window:
 [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307) (`499672ad14`),
@@ -24,9 +25,11 @@ Suspects that touch `model/track` in the window:
 [moq-dev/moq#10177](https://github.com/moq-dev/moq/pull/10177) (`73f4f3e273`), and
 [moq-dev/moq#10167](https://github.com/moq-dev/moq/pull/10167) (`d17721756b`).
 
-Bisect with instruction counts (`nix develop --command just rs instructions
-compare <base> --benchmarks <file>`; see [the bench README](/bench/README.md)) rather than wall
-clock, since shared hosts make wall-clock bisects blame the wrong commit. Then
+`just rs instructions` does not count this target (`sh/rs/instructions.sh`
+counts only single-threaded targets without I/O), so bisect with paired
+wall-clock runs, which alternate both builds round by round to cancel host
+drift: `BENCH_BASE=<commit> just gh criterion -p moq-net --features fuzz --bench track -- track_fetch_budgets/history_16384/1`
+([Paired comparison](/bench/README.md#paired-comparison)). Then
 either fix the slowdown, or accept it if the culprit traded the time for
 correctness it needs, recording the culprit, the before/after numbers, and the
 reason in the PR. Confirm the fix with a paired run against the culprit's

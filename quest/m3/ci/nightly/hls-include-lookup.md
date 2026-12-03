@@ -21,9 +21,11 @@ touch shared state on every lookup. The other moq-hls change in the window is
 `1e43d7362d` ([moq-dev/moq#10183](https://github.com/moq-dev/moq/pull/10183),
 which restored `Sync`).
 
-Bisect with instruction counts (`nix develop --command just rs instructions
-compare <base> --benchmarks <file>`; see [the bench README](/bench/README.md)) rather than wall
-clock, since shared hosts make wall-clock bisects blame the wrong commit. Then
+`just rs instructions` does not count this target (`sh/rs/instructions.sh`
+counts only single-threaded targets without I/O), so bisect with paired
+wall-clock runs, which alternate both builds round by round to cancel host
+drift: `BENCH_BASE=<commit> just gh criterion -p moq-hls --bench include -- hls/include/lookup`
+([Paired comparison](/bench/README.md#paired-comparison)). Then
 either fix the slowdown, or accept it if the culprit traded the time for
 correctness it needs, recording the culprit, the before/after numbers, and the
 reason in the PR. Confirm the fix with a paired run against the culprit's

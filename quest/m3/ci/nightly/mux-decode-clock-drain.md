@@ -13,21 +13,15 @@ Found in Nightly [47066307793](https://github.com/moq-dev/moq/actions/runs/47066
 (`a23ea8cc17`), paired against 12-02's `8d36b4c11a` over 3 rounds, so the
 cause lies in one of the 77 commits between them. `decode_clock_drain/flat/4096B/10000` regressed by 11.4%.
 
-Suspects that touch moq-mux in the window:
-[moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436) (`9987317d52`,
-Rust playback stats), [moq-dev/moq#10433](https://github.com/moq-dev/moq/pull/10433)
-(`6105a2544d`, TS PCR and clock steps), [moq-dev/moq#10432](https://github.com/moq-dev/moq/pull/10432)
-(`ad55afde10`), [moq-dev/moq#10304](https://github.com/moq-dev/moq/pull/10304)
-(`89187fb0c6`, raw MPEG-TS passthrough), and [moq-dev/moq#10179](https://github.com/moq-dev/moq/pull/10179)
-(`ec4c9c2d93`, kodecs-h265).
-
-Bisect with instruction counts (`nix develop --command just rs instructions
-compare <base> --benchmarks <file>`; see [the bench README](/bench/README.md)) rather than wall
-clock, since shared hosts make wall-clock bisects blame the wrong commit. Then
-either fix the slowdown, or accept it if the culprit traded the time for
-correctness it needs, recording the culprit, the before/after numbers, and the
-reason in the PR. Confirm the fix with a paired run against the culprit's
-parent ([Paired comparison](/bench/README.md#paired-comparison), with
-`BENCH_BASE` set to that commit).
+The bench compiles only `src/container/decode.rs` (through `#[path]`) plus
+`kio::clock::Instant` and `bytes`, and none of these changed between the two
+commits. One cell out of 18 moving on unchanged source matches the
+layout and runner drift described in [Paired comparison](/bench/README.md#paired-comparison).
+First compare `decode_clock`'s instruction counts against `8d36b4c11a`
+(`nix develop --command just rs instructions compare 8d36b4c11a`; the target is
+counted). If they are flat and a paired rerun on the current `main` passes,
+record it as drift in the [nightly epic](/quest/m3/ci/nightly/README.md) and
+delete this quest. Otherwise, find which dependency change moved the generated
+code.
 
 Public API: none expected. Wire: none.
