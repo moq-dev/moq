@@ -82,8 +82,8 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
-# The benches run on the `fuzz` module's plaintext crypto, all but `endpoint_tls`, which runs
-# the process's rustls provider.
+# The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
+# `endpoint_tls` group, which runs the process's rustls provider.
 [[bench]]
 name = "streams"
 harness = false

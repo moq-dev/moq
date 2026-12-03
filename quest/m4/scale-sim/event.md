@@ -24,8 +24,9 @@ Recommended:
   a live event costs most.
 - Report what the null cipher hides beside the results: per-packet AEAD and
   header-protection cost, and per-handshake TLS cost times the join burst's
-  rate, measured separately. The `kuic` benches run plaintext today, so
-  this needs the real-crypto benches planned in
+  rate, measured separately. `endpoint_tls/handshake` counts a real TLS
+  handshake; the rest of the `kuic` benches run plaintext, and the isolated
+  AEAD and header-protection benches are planned in
   [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md)
   (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).
 - It never gates a merge; a regression past the series' noise files work the
@@ -34,4 +35,4 @@ Recommended:
 ## Required
 
 - [A simulated viewer costs as little as its real session does](/quest/m4/scale-sim/viewer-cost.md) - the viewer ceiling this runs at
-- [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md) - the real AEAD, header-protection, and handshake benches the cipher cost comes from
+- [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md) - the isolated AEAD and header-protection benches the per-packet cipher cost comes from

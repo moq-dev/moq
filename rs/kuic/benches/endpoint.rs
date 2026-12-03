@@ -131,8 +131,8 @@ fn bench_tls(c: &mut Criterion<ThreadCpu>) {
 			BatchSize::PerIteration,
 		);
 	});
-	// Streams of full packets, as `send_write_counted` sends on plaintext crypto, so sealing and
-	// opening them is most of what is counted.
+	// Streams of full packets, the 16 of 64 KiB `send_write_counted` sends on plaintext crypto
+	// (there in 16 KiB writes), so sealing and opening them is most of what is counted.
 	let data = bytes::Bytes::from(vec![0x5a; 64 << 10]);
 	let mut pair = None;
 	group.throughput(Throughput::Bytes((COUNTED * data.len()) as u64));
