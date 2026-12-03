@@ -131,7 +131,7 @@ impl Copy {
 				self.cached.insert(key);
 			}
 			Op::Skip(start, end) => drop(self.track.skip_received(start..end)),
-			Op::Drop(start, end) => self.track.drop_received(start..end),
+			Op::Drop(start, end) => self.track.drop_received(start..end, Vec::new()),
 			Op::Old(start, end) => drop(self.track.give_up(start..end, Hole::stale(Duration::from_secs(1)))),
 			Op::Evict(key) => match self.cached.remove(&key) {
 				true => self.track.evict(key),
