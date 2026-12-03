@@ -802,7 +802,7 @@ export default class MoqWatch extends HTMLElement {
 const SYNC_OBSERVED = ["delay", "cap"] as const;
 
 // Parse a `<moq-sync>` delay: as `<moq-watch>`'s, except "instant", which a shared timeline can't honor.
-function parseGroupDelay(value: string | null): Delay {
+function parseGroupDelay(value: string | null): Exclude<Delay, "instant"> {
 	if (value === null) return "auto";
 	const trimmed = value.trim();
 	if (trimmed === "auto") return trimmed;
@@ -828,6 +828,11 @@ function enclosingSync(element: Element): MoqSync | undefined {
 		const root = node.getRootNode();
 		// A shadow root is never the node itself; a detached `<a href>` is its own root, with a string `host`.
 		const shadow = root !== node && "host" in root ? (root as ShadowRoot) : undefined;
+		// A child of an open shadow host that no slot takes isn't rendered, so no group holds it. A closed
+		// one can't be told apart, so its children are walked through the host; a `<moq-sync>`'s default
+		// slot takes every child not named for another.
+		const host = node.parentElement;
+		if (!node.assignedSlot && host?.shadowRoot && !(host instanceof MoqSync)) return undefined;
 		const parent = node.assignedSlot ?? node.parentElement ?? shadow?.host ?? null;
 		if (!parent) return undefined;
 		if (parent instanceof MoqSync) return parent;
@@ -862,7 +867,7 @@ export class MoqSync extends HTMLElement {
 
 	/** The group's settings, which its members' own `delay` gives way to. */
 	readonly controls = {
-		delay: new Signal<Delay>("auto"),
+		delay: new Signal<Exclude<Delay, "instant">>("auto"),
 		cap: new Signal<Duration>(DELAY_MAX),
 	};
 
@@ -959,11 +964,11 @@ export class MoqSync extends HTMLElement {
 	}
 
 	/** How far the group trails its members' live edge: `"auto"` holds each member's own measured target. */
-	get delay(): Delay {
+	get delay(): Exclude<Delay, "instant"> {
 		return this.controls.delay.peek();
 	}
 
-	set delay(value: Delay) {
+	set delay(value: Exclude<Delay, "instant">) {
 		if (!Duration.is(value) && typeof value !== "string")
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
 		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));

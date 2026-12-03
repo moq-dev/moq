@@ -22,10 +22,10 @@ export class MoqSync extends HTMLElement {
 	connectedCallback(): void;
 	readonly controls: {
 		cap: Signals.Signal<Clock.Duration>;
-		delay: Signals.Signal<Delay>;
+		delay: Signals.Signal<Exclude<Delay, "instant">>;
 	};
-	get delay(): Delay;
-	set delay(value: Delay);
+	get delay(): Exclude<Delay, "instant">;
+	set delay(value: Exclude<Delay, "instant">);
 	disconnectedCallback(): void;
 	static observedAttributes: readonly ["delay", "cap"];
 	get sync(): Sync;

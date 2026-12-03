@@ -290,6 +290,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		expect(watch.getAttribute("out-of-sync")).toBeNull();
 	} finally {
 		globalThis.reportError = report;
+		watch.disconnectedCallback();
 		watch.signals.close();
 		group.sync.close();
 	}
@@ -306,13 +307,15 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 		assignedSlot?: unknown;
 		sync: { in: { sync: { peek(): unknown } } };
 		connectedCallback(): void;
+		disconnectedCallback(): void;
 		signals: { close(): void };
 	};
 	const group = new MoqSync();
 	const watch = new MoqWatch();
 	try {
-		// Its component hasn't rendered yet: no slot, no group above it.
-		watch.parentElement = { parentElement: null, getRootNode: () => document };
+		// Its component, inside the group, has an open shadow root that renders no slot yet: the watch
+		// isn't rendered, so the group above doesn't hold it.
+		watch.parentElement = { parentElement: group, shadowRoot: {}, getRootNode: () => document };
 		watch.connectedCallback();
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBeUndefined();
@@ -323,6 +326,7 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
 	} finally {
+		watch.disconnectedCallback();
 		watch.signals.close();
 		group.sync.close();
 	}
