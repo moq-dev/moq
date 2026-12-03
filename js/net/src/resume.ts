@@ -1812,7 +1812,17 @@ class Reader implements ResumeSource {
 		const at = delivered.runEnd(0n) ?? 0n;
 		for (const copy of this.#copies) hooks.fold(copy.sub, at);
 		const serving = this.#serving();
-		this.#collectDrops(serving);
+		if (serving) {
+			// A received stale run queued here that a new upstream subscription superseded since is
+			// unknown again: the copy no longer holds it.
+			for (const run of this.#drops) {
+				if (!run.received) continue;
+				const held = hooks.staleHeld(serving.sub, run.start, run.end);
+				for (const gap of runGaps(held, run.start, run.end))
+					this.#drops = removeRun(this.#drops, gap.start, gap.end);
+			}
+			this.#collectDrops(serving);
+		}
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
 		const feeding = this.#feeding(serving);
@@ -1922,16 +1932,7 @@ class Reader implements ResumeSource {
 	// Queue every run the serving copy gave up since the last call. An ordered read calls it before
 	// the copy hands out a group too: that hand-out folds the copy's record past the keys below it,
 	// where it would no longer report a run it gave up there, as the Rust `take_drops_below` finds.
-	#collectDrops(serving: Copy | undefined): void {
-		if (!serving) return;
-		// A received stale run queued here that a new upstream subscription superseded since is
-		// unknown again: the copy no longer holds it.
-		for (const run of this.#drops) {
-			if (!run.received) continue;
-			const held = hooks.staleHeld(serving.sub, run.start, run.end);
-			for (const gap of runGaps(held, run.start, run.end))
-				this.#drops = removeRun(this.#drops, gap.start, gap.end);
-		}
+	#collectDrops(serving: Copy): void {
 		for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
 			this.#queueDrop(serving, dropped);
 		}
