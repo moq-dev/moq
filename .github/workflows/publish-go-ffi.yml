@@ -2,15 +2,6 @@ name: Publish Go FFI
 
 on:
   workflow_call:
-    secrets:
-      APP_CLIENT_ID:
-        required: false
-      APP_PRIVATE_KEY:
-        required: false
-      R2_ACCESS_KEY_ID:
-        required: false
-      R2_SECRET_ACCESS_KEY:
-        required: false
     inputs:
       version:
         type: string

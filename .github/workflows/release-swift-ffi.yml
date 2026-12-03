@@ -54,9 +54,7 @@ jobs:
     needs: [build, blockers]
     if: github.ref_type == 'tag'
     uses: ./.github/workflows/publish-swift-ffi.yml
-    secrets:
-      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    secrets: inherit # zizmor: ignore[secrets-inherit] same-commit publisher reads credentials in its protected environment
     with:
       version: ${{ needs.build.outputs.version }}
     permissions:
