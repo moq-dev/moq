@@ -973,7 +973,7 @@ test("watch property and UI state reflects without resetting a selected publish 
 					watch.name = "detached";
 				});
 				const clone = watch.cloneNode() as typeof watch;
-				const clonedName = clone.name;
+				const clonedName = clone.name.toString();
 				clone.signals.close();
 				const duration = watch.stretch.mul(1e23);
 				watch.delay = duration;
