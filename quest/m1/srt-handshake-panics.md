@@ -56,7 +56,7 @@ Guidance:
 - Per the fork's 2026-11-30 decision, `kodecs-srt` holds srt-protocol's
   sans-io state machines, and srt-tokio's `tokio` driver moves into `moq-srt`
   as a private module pointed at it.
-- Follow the [kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md) new-crate pattern (now in kodecs's `.release-plz.toml`):
+- Follow the [kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md) new-crate pattern (also summarized in kodecs's `.release-plz.toml` comment):
   `kodecs-srt` keeps its own version line from `0.1.0`, its kodecs PR lands
   first with `release = false` in kodecs's `.release-plz.toml`, and the
   maintainer publishes the first version by hand. The moq PR that switches
