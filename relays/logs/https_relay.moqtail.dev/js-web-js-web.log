@@ -1,20 +1,26 @@
 [page] negotiated protocol: moqt-22
-[page] announced: broadcast=moqtail/ch06 active=true
-[page] announced: broadcast=moqtail/ch05 active=true
-[page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=moqtail/ch01 active=true
-[page] announced: broadcast=moqtail/ch03 active=true
 [page] announced: broadcast=moqtail/ch07 active=true
-[page] announced: broadcast=moqtail/ch07_vod active=true
-[page] announced: broadcast=moqtail/testsrc active=true
-[page] announced: broadcast=moqtail/ch07_all active=true
 [page] announced: broadcast=moqtail/ch04 active=true
-[page] announced: broadcast=moqtail/ch00 active=true
-[page] announced: broadcast=moqtail/ch02 active=true
+[page] subscribe_namespace written: requestId=0
 [page] announced: broadcast=moqtail/ch00_all active=true
-[page] announced: broadcast=smoke-js-web-4425-22474.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4425-22474.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4425-22474.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4425-22474.hang track=catalog.json
-[page] announced: broadcast=smoke-js-web-4425-22474.hang rerouted
-decoded 0 frames from smoke-js-web-4425-22474.hang (vite)
+[page] announced: broadcast=moqtail/ch01 active=true
+[page] announced: broadcast=moqtail/ch05 active=true
+[page] announced: broadcast=moqtail/ch07_all active=true
+[page] announced: broadcast=moqtail/ch03 active=true
+[page] announced: broadcast=moqtail/ch02 active=true
+[page] announced: broadcast=moqtail/testsrc active=true
+[page] announced: broadcast=moqtail/ch00 active=true
+[page] announced: broadcast=moqtail/ch07_vod active=true
+[page] announced: broadcast=moqtail/ch06 active=true
+[page] announced: broadcast=smoke-js-web-4369-4054.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4369-4054.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4369-4054.hang track=catalog.json
+[page] announced: broadcast=smoke-js-web-4369-4054.hang rerouted
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4369-4054.hang track=catalog.json
+[page] announced: broadcast=probe-warm-3295904-26674 active=true
+[page] announced: broadcast=probe-warm-3295904-26674 rerouted
+[page] announced: broadcast=probe-warm-3296009-31353 active=true
+[page] announced: broadcast=probe-warm-3296009-31353 rerouted
+[page] announced: broadcast=probe-warm-3295904-26674 rerouted
+[page] announced: broadcast=probe-warm-3296009-31353 rerouted
+decoded 0 frames from smoke-js-web-4369-4054.hang (vite)
