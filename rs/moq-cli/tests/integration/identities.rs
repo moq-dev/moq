@@ -398,7 +398,7 @@ async fn wake(viewer: &origin::Consumer, routes: &mut origin::Routes, path: &str
 	let first = cold.track(track).unwrap().subscribe(None).await;
 	if let Ok(mut first) = first {
 		assert!(
-			tokio::time::timeout(Duration::from_secs(10), first.recv_group())
+			kio::clock::timeout(Duration::from_secs(10), first.recv_group())
 				.await
 				.expect("the first subscription hung")
 				.is_err(),

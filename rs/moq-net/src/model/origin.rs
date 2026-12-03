@@ -3303,9 +3303,7 @@ struct RouteControl {
 
 impl RouteControl {
 	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<Request>) -> Self {
-		let identity = announcement
-			.identity()
-			.expect("a route just inserted has its entries");
+		let identity = announcement.identity().expect("a route just inserted has its entries");
 		Self {
 			options,
 			identity,
@@ -3509,10 +3507,7 @@ impl Claim {
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped.
 	pub fn announce(&self) -> Result<(), Error> {
 		let control = self.state.control.lock();
-		self.state
-			.announcement
-			.update_if(control.info(), |_| true)
-			.map(|_| ())
+		self.state.announcement.update_if(control.info(), |_| true).map(|_| ())
 	}
 
 	/// Hide the claim from everyone, local and remote alike, keeping its identity:
@@ -14939,7 +14934,11 @@ mod tests {
 			let pending = consumer.request(path, None);
 			let published = queued(&claim).await.route(RouteOptions::default()).unwrap();
 			let resolved = pending.await.unwrap();
-			assert_eq!(resolved.info().identity, Some(published.identity()), "{path}: resolved the job");
+			assert_eq!(
+				resolved.info().identity,
+				Some(published.identity()),
+				"{path}: resolved the job"
+			);
 			published
 		};
 
