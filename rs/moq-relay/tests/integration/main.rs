@@ -47,6 +47,8 @@ mod shutdown_signal;
 mod smoke;
 #[cfg(feature = "test-support")]
 mod stack;
+#[cfg(feature = "test-support")]
+mod stats_cache;
 mod tenant_matrix;
 mod upstream_links;
 mod wire_stats;
