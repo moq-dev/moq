@@ -255,17 +255,40 @@ def run():
                 stop(child)
 
         # Feed the microphone independently of the sink that plays it back.
-        subprocess.run(["pactl", "load-module", "module-null-sink", "sink_name=mic", "rate=48000"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            ["pactl", "load-module", "module-null-sink", "sink_name=mic", "rate=48000"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         subprocess.run(["pactl", "set-default-source", "mic.monitor"], check=True)
         subprocess.run(["pactl", "set-default-sink", "moq-null"], check=True)
-        tone = spawn("mic-tone", [
-            "ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-            "-ac", "1", "-f", "s16le", "-",
-        ], stdout=subprocess.PIPE)
-        spawn("mic-feed", ["pacat", "--playback", "--device=mic", "--rate=48000", "--channels=1",
-                           "--format=s16le"], stdin=tone.stdout)
+        tone = spawn(
+            "mic-tone",
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+        )
+        spawn(
+            "mic-feed",
+            ["pacat", "--playback", "--device=mic", "--rate=48000", "--channels=1", "--format=s16le"],
+            stdin=tone.stdout,
+        )
         tone.stdout.close()
         tone.stdout = None
+
         def client(label, path, *flags, **kwargs):
             return spawn(label, [args.moq, "--connect", args.url, "--broadcast", path, *flags], **kwargs)
 
