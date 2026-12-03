@@ -14992,6 +14992,18 @@ impl Subscriber {
 		}
 	}
 
+	/// Pass every key below `end` for good, as an ordered read does once it returns a gap ending
+	/// there: no group below it is handed out after the gap, and no fill still owes one.
+	fn pass_gap(&mut self, end: u64) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.skip_ordered(end);
+				cursor.record.delivered.forget_below(end);
+			}
+			Inner::Resume(..) => self.skip_ordered(end),
+		}
+	}
+
 	/// Pass groups another route copy handed out, preserving the arrival cursor and bounds.
 	pub(super) fn skip_ordered(&mut self, floor: u64) {
 		match &mut self.inner {
@@ -16758,7 +16770,7 @@ impl Ordered {
 	/// Returns `Ok(Some(item))` when a group or gap is available, `Ok(None)` when the track is
 	/// finished (including an abort after its declared end settled, see [`Producer::abort`])
 	/// or the ranges are read, or the error when the track has been aborted short of its end.
-	/// Every gap is returned before the end, even a clean one.
+	/// Every gap below the declared end is returned before the end, even a clean one.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
 		if idle::Idle::parked(&self.idle, Rest::Pending, waiter) {
@@ -16796,6 +16808,14 @@ impl Ordered {
 		// After the read, which judged what it walked past: a group it handed out leaves only
 		// what that queued, and anything else judges the live edge for the gaps it parks on.
 		self.find_gap(!matches!(read, Poll::Ready(Ok(Some(_)))), waiter);
+		// No group exists at or past the declared end, so no gap there is owed: a drop the
+		// publisher recorded there before it finished goes unreported, as a peer past its
+		// SUBSCRIBE_END never names one.
+		if !self.gaps.is_empty()
+			&& let Some(fin) = self.inner.final_key()
+		{
+			self.forget_gaps(fin..u64::MAX);
+		}
 		match read {
 			Poll::Ready(Ok(Some(group))) => {
 				let key = group.start;
@@ -16830,7 +16850,8 @@ impl Ordered {
 				Some(item) => Poll::Ready(Ok(Some(item))),
 				None => Poll::Pending,
 			},
-			// Every gap is returned before the end, but none past a group still held.
+			// Every gap below the declared end is returned before the end, but none past a group
+			// still held.
 			Poll::Ready(end) => match self.lowest_gap() {
 				Some((at, span)) if !self.held_below(span.start) => {
 					let resume = span.end;
@@ -16891,19 +16912,12 @@ impl Ordered {
 				return Poll::Ready(Err(err));
 			}
 		}
-		loop {
-			let read = self.inner.poll_next_group(waiter);
-			if let Poll::Ready(Ok(Some(group))) = &read {
-				// Handed out, or passed, so no later cut or drop of it is a gap.
-				self.inner.settle(group.start);
-				// A group created after this read gave up its key, as a publisher may after a
-				// drop, is never returned: the gap said it would not be.
-				if group.start < self.at {
-					continue;
-				}
-			}
-			return read;
+		let read = self.inner.poll_next_group(waiter);
+		if let Poll::Ready(Ok(Some(group))) = &read {
+			// Handed out, so no later cut or drop of it is a gap.
+			self.inner.settle(group.start);
 		}
+		read
 	}
 
 	/// The lowest run of a gap the placed ranges cover now, as the gap's key in `gaps` and the
@@ -16911,14 +16925,6 @@ impl Ordered {
 	/// they exclude waits, in case they widen again, and so does one only a range still to be
 	/// placed may name, as a held group does.
 	fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
-		// No group exists at or past the declared end, so no gap there is owed: a drop the
-		// publisher recorded there before it finished goes unreported, as a peer past its
-		// SUBSCRIBE_END never names one.
-		if !self.gaps.is_empty()
-			&& let Some(fin) = self.inner.final_key()
-		{
-			self.forget_gaps(fin..u64::MAX);
-		}
 		// The fields borrow apart, so the map is walked in place and the walk stops at the
 		// first gap the ranges cover.
 		let mut budget = None;
@@ -17042,6 +17048,7 @@ impl Ordered {
 		// Told once: no later drop of these keys is a gap again.
 		self.inner.settle_range(range.clone());
 		let landed = self.inner.landed(range.clone());
+		self.inner.pass_gap(range.end);
 		Item::Gap { range, error, landed }
 	}
 
@@ -29218,6 +29225,38 @@ mod test {
 			["group 0"],
 			"the end is clean, with no gap past it"
 		);
+	}
+
+	/// A gap returned is final: a group the publisher creates there afterwards, whether the
+	/// gap went out alone or below a group the read holds, is never returned after it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn no_group_follows_its_gap() {
+		let producer = track_producer("test", None);
+		let mut ordered = producer.subscribe(replay()).ordered();
+		put(&producer, 0, None);
+		producer.drop_groups(1..2);
+		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "pending"]);
+		put(&producer, 1, None);
+		put(&producer, 2, None);
+		assert_eq!(items(&mut ordered), ["group 2", "pending"], "alone");
+
+		let producer = track_producer("test", None);
+		let mut ordered = producer.subscribe(replay()).ordered();
+		put(&producer, 0, None);
+		producer.drop_groups(1..2);
+		put(&producer, 3, None);
+		let group = |item: Option<Result<Option<Item>>>| match item {
+			Some(Ok(Some(Item::Group(group)))) => group.start,
+			_ => panic!("a group"),
+		};
+		assert_eq!(group(ordered.next_item().now_or_never()), 0);
+		assert!(
+			matches!(ordered.next_item().now_or_never(), Some(Ok(Some(Item::Gap { range, .. }))) if range == (1..2)),
+			"the gap goes first, holding group 3"
+		);
+		put(&producer, 1, None);
+		assert_eq!(items(&mut ordered), ["group 3", "pending"], "below a held group");
 	}
 
 	/// A gap returned is told once: a later drop of the same keys, even a final one that would

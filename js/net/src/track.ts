@@ -2239,6 +2239,9 @@ export class Producer {
 	// also ends the groups still arriving in it with its error, so their readers settle now
 	// rather than once the stream's reset lands. A skip names nothing produced.
 	#drop(start: bigint, end: bigint, hole: Hole, open = false): Run[] {
+		// Nothing at or past the end exists to give up, and a reader would ask for it again.
+		const declared = this.#state.end.peek()?.at;
+		if (hole.reason !== "skip" && declared !== undefined) end = min(end, finalKey(declared));
 		if (start >= end) return [];
 		const skipped =
 			hole.reason === "skip"
@@ -2285,17 +2288,20 @@ export class Producer {
 			if (entry.group.closed.peek() === undefined)
 				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
-		if (this.#wire) {
+		// Nothing at or past the end exists to ask for.
+		const declared = this.#state.end.peek()?.at;
+		const lost = declared === undefined ? end : min(end, finalKey(declared));
+		if (this.#wire && start < lost) {
 			this.#wire.dropped ??= [];
 			const dropped = this.#wire.dropped;
-			insertRun(dropped, start, end);
+			insertRun(dropped, start, lost);
 			if (dropped.length > MAX_RUNS) dropped.shift();
 		}
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
 		// the feed for one looks again, rather than on its next change.
-		for (const sink of this.#sinks) {
-			lose(sink, start, end);
+		for (const sink of start < lost ? this.#sinks : []) {
+			lose(sink, start, lost);
 			if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
 		}
 		this.#endLargest();
@@ -3605,6 +3611,12 @@ export class Producer {
 		const cut = frame === 0 ? undefined : this.#cached.get(group)?.group;
 		if (cut) hooks.limitGroup(cut, frame);
 		const declared: End = { at: { group, frame }, error, tail };
+		// Nothing at or past the end exists: a drop or stale verdict recorded there before the end was
+		// known is forgotten, or a reader would ask for what can never arrive.
+		if (this.#wire?.dropped) this.#wire.dropped = removeRun(this.#wire.dropped, final, UNBOUNDED);
+		for (const run of [...this.#state.drops.overlapping(final, UNBOUNDED)]) {
+			if (run.reason !== "skip") this.#setDrops(max(run.start, final), run.end);
+		}
 		for (const state of [this.#state, ...this.#sinks]) state.end.set(declared);
 		this.#endLargest();
 	}
@@ -3642,7 +3654,7 @@ export class Producer {
 	 * readers' `finished()` rejects.
 	 *
 	 * Not terminal: groups below the end may still be written. Readers end once the live edge
-	 * reaches it.
+	 * reaches it. A drop given at or past the end is forgotten: nothing there exists to give up.
 	 */
 	finish(): Finished {
 		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
@@ -7417,8 +7429,16 @@ export class Subscriber {
 		}
 	}
 
+	// The first group the track's declared end excludes whole, undefined while it is open ended.
+	#finalKey(): bigint | undefined {
+		if (this.#resume) return this.#resume.finalKey();
+		const end = this.#state.end.peek()?.at;
+		return end && finalKey(end);
+	}
+
 	// The synchronous half of #nextItem: the next group, or a gap the read gave up on below it,
-	// as the Rust `Ordered::poll_item` merges them. Every gap goes out before the end.
+	// as the Rust `Ordered::poll_item` merges them. Every gap below the declared end goes out
+	// before the end.
 	#tryItem(): ItemRecv {
 		let items = this.#items;
 		if (!items) {
@@ -7428,6 +7448,11 @@ export class Subscriber {
 		}
 		const read = this.#readHeld(items);
 		this.#findGaps(items);
+		// No group exists at or past the declared end, so no gap there is owed: a drop the publisher
+		// recorded there before it finished goes unreported, as a peer past its SUBSCRIBE_END never
+		// names one.
+		const final = items.gaps.length > 0 ? this.#finalKey() : undefined;
+		if (final !== undefined) items.gaps = removeRun(items.gaps, final, UNBOUNDED);
 		switch (read.kind) {
 			case "group": {
 				const key = read.group.start;
@@ -7446,7 +7471,8 @@ export class Subscriber {
 				this.#fold(this.#delivered.runEnd(0n) ?? 0n);
 				return read;
 			}
-			// Every gap goes out before the end, but none past a group still held.
+			// Every gap below the declared end goes out before the end, but none past a group still
+			// held.
 			case "done":
 			case "error": {
 				const lowest = this.#lowestGap(items);

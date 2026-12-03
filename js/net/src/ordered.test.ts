@@ -178,10 +178,44 @@ test("the last gap goes out before the end, and the read then ends", async () =>
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
 	drop(local, 1n, 2n);
+	put(local, 2n);
 	local.finish();
-	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)"]);
+	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)", "group 2"]);
 	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
 	expect(end).toBeUndefined();
+});
+
+test("a drop past the end names nothing, as a relay past its SUBSCRIBE_END agrees", async () => {
+	const local = new TrackProducer("test");
+	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(local, 0n);
+	drop(local, 1n, 2n);
+	local.finish();
+	expect(items(read)).toEqual(["group 0"]);
+	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
+	expect(end).toBeUndefined();
+});
+
+test("no group follows its gap, whether the gap went out alone or below a held group", () => {
+	const alone = new TrackProducer("test");
+	const first = alone.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(alone, 0n);
+	drop(alone, 1n, 2n);
+	expect(items(first)).toEqual(["group 0", "gap 1..2 (not found)"]);
+	put(alone, 1n);
+	put(alone, 2n);
+	expect(items(first)).toEqual(["group 2"]);
+
+	const held = new TrackProducer("test");
+	const second = held.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(held, 0n);
+	drop(held, 1n, 2n);
+	put(held, 3n);
+	expect(second.tryNextItem()?.kind).toBe("group");
+	const gap = second.tryNextItem();
+	expect(gap?.kind === "gap" && [gap.start, gap.end]).toEqual([1n, 2n]);
+	put(held, 1n);
+	expect(items(second)).toEqual(["group 3"]);
 });
 
 test("a gap is returned once, even when a later drop names it again", () =>
