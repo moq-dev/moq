@@ -421,7 +421,7 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 	// end, and policy, counted separately from time-containment ranges in {@link #ranges}.
 	#exact = new Map<string, { group: bigint; end: bigint | undefined; policy: Policy; count: number }>();
 	// Each time start a received copy's readers wait on, and who to notify if it is refused.
-	#asks = new Map<bigint, Set<(error: Error) => void>>();
+	#asks = new Map<bigint, Set<(time: bigint, error: Error) => void>>();
 	// The live joins a received copy's readers wait on, by lag and end, each budget they wait under
 	// and the answer tick each began waiting at counted: see {@link joins}.
 	#joins = new Map<
@@ -504,7 +504,7 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 	 * Register or withdraw a reader waiting on `time`. The first or last reader changes {@link asks}
 	 * and wakes the aggregate's watchers. Mirrors the Rust `Subscriptions::ask`.
 	 */
-	ask(time: bigint, refuse: (error: Error) => void, waits: boolean): void {
+	ask(time: bigint, refuse: (time: bigint, error: Error) => void, waits: boolean): void {
 		const held = this.#asks.get(time);
 		if (waits) {
 			if (held) {
@@ -524,7 +524,7 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 		const held = this.#asks.get(time);
 		if (!held) return;
 		this.#asks.delete(time);
-		for (const refuse of held) refuse(error);
+		for (const refuse of held) refuse(time, error);
 		this.#revision.update((revision) => revision + 1);
 	}
 

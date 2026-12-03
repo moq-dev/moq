@@ -825,7 +825,7 @@ class TrackState {
 	asks: bigint[] = [];
 	joins: JoinAsk[] = [];
 	// The stable callback its reader registers for each outstanding time start.
-	refuseTime?: (error: Error) => void;
+	refuseTime?: (time: bigint, error: Error) => void;
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
@@ -4758,7 +4758,10 @@ export class Subscriber {
 		this.name = name;
 		this.#state = state;
 		state.reads = (key) => this.#reading(key);
-		state.refuseTime = (error) => {
+		state.refuseTime = (time, error) => {
+			// Another recovery may have placed this start since the reader last polled.
+			this.#settle();
+			if (!state.asks.includes(time)) return;
 			this.#refusal = error;
 			this.#ask();
 			state.timelineChanged.update((revision) => revision + 1);

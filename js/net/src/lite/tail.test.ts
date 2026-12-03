@@ -568,6 +568,55 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 	subscriber.close();
 });
 
+test("lite-07 a delivered containing group wins over a time probe refusal", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version, null, {
+		start: 4n,
+	});
+	try {
+		const edge = { position: { group: 4n, frame: 0 }, ended: true };
+		await respond({ start: answer(version, 4n, 0n, edge) });
+		const last = groupStream(subscriber, 4n);
+		last.finish();
+		await last.handled;
+		await respond({ end: new SubscribeEnd(5n) });
+		expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+		const probe = async (time: bigint) => {
+			const waiting = track.subscribe({ ranges: [{ start: time, end: time }] });
+			const opening = accept();
+			expect(await settlesWithin(opening, clock)).toBe(true);
+			const stream = await opening;
+			if (!stream) throw new Error("the reader never opened a time probe");
+			expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(stream.reader, version);
+			expect(ask.ranges?.map((range) => range.start)).toEqual([{ time }]);
+			return { waiting, stream, id: ask.id };
+		};
+		const refused = await probe(3n);
+		const recovery = await probe(2n);
+		await encodeSubscribeResponse(recovery.stream.writer, { start: answer(version, 2n, 0n, edge) }, version);
+		await encodeSubscribeResponse(recovery.stream.writer, { end: new SubscribeEnd(5n) }, version);
+		await recovery.stream.writer.close();
+		const containing = groupStream(subscriber, 2n, recovery.id);
+		containing.write("2.0");
+		containing.finish(4n);
+		await containing.handled;
+		expect(await readAll(await recovery.waiting.recvGroup())).toEqual(["2.0"]);
+
+		// The reader for time 3 has yet to poll since the group covering [2, 4) arrived.
+		refused.stream.writer.reset(new StreamError(StreamCode.NotFound));
+		await settle();
+		expect(await readAll(await refused.waiting.recvGroup())).toEqual(["2.0"]);
+		expect(await refused.waiting.recvGroup()).toBeUndefined();
+		await fin();
+	} finally {
+		reader.close();
+		subscriber.close();
+	}
+});
+
 test("lite-07 a late bounded time reader ends on an empty track without START", async () => {
 	using clock = manual();
 	const version = Version.DRAFT_07;
