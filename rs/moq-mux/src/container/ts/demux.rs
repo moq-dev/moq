@@ -182,6 +182,12 @@ impl Demux {
 
 	/// No input follows: release the storage that held a partial packet for the next push.
 	pub fn finish(&mut self) {
+		// At EOF a partial packet is discarded. A whole packet still waiting to route
+		// belongs to the replacement identity, which grades its own input.
+		let (mut cursor, mut framer) = self.cursor();
+		if self.peek(&mut cursor, &mut framer).is_none() {
+			self.health.drained(&self.scratch, self.scratch.len());
+		}
 		self.scratch = Vec::new();
 		self.arrivals = VecDeque::new();
 	}

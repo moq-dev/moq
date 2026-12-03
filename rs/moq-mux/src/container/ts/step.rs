@@ -535,6 +535,10 @@ impl Ahead {
 						&& let Some(pmt) = Pmt::parse(&section)
 						&& Some(pmt.program_number) == routes.program
 					{
+						if pmt.pcr_pid.is_none() && self.pcr {
+							// The outstanding PCR vote can no longer arrive.
+							return Some(Err(end));
+						}
 						self.revise(&pmt, routes);
 					}
 				}
@@ -545,6 +549,14 @@ impl Ahead {
 			};
 			let marks = Marks::read(pkt, self.clock_pid, source.is_some_and(routes.timed), &self.headers);
 
+			if self.pcr && marks.flagged {
+				// The break declares a forward splice. Only streams rewinding make it a restart.
+				if matches!(self.stepped, Some((Way::Leap, _))) {
+					return Some(Err(end));
+				}
+				self.stepped = None;
+				self.pcr = false;
+			}
 			if self.pcr
 				&& let (Some(value), Some(last)) = (marks.pcr, last_pcr)
 			{
@@ -599,7 +611,9 @@ impl Ahead {
 		let clock = pmt.pcr_pid.map(|pid| pid.as_u16());
 		if clock != self.clock_pid {
 			self.clock_pid = clock;
-			self.pcr = self.stepped.is_some();
+			if clock.is_some() {
+				self.pcr = self.stepped.is_some();
+			}
 			self.since = None;
 		}
 		let new = Listing::table(pmt);

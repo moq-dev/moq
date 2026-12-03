@@ -11726,6 +11726,54 @@ pub(super) mod test {
 	}
 
 	#[test]
+	fn a_flagged_remapped_clock_splices_a_leap_and_confirms_a_rewind() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for rewind in [false, true] {
+			let (_consumer, _catalog, mut import) = import_new();
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)])
+				.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+				.packet(PCR_PID, Flags::pcr(500 * MS));
+			mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+			mux.pmt_at(1, 0x20, 1, 0x111, &[(MP2, 0x62, &[])], 0);
+			let (pts, pcr) = if rewind { (45_000, MS) } else { (1_890_000, 20_500 * MS) };
+			mux.out.extend(mp2_pes(0x62, 0, pts, [0xcc, 0xdd]));
+			mux.packet(0x111, Flags::pcr(pcr).discontinuity());
+			let step = import.decode_or_restart(&mux.out).unwrap().map(|restart| restart.step);
+			if rewind {
+				assert!(matches!(step, Some(super::super::Step::Rewind { flagged: true, .. })));
+			} else {
+				assert!(step.is_none());
+				assert_eq!(import.demux.held(), 0);
+			}
+		}
+	}
+
+	#[test]
+	fn withdrawing_the_pcr_settles_its_outstanding_vote() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for pcr_voted in [false, true] {
+			let (_consumer, _catalog, mut import) = import_new();
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)])
+				.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+				.packet(PCR_PID, Flags::pcr(500 * MS));
+			mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+			if pcr_voted {
+				mux.packet(PCR_PID, Flags::pcr(0));
+			} else {
+				mux.out.extend(mp2_pes(0x61, 1, 1_890_000, [0xaa, 0xbb]));
+			}
+			mux.pmt_at(1, 0x20, 1, 0x1fff, &[(MP2, 0x62, &[])], 0);
+			mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
+			assert_eq!(import.decode_or_restart(&mux.out).unwrap().is_some(), pcr_voted);
+			if !pcr_voted {
+				assert_eq!(import.demux.held(), 0);
+			}
+		}
+	}
+
+	#[test]
 	fn indistinguishable_remapped_streams_cannot_confirm_a_step() {
 		use super::super::fixture::{Flags, MS, Mux};
 		let (_consumer, _catalog, mut import) = import_new();

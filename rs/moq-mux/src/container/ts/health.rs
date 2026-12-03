@@ -174,8 +174,7 @@ impl Multiplex {
 		self.sync.routed(buf, at, &mut self.errors);
 	}
 
-	/// The parser is about to drain `buf` up to `off`: check the sync byte positions in the
-	/// rest of it, which no packet will be routed from, and carry the grid over.
+	/// Grade the sync positions before `off` and carry the grid into the retained bytes.
 	pub(super) fn drained(&mut self, buf: &[u8], off: usize) {
 		self.sync.drained(buf, off, &mut self.errors);
 	}
@@ -1715,6 +1714,19 @@ mod test {
 		assert_eq!(errors.sync_byte_error, 0);
 		sync.drained(&bad, 188, &mut errors);
 		assert_eq!(errors.sync_byte_error, 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_last_partial_packet_is_graded_at_eof() {
+		let mut feed = Feed::default();
+		feed.clean(0, 500);
+		feed.out.extend_from_slice(&[0; 100]);
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = Import::new(broadcast, catalog.reserve());
+		import.decode(&feed.out).unwrap();
+		assert_eq!(import.stats().sync_byte_error, 0);
+		assert_eq!(import.finish().unwrap().stats().sync_byte_error, 1);
 	}
 
 	/// One corrupt sync byte is an error without losing sync; two in a row lose it, and five
