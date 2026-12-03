@@ -9371,6 +9371,13 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the held group ended the track with {code}");
 		assert_eq!(raw_gap(code as u32).0, 0..1, "{version}");
+		// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+		// with a drop, which reads as superseded: a gap before the group above it.
+		if version == "moq-lite-06" {
+			let code = frame_cb.recv();
+			assert!(code > 0, "{version}: the track ended after the gap with {code}");
+			assert_eq!(raw_gap(code as u32).0, 1..100, "{version}");
+		}
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the track ended after the gap with {code}");
 		assert_eq!(payload(code as u32), b"next", "{version}");
