@@ -4,8 +4,8 @@ name: OBS
 # lints cpp/obs but never builds it, and a local build needs the
 # multi-hundred-MB obs-deps bundle on macOS and Windows.
 #
-# Linux is the platform that needs no bundle at all -- nixpkgs has obs-studio,
-# Qt6 and ffmpeg, so the `.#obs` shell is the whole dependency set. The plugin
+# Linux is the platform that needs no bundle at all -- nixpkgs has obs-studio
+# and Qt6, so the `.#obs` shell is the whole dependency set. The plugin
 # is platform-independent C++ over the generated moq-ffi bindings (cpp/moq), so
 # a Linux compile catches the breakage a macOS developer would otherwise ship
 # uncompiled. The macOS and Windows platform.yml jobs cover the rest: each

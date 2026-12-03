@@ -97,6 +97,16 @@ if (auto catalog = ok(catalogs->next().get())) {   // std::nullopt once the cata
         // The rendition carries its own broadcast and track, which the subscribe follows.
         auto media = ok(moq::MediaTrackConsumer::subscribe(broadcast, {moq::Rendition::kVideo{id, video}}).get());
         auto frame = ok(media->next().get());   // std::nullopt once the track ends
+
+        // Or decode it: pictures come out in presentation order, each with its own timestamp.
+        auto decoder = ok(moq::VideoConsumer::subscribe(broadcast, id, video, {}).get());
+        if (auto read = ok(decoder->next().get())) {   // std::nullopt once the track ends
+            if (auto *picture = std::get_if<moq::VideoRead::kFrame>(&read->get_variant())) {
+                // Tightly packed, width() * height() * 4 bytes. Release the frame once
+                // converted: it holds one of the decoder's buffers.
+                auto pixels = ok(picture->frame->pixels(moq::VideoPixelFormat::rgba()));
+            }
+        }
     }
 }
 ```

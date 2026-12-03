@@ -62,24 +62,6 @@ add_library(obs-moq MODULE)
 
 if(${BUILD_PLUGIN})
   find_package(libobs REQUIRED)
-  # FFmpeg dependency (used by the MoQ source to decode subscribed video). On
-  # macOS and Windows, link the ffmpeg the obs-deps bundle ships -- the same one
-  # OBS itself uses at runtime -- via the vendored FindFFmpeg finder (obs-deps
-  # ship ffmpeg with no pkg-config .pc files, so it searches the prefix). On
-  # Linux there's no obs-deps; pkg-config finds the system ffmpeg.
-  if(WIN32 OR APPLE)
-    find_package(FFmpeg 5.1 REQUIRED COMPONENTS avcodec avutil swscale swresample)
-    target_link_libraries(obs-moq PRIVATE FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale FFmpeg::swresample)
-  else()
-    include(FindPkgConfig)
-    pkg_check_modules(FFMPEG REQUIRED libavcodec>=59.37 libavutil>=57.28 libswscale>=6.7 libswresample>=4.7)
-    target_include_directories(obs-moq PRIVATE ${FFMPEG_INCLUDE_DIRS})
-    target_link_directories(obs-moq PRIVATE ${FFMPEG_LIBRARY_DIRS})
-    target_link_libraries(obs-moq PRIVATE ${FFMPEG_LIBRARIES})
-  endif()
-else()
-  find_package(FFmpeg 5.1 REQUIRED COMPONENTS avcodec avutil swscale swresample)
-  target_link_libraries(obs-moq PRIVATE FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale FFmpeg::swresample)
 endif()
 
 target_link_libraries(obs-moq PRIVATE OBS::libobs)

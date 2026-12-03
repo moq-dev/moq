@@ -496,7 +496,7 @@
         };
 
         # Dependencies for the OBS plugin (`just obs build`, `just obs compile`,
-        # `just obs check`). ffmpeg + cmake come from rustDeps.
+        # `just obs check`). cmake comes from rustDeps.
         #
         # Only the *build* is Linux-only: nixpkgs' obs-studio lists no Darwin
         # platform, so macOS and Windows link libobs/Qt6 from the OBS buildspec

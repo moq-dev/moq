@@ -6,7 +6,7 @@ Remove the MoQ OBS plugin's dependency on OBS/system FFmpeg ABI versions by deco
 
 ## Plan
 
-Portability and FFmpeg removal lead. The current MoQ source decodes video with libavcodec, libavutil, and libswscale; audio already decodes through moq-audio. Its swresample linkage is unused. The video source replacement removes the remaining FFmpeg linkage. The plugin reaches codecs through the generated C++ package over moq-ffi, so codec surface is designed in moq-ffi and reaches the other bindings through the Cross-Package Sync table, not as OBS-only C symbols; build `libmoq_ffi` statically with only the codec features needed here; OS frameworks and runtime GPU drivers remain valid dependencies. Verify plugin imports instead of promising a completely static OBS plugin.
+Portability and FFmpeg removal lead. The MoQ source decodes video with moq-video and audio with moq-audio, so the plugin links no FFmpeg. The plugin reaches codecs through the generated C++ package over moq-ffi, so codec surface is designed in moq-ffi and reaches the other bindings through the Cross-Package Sync table, not as OBS-only C symbols; build `libmoq_ffi` statically with only the codec features needed here; OS frameworks and runtime GPU drivers remain valid dependencies. Verify plugin imports instead of promising a completely static OBS plugin.
 
 Attempt GPU delivery immediately on macOS decode; other platforms keep the CPU path here. Prefer direct surface reuse, allow GPU conversion/blits, and automatically fall back to CPU delivery when import is unavailable or fails. Stats must show the actual decoder/encoder, delivery path, and fallback reason. Retaining a texture handle is insufficient unless pool ownership and synchronization also prevent reuse while work is in flight.
 
