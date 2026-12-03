@@ -92,6 +92,7 @@ fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 fn frames(timed: bool, sequence: u64, frames: std::ops::Range<u64>) -> Entry {
 	Entry {
 		sequence,
+		end: None,
 		frames: frames.map(|index| frame(timed, sequence, index)).collect(),
 	}
 }
@@ -222,7 +223,11 @@ async fn a_recording_round_trips() {
 				.write_frame(moq_net::frame::Frame::new(pts(index), payload(index)))
 				.unwrap();
 		}
-		group.finish().unwrap();
+		if sequence == 1 {
+			group.finish().unwrap();
+		} else {
+			group.finish_at(pts(250).value()).unwrap();
+		}
 		sleep(Duration::from_millis(10)).await;
 	}
 	log.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), "a"))
@@ -253,6 +258,7 @@ async fn a_recording_round_trips() {
 			assert_eq!(&frame.payload[..], &[sequence as u8, index as u8, 0xff]);
 		}
 		assert!(group.read_frame().await.unwrap().is_none());
+		assert_eq!(group.end(), (sequence != 1).then_some(sequence * 10_000 + 250));
 	}
 	assert!(reader.next_group().await.unwrap().is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(50_001));
@@ -260,6 +266,190 @@ async fn a_recording_round_trips() {
 	let info = broadcast.consume().track("log").unwrap().info().await.unwrap();
 	assert_eq!((info.priority, info.timescale), (9, None));
 	assert_eq!(fetch(&broadcast, "log", 0).await.unwrap(), ["a"]);
+}
+
+/// An end arriving during a pause closes the live group without another media object.
+#[tokio::test(start_paused = true)]
+async fn a_late_group_end_replays_live_and_from_history() {
+	let store = Store::new(Mock::memory(), "rec");
+	let source = broadcast::Info::new().produce();
+	let video = source
+		.create_track("video", track::Info::default().with_timescale(Timescale::MILLI))
+		.unwrap();
+	let config = crate::producer::Config::default().with_flush(REFRESH);
+	let recording = tokio::spawn(crate::Producer::new(store.clone(), source.consume(), config).run());
+	while video.subscription().is_none() {
+		sleep(Duration::from_millis(1)).await;
+	}
+
+	let open = video
+		.append_group(moq_net::frame::Frame::new(Timestamp::from_millis(1000).unwrap(), "a"))
+		.unwrap();
+	sleep(2 * REFRESH).await;
+	let (broadcast, _run) = serve(&store).await;
+	let mut reader = subscribe(&broadcast, "video").await;
+	let mut live = group(&mut reader).await.unwrap();
+	assert_eq!(live.read_frame().await.unwrap().unwrap().payload, "a");
+	assert_eq!(live.end(), None);
+
+	open.finish_at(1250).unwrap();
+	assert!(
+		timeout(5 * REFRESH, live.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(live.end(), Some(1250));
+
+	video
+		.append_group(moq_net::frame::Frame::new(Timestamp::from_millis(2000).unwrap(), "b"))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let _video = video.finish().unwrap();
+	source.close();
+	recording.await.unwrap().unwrap();
+
+	// A fresh replay starts its live feed at 2000, so the earlier group comes from a fill.
+	let (broadcast, _run) = serve(&store).await;
+	let mut reader = subscribe(&broadcast, "video").await;
+	let mut history = group(&mut reader).await.unwrap();
+	assert_eq!(history.start, 1000);
+	assert_eq!(history.read_frame().await.unwrap().unwrap().payload, "a");
+	assert!(history.read_frame().await.unwrap().is_none());
+	assert_eq!(history.end(), Some(1250));
+	assert_eq!(sequence(&mut reader).await, Some(2000));
+
+	// A seek inside the pause skips the group whose presentation already ended.
+	let (broadcast, _run) = serve(&store).await;
+	assert_eq!(read_range(&broadcast, "video", from(1500)).await, [2000]);
+}
+
+/// Indexing the newest group before applying a refresh must not let a fetch close it early.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_during_refresh_waits_for_the_live_groups_end() {
+	let archive = Archive::new();
+	for name in ["a", "b"] {
+		archive.track(name, 0, true).await;
+		archive.object(name, 0, vec![timed(0, 0..1)]).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_refresh(REFRESH);
+	let consumer = Consumer::open(archive.store.clone(), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let mut names = consumer.tracks.keys();
+	let video = names.next().unwrap().clone();
+	let another = names.next().unwrap().clone();
+	let _run = tokio::spawn(consumer.run());
+
+	archive.object(&video, 0, vec![timed(1, 0..1)]).await;
+	archive.object(&another, 0, vec![timed(1, 0..1)]).await;
+	let first = layout::Start { group: 1000, frame: 0 }.name().unwrap();
+	let blocked = format!("rec/{another}/{first}");
+	let mock = archive.store.inner();
+	let gate = mock.stall_gets(&blocked);
+	sleep(2 * REFRESH).await;
+	assert!(
+		mock.gets().contains(&blocked),
+		"the refresh is loading the second track"
+	);
+
+	let track = broadcast.consume().track(&video).unwrap();
+	let fetched = tokio::spawn(async move { track.fetch_group(1000, None).await });
+	sleep(REFRESH).await;
+	assert!(!fetched.is_finished(), "the live group has yet to be fed");
+	gate.add_permits(1);
+
+	let mut fetched = timeout(3 * REFRESH, fetched).await.unwrap().unwrap().unwrap();
+	assert_eq!(fetched.read_frame().await.unwrap().unwrap().timestamp.value(), 1000);
+	assert_eq!(fetched.end(), None);
+	archive
+		.object(
+			&video,
+			1,
+			vec![Entry {
+				sequence: 1000,
+				frames: Vec::new(),
+				end: Some(1250),
+			}],
+		)
+		.await;
+	assert!(
+		timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(fetched.end(), Some(1250));
+}
+
+/// A late fetch can recover frames the open live group has shed before an end arrives.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_fills_the_shed_head_of_an_open_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	let payload = Bytes::from(vec![42; 9 * 1024 * 1024]);
+	for index in 0..5 {
+		let mut entry = timed(1, index..index + 1);
+		entry.frames[0].payload = payload.clone();
+		archive.object("video", index, vec![entry]).await;
+	}
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	let track = broadcast.consume().track("video").unwrap();
+	let mut fetched = timeout(3 * REFRESH, track.fetch_group(1000, None))
+		.await
+		.expect("the stored head is available before the group ends")
+		.unwrap();
+	for index in 0..5 {
+		let frame = timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.timestamp.value(), 1000 + index);
+		assert_eq!(frame.payload.len(), payload.len());
+	}
+	assert_eq!(fetched.end(), None);
+
+	// A later fill learns that retention removed the head. It reconciles the index without
+	// disturbing the reader that already has those frames.
+	archive.prune("video", 1000).await;
+	let mut missing = track.fetch_group(1000, None).await.unwrap();
+	let missing = timeout(3 * REFRESH, missing.read_frame()).await.unwrap();
+	assert!(missing.is_err());
+	assert_eq!(indexes["video"].lock().unwrap().len(), 4);
+
+	archive.object("video", 5, vec![timed(1, 5..6)]).await;
+	let frame = timeout(3 * REFRESH, fetched.read_frame())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.timestamp.value(), 1005);
+	archive
+		.object(
+			"video",
+			6,
+			vec![Entry {
+				sequence: 1000,
+				frames: Vec::new(),
+				end: Some(1250),
+			}],
+		)
+		.await;
+	assert!(
+		timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(fetched.end(), Some(1250));
 }
 
 /// History older than the source's max age relative to the newest group is still served.
@@ -311,6 +501,7 @@ async fn a_decreasing_stored_group_is_refused() {
 	// Stamped in decode order with presentation times, as a `legacy` B-frame track was.
 	let stored = |start: u64| Entry {
 		sequence: start,
+		end: None,
 		frames: [(0, "a"), (2000, "b"), (1000, "c"), (3000, "d")]
 			.map(|(pts, payload)| Frame {
 				timestamp: Some(start + pts),
@@ -596,8 +787,17 @@ async fn an_archive_without_markers_stays_open() {
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	let mut group = reader.next_group().await.unwrap().unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());
-	let pending = timeout(30 * REFRESH, group.read_frame()).await;
-	assert!(pending.is_err(), "the newest group stays open");
+	let track = broadcast.consume().track("video").unwrap();
+	let mut fetched = track.fetch_group(group.start, None).await.unwrap();
+	assert!(fetched.read_frame().await.unwrap().is_some());
+	assert!(
+		timeout(30 * REFRESH, group.read_frame()).await.is_err(),
+		"the newest group stays open"
+	);
+	assert!(
+		timeout(30 * REFRESH, fetched.read_frame()).await.is_err(),
+		"a fetch also follows the open group"
+	);
 }
 
 /// Closing the broadcast ends a followed archive and cancels the tracks it still served live,
@@ -1052,6 +1252,7 @@ async fn a_continuation_does_not_bound_a_group_start() {
 			0,
 			vec![Entry {
 				sequence: 0,
+				end: None,
 				frames: vec![frame(0, 0, 0)],
 			}],
 		)
@@ -1063,10 +1264,12 @@ async fn a_continuation_does_not_bound_a_group_start() {
 			vec![
 				Entry {
 					sequence: 0,
+					end: None,
 					frames: vec![frame(0, 1, 1_000)],
 				},
 				Entry {
 					sequence: 500,
+					end: None,
 					frames: vec![frame(1, 0, 500)],
 				},
 			],
@@ -1096,6 +1299,7 @@ async fn a_group_whose_first_frame_is_not_at_its_key_is_refused() {
 	for (sequence, pts) in [(1_000, 1_000), (2_000, 2_500), (3_000, 3_000)] {
 		let entry = Entry {
 			sequence,
+			end: None,
 			frames: vec![frame(sequence, pts)],
 		};
 		archive.object("video", 0, vec![entry]).await;

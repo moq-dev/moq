@@ -686,16 +686,15 @@ impl Connection {
 
 		// Stream data and datagrams last, so a STREAM frame without a Length field runs to the
 		// end of the record
-		let written = self.streams.write_frames(buf, 0..budget, self.config.send_fairness);
+		let mut streams = frame::StreamMetaVec::new();
+		self.streams
+			.write_frames(buf, 0..budget, self.config.send_fairness, &mut streams);
 
 		if buf.is_empty() {
 			return None;
 		}
 		self.timer.on_send(now);
-		Some(Sent {
-			streams: written.streams,
-			resets,
-		})
+		Some(Sent { streams, resets })
 	}
 
 	/// Queue a draft-00 batch one frame per message, each STREAM frame with its Length field, the

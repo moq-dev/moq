@@ -15,10 +15,7 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	// MTU discovery is enabled by default; disable it unless asked.
-	if !quic.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = quic.mtu_discovery;
 	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
@@ -542,7 +539,7 @@ impl Client {
 
 		let session = match url.scheme() {
 			"https" => {
-				let mut request = web_transport_proto::ConnectRequest::new(url.clone());
+				let mut request = web::ConnectRequest::new(url.clone());
 				for protocol in versions.alpns() {
 					request = request.with_protocol(protocol.to_string());
 				}
@@ -889,14 +886,19 @@ pub(crate) async fn accept(
 			let request = web::Request::accept(conn)
 				.await
 				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
-			let url = Some(request.url.clone());
+			let url = Some(request.request().url.clone());
 			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 			// The authority the client put in its CONNECT URL.
-			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
+			let authority = request
+				.request()
+				.url
+				.host_str()
+				.filter(|h| !h.is_empty())
+				.map(str::to_owned);
 
-			let mut response = web_transport_proto::ConnectResponse::new(http::StatusCode::OK);
+			let mut response = web::ConnectResponse::new(http::StatusCode::OK);
 			let mut link = link;
-			if let Some(protocol) = request.protocols.iter().find(|p| alpns.contains(&p.as_str())) {
+			if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
 				response = response.with_protocol(protocol);
 				link.alpn = Some(protocol.clone());
 			}

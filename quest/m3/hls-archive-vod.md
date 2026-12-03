@@ -44,7 +44,7 @@ Scope:
 2. **Container-agnostic metadata serving in `moq-archive` (`rs/moq-archive`):**
    - Keep `moq-archive` container-agnostic (depending only on `moq-net`, never
      `moq-mux` or `hang`).
-   - Keep version 2 archives readable: [archive-v2-group-end](/quest/m2/archive-v2-group-end.md)
+   - Keep version 2 archives readable: [archive-v2-group-end](https://github.com/moq-dev/moq/pull/10306)
      persists `GROUP_END` (including post-flush end-only records) in v2 before
      `0.22.0` publishes, and future fields evolve by bumping the per-object
      version while keeping `.info` at v2 and readers backward-compatible across

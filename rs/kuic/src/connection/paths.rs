@@ -96,10 +96,12 @@ impl PathData {
 		seed: u64,
 		config: &transport::Config,
 	) -> Self {
-		let mut mtud = config.mtu.as_ref().filter(|_| allow_mtud).map_or_else(
-			|| MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
-			|mtud_config| MtuDiscovery::new(config.get_initial_mtu(), config.min_mtu, mtud_config.clone()),
-		);
+		let initial_mtu = config.get_initial_mtu();
+		let mut mtud = if allow_mtud && config.mtu_discovery {
+			MtuDiscovery::new(initial_mtu, config.min_mtu, transport::mtu::Config::default())
+		} else {
+			MtuDiscovery::disabled(initial_mtu, config.min_mtu)
+		};
 		// A migration's new path already knows the peer's limit, which binds with or without
 		// discovery.
 		if let Some(peer_max_udp_payload_size) = peer_max_udp_payload_size {

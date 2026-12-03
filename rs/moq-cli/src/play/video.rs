@@ -48,6 +48,7 @@ type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 
 /// The window's shared state and the subscription's encoded retention budget.
 pub(super) struct Video<O> {
+	pub report: Option<Arc<moq_mux::report::Received>>,
 	pub presentation: Presentation,
 	pub frames: Arc<Mutex<VecDeque<moq_video::Frame>>>,
 	pub changed: Arc<tokio::sync::Notify>,
@@ -158,6 +159,16 @@ impl<O: Output> Video<O> {
 		mut track: Track,
 		mut decoder: D,
 	) -> anyhow::Result<()> {
+		struct Screen<'a, O: Output>(&'a O);
+		impl<O: Output> Drop for Screen<'_, O> {
+			fn drop(&mut self) {
+				self.0.send(Event::VideoReport(None));
+			}
+		}
+		let _screen = self.report.as_ref().map(|report| {
+			self.output.send(Event::VideoReport(Some(report.clone())));
+			Screen(&self.output)
+		});
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
@@ -255,11 +266,17 @@ impl<O: Output> Video<O> {
 							// Another timeline: its arrivals stop holding the clock until this one.
 							role.reset();
 						}
+						if let Some(report) = &self.report {
+							report.frame(frame.timestamp, frame.payload.len());
+						}
 						if role.received(frame.timestamp, Instant::now()) {
 							self.output.send(Event::Wake);
 						}
 						let back = buffers.back_mut().unwrap();
-						back.push(frame, self.max_delay + held);
+						let late = back.push(frame, self.max_delay + held);
+						if let Some(report) = &self.report {
+							report.late(late as u64);
+						}
 						back.arrived.get_or_insert_with(Instant::now);
 						false
 					}
@@ -306,6 +323,21 @@ impl<O: Output> Video<O> {
 			Ok::<_, anyhow::Error>(())
 		};
 		let decode = async {
+			let mut between_segments = false;
+			let on_error = |_: &anyhow::Error| {
+				if let Some(report) = &self.report {
+					report.error();
+				}
+			};
+			let receive_picture = |decoder: &mut D| {
+				let picture = decoder.receive().inspect_err(on_error)?;
+				if picture.is_some()
+					&& let Some(report) = &self.report
+				{
+					report.decoded();
+				}
+				Ok::<_, anyhow::Error>(picture)
+			};
 			// The generation the decoder's output belongs to, while it holds any.
 			let mut generation = None;
 			// Presentation times fed to the decoder that it has not returned yet.
@@ -333,6 +365,9 @@ impl<O: Output> Video<O> {
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							queue.pop_front();
+							if let Some(report) = &self.report {
+								report.late(1);
+							}
 						}
 						let frame: moq_video::Frame = pending.pop_front().expect("checked by the loop");
 						let index = queue.partition_point(|queued| queued.timestamp <= frame.timestamp);
@@ -391,7 +426,7 @@ impl<O: Output> Video<O> {
 						held.insert(Ordered(frame.timestamp));
 						// Never race a codec call: cancelling Sink::decode poisons it. The
 						// joined receiver continues observing arrivals during this await.
-						decoder.decode(frame).await?;
+						decoder.decode(frame).await.inspect_err(on_error)?;
 					}
 					Step::Next => {
 						let next = {
@@ -408,9 +443,18 @@ impl<O: Output> Video<O> {
 							}
 							next
 						};
-						if !next {
+						if next && between_segments {
+							if let Some(report) = &self.report {
+								self.output.send(Event::VideoReport(Some(report.clone())));
+							}
+							between_segments = false;
+						} else if !next {
 							if closed.load(std::sync::atomic::Ordering::Relaxed) {
 								break;
+							}
+							if !between_segments && self.report.is_some() {
+								self.output.send(Event::VideoReport(None));
+								between_segments = true;
 							}
 							self.changed.notified().await;
 						}
@@ -419,10 +463,10 @@ impl<O: Output> Video<O> {
 					Step::Flush => {
 						let flushed = generation.take();
 						held.clear();
-						decoder.flush().await?;
+						decoder.flush().await.inspect_err(on_error)?;
 						// A gap during the await already discarded these pictures' generation.
 						if flushed != Some(buffers.lock().unwrap().front().unwrap().generation) {
-							while decoder.receive()?.is_some() {}
+							while receive_picture(&mut decoder)?.is_some() {}
 							continue;
 						}
 					}
@@ -436,7 +480,7 @@ impl<O: Output> Video<O> {
 						|floor| matches!((at.as_micros(), floor.as_micros()), (Ok(at), Ok(floor)) if at < floor),
 					)
 				};
-				while let Some(frame) = decoder.receive()? {
+				while let Some(frame) = receive_picture(&mut decoder)? {
 					// A codec returns display order, so a picture held before one it
 					// returned was dropped rather than delayed.
 					held.retain(|held| held.0 > frame.timestamp);
@@ -520,9 +564,11 @@ mod tests {
 
 	fn media(delay: Duration) -> Media<Recorder> {
 		Media {
+			echo: None,
 			origin: moq_tokio::origin::spawn().consume(),
 			broadcast: "room".into(),
 			args: Args {
+				echo: None,
 				delay: Delay::Fixed(delay),
 				stretch: Duration::ZERO.into(),
 				catalog_format: None,
@@ -542,6 +588,7 @@ mod tests {
 
 	fn playback(media: &Media<Recorder>, max_delay: Duration) -> Video<Recorder> {
 		Video {
+			report: None,
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
 			changed: media.drained.clone(),

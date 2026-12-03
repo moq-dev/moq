@@ -343,6 +343,7 @@ impl Driver {
 			failed: false,
 		};
 		let reader = &mut self.capture;
+		let mut lost_remainder = 0;
 		retention.refresh(producer)?;
 		let failure = loop {
 			tokio::select! {
@@ -353,7 +354,10 @@ impl Driver {
 						Ok(samples) => samples,
 						Err(error) => break error,
 					};
-					if samples.gap { producer.reanchor(); }
+					if samples.gap {
+						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+						producer.reanchor();
+					}
 					if samples.data.is_empty() { continue; }
 					let timestamp = stamp(&retention.clock, samples.captured)?;
 					retention.level(Level::measure(&samples.data));

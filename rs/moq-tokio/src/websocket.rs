@@ -817,12 +817,8 @@ impl Listener {
 			.clone()
 			.unwrap_or_else(|| supported_subprotocols(moq_net::ALPNS));
 		let session = self.session.clone();
-		#[expect(
-			clippy::result_large_err,
-			reason = "the error type is tungstenite's handshake response, not ours"
-		)]
 		let callback = move |request: &tungstenite::handshake::server::Request,
-		               mut response: tungstenite::handshake::server::Response|
+		                     mut response: tungstenite::handshake::server::Response|
 		      -> std::result::Result<_, tungstenite::handshake::server::ErrorResponse> {
 			let offered: Vec<_> = request
 				.headers()
@@ -1095,12 +1091,8 @@ mod tests {
 			let request_host = host.clone();
 			let protocol = Arc::new(Mutex::new(None));
 			let selected = protocol.clone();
-			#[expect(
-				clippy::result_large_err,
-				reason = "the error type is tungstenite's handshake response, not ours"
-			)]
 			let callback = move |request: &tungstenite::handshake::server::Request,
-			            mut response: tungstenite::handshake::server::Response| {
+			                     mut response: tungstenite::handshake::server::Response| {
 				*request_host.lock().unwrap() = request
 					.headers()
 					.get(http::header::HOST)
@@ -1564,12 +1556,8 @@ mod idle_timeout_tests {
 		let port = listener.local_addr().unwrap().port();
 		let server = tokio::spawn(async move {
 			let (stream, _) = listener.accept().await.unwrap();
-			#[expect(
-				clippy::result_large_err,
-				reason = "the error type is tungstenite's handshake response, not ours"
-			)]
 			let callback = |request: &tungstenite::handshake::server::Request,
-			       mut response: tungstenite::handshake::server::Response| {
+			                mut response: tungstenite::handshake::server::Response| {
 				// A record-framed draft, the ones that negotiate an idle timeout.
 				let protocol = request
 					.headers()

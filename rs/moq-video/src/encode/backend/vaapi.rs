@@ -1,6 +1,6 @@
-//! Intel/AMD VAAPI hardware backend via the `moq-vaapi` crate on Linux.
+//! Intel/AMD VAAPI hardware backend via the `kodecs-vaapi` crate on Linux.
 //!
-//! `moq-vaapi` is a focused VA-API H.264 and H.265 encoder vendored and trimmed
+//! `kodecs-vaapi` is a focused VA-API H.264 and H.265 encoder forked and trimmed
 //! from cros-libva + discord/cros-codecs. It emits an Annex-B elementary stream
 //! with the parameter sets in band, matching avc3 and hev1, and labels the color
 //! space in the VUI. H.265 is the Main profile.
@@ -44,9 +44,9 @@
 use std::collections::{HashSet, VecDeque};
 
 use bytes::Bytes;
-use moq_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
+use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
@@ -78,7 +78,7 @@ impl Vaapi {
 	fn new(config: &Config) -> Result<Self, Error> {
 		let bitrate = config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32;
 		let interval = config.keyframe_interval();
-		// moq-vaapi derives the VUI's primaries and transfer from the matrix, the
+		// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
 		// way SD and HD video pair them, so any other pairing is refused.
 		let color = config.resolved_color();
 		let paired = match color.matrix {
@@ -89,26 +89,29 @@ impl Vaapi {
 			return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
 		}
 		let codec = match config.codec {
-			Codec::H264 => moq_vaapi::Codec::H264,
-			Codec::H265 => moq_vaapi::Codec::H265,
+			Codec::H264 => kodecs_vaapi::Codec::H264,
+			Codec::H265 => kodecs_vaapi::Codec::H265,
 		};
-		let (min_qp, max_qp) = config.qp.resolve(moq_vaapi::encode::DEFAULT_MIN_QP);
-		if max_qp == 0 {
-			// libva reads a zero ceiling as none at all.
-			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
+		// kodecs-vaapi holds its rate control to its own QP range, with no knob
+		// to move it, so a bound this backend cannot apply is refused rather
+		// than ignored.
+		if config.qp != Qp::default() {
+			return Err(Error::UnsupportedConfig(format!(
+				"VA-API cannot set the QP range, asked for {:?}",
+				config.qp
+			)));
 		}
-		let mut settings = VaapiConfig::new(
-			config.width,
-			config.height,
-			config.framerate.rounded(),
+		let vaapi = VaapiConfig {
+			device: vaapi::device(codec, config.device.render()),
+			color: vaapi::color(color)?,
+			codec,
+			width: config.width,
+			height: config.height,
+			framerate: config.framerate.rounded(),
 			bitrate,
-			std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-		);
-		settings.device = vaapi::device(codec, config.device.render());
-		settings.color = vaapi::color(color)?;
-		settings.codec = codec;
-		settings.qp = min_qp..=max_qp;
-		let encoder = Encoder::new(settings).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
+			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+		};
+		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -190,7 +193,7 @@ impl Backend for Vaapi {
 
 		// Submitted and read back within the call, so this is that frame's output.
 		if !annexb.is_empty() {
-			// moq-vaapi places the IDRs but reports only the bytes.
+			// kodecs-vaapi places the IDRs but reports only the bytes.
 			let keyframe = keyframe_annexb(self.codec, &annexb);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(annexb), keyframe));
@@ -225,20 +228,15 @@ impl Backend for Vaapi {
 	}
 
 	fn applied(&self) -> Applied {
-		// moq-vaapi codes IDR and P pictures one frame at a time and exposes no
+		// kodecs-vaapi codes IDR and P pictures one frame at a time and exposes no
 		// effort control, so every preset gets the same controls.
 		let rate = match self.encoder.rate_control() {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
 		};
-		let qp = &self.encoder.config().qp;
 		Applied::new(
 			Preset::LowLatency,
-			format!(
-				"IDR/P only, one frame in flight, {rate} within QP {}-{}, {HRD_FRAMES}-frame HRD",
-				qp.start(),
-				qp.end()
-			),
+			format!("IDR/P only, one frame in flight, {rate} with a QP floor, {HRD_FRAMES}-frame HRD"),
 		)
 	}
 }
@@ -658,89 +656,13 @@ mod tests {
 		}
 	}
 
-	/// The configured bounds reach moq-vaapi's config, which every picture's
-	/// rate control parameters read, and [`Applied`] names them: unset keeps
-	/// moq-vaapi's 24-51, and a ceiling below that floor pulls it down. Skips
-	/// without a VA-API H.264 encoder.
-	#[test]
-	fn the_qp_bounds_reach_the_encoder() {
-		for (qp, expected) in [
-			(Qp::default(), "QP 24-51"),
-			(Qp::default().with_min(30), "QP 30-51"),
-			(Qp::default().with_max(34), "QP 24-34"),
-			(Qp::default().with_max(20), "QP 20-20"),
-			(Qp::default().with_min(10).with_max(40), "QP 10-40"),
-		] {
-			let backend = match Vaapi::new(&Config { qp, ..config() }) {
-				Ok(backend) => backend,
-				Err(err) => {
-					eprintln!("skipping: no VA-API H.264 encoder: {err}");
-					return;
-				}
-			};
-			let controls = backend.applied().controls;
-			assert!(controls.contains(expected), "{qp:?}: {controls}");
-		}
-	}
-
-	/// A ceiling of 0, which libva would read as none, is refused before any
+	/// A QP bound, which kodecs-vaapi has no knob for, is refused before any
 	/// device opens.
 	#[test]
-	fn a_zero_qp_ceiling_is_refused() {
-		let qp = Qp::default().with_max(0);
-		let err = Vaapi::new(&Config { qp, ..config() }).err().expect("refused");
-		assert!(matches!(err, Error::UnsupportedConfig(_)), "{err:?}");
-	}
-
-	/// A still, detailed picture's periodic keyframe is held to the HRD, a few
-	/// frames of the bitrate; a ceiling keeps it sharp by spending past the
-	/// bitrate instead. Skips a codec without a VA-API encoder.
-	#[test]
-	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
-		use super::super::test_util::still_keyframe;
-
-		for codec in [Codec::H264, Codec::H265] {
-			let at = |qp| Config {
-				codec,
-				qp,
-				..config_at(Size::new(640, 360))
-			};
-			let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
-				eprintln!("skipping: no VA-API {codec:?} encoder");
-				continue;
-			};
-			let (sharp, _) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
-			eprintln!("{codec:?} second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
-			assert!(
-				sharp > 2 * held,
-				"{codec:?}: the ceiling did not sharpen the keyframe: {held} -> {sharp}"
-			);
-		}
-	}
-
-	/// The floor still holds a calm scene under a generous bitrate when a
-	/// ceiling is set too. Skips a codec without a VA-API encoder.
-	#[test]
-	fn the_qp_floor_holds_under_a_ceiling() {
-		use super::super::test_util::{Scene, spend};
-
-		for codec in [Codec::H264, Codec::H265] {
-			let at = |qp| Config {
-				bitrate: Some(moq_net::bandwidth::Rate::from_bps(8_000_000)),
-				codec,
-				join: std::time::Duration::from_secs(10),
-				qp,
-				..config_at(Size::new(640, 360))
-			};
-			let Some(floored) = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None) else {
-				eprintln!("skipping: no VA-API {codec:?} encoder");
-				continue;
-			};
-			let unfloored = spend(&at(Qp::default().with_min(10).with_max(40)), Scene::Calm, None).unwrap();
-			assert!(
-				unfloored.mean > floored.mean * 3 / 2,
-				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
-			);
+	fn a_qp_bound_is_refused() {
+		for qp in [Qp::default().with_min(30), Qp::default().with_max(34)] {
+			let err = Vaapi::new(&Config { qp, ..config() }).err().expect("refused");
+			assert!(matches!(err, Error::UnsupportedConfig(_)), "{qp:?}: {err:?}");
 		}
 	}
 

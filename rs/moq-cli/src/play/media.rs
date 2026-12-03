@@ -60,6 +60,7 @@ const AUDIO_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Everything the media task needs to fill the window and the speaker.
 #[derive(Clone)]
 pub(super) struct Media<O: Output> {
+	pub(super) echo: Option<crate::report::EchoTarget>,
 	pub(super) origin: moq_net::origin::Consumer,
 	pub(super) broadcast: String,
 	pub(super) args: Args,
@@ -141,6 +142,12 @@ impl<O: Output> Media<O> {
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
 		let source = moq_mux::Source::new(self.origin.clone(), broadcast.clone());
+		let format = self.args.catalog_format(&self.broadcast);
+		let mut echo = self
+			.echo
+			.clone()
+			.map(|target| crate::report::Echo::new(target, source.clone(), format));
+		let mut interval = self.echo.as_ref().map(|_| kio::clock::interval(Duration::from_secs(1)));
 		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.args.catalog_format(&self.broadcast))
 			.await
 			.context("failed to subscribe to the catalog")?;
@@ -186,6 +193,9 @@ impl<O: Output> Media<O> {
 					return Err(Unplayable("the catalog contains no playable audio or video renditions".into()).into());
 				}
 				tails.join_all().await;
+				if let Some(echo) = echo.take() {
+					echo.finish();
+				}
 				return Ok(());
 			}
 
@@ -211,6 +221,11 @@ impl<O: Output> Media<O> {
 					.filter(|_| audio.settled())
 					.and_then(|running| running.data.outranked.clone());
 				tokio::select! {
+					_ = async { interval.as_mut().expect("guarded").tick().await }, if interval.is_some() => {
+						if let Some(echo) = &mut echo {
+							echo.write();
+						}
+					}
 					result = tasks.join_next(), if !tasks.is_empty() => {
 						if let Some((kind, task, result)) = joined(result.expect("guarded by is_empty"))? {
 							let current = match kind {
@@ -283,6 +298,7 @@ impl<O: Output> Media<O> {
 								tracing::info!(track = ready.name, decoder = ready.decoder.name(), "playing video rendition");
 								let (delay, held) = tokio::sync::watch::channel(None);
 								let player = Video {
+									report: self.echo.as_ref().map(|_| source.received(&ready.name)),
 									presentation: self.presentation.clone(),
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
@@ -460,6 +476,9 @@ impl<O: Output> Media<O> {
 					snapshot = catalogs.next(), if playback.following() => {
 						match snapshot.context("failed to read the catalog")?.map(|timed| timed.value) {
 							Some(mut snapshot) => {
+								if let Some(echo) = &mut echo {
+									echo.reconcile(snapshot.echo.as_ref());
+								}
 								// A disabled rendition stops now.
 								if video.running().is_some_and(|running| {
 									snapshot.video.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
@@ -758,6 +777,7 @@ impl<O: Output> Media<O> {
 			candidates,
 			|rendition, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
+				decode.report = self.echo.as_ref().map(|_| source.received(&name));
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
 				// asked for, so a smaller budget would skip a group the playhead could
@@ -1172,6 +1192,7 @@ async fn play_audio<O: Output>(
 	let layout = consumer.layout();
 	let channels = layout.channels();
 	let mut input = moq_audio::playback::Input::default();
+	input.report = consumer.options().report.clone();
 	input.format = moq_audio::Format::F32;
 	input.sample_rate = sample_rate;
 	input.layout = layout;
@@ -1574,6 +1595,9 @@ async fn play_audio<O: Output>(
 			anchor(&mut sink, timing.end);
 			let trimmed = written.dropped_sample_frames as u64;
 			if trimmed > 0 {
+				if let Some(report) = &input.report {
+					report.late(1);
+				}
 				output.send(Event::Trimmed {
 					audio: Duration::from_secs_f64(trimmed as f64 / sample_rate as f64),
 					skip: !std::mem::replace(&mut trimming, true),
@@ -2249,6 +2273,7 @@ mod tests {
 			stretch: Duration::ZERO,
 		};
 		let video_play = Video {
+			report: None,
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
 			changed: media.drained.clone(),
@@ -2390,6 +2415,7 @@ mod tests {
 			stretch: Duration::ZERO,
 		};
 		let video_play = Video {
+			report: None,
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
 			changed: media.drained.clone(),
@@ -2697,6 +2723,7 @@ mod tests {
 			.unwrap();
 		let video = moq_mux::container::Producer::new(video, Wire::legacy(moq_mux::container::Kind::Video));
 		let video_play = Video {
+			report: None,
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
 			changed: media.drained.clone(),
@@ -2786,9 +2813,11 @@ mod tests {
 
 	fn media(origin: &moq_net::origin::Producer, delay: Duration, output: Recorder) -> Media<Recorder> {
 		Media {
+			echo: None,
 			origin: origin.consume(),
 			broadcast: "room".to_string(),
 			args: Args {
+				echo: None,
 				catalog_format: None,
 				metrics: None,
 				vaapi_device: None,
@@ -3254,7 +3283,7 @@ mod tests {
 			match event {
 				Event::Failed(err) => panic!("playback failed: {err}"),
 				Event::Ended | Event::Finished => panic!("the player stopped following the path"),
-				Event::Wake | Event::Utterance(_) | Event::Trimmed { .. } => {}
+				Event::Wake | Event::VideoReport(_) | Event::Utterance(_) | Event::Trimmed { .. } => {}
 			}
 		}
 		assert!(!player.is_finished(), "the player stopped following the path");
@@ -3664,6 +3693,7 @@ mod tests {
 		let last = moq_net::Timestamp::from_millis(60 * 33).unwrap();
 		let task = tokio::spawn(
 			Video {
+				report: None,
 				presentation: media.presentation.clone(),
 				frames: media.video.clone(),
 				changed: media.drained.clone(),

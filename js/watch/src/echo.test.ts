@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Echo as Schema } from "@moq/hang";
 import type * as Catalog from "@moq/hang/catalog";
@@ -77,6 +77,7 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		origin,
 		name: "alice",
 		probe: { rtt: Duration.millis(20) },
+		sample: { at: now(), bytesSent: 12, packetsLost: 0 },
 		sources: [
 			source("room/live.hang", { video: { frames: 2, bytes: 20 } }),
 			source("room/live.hang", { audio: { underruns: 1 } }),
@@ -91,7 +92,13 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		await flush();
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
-			transport: { rtt: Duration.millis(20) },
+			transport: {
+				uptime: Duration.secs(1),
+				age: Duration.secs(1),
+				rtt: Duration.millis(20),
+				sentBytes: 12,
+				lostPackets: 0,
+			},
 			renditions: { video: { frames: 2, bytes: 20 }, audio: { underruns: 1 } },
 		});
 
@@ -170,6 +177,7 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		// Only the first reporter's own counts, never a sum.
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
+			transport: { uptime: Duration.secs(1) },
 			renditions: { video: { frames: 1 } },
 		});
 
@@ -212,6 +220,7 @@ test("a reporter for another catalog at a path in use publishes nothing", async 
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		// Only the first catalog's counts, never a sum across catalogs.
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
+			transport: { uptime: Duration.secs(1) },
 			renditions: { video: { frames: 2 } },
 		});
 	} finally {

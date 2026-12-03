@@ -208,3 +208,33 @@ async fn a_claim_releasing_once_the_exact_route_reaches_it_ends_the_track() {
 	parked.borrow_mut().clear();
 	assert_refused_then_winner(read, &viewer).await;
 }
+
+/// A node uplinked to the viewer's relay, as a device is to its CDN: it sends the relay only
+/// what it ingests and takes the relay's routes as an upstream's. A claim on a client of the
+/// node parks the viewer's subscription; the exact route then wins the path at the viewer's
+/// relay, so the node hears it only from the upstream it serves, which its split horizon and
+/// upstream marking hide from that subscription. The claim's release must still end the
+/// viewer's track.
+#[kio::test]
+async fn a_node_passes_the_refusal_on_when_only_its_upstream_holds_the_winner() {
+	let viewer = produce_origin(1);
+	let node = produce_origin(2);
+	let client = produce_origin(3);
+	let (_claim, parked) = parking_claim(&client);
+	let mut options = MockConnectOptions::new(lite07());
+	options.client_publish = Some(node.consume().local().with_hidden(true));
+	options.client_subscribe = Some(node.clone().with_link(origin::Link::Upstream));
+	options.server_publish = Some(viewer.consume().with_hidden(true));
+	options.server_subscribe = Some(viewer.clone());
+	options.latency = LATENCY;
+	let _links = [link(&client, &node).await, connect_mock(options).await];
+	kio::clock::sleep(LATENCY * 5).await;
+
+	let read = read(&viewer);
+	kio::clock::sleep(LATENCY * 10).await;
+	assert_eq!(parked.borrow().len(), 1, "the subscription never reached the claim");
+	let _exact = announce(&viewer);
+	kio::clock::sleep(LATENCY * 10).await;
+	parked.borrow_mut().clear();
+	assert_refused_then_winner(read, &viewer).await;
+}

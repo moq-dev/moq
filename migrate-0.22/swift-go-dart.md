@@ -65,17 +65,17 @@ Replace with:
 >
 > | 0.5 | 0.22 |
 > | --- | --- |
-> | `OriginProducer.createBroadcast(path:)` then `broadcast.announce(route:)` | `let route = try origin.route(path:hidden:cost:identity:epoch:)`, filling `route.broadcast` |
+> | `OriginProducer.createBroadcast(path:)` then `broadcast.announce(route:)` | `let route = try origin.route(path:hidden:cost:identity:)`, filling `route.broadcast` |
 > | `BroadcastProducer.announce(route:)` (re-price) / `unannounce()` | `Route.setCost(_:)` / `withdraw()`, and `announce()` to show it again |
-> | `OriginProducer.dynamic(prefix:route:)` / `OriginDynamic` | `origin.claim(prefix:hidden:cost:identity:epoch:)` / `Claim` |
+> | `OriginProducer.dynamic(prefix:route:)` / `OriginDynamic` | `origin.claim(prefix:hidden:cost:identity:)` / `Claim` |
 > | `OriginDynamic.requestedBroadcast()` (throws `Closed` at the end) | `Claim.requested()`, `nil` once the claim is retracted or the origin closes; or iterate the claim |
 > | `OriginDynamic.update(route:)` | `Claim.setCost(_:)` |
-> | `BroadcastRequest.accept(broadcast:)` | `request.route(hidden:cost:identity:epoch:)`, filling `route.broadcast`; or `request.serve(broadcast:)` with a `BroadcastConsumer` you hold |
+> | `BroadcastRequest.accept(broadcast:)` | `request.route(hidden:cost:identity:)`, filling `route.broadcast`; or `request.serve(broadcast:)` with a `BroadcastConsumer` you hold |
 > | `Route` (the announced record) | `RouteInfo` (`cost`, `identity`, `available`); `hops` and `cold` are gone |
 >
 > A route is visible at once unless created `hidden: true`; to keep the 0.5 create-then-announce order, create it hidden, fill the catalog, then call `announce()`. Hold the `Route` or `Claim` while it should stay announced: releasing or cancelling it retracts it, and a `BroadcastProducer` alone no longer keeps it announced. `BroadcastProducer.close()` still ends both.
 >
-> `identity` is an `Identity` (`Identity.parse(text:)`; a route mints a fresh one when `nil`), and `Route.identity` / `Claim.identity` report the stream served. Pin a reported stream with the `Identity` value, not its text.
+> Pass `identity: StableIdentity(id: camera, epoch: run)` to publish a stable stream, or omit it for a fresh one. `Route.identity` and `Claim.identity` report the `Identity` to pass when pinning a subscriber to that stream.
 >
 > ### Announcements are a listing
 >
@@ -341,7 +341,7 @@ Replace with:
 >
 > Keep the `*Route` reachable while the broadcast should stay announced: `Cancel()`, or the collector reclaiming it, retracts it, while `BroadcastProducer.Close()` ends both.
 >
-> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity, Epoch}`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
+> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity}`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
 >
 > ```go
 > route, err := origin.Route("live/cam", moq.RouteOptions{Hidden: true})
@@ -574,7 +574,7 @@ Replace with:
 >
 > `Moq.createBroadcast(path)` is `moq.route(path, options: RouteOptions(...))`, and `OriginProducer.createBroadcast(path:)` is `route(path:, options:)`. Each returns a `MoqRoute` (Flutter owns `Route`) whose `broadcast()` is the producer. `BroadcastProducer.announce(route:)` and `unannounce()` are the route's `announce()` and `withdraw()`, and re-pricing is `setCost(cost:)`. A route is announced at once unless `RouteOptions(hidden: true)`: fill it, then `announce()`, to keep 0.1's order. Hold the route while the broadcast should stay announced; cancelling or disposing it retracts it, and closing its broadcast ends both.
 >
-> `MoqRoute(hops:, cost:, cold:)` is split: what you announce is `RouteOptions(hidden:, cost:, identity:, epoch:)`, and what announcements report is `RouteInfo` (`cost`, `identity`, `available`).
+> `MoqRoute(hops:, cost:, cold:)` is split: what you announce is `RouteOptions(hidden:, cost:, identity:)`, and what announcements report is `RouteInfo` (`cost`, `identity`, `available`).
 >
 > - `OriginProducer.dynamic_(prefix:, route:)` is `claim(prefix:, options:)`, returning a `Claim` whose `requested()` returns null once the origin closes. `BroadcastRequest.accept(broadcast:)` is `route(options:)`, or `serve(broadcast:)` to answer with a broadcast you already hold.
 > - `dynamic_()` on `BroadcastProducer`, `TrackProducer`, and `TrackRequest` is `requests()`; `BroadcastDynamic` and `TrackDynamic` are `BroadcastRequests` and `TrackRequests`. `requestedTrack()` returns null at the end.
@@ -672,6 +672,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 
 ## Notes for the cut
 
+- The binding client defaults leave the idle timeout unset. Use `idleTimeoutDefaults()` (Swift and Dart) or `IdleTimeoutDefaults()` (Go) to display the QUIC and QMux defaults. QMux covers WebSocket, TCP, TLS, and Unix sockets. Set the config field only for a user override. [moq-dev/moq#10367](https://github.com/moq-dev/moq/pull/10367)
 - The brief lists #9919, #9920, #9923, #9924, #9930, and #9970 as open, but all are merged on HEAD 18ec1af051, so this audit covers #9920, #9923, and #9970 as landed in every wrapper.
 - `swift`, `go/wrapper`, and `dart/moq` each get a full replacement of `## Unreleased`, written from a source diff of `origin/release` against HEAD (plus the moq-ffi records each wrapper aliases or, for Dart 0.1, re-exported wholesale). Their Unreleased sections layer main-only history too deeply for per-entry fixes. The cut should paste the replacements as the version sections (`## 0.5 -> 0.22`, `## 0.7 -> 0.22`, `## 0.1 -> 0.2`).
 - `created` (#9967, #10034) surfaces in no binding: `MoqFrame` is `{payload, timestamp}`. No wrapper note.

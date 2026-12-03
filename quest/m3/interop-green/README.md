@@ -11,7 +11,7 @@ release-check member since 2026-12-01, belongs to m0's
 
 - moq-dev/moq: the next scheduled Interop run on `main` passes. Check with
   `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
-  then the run's STEPS summary. The last blockers have landed: the
+  then the run's STEPS summary. Earlier blockers have landed: the
   [relay fill fix](https://github.com/moq-dev/moq/pull/10020), after which the
   2026-11-30 run [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)
   (`87254a8bf0`) passed `Relay fills`, and the open-GOP fixture fix

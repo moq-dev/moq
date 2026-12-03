@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every Cargo feature m2 added or changed since the first pass (2026-11-14) has
+Every Cargo feature added or changed since the first pass (2026-11-14) has
 been judged before the release ships, by the same rules: defaults build
 nothing expensive or system-dependent; each feature that remains is a vendor
 integration or a system dependency and lives in the crate that owns that
@@ -23,7 +23,7 @@ run adds no successor. Record what this run learned in the cut's PR notes or a
 follow-up quest. Only `/quest-delete` ends the recurrence.
 
 Decided 2026-11-12 (maintainer, /quest-audit): a first pass on `main` as it
-stood, then this delta pass after m2. Like the [API shape
+stood, then this delta pass, interim now and re-checked after m2. Like the [API shape
 review](/quest/m3/release/api-review.md), it changes no code: it proposes
 each change with a recommendation and files each approved change as a quest
 in m2.
@@ -39,7 +39,7 @@ judged, so this pass reads only the difference:
   feature's cost with `cargo tree -e normal --prefix none` with and without
   it, inside the shipped binary rather than the crate alone: most features
   that look heavy on their crate add one or two crates to moq-relay or moq-cli.
-  Diff this pass's inventory against the first pass's to find what m2 added.
+  Diff this pass's inventory against the first pass's to find what has been added.
 - Filed: network stack (landed in
   [moq-dev/moq#8852](https://github.com/moq-dev/moq/pull/8852)), qlog (landed
   in [moq-dev/moq#8853](https://github.com/moq-dev/moq/pull/8853)), and the
@@ -90,9 +90,7 @@ What to check first in this pass:
   moq-audio's `capture` and `playback` no longer need a system library to
   build, and their premise needs re-judging.
 
-## Required
-
-- [m2](/quest/m2/README.md) - the delta pass judges what m2 added
+Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
 ## Related
 
