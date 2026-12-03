@@ -101,7 +101,7 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on 
 
 Interim checkpoint (2026-12-02): [main at eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5).
 [The draft review](https://github.com/moq-dev/moq/pull/10380) records the
-inventory and the maintainer's pending choices. For the final pass, start
+inventory. For the final pass, start
 the source diff at this commit, rerun the published-baseline comparison,
 and include work from every milestone. Check GObject property read/write
 round trips, SDK convenience signatures, proc-macro source and Linux-only
@@ -109,3 +109,23 @@ exports by hand. On macOS, an empty `moq-uring` Rustdoc surface compares
 equal even across changes to the Linux API. Compare the renamed
 `kuic-sock` to the published `moq-sock` source. Compare both QMux
 packages to their final registry baselines after both publishers freeze.
+
+The [maintainer's December 2 decision](https://github.com/moq-dev/moq/pull/10380#issuecomment-7362170249)
+approved five changes before 0.22.0. The [m2 planning PR](https://github.com/moq-dev/moq/pull/10396)
+assigns the implementation work.
+
+- In `gst-idle-timeout`, `moqsink` and `moqsrc` expose one nullable
+  duration. Unset keeps per-transport defaults, `none` disables the local
+  timeout, and an explicit duration applies to both. Saving and restoring a
+  preset must preserve all three states.
+- In `binding-route-identity`, an optional stable-identity record pairs
+  ID and epoch in the FFI and wrappers so callers cannot supply an epoch
+  alone. C takes a pointer or NULL and preserves zero-initialized defaults.
+- In `room-metadata-serve`, `Metadata.serve(broadcast, { user, preview })`
+  returns a closable publication handle. `Local` registers it with its effect.
+- In `kodecs/kaapi`, remove the positional VA-API encoder config constructor
+  during the crate move. Use the existing config literal so each integer
+  argument is named at the call site.
+- In `e2ee-credential-key`, group the Rust key ID and secret in one named
+  key record for rotation. Use the config constructor
+  `Config::new(profile, context, key)`.
