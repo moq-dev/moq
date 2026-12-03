@@ -3587,7 +3587,7 @@ test("a lite-07 range answered empty is reported only for a range reaching its t
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const reported: (readonly [bigint, bigint | undefined])[][] = [];
+	const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 	const timeStarts = hooks.timeStarts;
 	hooks.timeStarts = (producer, starts) => {
 		reported.push([...starts]);
@@ -3710,7 +3710,7 @@ for (const [max, retuned] of [
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
 		const broadcast = subscriber.consume(Path.from("room"));
-		const reported: (readonly [bigint, bigint | undefined])[][] = [];
+		const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 		const timeStarts = hooks.timeStarts;
 		hooks.timeStarts = (producer, starts) => {
 			reported.push([...starts]);

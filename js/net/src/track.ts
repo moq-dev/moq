@@ -1149,7 +1149,7 @@ function reached(key: bigint, time: bigint, end: bigint | undefined): bigint {
 // producer's static block. See `hooks.startsAtKeys` and `hooks.timeStarts`.
 let timeAnchors: (producer: Producer) => {
 	atKeys: boolean;
-	starts: ReadonlyMap<bigint, TimeStart>;
+	starts: ReadonlyMap<bigint, TimeStart | Error>;
 	/** How the publisher answered the newest range asking each live join, by {@link joinKey}. */
 	joins: ReadonlyMap<string, JoinAnswer>;
 	/**
@@ -1197,7 +1197,8 @@ type TimeStart = { start?: bigint; past: boolean };
 
 // Where `time` falls by what `reported` answered for it, undefined when no answer proves it.
 // Mirrors the Rust `TimeStart::containing`.
-function timeStartContaining(reported: TimeStart | undefined, time: bigint): Containing | undefined {
+function timeStartContaining(reported: TimeStart | Error | undefined, time: bigint): Containing | undefined {
+	if (reported instanceof Error) return undefined;
 	if (reported?.start !== undefined && reported.start <= time) return { at: reported.start };
 	if (!reported?.past) return undefined;
 	// A start past the time is where a range from it starts: not before every group, since a whole
@@ -1505,7 +1506,7 @@ export class Producer {
 	#startsAtKeys = false;
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
-	#timeStarts = new Map<bigint, TimeStart>();
+	#timeStarts = new Map<bigint, TimeStart | Error>();
 	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges asking each
 	// live join, by `joinKey`: only that answer places a reader's join, the live edge being the
 	// upstream's. Holds only the joins its live ranges still ask. Mirrors the Rust
@@ -1927,9 +1928,14 @@ export class Producer {
 			producer.#placing++;
 		};
 		hooks.timeStarts = (producer, starts) => {
-			const merged = new Map<bigint, TimeStart>();
+			const merged = new Map<bigint, TimeStart | Error>();
 			for (const [time, start] of starts) {
-				const held = merged.get(time) ?? { past: false };
+				if (start instanceof Error) {
+					merged.set(time, start);
+					continue;
+				}
+				const previous = merged.get(time);
+				const held = previous && !(previous instanceof Error) ? previous : { past: false };
 				merged.set(time, held);
 				if (start !== undefined) held.start = held.start === undefined ? start : min(held.start, start);
 				if (start === undefined || start > time) held.past = true;
@@ -1939,7 +1945,14 @@ export class Producer {
 				merged.size === last.size &&
 				[...merged].every(([time, held]) => {
 					const was = last.get(time);
-					return was !== undefined && was.start === held.start && was.past === held.past;
+					return (
+						was === held ||
+						(was !== undefined &&
+							!(was instanceof Error) &&
+							!(held instanceof Error) &&
+							was.start === held.start &&
+							was.past === held.past)
+					);
 				});
 			if (same) return;
 			producer.#timeStarts = merged;
@@ -4785,8 +4798,8 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (!producer) return;
 		const wire = !this.#resume && receivedCopy(producer) && !this.#state.dropsAnchors.peek();
-		const times = wire ? this.#window.asks() : [];
-		const joins = !this.#resume && timeAnchors(producer).answersJoins ? this.#window.joins() : [];
+		const times = wire && !this.#refusal ? this.#window.asks() : [];
+		const joins = !this.#resume && !this.#refusal && timeAnchors(producer).answersJoins ? this.#window.joins() : [];
 		if (times.length === 0 && joins.length === 0 && this.#state.asks.length === 0 && this.#state.joins.length === 0)
 			return;
 		countAsks(
@@ -4794,6 +4807,18 @@ export class Subscriber {
 			this.#state,
 			times,
 			joins.map(([min, end, budget, since]) => ({ min, end, budget, since })),
+		);
+	}
+
+	// A settled wire feed can still recover the group containing an unresolved time.
+	#awaitsTimeAnswer(): boolean {
+		const producer = this.#state.producer;
+		return (
+			producer !== undefined &&
+			receivedCopy(producer) &&
+			!this.#state.dropsAnchors.peek() &&
+			this.#window.asks().length > 0 &&
+			fillsOf(producer).serving
 		);
 	}
 
@@ -5048,7 +5073,18 @@ export class Subscriber {
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
 		const looked = this.#lookUp();
-		if (this.#window.settle(latest, this.#holdings()) || looked) this.#moved();
+		const placed = this.#window.settle(latest, this.#holdings());
+		const producer = this.#state.producer;
+		if (producer && !this.#refusal) {
+			const starts = timeAnchors(producer).starts;
+			for (const time of this.#window.asks()) {
+				const answer = starts.get(time);
+				if (!(answer instanceof Error)) continue;
+				this.#refusal = answer;
+				break;
+			}
+		}
+		if (placed || looked) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
 		return this.#refusal;
@@ -5775,7 +5811,7 @@ export class Subscriber {
 	// out or is accounted for (see #accounts). Mirrors the Rust `Cursor::is_exhausted`.
 	#drained(ordered: boolean): boolean {
 		const end = this.#window.end();
-		if (end === undefined) return false;
+		if (end === undefined || this.#awaitsTimeAnswer()) return false;
 		const gaps = this.#window
 			.runs(this.#window.floor() ?? 0n, end)
 			.flatMap((run) => [...this.#delivered.gaps(run.start, run.end)]);
@@ -6898,7 +6934,7 @@ export class Subscriber {
 		// Nothing buffered: ask a fill for what this reader misses, and wait while one owes it.
 		if (this.#askFills(start, end ?? UNBOUNDED, drift) !== undefined) return { kind: "idle" };
 		// A time start still looked up may yet take in a group held already.
-		if (this.#window.lookups().length > 0) return { kind: "idle" };
+		if (this.#window.lookups().length > 0 || this.#awaitsTimeAnswer()) return { kind: "idle" };
 		// A bounded window ends once nothing in it is left to deliver, as in Rust.
 		// Exhausted, nothing kept out is still asked, and what was given up stays given up.
 		if (this.#exhausted()) return (dispositions && this.#tryDrop()) || { kind: "done" };
@@ -7958,7 +7994,7 @@ export class Subscriber {
 		}
 		const end = this.#state.end.peek()?.at;
 		// A time start still looked up may yet take in a group held already.
-		if (this.#window.lookups().length > 0) return { kind: "idle" };
+		if (this.#window.lookups().length > 0 || this.#awaitsTimeAnswer()) return { kind: "idle" };
 		if (this.#exhausted()) {
 			this.#passEnd();
 			return { kind: "done" };
