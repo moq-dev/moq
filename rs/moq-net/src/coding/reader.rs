@@ -1283,10 +1283,33 @@ mod tests {
 			size: 1,
 			timestamp: crate::Timestamp::ZERO,
 		});
-		let mut reader = queue(&[], crate::lite::Version::Lite05);
+		use crate::transport::{
+			memory,
+			poll::{SendStream as _, Session as _},
+		};
+		let (publisher, relay) = memory::pair(memory::Config {
+			max_concurrent_uni_streams: Some(1),
+			..Default::default()
+		});
+		let Poll::Ready(Ok(mut send)) = publisher.poll_open_uni(noop, Default::default()) else {
+			panic!("first stream has credit");
+		};
+		assert!(matches!(send.poll_write(noop, b"x"), Poll::Ready(Ok(1))));
+		let Poll::Ready(Ok(stream)) = relay.poll_accept_uni(noop) else {
+			panic!("group stream available");
+		};
+		let mut reader = Reader::new(stream, crate::lite::Version::Lite05);
 		assert!(reader.poll_admit(noop, &group, &header).is_pending(), "paused to admit");
-		reader.stream.get_mut().reset = true;
-		assert!(matches!(reader.poll_admit(noop, &group, &header), Poll::Ready(Err(_))));
+		send.reset_at(&send.offset(), StreamError::Cancel.to_code());
+		let Poll::Ready(Err(err)) = reader.poll_admit(noop, &group, &header) else {
+			panic!("reset must reach the paused group");
+		};
+		assert!(publisher.poll_open_uni(noop, Default::default()).is_pending());
+		reader.abort(&err);
+		assert!(matches!(
+			publisher.poll_open_uni(noop, Default::default()),
+			Poll::Ready(Ok(_))
+		));
 
 		let (group, _idle) = paced_group();
 		let mut frame = group

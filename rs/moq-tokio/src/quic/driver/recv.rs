@@ -229,13 +229,13 @@ impl Stream {
 	///
 	/// This operation is cancel-safe.
 	pub async fn received_reset(&mut self) -> Result<Option<VarInt>, Error> {
-		kio::wait(|waiter| self.reader.poll_received_reset(waiter)).await
+		kio::wait(|waiter| self.reader.poll_received_reset(waiter, true)).await
 	}
 
 	/// Poll form of [`Self::received_reset`]. It takes no bytes, so a lease in progress is
 	/// left as it was.
 	pub(crate) fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
-		self.reader.poll_received_reset(waiter)
+		self.reader.poll_received_reset(waiter, true)
 	}
 	/// Observe FIN without consuming application bytes, including an empty stream's end.
 	pub(crate) fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
@@ -249,7 +249,7 @@ impl Stream {
 			Ok(_) | Err(Error::Reset(_)) => {}
 			Err(err) => return Poll::Ready(Err(err)),
 		}
-		self.reader.poll_received_reset(waiter)
+		self.reader.poll_received_reset(waiter, false)
 	}
 }
 
@@ -279,7 +279,7 @@ impl Reader {
 			kuic::recv::Error::Evicted => Error::Evicted,
 			kuic::recv::Error::TooLarge => Error::TooLarge,
 			// A one-byte lease exhausted the reliable prefix. Larger requests may retry smaller.
-			err => match if want == 1 {
+			err @ kuic::recv::Error::Reset => match if want == 1 {
 				conn.inner.recv_stream(self.id).received_reset()
 			} else {
 				conn.inner.recv_stream(self.id).reset_code()
@@ -292,6 +292,7 @@ impl Reader {
 				}
 				_ => lost(conn, err),
 			},
+			err => lost(conn, err),
 		}))
 	}
 
@@ -306,7 +307,11 @@ impl Reader {
 		Poll::Ready(Ok((n > 0).then_some(n)))
 	}
 
-	fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
+	fn poll_received_reset(
+		&mut self,
+		waiter: &kio::Waiter,
+		observe_prefix: bool,
+	) -> Poll<Result<Option<VarInt>, Error>> {
 		if self.end == End::Finished {
 			return Poll::Ready(Ok(None));
 		}
@@ -314,19 +319,24 @@ impl Reader {
 			return Poll::Ready(Ok(Some(code)));
 		}
 		let mut conn = self.conn.state.lock();
-		Poll::Ready(
-			match ready!(conn.inner.recv_stream(self.id).poll_received_reset(waiter)) {
-				Ok(error_code) => {
-					// Stream state has just now been freed, so later reads fail with the cached code.
-					self.end = End::Reset(error_code);
-					Ok(Some(error_code))
-				}
-				// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
-				Err(kuic::recv::Error::Evicted) => Err(Error::Evicted),
-				Err(kuic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
-				Err(_) => Ok(None),
-			},
-		)
+		let mut stream = conn.inner.recv_stream(self.id);
+		if observe_prefix && let Ok(Some(code)) = stream.reset_code() {
+			if stream.received_reset() == Ok(Some(code)) {
+				self.end = End::Reset(code);
+			}
+			return Poll::Ready(Ok(Some(code)));
+		}
+		Poll::Ready(match ready!(stream.poll_received_reset(waiter)) {
+			Ok(error_code) => {
+				// Stream state has just now been freed, so later reads fail with the cached code.
+				self.end = End::Reset(error_code);
+				Ok(Some(error_code))
+			}
+			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
+			Err(kuic::recv::Error::Evicted) => Err(Error::Evicted),
+			Err(kuic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
+			Err(_) => Ok(None),
+		})
 	}
 }
 

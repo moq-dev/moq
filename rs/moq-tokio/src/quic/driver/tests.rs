@@ -2455,6 +2455,8 @@ async fn a_failed_lease_keeps_a_reset_streams_reliable_bytes() {
 		matches!(lease, Some(recv::Error::Reset(code)) if code == VarInt::from_u32(7)),
 		"{lease:?}"
 	);
+	assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+	assert!(recv.poll_closed(&kio::Waiter::noop()).is_pending());
 	let mut lease = recv.lease(8).await.unwrap();
 	assert_eq!(lease.copy_to_bytes(8), &b"reliable"[..]);
 	lease.release();

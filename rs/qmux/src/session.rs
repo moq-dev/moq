@@ -782,7 +782,8 @@ impl RecvStream {
 			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(recv::Error::Evicted) => return Poll::Ready(Err(Error::Evicted)),
 			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
-			Err(_) => {}
+			Err(recv::Error::Reset) => {}
+			Err(_) => return Poll::Ready(Err(state.lost())),
 		}
 		let mut stream = state.conn.recv_stream(self.id);
 		if let Ok(Some(code)) = stream.received_reset() {
@@ -840,17 +841,20 @@ impl poll::RecvStream for RecvStream {
 			return Poll::Ready(err);
 		}
 		let mut state = self.inner.lock();
-		match ready!(state.conn.recv_stream(self.id).poll_received_reset(waiter)) {
+		let mut stream = state.conn.recv_stream(self.id);
+		if let Ok(Some(code)) = stream.reset_code() {
+			if stream.received_reset() == Ok(Some(code)) {
+				self.end = RecvEnd::Reset(code.into_inner());
+			}
+			return Poll::Ready(Error::StreamReset(code.into_inner()));
+		}
+		match ready!(stream.poll_received_reset(waiter)) {
 			Ok(code) => {
-				// Observing it freed the stream, and kuic wakes the driver for any credit
-				// that owes the peer.
 				self.end = RecvEnd::Reset(code.into_inner());
 				Poll::Ready(Error::StreamReset(code.into_inner()))
 			}
-			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
 			Err(recv::Error::Evicted) => Poll::Ready(Error::Evicted),
 			Err(recv::Error::ConnectionLost) => Poll::Ready(state.lost()),
-			// Every byte arrived, so nothing is left to reset.
 			Err(_) => Poll::Pending,
 		}
 	}

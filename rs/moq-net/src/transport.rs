@@ -1116,7 +1116,9 @@ pub mod poll {
 		///
 		/// A session that stops reading a stream, to pace it (see [`Session::receive_window`])
 		/// or until a control message says how to read it, watches this instead, so a reset
-		/// still ends the group it carries and an eviction stops the stream. It takes no bytes and grants no credit. The default never completes,
+		/// still ends the group it carries and an eviction stops the stream. A reliable reset
+		/// is observable immediately and leaves its prefix readable. It takes no bytes and
+		/// grants no credit. The default never completes,
 		/// which suits a transport reporting no receive window, since none of its streams pause.
 		fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
 			let _ = waiter;

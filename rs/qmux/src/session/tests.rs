@@ -1303,3 +1303,38 @@ async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
 	assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), "abc");
 	assert!(matches!(recv.read_chunk(1).await, Err(Error::StreamReset(7))));
 }
+
+/// A paused group only watches for reset. Its unread reliable prefix holds
+/// connection credit until the caller abandons the group.
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_paused_group_returns_its_reliable_prefix_credit() {
+	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = std::num::NonZeroU64::new(window);
+	cfg.limits.stream_receive_window = std::num::NonZeroU64::new(window);
+	let (client, server) = pair(config(Version::QMux02), cfg).await;
+	let mut group = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut group, Bytes::from_static(b"group")).await;
+	let mut paused = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut paused, 5).await.unwrap(), 5);
+	{
+		let reset = kio::wait(|waiter| paused.poll_reset(waiter));
+		tokio::pin!(reset);
+		assert!(futures_poll_once(&mut reset).await.is_none());
+		group.reset_at(&group.offset(), 7);
+		let err = kio::clock::timeout(Duration::from_secs(1), reset)
+			.await
+			.expect("paused reader notified");
+		assert!(matches!(err, Error::StreamReset(7)));
+	}
+	let mut next = client.open_uni(Default::default()).await.unwrap();
+	let writing = write_all(&mut next, payload(window as usize, 7));
+	tokio::pin!(writing);
+	assert!(futures_poll_once(&mut writing).await.is_none());
+	drop(paused);
+	kio::clock::timeout(Duration::from_secs(1), writing)
+		.await
+		.expect("next group regained credit");
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(lease(&mut recv, window as usize).await.unwrap(), window as usize);
+}

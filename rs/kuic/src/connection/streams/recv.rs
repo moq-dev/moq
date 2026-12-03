@@ -107,12 +107,12 @@ impl Stream<'_> {
 		Ok(Some(code))
 	}
 
-	/// The peer's reset code, as [`Self::received_reset`] reports it, but keeping the stream
-	///
-	/// A lease that failed with [`Error::Reset`] may still have reliable bytes for a smaller
-	/// `want`, which asking for the code this way leaves leasable.
+	/// Observe the peer's reset immediately, leaving any reliable prefix readable.
 	pub fn reset_code(&self) -> Result<Option<VarInt>, Error> {
-		Ok(self.reading()?.and_then(|s| s.reset_at(s.assembler.bytes_read())))
+		Ok(self.reading()?.and_then(|s| match s.state {
+			RecvState::ResetRecvd { error_code, .. } => Some(error_code),
+			RecvState::Recv { .. } => None,
+		}))
 	}
 
 	fn reading(&self) -> Result<Option<&Recv>, Error> {

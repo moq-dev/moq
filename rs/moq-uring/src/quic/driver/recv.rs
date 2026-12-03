@@ -165,7 +165,7 @@ impl Stream {
 			Err(kuic::recv::Error::Evicted) => Error::Evicted,
 			Err(kuic::recv::Error::TooLarge) => Error::TooLarge,
 			// A one-byte lease exhausted the reliable prefix. Larger requests may retry smaller.
-			Err(err) => {
+			Err(err @ kuic::recv::Error::Reset) => {
 				let mut conn = self.shared.conn.borrow_mut();
 				let mut stream = conn.recv_stream(self.id);
 				let reset = if want == 1 {
@@ -184,6 +184,7 @@ impl Stream {
 					_ => self.lost(err),
 				}
 			}
+			Err(err) => self.lost(err),
 		};
 		Poll::Ready(Err(err))
 	}
@@ -232,18 +233,27 @@ impl Stream {
 	/// Cancel-safe.
 	#[kio::wrapper]
 	pub fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
+		self.poll_stream_reset(waiter, true)
+	}
+
+	fn poll_stream_reset(&mut self, waiter: &kio::Waiter, observe_prefix: bool) -> Poll<Result<Option<VarInt>, Error>> {
 		if self.end == End::Finished {
 			return Poll::Ready(Ok(None));
 		}
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Ok(Some(code)));
 		}
-		let reset = self
-			.shared
-			.conn
-			.borrow_mut()
-			.recv_stream(self.id)
-			.poll_received_reset(waiter);
+		let reset = {
+			let mut conn = self.shared.conn.borrow_mut();
+			let mut stream = conn.recv_stream(self.id);
+			if observe_prefix && let Ok(Some(code)) = stream.reset_code() {
+				if stream.received_reset() == Ok(Some(code)) {
+					self.end = End::Reset(code);
+				}
+				return Poll::Ready(Ok(Some(code)));
+			}
+			stream.poll_received_reset(waiter)
+		};
 		match ready!(reset) {
 			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
 			Err(kuic::recv::Error::Evicted) => Poll::Ready(Err(Error::Evicted)),
@@ -272,7 +282,7 @@ impl Stream {
 			Ok(_) | Err(Error::Reset(_)) => {}
 			Err(err) => return Poll::Ready(Err(err)),
 		}
-		self.poll_received_reset(waiter)
+		self.poll_stream_reset(waiter, false)
 	}
 
 	/// The connection's loss, which is the only other way a held receive stream fails.
