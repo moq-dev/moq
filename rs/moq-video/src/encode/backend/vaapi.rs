@@ -96,13 +96,11 @@ impl Vaapi {
 			device: vaapi::device(codec, config.device.render()),
 			color: vaapi::color(color)?,
 			codec,
-			..VaapiConfig::new(
-				config.width,
-				config.height,
-				config.framerate.rounded(),
-				bitrate,
-				std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-			)
+			width: config.width,
+			height: config.height,
+			framerate: config.framerate.rounded(),
+			bitrate,
+			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
 		};
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 

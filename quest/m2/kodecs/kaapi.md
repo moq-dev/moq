@@ -36,8 +36,7 @@ Agent decisions (2026-11-29, /quest-plan):
   runner for kodecs later and un-ignores them (rejected: pull GPU CI into m2;
   hold the hardware moves past the 0.22 cut). GPU CI's runner is NVIDIA only,
   so these tests gate once a runner with an Intel or AMD render node exists.
-- [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
-  [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
+- The shrink-bindgen and upstream-sync quests move to
   kodecs's quest tree; delete them here, carrying their Plans over.
 - [h265-min-width](/quest/m3/h265-min-width.md), if still open, stays here
   when the fix is in moq-video, or moves when it is in kodecs-vaapi.
@@ -50,3 +49,6 @@ Agent decisions (2026-11-29, /quest-plan):
 Callers migrate from `moq-vaapi` to `kodecs-vaapi` and replace encoder
 `Config::new(...)` with a struct literal. The move preserves the wire format.
 
+## Waiting
+
+- moq-dev/kodecs: land the history-preserving move and publish `kodecs-vaapi` 0.1.0. Check with `cargo info kodecs-vaapi@0.1.0` before switching the workspace dependencies and retiring the old package.
