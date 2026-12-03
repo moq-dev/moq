@@ -28026,13 +28026,14 @@ mod test {
 		assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
 	}
 
-	/// A refill of the group the end cuts inside restores it once it writes up to that end;
-	/// one finished short of it still holds the end, so a track abort cuts the track off.
+	/// A refill of the group the end cuts inside restores it once it writes up to that end,
+	/// whether or not its transport caps it there; one finished short of it still holds the
+	/// end, so a track abort cuts the track off.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_refill_reaching_a_mid_group_end_resolves_the_cut() {
 		let noop = kio::Waiter::noop();
-		for written in [2, 1] {
+		for (bounded, written) in [(false, 2), (false, 1), (true, 2), (true, 1)] {
 			let mut producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
 			let consumer = producer.consume();
@@ -28044,13 +28045,18 @@ mod test {
 			assert!(producer.poll_closed(&noop).is_pending());
 
 			let _fetch = consumer.fetch_group(0, None);
-			let mut fetched = dynamic
-				.requested_fill_group()
-				.await
-				.unwrap()
-				.accept(Info::timed())
-				.unwrap()
-				.expect("a fresh group");
+			let mut fetched = match bounded {
+				true => (producer.state.write().ok().unwrap())
+					.insert_group_request(0, group::Bounds { start: 0, end: Some(2) }, None)
+					.unwrap(),
+				false => dynamic
+					.requested_fill_group()
+					.await
+					.unwrap()
+					.accept(Info::timed())
+					.unwrap(),
+			}
+			.expect("a fresh group");
 			for payload in [&b"a"[..], &b"b"[..]].into_iter().take(written) {
 				fetched
 					.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(payload)))
@@ -28059,13 +28065,19 @@ mod test {
 			fetched.finish().unwrap();
 			if written == 2 {
 				let closed = producer.poll_closed(&noop);
-				assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
+				assert!(matches!(closed, Poll::Ready(Ok(()))), "{bounded}: {closed:?}");
 				continue;
 			}
-			assert!(producer.poll_closed(&noop).is_pending(), "finished short of the end");
+			assert!(
+				producer.poll_closed(&noop).is_pending(),
+				"{bounded}: finished short of the end"
+			);
 			producer.clone().abort(Error::Timeout).unwrap();
 			let closed = producer.poll_closed(&noop);
-			assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
+			assert!(
+				matches!(closed, Poll::Ready(Err(Error::Timeout))),
+				"{bounded}: {closed:?}"
+			);
 		}
 	}
 
