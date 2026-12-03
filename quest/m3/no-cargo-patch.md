@@ -75,4 +75,4 @@ Public API: none here (the `kodecs-rtmp` change is kodecs's). Wire: none.
 
 ## Related
 
-- [kodecs](/quest/m2/kodecs/README.md) - the crate moves whose cross-repository rule this writes down
+- kodecs - the crate moves whose cross-repository rule this writes down
