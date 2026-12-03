@@ -4771,7 +4771,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.0",
  "workspace-hack",
 ]
 
