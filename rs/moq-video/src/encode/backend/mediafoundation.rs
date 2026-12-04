@@ -233,6 +233,9 @@ impl MediaFoundation {
 			self._manager = Some(manager);
 		}
 
+		// Again, since open: binding a device can reset an MFT's codec settings,
+		// and a bitrate set before the first frame waits for this.
+		self.configure_codec_api()?;
 		self.set_output_type()?;
 		self.set_input_type()?;
 		let output = self.read_output_info()?;
@@ -845,8 +848,8 @@ impl Backend for MediaFoundation {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = clamp_u32(bitrate);
 
-		// Before the first frame the MFT has no rate control mode yet, so the
-		// rate waits for `configure_codec_api` to set it with the rest.
+		// Before the first frame the rate waits for `start`, which applies the
+		// codec settings again after any device bind.
 		if matches!(self.phase, Phase::Unstarted) {
 			self.bitrate = bitrate;
 			return Ok(());
@@ -871,8 +874,8 @@ impl Backend for MediaFoundation {
 	}
 
 	fn applied(&self) -> Applied {
-		// `set_codec` only logs a refused knob, and the MFT is configured lazily on
-		// the first frame, so nothing confirms low-latency mode took.
+		// `set_codec` only logs a refused knob, so nothing confirms low-latency
+		// mode took.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }
@@ -1118,8 +1121,8 @@ mod tests {
 		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
 	}
 
-	/// `Auto` encodes a size the MFT refuses (NVIDIA's refuses 64x48), which
-	/// takes the MFT refusing it at open so OpenH264 can take over.
+	/// `Auto` encodes 64x48, falling back past an MFT that refuses it (NVIDIA's
+	/// does), which takes the MFT refusing it at open.
 	#[cfg(feature = "openh264")]
 	#[test]
 	fn auto_encodes_a_refused_size() {
@@ -1130,8 +1133,14 @@ mod tests {
 		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
 		let mut encoded = encoder.encode_all(&frame).unwrap();
 		encoded.extend(encoder.flush_all().unwrap());
-		eprintln!("{size} encoded by {}", encoder.name());
 		assert!(!encoded.is_empty());
+		let named = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..config
+		};
+		if crate::encode::Encoder::new(&named).is_err() {
+			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
+		}
 	}
 
 	/// Reports how many encode calls hand out their own frame's access unit,
