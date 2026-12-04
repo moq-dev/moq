@@ -83,7 +83,13 @@ one-group refusal.
   finished group on drafts 20/22), pass the proxied response straight through
   to the downstream requester without caching or finishing its final group `G`
   as complete in the relay's cache (only finishing `G` in cache when upstream
-  proves the group end, such as draft-23 `EndOfGroup`/`EndOfTrack`). A draft-18
+  proves the group end, such as draft-23 `EndOfGroup`/`EndOfTrack`), and map
+  the upstream cutoff between wire encodings across mixed-draft hops (when
+  serving a draft-23 downstream from a draft-20/22 upstream, populate
+  `REQUEST_OK.largest` from upstream's `FETCH_OK.end_location` rather than
+  dropping it; in the reverse direction, populate draft-20/22
+  `FETCH_OK.end_location` from upstream's `REQUEST_OK.largest` or requested
+  end). A draft-18
   upstream cannot encode `FetchType::Filtered`, so only ranges with a
   wire-equivalent draft-18 `Standalone` request translate cleanly: explicit
   bounded ranges (`Absolute` with an explicit end, or `lite-07` bounded group
@@ -140,12 +146,13 @@ a wider `FETCH` covering G, never a hole; a relay with a draft-20/22/23
 has already published objects in `G+1` (returning `G+1`, never stale `G`); on
 draft 23, a cache-built explicit range ending in an open live group either
 emits an unavailable-range `EndOfRange` for that group or refuses the request
-so the reader never records the live group as nonexistent; on a mixed-draft
-path with a draft-18 upstream and a draft-22 downstream, an explicit bounded
-`Absolute` range translates to draft-18 `Standalone` and succeeds while a live
-`Relative(1)` refuses cleanly with `NOT_SUPPORTED`; and a chain of two moq-net
-relays over moq-transport replays a multi-group run. Run the interop suite with
-`--all`.
+so the reader never records the live group as nonexistent; on a mixed-draft path with a draft-22 upstream and a draft-23 downstream, a
+live `Relative(1)` prefix ending at `(G, 9)` preserves that cutoff in draft 23's
+`REQUEST_OK.largest` (`{ G, 9 }`); on a mixed-draft path with a draft-18
+upstream and a draft-22 downstream, an explicit bounded `Absolute` range
+translates to draft-18 `Standalone` and succeeds while a live `Relative(1)`
+refuses cleanly with `NOT_SUPPORTED`; and a chain of two moq-net relays over
+moq-transport replays a multi-group run. Run the interop suite with `--all`.
 
 Public API: none. Wire: none (existing messages only).
 
