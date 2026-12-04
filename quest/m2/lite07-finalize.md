@@ -311,10 +311,12 @@ Decided 2026-12-02 (maintainer, `/quest-import` pre-`0.22.0` triage): ✅ [moq-d
 
 Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10443](https://github.com/moq-dev/moq/issues/10443)): ✅ claim-advance-race (done in [moq-dev/moq#10495](https://github.com/moq-dev/moq/pull/10495)) joins `m2` and gates freeze, stopping `claim.advance()` identity rotation on job retirement and giving each job's stream its own identity instead of lending the claim's identity (revising [moq-dev/moq#8063](https://github.com/moq-dev/moq/pull/8063); rejected: keeping `claim.advance()` with refusal tolerance).
 
-## Required
-
-- [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants/README.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
-
+Decided 2026-12-04 (maintainer): ✅ start the lite-07 cut now, without waiting
+for [cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md)
+([moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), the last
+child of [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md),
+which leaves Required. The rename is mechanical: if #10446 needs a lite-07
+wire change, it lands before the cut PR or the cut PR picks it up.
 
 ## Related
 
