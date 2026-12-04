@@ -2,7 +2,7 @@
 //! languages from source.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::{HashMap, RandomState};
+use std::collections::hash_map::{self, HashMap, RandomState};
 use std::collections::{BTreeMap, btree_map};
 use std::hash::Hash;
 
@@ -93,13 +93,17 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 	}
 
 	fn place(&mut self, key: K, value: V, front: bool) -> Option<V> {
-		if let Some(&node) = self.map.get(&key) {
-			self.unlink(node);
-			self.link(node, front);
-			let entry = self.nodes[node].entry.as_mut().expect("a linked node holds an entry");
-			return Some(std::mem::replace(&mut entry.1, value));
-		}
-		let entry = Some((key.clone(), value));
+		let vacant = match self.map.entry(key) {
+			hash_map::Entry::Occupied(occupied) => {
+				let node = *occupied.get();
+				self.unlink(node);
+				self.link(node, front);
+				let entry = self.nodes[node].entry.as_mut().expect("a linked node holds an entry");
+				return Some(std::mem::replace(&mut entry.1, value));
+			}
+			hash_map::Entry::Vacant(vacant) => vacant,
+		};
+		let entry = Some((vacant.key().clone(), value));
 		let node = match self.free.pop() {
 			Some(node) => {
 				self.nodes[node].entry = entry;
@@ -114,8 +118,8 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 				self.nodes.len() - 1
 			}
 		};
+		vacant.insert(node);
 		self.link(node, front);
-		self.map.insert(key, node);
 		None
 	}
 
