@@ -16,8 +16,9 @@ their dependencies, and the scripts they name. The walk is static: a `just`
 call whose recipe is only known at runtime resolves through the values a
 `for` loop in the same file gives its variable, and sh/dispatch.sh's module
 dispatch is followed explicitly. A call's literal arguments bind the recipe's
-parameters, and a script's top-level `case "$1"` runs only the branch its
-callers' first argument selects. A local-only target needs an entry in
+parameters, and a script's top-level `case "$1"`, or a Python script's
+`if`/`match` on `sys.argv[1]` or its argparse subcommand, runs only the branch
+its callers' first argument selects, for every check. A local-only target needs an entry in
 test-inventory.allow naming the quest that owns it.
 
 Scripted Bun test files need `./` or `/`: bare paths are substring filters
@@ -26,6 +27,7 @@ that also run same-named tests in generated trees.
 `--root DIR` checks another tree, for the tests.
 """
 
+import ast
 import fnmatch
 import itertools
 import json
@@ -54,6 +56,7 @@ RUNNER = re.compile(
     r"|unittest|dart test|flutter test|gradlew? (?:\S+ )*?(?:test|check)\b|playwright test|xcodebuild (?:\S+ )*?test)\b"
     r"|--run-ignored|--include-ignored|-- --ignored"
 )
+FUZZ = re.compile(r"\bcargo (?:\+\S+ )?fuzz\b")
 LOOP = re.compile(r"\bfor\s+(\w+)\s+in\s+([^;\n]+?)\s*;\s*do\b")
 # A script's top-level dispatch on its first argument, and one of its branch labels.
 DISPATCH = re.compile(r'case "\$\{?1(?::-)?\}?" in')
@@ -124,6 +127,11 @@ class Recipe:
     def bind(self, arguments: list[str]) -> dict[str, str]:
         """The parameters a call's literal arguments give values."""
         return {name: argument for name, argument in zip(self.parameters, arguments) if literal(argument)}
+
+    def called(self, arguments: list[str]) -> str:
+        """The body a call with these arguments runs."""
+        bound = self.bind(arguments)
+        return self.render(bound) if self.render and bound else self.text
 
 
 def literal(word: str) -> bool:
@@ -293,6 +301,99 @@ def uncommented(line: str) -> str:
     return line
 
 
+def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
+    """A Python script's text outside its dispatch on its first argument, and the dispatch's
+    branches: an `if`/`elif` chain or `match` on `sys.argv[1]` or an argparse subcommand.
+    Each part holds the lines it runs, with the module's functions it calls, transitively."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return text, []
+    dests = {
+        keyword.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_subparsers"
+        for keyword in node.keywords
+        if keyword.arg == "dest" and isinstance(keyword.value, ast.Constant)
+    }
+
+    def subject(node: ast.expr) -> bool:
+        return ast.unparse(node) in ("sys.argv[1]", "argv[1]") or (
+            isinstance(node, ast.Attribute) and node.attr in dests
+        )
+
+    def strings(nodes: list[ast.expr]) -> list[str] | None:
+        if all(isinstance(node, ast.Constant) and isinstance(node.value, str) for node in nodes):
+            return [node.value for node in nodes]
+        return None
+
+    def labels(test: ast.expr) -> list[str] | None:
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and subject(test.left)):
+            return None
+        operator, right = test.ops[0], test.comparators[0]
+        if isinstance(operator, ast.Eq):
+            return strings([right])
+        if isinstance(operator, ast.In) and isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+            return strings(right.elts)
+        return None
+
+    def patterns(pattern: ast.pattern) -> list[str] | None:
+        if isinstance(pattern, ast.MatchValue):
+            return strings([pattern.value])
+        if isinstance(pattern, ast.MatchOr):
+            found = [patterns(inner) for inner in pattern.patterns]
+            return None if None in found else [label for labels in found for label in labels]
+        if isinstance(pattern, ast.MatchAs) and pattern.pattern is None:
+            return ["*"]
+        return None
+
+    branches: list[tuple[list[str], list[ast.stmt]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and labels(node.test) is not None:
+            while True:
+                branches.append((labels(node.test), node.body))
+                if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) and labels(node.orelse[0].test) is not None:
+                    node = node.orelse[0]
+                    continue
+                if node.orelse:
+                    branches.append((["*"], node.orelse))
+                break
+        elif isinstance(node, ast.Match) and subject(node.subject):
+            found = [(patterns(case.pattern), case.body) for case in node.cases]
+            if all(labels is not None and case.guard is None for (labels, _), case in zip(found, node.cases)):
+                branches = found
+        if branches:
+            break
+    if not branches:
+        return text, []
+
+    def span(nodes: list[ast.stmt]) -> set[int]:
+        return set(range(nodes[0].lineno, nodes[-1].end_lineno + 1))
+
+    source = text.splitlines()
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    names = defaultdict(set)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names[node.lineno].add(node.id)
+    hidden = set().union(*(span(body) for _, body in branches))
+
+    def reach(seed: set[int], own: set[int]) -> str:
+        lines, called, stack = set(), set(), [seed]
+        while stack:
+            for line in stack.pop() - (hidden - own) - lines:
+                lines.add(line)
+                for name in names[line] & functions.keys() - called:
+                    called.add(name)
+                    stack.append(span([functions[name]]))
+        return "\n".join(source[line - 1] for line in sorted(lines))
+
+    top = set().union(*(span([node]) for node in tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))))
+    return reach(top, set()), [[(labels, reach(span(body), span(body))) for labels, body in branches]]
+
+
 def dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
     """A script's text outside its top-level `case "$1"` blocks, and each block's branches:
     their patterns and body."""
@@ -368,13 +469,14 @@ class Graph:
         # Script files reached shell text names, whose own text is then walked, once as a
         # build-only caller reaches it and once as any other does.
         self.files: set[Path] = set()
-        self.walked: set[tuple[Path, bool]] = set()
+        # The parts of those files walked: their dispatch branch (None outside it) and build.
+        self.walked: set[tuple[Path, tuple[int, int] | None, bool]] = set()
+        self.split: dict[Path, tuple[str, list[list[tuple[list[str], str]]], bool]] = {}
         # Files only another language names, like a test running a script under stubs or the
         # checker naming the runners it knows: reached, but nothing they call is.
         self.named: set[Path] = set()
         # Files a reached shell command runs, not merely names.
         self.executed: set[Path] = set()
-        self.branches: set[tuple[Path, int, int, bool]] = set()
         self.runs: list[Run] = []
         # Text to walk: where it is from, its cwd, its file, and whether only build-only calls reach it.
         self.queue: list[tuple[str, str, Path, Path | None, bool]] = []
@@ -419,22 +521,28 @@ class Graph:
         for dependency in recipe.dependencies:
             if dependency in recipe.module.recipes:
                 self.visit_recipe(recipe.module.recipes[dependency])
-        text = recipe.render(bound) if recipe.render and bound else recipe.text
-        self.queue.append((text, f"recipe {recipe.path}", recipe.cwd, None, build))
+        self.queue.append((recipe.called(arguments or []), f"recipe {recipe.path}", recipe.cwd, None, build))
 
-    def visit_file(self, path: Path, cwd: Path, arguments: list[list[str]] | None, build: bool = False):
-        """Queue a script's text, once per build, and the branches of its `case "$1"` dispatch
-        that the calls' arguments select. A call whose first argument is unknown selects every branch."""
-        text = path.read_text(errors="replace")
-        rest, blocks = dispatch(text) if shell(text, path) else (text, [])
-        where = str(path.relative_to(self.root))
-        self.files.add(path)
-        if (path, build) not in self.walked:
-            self.walked.add((path, build))
-            self.queue.append((rest, where, cwd, path, build))
+    def parts(self, path: Path) -> tuple[str, list[list[tuple[list[str], str]]], bool]:
+        """A script's text outside its dispatch on its first argument, the dispatch's branches,
+        and whether it is Python, whose argparse reads options before the subcommand."""
+        if path not in self.split:
+            text = path.read_text(errors="replace")
+            python = path.suffix == ".py" or re.match(r"#!.*\bpython", text) is not None
+            if python:
+                self.split[path] = (*python_dispatch(text), True)
+            else:
+                self.split[path] = (*(dispatch(text) if shell(text, path) else (text, [])), False)
+        return self.split[path]
+
+    def select(self, path: Path, arguments: list[list[str]] | None) -> list[tuple[tuple[int, int] | None, str]]:
+        """The parts of a script its calls run, keyed by their dispatch branch (None outside it).
+        A call whose first argument is unknown selects every branch."""
+        rest, blocks, python = self.parts(path)
+        selected = {None: rest}
         for first in [call[0] if call else "" for call in arguments] if arguments is not None else [None]:
             for block, branches in enumerate(blocks):
-                if first is None or not literal(first):
+                if first is None or not literal(first) or (python and first.startswith("-")):
                     chosen = range(len(branches))
                 else:
                     # The first matching pattern wins, as in the shell.
@@ -447,9 +555,43 @@ class Graph:
                         [],
                     )
                 for index in chosen:
-                    if (path, block, index, build) not in self.branches:
-                        self.branches.add((path, block, index, build))
-                        self.queue.append((branches[index][1], where, cwd, path, build))
+                    selected[(block, index)] = branches[index][1]
+        return list(selected.items())
+
+    def visit_file(self, path: Path, cwd: Path, arguments: list[list[str]] | None, build: bool = False):
+        """Queue the parts of a script its calls select, each once per build."""
+        where = str(path.relative_to(self.root))
+        self.files.add(path)
+        for key, text in self.select(path, arguments):
+            if (path, key, build) not in self.walked:
+                self.walked.add((path, key, build))
+                self.queue.append((text, where, cwd, path, build))
+
+    def closure(self, text: str, cwd: Path, skip: bool = False) -> list[tuple[str, Path | None]]:
+        """Text and the parts of each script it names that its calls select, transitively, with
+        their files. skip leaves out what the walk from workflows already reached."""
+        result, seen, pending = [], set(), [(text, None)]
+        while pending:
+            text, file = pending.pop()
+            result.append((text, file))
+            runs = shell(text, file)
+            bases = self.bases(text, cwd, file)
+            arguments = defaultdict(list)
+            for words in commands(text) if runs else []:
+                for index, word in enumerate(words):
+                    if SCRIPT.fullmatch(word) and (path := self.script(word, bases)):
+                        arguments[path].append(words[index + 1 :])
+            for path, count in Counter(self.scripts(text, cwd, file)).items():
+                if skip and path in self.named:
+                    continue
+                # A mention that is not a command may pass any argument.
+                calls = arguments[path] if runs and len(arguments[path]) == count else None
+                for key, part in self.select(path, calls):
+                    if (path, key) in seen or (skip and any((path, key, build) in self.walked for build in (False, True))):
+                        continue
+                    seen.add((path, key))
+                    pending.append((part, path))
+        return result
 
     def execute(self, path: Path):
         """Record that a reached command runs path, following what only a run implies."""
@@ -529,7 +671,8 @@ def shell(text: str, file: Path | None) -> bool:
     """Whether text is shell, whose commands are read; other languages only name scripts."""
     if file and file.suffix not in ("", ".sh"):
         return False
-    first = text.lstrip().split("\n", 1)[0]
+    # A part of a script, such as one dispatch branch, has its file's interpreter.
+    first = (file.read_text(errors="replace") if file else text).lstrip().split("\n", 1)[0]
     return not first.startswith("#!") or re.search(r"\b(?:ba|da|z)?sh\b", first) is not None
 
 
@@ -952,25 +1095,16 @@ def recipe_line(root: Path, recipe: Recipe) -> str:
 def runs_tests(graph: Graph, recipe: Recipe, found: set[Path], benches: set[Path]) -> bool:
     """A recipe runs tests when its body runs a suite, or names a script no workflow reaches
     that runs one, is a test script or a bench entry point, or drives a browser. A wrapper
-    around a reached script, or a bare `bun test` in a directory a reached run already tests,
-    adds no test of its own."""
+    around the parts of a script a workflow already reaches, or a bare `bun test` in a
+    directory a reached run already tests, adds no test of its own."""
     text = recipe.text
     if any(recipe.cwd.is_relative_to(directory) for directory in found):
         text = re.sub(r"(?m)^\s*bun test\s*$", "", text)
-    texts = [(text, None)]
-    seen = set()
-    while texts:
-        text, file = texts.pop()
+    for text, path in graph.closure(text, recipe.cwd, skip=True):
         if RUNNER.search(re.sub(r" +", " ", re.sub(r"[\"',]", " ", text))):
             return True
-        for path in graph.scripts(text, recipe.cwd, file):
-            if path in seen or graph.reaches(path):
-                continue
-            seen.add(path)
-            relative = str(path.relative_to(graph.root))
-            if is_test_script(relative) or path in benches or drives_browser(path):
-                return True
-            texts.append((path.read_text(errors="replace"), path))
+        if path and (is_test_script(str(path.relative_to(graph.root))) or path in benches or drives_browser(path)):
+            return True
     return False
 
 
@@ -1107,16 +1241,20 @@ def inventory(root: Path) -> tuple[list[tuple[str, str]], list[str]]:
                     orphans.append((f"ignore {target.package}::{test.path}", test.where))
 
     # Bench and fuzz targets.
-    fuzz_runners = {
-        path
-        for path, recipe in graph.reached.items()
-        if re.search(r"\bcargo (?:\+\S+ )?fuzz\b", text_closure(graph, recipe))
-    }
+    # A `just` call fuzzes the targets it names when the recipe parts its arguments select run cargo-fuzz.
+    fuzzes: dict[tuple[str, str], bool] = {}
     fuzz_words = set()
     for run in graph.runs:
         for index, word in enumerate(run.words):
-            if word == "just" and any(r.path in fuzz_runners for r in graph.resolve(run.words[index + 1 :], run.cwd)):
-                fuzz_words.update(run.words[index + 1 :])
+            if word == "just":
+                for recipe, arguments in graph.calls(run.words[index + 1 :], run.cwd):
+                    text = recipe.called(arguments)
+                    if (recipe.path, text) not in fuzzes:
+                        fuzzes[(recipe.path, text)] = any(
+                            FUZZ.search(part) for part, _ in graph.closure(text, recipe.cwd)
+                        )
+                    if fuzzes[(recipe.path, text)]:
+                        fuzz_words.update(run.words[index + 1 :])
             if word == "fuzz" and index and run.words[index - 1] == "cargo":
                 fuzz_words.update(run.words[index + 1 :])
     for package in cargo:
@@ -1155,20 +1293,8 @@ def inventory(root: Path) -> tuple[list[tuple[str, str]], list[str]]:
         if not graph.reaches(path):
             relative = str(path.relative_to(root))
             orphans.append((f"script {relative}", relative))
-    return orphans, errors
-
-
-def text_closure(graph: Graph, recipe: Recipe) -> str:
-    """A recipe's body and every script it names, transitively."""
-    texts, seen, result = [(recipe.text, None)], set(), []
-    while texts:
-        text, file = texts.pop()
-        result.append(text)
-        for script in graph.scripts(text, recipe.cwd, file):
-            if script not in seen:
-                seen.add(script)
-                texts.append((script.read_text(errors="replace"), script))
-    return "\n".join(result)
+    # A module two targets compile reports its ignored tests once.
+    return sorted(set(orphans)), errors
 
 
 def benched(chosen: Selection, run: Run, target: Target) -> bool:

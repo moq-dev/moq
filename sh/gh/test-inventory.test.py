@@ -342,6 +342,108 @@ class InventoryTest(unittest.TestCase):
         self.assertNotIn("recipe rs::sweep", orphans)
         self.assertNotIn("ignore media::probe::long_sweep", orphans)
 
+    def test_a_fuzz_caller_runs_only_the_branch_it_selects(self):
+        self.write(
+            "sh/pick.sh",
+            """
+            case "$1" in
+                fuzz) cargo +nightly fuzz run "$2" ;;
+                show) echo "$2" ;;
+            esac
+        """,
+        )
+        self.write("rs/justfile", RS + "\n    pick mode target:\n        sh/pick.sh {{ mode }} {{ target }}\n")
+        self.write("justfile", JUSTFILE + "        just rs pick show header\n")
+        self.assertIn("fuzz media-fuzz::header", self.orphans())
+
+        self.write("justfile", JUSTFILE + "        just rs pick fuzz header\n")
+        self.assertNotIn("fuzz media-fuzz::header", self.orphans())
+
+    def test_a_recipe_running_an_unreached_branch_runs_tests(self):
+        self.write(
+            "sh/group.sh",
+            """
+            case "$1" in
+                sweep) cargo nextest run -p media ;;
+                quick) echo quick ;;
+            esac
+        """,
+        )
+        self.write("rs/justfile", RS + "\n    slow:\n        sh/group.sh sweep\n\n    fast:\n        sh/group.sh quick\n")
+        self.write("justfile", JUSTFILE + "        just rs fast\n")
+        orphans = self.orphans()
+        self.assertIn("recipe rs::slow", orphans)
+        self.assertNotIn("recipe rs::fast", orphans)
+
+        self.write("justfile", JUSTFILE + "        sh/group.sh sweep\n")
+        self.assertNotIn("recipe rs::slow", self.orphans())
+
+    def test_a_python_orchestrator_runs_only_the_subcommand_it_selects(self):
+        self.write(
+            "sh/orchestrate.py",
+            """
+            import argparse
+            import subprocess
+
+
+            def lint():
+                print("lint")
+
+
+            def check():
+                subprocess.run(["python3", "sh/b.test.py"], check=True)
+
+
+            def main():
+                parser = argparse.ArgumentParser()
+                parser.add_subparsers(dest="command", required=True)
+                args = parser.parse_args()
+                if args.command == "lint":
+                    lint()
+                elif args.command == "check":
+                    check()
+
+
+            main()
+        """,
+        )
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py lint\n")
+        self.assertIn("script sh/b.test.py", self.orphans())
+
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py check\n")
+        self.assertNotIn("script sh/b.test.py", self.orphans())
+
+        # An option ahead of the subcommand leaves it unknown.
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py --verbose lint\n")
+        self.assertNotIn("script sh/b.test.py", self.orphans())
+
+        self.write(
+            "sh/orchestrate.py",
+            """
+            import subprocess
+            import sys
+
+            match sys.argv[1]:
+                case "lint" | "fmt":
+                    print("lint")
+                case _:
+                    subprocess.run(["python3", "sh/b.test.py"], check=True)
+        """,
+        )
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py fmt\n")
+        self.assertIn("script sh/b.test.py", self.orphans())
+
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py check\n")
+        self.assertNotIn("script sh/b.test.py", self.orphans())
+
+    def test_a_module_two_targets_compile_reports_its_ignored_test_once(self):
+        self.write("rs/tool/Cargo.toml", '[package]\nname = "tool"\n')
+        self.write("rs/tool/src/lib.rs", "mod shared;\n")
+        self.write("rs/tool/src/main.rs", "mod shared;\nfn main() {}\n")
+        self.write("rs/tool/src/shared.rs", '#[test]\n#[ignore = "slow"]\nfn sweep() {}\n')
+        orphans, _ = module.inventory(self.root)
+        self.assertEqual([where for key, where in orphans if key == "ignore tool::shared::sweep"], ["rs/tool/src/shared.rs:2"])
+
     def test_a_bun_workspace_covers_its_tests_once_its_runner_is_reached(self):
         self.write("package.json", '{"workspaces": ["js/net"]}')
         for package in ("js/net", "js/loose"):
