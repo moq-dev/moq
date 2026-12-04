@@ -109,7 +109,6 @@ final encoder = await video.Producer.open(
     ),
     output: video.EncoderOutput(
       codec: video.Codec.h264(),
-      backend: video.AutoEncoder(),
     ),
     track: 'camera',
   ),
