@@ -2619,7 +2619,8 @@ export class Consumer implements Reader {
 			pin === undefined
 				? requests.get(path)
 				: [...(this.#state.detached.get(path) ?? [])].find(
-						(other) => other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
+						(other) =>
+							other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
 					);
 		if (!slot && pin !== undefined) {
 			const created: RequestSlot = {
