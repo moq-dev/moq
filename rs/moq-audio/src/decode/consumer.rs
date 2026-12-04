@@ -94,12 +94,26 @@ pub struct Output {
 	pub layout: Option<Layout>,
 }
 
+/// What a [`Consumer`] has read and decoded, cumulative for its life.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Packets read off the track.
+	pub frames: u64,
+	/// Payload bytes of those packets.
+	pub bytes: u64,
+	/// Packets decoded.
+	pub decoded: u64,
+	/// Packets the decoder refused.
+	pub errors: u64,
+	/// The newest packet's media timestamp and the wall time it was read, once one was.
+	pub arrival: Option<hang::echo::Arrival>,
+}
+
 /// Subscription, decoder, and output policy for [`Consumer`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
-	/// Per-rendition counters to include in viewer feedback.
-	pub report: Option<std::sync::Arc<moq_mux::report::Received>>,
 	/// Low-level decoder configuration.
 	pub decoder: Config,
 	/// PCM output conversion.
@@ -130,7 +144,6 @@ pub struct Options {
 impl Default for Options {
 	fn default() -> Self {
 		Self {
-			report: None,
 			decoder: Config::default(),
 			output: Output::default(),
 			delay: Delay::default(),
@@ -227,6 +240,8 @@ pub struct Consumer {
 	frame: Duration,
 	/// The group of the latest end read, until a later group or a loss arrives.
 	declared: Option<u64>,
+	/// What [`stats`](Self::stats) reports.
+	stats: Stats,
 }
 
 struct ActivitySpan {
@@ -360,6 +375,7 @@ impl Consumer {
 			boundary: None,
 			frame: Duration::ZERO,
 			declared: None,
+			stats: Stats::default(),
 		})
 	}
 
@@ -456,6 +472,11 @@ impl Consumer {
 		self.arrived
 	}
 
+	/// What this consumer has read and decoded so far.
+	pub fn stats(&self) -> Stats {
+		self.stats.clone()
+	}
+
 	/// Read decoded PCM or a track boundary, or `None` when the track ends.
 	///
 	/// [`Frame::activity`] reports whether the packet these samples came from
@@ -540,9 +561,9 @@ impl Consumer {
 			};
 
 			let timestamp = mux_frame.timestamp;
-			if let Some(report) = &self.options.report {
-				report.frame(timestamp, mux_frame.payload.len());
-			}
+			self.stats.frames += 1;
+			self.stats.bytes += mux_frame.payload.len() as u64;
+			self.stats.arrival = Some(hang::echo::Arrival::new(timestamp, kio::clock::wall()));
 
 			// Undeclared holes are routine: a skipped stalled group, a packet the
 			// decoder refused, an ingest that resynced. Drop the timeline's state at
@@ -575,12 +596,10 @@ impl Consumer {
 			}
 
 			let decoded = self.decode(&mux_frame.payload, timestamp, track_start);
-			if let Some(report) = &self.options.report {
-				if decoded.is_ok() {
-					report.decoded();
-				} else {
-					report.error();
-				}
+			if decoded.is_ok() {
+				self.stats.decoded += 1;
+			} else {
+				self.stats.errors += 1;
 			}
 			decoded?;
 		}
@@ -1365,6 +1384,47 @@ mod tests {
 			.unwrap();
 			assert!(consumer.resampler.is_none(), "catalog allocated the resampler");
 		}
+	}
+
+	/// Every packet read counts with its payload, and lands as decoded or refused, with the newest
+	/// one's media time as the arrival.
+	#[tokio::test(start_paused = true)]
+	async fn stats_count_read_decoded_and_refused_packets() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 8);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", Options::default())
+			.await
+			.unwrap();
+		assert_eq!(consumer.stats(), Stats::default());
+		let mut write = |timestamp: Timestamp, bytes: usize| {
+			producer
+				.write(moq_mux::container::Frame {
+					timestamp,
+					decode: None,
+					duration: None,
+					payload: vec![0; bytes].into(),
+					keyframe: true,
+				})
+				.unwrap();
+		};
+		// Not a whole sample frame, so the decoder refuses it.
+		write(Timestamp::ZERO, 4);
+		assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+		write(Timestamp::from_millis(20).unwrap(), 960 * 8 * 4);
+		assert!(matches!(consumer.read().await, Ok(Some(Read::Frame(_)))));
+
+		let stats = consumer.stats();
+		assert_eq!((stats.frames, stats.bytes), (2, 4 + 960 * 8 * 4));
+		assert_eq!((stats.decoded, stats.errors), (1, 1));
+		let arrival = stats.arrival.expect("an arrival").timestamp;
+		assert_eq!(arrival.as_millis().unwrap(), 20);
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -250,6 +250,10 @@ impl Sink for FakeSink {
 		None
 	}
 
+	fn stats(&self) -> moq_audio::playback::Stats {
+		moq_audio::playback::Stats::default()
+	}
+
 	fn buffered(&self) -> Duration {
 		if let Some(prime) = self.prime {
 			prime
