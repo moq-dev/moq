@@ -657,7 +657,7 @@ impl TrackState {
 			// m3u8-rs only attaches `EXT-X-MAP` to the segment directly after the tag, so
 			// on every segment but that one this is the map carried down from the prefix.
 			if let Some(map) = map {
-				self.ensure_map(fetcher, map, base).await?;
+				self.ensure_map(fetcher, map, base, sequence, discontinuity_seq).await?;
 			}
 			self.push_segment(fetcher, segment, base, sequence, discontinuity_seq)
 				.await?;
@@ -668,7 +668,16 @@ impl TrackState {
 	}
 
 	/// Point this track at `map`'s init segment, replacing the importer if it changed.
-	async fn ensure_map(&mut self, fetcher: &Fetcher, map: &Map, base: &Url) -> Result<()> {
+	///
+	/// `sequence` and `discontinuity_sequence` belong to the segment that needs `map`.
+	async fn ensure_map(
+		&mut self,
+		fetcher: &Fetcher,
+		map: &Map,
+		base: &Url,
+		sequence: u64,
+		discontinuity_sequence: u64,
+	) -> Result<()> {
 		let url = resolve_uri(base, &map.uri)?;
 		let resource = resolve_map(url, map.byte_range.as_ref())?;
 
@@ -692,9 +701,13 @@ impl TrackState {
 
 		// The old generation must finish before retiring its catalog entries, so a subscriber
 		// draining its final group sees a clean end instead of a dropped producer.
-		// A text cue the old init held has no next fragment to end it: drop it, as a gap does.
+		// A text cue the old init held has no next fragment to end it. Across a discontinuity or a
+		// skip, its end was lost anyway, so drop it as a gap does; on a contiguous change, finishing
+		// reports it.
 		if let Some(mut previous) = self.generation.take() {
-			previous.importer.rejoin()?;
+			if self.next_sequence != Some(sequence) || previous.discontinuity != Some(discontinuity_sequence) {
+				previous.importer.rejoin()?;
+			}
 			drop(previous.importer.finish()?);
 		}
 		self.generation = Some(Generation {

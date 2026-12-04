@@ -120,19 +120,27 @@ fn drawable(node: roxmltree::Node) -> bool {
 
 /// Whether `node` is a region that may draw its background with nothing flowed into it:
 /// `tts:showBackground` defaults to `always`, so any background but a transparent one, or a style
-/// that might set one, shows.
+/// that might set one, shows. A property the region doesn't set comes from TTML2's `initial`.
 fn background(node: roxmltree::Node) -> bool {
 	if node.tag_name().namespace() != Some(NAMESPACE) || node.tag_name().name() != "region" {
 		return false;
 	}
-	if node.attribute((STYLING, "showBackground")) == Some("whenActive") {
+	let property = |name: &str| {
+		node.attribute((STYLING, name)).or_else(|| {
+			let initials = node.document().root_element().descendants().filter(|initial| {
+				initial.tag_name().namespace() == Some(NAMESPACE) && initial.tag_name().name() == "initial"
+			});
+			initials
+				.filter_map(|initial| initial.attribute((STYLING, name)))
+				.next_back()
+		})
+	};
+	if property("showBackground") == Some("whenActive") {
 		return false;
 	}
 	node.attribute("style").is_some()
 		|| node.children().any(|child| child.is_element())
-		|| node
-			.attribute((STYLING, "backgroundColor"))
-			.is_some_and(|color| color != "transparent")
+		|| property("backgroundColor").is_some_and(|color| color != "transparent")
 }
 
 /// Splices replacement text into the original document, keeping every other byte verbatim.
@@ -492,6 +500,16 @@ mod tests {
 			),
 			(r#"<region xml:id="r" tts:backgroundColor="black"/>"#, "", true),
 			(r#"<region xml:id="r" style="s"/>"#, "", true),
+			(
+				r#"<region xml:id="r"/></layout><styling><initial tts:backgroundColor="black"/></styling><layout>"#,
+				"",
+				true,
+			),
+			(
+				r#"<region xml:id="r"/></layout><styling><initial tts:backgroundColor="black"/><initial tts:showBackground="whenActive"/></styling><layout>"#,
+				"",
+				false,
+			),
 			(ffmpeg, r#"<body tts:backgroundColor="black"><div/></body>"#, true),
 			(ffmpeg, r#"<body><div region="Default"/></body>"#, true),
 			(ffmpeg, "<body><div><p>Hi</p></div></body>", true),
