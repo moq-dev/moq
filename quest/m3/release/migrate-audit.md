@@ -61,7 +61,7 @@ The delta pass, once m2 has landed:
   `clock`, `Versions`, `Error` variants, `@moq/clock` `until()`), the
   kodecs crate moves to
   `kodecs-<codec>` names (`kopus`, `moq-v4l`, `moq-nvenc`, the RTMP module;
-  [kodecs](/quest/m2/kodecs/README.md) maps old to new), and kio: if kio 0.7.0
+  the finished [kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md) epic maps old to new), and kio: if kio 0.7.0
   publishes before the cut, kio's baseline becomes 0.7.0.
 - Write each package's transition section from its `## Unreleased` entries,
   the ledger's corrections and missing notes, and the Impact text its

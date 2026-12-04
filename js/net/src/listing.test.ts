@@ -4,6 +4,7 @@ import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Tracks } from "./listing.ts";
+import { Timestamp } from "./time.ts";
 import type { Info } from "./track.ts";
 import { wireOf } from "./wire.ts";
 
@@ -147,20 +148,6 @@ test("a track leaving the table is removed", async () => {
 	expect(await tracks.drain()).toEqual(["-a", "-b"]);
 });
 
-test("a finished track is listed while the table holds it", async () => {
-	const broadcast = new BroadcastProducer();
-	const a = defined(broadcast.createTrack("a"));
-	a.finish();
-	a.close();
-	const tracks = list(broadcast);
-	expect(await tracks.drain()).toEqual(["+a", "synced"]);
-	// It finished before it was removed.
-	broadcast.removeTrack("a");
-	expect(await tracks.drain()).toEqual(["~a"]);
-	broadcast.close();
-	expect(await tracks.drain()).toEqual(["end"]);
-});
-
 test("a track that finished but stays open ends the listing as finished", async () => {
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
@@ -186,16 +173,44 @@ test("a lister finishes or removes a track", async () => {
 	expect(() => lister.finish("up")).toThrow();
 });
 
-test("a recreated track leaves as it ended before it is added again", async () => {
+test("a listing opened right after a release never reports the released track", async () => {
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
+	defined(broadcast.createTrack("b"));
 	a.finish();
 	a.close();
+	expect(await list(broadcast).drain()).toEqual(["+b", "synced"]);
+});
+
+test("released tracks leave the listing in release order", async () => {
+	const broadcast = new BroadcastProducer();
+	const a = defined(broadcast.createTrack("a"));
+	const b = defined(broadcast.createTrack("b"));
+	const tracks = list(broadcast);
+	expect(await tracks.drain()).toEqual(["+a", "+b", "synced"]);
+	b.finish();
+	b.close();
+	a.finish();
+	a.close();
+	list(broadcast);
+	expect(await tracks.drain()).toEqual(["~b", "~a"]);
+});
+
+test("a finished track leaves the listing once released, and still serves its cache", async () => {
+	const broadcast = new BroadcastProducer();
+	const a = defined(broadcast.createTrack("a"));
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+a", "synced"]);
-	// The finished track still holds the name; its replacement takes it over.
+	a.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(0n) }).finish();
+	a.finish();
+	a.close();
+	expect(await tracks.drain()).toEqual(["~a"]);
+	const group = await broadcast.consume().track("a").fetchGroup(0n);
+	expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
+	group.close();
+	// Listed again under its name, it is added once more.
 	defined(broadcast.createTrack("a"));
-	expect(await tracks.drain()).toEqual(["~a", "+a"]);
+	expect(await tracks.drain()).toEqual(["+a"]);
 });
 
 test("a track served on request is never listed", async () => {
@@ -297,7 +312,8 @@ test("a clean end follows the removals before it", async () => {
 	broadcast.close();
 	expect(await tracks.drain()).toEqual(["~a", "-b", "~live", "end"]);
 
-	// The producer's finished track is what a handler's answer of its name served.
+	// A handler's answer of the name keeps it listed past its producer's release, so the
+	// broadcast's end ends it unfinished, as in Rust.
 	const both = new BroadcastProducer();
 	const handler = wireOf(both).lister();
 	handler.add("a", { info: INFO });
@@ -308,7 +324,7 @@ test("a clean end follows the removals before it", async () => {
 	own.finish();
 	own.close();
 	both.close();
-	expect(await served.drain()).toEqual(["~a", "end"]);
+	expect(await served.drain()).toEqual(["end"]);
 
 	// A reader that closes itself reads nothing more, even what was queued before the end.
 	const closing = new BroadcastProducer();

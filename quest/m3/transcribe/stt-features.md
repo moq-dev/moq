@@ -25,7 +25,7 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   segment carries one optional `speaker` ID (keeping per-word `speaker`
   optional), carry optional `entities` on final segments, and render speaker
   prefixes in `@moq/watch` (defined in
-  [the format](/quest/m3/transcribe/format.md); rejected: format fields only
+  [the format](/drafts/draft-lcurley-moq-hang.md); rejected: format fields only
   without `@moq/watch` rendering; per-word `speaker` only).
 
 Guidance:
@@ -71,7 +71,7 @@ Guidance:
   with deterministic fixture responses on a mocked clock.
 
 Public API: additive optional fields on `moq_transcribe::Config`. Wire: none
-beyond [the transcript format](/quest/m3/transcribe/format.md).
+beyond [the transcript format](/drafts/draft-lcurley-moq-hang.md).
 
 ## Required
 

@@ -1046,7 +1046,7 @@ async fn uring_forwards_the_setup_token() {
 			.unwrap();
 		let session = if webtransport {
 			let url: url::Url = format!("https://{addr}/room?source=setup").parse().unwrap();
-			let request = web_transport_proto::ConnectRequest::new(url).with_protocol("moqt-18".to_string());
+			let request = moq_tokio::quic::web::ConnectRequest::new(url).with_protocol("moqt-18".to_string());
 			web::Session::connect(conn, request).await.unwrap()
 		} else {
 			web::Session::raw(conn)
@@ -1212,7 +1212,7 @@ fn uring_workers_bound_stalled_handshakes() {
 				if scheme == "https" {
 					let url: url::Url = format!("https://{addr}/stalled").parse().unwrap();
 					let request =
-						web_transport_proto::ConnectRequest::new(url).with_protocol("moq-lite-06".to_string());
+						moq_tokio::quic::web::ConnectRequest::new(url).with_protocol("moq-lite-06".to_string());
 					web::Session::connect(conn, request).await.unwrap()
 				} else {
 					web::Session::raw(conn)

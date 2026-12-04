@@ -43,6 +43,12 @@ pub struct Grant {
 	/// beneath one. The patterns still name the path relative to the root.
 	pub mounts: BTreeMap<String, String>,
 
+	/// Prefixes, relative to the root, beneath which the session publishes no hidden
+	/// path: none with a segment below the prefix that starts with `.`, even through a
+	/// claim covering it. A publisher holding its own subtree so leaves the sockets and
+	/// other plumbing named there to whoever else publishes it.
+	pub exclude_hidden: Vec<String>,
+
 	/// When the session closes, as unix seconds.
 	pub expires: Option<Wall>,
 
@@ -179,6 +185,7 @@ mod tests {
 			subscribe: Access::new(prefixes(&[""])),
 			root: Some("pid/room".into()),
 			mounts: BTreeMap::new(),
+			exclude_hidden: Vec::new(),
 			expires: Some(Wall::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
 			revalidate: Some(Duration::from_secs(60)),
 			tier: Some("websocket".into()),

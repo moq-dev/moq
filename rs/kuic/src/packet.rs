@@ -892,7 +892,7 @@ const KEY_PHASE_BIT: u8 = 0x04;
 /// Packet number space identifiers
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 #[non_exhaustive]
-pub enum SpaceId {
+pub(crate) enum SpaceId {
 	/// Unprotected packets, used to bootstrap the handshake
 	Initial = 0,
 	/// Packets protected with handshake keys, used to complete the handshake

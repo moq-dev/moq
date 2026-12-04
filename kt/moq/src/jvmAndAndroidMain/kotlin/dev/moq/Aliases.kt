@@ -40,6 +40,9 @@ typealias ServerTls = uniffi.moq.MoqServerTls
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 typealias QuicConfig = uniffi.moq.MoqQuicConfig
 
+/** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
+typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
+
 /**
  * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
  * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
@@ -164,7 +167,10 @@ typealias GroupConsumer = uniffi.moq.MoqGroupConsumer
  */
 typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 
-/** One group of a metadata subscription: yields its frames' headers, without their payloads. */
+/**
+ * One group of a metadata subscription, yielding frame headers without payloads. Call `index()` for
+ * the next frame's index.
+ */
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
@@ -195,10 +201,12 @@ typealias Timestamp = uniffi.moq.MoqTimestamp
  */
 typealias Identity = uniffi.moq.MoqIdentity
 
+/** A continuous stream and its publisher epoch. */
+typealias StableIdentity = uniffi.moq.MoqStableIdentity
+
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable identity.
+ * wins), and an optional [StableIdentity] (null mints a fresh identity for the route).
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 

@@ -56,26 +56,34 @@ type Case = {
 	expiry?: Duration;
 	// The time both readers start from, or the oldest key.
 	time?: number;
+	until?: number;
 	before: Step[];
 	after: Step[];
 	// Everything the ordered reader reads before `after` runs.
 	early: string[];
 	// Everything the ordered reader reads, ending with `end`.
 	ordered: string[];
+	// A live join with its own budget instead of reading every group, widened before `after`.
+	join?: Join;
 	// Where JS reads differently from Rust, what it reads instead: asserted, so a fix shows up here.
 	known?: Known[];
 };
 
+// A live join from the oldest group whose readers widen its budget once `early` is read.
+type Join = {
+	max: Duration;
+	widened: Duration;
+	// Everything the arrival reader reads: the groups the widened budget still reaches, which the
+	// ordered reader already passed as old.
+	arrived: string[];
+};
+
+function joining(max: Duration): Subscription {
+	return everyRange({ ranges: [{ start: { live: { min: null, max } } }] }, { order: "ascending" });
+}
+
 // A known divergence from Rust at `links` hops, warmed or not as `warm` says (either when unset).
 type Known = { links: number; warm?: boolean; early: string[]; ordered: string[] };
-
-// A read through the origin's own front (`origin.consume().request`) omits a gap a fill named not
-// found over keys the publisher never produced: those below its first group once the handle closes,
-// and every one a handler answered. Rust reports each, and so do `producer.subscribe` and a relayed
-// read.
-function unreported(early: string[], ordered: string[]): Known[] {
-	return [{ links: 0, early, ordered }];
-}
 
 class Publisher {
 	producer?: Producer;
@@ -135,7 +143,7 @@ function describe(item: Item): string {
 		return `group ${item.group.start}`;
 	}
 	const code = item.error instanceof StreamError ? item.error.code : undefined;
-	const error = code === StreamCode.NotFound ? "not found" : item.error.message;
+	const error = code === StreamCode.NotFound ? "not found" : code === StreamCode.Old ? "old" : item.error.message;
 	return `gap ${item.start}..${item.end} ${error}`;
 }
 
@@ -159,8 +167,9 @@ function parseGap(item: string | undefined) {
 	return match ? { start: match[1], end: match[2], kind: match[3] } : undefined;
 }
 
-function oldest(time?: number): Subscription {
-	const range = { start: BigInt(time ?? 0) };
+function oldest({ time, until, join }: Case): Subscription {
+	if (join) return joining(join.max);
+	const range = { start: BigInt(time ?? 0), end: until === undefined ? undefined : BigInt(until) };
 	return everyRange(withMax({ ranges: [range], delay: { max: HOUR } }), { order: "ascending" });
 }
 
@@ -233,7 +242,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		}
 
 		const items: string[] = [];
-		const ordered = broadcast.track("text").subscribe(oldest(c.time)).ordered();
+		const ordered = broadcast.track("text").subscribe(oldest(c)).ordered();
 		cleanup.push(() => ordered.close());
 		const orderedTask = (async () => {
 			for (;;) {
@@ -249,7 +258,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 			}
 		})();
 		const arrivals: string[] = [];
-		const arrival = broadcast.track("text").subscribe(oldest(c.time));
+		const arrival = broadcast.track("text").subscribe(oldest(c));
 		cleanup.push(() => arrival.close());
 		const arrivalTask = (async () => {
 			for (;;) {
@@ -268,6 +277,10 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 
 		await clock.advance(SETTLE);
 		const early = [...items];
+		if (c.join) {
+			for (const reader of [ordered, arrival]) reader.update(joining(c.join.widened));
+			await clock.advance(SETTLE);
+		}
 		source.run(c.after);
 		try {
 			await clock.drive(timeout(TIMEOUT, Promise.all([orderedTask, arrivalTask])));
@@ -288,7 +301,9 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 
 async function check(c: Case): Promise<void> {
 	const wrong: string[] = [];
-	const wantArrived = c.ordered.filter((item) => item.startsWith("group") || item === "end").sort();
+	const wantArrived = (c.join?.arrived ?? c.ordered)
+		.filter((item) => item.startsWith("group") || item === "end")
+		.sort();
 	for (const links of [0, 1, 2]) {
 		for (const warm of [false, true]) {
 			const [early, ordered, arrived] = await read(c, links, warm);
@@ -375,7 +390,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A fill handler refusing every key for now is a gap for the reader that asked, and never holds
 	// its read.
@@ -385,7 +399,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A fill handler letting every fill go unanswered names its keys dropped.
 	{
@@ -394,7 +407,6 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
-		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
 	},
 	// A range from before the first group of a finished track.
 	{
@@ -464,6 +476,58 @@ const cases: Case[] = [
 			{ links: 1, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
 			{ links: 2, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
 		],
+	},
+	// A time start inside a recorded drop names only the portion from the time on.
+	{
+		name: "time in a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 4000 }, { append: 5000 }],
+		after: ["finish"],
+		early: ["gap 2500..3000 not found", "group 4000", "group 5000"],
+		ordered: ["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
+	},
+	// A time start before the first group held names the drops recorded between them.
+	{
+		name: "time before a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [3000, 3500] }, "release", { append: 4000 }, { append: 5000 }],
+		after: ["finish"],
+		early: ["gap 3000..3500 not found", "group 4000", "group 5000"],
+		ordered: ["gap 3000..3500 not found", "group 4000", "group 5000", "end"],
+	},
+	// A time start inside a held group starts at that group, past a drop recorded above it.
+	{
+		name: "time in a group below a recorded drop",
+		time: 2500,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 2000 }, { append: 4000 }],
+		after: ["finish"],
+		early: ["group 2000", "gap 2001..3000 not found", "group 4000"],
+		ordered: ["group 2000", "gap 2001..3000 not found", "group 4000", "end"],
+	},
+	// A bounded range can be answered wholly by drops, with no group reaching the copy.
+	{
+		name: "bounded time in a recorded drop",
+		time: 2500,
+		until: 2900,
+		before: [{ dropGroups: [0, 3000] }, "release", { append: 4000 }, { append: 5000 }, "finish"],
+		after: [],
+		early: ["gap 2500..2901 not found", "end"],
+		ordered: ["gap 2500..2901 not found", "end"],
+	},
+	// A live join reaching back past every group skips none: the groups its max already expired are
+	// old gaps on every path, and once the readers widen the max, the arrival reader gets those the
+	// wider budget reaches.
+	{
+		name: "join past expired groups",
+		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }, { append: 3000 }, { append: 4000 }],
+		after: ["finish"],
+		early: ["gap 0..1 old", "gap 1000..1001 old", "group 2000", "group 3000", "group 4000"],
+		ordered: ["gap 0..1 old", "gap 1000..1001 old", "group 2000", "group 3000", "group 4000", "end"],
+		join: {
+			max: Duration.millis(1500),
+			widened: Duration.millis(3500),
+			arrived: ["group 0", "group 1000", "group 2000", "group 3000", "group 4000", "end"],
+		},
 	},
 	// A time start before every group starts at the first group.
 	{

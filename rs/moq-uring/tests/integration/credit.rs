@@ -85,6 +85,15 @@ fn endpoints(
 	window: usize,
 	stream_window: usize,
 ) -> (quic::Endpoint, quic::Endpoint, quic::client::Config) {
+	endpoints_with_limits(handle, window, stream_window, None)
+}
+
+fn endpoints_with_limits(
+	handle: &moq_uring::Handle,
+	window: usize,
+	stream_window: usize,
+	max_streams: Option<std::num::NonZeroU64>,
+) -> (quic::Endpoint, quic::Endpoint, quic::client::Config) {
 	let certs = support::certs().expect("certificates");
 	let socket = |handle: &moq_uring::Handle| {
 		handle
@@ -92,6 +101,7 @@ fn endpoints(
 			.expect("socket")
 	};
 	let mut server_config = quic::server::Config::new(certs.server(&[ALPN]));
+	server_config.transport.limits.max_streams = max_streams;
 	server_config.transport.limits.receive_window = std::num::NonZeroU64::new(window as u64);
 	server_config.transport.limits.stream_receive_window = std::num::NonZeroU64::new(stream_window as u64);
 	let server = quic::Endpoint::new(
@@ -438,4 +448,39 @@ fn a_held_lease_does_not_stall_the_connection() {
 			lease.release();
 		})
 		.expect("worker");
+}
+
+#[test]
+fn consumed_fin_returns_the_stream_slot() {
+	let Some(mut worker) = worker() else { return };
+	let handle = worker.handle();
+	worker
+		.block_on(async move {
+			for together in [true, false] {
+				let (server, client, dial) =
+					endpoints_with_limits(&handle, WINDOW, WINDOW, std::num::NonZeroU64::new(1));
+				let client = client.connect(&dial, server.local_addr(), "localhost").await.unwrap();
+				let server = server.accept().await.unwrap();
+				let mut send = client.open_uni(Default::default()).await.unwrap();
+				send.write_all(Bytes::from_static(b"abc")).await.unwrap();
+				let mut recv = server.accept_uni().await.unwrap();
+				if together {
+					send.finish().await.unwrap();
+					let mut lease = recv.lease(4).await.unwrap();
+					assert!(lease.is_fin());
+					assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+					lease.release();
+				} else {
+					assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+					send.finish().await.unwrap();
+				}
+				assert!(recv.read_chunk(1).await.unwrap().is_none());
+				let eof = recv.lease(1).await.unwrap();
+				assert!(eof.is_fin() && !eof.has_remaining());
+				eof.release();
+				let next = client.open_uni(Default::default()).await.unwrap();
+				drop((recv, next));
+			}
+		})
+		.unwrap();
 }

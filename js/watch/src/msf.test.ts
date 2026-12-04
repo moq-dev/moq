@@ -119,6 +119,8 @@ test("rounds a fractional MSF jitter up, keeps zero, and rejects a negative one"
 			{ name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter: 33.333333 },
 			{ name: "audio", packaging: "loc", role: "audio", codec: "opus", jitter: 20.5 },
 			{ name: "zero", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter: 0 },
+			{ name: "text", packaging: "loc", role: "caption", codec: "vtt", jitter: 12.5 },
+			{ name: "text-zero", packaging: "loc", role: "caption", codec: "vtt", jitter: 0 },
 		],
 	};
 
@@ -127,6 +129,9 @@ test("rounds a fractional MSF jitter up, keeps zero, and rejects a negative one"
 	expect(hang.audio?.renditions.audio?.jitter).toBe(u53(21));
 	// Unlike delay, zero is kept: without a jitter the player falls back to the frame interval.
 	expect(hang.video?.renditions.zero?.jitter).toBe(u53(0));
+	// Text matches video and audio.
+	expect(hang.text?.renditions.text?.jitter).toBe(u53(13));
+	expect(hang.text?.renditions["text-zero"]?.jitter).toBe(u53(0));
 
 	for (const jitter of [-1, -0.5]) {
 		const negative: Msf.Catalog = {
@@ -213,8 +218,11 @@ test("custom roles map only when the codec identifies text", () => {
 		const catalog = toHang({ tracks: [{ name: "track", packaging: "legacy", role, codec: "opus" }] });
 		expect(catalog.text).toBeUndefined();
 	}
-	const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec: "utf8" }] });
-	expect(text.text?.renditions.text?.role).toBe("commentary");
+	for (const codec of ["utf8", "transcript"]) {
+		const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec }] });
+		expect(text.text?.renditions.text?.role).toBe("commentary");
+		expect(text.text?.renditions.text?.format).toBe(codec);
+	}
 });
 
 test("a track without a role, or with the audiodescription or signlanguage role, is no rendition", () => {

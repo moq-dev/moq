@@ -1988,8 +1988,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
 // no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
-// up for now through the track at once; a stale one leaves it arriving, as the track's contract says, until
-// the stream's own end or the track's release.
+// up for now through the track at once; a stale one leaves it arriving until the stream's own
+// end or the original feed closes.
 test.each([
 	["stale", "before"],
 	["stale", "after"],
@@ -2019,7 +2019,10 @@ test.each([
 		}
 		const lost = handStream(version);
 		lost.write(await liteFrame(new Uint8Array([1])));
-		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
+		let ended = false;
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader).then(() => {
+			ended = true;
+		});
 		let group: GroupConsumer | undefined;
 		if (order === "after") {
 			group = await track.recvGroup();
@@ -2038,9 +2041,11 @@ test.each([
 		await drainReactions();
 		expect(fin).toBe(true);
 
-		// The publisher's FIN in reply releases the track, which cuts a group the stale drop left
-		// arriving, and with it the read of a stream that never ends.
+		// The publisher's FIN ends the original streams while this reader can still recover a
+		// scoped drop from the copy.
 		request.inbound.close();
+		await drainReactions();
+		expect(ended).toBe(true);
 		await running;
 		if (kind === "stale" && order === "after")
 			expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
@@ -2076,7 +2081,10 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 		const lost = handStream(version);
 		lost.write(await liteFrame(new Uint8Array([1])));
-		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
+		let ended = false;
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader).then(() => {
+			ended = true;
+		});
 		await drainReactions();
 
 		let fin = false;
@@ -2089,6 +2097,10 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		]);
 		await drainReactions();
 		expect(fin).toBe(true);
+		request.inbound.close();
+		await drainReactions();
+		expect(ended).toBe(true);
+		await running;
 	} finally {
 		track.close();
 		subscriber.close();
@@ -2179,6 +2191,34 @@ test("a duplicate wait does not hold the end", async () => {
 
 		// A copy of group 0 this subscription's tail does not count, still arriving.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
+		// A reset can arrive while the first copy is still live and the duplicate holds
+		// unread reliable bytes. Its reader must cancel without pulling those bytes.
+		const reset = new AbortController();
+		let cancelled = false;
+		const parked = Object.assign(
+			new ReadableStream<Uint8Array>(
+				{
+					pull() {
+						throw new Error("parked duplicate read its prefix");
+					},
+					cancel() {
+						cancelled = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ resetSignal: reset.signal },
+		);
+		const parkedGroup = subscriber.runGroup(
+			new Group({ subscribe: 0n, key: 0n }),
+			new Reader(parked, undefined, version),
+		);
+		await drainReactions();
+		expect(cancelled).toBe(false);
+		reset.abort(toTransport(StreamCode.Cancel, "peer reset"));
+		await parkedGroup;
+		expect(cancelled).toBe(true);
+
 		const duplicate = handStream(version);
 		duplicate.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), duplicate.reader);
@@ -3575,7 +3615,7 @@ test("a lite-07 range answered empty is reported only for a range reaching its t
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const reported: (readonly [bigint, bigint | undefined])[][] = [];
+	const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 	const timeStarts = hooks.timeStarts;
 	hooks.timeStarts = (producer, starts) => {
 		reported.push([...starts]);
@@ -3698,7 +3738,7 @@ for (const [max, retuned] of [
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
 		const broadcast = subscriber.consume(Path.from("room"));
-		const reported: (readonly [bigint, bigint | undefined])[][] = [];
+		const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 		const timeStarts = hooks.timeStarts;
 		hooks.timeStarts = (producer, starts) => {
 			reported.push([...starts]);

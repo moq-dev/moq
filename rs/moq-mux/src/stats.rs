@@ -52,19 +52,31 @@ impl Sent {
 }
 
 /// What one exported track has read.
-#[derive(Default)]
-pub(crate) struct Received {
+#[derive(Debug, Default)]
+pub struct Received {
 	frames: AtomicU64,
 	bytes: AtomicU64,
+	decoded: AtomicU64,
+	late: AtomicU64,
+	errors: AtomicU64,
+	underruns: AtomicU64,
+	video_stalls: Mutex<Stalls>,
 	/// The latest frame's media timestamp, in microseconds.
 	timestamp: AtomicU64,
 	/// When the latest frame arrived, in milliseconds since the Unix epoch, or zero before the first.
 	wall: AtomicU64,
 }
 
+#[derive(Debug, Default)]
+struct Stalls {
+	count: u64,
+	duration: Duration,
+	start: Option<kio::clock::Instant>,
+}
+
 impl Received {
 	/// Count one frame of `bytes` payload at media `timestamp`, arriving now.
-	pub(crate) fn frame(&self, timestamp: moq_net::Timestamp, bytes: usize) {
+	pub fn frame(&self, timestamp: moq_net::Timestamp, bytes: usize) {
 		self.frames.fetch_add(1, Relaxed);
 		self.bytes.fetch_add(bytes as u64, Relaxed);
 		// A clock before the MoQ epoch has no wire encoding, so such an arrival is never recorded,
@@ -83,8 +95,53 @@ impl Received {
 		self.wall.store(wall, Relaxed);
 	}
 
-	fn report(&self) -> hang::echo::Rendition {
+	/// Count a picture or audio packet successfully decoded.
+	pub fn decoded(&self) {
+		self.decoded.fetch_add(1, Relaxed);
+	}
+
+	/// Count a decoder failure.
+	pub fn error(&self) {
+		self.errors.fetch_add(1, Relaxed);
+	}
+
+	/// Count frames discarded because they were too late for presentation.
+	pub fn late(&self, count: u64) {
+		self.late.fetch_add(count, Relaxed);
+	}
+
+	/// Count one contiguous audio buffer underrun.
+	pub fn underrun(&self) {
+		self.underruns.fetch_add(1, Relaxed);
+	}
+
+	/// Record the start of a video playout stall.
+	pub fn stall(&self, at: kio::clock::Instant) {
+		let mut stalls = self.video_stalls.lock().unwrap();
+		if stalls.start.is_none() {
+			stalls.start = Some(at);
+			stalls.count += 1;
+		}
+	}
+
+	/// End a video playout stall when a picture appears or playback stops.
+	pub fn resume(&self) {
+		let mut stalls = self.video_stalls.lock().unwrap();
+		if let Some(start) = stalls.start.take() {
+			stalls.duration += start.elapsed();
+		}
+	}
+
+	/// Read this rendition's cumulative counters and newest arrival.
+	pub fn stats(&self) -> hang::echo::Rendition {
 		let mut report = hang::echo::Rendition::default();
+		report.underruns = self.underruns.load(Relaxed);
+		let stalls = self.video_stalls.lock().unwrap();
+		report.stalls = stalls.count;
+		report.stalled = stalls.duration + stalls.start.map_or(Duration::ZERO, |start| start.elapsed());
+		report.decoded = self.decoded.load(Relaxed);
+		report.errors = self.errors.load(Relaxed);
+		report.late = self.late.load(Relaxed);
 		report.frames = self.frames.load(Relaxed);
 		report.bytes = self.bytes.load(Relaxed);
 		// The pair is read without a lock, so it may straddle two consecutive frames: off by one
@@ -173,7 +230,7 @@ impl Registry<Sent> {
 impl Registry<Received> {
 	/// What each enrolled track has read.
 	pub(crate) fn received(&self) -> BTreeMap<String, hang::echo::Rendition> {
-		self.report(Received::report)
+		self.report(Received::stats)
 	}
 }
 
