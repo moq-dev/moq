@@ -59,7 +59,8 @@ impl Mapping {
 
 	/// Check `config` into a mapping with one output channel per table entry.
 	///
-	/// Refuses family 0, a channel count the family does not allow (family 2
+	/// Refuses family 0, family 3 (its OpusHead carries an RFC 8486 §3.2 demixing
+	/// matrix where the table goes, which nothing here can render), a channel count the family does not allow (family 2
 	/// allows only the 4, 9, 16, ... channels of first order ambisonics and up,
 	/// without RFC 8486's non-diegetic stereo pair), and a table
 	/// that names no streams, more coupled streams than streams, or a channel
@@ -72,7 +73,7 @@ impl Mapping {
 			table,
 		} = config;
 		let max_channels = match family {
-			0 => return Err(Error::UnsupportedMappingFamily(0)),
+			0 | 3 => return Err(Error::UnsupportedMappingFamily(family)),
 			1 => 8,
 			_ => 255,
 		};
@@ -122,7 +123,7 @@ impl Mapping {
 		})
 	}
 
-	/// The channel mapping family: 1 is the Vorbis speaker order, 2 and 3 are
+	/// The channel mapping family: 1 is the Vorbis speaker order, 2 is
 	/// ambisonics, and 255 is channels with no declared position.
 	pub fn family(&self) -> u8 {
 		self.family
@@ -176,6 +177,10 @@ mod tests {
 		assert_eq!(mapping.table(), &[0, 1, 255]);
 
 		assert!(matches!(new(0, 1, 1, &[0, 1]), Err(Error::UnsupportedMappingFamily(0))));
+		assert!(matches!(
+			new(3, 2, 2, &[0, 1, 2, 3]),
+			Err(Error::UnsupportedMappingFamily(3))
+		));
 		assert!(matches!(new(1, 1, 0, &[]), Err(Error::UnsupportedChannelCount(0))));
 		assert!(matches!(new(1, 9, 0, &[0; 9]), Err(Error::UnsupportedChannelCount(9))));
 		assert_eq!(new(2, 4, 0, &[0, 1, 2, 3]).unwrap().family(), 2);

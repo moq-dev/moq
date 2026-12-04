@@ -48,9 +48,8 @@ pub enum Error {
 	#[error("invalid OpusHead channel mapping table")]
 	InvalidMappingTable,
 
-	/// A channel mapping family the operation cannot carry: family 0 given to
-	/// [`Mapping::new`], which has no table, or a container with no room for
-	/// the mapping, such as family 3's demixing matrix in an fMP4 `dOps`.
+	/// A channel mapping family [`Mapping::new`] refuses: family 0, which has no
+	/// table, or family 3, whose demixing matrix stands where the table goes.
 	#[error("unsupported channel mapping family {0}")]
 	UnsupportedMappingFamily(u8),
 }
