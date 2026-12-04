@@ -191,7 +191,7 @@ async fn peered(
 	// And no governor, whose timer would never let the simulation settle.
 	cache.headroom = Some("0".to_string());
 	let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-	options.sim = Some(network.host(b.ip()));
+	options.sim = Some(moq_tokio::client::Sim::Host(network.host(b.ip())));
 	// A fixed port, which the static peer dials share, so the test can impair that path.
 	let peer = SocketAddr::new(b.ip(), CLIENT_PORT);
 	let mut connect = moq_tokio::connect::Config::default();
@@ -397,7 +397,7 @@ fn client_with(
 	connect.tls.fingerprint = relay.fingerprints.clone();
 	let mut config = moq_tokio::client::Config::default();
 	config.connect = connect;
-	config.sim = Some(network.host(ip));
+	config.sim = Some(moq_tokio::client::Sim::Host(network.host(ip)));
 	config.init().expect("init client")
 }
 
