@@ -16161,7 +16161,10 @@ impl FeedFetches {
 			key,
 			ready: self.ready.clone(),
 		})));
-		self.held.entry(key).or_default().push(HeldFetch { fill, waiter, fresh });
+		self.held
+			.entry(key)
+			.or_default()
+			.push(HeldFetch { fill, waiter, fresh });
 		self.ready.lock().insert(key);
 	}
 
