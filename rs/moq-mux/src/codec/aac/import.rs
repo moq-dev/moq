@@ -31,9 +31,7 @@ impl Import {
 		config: hang::catalog::AudioConfig,
 	) -> crate::Result<Self> {
 		if config.description.is_none() {
-			let err = crate::Error::from(super::Error::MissingDescription);
-			track.abort(err.reason())?;
-			return Err(err);
+			return Err(super::Error::MissingDescription.into());
 		}
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
@@ -69,13 +67,7 @@ impl Import {
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
-		self.track.end_with(None)
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
+		self.track.finish_in_place()
 	}
 
 	/// Record the media duration emitted together by the TS importer.

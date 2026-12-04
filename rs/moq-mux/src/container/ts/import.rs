@@ -1544,19 +1544,17 @@ impl<E: catalog::Catalog> Import<E> {
 		Ok(())
 	}
 
-	/// Refuse the undecoded stream on `pid` rather than carry it altered: its track ends with an
-	/// error and leaves the catalog, and the PID is dropped from here on.
+	/// Refuse the undecoded stream on `pid` rather than carry it altered: its track drops and
+	/// leaves the catalog, and the PID is dropped from here on.
 	fn refuse(&mut self, pid: Pid, why: &str) -> Result<()> {
 		self.pending.remove(&pid);
 		self.headers.remove(&pid);
-		if let Some(section) = self.retire_section(pid) {
-			section.abort(moq_net::Error::Unsupported);
-		}
+		drop(self.retire_section(pid));
 		// MPEG-1/2 video still paces the program once its PES are refused.
 		let clock = match self.retire_stream(pid) {
 			Some(stream) => {
 				let video = stream.video();
-				stream.abort(moq_net::Error::Unsupported);
+				drop(stream);
 				video
 			}
 			None => false,
@@ -1933,38 +1931,23 @@ impl<E: catalog::Catalog> Import<E> {
 		&self.crc_errors
 	}
 
-	/// Abort every track with `err` instead of finishing, so subscribers see the
-	/// real cause rather than [`moq_net::Error::Dropped`]. Buffered PES is discarded.
-	/// Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.fail(err.into());
-	}
-
-	/// Abort every track with `cause`, which later calls report, and release the catalog: nothing
-	/// is left to wait for.
+	/// Drop every track unfinished with `cause`, which later calls report, and release the
+	/// catalog: nothing is left to wait for.
 	pub(super) fn fail(&mut self, cause: crate::Error) {
-		let err = cause.reason();
 		self.input = crate::container::Input::Failed(cause);
-		for stream in std::mem::take(&mut self.streams).into_values() {
-			stream.abort(err.clone());
-		}
-		for section in std::mem::take(&mut self.sections).into_values() {
-			section.abort(err.clone());
-		}
-		let si = std::mem::replace(
+		self.streams.clear();
+		self.sections.clear();
+		// Its drop unadvertises the entries before the tracks go.
+		drop(std::mem::replace(
 			&mut self.si,
 			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone()),
-		);
-		si.abort(err);
+		));
 		self.initial_reservation = None;
 	}
 }
 
 /// A TS import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it releases the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -1984,11 +1967,6 @@ impl<E: catalog::Catalog> Finished<E> {
 		self.import.stats()
 	}
 
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
 }
 
 impl<E: catalog::Catalog> Drop for Import<E> {
@@ -2381,13 +2359,10 @@ impl<E: catalog::Catalog> SectionStream<E> {
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		self.track.end_with(None)?;
+		self.track.finish_in_place()?;
 		Ok(())
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
 }
 
 /// Shift a SCTE-35 `splice_info_section`'s splice times by `offset`, the shift its media took
@@ -2629,13 +2604,10 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		self.track.end_with(None)?;
+		self.track.finish_in_place()?;
 		Ok(())
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
 }
 
 /// Why a whole-PES track cannot carry `pes` unaltered, if it cannot: a header export refuses
@@ -3398,18 +3370,6 @@ impl<E: catalog::Catalog> Stream<E> {
 		Ok(0)
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Stream::H264 { import, .. } => import.abort(err),
-			Stream::H265 { import, .. } => import.abort(err),
-			Stream::Aac(stream) => stream.abort(err),
-			Stream::Opus(stream) => stream.abort(err),
-			Stream::Legacy(stream) => stream.abort(err),
-			Stream::PesPacket(stream) => stream.abort(err),
-			Stream::Clock | Stream::Ignored => {}
-		}
-	}
-
 	/// Whether the stream's PTS keeps a cadence `PTS_error` grades. Verbatim streams with none
 	/// (SCTE-35, DVB subtitles) are left ungraded rather than watched against an invented one.
 	fn cadenced(&self) -> bool {
@@ -4111,11 +4071,6 @@ impl<E: CatalogExt> AacStream<E> {
 		Ok(drained)
 	}
 
-	fn abort(mut self, err: moq_net::Error) {
-		if let Some(import) = self.import.take() {
-			import.abort(err);
-		}
-	}
 }
 
 /// One Opus elementary stream. The channels come from the PMT descriptors and the rate
@@ -4187,9 +4142,6 @@ impl OpusStream {
 		Ok(self.import.finish_in_place()?)
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
 }
 
 /// The 4-byte registration `format_identifier` from a PMT registration descriptor
@@ -4741,11 +4693,6 @@ impl<E: CatalogExt> LegacyStream<E> {
 		Ok(drained)
 	}
 
-	fn abort(mut self, err: moq_net::Error) {
-		if let Some(import) = self.import.take() {
-			import.abort(err);
-		}
-	}
 }
 
 /// Swallow a [`MissingKeyframe`](crate::container::MissingKeyframe) from a video
@@ -5008,7 +4955,7 @@ pub(super) mod test {
 		for _ in 0..3 {
 			import.damage(pid, &error).unwrap();
 		}
-		import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(import);
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()

@@ -999,8 +999,8 @@ async fn a_dropped_private_stream_finishes_and_its_reused_pid_opens_a_new_track(
 }
 
 /// A PMT dropping a private stream before any media timestamp anchors the clock refuses the
-/// import, as end of input does, rather than drop the PES it holds; aborting the import then
-/// ends the stream's track with its cause.
+/// import, as end of input does, rather than drop the PES it holds; dropping the import then
+/// leaves the stream's track unfinished.
 #[tokio::test(start_paused = true)]
 async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 	let mut feed = Feed::new(0x06, KLVA);
@@ -1020,9 +1020,9 @@ async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 		matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 		"{err:#}"
 	);
-	imported.import.abort(moq_net::Error::Unsupported);
+	drop(imported.import);
 	let (_, end) = held.await.unwrap();
-	assert!(end.as_ref().is_err_and(|err| err.contains("unsupported")), "{end:?}");
+	assert!(end.is_err(), "{end:?}");
 }
 
 /// A PMT dropping a private stream past a lone PCR ends it as end of input would: the PES no

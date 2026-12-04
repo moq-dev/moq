@@ -206,12 +206,6 @@ impl Import {
 		self.track.finish()
 	}
 
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		self.track.cut(end)?;

@@ -1610,7 +1610,7 @@ mod tests {
 		for i in 0..12u64 {
 			audio.write(raw_frame(i * 20_000, OPUS, i % 5 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = audio.finish().unwrap();
 
 		let mut export = export(&live).await;
@@ -1676,7 +1676,7 @@ mod tests {
 		}
 		let _finished = audio.finish().unwrap();
 		live.track.write(video_frame(200_000, true)).unwrap();
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record(&mut export, &mut file).await;
 
 		let unfinished = atoms(&file);
@@ -1735,7 +1735,7 @@ mod tests {
 			.renditions
 			.remove(&name);
 		live.track.write(video_frame(200_000, true)).unwrap();
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record(&mut export, &mut file).await;
 		assert_eq!(export.fmp4.declarations().count(), 2);
 
@@ -1759,7 +1759,7 @@ mod tests {
 		for (timestamp, keyframe) in [(100_000, true), (133_000, false), (1_133_000, true), (1_166_000, false)] {
 			live.track.write(video_frame(timestamp, keyframe)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
@@ -1804,7 +1804,7 @@ mod tests {
 		for (i, &timestamp) in presentations.iter().enumerate() {
 			live.track.write(video_frame(timestamp as u64, i % 4 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 
 		let mut export = export(&live).await.with_fragment_duration(Duration::ZERO);
 		let mut file = Vec::new();
@@ -1968,7 +1968,7 @@ mod tests {
 		for i in 4..9u64 {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record_indexed(&mut export, &mut file, &mut indexes).await;
 		assert!(indexes.len() > 4, "several writes to cut between");
 
@@ -2007,7 +2007,7 @@ mod tests {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 			audio.write(raw_frame(i * 20_000, OPUS, i == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = audio.finish().unwrap();
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
@@ -2235,7 +2235,7 @@ mod tests {
 				.write(video_frame(1_000_000 + i * 33_000, i % 3 == 0))
 				.unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
 		record(&mut export, &mut file).await;

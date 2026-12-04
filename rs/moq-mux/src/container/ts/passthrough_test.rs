@@ -543,7 +543,7 @@ async fn the_section_goes_with_the_importer() {
 		passthrough.decode(KYRION_H264).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "abort {abort}");
 		if abort {
-			passthrough.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			drop(passthrough);
 		} else {
 			let passthrough = passthrough.finish().unwrap();
 			assert!(

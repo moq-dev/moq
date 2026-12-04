@@ -396,6 +396,9 @@ impl<E: CatalogExt> Outputs<E> {
 			// An edit no caller times goes out now.
 			None => self.next(clock.now(), None)?,
 		};
+		// Rendered before either track is written, so a catalog MSF can't carry fails with the hang
+		// track still on the previous one.
+		let msf = msf.render(catalog, &self.msf_track.broadcast().path)?;
 		// One snapshot per group while deltas are disabled.
 		#[cfg(test)]
 		let before = self.hang_track.largest();
@@ -405,9 +408,7 @@ impl<E: CatalogExt> Outputs<E> {
 			self.published[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		}
 
-		// `abort` below is what keeps the tracks consistent if this fails after the hang track was
-		// updated.
-		let Some(msf) = msf.render(catalog, &self.msf_track.broadcast().path)? else {
+		let Some(msf) = msf else {
 			return Ok(());
 		};
 		let group = self.msf_track.append_group(Frame::new(at, msf))?;
@@ -416,17 +417,6 @@ impl<E: CatalogExt> Outputs<E> {
 		group.finish()?;
 
 		Ok(())
-	}
-
-	/// Abort every catalog track after a publish nobody could return the error for.
-	///
-	/// The two tracks carry one catalog, so a failure part way through `emit` must not leave some
-	/// of them serving a newer catalog than the others. Consumers see the error instead.
-	fn abort(&mut self, err: &crate::Error) {
-		let reason = err.reason();
-		// Idempotent: a track that is already closed keeps its first reason.
-		let _ = self.hang.clone().abort(reason.clone());
-		let _ = self.msf_track.clone().abort(reason);
 	}
 }
 
@@ -1021,8 +1011,7 @@ impl<E: CatalogExt> Producer<E> {
 		// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
 		let state = &mut *state;
 		if let Err(err) = self.outputs.emit(&state.catalog, &mut state.msf, &state.clock, at) {
-			tracing::error!(%err, "failed to publish the catalog, aborting its tracks");
-			self.outputs.abort(&err);
+			tracing::error!(%err, "failed to publish the catalog, closing it");
 			state.closed = Some(err);
 		}
 	}
@@ -1224,23 +1213,6 @@ impl<E: CatalogExt> Producer<E> {
 		Ok(Consumer::new(self.outputs.hang_track.consume()))
 	}
 
-	/// Abort every catalog track with `err`, preventing further edits.
-	pub fn abort(mut self, err: moq_net::Error) {
-		let _hold = kio::hold();
-		let reason = crate::Error::from(err.clone());
-		{
-			let mut state = take(&self.current);
-			if state.closed.is_some() {
-				return;
-			}
-			state.closed = Some(reason.clone());
-		}
-		if let Some(report) = &self.report {
-			report.abort(err);
-		}
-		self.outputs.abort(&reason);
-	}
-
 	/// The terminal outcome once the catalog tracks are closed.
 	pub(crate) fn closed(&self) -> Option<crate::Error> {
 		take(&self.current).closed.clone()
@@ -1279,9 +1251,8 @@ impl<E: CatalogExt> Producer<E> {
 			}
 			Err(err) => {
 				if let Some(report) = &self.report {
-					report.abort(moq_net::Error::Transport(err.to_string()));
+					report.close();
 				}
-				self.outputs.abort(&err);
 				state.closed = Some(err.clone());
 				Err(err)
 			}
@@ -1604,9 +1575,8 @@ impl<E: CatalogExt> Drop for Guard<'_, E> {
 				return;
 			}
 			if !std::thread::panicking() {
-				tracing::error!(%err, "failed to publish the catalog on guard drop, aborting its tracks");
+				tracing::error!(%err, "failed to publish the catalog on guard drop, closing it");
 			}
-			self.outputs.abort(&err);
 			self.state.closed = Some(err);
 		}
 	}
@@ -1852,33 +1822,7 @@ mod test {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn abort_preserves_the_cause_on_every_catalog_format_and_clone() {
-		let mut broadcast = moq_net::broadcast::Info::default().produce();
-		let catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
-		let mut copy = catalog.clone();
-		let mut readers = Vec::new();
-		for name in [hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME] {
-			readers.push(broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap());
-		}
-		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
-		for reader in &mut readers {
-			assert!(matches!(
-				reader.recv_group().await,
-				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
-			));
-		}
-		assert!(copy.finish().is_err());
-		assert!(matches!(
-			copy.modify(copy.next_timestamp()).err(),
-			Some(crate::Error::Moq(moq_net::Error::Stream(
-				moq_net::StreamError::Unauthorized
-			)))
-		));
-		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn abort_does_not_replace_a_finished_catalog() {
+	async fn a_dropped_clone_keeps_a_finished_catalog() {
 		let mut broadcast = moq_net::broadcast::Info::default().produce();
 		let mut catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
 		let copy = catalog.clone();
@@ -1890,58 +1834,12 @@ mod test {
 			.await
 			.unwrap();
 		catalog.finish().unwrap();
-		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+		drop(copy);
 		while reader.recv_group().await.unwrap().is_some() {}
 		assert!(matches!(
 			catalog.modify(catalog.next_timestamp()).err(),
 			Some(crate::Error::Moq(moq_net::Error::Closed))
 		));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_failed_finish_is_final_and_ends_both_tracks() {
-		let mut broadcast = moq_net::broadcast::Info::default().produce();
-		let mut catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
-		let mut msf = broadcast
-			.consume()
-			.track(moq_msf::DEFAULT_NAME)
-			.unwrap()
-			.subscribe(None)
-			.await
-			.unwrap();
-		catalog
-			.outputs
-			.hang
-			.clone()
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
-			.unwrap();
-		let err = catalog.finish().unwrap_err();
-		loop {
-			match msf.recv_group().await {
-				Ok(Some(_)) => continue,
-				Ok(None) => panic!("the MSF track ended cleanly after a failed finish"),
-				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => break,
-				Err(other) => panic!("the MSF track ended with {other} instead of the finish cause"),
-			}
-		}
-		assert_eq!(catalog.finish().unwrap_err().to_string(), err.to_string());
-		assert_eq!(
-			catalog.modify(catalog.next_timestamp()).err().unwrap().to_string(),
-			err.to_string()
-		);
-
-		// A handle made after the failure reports it too, not `NotPublished`.
-		let net = broadcast
-			.create_track("late", catalog.track_info(hang::catalog::PRIORITY.video))
-			.unwrap();
-		let mut late = catalog
-			.video(
-				net,
-				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
-				None,
-			)
-			.unwrap();
-		assert_eq!(late.modify().err().unwrap().to_string(), err.to_string());
 	}
 
 	/// The catalog and its MSF twin both rank above media. They're the index a player reads
@@ -2255,8 +2153,9 @@ mod test {
 		));
 	}
 
+	/// A failed edit closes the catalog, and dropping it then ends both of its tracks unfinished.
 	#[test]
-	fn a_dropped_failed_edit_aborts_every_catalog_track() {
+	fn a_dropped_failed_edit_drops_every_catalog_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2274,15 +2173,20 @@ mod test {
 			catalog.modify(catalog.next_timestamp()),
 			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
 		));
+		assert!(matches!(
+			catalog.modify(catalog.next_timestamp()),
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+		));
+		drop(catalog);
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(
 			hang.poll_next_group(&waiter),
-			Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+			Poll::Ready(Err(moq_net::Error::Dropped))
 		));
 		assert!(
 			matches!(
 				msf.poll_next_group(&waiter),
-				Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+				Poll::Ready(Err(moq_net::Error::Dropped))
 			),
 			"a track the publish never reached must not outlive the others"
 		);

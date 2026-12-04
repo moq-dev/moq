@@ -236,11 +236,6 @@ impl<T: Serialize> Snapshot<T> {
 		Ok(())
 	}
 
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
-	}
 }
 
 /// Publishes an append-log JSON track, advertised in the catalog for as long as this handle lives.
@@ -338,11 +333,6 @@ impl<T: Serialize> Stream<T> {
 		Ok(())
 	}
 
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
-	}
 }
 
 /// Reads a JSON track, in whichever mode its catalog entry declares.

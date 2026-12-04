@@ -473,10 +473,7 @@ impl Track {
 			TrackKind::Av01 { split, import } => import.decode(split.flush(None)?),
 			_ => Ok(()),
 		})();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = match self.kind {
 			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
 			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
@@ -489,12 +486,6 @@ impl Track {
 			TrackKind::Flac(import) => FinishedKind::Audio(import.finish()?),
 		};
 		Ok(Finished { inner })
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		import!(self.kind, import => import.abort(err))
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -791,10 +782,7 @@ impl TrackStream {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		let flushed = (|| stream!(&mut self.kind, split, import => publish!(self.gate, import, split.flush(None)?)))();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = stream!(self.kind, _, import => FinishedKind::Video(import.finish()?));
 		Ok(Finished { inner })
 	}
@@ -829,12 +817,6 @@ impl TrackStream {
 			(false, GateState::Closed) | (true, GateState::Open | GateState::Resuming) => {}
 		}
 		Ok(())
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		stream!(self.kind, _, import => import.abort(err))
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -882,14 +864,6 @@ impl Finished {
 		}
 	}
 
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.inner {
-			FinishedKind::Video(track) => track.abort(err),
-			FinishedKind::Audio(track) => track.abort(err),
-		}
-	}
 }
 
 #[cfg(test)]
@@ -1830,10 +1804,10 @@ mod tests {
 		assert_eq!(frame.payload.as_ref(), init.as_slice(), "{format}");
 	}
 
-	/// A finish whose flushed access unit fails ends the track with that failure, so a reader
-	/// sees the publisher fail rather than the track dropped unfinished.
+	/// A finish whose flushed access unit fails leaves the track unfinished, so a reader sees it
+	/// dropped rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_finish_aborts_the_track() {
+	async fn a_failed_finish_drops_the_track() {
 		let (broadcast, catalog) = new_broadcast();
 		let consumer = broadcast.consume();
 		let mut stream = TrackStream::video(
@@ -1853,7 +1827,7 @@ mod tests {
 			panic!("the track ended without a cause");
 		};
 		assert!(
-			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
+			matches!(err, moq_net::Error::Dropped),
 			"{err:?}"
 		);
 	}

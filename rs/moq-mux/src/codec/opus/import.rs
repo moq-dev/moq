@@ -59,13 +59,7 @@ impl Import {
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
-		self.track.end_with(None)
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
+		self.track.finish_in_place()
 	}
 
 	/// Close the current group at `end`, or without declaring an end when none is known, so the

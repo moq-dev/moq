@@ -52,15 +52,6 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 		})
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			ContainerImpl::Fmp4(decoder) => decoder.abort(err),
-			ContainerImpl::Mkv(decoder) => decoder.abort(err),
-			ContainerImpl::Ts(decoder) => decoder.abort(err),
-			ContainerImpl::Flv(decoder) => decoder.abort(err),
-		}
-	}
-
 	fn cut(&mut self) -> Result<()> {
 		// Only fMP4 has a segment concept to declare. The others recover their own framing and
 		// group on what they find in it, so there is nothing for a caller to draw.
@@ -106,14 +97,8 @@ impl<E: crate::container::ts::Catalog> Demuxer<E> {
 	/// Every track ends either way, so a failed finish can't be retried.
 	pub fn finish(self) -> Result<Finished<E>> {
 		Ok(Finished {
-			inner: self.inner.finish()?,
+			_inner: self.inner.finish()?,
 		})
-	}
-
-	/// Abort every published track with `err`, so subscribers see the real cause
-	/// rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.inner.abort(err)
 	}
 
 	/// Declare that the next fragment starts a new segment, rolling a group on every track.
@@ -126,7 +111,8 @@ impl<E: crate::container::ts::Catalog> Demuxer<E> {
 	}
 }
 
-/// The finished importers [`Finished`] dispatches to.
+/// The finished importers [`Finished`] holds, so their tracks stay published until it drops.
+#[expect(dead_code, reason = "held only to be dropped")]
 enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 	// Boxed like the importers they finished.
 	Fmp4(Box<crate::container::fmp4::Finished<E>>),
@@ -136,7 +122,7 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 }
 
 /// A container importer that [finished](Demuxer::finish): every track has ended, and they can
-/// still be read or aborted, but it takes no more input.
+/// still be read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Demuxer`]
 /// does.
@@ -148,20 +134,7 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::container::ts::Catalog = ()> {
-	inner: FinishedImpl<E>,
-}
-
-impl<E: crate::container::ts::Catalog> Finished<E> {
-	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
-	/// every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.inner {
-			FinishedImpl::Fmp4(finished) => finished.abort(err),
-			FinishedImpl::Mkv(finished) => finished.abort(err),
-			FinishedImpl::Ts(finished) => finished.abort(err),
-			FinishedImpl::Flv(finished) => finished.abort(err),
-		}
-	}
+	_inner: FinishedImpl<E>,
 }
 
 #[cfg(test)]

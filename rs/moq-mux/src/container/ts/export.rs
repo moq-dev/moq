@@ -5655,7 +5655,7 @@ mod tests {
 				for at in (40..=end).step_by(40) {
 					publisher.write(frame(at)).unwrap();
 				}
-				publisher.end_with(None).unwrap();
+				publisher.finish_in_place().unwrap();
 			}
 			let waiter = kio::Waiter::noop();
 			for index in order {
