@@ -41,7 +41,7 @@ export interface Session {
 
 	/**
 	 * The tokens this side presented and the grant they earned, plus the tokens the peer
-	 * presents. On moq-lite-07-wip each side presents its connection's credential right after
+	 * presents. On moq-lite-07 each side presents its connection's credential right after
 	 * setup. Otherwise the grant stays undefined.
 	 *
 	 * The handle passed to `connect` as `auth`, or else one the session created for itself,

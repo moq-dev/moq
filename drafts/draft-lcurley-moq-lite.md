@@ -134,7 +134,7 @@ A partial Group is delivered only when requested by a Position Anchor (or a Join
 # Session and Transports
 
 ## Version and Setup Negotiation
-The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07-wip` while in progress, `moq-lite-07` once finalized), negotiated via:
+The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07` while in progress, `moq-lite-07` once finalized), negotiated via:
 
 - **QUIC**: TLS ALPN token.
 - **WebTransport over HTTP/3**: `WT-Available-Protocols` / `WT-Protocol` CONNECT headers (QUIC ALPN remains `h3`).
@@ -1093,7 +1093,7 @@ This document has no IANA actions.
 ## moq-lite-07
 {:numbered="false"}
 
-- Assigned `moq-lite-07-wip` as this draft's protocol identifier until finalized as `moq-lite-07`.
+- Assigned `moq-lite-07` as this draft's protocol identifier until finalized as `moq-lite-07`.
 - Removed rules for mapping onto earlier versions and moq-transport, and guidance on internal relay bookkeeping.
 
 ### Session and Encoding {#changelog-07-session}

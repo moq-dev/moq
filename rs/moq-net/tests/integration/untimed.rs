@@ -47,7 +47,7 @@ const VERSIONS: &[&str] = &[
 	"moq-lite-04",
 	"moq-lite-05",
 	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 ];
@@ -167,7 +167,7 @@ async fn frames_arrive_as_published() {
 async fn a_relay_forwards_an_untimed_track_untimed() {
 	for hops in [
 		&["moq-transport-18", "moq-transport-22", "moq-transport-23"][..],
-		&["moq-lite-07-wip", "moq-lite-07-wip"][..],
+		&["moq-lite-07", "moq-lite-07"][..],
 	] {
 		let (frame, info) = frame_through(hops, untimed()).await;
 		assert_eq!(frame, KEY, "{hops:?}: the relay did not stamp it");
@@ -188,7 +188,7 @@ async fn a_relay_forwards_an_untimed_track_untimed() {
 /// which our publisher refuses for groups before the live one, so draft 22 stands in for it.
 #[kio::test]
 async fn an_explicit_start_holds_on_an_untimed_track() {
-	for version in ["moq-lite-03", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-03", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let chain = Chain::new(&[version]).await;
 		let broadcast = chain.nodes[0]
 			.route("room", moq_net::origin::RouteOptions::hidden())
@@ -225,7 +225,7 @@ async fn an_explicit_start_holds_on_an_untimed_track() {
 /// An untimed datagram track's datagram arrives untimed, keyed as published.
 #[kio::test]
 async fn datagrams_arrive_as_published() {
-	for version in ["moq-lite-05", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-07"] {
 		let chain = Chain::new(&[version]).await;
 		let broadcast = chain.nodes[0]
 			.route("room", moq_net::origin::RouteOptions::hidden())
@@ -270,7 +270,7 @@ async fn datagrams_arrive_as_published() {
 /// refuses a fetch by key.
 #[kio::test]
 async fn a_fetched_untimed_frame_arrives_untimed() {
-	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+	for version in ["moq-lite-07", "moq-transport-18"] {
 		let chain = Chain::new(&[version]).await;
 		let broadcast = chain.nodes[0]
 			.route("room", moq_net::origin::RouteOptions::hidden())

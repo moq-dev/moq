@@ -171,7 +171,7 @@ async fn available(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Co
 /// The version [`warmed`] runs on: the one whose subscriptions carry ranges, which a copy
 /// changes with SUBSCRIBE_UPDATE as its readers come and go.
 fn lite07() -> moq_net::Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// Relay B on its own host, dialing `a` as its cluster peer over a lossy path, speaking only

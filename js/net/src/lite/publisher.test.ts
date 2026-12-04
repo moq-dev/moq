@@ -42,7 +42,7 @@ import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import {
 	ALPN_05,
 	ALPN_06,
-	ALPN_07_WIP,
+	ALPN_07,
 	hasLengthFirst,
 	hasRanges,
 	hasSkip,
@@ -222,7 +222,7 @@ test.each([Version.DRAFT_06])("a republish restarts the advertisement (version %
 // returns the SUBSCRIBE_END the publisher put on the wire.
 async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05, error?: Error): Promise<SubscribeEnd> {
 	using clock = manual();
-	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_05);
+	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07 : ALPN_05);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 
@@ -586,7 +586,7 @@ test("lite draft-05: the fetch response ranks the publisher's own writes", async
 
 test.each([0, 5, 6, 7])("a fetched cached tail keeps absolute indices from %s", async (startFrame) => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3710,7 +3710,7 @@ test("lite draft-07: an empty track ends at zero", async () => {
 
 // finishAt declares the boundary while lower groups are still being produced.
 test("lite draft-07: subscribe end precedes groups below a declared finish", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3812,7 +3812,7 @@ test("lite draft-06: a subscription capped short of an errored end gets its boun
 // Serves one group with its stream open held until `open(ok)`, and returns the pending
 // SUBSCRIBE_END plus the call that lets the open succeed or fail.
 async function heldOpenEnd() {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3891,7 +3891,7 @@ test("lite draft-07: subscribe end precedes a failed stream open", async () => {
 
 // A stream that fails after its FIN may have lost its header, so the group is still dropped.
 test("lite draft-07: a group whose close fails is dropped", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3936,7 +3936,7 @@ test("lite draft-07: a group whose close fails is dropped", async () => {
 });
 
 test("blocked DROP responses stop opening later groups", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -5180,7 +5180,7 @@ test("lite draft-06: a grant that shrinks mid-fetch resets the fetch", async () 
 
 // A FIN would tell the requester the prefix it got is the whole group.
 test("lite draft-07: a fetch whose max age gives up partway resets as too old", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("live"));
@@ -5226,7 +5226,7 @@ test("lite draft-07: a fetch whose max age gives up partway resets as too old", 
 // A fetch sent whole whose FIN the requester has yet to acknowledge still holds the connection, so
 // it resets as too old once the publisher's max age gives the group up, as the Rust `FetchServe` does.
 test("lite draft-07: a fetch sent whole resets as too old when it goes stale unacknowledged", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("live"));
@@ -5293,7 +5293,7 @@ test("lite draft-07: a fetch sent whole resets as too old when it goes stale una
 // judges the fetch it landed in that copy's cache.
 test("lite draft-07: a relayed fetch sent whole resets as too old when it goes stale unacknowledged", async () => {
 	// Upstream: the broadcast's origin, consumed by the relay over a session.
-	const upstream = createMockTransportPair(ALPN_07_WIP);
+	const upstream = createMockTransportPair(ALPN_07);
 	const source = new OriginProducer();
 	const broadcast = publish(source, Path.from("live"));
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }));
@@ -5308,7 +5308,7 @@ test("lite draft-07: a relayed fetch sent whole resets as too old when it goes s
 	front.serve(wireOf(session).consume(Path.from("live")));
 
 	// Downstream: the relay's publisher, answering with the front.
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const dynamic = origin.claim(Path.from("live"));
 	void (async () => {
@@ -5374,7 +5374,7 @@ test("lite draft-07: a relayed fetch sent whole resets as too old when it goes s
 test("lite draft-07: a relay keeps its copy's upstream subscription while a downstream TRACK holds it", async () => {
 	using clock = manual();
 	// Upstream: the broadcast's origin, consumed by the relay over a session.
-	const upstream = createMockTransportPair(ALPN_07_WIP);
+	const upstream = createMockTransportPair(ALPN_07);
 	const source = new OriginProducer();
 	const broadcast = publish(source, Path.from("live"));
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
@@ -5387,7 +5387,7 @@ test("lite draft-07: a relay keeps its copy's upstream subscription while a down
 	front.serve(wireOf(session).consume(Path.from("live")));
 
 	// Downstream: the relay's publisher, answering with the front.
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const dynamic = origin.claim(Path.from("live"));
 	void (async () => {
@@ -5435,7 +5435,7 @@ async function until(getter: Getter<boolean>, value: boolean): Promise<void> {
 test.each([0, 1])("lite draft-07 reports the cached largest position when starting at time %s", async (start) => {
 	const startGroup = BigInt(start);
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("quiet"));
@@ -5481,7 +5481,7 @@ test.each(["open", "ended", "skipped"])(
 	"lite draft-07 reports the source's %s largest position past what a relay holds",
 	async (state) => {
 		const version = Version.DRAFT_07;
-		const pair = createMockTransportPair(ALPN_07_WIP);
+		const pair = createMockTransportPair(ALPN_07);
 		const origin = new OriginProducer();
 		const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 		const broadcast = publish(origin, Path.from("relayed"));
@@ -5593,7 +5593,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 
 test("lite-07 SYNCED survives an initial removal and continuous earlier-prefix churn", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const removed = publish(origin, Path.from("z/removed"));
 	const retained = publish(origin, Path.from("z/retained"));
@@ -5822,7 +5822,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 // `prefix` with the first ANNOUNCE_REQUEST.
 function routedAnswer(origin: OriginProducer, grant?: Signal<Grant | undefined>, prefix = Path.empty()) {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const auth = grant && { grant, ready: Promise.resolve() };
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume(), auth);
 	const readers = new Readers(pair.client, version);
@@ -6566,7 +6566,7 @@ test("a lite-07 request naming a node is served here", async () => {
 // `position_zero_and_exact_group_match`.
 test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
@@ -6847,7 +6847,7 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 	// the group is not found, so a bounded SUBSCRIBE of it is too, rather than wait on a group the
 	// producer moved past.
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
@@ -6956,7 +6956,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	// alone, so a publisher gating work on `Demand.wanted`, such as an idle encoder, never sees it. One
 	// past the newest group waits for live production, which it then asks for.
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));

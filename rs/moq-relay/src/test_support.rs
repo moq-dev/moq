@@ -28,7 +28,7 @@ pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().expect("valid address"));
-	config.listen.version = std::iter::once("moq-lite-07-wip".parse().expect("valid version"))
+	config.listen.version = std::iter::once("moq-lite-07".parse().expect("valid version"))
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.listen.tls.generate = vec!["localhost".into()];

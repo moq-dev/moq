@@ -126,7 +126,7 @@ function sorted(got: Map<bigint, string>): [bigint, string][] {
 const ALL = [0n, 1n, 2n, 3n, 4n].map((key): [bigint, string] => [key, `live ${key}`]);
 
 test("copy fill: lite-07 fills below a start resolved from the budget, as far as the reader's own budget reaches", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP);
+	const peer = await peers(Lite.ALPN_07);
 	try {
 		populate(peer.track);
 		const narrow = peer.remote.track("video").subscribe(NARROW);
@@ -171,7 +171,7 @@ function timed(from: bigint): [bigint, string][] {
 // The copy's upstream subscription asks for the oldest group, since one reader starts there, yet
 // each reader starts where it would on the origin.
 test("copy fill: lite-07 starts an oldest reader and a live join on one copy where each asked", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		const live = peer.remote.track("video").subscribe(joining(1500));
@@ -192,7 +192,7 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 // A live join reaching back past what the copy holds can't be proven from its groups, so the copy
 // asks its upstream with a range of that lag, and the reader starts where the origin does.
 test("copy fill: lite-07 asks upstream for a live join reaching back past what the copy holds", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		// 0.5 s behind the newest frame is 3.5 s, in the group from 3 s, so the copy holds that and
@@ -221,7 +221,7 @@ test("copy fill: lite-07 asks upstream for a live join reaching back past what t
 // at the origin: the publisher answers the copy's range empty, which says the join starts past its
 // end. Mirrors the Rust `a_join_ending_before_its_start_ends_empty_through_a_relay`.
 test("copy fill: lite-07 ends a live join answered empty", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		// 1 s behind the newest frame at 4 s is 3 s, past the range's end at 1 s.
@@ -300,7 +300,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
 		const clock = new Manual();
@@ -351,7 +351,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 	const installed = clock.install();
 	let answer = () => {};
 	const peer = await peers(
-		Lite.ALPN_07_WIP,
+		Lite.ALPN_07,
 		false,
 		new Promise<void>((resolve) => {
 			answer = resolve;
@@ -400,7 +400,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // second reader ask for a run the copy evicted: the copy's tail settled what its subscription
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_07_WIP])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
+test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const peer = await peers(alpn);
@@ -439,7 +439,7 @@ async function unwanted(group: { demand(): { wanted: { peek(): boolean; changed(
 }
 
 test("copy fill: a filled group stops downloading once every reader left or passed it, read again or not", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -508,7 +508,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 test("copy fill: a filled group nobody holds any more stops downloading", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -581,7 +581,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 test("copy fill: a group reset to make room ends", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -658,7 +658,7 @@ test("copy fill: a group reset to make room ends", async () => {
 // its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
 // refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
 // SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07])(
 	"%s: a bounded reader of a copy's headless group gets it whole over FETCH",
 	async (alpn) => {
 		// The copy the session receives, caught as its subscription starts.
@@ -761,8 +761,8 @@ test.each([Lite.ALPN_07_WIP])(
 // Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
-	[Lite.ALPN_07_WIP, "local"],
-	[Lite.ALPN_07_WIP, "routed"],
+	[Lite.ALPN_07, "local"],
+	[Lite.ALPN_07, "routed"],
 ] as const)("%s: a %s publisher fetches a headless group's head", async (alpn, via) => {
 	for (const refuse of [false, true]) {
 		const pair = createMockTransportPair(alpn);

@@ -177,7 +177,7 @@ test("integration: lite draft-05", async () => {
 });
 
 test("integration: lite subscription options and updates reach the publisher", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -350,7 +350,7 @@ test("integration: lite applies initial and updated group bounds", async () => {
 	const PENDING_ASSERT_MS = 20;
 	const UPDATE_TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -415,7 +415,7 @@ test("integration: lite refuses an empty requested range on open and on update",
 	const REPLAY_LATENCY_MS = 5000;
 	const TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -475,7 +475,7 @@ test("integration: lite refuses an empty requested range on open and on update",
 // Lite-07 carries every range, so a sparse request with a live join delivers just its groups, and
 // the publisher ends it once they are accounted for.
 test("integration: lite-07 serves sparse ranges and a live join", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -524,7 +524,7 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 // The newest group lands before the reader asks, as it can under load: a sibling reads it, so the
 // reader's own window has yet to settle on it when it asks where it starts.
 test("integration: lite-07 starts an ordered read at a live join over a frameless newest group", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -569,7 +569,7 @@ test("integration: lite-07 starts an ordered read at a live join over a frameles
 // once newer groups arrived starts at the live edge, not where the first reader started, even
 // after an update that changed no range.
 test("integration: lite-07 joins a late live join at the live edge", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -619,7 +619,7 @@ test("integration: lite-07 joins a late live join at the live edge", async () =>
 // for the rest, past a group that never existed. The demand goes with the readers. Mirrors the
 // Rust `a_covered_bounded_subscription_stays_open`.
 test("integration: lite-07 keeps a covered bounded subscription open", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -673,7 +673,7 @@ test("integration: lite-07 keeps a covered bounded subscription open", async () 
 // A time range goes upstream as is, in the track's timescale: the keys of the groups starting at
 // those times, both ends inclusive.
 test("integration: lite-07 serves a time range", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -719,7 +719,7 @@ test("integration: lite draft-06", async () => {
 // publisher holds the track for that stream until the subscriber closes it, which it does once
 // its SUBSCRIBE is answered, so a publisher starting the track on demand sees one request and one
 // demand edge per viewer rather than one for each stream with a gap in between.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"integration: %s demand holds across a subscription's TRACK and SUBSCRIBE",
 	async (protocol) => {
 		using clock = manual();
@@ -838,7 +838,7 @@ async function announcedUntil(announced: Announce.Routes, until: string) {
 // A `.`-named broadcast is left out of discovery unless the request opts in or names the
 // dot segment. lite-06 cannot carry the opt-in, so its peer never lists the hidden path.
 for (const [protocol, carriesOptIn] of [
-	[Lite.ALPN_07_WIP, true],
+	[Lite.ALPN_07, true],
 	[Lite.ALPN_06, false],
 	[Ietf.ALPN.DRAFT_18, true],
 ] as const) {
@@ -1033,7 +1033,7 @@ test("integration: a peer is served the cheaper route it was offered, not the lo
 test("integration: lite draft-07 fetches a cached group", async () => {
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
@@ -1206,7 +1206,7 @@ test("integration: lite draft-05 coalesces concurrent fetches of one group", asy
 test("integration: lite draft-07 fetches an in-progress group", async () => {
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
@@ -1245,7 +1245,7 @@ test("integration: lite draft-07 fetches an in-progress group", async () => {
 // has to expire with the broadcast that answered it: a republish puts a different producer
 // on the path, and its immutable properties are its own.
 test("integration: lite draft-07 track info follows a republished broadcast", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
@@ -1284,7 +1284,7 @@ test("integration: lite draft-07 track info follows a republished broadcast", as
 // limit, which a consumer decodes as absence, and a number goes out as itself. Before lite-05
 // nothing is carried, nor over moq-transport, whose MAX_CACHE_DURATION would expire the newest
 // group too. A received track without one has no publisher limit.
-test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
+test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 	"integration: %s carries the authored max age default, null, and a value",
 	async (alpn) => {
 		const pair = createMockTransportPair(alpn);
@@ -1332,7 +1332,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 // quantizes the successor's timestamps to the predecessor's resolution.
 test("integration: lite draft-07 fetch uses the republished track's timescale", async () => {
 	const enc = new TextEncoder();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
@@ -2281,7 +2281,7 @@ test("origin: a request discovers the peer cannot announce before resolving blin
 	clientOrigin.close();
 });
 
-test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"%s: closing an announce consumer ends the peer's announce stream",
 	async (alpn) => {
 		// Counts each stream the peer gave back, and wakes the test on each.
@@ -2344,7 +2344,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 
 // Lite-07 sends one edit at a time: a consumer that leaves before the peer answered the edit
 // adding its prefix has it removed by the next edit, once that answer is in.
-test("moq-lite-07-wip: closing an announce consumer before ANNOUNCE_OK removes its prefix once answered", async () => {
+test("moq-lite-07: closing an announce consumer before ANNOUNCE_OK removes its prefix once answered", async () => {
 	const request = LitePublisher.prototype.request;
 	const edits: { remove: bigint[]; add: string[] }[] = [];
 	const answer = Promise.withResolvers<void>();
@@ -2354,7 +2354,7 @@ test("moq-lite-07-wip: closing an announce consumer before ANNOUNCE_OK removes i
 		if (edits.length === 1) void answer.promise.then(() => request.call(this, more, remove, add));
 		else request.call(this, more, remove, add);
 	});
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
 		accept(pair.server, url, { publish: new OriginProducer().consume() }),
@@ -2401,7 +2401,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
+for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 	for (const method of ["request", "follow"] as const) {
 		test(`${alpn}: a ${method} outlives the listing it resolved through`, async () => {
 			const clock = new Manual();
@@ -2482,7 +2482,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
 }
 
 // As Rust's lazy discovery tests: a request owns its discovery, so nothing watches first.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"%s: a request on an unwatched path resolves it, or fails Unroutable once the peer syncs",
 	async (alpn) => {
 		const pair = createMockTransportPair(alpn);
@@ -2766,7 +2766,7 @@ test("create then announce is discoverable on the wire", async () => {
 	origin.close();
 });
 
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	"a held answer's first subscribe succeeds on %s without an exact route",
 	async (protocol) => {
 		const pair = createMockTransportPair(protocol);
@@ -2802,7 +2802,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_2
 
 // A job's route carries an identity of its own, so its first subscription through the claim is
 // reset rather than spliced onto another stream, on every wire, and the next request reads the job.
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	"publishing a job resets its first subscribe through the claim on %s",
 	async (protocol) => {
 		const pair = createMockTransportPair(protocol);
@@ -2851,7 +2851,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_2
 
 // On lite-07 a follower resolved through the claim moves onto the job's route, a stream of its own.
 test("a follower through a claim moves onto its job's route on lite-07", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const consumer = new OriginProducer();
 	const path = Path.from("live/cam");
@@ -3021,7 +3021,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	origin.close();
 });
 
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 	"integration: %s streams a frame across segments",
 	async (protocol) => {
 		const MiB = SEGMENT_BYTES;
@@ -3078,7 +3078,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 
 // A local writer may create a frame of any size, but a receiver refuses one past the cap at its
 // header instead of holding every chunk until the frame joins.
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 	"integration: %s refuses a received frame larger than 32 MiB",
 	async (protocol) => {
 		const pair = createMockTransportPair(protocol);
@@ -3157,7 +3157,7 @@ test.each(["qmux-01", "qmux-02"])(
 			throw new Error(`${what} never settled`);
 		};
 		// One unidirectional stream of credit, so a newer group's open must reset the older one.
-		const pair = qmuxPair(Lite.ALPN_07_WIP, 1n, qmux);
+		const pair = qmuxPair(Lite.ALPN_07, 1n, qmux);
 		// The server learns the negotiated protocol once its socket opens.
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
@@ -3213,7 +3213,7 @@ test.each(["qmux-01", "qmux-02"])(
 // Out of credit, a late group that ranks below the stream holding it waits for credit without
 // holding back a newer group that outranks that stream. Mirrors the Rust
 // `a_waiting_late_group_lets_a_newer_group_through`.
-for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
+for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 	test(`integration: ${alpn} lets a newer group past a late one waiting for credit`, async () => {
 		using clock = manual();
 		const settled = async <T>(work: Promise<T>, what: string): Promise<T> => {

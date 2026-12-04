@@ -53,7 +53,7 @@ async fn rejoin_skips_a_cache_kept_by_another_handle() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -120,7 +120,7 @@ async fn rejoin_skips_a_cache_kept_by_another_handle() {
 /// 3 landing first is not a gap after group 0, so a reader asking from group 0 gets it.
 #[kio::test]
 async fn rejoin_keeps_the_cache_when_the_backlog_lands_newest_first() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		kio::clock::timeout(TEST_TIMEOUT, async {
 			let publisher = produce_origin(1);
 			let relay = produce_origin(2);
@@ -198,7 +198,7 @@ async fn rejoin_mid_group_keeps_the_head_for_later_readers() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -509,7 +509,7 @@ async fn leaving_after_the_cache_window_keeps_the_latest_group() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -664,7 +664,7 @@ async fn rejoined_quiet_catalog_survives_cache_expiry() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -682,7 +682,7 @@ async fn taken_over_quiet_catalog_survives_cache_expiry() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {

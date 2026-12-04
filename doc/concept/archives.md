@@ -33,12 +33,12 @@ the media catalog or follow its references into other broadcasts: the host
 must record those broadcasts separately too.
 
 Across our publishers and relays, track discovery needs **moq-lite 07
-(`moq-lite-07-wip`, opt-in) on every hop**. Older moq-lite versions cannot list
+(`moq-lite-07`, opt-in) on every hop**. Older moq-lite versions cannot list
 tracks, and our moq-transport publishers refuse SUBSCRIBE\_TRACKS. Rust can list
 a third-party moq-transport publisher that supports that request, but that
 does not make a moq-transport hop through our publishers support recording.
 No default version set includes it, so both ends of each hop must opt in: the
-publishing and recording clients with `--connect-version moq-lite-07-wip`, and
+publishing and recording clients with `--connect-version moq-lite-07`, and
 each relay by listing it in [`listen.version`](/bin/relay/config#listen), plus
 `connect.version` for its cluster links. A relay left at its default versions
 cannot negotiate moq-lite 07.

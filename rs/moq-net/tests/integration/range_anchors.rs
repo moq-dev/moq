@@ -25,7 +25,7 @@ const FOREVER: Duration = Duration::from_millis((1 << 53) - 1);
 const VERSIONS: &[&str] = &[
 	"moq-lite-03",
 	"moq-lite-04",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 ];
@@ -192,7 +192,7 @@ async fn each_wire_carries_a_time_range() {
 	let mut failures = Vec::new();
 	for version in std::iter::once(None).chain(VERSIONS.iter().copied().map(Some)) {
 		// Lite-07 resolves a time start to the group containing it, as the held track does.
-		let resolves = matches!(version, None | Some("moq-lite-07-wip"));
+		let resolves = matches!(version, None | Some("moq-lite-07"));
 		// A moq-transport copy joins live, so the groups below arrive as fills, after the live one.
 		let transport = matches!(version, Some(version) if version.starts_with("moq-transport"));
 		for (range, mut held) in timed() {
@@ -252,7 +252,7 @@ async fn a_live_join_reaches_back_by_its_min_age_where_the_wire_carries_it() {
 	for version in std::iter::once(None).chain(VERSIONS.iter().copied().map(Some)) {
 		let read = read_as(version, Range::ALL, join).await.unwrap().groups;
 		match version {
-			None | Some("moq-lite-07-wip") => assert_eq!(read, [2000, 3000, 4000], "{version:?}"),
+			None | Some("moq-lite-07") => assert_eq!(read, [2000, 3000, 4000], "{version:?}"),
 			_ => assert_eq!(read.last(), Some(&4000), "{version:?}: joins at the live edge"),
 		}
 	}
@@ -281,7 +281,7 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 	}
 
 	let subscriber = produce_origin(2);
-	let _pair = peer("moq-lite-07-wip".parse::<Version>().unwrap(), &publisher, &subscriber).await;
+	let _pair = peer("moq-lite-07".parse::<Version>().unwrap(), &publisher, &subscriber).await;
 	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("room", None).unwrap().available())
 		.await
 		.expect("resolve timeout")
@@ -338,7 +338,7 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 		ordered: false,
 		min: None,
 	};
-	let lite07 = Some("moq-lite-07-wip");
+	let lite07 = Some("moq-lite-07");
 	for (version, how, ended) in [
 		(None, ordered(false), true),
 		(None, ordered(true), true),

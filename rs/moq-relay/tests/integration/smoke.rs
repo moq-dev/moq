@@ -292,7 +292,7 @@ async fn announced_until(announcements: &mut moq_net::origin::Routes, until: &st
 #[tokio::test]
 async fn hidden_broadcasts_need_a_lite07_opt_in() {
 	// lite-07 is work-in-progress and off by default, so the relay must enable it.
-	let lite07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let lite06: moq_net::Version = "moq-lite-06".parse().unwrap();
 	let (port, web_handle) = spawn_versioned_relay(vec![lite07, lite06]).await;
 	let url: url::Url = format!("ws://127.0.0.1:{port}/hidden").parse().expect("parse url");
@@ -391,7 +391,7 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 #[tokio::test]
 async fn an_escaped_separator_crosses_the_relay_as_one_segment() {
 	kio::clock::host_time(); // a real relay on real sockets
-	let lite: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let ietf: moq_net::Version = "moq-transport-22".parse().unwrap();
 	let fields = [(ietf, lite), (lite, ietf)];
 	let public = (fields.iter())

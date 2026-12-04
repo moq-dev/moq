@@ -177,14 +177,14 @@ async function backlog(protocol: string, order: Order, update?: Order) {
 }
 
 test.each(["ascending", "descending"] as const)("lite-07 serves a backlog %s", async (order) => {
-	const { upstream, orders } = await backlog(Lite.ALPN_07_WIP, order);
+	const { upstream, orders } = await backlog(Lite.ALPN_07, order);
 	expect(upstream).toBe(order);
 	expect(orders).toEqual(expected(order, 3));
 });
 
 // SUBSCRIBE_UPDATE re-ranks the groups already on the wire, not only the ones opened after.
 test("lite-07 re-ranks a backlog in flight when the order changes", async () => {
-	const { orders } = await backlog(Lite.ALPN_07_WIP, "descending", "ascending");
+	const { orders } = await backlog(Lite.ALPN_07, "descending", "ascending");
 	expect(orders).toEqual(expected("ascending", 3));
 });
 
@@ -303,8 +303,8 @@ test("ietf keeps a closing group stream ranked until it settles", async () => {
 test("a shared track aggregates descending and serves each subscriber in its own order", async () => {
 	const origin = new OriginProducer();
 	const [ascending, descending] = await Promise.all([
-		session(Lite.ALPN_07_WIP, origin),
-		session(Lite.ALPN_07_WIP, origin),
+		session(Lite.ALPN_07, origin),
+		session(Lite.ALPN_07, origin),
 	]);
 
 	const broadcastRoute = origin.route(Path.from("test"));

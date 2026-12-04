@@ -5,7 +5,7 @@ import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmu
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
-import { ALPN, ALPN_05, ALPN_06, ALPN_07_WIP, Version as Lite } from "../lite/version.ts";
+import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/version.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
@@ -87,16 +87,16 @@ async function offered(alpn: string, props: Omit<ConnectProps, "url"> = {}) {
 test("WebTransport offers lite-06 first by default", async () => {
 	const { protocols } = await offered(ALPN_06);
 	expect(protocols?.[0]).toBe("moq-lite-06");
-	expect(protocols).not.toContain(ALPN_07_WIP);
+	expect(protocols).not.toContain(ALPN_07);
 	// The draft-23 port is partial, so it is offered only when named.
 	expect(protocols).not.toContain(Ietf.ALPN.DRAFT_23);
 	expect(protocols).toContain(Ietf.ALPN.DRAFT_22);
 });
 
-test("WebTransport negotiates lite-07-wip only when explicitly offered", async () => {
-	const { protocols, version } = await offered(ALPN_07_WIP, { versions: ["moq-lite-07-wip"] });
-	expect(protocols).toEqual(["moq-lite-07-wip"]);
-	expect(version).toBe("moq-lite-07-wip");
+test("WebTransport negotiates lite-07 only when explicitly offered", async () => {
+	const { protocols, version } = await offered(ALPN_07, { versions: ["moq-lite-07"] });
+	expect(protocols).toEqual(["moq-lite-07"]);
+	expect(version).toBe("moq-lite-07");
 });
 
 test("a raw QUIC URL dials WebTransport over https", async () => {
@@ -513,9 +513,9 @@ test("SETUP preserves a delayed session close code", async () => {
 });
 
 test("versions map to WebTransport ALPNs in order", async () => {
-	const versions = ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22", "moq-lite-02", "moq-lite-01"];
-	expect((await offered(ALPN_07_WIP, { versions })).protocols).toEqual([
-		ALPN_07_WIP,
+	const versions = ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-lite-02", "moq-lite-01"];
+	expect((await offered(ALPN_07, { versions })).protocols).toEqual([
+		ALPN_07,
 		ALPN_06,
 		Ietf.ALPN.DRAFT_22,
 		ALPN,
@@ -617,7 +617,7 @@ test("an IETF version name negotiates its ALPN", async () => {
 for (const protocol of ["", undefined]) {
 	test(`SETUP negotiates the named versions with a peer whose protocol is ${JSON.stringify(protocol)}`, async () => {
 		for (const [versions, want] of [
-			[["moq-lite-07-wip", "moq-lite-06"], "moq-lite-07-wip"],
+			[["moq-lite-07", "moq-lite-06"], "moq-lite-07"],
 			[["moq-lite-06", "moq-lite-02"], "moq-lite-06"],
 			[["moq-lite-01", "moq-lite-06"], "moq-lite-01"],
 			[["moq-lite-04"], "moq-lite-04"],
@@ -647,7 +647,7 @@ test("SETUP refuses a version the client did not name", async () => {
 	const restore = stubWebTransport(pair.client);
 	try {
 		const connecting = connect(url, {
-			versions: ["moq-lite-07-wip", "moq-lite-06"],
+			versions: ["moq-lite-07", "moq-lite-06"],
 			websocket: { enabled: false },
 		});
 		// Handled now, since the refusal can land while the write below yields.
@@ -752,15 +752,15 @@ async function websocketOffer(props: Omit<ConnectProps, "url">): Promise<string[
 test("the WebSocket fallback offers the same versions", async () => {
 	const defaults = await websocketOffer({});
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_06))).toBe(true);
-	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07_WIP))).toBe(false);
+	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(false);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
 	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.
 	const named = await websocketOffer({ versions: ["moq-transport-23"] });
 	expect(named.filter((protocol) => protocol.includes("."))).toEqual([`qmux-01.${Ietf.ALPN.DRAFT_23}`]);
 
-	const asked = await websocketOffer({ versions: ["moq-lite-07-wip", "moq-lite-06"] });
-	expect(asked[0]?.endsWith(ALPN_07_WIP)).toBe(true);
+	const asked = await websocketOffer({ versions: ["moq-lite-07", "moq-lite-06"] });
+	expect(asked[0]?.endsWith(ALPN_07)).toBe(true);
 	expect(asked.some((protocol) => protocol.endsWith(ALPN_05))).toBe(false);
 });
 

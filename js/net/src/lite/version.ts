@@ -483,10 +483,8 @@ export const ALPN_05 = "moq-lite-05";
 /// The ALPN string for Draft06.
 export const ALPN_06 = "moq-lite-06";
 
-/// The ALPN string for the work-in-progress Draft07. It is NOT in the default
-/// WebTransport `protocols` list, so lite-07 is never advertised or negotiated by
-/// default; a peer only reaches it when both sides explicitly offer this ALPN.
-export const ALPN_07_WIP = "moq-lite-07-wip";
+/// The ALPN string for Draft07.
+export const ALPN_07 = "moq-lite-07";
 
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_01]: "moq-lite-01",
@@ -495,7 +493,7 @@ const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_04]: "moq-lite-04",
 	[Version.DRAFT_05]: "moq-lite-05",
 	[Version.DRAFT_06]: "moq-lite-06",
-	[Version.DRAFT_07]: "moq-lite-07-wip",
+	[Version.DRAFT_07]: "moq-lite-07",
 };
 
 export function versionName(v: Version): string {

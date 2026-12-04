@@ -9431,8 +9431,9 @@ fn server_accepts_a_session() {
 		unsafe { moq_session_request_peer_implementation(request, &mut implementation) },
 		0
 	);
-	// The default lite-06 session ignores the later Implementation parameter.
-	assert_eq!(borrowed_string(implementation.data, implementation.len), None);
+	// The default lite-07 session carries the client's Implementation parameter.
+	let implementation = borrowed_string(implementation.data, implementation.len).expect("implementation");
+	assert!(implementation.starts_with("libmoq/"), "{implementation}");
 
 	let session_cb = States::new();
 	let session = id(unsafe { moq_session_request_accept(request, served, 0, Some(state_callback), session_cb.ptr) });
@@ -10504,9 +10505,9 @@ fn a_credential_needs_a_token_and_a_session() {
 /// On moq-lite 07 the peer's AUTH verdict answers a credential: a grant, or its refusal code.
 #[test]
 fn a_moq_lite_peer_answers_a_credential_over_auth() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_once(&server.addr, "moq-lite-07-wip", 0);
+	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
 
 	let granted = mint(client, b"granted");
 	let answer = answering(granted);
@@ -10555,9 +10556,9 @@ fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
 /// A dialed session presents its credentials again on every reconnect, with no new mint.
 #[test]
 fn a_credential_rides_every_reconnect() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, false);
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, false);
 	recv_connected(&states);
 
 	let credential = mint(client, b"kept");
@@ -10585,9 +10586,9 @@ fn a_credential_rides_every_reconnect() {
 /// and ends its wait.
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	// Nothing answers SETUP yet, so the session stays offline.
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, true);
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");
 	let answer = answering(cancelled);
@@ -10611,9 +10612,9 @@ fn freeing_a_credential_offline_cancels_it() {
 /// its wait.
 #[test]
 fn freeing_a_credential_awaiting_auth_cancels_it() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_once(&server.addr, "moq-lite-07-wip", 0);
+	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
 
 	let held = mint(client, b"held");
 	let answer = answering(held);
@@ -10630,8 +10631,8 @@ fn freeing_a_credential_awaiting_auth_cancels_it() {
 /// Closing a session ends the wait of a credential still waiting for it.
 #[test]
 fn a_pending_credential_ends_with_its_session() {
-	let server = AuthServer::new("moq-lite-07-wip");
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, true);
+	let server = AuthServer::new("moq-lite-07");
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 	let credential = mint(client, b"pending");
 	let answer = answering(credential);
 	assert_eq!(moq_session_close(client), 0);

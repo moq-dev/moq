@@ -219,7 +219,7 @@ async fn spawn_relay_config(
 	config.version = moq_net::Versions::default()
 		.iter()
 		.copied()
-		.chain(["moq-lite-07-wip".parse().unwrap()])
+		.chain(["moq-lite-07".parse().unwrap()])
 		.collect();
 	let server = config.init(Default::default()).expect("server init");
 	let mut server = server.listen().await.expect("listen");
@@ -260,7 +260,7 @@ async fn spawn_ws_relay_with(
 	listen.version = moq_net::Versions::default()
 		.iter()
 		.copied()
-		.chain(["moq-lite-07-wip".parse().unwrap()])
+		.chain(["moq-lite-07".parse().unwrap()])
 		.collect();
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
@@ -605,7 +605,7 @@ async fn a_configured_token_is_the_connection_credential() {
 		value: b"credential".to_vec(),
 	};
 	for (versions, setup, query) in [
-		(vec!["moq-lite-07-wip"], Some(token.clone()), None),
+		(vec!["moq-lite-07"], Some(token.clone()), None),
 		(vec!["moq-lite-06"], None, Some("jwt=credential")),
 	] {
 		let script = Script::new(grant(Duration::from_secs(3600)));
@@ -2033,7 +2033,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		};
 		let client = || {
 			let mut config = moq_tokio::connect::Config::default();
-			config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+			config.version = vec!["moq-lite-07".parse().unwrap()];
 			config.websocket.delay = Some((Duration::ZERO).into());
 			config.init(Default::default()).unwrap().with_reconnect(false)
 		};

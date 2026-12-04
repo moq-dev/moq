@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07-wip.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]

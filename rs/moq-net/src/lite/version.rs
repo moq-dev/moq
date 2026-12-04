@@ -23,7 +23,7 @@ pub enum Version {
 	/// ANNOUNCE_START may copy a path head from a live
 	/// announcement on the same stream, and name a Route ID in place of the hop chain.
 	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges. The wire format is
-	/// still work-in-progress, so it is advertised over ALPN as `moq-lite-07-wip` and
+	/// still work-in-progress, so it is advertised over ALPN as `moq-lite-07` and
 	/// only when explicitly requested; the default version sets leave it out.
 	Lite07,
 }
@@ -415,7 +415,7 @@ impl fmt::Display for Version {
 			Self::Lite04 => write!(f, "moq-lite-04"),
 			Self::Lite05 => write!(f, "moq-lite-05"),
 			Self::Lite06 => write!(f, "moq-lite-06"),
-			Self::Lite07 => write!(f, "moq-lite-07-wip"),
+			Self::Lite07 => write!(f, "moq-lite-07"),
 		}
 	}
 }

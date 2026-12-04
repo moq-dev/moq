@@ -14,7 +14,7 @@ implement in an afternoon. The wire spec is
 
 Rust and TypeScript speak moq-lite 01 through 06 and moq-transport drafts 18
 through 22. Clients offer `moq-lite-06` first. moq-lite 07 is still in progress
-(`moq-lite-07-wip`, and only when both sides enable it). It is the version that
+(`moq-lite-07`, and only when both sides enable it). It is the version that
 carries [publisher identities](#publisher-identities).
 
 ## Terminology
@@ -225,7 +225,7 @@ JS.
 
 ## Authorization
 
-On moq-lite 07 (`moq-lite-07-wip`, opt-in) each side presents a token on its
+On moq-lite 07 (`moq-lite-07`, opt-in) each side presents a token on its
 own Auth stream and learns what it may publish and subscribe to: a set of
 [path prefixes](#grants-and-listings), delivered exactly as issued. Right after setup both sides present the credential the connection
 already carried (the URL token, a client certificate, or nothing), so a
@@ -527,7 +527,7 @@ its newest source timestamp. Existing readers continue into that group too.
 
 Each relay judges a request against its own cache and clock and forwards it
 upstream when needed, all the way to the publisher. Carrying refresh across
-sessions requires opt-in moq-lite 07 (`moq-lite-07-wip`) at every hop. Older
+sessions requires opt-in moq-lite 07 (`moq-lite-07`) at every hop. Older
 moq-lite versions do not carry refresh; moq-transport's dynamic-groups feature
 carries it with a ratio of zero, so any join after a delta asks for a new group.
 Tracks that opt out, JSON append streams, and importers that cannot force

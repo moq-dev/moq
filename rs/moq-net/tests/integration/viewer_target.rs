@@ -12,7 +12,7 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 use support::mock::{MockSession, MockStats};
 
 /// The versions whose SETUP carries the probe level a target is gated on.
-const VERSIONS: [&str; 2] = ["moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: [&str; 2] = ["moq-lite-06", "moq-lite-07"];
 
 const STATS: MockStats = MockStats {
 	estimated_send_rate: Some(10_000_000),

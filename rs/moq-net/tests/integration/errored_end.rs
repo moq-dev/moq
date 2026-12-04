@@ -77,7 +77,7 @@ fn history() -> Vec<(u64, Vec<Vec<u8>>)> {
 /// also beat its TRACK_INFO, so they park on it and the end lands as the accept unparks them.
 #[kio::test]
 async fn an_errored_end_keeps_its_history_across_a_hop() {
-	for (name, subscribe_first) in [("moq-lite-07-wip", false), ("moq-lite-07-wip", true)] {
+	for (name, subscribe_first) in [("moq-lite-07", false), ("moq-lite-07", true)] {
 		let label = format!("{name} subscribe_first={subscribe_first}");
 		let version: Version = name.parse().unwrap();
 		let publisher = produce_origin(1);
@@ -119,7 +119,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 				session.client_transport.release_bidis_reversed();
 			}
 			kio::clock::sleep(Duration::from_millis(100)).await;
-			if name != "moq-lite-07-wip" {
+			if name != "moq-lite-07" {
 				assert!(
 					session.server_transport.resets().contains(&(64 + 7)),
 					"{label}: the reset was not sent before the frames"
@@ -131,7 +131,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 		let later = read(&remote).await;
 		for (what, (got, err)) in [("first", first), ("later", later)] {
 			assert_eq!(got, history(), "{label} {what}");
-			match name == "moq-lite-07-wip" {
+			match name == "moq-lite-07" {
 				true => assert!(
 					matches!(err, Some(Error::Stream(StreamError::App(7)))),
 					"{label} {what}: {err:?}"
@@ -143,7 +143,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 		let reset = session.server_transport.resets().contains(&(64 + 7));
 		assert_eq!(
 			reset,
-			name != "moq-lite-07-wip",
+			name != "moq-lite-07",
 			"{label}: resets {:?}",
 			session.server_transport.resets()
 		);

@@ -1005,7 +1005,7 @@ claiming the CBR PCR-accuracy profile.
 
 ## CI
 
-The round-trip rig explicitly negotiates `moq-lite-07-wip` on the relay,
+The round-trip rig explicitly negotiates `moq-lite-07` on the relay,
 publisher and subscribers. Its stream identities allow acquisition to continue
 when a session is replaced. Production defaults remain unchanged: Lite-06
 cannot prove publisher identity across session replacement and must refuse a

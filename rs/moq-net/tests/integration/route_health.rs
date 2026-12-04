@@ -49,7 +49,7 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<Delivery>, into: &mut BTreeSet<(u64, u
 ///
 /// Returns the groups after the killed one that `E` did not read in full.
 async fn silent_kill(budget: Duration, detect: Duration) -> Vec<u64> {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e) = (
 		produce_origin(1),
 		produce_origin(2),
@@ -194,7 +194,7 @@ fn observe(rx: &mut mpsc::UnboundedReceiver<Delivery>, sub: &mut track::Subscrib
 ///
 /// Returns what `E` and `W` each observed after the stall began.
 async fn payload_stall(stall: Stall, span: Duration) -> (Observed, Observed) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
 		produce_origin(1),
 		produce_origin(2),

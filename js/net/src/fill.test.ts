@@ -1329,7 +1329,7 @@ async function session(alpn: string) {
 	};
 }
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"fill: %s FETCH reads a group the publisher never cached, and NotFound for one it lacks",
 	async (alpn) => {
 		const peer = await session(alpn);
@@ -1339,7 +1339,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			expect(dec.decode(frame?.payload)).toBe("old 2");
 			// Lite-05/06 drop timestamps on receipt, so the frame carries its group's key.
 			expect(frame?.timestamp).toEqual(
-				alpn === Lite.ALPN_07_WIP ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n),
+				alpn === Lite.ALPN_07 ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n),
 			);
 			expect(await group.readFrame()).toBeUndefined();
 
@@ -1358,7 +1358,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 );
 
 test("fill: a lite-07 ranged subscription reads history the publisher never cached", async () => {
-	const peer = await session(Lite.ALPN_07_WIP);
+	const peer = await session(Lite.ALPN_07);
 	try {
 		const reader = peer.remote.track("video").subscribe(
 			withMax({

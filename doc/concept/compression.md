@@ -34,12 +34,12 @@ every group a plain reader asks for.
 
 | Session | Receives |
 | --- | --- |
-| moq-lite 07 (`moq-lite-07-wip`) | The compressed bytes and the flag |
+| moq-lite 07 (`moq-lite-07`) | The compressed bytes and the flag |
 | moq-transport, when both peers offer the [Flate extension](/draft/moq-flate) | The compressed bytes and the flag |
 | moq-lite 01 through 06, and moq-transport without the extension | The inflated frames, without the flag |
 
 moq-lite 07 is still opt-in, so compressed bytes cross a hop only where both
-ends list `moq-lite-07-wip`. Sessions on the default versions, and relay links
+ends list `moq-lite-07`. Sessions on the default versions, and relay links
 among them, carry the inflated frames. Only Rust offers the moq-transport
 extension, so a JavaScript or third-party moq-transport peer reads the
 inflated copy. A received track's `compression` says which form arrived. A

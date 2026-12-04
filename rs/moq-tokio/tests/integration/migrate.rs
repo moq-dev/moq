@@ -6,7 +6,7 @@ use std::time::Duration;
 
 /// The only version whose routes carry the epoch that lets a subscription resume across
 /// the move.
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 /// The client's handover cap, far past [`TIMEOUT`]: the GOAWAY names no deadline, so only
 /// the early close can end the old session within a test.

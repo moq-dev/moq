@@ -25,7 +25,7 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// A lite-07 relay named `name`, dialing each of `peers` at its link cost.
 async fn clustered(net: &Net, name: &str, peers: &[(&str, u64)]) -> cluster::Cluster {
 	let mut connect = moq_tokio::connect::Config::default();
-	connect.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	connect.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
 	options.config.connect = (peers.iter())
 		.map(|(peer, cost)| cluster::Peer::new(format!("{}?cost={cost}", net.url(peer))))

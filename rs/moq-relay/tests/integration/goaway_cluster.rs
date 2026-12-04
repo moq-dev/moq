@@ -41,7 +41,7 @@ const BACKOFF: Duration = Duration::from_millis(300);
 const HANDOVER: Duration = Duration::from_secs(1);
 
 /// Only lite-07 carries the identity that lets a failover resume the subscription.
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 /// Bound `fut` by [`TEST_TIMEOUT`], panicking with `step` so a hang names the
 /// exact stage that failed instead of a bare "test timed out".

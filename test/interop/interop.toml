@@ -12,7 +12,7 @@ tls.generate = ["localhost", "127.0.0.1"]
 # the partial moq-transport-23, which the defaults leave out. Keep in sync with `ALL`
 # in rs/moq-net/src/version.rs.
 version = [
-    "moq-lite-07-wip",
+    "moq-lite-07",
     "moq-lite-06",
     "moq-lite-05",
     "moq-lite-04",

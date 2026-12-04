@@ -125,7 +125,7 @@ An auth server that scopes tenants by hostname must see them over TLS, and still
 ### A client certificate alone lists no hidden routes (#6509)
 
 Only a grant with `peer: true` lists `.`-named routes to a session that did not ask for them.
-Have the auth server mark cluster peers as `peer` (`moq auth serve --mtls-peer`) before upgrading, or a peer below moq-lite-07-wip loses those paths.
+Have the auth server mark cluster peers as `peer` (`moq auth serve --mtls-peer`) before upgrading, or a peer below moq-lite-07 loses those paths.
 
 ### `stats.interval` is a duration (#6472)
 

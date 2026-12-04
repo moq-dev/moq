@@ -67,14 +67,14 @@ async function chosen(alpn: string, a: Link, b: Link): Promise<"a" | "b"> {
 	return winner;
 }
 
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18])("%s: the cheaper link wins", async (alpn) => {
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18])("%s: the cheaper link wins", async (alpn) => {
 	expect(await chosen(alpn, { cost: 5n }, { cost: 2n })).toBe("b");
 	expect(await chosen(alpn, { cost: 2n }, { cost: 5n })).toBe("a");
 	// An unpriced link costs 1.
 	expect(await chosen(alpn, {}, { cost: 2n })).toBe("a");
 });
 
-test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18])(
+test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18])(
 	"%s: a higher priority wins despite its cost",
 	async (alpn) => {
 		expect(await chosen(alpn, { cost: 1n }, { cost: 50n, priority: 1 })).toBe("b");
@@ -82,22 +82,22 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18])(
 	},
 );
 
-test("moq-lite-07-wip: a route ranks by the lowest priority on its path", async () => {
+test("moq-lite-07: a route ranks by the lowest priority on its path", async () => {
 	// The claim through `a` says a link before it is demoted, as a relay forwarding it would.
 	const receive = Routed.prototype.receive;
 	spyOn(Routed.prototype, "receive").mockImplementation(function (this: Routed, msg) {
 		if (msg.status === "start" && msg.claim.cost === 2n) msg = { ...msg, claim: { ...msg.claim, priority: -3 } };
 		return receive.call(this, msg);
 	});
-	expect(await chosen(Lite.ALPN_07_WIP, { priority: 5, claimCost: 2n }, { cost: 50n })).toBe("b");
+	expect(await chosen(Lite.ALPN_07, { priority: 5, claimCost: 2n }, { cost: 50n })).toBe("b");
 	// Without the demotion, the promoted link wins.
-	expect(await chosen(Lite.ALPN_07_WIP, { priority: 5, claimCost: 3n }, { cost: 50n })).toBe("a");
+	expect(await chosen(Lite.ALPN_07, { priority: 5, claimCost: 3n }, { cost: 50n })).toBe("a");
 });
 
 test("a link refuses a cost no wire carries, and lite-07 refuses a free one", async () => {
 	await expect(connect({ url, cost: -1n })).rejects.toThrow(RangeError);
 	expect(() => new OriginProducer().withPriority(128)).toThrow(RangeError);
-	const { client } = createMockTransportPair(Lite.ALPN_07_WIP);
+	const { client } = createMockTransportPair(Lite.ALPN_07);
 	expect(() => new Lite.Connection({ url, quic: client, version: Lite.Version.DRAFT_07, cost: 0n })).toThrow(
 		RangeError,
 	);

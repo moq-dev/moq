@@ -23,7 +23,7 @@ cancel pending operations with an `AbortSignal`, and explicitly close endpoints 
 Track readers skip groups that are refused, dropped, or evicted instead of waiting forever.
 TCP readers join their one group live, recovering its head with a joining FETCH or fill
 over moq-transport. The existing wire is unchanged. Every hop must support moq-lite-07 (currently an
-explicit `moq-lite-07-wip` offer) or moq-transport; while the endpoint's own client
+explicit `moq-lite-07` offer) or moq-transport; while the endpoint's own client
 connection is moq-lite before 07, its dials and accepts fail as unsupported.
 
 ### Absolute IETF subscriptions keep their prefix
@@ -69,7 +69,7 @@ fails them immediately. Close consumers when done.
 A datagram consumer binds to the broadcast's serving source when opened. It keeps no
 stream resume state and does not move to a replacement route.
 
-Lite-07-wip uses DATAGRAMS on stream type 0x9 and carries no Inflated Size. Lite-05/06
+Lite-07 uses DATAGRAMS on stream type 0x9 and carries no Inflated Size. Lite-05/06
 keep their wire format and carry both kinds of a name on one SUBSCRIBE, without deduplication.
 Create a datagram track before or with its same-name stream track on those versions.
 Lite-01..04 and transports without datagrams refuse datagram requests. moq-transport carries them as OBJECT\_DATAGRAM with object ID zero.
@@ -318,12 +318,12 @@ To read the track's edge from a capped reader, lift the cap with `setGroups({})`
 ### Lite-07 accounts for groups with `SUBSCRIBE_DROP`
 
 Construct `SubscribeEnd(group)` without a stream count; remove reads of `.streams` and calls to `hasStreamCount()`.
-The unpublished `moq-lite-07-wip` wire restores `SUBSCRIBE_DROP` and removes Stream Count from `SUBSCRIBE_END`. Update both ends together; published lite versions keep their framing.
+The unpublished `moq-lite-07` wire restores `SUBSCRIBE_DROP` and removes Stream Count from `SUBSCRIBE_END`. Update both ends together; published lite versions keep their framing.
 
 ### `webtransport.protocols` is `versions` (#5979)
 
 Move the list to the top-level `versions` of `connect` or `Connection`, spelled as version names: `moq-transport-22`, not the ALPN `moqt-22`; lite names are unchanged.
-It now applies to the WebSocket fallback too, so list every fallback you still want, such as `versions: ["moq-lite-07-wip", "moq-lite-06"]`.
+It now applies to the WebSocket fallback too, so list every fallback you still want, such as `versions: ["moq-lite-07", "moq-lite-06"]`.
 Passing `webtransport.protocols` or `websocket.protocols` throws a `TypeError`; move either to `versions`.
 
 ### Track demand reports the wanted group (#5930)

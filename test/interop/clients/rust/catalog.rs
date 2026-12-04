@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut config = moq_tokio::connect::Config::default();
 	config
 		.version
-		.push("moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?);
+		.push("moq-lite-07".parse().map_err(anyhow::Error::msg)?);
 	config.websocket.enabled = Some(false);
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();

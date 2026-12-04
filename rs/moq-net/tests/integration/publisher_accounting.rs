@@ -207,7 +207,7 @@ fn oldest(case: &Case) -> Subscription {
 
 /// The ordered reads before and after `after`, and the arrival reader's groups.
 async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1, (case.pool)());
 	let mut hops = vec![publisher.clone()];
 	let mut pairs = Vec::new();

@@ -786,7 +786,7 @@ test("a handle's announcements sync with the shared origin", async () => {
 
 test("shared connections distinguish ordered versions", async () => {
 	const dials = stubTransports();
-	const versions = ["moq-lite-07-wip", "moq-lite-06", "moq-lite-05"];
+	const versions = ["moq-lite-07", "moq-lite-06", "moq-lite-05"];
 	const first = new Connection({ url, versions, share: true });
 	const same = new Connection({ url, versions: [...versions], share: true });
 	const reversed = new Connection({ url, versions: [...versions].reverse(), share: true });
@@ -808,10 +808,10 @@ test("shared connections distinguish ordered versions", async () => {
 
 test("a caller cannot mutate acquired versions", async () => {
 	const dials = stubTransports();
-	const versions = ["moq-lite-07-wip", "moq-lite-05"];
+	const versions = ["moq-lite-07", "moq-lite-05"];
 	const first = new Connection({ url, versions });
 	versions.reverse();
-	const original = new Connection({ url, versions: ["moq-lite-07-wip", "moq-lite-05"] });
+	const original = new Connection({ url, versions: ["moq-lite-07", "moq-lite-05"] });
 	const changed = new Connection({ url, versions });
 	try {
 		await advance();
@@ -900,7 +900,7 @@ test("GOAWAY keeps version pools distinct at the redirected URL", async () => {
 		void accept(pair.server, new URL(address));
 		return pair.client;
 	} as unknown as typeof WebTransport;
-	const versions = ["moq-lite-07-wip", "moq-lite-06"];
+	const versions = ["moq-lite-07", "moq-lite-06"];
 	const first = new Connection({ url, versions });
 	const resident = new Connection({ url: moved });
 	let joined: Connection | undefined;
