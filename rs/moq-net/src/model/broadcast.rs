@@ -811,6 +811,28 @@ impl Drop for SourceGuard {
 	}
 }
 
+/// Every handler a session's source answers with, registered before the source is served,
+/// so nothing its requester asks of it first fails `NotFound` or lists as synced.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) struct SourceHandlers {
+	pub tracks: Requests,
+	pub datagrams: DatagramRequests,
+	pub lister: Lister,
+}
+
+impl SourceHandlers {
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn new(tracks: Requests) -> Self {
+		Self {
+			datagrams: tracks.datagrams(),
+			lister: tracks
+				.lister()
+				.expect("only the source answers its broadcast's listings"),
+			tracks,
+		}
+	}
+}
+
 /// Handles on-demand track creation for a broadcast.
 ///
 /// When a consumer requests a track that doesn't exist, the dynamic producer
@@ -1972,7 +1994,7 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
-		video.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		video.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 		assert!(!demand.wanted());
 	}
@@ -2288,7 +2310,7 @@ mod test {
 
 		// Aborting the producer closes its lookup entry; the next subscribe sees the
 		// stale weak, evicts it, and creates a fresh request.
-		producer1.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		producer1.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let c4_fut = subscribe_pending!(bc, "unknown_track");
 		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
@@ -3169,7 +3191,7 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let _viewer = consumer.track("video").unwrap().subscribe(None);
 		assert!(track.demand().is_wanted());
-		track.clone().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		track.clone().halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(!track.demand().is_wanted());
 		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
 		producer.close();

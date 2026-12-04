@@ -1337,8 +1337,9 @@ async fn producer_replaced(version: &str) {
 	}
 
 	// The encoder restarts: the old producer goes away mid-broadcast, and the resumed
-	// subscription asks for the track again.
-	first.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+	// subscription asks for the track again. Dropped rather than aborted: an abort is the
+	// publisher's cutoff, which ends the track there for its readers.
+	drop(first);
 	let second = kio::clock::timeout(Duration::from_secs(10), producers.next())
 		.await
 		.expect("the track was not requested again")

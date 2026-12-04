@@ -84,7 +84,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 				);
 				await settle();
 				expect(outcome).toBe("pending");
-				track.abort(cause);
+				track.halt(cause);
 				await settle();
 				expect(outcome).toBe(cause);
 				await read;

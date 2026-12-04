@@ -2446,14 +2446,11 @@ pub extern "C" fn moq_route_broadcast(route: u32) -> i32 {
 	})
 }
 
-/// The stream a route serves now, as a new identity handle the caller frees with
+/// The stream a route serves, as a new identity handle the caller frees with
 /// [moq_identity_free].
 ///
-/// Named options keep one identity. A route from [moq_broadcast_request_route] takes its
-/// claim's current one when it first announces or when this first reads it. Read first,
-/// the job announces under it, and [moq_route_announce] fails with an unroutable error once the
-/// claim has moved past it, so a signer built from it stays valid.
-/// Withdrawing and announcing again keep it.
+/// Minted at creation unless the options named one, including for a route from
+/// [moq_broadcast_request_route]. Withdrawing and announcing again keep it.
 ///
 /// Returns a non-zero identity handle on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2466,9 +2463,11 @@ pub extern "C" fn moq_route_identity(route: u32) -> i32 {
 
 /// Make a route visible, or keep it so.
 ///
-/// A route from [moq_broadcast_request_route] also answers the requesters waiting on its
-/// path. Fails once its broadcast closed, and when a request's route can never announce
-/// because the request was released or its claim retracted meanwhile.
+/// A route from [moq_broadcast_request_route] also releases the requesters waiting on its
+/// path through the claim, which resolve the route afresh. Fails once its broadcast closed,
+/// and when a request's route can never announce because the request was released or its
+/// claim retracted meanwhile, or would cost more than its visible claim at the claim's own
+/// prefix.
 ///
 /// Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2498,7 +2497,8 @@ pub extern "C" fn moq_route_withdraw(route: u32) -> i32 {
 /// Re-price a route in place: lower wins among routes covering the same prefix.
 ///
 /// A hidden route keeps the price for when it next announces. Fails once its broadcast
-/// closed. Returns zero on success, or a negative code on failure.
+/// closed, and when a job's route would cost more than its visible claim at the claim's own
+/// prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_set_cost(route: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2542,11 +2542,10 @@ pub extern "C" fn moq_route_free(route: u32) -> i32 {
 	})
 }
 
-/// The stream a claim serves now, as a new identity handle the caller frees with
+/// The stream a claim serves, as a new identity handle the caller frees with
 /// [moq_identity_free].
 ///
-/// Named options keep one identity. Unnamed, the claim moves to a fresh one each time a job
-/// holding its current one ends.
+/// Minted at creation unless the options named one, and kept whatever its jobs do.
 ///
 /// Returns a non-zero identity handle on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2559,7 +2558,8 @@ pub extern "C" fn moq_claim_identity(claim: u32) -> i32 {
 
 /// Make a claim visible, or keep it so.
 ///
-/// Returns zero on success, or a negative code on failure.
+/// Fails, staying hidden, when the claim would cost less than a visible job's route at its
+/// own prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_announce(claim: u32) -> i32 {
 	ffi::enter(move || {
@@ -2585,8 +2585,9 @@ pub extern "C" fn moq_claim_withdraw(claim: u32) -> i32 {
 
 /// Re-price a claim in place: lower wins among routes covering the same prefix.
 ///
-/// A hidden claim keeps the price for when it next announces. Returns zero on success, or
-/// a negative code on failure.
+/// A hidden claim keeps the price for when it next announces. Fails when the claim would cost
+/// less than a visible job's route at its own prefix. Returns zero on success, or a negative
+/// code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_set_cost(claim: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2653,8 +2654,7 @@ pub unsafe extern "C" fn moq_broadcast_request_path(request: u32, dst: *mut moq_
 /// Serve a held consumer under the claim's identity without announcing an exact route.
 ///
 /// Every answer at this path must continue the same group starts and bytes. Start a new
-/// claim for different content, or route a job, whose end moves the claim to another
-/// identity.
+/// claim for different content, or route a job, a stream of its own.
 /// Consumes the request handle; the consumer remains owned by the caller.
 /// Returns zero on success, or a negative error.
 #[unsafe(no_mangle)]
@@ -2675,14 +2675,14 @@ pub extern "C" fn moq_broadcast_request_serve(request: u32, broadcast: u32) -> i
 /// Answer a broadcast request with the path's own exact route, owning a new broadcast.
 ///
 /// Consumes the request handle and returns a positive route handle, or a negative error.
-/// Unless `options` names an identity, the route takes the one its claim lends when it first
-/// announces or [moq_route_identity] first reads it, so readers that resolved the path through
-/// the claim continue on it; its end then moves the claim to a fresh identity, so a job that
-/// restarts is a new stream. A claim that names its identity lends none, and the route mints
-/// its own. Created visible, it announces now and answers the waiting requesters;
-/// created hidden, they wait until [moq_route_announce], so the job can fill its catalog
-/// first, and freeing the route before then refuses them. Ending the route withdraws only
-/// this path. Unreadable `options` fail without consuming the request.
+/// The route mints its own identity unless `options` names one, so a job that restarts is a
+/// new stream and the claim keeps its identity. A reader that resolved the path through the
+/// claim meets the job's identity as a new stream. Created visible, it announces now and
+/// releases the waiting requesters, which resolve the job; created hidden, they wait until
+/// [moq_route_announce], so the job can fill its catalog first, and freeing the route before
+/// then refuses them. Ending the route withdraws only this path. At the claim's own prefix
+/// the job may cost no more than the claim: a pricier one fails, refusing the requesters.
+/// Unreadable `options` fail without consuming the request.
 ///
 /// # Safety
 /// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.

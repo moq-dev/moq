@@ -54,8 +54,8 @@ use objc2_video_toolbox::{
 	kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
 	kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
 	kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
-	kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel,
-	kVTProfileLevel_HEVC_Main_AutoLevel,
+	kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix,
+	kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
 };
 
 use super::super::encoder::{Applied, Codec, Config, Preset};
@@ -282,6 +282,9 @@ impl VideoToolbox {
 			codec = ?config.codec,
 			width = config.width,
 			height = config.height,
+			hardware = ?crate::vt::using_hardware(&session, unsafe {
+				kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder
+			}),
 			"opened video encoder"
 		);
 		let framerate_numerator = i32::try_from(config.framerate.numerator())
@@ -679,6 +682,18 @@ mod tests {
 		assert_eq!(status, 0);
 		let value = unsafe { CFRetained::from_raw(NonNull::new(value).unwrap()) };
 		value.downcast_ref::<CFNumber>().unwrap().as_i32().unwrap()
+	}
+
+	/// Opening says whether VideoToolbox chose hardware, so a software fallback shows in logs.
+	#[test]
+	#[tracing_test::traced_test]
+	fn open_logs_whether_hardware_was_chosen() {
+		VideoToolbox::new(&Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())).unwrap();
+		assert!(logs_contain("opened video encoder"));
+		assert!(
+			logs_contain("hardware=Some("),
+			"the session did not report hardware use"
+		);
 	}
 
 	/// The configured floor reaches the session, read back off it: unset keeps

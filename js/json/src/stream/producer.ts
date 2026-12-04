@@ -90,11 +90,11 @@ export class Producer<T> {
 		if (this.#closed) return;
 		const abort = err instanceof Error ? err : new Error(String(err));
 
-		// The track's abort ends the open group with `abort`, so its readers see the cause; the
-		// group's own abort after it only covers a copy the track no longer reaches.
+		// The cutoff lands past the open group's key, so the group goes before the track is released.
 		this.#track.abort(abort);
 		this.#group?.abort();
 		this.#group = undefined;
+		this.#track.close();
 		this.#closed = true;
 	}
 

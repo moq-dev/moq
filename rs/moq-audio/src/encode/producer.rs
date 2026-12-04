@@ -406,12 +406,7 @@ impl Producer {
 	/// it while this producer is still held. Readers keep every packet published before it.
 	fn fail_track(&mut self) {
 		let _ = self.track.cut(None);
-		let mut track = self.track.track().clone();
-		let at = track.next_key();
-		let _ = track.abort_at(
-			moq_net::track::Position::group(at),
-			moq_net::StreamError::Internal.into(),
-		);
+		let _ = self.track.track().clone().abort(moq_net::StreamError::Internal.into());
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.
@@ -892,8 +887,8 @@ impl Producer {
 	/// the track.
 	///
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
-	/// keeps the track and its catalog rendition published, and can still
-	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
+	/// keeps the track and its catalog rendition published. A finish that fails ends the track
+	/// with an error instead.
 	pub fn finish(self) -> Result<Finished, Error> {
 		self.end(None)
 	}
@@ -1012,7 +1007,7 @@ impl Producer {
 }
 
 /// An audio track whose [`Producer`] [finished](Producer::finish) it: every packet is published,
-/// and it can still be watched or aborted, but not written to.
+/// and it can still be watched, but not written to.
 ///
 /// Dropping it releases the track like dropping a [`Producer`].
 ///
@@ -1035,13 +1030,6 @@ impl Finished {
 	/// A watch-only handle to the track's subscriber demand; see [`Producer::demand`].
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.demand()
-	}
-
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the end the
-	/// track declared instead once every group below it finished: the clean end after
-	/// [`Producer::finish`], or the capture's error when the source failed.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 

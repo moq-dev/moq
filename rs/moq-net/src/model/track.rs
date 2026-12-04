@@ -4944,15 +4944,15 @@ impl TrackState {
 		}
 	}
 
-	/// Record the clean exclusive end, rejecting a second bound, one that would orphan
+	/// Record the clean exclusive end, or a cutoff with `cut`, rejecting a second bound, one that would orphan
 	/// already-produced groups, or one inside a group that already holds a frame past it.
 	/// A mid-group end caps that group, so no later write can land past it either.
-	fn set_end(&mut self, end: Position) -> Result<()> {
+	fn set_end(&mut self, end: Position, cut: Option<Error>) -> Result<()> {
 		if !matches!(self.outcome, Outcome::Open) {
 			return Err(Error::Closed);
 		}
 		self.refuse_dropped_past(end)?;
-		self.declare(end, None, TailState::Local, false)
+		self.declare(end, cut, TailState::Local, false)
 	}
 
 	/// Refuse an end this track's own publisher declares at or below a group it gave up with
@@ -6950,7 +6950,7 @@ impl Producer {
 			}
 			return Ok(());
 		}
-		state.set_end(end)
+		state.set_end(end, None)
 	}
 
 	/// Declare the track's exclusive end, possibly ahead of the live edge.
@@ -6987,16 +6987,19 @@ impl Producer {
 	/// a temporary position, past which content may still exist on another route of the same
 	/// broadcast.
 	///
-	/// Unlike [`Self::abort`], the track keeps its history: readers and fills still get every
-	/// group below `at`, and a reader reaching it gets `err` instead of the end of stream.
-	/// Unlike [`Self::finish_at`], it does not end the track for good: a relay reading this copy
+	/// The track keeps its history: readers and fills still get every group below `at`, and a
+	/// reader reaching it gets `err` instead of the end of stream. [`Self::abort`] cuts off
+	/// right after the highest group. Unlike [`Self::finish_at`], it does not end the track for
+	/// good: a relay reading this copy
 	/// fails over to another route for what lies past `at`, and the track is not listed as
 	/// finished.
 	///
 	/// Validated as [`Self::finish_at`] is, which it cannot follow nor be followed by: a group or
 	/// frame, or a [`Requests::drop_groups`], at or past `at` is refused with `err`, and `at` at
 	/// or below a group [`Requests::drop_groups`] gave up is [`Error::ProtocolViolation`]. A
-	/// repeated or refined cutoff must carry the same error code.
+	/// repeated or refined cutoff must carry the same error code. Write every group below `at`
+	/// first: a local cutoff owes nothing past what the track holds, so it ends a reader holding
+	/// every group below it, even one ahead of the live edge.
 	pub fn abort_at(&mut self, at: Position, err: Error) -> Result<()> {
 		self.bound_at(at, Some(err))
 	}
@@ -7561,34 +7564,43 @@ impl Producer {
 		self.state.read().finished()
 	}
 
-	/// One past every key this track holds, aborted groups included, or 0 on an empty track: the
-	/// lowest group [`Self::finish_at`] or [`Self::abort_at`] accepts.
-	pub fn next_key(&self) -> u64 {
-		self.state.read().next_key()
-	}
-
 	/// Where [`Self::abort_at`] cut the track off, if it did: like [`Self::finished`], it
 	/// rejects a second bound, so callers that may have already declared one check here first.
 	pub fn cutoff(&self) -> Option<Position> {
 		self.state.read().cutoff().map(|(at, _)| at)
 	}
 
-	/// Abort the track with the given error.
+	/// Cut the track off after its highest group with `err`, as [`Self::abort_at`] would at
+	/// [`Position::group`] of one past every key held, aborted groups included: the
+	/// counterpart of [`Self::finish`] for a publisher that stops short.
 	///
-	/// Consumes the handle, since nothing can be written to an aborted track. Consumers
-	/// still draining get the finished groups, then the abort error. Open groups, fetched
+	/// The track keeps its history: readers and fills still get every group below the cutoff,
+	/// and an open group below it may still finish, through this handle's clones. A reader
+	/// reaching the cutoff gets `err` instead of the end of stream, and a relay reading the track
+	/// fails over to another route for what lies past it. Consumes the handle, since nothing can
+	/// be appended past the cutoff; other clones stay open handles, refusing a group at or past
+	/// it with `err`.
+	///
+	/// Fails with [`Error::Closed`] if the track already declared an end or a cutoff.
+	pub fn abort(self, err: Error) -> Result<()> {
+		let mut state = self.modify()?;
+		let at = Position::group(state.next_key());
+		state.set_end(at, Some(err))
+	}
+
+	/// End the track at once with `err`, for a session or front whose copy can no longer be
+	/// trusted or served: unlike [`Self::abort`], the history goes too.
+	///
+	/// Consumers still draining get the finished groups, then the error. Open groups, fetched
 	/// copies included, are aborted with the same error and leave the cache, so a consumer
-	/// that already pulled one ends with it too, and their writers fail. The pool's idle expiry (see
-	/// [`cache::Config::with_expiry`]) reclaims the rest, the latest group included, so a
+	/// that already pulled one ends with it too, and their writers fail. The pool's idle expiry
+	/// (see [`cache::Config::with_expiry`]) reclaims the rest, the latest group included, so a
 	/// stale [`Consumer`] can't pin them in memory forever.
 	///
-	/// If the declared end had settled (the final key from
-	/// [`finish_at`](Self::finish_at) was reached and every group below it finished),
-	/// consumers get that end instead of the error, as after [`finish`](Self::finish).
-	///
-	/// [`finish`](Self::finish) is deliberately not terminal: it declares the final
-	/// key, and lower-numbered groups may still be written afterwards.
-	pub fn abort(self, err: Error) -> Result<()> {
+	/// If the declared end had settled (the final key from [`finish_at`](Self::finish_at) was
+	/// reached and every group below it finished), consumers get that end instead of the error,
+	/// as after [`finish`](Self::finish).
+	pub(crate) fn halt(self, err: Error) -> Result<()> {
 		// Unlisted first, so the track leaves the listing before its name is free again.
 		self.alive.unlist(false);
 		commit_abort(self.modify()?, err, None).abort();
@@ -7613,7 +7625,7 @@ impl Producer {
 	/// riding one group, where dropping would hand a reader still wanting the track to that next
 	/// producer. Decided under the lock a reader joins the track under, so one joining after
 	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
-	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
+	/// track for every clone and [`Requests`].
 	pub fn abandon(self) {
 		// Unlisted first, so the track leaves the listing before its name is free again. It
 		// finished if its producer declared its clean end; a cutoff is no finish.
@@ -7647,7 +7659,7 @@ impl Producer {
 	/// upstream subscription it already holds, rather than dropping the producer, which asks
 	/// for the track again. Consumer creation and the unwanted check share a lock. `Ok(())`
 	/// means the track is closed, including when it was already closed. The abort is the same
-	/// as [`Self::abort`]. A reader still in a group it was handed counts as a consumer until
+	/// as [`Self::halt`]. A reader still in a group it was handed counts as a consumer until
 	/// it reads the group's end.
 	#[cfg_attr(
 		target_pointer_width = "64",
@@ -7883,7 +7895,7 @@ impl Producer {
 }
 
 /// A track whose producer [finished](Producer::finish) it: its end is declared, and it can
-/// still take or serve an older group below that end, be read, or be aborted, but not append.
+/// still take or serve an older group below that end, or be read, but not append.
 ///
 /// Dropping it releases this handle like dropping a [`Producer`]: once no clone is left, the
 /// track leaves its broadcast's listing as finished, so a new reader can no longer find it.
@@ -7926,12 +7938,11 @@ impl Finished {
 		self.producer.create_empty(group)
 	}
 
-	/// Abort the track with the given error; see [`Producer::abort`].
-	///
-	/// Once every group below the end finished, readers still get the clean end
-	/// [`Producer::finish`] declared.
-	pub fn abort(self, err: Error) -> Result<()> {
-		self.producer.abort(err)
+	/// End the track at once with `err`, as a session tearing down its copy does; see
+	/// [`Producer::halt`].
+	#[cfg(test)]
+	pub(crate) fn halt(self, err: Error) -> Result<()> {
+		self.producer.halt(err)
 	}
 
 	/// Resolves once the track's outcome is final; see [`Producer::poll_closed`].
@@ -8558,9 +8569,10 @@ impl EdgesBench {
 	}
 }
 
-/// Aborts a track without keeping it open, from [`Producer::abort_handle`].
+/// Tears a track down without keeping it open, from [`Producer::abort_handle`].
 ///
-/// Holding one neither keeps the track alive nor counts as its producer, so a track whose
+/// Unlike [`Producer::abort`], which cuts off and keeps the history, this ends the track at once:
+/// open groups fail with the error, and so do its readers. Holding one neither keeps the track alive nor counts as its producer, so a track whose
 /// producers all dropped closes as usual and the handle then does nothing.
 #[derive(Clone)]
 pub struct AbortHandle(std::sync::Weak<Alive>);
@@ -8571,12 +8583,13 @@ impl AbortHandle {
 		self.0.upgrade().is_none_or(|alive| alive.state.is_closed())
 	}
 
-	/// Abort the track with `err`, as [`Producer::abort`] does, unless it already closed.
+	/// Tear the track down with `err`, failing its open groups and readers, unless it already
+	/// closed.
 	pub fn abort(&self, err: Error) {
 		let Some(alive) = self.0.upgrade() else {
 			return;
 		};
-		// Unlisted first, as `Producer::abort` does, so the name is free only once it left.
+		// Unlisted first, so the name is free only once it left.
 		alive.unlist(false);
 		let Ok(state) = alive.state.write() else {
 			return;
@@ -8648,7 +8661,7 @@ impl TrackWeak {
 	/// so is one a handler claimed, and one that already carries an abort reason. Fetched backfill can install
 	/// [`Info`] before acceptance, so metadata alone does not prove a publisher exists.
 	///
-	/// Closes the state like [`Producer::abort`], so a [`Request`] still held by the
+	/// Closes the state like [`Producer::halt`], so a [`Request`] still held by the
 	/// publisher can't `accept` its way back to life afterwards.
 	pub(super) fn reject(&self, err: Error) -> bool {
 		let Some(producer) = self.state.upgrade() else {
@@ -8939,9 +8952,15 @@ impl Demand {
 		}
 	}
 
-	/// The recorded abort reason, or [`Error::Dropped`] if the track closed without one.
+	/// The recorded abort or cutoff reason, or [`Error::Dropped`] if the track closed without one.
 	fn abort_reason(&self) -> Error {
-		self.state.read().outcome.aborted().cloned().unwrap_or(Error::Dropped)
+		let state = self.state.read();
+		let outcome = &state.outcome;
+		outcome
+			.aborted()
+			.or(outcome.cutoff().map(|cut| &cut.err))
+			.cloned()
+			.unwrap_or(Error::Dropped)
 	}
 }
 
@@ -17100,7 +17119,7 @@ impl Ordered {
 	/// was lower), so a group created below that end afterward is never handed out.
 	///
 	/// Returns `Ok(Some(item))` when a group or gap is available, `Ok(None)` when the track is
-	/// finished (including an abort after its declared end settled, see [`Producer::abort`])
+	/// finished (including a teardown after its declared end settled)
 	/// or the ranges are read, or the error when the track has been aborted short of its end.
 	/// Every gap below the declared end is returned before the end, even a clean one.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -17505,7 +17524,7 @@ impl Drop for Staged {
 			return;
 		};
 		// Aborted like the producer it derefs to, so a group written through it ends too.
-		let _ = producer.abort(Error::Dropped);
+		let _ = producer.halt(Error::Dropped);
 	}
 }
 
@@ -19668,7 +19687,7 @@ mod test {
 			if let Err(err) = answered {
 				assert!(matches!(err, Error::MalformedTrack), "{largest:?}");
 				// The session fails the copy, and its readers get the error, not the cache.
-				producer.abort(err).unwrap();
+				producer.halt(err).unwrap();
 				let noop = kio::Waiter::noop();
 				assert!(
 					matches!(reader.poll_recv_group(&noop), Poll::Ready(Err(Error::MalformedTrack))),
@@ -22727,7 +22746,7 @@ mod test {
 		write_group(&producer, 2);
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 		assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
-		producer.abort(Error::Stream(StreamError::NotFound)).unwrap();
+		producer.halt(Error::Stream(StreamError::NotFound)).unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(2)));
 		assert!(matches!(
 			ordered.next_item().now_or_never(),
@@ -24825,7 +24844,7 @@ mod test {
 		let aborted = track_producer("aborted", Info::timed());
 		let reader = aborted.consume();
 		reader.lend_head(3, head(3, 1));
-		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		aborted.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(reader.with_state(|state| state.unwrap().read().lent.lock().unwrap().loans.is_empty()));
 		for (key, at) in [(7, 2), (9, 1)] {
 			let Received::Group(group) = producer.create_group_at(group::Info { start: key }, at, 0..0).unwrap() else {
@@ -26949,7 +26968,7 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		assert_eq!(live_groups(&producer.state.read()), 2);
 
-		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 
 		// Nobody will finish them, so they leave the cache rather than park a reader.
 		assert!(
@@ -26993,7 +27012,7 @@ mod test {
 		let mut group = consumer.assert_group();
 		assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 		let read = group.read_frame().now_or_never().expect("should not block");
 		assert!(matches!(read, Err(Error::Stream(StreamError::Cancel))), "{read:?}");
 		let write = writer.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"y")));
@@ -27066,7 +27085,7 @@ mod test {
 		let mut reading = consumer.peek_group(0).expect("the head serves group 0");
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		producer.abort(Error::App(7)).unwrap();
+		producer.halt(Error::App(7)).unwrap();
 		let read = reading.read_frame().now_or_never().expect("the abort settles the head");
 		assert!(matches!(read, Err(Error::App(7))), "{read:?}");
 		let write = head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")));
@@ -27084,7 +27103,7 @@ mod test {
 			let group = writer.append_next().unwrap();
 			group.finish().unwrap();
 			let _consumer = producer.subscribe(None);
-			writer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+			writer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 			drop(keep);
 		});
 		assert_eq!(warns, 0, "abort-then-drop must not emit unfinished-producer WARN");
@@ -27543,13 +27562,45 @@ mod test {
 		assert_eq!(ended.assert_group().start, 0);
 		assert!(ended.recv_group().await.unwrap().is_none());
 
-		// An abort tears it down at once: the history drains, then the abort's error.
-		producer.clone().abort(Error::Timeout).unwrap();
+		// A halt tears it down at once: the history drains, then the halt's error.
+		producer.clone().halt(Error::Timeout).unwrap();
 		let mut late = producer.subscribe(replay().with_range(0..));
 		assert_eq!(late.assert_group().start, 1);
 		assert_eq!(late.assert_group().start, 0);
 		assert!(matches!(late.recv_group().await, Err(Error::Timeout)));
 		producer.consume().fetch_group(1, None).await.unwrap();
+	}
+
+	/// `abort` appends the cutoff, as `finish` appends the end: one past every key held, an open
+	/// group included, which still finishes and is read before the error. After an end there is
+	/// nothing to append.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn abort_appends_the_cutoff() {
+		let producer = track_producer("test", Info::timed());
+		producer
+			.create_empty(group::Info { start: 0 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut open = producer.create_empty(group::Info { start: 3 }).unwrap();
+		producer.clone().abort(Error::App(7)).unwrap();
+		assert_eq!(producer.cutoff(), Some(Position::group(4)));
+		assert!(producer.closed().now_or_never().is_none(), "group 3 is still open");
+		open.write_frame(frame::Frame::new(Timestamp::from_millis(3).unwrap(), b"x".as_ref()))
+			.unwrap();
+		open.finish().unwrap();
+		assert!(matches!(producer.closed().await, Err(Error::App(7))));
+		let mut ordered = producer.subscribe(replay().with_range(0..)).ordered();
+		assert_eq!(ordered.next_group().await.unwrap().unwrap().start, 0);
+		assert_eq!(ordered.next_group().await.unwrap().unwrap().start, 3);
+		assert!(matches!(ordered.next_group().await, Err(Error::App(7))));
+		assert!(matches!(producer.clone().abort(Error::App(7)), Err(Error::Closed)));
+
+		let producer = track_producer("test", Info::timed());
+		let finished = producer.clone().finish().unwrap();
+		assert!(matches!(producer.abort(Error::App(7)), Err(Error::Closed)));
+		drop(finished);
 	}
 
 	/// A local cutoff past groups the live edge never produced settles once its open groups do:
@@ -27681,7 +27732,7 @@ mod test {
 		assert!(ordered.next_group().now_or_never().unwrap().unwrap().is_none());
 
 		// Reaching the boundary did not settle the open group: an abort still wins.
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 		assert!(matches!(
 			arrival.recv_group().now_or_never().unwrap(),
 			Err(Error::Timeout)
@@ -28047,7 +28098,7 @@ mod test {
 		assert_eq!(arrival.assert_group().start, 1);
 		assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
 
-		producer.abort(Error::Dropped).unwrap();
+		producer.halt(Error::Dropped).unwrap();
 		assert!(matches!(
 			arrival.recv_group().now_or_never().unwrap(),
 			Err(Error::Dropped)
@@ -28071,7 +28122,7 @@ mod test {
 				.finish()
 				.unwrap();
 		}
-		producer.clone().abort(Error::Dropped).unwrap();
+		producer.clone().halt(Error::Dropped).unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 		assert_eq!(arrival.assert_group().start, 0);
 		assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
@@ -28099,7 +28150,7 @@ mod test {
 			assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
 
 			elapse(&producer, waited);
-			producer.abort(Error::Dropped).unwrap();
+			producer.halt(Error::Dropped).unwrap();
 			let res = arrival.recv_group().now_or_never().unwrap();
 			assert_eq!(matches!(res, Ok(None)), ended, "waited {waited:?}");
 		}
@@ -28178,7 +28229,7 @@ mod test {
 		producer.finish_at(Position::group(2)).unwrap();
 		assert_eq!(consumer.assert_group().start, 0);
 
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 		let res = consumer.recv_group().now_or_never().expect("should not block");
 		assert!(matches!(res, Err(Error::Timeout)));
 	}
@@ -28209,7 +28260,7 @@ mod test {
 			}
 			assert!(producer.poll_closed(&noop).is_pending(), "{declared_first}");
 
-			producer.clone().abort(Error::Timeout).unwrap();
+			producer.clone().halt(Error::Timeout).unwrap();
 			let closed = producer.poll_closed(&noop);
 			assert!(
 				matches!(closed, Poll::Ready(Err(Error::Timeout))),
@@ -28262,7 +28313,7 @@ mod test {
 			assert!(woken.load(Ordering::SeqCst), "{resolve}: resolving wakes the wait");
 			assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))), "{resolve}");
 
-			producer.clone().abort(Error::Timeout).unwrap();
+			producer.clone().halt(Error::Timeout).unwrap();
 			let closed = producer.poll_closed(&noop);
 			assert!(matches!(closed, Poll::Ready(Ok(()))), "{resolve}: {closed:?}");
 			let complete = consumer.poll_complete(&noop);
@@ -28331,7 +28382,7 @@ mod test {
 		fetched.finish().unwrap();
 		assert!(producer.poll_closed(&noop).is_pending());
 
-		producer.clone().abort(Error::Timeout).unwrap();
+		producer.clone().halt(Error::Timeout).unwrap();
 		let closed = producer.poll_closed(&noop);
 		assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
 	}
@@ -28382,7 +28433,7 @@ mod test {
 				producer.poll_closed(&noop).is_pending(),
 				"{bounded}: finished short of the end"
 			);
-			producer.clone().abort(Error::Timeout).unwrap();
+			producer.clone().halt(Error::Timeout).unwrap();
 			let closed = producer.poll_closed(&noop);
 			assert!(
 				matches!(closed, Poll::Ready(Err(Error::Timeout))),
@@ -28427,7 +28478,7 @@ mod test {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"b")))
 			.unwrap();
 		producer
-			.abort(Error::Stream(StreamError::Session(crate::SessionError::Cancel)))
+			.halt(Error::Stream(StreamError::Session(crate::SessionError::Cancel)))
 			.unwrap();
 		assert!(matches!(
 			consumer.poll_complete(&kio::Waiter::noop()),
@@ -28457,7 +28508,7 @@ mod test {
 			"lower groups may still arrive"
 		);
 
-		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.closed().now_or_never(), Some(Ok(()))));
 	}
@@ -28483,7 +28534,7 @@ mod test {
 		let _open = cut.append_next().unwrap();
 		cut.finish_at(Position::group(1)).unwrap();
 		assert!(cut.poll_closed(&kio::Waiter::noop()).is_pending());
-		cut.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		cut.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			cut.poll_closed(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
@@ -28513,7 +28564,7 @@ mod test {
 
 		let _long = producer.subscribe(Subscription::default().with_max(ledger::GRACE * 10));
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
-		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 	}
 
@@ -28535,7 +28586,7 @@ mod test {
 
 		let _late = producer.create_empty(group::Info { start: 4 }).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
-		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.clone().halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.closed().now_or_never(), Some(Ok(()))));
 	}
@@ -28547,7 +28598,7 @@ mod test {
 	fn closed_reports_an_unfinished_end() {
 		let waiter = kio::Waiter::noop();
 		let aborted = track_producer("aborted", Info::timed());
-		aborted.clone().abort(Error::Timeout).unwrap();
+		aborted.clone().halt(Error::Timeout).unwrap();
 		assert!(matches!(aborted.poll_closed(&waiter), Poll::Ready(Err(Error::Timeout))));
 
 		let read = track_producer("read", Info::timed());
@@ -28583,7 +28634,7 @@ mod test {
 				.unwrap();
 		}
 		let _open = producer.create_empty(group::Info { start: 2 }).unwrap();
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 
 		assert_eq!(arrival.assert_group().start, 1);
 		assert_eq!(arrival.assert_group().start, 0);
@@ -28629,7 +28680,7 @@ mod test {
 		let aborted = track_producer_pooled("aborted", pool.clone());
 		aborted.append_next().unwrap().finish().unwrap();
 		let stale_aborted = aborted.consume();
-		aborted.abort(Error::Timeout).unwrap();
+		aborted.halt(Error::Timeout).unwrap();
 
 		let finished = track_producer_pooled("finished", pool.clone());
 		finished.append_next().unwrap().finish().unwrap();
@@ -28669,7 +28720,7 @@ mod test {
 		assert_eq!(consumer.assert_group().start, 1);
 		assert_eq!(consumer.assert_group().start, 0);
 
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 		let res = consumer.recv_group().now_or_never().expect("should not block");
 		assert!(matches!(res, Ok(None)));
 	}
@@ -28687,7 +28738,7 @@ mod test {
 			group.finish().unwrap();
 		}
 		producer.finish_at(Position::group(2)).unwrap();
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 
 		assert_eq!(drain_ordered(&mut consumer), [0, 1]);
 		let end = consumer
@@ -28714,7 +28765,7 @@ mod test {
 				.unwrap();
 		}
 		producer.finish_at(Position::group(2)).unwrap();
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 
 		consumer.set_range(..1);
 		assert_eq!(drain_ordered(&mut consumer), [0]);
@@ -28738,7 +28789,7 @@ mod test {
 				.unwrap();
 		}
 		producer.finish_at(Position::group(3)).unwrap();
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 
 		consumer.set_range(..2);
 		assert_eq!(drain_ordered(&mut consumer), [0]);
@@ -31589,7 +31640,7 @@ mod test {
 			fetched.read_frame().await.unwrap().unwrap();
 		}
 
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		for (mut held, mut fetched) in detached {
 			assert!(matches!(
 				fetched.read_frame().now_or_never(),
@@ -31632,7 +31683,7 @@ mod test {
 		group.finish().unwrap();
 		let mut fetched = fetch.await.unwrap();
 
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(fetched.read_frame().await.unwrap().is_some());
 		assert!(fetched.read_frame().await.unwrap().is_some());
 		assert!(fetched.read_frame().await.unwrap().is_none());
@@ -31670,7 +31721,7 @@ mod test {
 		group.finish().unwrap();
 		fetch.await.unwrap();
 
-		producer.abort(Error::Timeout).unwrap();
+		producer.halt(Error::Timeout).unwrap();
 		assert!(matches!(
 			consumer.poll_complete(&kio::Waiter::noop()),
 			Poll::Ready(Ok(()))
@@ -32442,7 +32493,7 @@ mod test {
 					assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))), "{live:?}");
 				}
 
-				producer.clone().abort(Error::Timeout).unwrap();
+				producer.clone().halt(Error::Timeout).unwrap();
 				let noop = kio::Waiter::noop();
 				assert!(
 					matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))),
@@ -32476,7 +32527,7 @@ mod test {
 				"{live:?}: the head aborting wakes the wait"
 			);
 			assert_eq!(producer.poll_closed(&waiter).is_ready(), settles, "{live:?}");
-			producer.clone().abort(Error::Timeout).unwrap();
+			producer.clone().halt(Error::Timeout).unwrap();
 			let outcome = producer.poll_closed(&kio::Waiter::noop());
 			match settles {
 				true => assert!(matches!(outcome, Poll::Ready(Ok(()))), "{live:?}: {outcome:?}"),
@@ -32502,7 +32553,7 @@ mod test {
 		assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))));
 
 		live.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-		producer.clone().abort(Error::Timeout).unwrap();
+		producer.clone().halt(Error::Timeout).unwrap();
 		assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))));
 		assert!(matches!(consumer.poll_complete(&noop), Poll::Ready(Ok(()))));
 	}
@@ -32565,7 +32616,7 @@ mod test {
 				matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))),
 				"{err:?} parked={parked}: the end settles"
 			);
-			producer.clone().abort(Error::Timeout).unwrap();
+			producer.clone().halt(Error::Timeout).unwrap();
 			assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))), "{err:?}");
 			assert!(matches!(consumer.poll_complete(&noop), Poll::Ready(Ok(()))), "{err:?}");
 		}
@@ -34122,35 +34173,44 @@ mod test {
 		drop((group, next, producer));
 	}
 
+	#[cfg(feature = "async")]
+	const FETCH_REFRESH_PAYLOAD: usize = 3_000;
+	// Hold three complete groups so pressure starts on the append after the fetch.
+	#[cfg(feature = "async")]
+	const FETCH_REFRESH_CAPACITY: u64 = 3 * (cache::ENTRY_OVERHEAD + FETCH_REFRESH_PAYLOAD as u64);
+
 	/// A FETCH cache hit refreshes the group's access time: anything accessed more
 	/// recently than the pool-wide average is protected, so the eviction walk skips
 	/// it and evicts a never-read group instead, even one that arrived later.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn fetch_refresh_survives_eviction() {
-		let (mut producer, _pool) = pooled_producer(11_000);
+		let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
 		let consumer = producer.consume();
 
-		finished_group(&mut producer, 3_000); // seq 0
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 0
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 1
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 1
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 2
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 2
 		elapse(&producer, Duration::from_millis(500));
 
 		// FETCH seq 0: the cache hit lifts its access time above the average.
 		let mut fetched = consumer.fetch_group(0, None).await.unwrap();
-		assert_eq!(fetched.read_frame().await.unwrap().unwrap().payload.len(), 3_000);
 		elapse(&producer, Duration::from_millis(500));
 
 		// Pressure: seq 0 is first in eviction order but freshly accessed, so it
 		// rotates to the back and the never-read seq 1 dies instead.
-		finished_group(&mut producer, 3_000); // seq 3
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 3
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 4
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 4
 
 		assert!(consumer.peek_group(0).is_some(), "refreshed group survives");
 		assert!(consumer.peek_group(1).is_none(), "unread group is evicted instead");
+		assert_eq!(
+			fetched.read_frame().await.unwrap().unwrap().payload.len(),
+			FETCH_REFRESH_PAYLOAD
+		);
 	}
 
 	/// A consumer holding an evicted group surfaces the eviction, not a hang or a
@@ -34852,22 +34912,22 @@ mod test {
 	}
 
 	/// A FETCH hit within the same coarse clock tick still protects the group: the
-	/// refresh stamps one tick ahead, so it reads strictly newer than the mean.
+	/// read outranks the writes at that tick, so it reads strictly newer than the mean.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn same_tick_fetch_protects() {
 		// No time advances at all: every timestamp lands in the same tick.
-		let (mut producer, _pool) = pooled_producer(11_000);
+		let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
 		let consumer = producer.consume();
 
-		finished_group(&mut producer, 3_000); // seq 0
-		finished_group(&mut producer, 3_000); // seq 1
-		finished_group(&mut producer, 3_000); // seq 2
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 0
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 1
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 2
 
 		consumer.fetch_group(0, None).await.unwrap();
 
-		finished_group(&mut producer, 3_000); // seq 3
-		finished_group(&mut producer, 3_000); // seq 4
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 3
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 4
 
 		assert!(consumer.peek_group(0).is_some(), "same-tick refresh protects");
 		assert!(consumer.peek_group(1).is_none(), "the unread group dies instead");
@@ -35381,7 +35441,7 @@ mod test {
 	fn wanted_changed_errors_once_closed() {
 		let producer = track_producer("test", Info::default());
 		let mut demand = producer.demand();
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			demand.poll_wanted_changed(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
@@ -35603,7 +35663,7 @@ mod test {
 		assert!(sent(&mut refresh), "the landed group answered it");
 
 		let mut refresh = subscriber.refresh();
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			refresh.poll(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
@@ -35648,7 +35708,7 @@ mod test {
 			let (woken, waiter) = Flag::waiter();
 			let mut refresh = subscriber.refresh();
 			assert!(refresh.poll(&waiter).is_pending(), "deferred on the first copy");
-			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
+			first.halt(Error::Stream(StreamError::Cancel)).unwrap();
 			assert!(woken.take());
 			assert!(refresh.poll(&waiter).is_pending(), "the logical track is still open");
 
@@ -35666,7 +35726,7 @@ mod test {
 			refresh_group(&second, 0);
 			let mut refresh = subscriber.refresh();
 			assert!(refresh.poll(&waiter).is_pending());
-			logical.abort(Error::Stream(StreamError::Cancel)).unwrap();
+			logical.halt(Error::Stream(StreamError::Cancel)).unwrap();
 			assert!(matches!(
 				refresh.poll(&waiter),
 				Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
@@ -39008,7 +39068,7 @@ mod test {
 		let mut pending = consumer.fetch_group(3, None);
 		assert!(kio::Task::poll(&mut *pending, &kio::Waiter::noop()).is_pending());
 
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(pending.await.is_err());
 		drop(dynamic);
 	}
@@ -42125,7 +42185,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn an_abort_after_a_reached_end_drops_expire_ends_readers_cleanly() {
 		let (producer, mut subscriber, _pool) = reached_then_expired();
-		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			subscriber.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(None))
@@ -46004,7 +46064,7 @@ mod test {
 			let mut reader = producer.subscribe(Subscription::default());
 			let noop = kio::Waiter::noop();
 			if case == Case::Aborted {
-				producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+				producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 				assert!(
 					matches!(reader.poll_recv_group(&noop), Poll::Ready(Err(_))),
 					"{case:?} proven={proven}: the copy never held the whole track"
@@ -46090,7 +46150,7 @@ mod test {
 						"{case:?}: a grace from the answer"
 					);
 				}
-				producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+				producer.halt(Error::Stream(StreamError::Cancel)).unwrap();
 				let noop = kio::Waiter::noop();
 				loop {
 					match reader.poll_recv_group(&noop) {

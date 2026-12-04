@@ -553,7 +553,7 @@ export class Request {
 					return producer.accept(info);
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
-					producer.abort(err instanceof Error ? err : new Error(String(err)));
+					producer.halt(err instanceof Error ? err : new Error(String(err)));
 					throw err;
 				}
 			},
@@ -563,7 +563,7 @@ export class Request {
 	/** Reject the request with the error its subscribers receive. */
 	reject(err: Error): void {
 		this.#pending.delete(this);
-		this.#producer.abort(err);
+		this.#producer.halt(err);
 	}
 }
 
@@ -2399,7 +2399,7 @@ export class Producer {
 				hooks.bindGroupCompression(group, resolved.compression === "deflate");
 			}
 		} catch (err) {
-			this.abort(err instanceof Error ? err : new Error(String(err)));
+			this.halt(err instanceof Error ? err : new Error(String(err)));
 			throw err;
 		}
 		this.#state.info.set(resolved);
@@ -3477,15 +3477,17 @@ export class Producer {
 	 * a temporary position, past which content may still exist on another route of the same
 	 * broadcast. Mirrors the Rust `abort_at`.
 	 *
-	 * Unlike {@link abort}, the track keeps its history: readers and fetches still get every group
-	 * below `at`, and a reader reaching it gets `error` instead of the end of stream. Unlike
+	 * The track keeps its history: readers and fetches still get every group below `at`, and a
+	 * reader reaching it gets `error` instead of the end of stream. {@link abort} cuts off right
+	 * after the highest key. Unlike
 	 * {@link finishAt}, it does not end the track for good: a relay reading this copy fails over
 	 * to another route for what lies past `at`, and the track is not listed as finished.
 	 *
 	 * Validated as {@link finishAt} is, which it cannot follow nor be followed by: a group or
 	 * frame at or past `at` is refused with `error`, and so is `at` at or below a group
-	 * {@link Requests.dropGroups} gave up. Groups still open below it may finish, and
-	 * the track closes with `error` once they did and `close()` is called.
+	 * {@link Requests.dropGroups} gave up. Groups still open below it may finish; then
+	 * call `close()`, which keeps the cutoff. Write every group below `at` first: a local cutoff
+	 * ends a reader that already holds every group below it, even one ahead of the live edge.
 	 */
 	abortAt(at: Position, error: Error): void {
 		this.#declareLocal(at, error);
@@ -3752,15 +3754,37 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the track and every subscriber, mirroring the error to their open groups. Terminal
-	 * and idempotent.
+	 * Cut the track off after its highest key with `error`, as {@link abortAt} would one past it:
+	 * the counterpart of {@link finish} for a publisher that stops short. Mirrors the Rust `abort`.
 	 *
-	 * Subscribers still draining get the finished groups first, then the error. An abort after
-	 * the declared end settled (reached, with every group below it finished) only releases the
-	 * track: readers end cleanly. The groups left behind still age out on the idle cache
-	 * window, so a stale subscriber can't pin them.
+	 * The track keeps its history: readers and fetches still get every group written. A reader
+	 * reaching the cutoff gets `error` instead of the end of stream, and a relay reading the track
+	 * fails over to another route for what lies past it. Not terminal, as {@link finish} is not:
+	 * a group still open below the cutoff may finish, then call `close()`, which keeps the
+	 * cutoff and frees the name. Declares
+	 * nothing once an end or a cutoff is declared or the track closed, so a cleanup path can abort
+	 * whatever the track's state. A track not yet accepted has nothing to keep, so it closes with
+	 * `error` at once, as a rejected request does.
 	 */
 	abort(error: Error): void {
+		if (this.#state.info.peek() === undefined) this.#close(error);
+		else if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
+			this.abortAt({ group: this.#received, frame: 0 }, error);
+	}
+
+	/**
+	 * End the track at once with `error`, for a session or reader whose copy can no longer be
+	 * trusted or served: unlike {@link abort}, the history goes too. Mirrors the Rust `halt`.
+	 * Terminal and idempotent.
+	 *
+	 * Subscribers still draining get the finished groups first, then the error, and open groups
+	 * end with it. A halt after the declared end settled (reached, with every group below it
+	 * finished) only releases the track: readers end cleanly. The groups left behind still age
+	 * out on the idle cache window, so a stale subscriber can't pin them.
+	 *
+	 * @internal
+	 */
+	halt(error: Error): void {
 		this.#close(error);
 	}
 
@@ -4030,8 +4054,6 @@ export interface Finished {
 	requests(): Requests;
 	/** Subscribe to this in-process track; see {@link Producer.subscribe}. */
 	subscribe(options?: Subscription): Subscriber;
-	/** Abort the track; see {@link Producer.abort}. */
-	abort(error: Error): void;
 	/** Release the track; see {@link Producer.close}. */
 	close(): void;
 }

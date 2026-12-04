@@ -49,3 +49,9 @@ crates.io's 0.0.26 to the finished `moq-e2ee-01` format.
 
 The maintainer decided this pass's open questions on 2026-12-01; each file's `## Decisions` and the audit quest's Plan record them. No
 code block here was compiled; the cut's compile check covers them.
+
+## Top-level release notes
+
+Stubs for the cut's top-level release notes; the maintainer writes the copy.
+
+- Known limitation: a first-party `request(path)` holder can fail on a cold on-demand claim's first job ([#10521](https://github.com/moq-dev/moq/issues/10521), [quest](/quest/m3/cold-claim-refusal.md)).

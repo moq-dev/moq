@@ -211,7 +211,10 @@ fn handles_outliving_the_worker_fail() {
 
 	assert!(matches!(once(conn.accept_uni()), Poll::Ready(Err(_))));
 	assert!(matches!(once(conn.open_bi(Default::default())), Poll::Ready(Err(_))));
-	assert!(conn.send_datagram(&b"late"[..], Default::default()).is_err());
+	assert!(matches!(
+		conn.send_datagram(&b"late"[..], Default::default()),
+		Err(quic::datagram::Error::Connection(quic::Error::Io(_)))
+	));
 	assert!(matches!(once(send.write_all(&b"late"[..])), Poll::Ready(Err(_))));
 
 	let mut tail = Vec::new();

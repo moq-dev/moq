@@ -991,6 +991,7 @@ export class Encoder {
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
 		this.#live?.track.abort(cause);
+		this.#live?.track.close();
 	}
 
 	/** Stop and release everything this holds. */

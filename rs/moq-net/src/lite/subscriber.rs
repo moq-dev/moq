@@ -654,7 +654,7 @@ impl TrackEntry {
 				) =>
 			{
 				tracing::warn!(group = hdr.key, "group past the declared end of track");
-				let _ = producer.clone().abort(Error::ProtocolViolation);
+				let _ = producer.clone().halt(Error::ProtocolViolation);
 				return Err(Error::ProtocolViolation);
 			}
 			// A whole copy the cache already holds refuses this one. Its span, as any copy that
@@ -1144,7 +1144,7 @@ impl SubscriptionCleanup {
 			if entry.tail.read().is_ended() {
 				let _ = producer.finish_shared();
 			}
-			let _ = producer.abort(err.clone());
+			let _ = producer.halt(err.clone());
 		}
 	}
 }
@@ -2823,8 +2823,8 @@ struct MintedSource {
 	/// The node every request names (lite-07), or none to let the peer select.
 	node: Option<crate::route::NodeId>,
 	source: crate::model::broadcast::SourceGuard,
-	/// The source's track handler, registered before its requester could ask for a track.
-	dynamic: crate::broadcast::Requests,
+	/// The source's handlers, registered before its requester could ask it for anything.
+	handlers: crate::model::broadcast::SourceHandlers,
 	/// Closes when the route that minted the source goes.
 	route: kio::Consumer<()>,
 }
@@ -2999,18 +2999,15 @@ impl SourceServe {
 	fn new(subscriber: Subscriber, minted: MintedSource) -> Self {
 		let closed = subscriber.session.clone();
 		Self {
-			lister: minted
-				.dynamic
-				.lister()
-				.expect("only the source answers its broadcast's listings"),
+			lister: minted.handlers.lister,
 			listing: None,
 			subscriber,
 			path: minted.path,
 			identity: minted.identity,
 			node: minted.node,
 			source: minted.source,
-			datagram_requests: minted.dynamic.datagrams(),
-			dynamic: minted.dynamic,
+			datagram_requests: minted.handlers.datagrams,
+			dynamic: minted.handlers.tracks,
 			route: minted.route,
 			closed,
 			tracks: kio::Tasks::new(),
@@ -4397,7 +4394,7 @@ mod tests {
 		assert_eq!(fetches.polled - polled, 2);
 		assert_eq!(fetches.held.len(), 1);
 		assert!(fetches.held.contains_key(&3));
-		track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		track.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		fetches.poll(&sub, start, &waiter);
 		assert!(fetches.held.is_empty(), "closure releases all remaining held groups");
 	}
@@ -9699,7 +9696,7 @@ mod tests {
 			path: Path::from_static("room"),
 			identity: None,
 			node: None,
-			dynamic: source.requests(),
+			handlers: crate::model::broadcast::SourceHandlers::new(source.requests()),
 			source: crate::model::broadcast::SourceGuard::new(source, true),
 			route: route.consume(),
 		});
@@ -9738,7 +9735,7 @@ mod tests {
 		});
 		let broadcast = crate::broadcast::Info::new().produce().with_validity(validity);
 		let consumer = broadcast.consume();
-		let dynamic = broadcast.requests();
+		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast.requests());
 		let route = kio::Producer::new(());
 		let serve = SourceServe::new(
 			subscriber,
@@ -9747,7 +9744,7 @@ mod tests {
 				identity: None,
 				node: None,
 				source: crate::model::broadcast::SourceGuard::new(broadcast, true),
-				dynamic,
+				handlers,
 				route: route.consume(),
 			},
 		);
@@ -10434,7 +10431,7 @@ mod tests {
 				// abort after the dynamic-request poll returned Pending.
 				serving.dynamic = other.requests();
 			}
-			serving.serving.clone().abort(Error::ProtocolViolation).unwrap();
+			serving.serving.clone().halt(Error::ProtocolViolation).unwrap();
 			assert!(matches!(
 				serving.poll(&h.serve, &kio::Waiter::noop()),
 				Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation))
@@ -10509,7 +10506,7 @@ mod tests {
 				panic!("{version:?} {ended:?}: the tail must hand the track back");
 			};
 			let track = serving.serving.clone();
-			serving.serving.abort(err).unwrap();
+			serving.serving.halt(err).unwrap();
 			let outcome = track.poll_closed(&kio::Waiter::noop());
 			match ended {
 				Some(true) => assert!(matches!(outcome, Poll::Ready(Ok(()))), "{version:?}: {outcome:?}"),
@@ -11775,6 +11772,60 @@ mod tests {
 		match serve.dynamic.poll_requested_track(&kio::Waiter::noop()) {
 			Poll::Ready(Ok(request)) => assert_eq!(request.name(), "video"),
 			other => panic!("the track never queued for the source: {:?}", other.map(|r| r.err())),
+		}
+	}
+
+	/// A datagram track read before the minted source's serve machine first runs queues for
+	/// that machine too, rather than finding no handler and failing `NotFound`.
+	#[kio::test]
+	async fn a_datagram_track_read_before_its_source_is_served_queues() {
+		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::clock::sim(),
+			session: crate::driver::Transport::new(SinkSession::new(Default::default())),
+			origin: origin.clone(),
+			recv_bandwidth: None,
+			version: Version::Lite07,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			cost: None,
+			peer_node: Some(crate::Hop::new(777).unwrap()),
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		let mut announced = Announced::default();
+		subscriber
+			.start_announce(
+				Path::from_static("pool"),
+				None,
+				crate::Hops::new(),
+				crate::origin::Cost::default(),
+				0,
+				None,
+				&mut announced,
+			)
+			.unwrap();
+		announced.poll_serve(&subscriber, &kio::Waiter::noop());
+
+		let consumer = origin.consume();
+		let request = kio::clock::sim::spawn(async move { consumer.request("pool/p", None).await });
+		let ready = kio::wait(|waiter| announced.ready.poll_pop(waiter)).await.unwrap();
+		announced.ready.try_push(ready).unwrap();
+		announced.poll_serve(&subscriber, &kio::Waiter::noop());
+		let resolved = request.await.unwrap().expect("resolves");
+
+		// The reader asks the source for the datagram track while its serve machine is still queued.
+		let _reading = resolved.datagrams("events").expect("queued for the source's handler");
+
+		let minted = subscriber.sources.try_pop().unwrap().expect("a source was minted");
+		let mut serve = SourceServe::new(subscriber.clone(), minted);
+		match serve.datagram_requests.poll_requested(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(request)) => assert_eq!(request.name(), "events"),
+			other => panic!(
+				"the datagram track never queued for the source: {:?}",
+				other.map(|r| r.err())
+			),
 		}
 	}
 
@@ -14247,23 +14298,27 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 		} else {
 			crate::model::broadcast::RequestValidity::for_source(&entry.dynamic, request.path())
 		};
-		let source = subscriber.origin.create_source(path.clone(), validity);
+		// The source is whole before the requester sees it: relayed, and with every
+		// handler in place, so what it asks for before the serve machine first runs
+		// queues instead of failing `NotFound`, and its listing waits for the peer's.
+		// Accepted before the push, so the requester holds the source before its serve
+		// machine can see it unheld.
+		let source = crate::model::broadcast::SourceGuard::new(
+			subscriber.origin.create_source(path.clone(), validity),
+			subscriber.version.has_datagram_tracks(),
+		);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
 		if subscriber.version.has_meta() {
 			source.serve_meta();
 		}
-		// The handler exists before the requester sees the source, so a track it
-		// asks for before the serve machine first runs queues instead of failing
-		// `NotFound`. Accepted before the push, so the requester holds the source
-		// before its serve machine can see it unheld.
-		let dynamic = source.requests();
-		request.serve(&source);
+		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
+		request.serve(&*source);
 		let _ = subscriber.sources.try_push(MintedSource {
 			path,
 			identity: entry.route.identity.clone(),
 			node,
-			source: crate::model::broadcast::SourceGuard::new(source, subscriber.version.has_datagram_tracks()),
-			dynamic,
+			source,
+			handlers,
 			route: entry.live.consume(),
 		});
 	}
@@ -15318,7 +15373,7 @@ impl FinishedServe {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
 				if let Some(serving) = self.serving.take() {
 					serve.close_if_ending();
-					let _ = serving.abort(Error::from_transport(err));
+					let _ = serving.halt(Error::from_transport(err));
 				}
 				return Poll::Ready(());
 			}
@@ -15524,9 +15579,7 @@ impl TrackServeRun {
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop
-					.serving
-					.abort(Error::Stream(crate::StreamError::Unauthorized));
+				let _ = serve_loop.serving.halt(Error::Stream(crate::StreamError::Unauthorized));
 				// Reset rather than finish, so the publisher reads a revocation instead of
 				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
@@ -15550,7 +15603,7 @@ impl TrackServeRun {
 		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
 		// Each fetch in flight resets itself as it drops, seeing the denial.
 		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
+			let _ = serving.halt(Error::Stream(crate::StreamError::Unauthorized));
 		}
 	}
 }
@@ -15835,7 +15888,7 @@ impl TrackServeRun {
 								datagrams.end(Err(err.clone()));
 							}
 							self.serve.close_if_ending();
-							let _ = serve_loop.serving.abort(err);
+							let _ = serve_loop.serving.halt(err);
 						}
 					}
 					// Nobody reads the stream track: a datagram reader left behind asks again.

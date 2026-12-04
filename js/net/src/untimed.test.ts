@@ -104,7 +104,7 @@ async function republish(input: BroadcastConsumer): Promise<BroadcastProducer> {
 			video.close();
 		} catch (err) {
 			// An upstream abort goes downstream as an abort, never as a clean end.
-			video.abort(err instanceof Error ? err : new Error(String(err)));
+			video.halt(err instanceof Error ? err : new Error(String(err)));
 		} finally {
 			copy.close();
 		}

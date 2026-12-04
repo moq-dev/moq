@@ -1156,7 +1156,7 @@ mod tests {
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		assert_eq!(drain(&mut tracks), ["+a", "+b", "synced"]);
 		drop(a);
-		b.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		b.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["-a", "-b"]);
 	}
 
@@ -1174,7 +1174,7 @@ mod tests {
 		drop(a);
 		drop(b);
 		let c = c.finish().unwrap();
-		c.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		c.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["~a", "-b", "-c"]);
 	}
 

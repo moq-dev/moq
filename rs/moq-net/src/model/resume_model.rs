@@ -600,7 +600,7 @@ impl Model {
 				let _ = writer.handle().abort(route_failure());
 			}
 		}
-		let _ = copy.track.abort(route_failure());
+		let _ = copy.track.halt(route_failure());
 		if publisher.live().next().is_none() {
 			for reader in self.readers.iter_mut().flatten() {
 				if reader.identity == identity {

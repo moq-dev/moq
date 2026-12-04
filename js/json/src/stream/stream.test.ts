@@ -2,6 +2,7 @@ import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
+import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
 
 beforeEach(resetKeys);
@@ -241,8 +242,10 @@ for (const compress of [false, true]) {
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });
-		const pad = "x".repeat(1024 * 1024);
-		for (let n = 0; n < 100; n++) {
+		// Three records of 3/8 of the live tail overflow it once (9/8 of it) while the fast reader
+		// still reads past the eviction; many small records cost far more to deflate for the same result.
+		const pad = "x".repeat((TAIL_BYTES * 3) / 8);
+		for (let n = 0; n < 3; n++) {
 			producer.append({ n, pad }, key());
 			expect((await fast.next())?.value.n).toBe(n);
 		}
@@ -266,19 +269,24 @@ test("finishing returns a log that appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
-	const track = new Track.Producer("test");
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
-	const producer = new Producer<Rec>({ track });
-	producer.append({ n: 0 }, key());
-	expect((await consumer.next())?.value).toEqual({ n: 0 });
+// An accepted track keeps its history past the abort's cutoff, so its reader sits in the log's group
+// when the producer gives the group up.
+for (const accepted of [false, true]) {
+	test(`aborting a producer hands readers the cause, and a later finish changes nothing (accepted ${accepted})`, async () => {
+		const unaccepted = new Track.Producer("test");
+		const track = accepted ? unaccepted.accept({}) : unaccepted;
+		const consumer = new Consumer<Rec>({ track: track.subscribe() });
+		const producer = new Producer<Rec>({ track });
+		producer.append({ n: 0 }, key());
+		expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
-	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
-});
+		const failure = new Error("source failed");
+		producer.abort(failure);
+		producer.abort(new Error("ignored"));
+		producer.finish();
+		await expect(consumer.next()).rejects.toBe(failure);
+	});
+}
 
 test("closing a consumer ends a pending read", async () => {
 	const track = new Track.Producer("test");

@@ -822,8 +822,8 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	);
 }
 
-/// A continuation that skips frames of the open group fails the replay, and the open group is
-/// aborted with the track rather than dropped.
+/// A continuation that skips frames of the open group fails the replay: the open group is given
+/// up, and the track is cut off after it with the failure.
 #[tokio::test(start_paused = true)]
 async fn a_gapped_continuation_aborts_the_open_group() {
 	let archive = Archive::new();
@@ -838,15 +838,18 @@ async fn a_gapped_continuation_aborts_the_open_group() {
 	// Frame 1 of group 0 is missing.
 	archive.object("video", 2, vec![frames(true, 0, 2..3)]).await;
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
-	let err = group.read_frame().await.unwrap_err();
+	assert!(group.read_frame().await.is_err());
+	let Err(err) = reader.next_group().await else {
+		panic!("the track is cut off");
+	};
 	assert!(
 		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
 		"{err}"
 	);
 }
 
-/// A store failure ends the replay and aborts every served track with it, the open newest group
-/// included, so readers see the failure rather than a dropped producer.
+/// A store failure ends the replay and cuts every served track off with it, past the open newest
+/// group, which is given up, so readers see the failure rather than a dropped producer.
 #[tokio::test(start_paused = true)]
 async fn a_store_failure_aborts_the_served_tracks() {
 	let archive = Archive::new();
@@ -861,8 +864,7 @@ async fn a_store_failure_aborts_the_served_tracks() {
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
 	let failed = |err: &moq_net::Error| matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal));
-	let err = group.read_frame().await.unwrap_err();
-	assert!(failed(&err), "{err}");
+	assert!(group.read_frame().await.is_err());
 	let Err(err) = reader.next_group().await else {
 		panic!("the track is aborted");
 	};

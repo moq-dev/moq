@@ -1454,7 +1454,7 @@ export class Subscriber {
 			state.revoked = refused;
 			console.debug(`subscribe revoked: id=${id} broadcast=${broadcast} track=${request.name}`);
 			state.cancel.abort(refused);
-			state.producer?.abort(refused);
+			state.producer?.halt(refused);
 			state.stream?.abort(refused);
 		});
 		try {
@@ -1577,7 +1577,7 @@ export class Subscriber {
 	#retirer(state: SubscribeSetup, signal?: AbortSignal): () => void {
 		return () => {
 			state.cancel.abort(signal?.reason);
-			state.producer?.abort(error(signal?.reason));
+			state.producer?.halt(error(signal?.reason));
 			state.stream?.abort(error(signal?.reason));
 		};
 	}
@@ -1632,7 +1632,7 @@ export class Subscriber {
 				const violation = closeViolation(this.#quic, err);
 				// The finished copy can already be serving new requests by the time this arrives.
 				if (entry.feedEnded?.peek() && hooks.trackReleased(producer).peek() === undefined)
-					producer.abort(violation ?? error(err));
+					producer.halt(violation ?? error(err));
 			});
 			const subscriptionUpdates =
 				this.version === Version.DRAFT_01 || this.version === Version.DRAFT_02
@@ -1690,7 +1690,7 @@ export class Subscriber {
 			hooks.releaseTrack(producer);
 		} catch (err) {
 			const e = await sessionCause(this.#quic, err);
-			producer.abort(e);
+			producer.halt(e);
 			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${producer.name} error=${reason(e)}`);
 			stream.abort(e);
 		} finally {
@@ -3370,7 +3370,7 @@ export class Subscriber {
 				// The tail lost its proof: this route cannot prove the track's end, so the track ends
 				// with the error for another to resume, as the Rust subscriber gives it back.
 				const e = error(err);
-				entry.track.abort(e);
+				entry.track.halt(e);
 				stream.abort(e);
 				return;
 			}
@@ -3910,7 +3910,7 @@ export class Subscriber {
 				const violation = new ProtocolViolation(
 					`group ${group.key} is at or past the declared end ${entry.end}`,
 				);
-				track.abort(violation);
+				track.halt(violation);
 				throw violation;
 			}
 			// Registered before any duplicate wait below, so a drop that lands during it finds the read.
@@ -4293,7 +4293,7 @@ export class Subscriber {
 				continue;
 			}
 			if (stream.kind === "finished") track.finish();
-			track.abort(err);
+			track.halt(err);
 			// Lite-05/06: the stream track's end is its datagrams' end. An abort after the declared
 			// end settled ends it cleanly, even while the FIN that would finalize it is in flight.
 			if (datagrams && end !== undefined && hooks.trackReleased(track).peek() === null) datagrams.ended = true;

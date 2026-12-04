@@ -182,12 +182,15 @@ export class Producer {
 		return this.#claims.groups.size + this.#claims.datagrams.size;
 	}
 
-	#keys(track: { abort(error: Error): void }, semantic: string, domain: Domain): Keys {
+	// A group track's abort is a cutoff, so `close` follows it to give up the name; a datagram
+	// track's abort already ends it.
+	#keys(track: { abort(error: Error): void; close?: () => void }, semantic: string, domain: Domain): Keys {
 		try {
 			return keysOf(this.#consumer, semantic, domain);
 		} catch (err) {
 			// Only a Failure is thrown.
 			track.abort(err as Failure);
+			track.close?.();
 			throw err;
 		}
 	}

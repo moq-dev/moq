@@ -193,7 +193,11 @@ class TrackProducer:
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
 
     def abort(self, error_code: int) -> None:
-        """Abort this track with an application error code."""
+        """Cut this track off after its newest group with an application error code.
+
+        Readers still get every group written, then the error. After :meth:`finish`, the end
+        stands and this only releases the handle.
+        """
         self._inner.abort(error_code)
 
     def finish(self) -> None:

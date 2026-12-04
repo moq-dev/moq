@@ -13,7 +13,20 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+	/// Scales NV12 from `source` to `target`, keeping `color`.
+	///
+	/// Refuses a resize that changes one axis and keeps the other. An NVIDIA RTX
+	/// 500 (driver 32.0.15.9713) corrupts those: 1920x1080 to 640x1080 doubles
+	/// the first luma row, and 1920x1080 to 1920x360 gets the whole picture
+	/// wrong, while any change to both axes, even by 2 pixels, comes out right.
+	/// The caller scales such a picture some other way, checking
+	/// [`Self::one_axis`] first so the expected refusal never reaches it.
 	pub fn resize(source: Size, target: Size, color: Option<Color>) -> Result<Self, Error> {
+		if Self::one_axis(source, target) {
+			return Err(Error::Unsupported(format!(
+				"D3D11 cannot scale NV12 along one axis only, {source:?} to {target:?}"
+			)));
+		}
 		Ok(Self {
 			source,
 			picture: source,
@@ -58,10 +71,18 @@ impl Plan {
 			}
 		};
 		let stage = Size::new(axis(picture.width, scaled.width), axis(picture.height, scaled.height));
+		// `Texture::capture` treats a refused stage-to-scaled `Plan::resize` as
+		// an error, so a stage must never differ from `scaled` on one axis only.
 		if stage.width == scaled.width || stage.height == scaled.height {
 			return scaled;
 		}
 		stage
+	}
+
+	/// Whether `source` to `target` changes one axis and keeps the other, which
+	/// [`Self::resize`] refuses.
+	pub fn one_axis(source: Size, target: Size) -> bool {
+		(source.width == target.width) != (source.height == target.height)
 	}
 
 	/// Converts BGRA to NV12 and crops odd edges. The output has the even
@@ -227,6 +248,33 @@ mod tests {
 			..Color::BT709
 		};
 		assert!(Plan::resize(Size::new(640, 480), Size::new(320, 240), Some(hdr)).is_err());
+	}
+
+	#[test]
+	fn a_capture_stage_never_leaves_one_axis_to_the_nv12_pass() {
+		let sizes = (2..=64).step_by(2);
+		for (pw, ph) in sizes.clone().flat_map(|w| sizes.clone().map(move |h| (w, h))) {
+			for (sw, sh) in sizes.clone().flat_map(|w| sizes.clone().map(move |h| (w, h))) {
+				let (picture, scaled) = (Size::new(pw, ph), Size::new(sw, sh));
+				let stage = Plan::capture_stage(picture, scaled);
+				assert!(
+					stage == scaled || !Plan::one_axis(stage, scaled),
+					"{picture:?} to {scaled:?} stages at {stage:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn resizing_refuses_a_single_axis() {
+		let source = Size::new(1920, 1080);
+		for target in [Size::new(640, 1080), Size::new(1920, 360)] {
+			assert!(Plan::resize(source, target, Some(Color::BT709)).is_err());
+		}
+		// Both axes, even by 2 pixels, or neither.
+		for target in [Size::new(640, 360), Size::new(1918, 1078), source] {
+			assert!(Plan::resize(source, target, Some(Color::BT709)).is_ok());
+		}
 	}
 
 	#[test]

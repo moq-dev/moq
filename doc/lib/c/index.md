@@ -95,10 +95,10 @@ together, so restarting the starts under an old identity splices unrelated group
 their tracks. To serve paths on demand, `moq_origin_claim()` returns a claim handle and delivers each request to
 answer with `moq_broadcast_request_serve()`, `moq_broadcast_request_route()`, or
 `moq_broadcast_request_reject()`; `moq_claim_announce()`, `moq_claim_withdraw()`,
-`moq_claim_set_cost()`, `moq_claim_set_auth()`, and `moq_claim_free()` control the claim. Unless one is named, a claim moves to a fresh
-identity (`moq_claim_identity()`) each time a job holding its current one ends, and a job from
-`moq_broadcast_request_route()` takes the claim's, so on moq-lite 07 a reader resolved through the
-claim does not restart; older wires mint another identity for the job's route, restarting it.
+`moq_claim_set_cost()`, `moq_claim_set_auth()`, and `moq_claim_free()` control the claim. A claim
+keeps its identity (`moq_claim_identity()`) whatever its jobs do, and a job from
+`moq_broadcast_request_route()` mints its own unless named, so a reader resolved through the claim
+restarts onto the job once its route arrives, and a restarted job is a new stream.
 
 An identity is a handle: `moq_route_identity()` and `moq_claim_identity()` return one you free
 with `moq_identity_free()`, and an announcement's `route.identity` lives as long as the

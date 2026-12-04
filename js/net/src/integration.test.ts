@@ -2800,13 +2800,15 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_2
 	},
 );
 
-// Without an identity on the wire nothing says the job's route continues the claim's stream.
-test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
-	"publishing a job still resets its first subscribe on %s",
+// A job's route carries an identity of its own, so its first subscription through the claim is
+// reset rather than spliced onto another stream, on every wire, and the next request reads the job.
+test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
+	"publishing a job resets its first subscribe through the claim on %s",
 	async (protocol) => {
 		const pair = createMockTransportPair(protocol);
 		const origin = new OriginProducer();
 		const consumer = new OriginProducer();
+		const path = Path.from("live/cam");
 		const handle = origin.claim(Path.empty());
 		const serving = (async () => {
 			const requests = handle.requested();
@@ -2821,13 +2823,22 @@ test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 			connect(url, { transport: pair.client, consume: consumer }),
 			accept(pair.server, url, { publish: origin.consume() }),
 		]);
-		const requested = consumer.request(Path.from("live/cam"));
+		const requested = consumer.request(path);
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
 		const track = remote.track("chat").subscribe().ordered();
 		await expect(track.readString()).rejects.toBeInstanceOf(Error);
 		const job = await serving;
+		expect(job.identity).not.toBe(handle.identity);
+
+		const next = consumer.request(path);
+		const answer = await waitFor(next.active, (broadcast) => broadcast !== undefined && broadcast !== remote);
+		const again = answer?.track("chat").subscribe().ordered();
+		expect(await again?.readString()).toBe("job");
+
+		again?.close();
 		track.close();
+		next.close();
 		requested.close();
 		handle.close();
 		job.close();
@@ -2838,57 +2849,50 @@ test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	},
 );
 
-// On lite-07 a job's exact route continues its claim's minted identity, so a reader resolved
-// through the claim keeps its broadcast and its subscription once that route lands.
-test.each(["request", "follow"] as const)(
-	"a job's route continues a reader resolved through its claim (%s)",
-	async (method) => {
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
-		const origin = new OriginProducer();
-		const consumer = new OriginProducer();
-		const path = Path.from("live/cam");
-		const handle = origin.claim(Path.empty());
-		const serving = (async () => {
-			const requests = handle.requested();
-			const request = (await requests.next()).value;
-			if (!request) throw new Error("missing job request");
-			const job = request.route({ hidden: true });
-			const chat = job.broadcast.createTrack("chat", { timescale: Timescale.MILLI });
-			chat.writeFrame(textFrame("job", Timestamp.fromMillis(0)));
-			job.announce();
-			return { job, chat };
-		})();
-		const [client, server] = await Promise.all([
-			connect(url, { transport: pair.client, consume: consumer }),
-			accept(pair.server, url, { publish: origin.consume() }),
-		]);
-		const listing = consumer.announced(path);
-		const requested = method === "request" ? consumer.request(path) : consumer.follow(path);
-		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
-		if (!remote) throw new Error("request did not resolve");
-		const track = remote.track("chat").subscribe().ordered();
-		expect(await track.readString()).toBe("job");
+// On lite-07 a follower resolved through the claim moves onto the job's route, a stream of its own.
+test("a follower through a claim moves onto its job's route on lite-07", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const consumer = new OriginProducer();
+	const path = Path.from("live/cam");
+	const handle = origin.claim(Path.empty());
+	const serving = (async () => {
+		const requests = handle.requested();
+		const request = (await requests.next()).value;
+		if (!request) throw new Error("missing job request");
+		const job = request.route({ hidden: true });
+		job.broadcast
+			.createTrack("chat", { timescale: Timescale.MILLI })
+			.writeFrame(textFrame("job", Timestamp.fromMillis(0)));
+		job.announce();
+		return job;
+	})();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, consume: consumer }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const followed = consumer.follow(path);
+	const remote = await waitFor(followed.active, (broadcast) => broadcast !== undefined);
+	expect(remote?.identity).toBe(handle.identity);
+	const track = remote?.track("chat").subscribe().ordered();
+	await expect(track?.readString()).rejects.toBeInstanceOf(Error);
+	const job = await serving;
 
-		// Written once the job's route is listed at the reader: the same subscription carries it.
-		const { job, chat } = await serving;
-		expect(job.identity).toBe(handle.identity);
-		expect(await listing.next()).toMatchObject({ kind: "present", prefix: path });
-		chat.writeFrame(textFrame("later", Timestamp.fromMillis(1)));
-		expect(await track.readString()).toBe("later");
-		expect(requested.active.peek()).toBe(remote);
-		expect(requested.closed.peek()).toBeUndefined();
+	const moved = await waitFor(followed.active, (broadcast) => broadcast?.identity === job.identity);
+	const again = moved?.track("chat").subscribe().ordered();
+	expect(await again?.readString()).toBe("job");
+	expect(followed.closed.peek()).toBeUndefined();
 
-		track.close();
-		listing.close();
-		requested.close();
-		handle.close();
-		job.close();
-		client.abort();
-		server.abort();
-		origin.close();
-		consumer.close();
-	},
-);
+	again?.close();
+	track?.close();
+	followed.close();
+	handle.close();
+	job.close();
+	client.abort();
+	server.abort();
+	origin.close();
+	consumer.close();
+});
 
 // The peer's close code a killed session carries.
 const DEATH = SessionCode.app(7);
@@ -3004,7 +3008,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	expect(await group?.readString()).toBe("head");
 
 	const reset = StreamCode.app(6);
-	for (const producer of served) producer.abort(new StreamError(reset));
+	for (const producer of served) producer.halt(new StreamError(reset));
 	const closed = await withTimeout(Promise.resolve(track.closed), Duration.millis(2000), "the track never ended");
 	expect(closed).toBeInstanceOf(StreamError);
 	expect((closed as StreamError).code).toBe(reset);

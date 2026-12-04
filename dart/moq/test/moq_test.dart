@@ -202,7 +202,6 @@ void main() {
       ));
     }
     expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
-    expect(read.index(), 2);
     expect(await meta.recvGroup().timeout(timeout), isNull);
     meta.cancel();
     broadcast.close();
@@ -1064,10 +1063,9 @@ void main() {
     final pending = origin.consume().request(path: 'live/cam');
     final request = (await dynamic.requested().timeout(timeout))!;
     expect(request.path(), 'live/cam');
-    // A hidden job route answers nobody until it announces, under the identity its
-    // claim lends.
+    // A hidden job route answers nobody until it announces, under its own identity.
     final served = request.route(options: RouteOptions(hidden: true));
-    expect(served.identity(), dynamic.identity());
+    expect(served.identity(), isNot(dynamic.identity()));
     served.announce();
     await pending.timeout(timeout);
     // Closing the job's broadcast ends its route.

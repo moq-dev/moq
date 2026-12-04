@@ -257,7 +257,7 @@ test("a pending refresh moves to the next copy when the one it asked closes", as
 		await clock.advance(Duration.ZERO);
 		const refresh = sub.refresh();
 		expect(await isPending(refresh)).toBe(true);
-		tracks[0].abort(new StreamError(StreamCode.SessionClosed));
+		tracks[0].halt(new StreamError(StreamCode.SessionClosed));
 		expect(await isPending(refresh)).toBe(true);
 
 		front.serve(handles[1]);
@@ -274,7 +274,7 @@ test("a pending refresh moves to the next copy when the one it asked closes", as
 		const closed = sub.refresh().catch((err: unknown) => err);
 		expect(await isPending(closed)).toBe(true);
 		// The serving route loses the track: the read ends it, and the refresh with it.
-		tracks[1].abort(new StreamError(StreamCode.Internal));
+		tracks[1].halt(new StreamError(StreamCode.Internal));
 		const ended = await sub.recvGroup().catch((err: unknown) => err);
 		expect(ended).toBeInstanceOf(StreamError);
 		expect(await closed).toBe(ended);
@@ -551,7 +551,7 @@ test("a backfill places a time start its serving copy raised, at the group holdi
 		// The replacement resumes from 8, holding nothing yet, so its cache places nothing.
 		front.serve(handles[1]);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update(from(7n));
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
@@ -593,7 +593,7 @@ test("an added time start over folded history below the resume point reads it", 
 		// The replacement resumes from 12, holding nothing yet, so its cache places nothing.
 		front.serve(handles[1]);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 5n, end: 9n }] });
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
@@ -805,7 +805,7 @@ test("a front's held group sees its serving copy's fatal abort", async () => {
 		expect(ordered.tryNextItem()).toBeUndefined();
 		const error = new StreamError(StreamCode.FrameTooLarge);
 		const next = ordered.nextItem();
-		ta.producer.abort(error);
+		ta.producer.halt(error);
 		await expect(next).rejects.toBe(error);
 	} finally {
 		ordered.close();
@@ -1030,7 +1030,7 @@ test("a front's held group goes out before its serving copy's fatal abort", asyn
 		// Group 2 is held behind the gap.
 		expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
 		const error = new StreamError(StreamCode.FrameTooLarge);
-		ta.producer.abort(error);
+		ta.producer.halt(error);
 		expect(ordered.tryNextItem()?.group?.start).toBe(2n);
 		await expect(ordered.nextItem()).rejects.toBe(error);
 	} finally {
@@ -1063,7 +1063,7 @@ test("a backfill places a raised start beside a waiting range", async () => {
 		expect(drain(sub)).toEqual([8n]);
 		front.serve(handles[1]);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({
 			ranges: [{ start: 7n, end: 8n }, { start: 20n }],
 		});
@@ -1104,7 +1104,7 @@ test("a backfill places a raised start under an end past the resume point", asyn
 		expect(drain(sub)).toEqual([8n]);
 		front.serve(handles[1]);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({ ranges: [{ start: 7n, end: 9n }] });
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
@@ -1149,7 +1149,7 @@ test("a raised start behind an inner front places through it", async () => {
 		inner.serve(handles[1]);
 		front.serve(inner.consumer);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({ ranges: [{ start: 7n, end: 7n }] });
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
@@ -1202,7 +1202,7 @@ test("a backfill through an inner front waits on a copy it replaced", async () =
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
 		// The late group 7 is asked of the inner front.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
 
@@ -1345,7 +1345,7 @@ test("a backfill through an inner front waits on a copy replaced before placing"
 		inner.serve(handles[1]);
 		front.serve(inner.consumer);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({ ranges: [{ start: 7n, end: 7n }] });
 		await clock.advance(Duration.ZERO);
 		tb.write(8n);
@@ -1402,7 +1402,7 @@ test("a backfill group a placed range holds goes out beside a waiting range", as
 		expect(drain(sub)).toEqual([8n]);
 		front.serve(handles[1]);
 		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update({ ranges: [{ start: 7n }] });
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([]);
@@ -1447,7 +1447,7 @@ test("a backfill waits for the group holding a time under its floor", async () =
 		tb.write(9n);
 		await clock.advance(Duration.ZERO);
 		expect(drain(sub)).toEqual([9n]);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		sub.update(from(7n));
 		hooks.skipTrackGroups(tb.producer, 7n, 8n);
 		await clock.advance(Duration.ZERO);
@@ -1724,7 +1724,7 @@ test("a late group under the resume point is backfilled again", async () => {
 		const next = sub.recvGroup();
 		expect(await isPending(next)).toBe(true);
 		// `tb` fails, and 1 lands late on `ta` before the read looks again.
-		tb.producer.abort(new StreamError(StreamCode.SessionClosed));
+		tb.producer.halt(new StreamError(StreamCode.SessionClosed));
 		ta.write(1n);
 		await clock.advance(Duration.ZERO);
 		expect((await next)?.start).toBe(1n);
@@ -2173,7 +2173,7 @@ test("a kept-out skip a let-go copy knew stays skipped", async () => {
 		const ended = sub.recvGroup();
 		// History waits on a replaced copy until it has nothing more: its route fails, so it goes,
 		// and the new route answers the groups it dropped.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		hooks.skipTrackGroups(tb.producer, 3n, 5n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(ended)).toBe(true);
@@ -2747,7 +2747,7 @@ test("a lagging same-identity replica resumes from one publisher's bytes exactly
 				}
 			} catch (err) {
 				if (stopped) return;
-				output.abort(err instanceof Error ? err : new Error(String(err)));
+				output.halt(err instanceof Error ? err : new Error(String(err)));
 				broadcast.close();
 				return err;
 			}
@@ -2759,7 +2759,7 @@ test("a lagging same-identity replica resumes from one publisher's bytes exactly
 				stopped = true;
 				input.close();
 				release.resolve();
-				if (err) output.abort(err);
+				if (err) output.halt(err);
 				else {
 					output.finish();
 					output.close();
@@ -3035,7 +3035,7 @@ for (const taken of ["before", "after"]) {
 		const sub = active.track("seq").subscribe({ ranges: [{}] });
 		ta.write(0n, 1);
 		let group = taken === "before" ? sub.tryRecvGroup() : undefined;
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		group ??= sub.tryRecvGroup();
 		if (!group) throw new Error("expected group 0");
@@ -3140,7 +3140,7 @@ for (const lost of [true, false]) {
 			if (!group) throw new Error("expected group 0");
 			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
 			short.finish();
-			route.producer.abort(new StreamError(lost ? StreamCode.SessionClosed : StreamCode.Cancel));
+			route.producer.halt(new StreamError(lost ? StreamCode.SessionClosed : StreamCode.Cancel));
 			const reading = group.readFrame().then((frame) => frame && dec.decode(frame.payload));
 			if (lost) {
 				expect(await isPending(reading)).toBe(true);
@@ -3191,7 +3191,7 @@ test("a short close below the frames read fails the group", async () => {
 	// The route replacing a holds one frame, then a fails and b closes the group there.
 	const second = tb.write(0n, 1, false);
 	await swap();
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	second.finish();
 	await settle();
 	const err = await group.readFrame().then(
@@ -3223,7 +3223,7 @@ test("a short close below skipped frames ends the read", async () => {
 	expect(await isPending(reading)).toBe(true);
 	const second = tb.write(0n, 1, false);
 	await swap();
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	await settle();
 	second.finish();
 	await settle();
@@ -3248,7 +3248,7 @@ test("a short close below the frames read fails with the next route's verdict", 
 	// The read moves onto b at frame 2 once a fails, and waits there.
 	const second = tb.write(0n, 1, false);
 	const disposeB = await swap();
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	await settle();
 	const reading = group.readFrame().then(
 		(frame) => frame,
@@ -3493,7 +3493,7 @@ test("a failed replaced copy backfills once", async () => {
 	tb.write(1n);
 	// The old route fails before group 1 went out: the serving route owes it.
 	hooks.abortGroup(open, new StreamError(StreamCode.SessionClosed));
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	const got: bigint[] = [];
 	for (let i = 0; i < 2; i++) {
 		const next = sub.recvGroup();
@@ -3556,7 +3556,7 @@ for (const [name, before, after] of [
 		expect(sub.closed.peek()).toBeUndefined();
 
 		// The old copy failing with its route is what ends the track.
-		old.abort(new StreamError(StreamCode.SessionClosed));
+		old.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		expect(() => sub.tryRecvGroup()).toThrow("changed its properties");
 
@@ -3575,7 +3575,7 @@ test("a replacement that answers and then aborts before its first group leaves t
 	expect(drain(sub)).toEqual([0n]);
 
 	await swap();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -3599,7 +3599,7 @@ test("a replacement that aborts before any group was held leaves the incumbent s
 	await settle();
 
 	await swap();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -3625,7 +3625,7 @@ test("a replacement that loses its route before its first group leaves the next 
 
 	front.serve(b.consume());
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode.Unroutable));
+	tb.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3654,7 +3654,7 @@ test("a replacement that aborts before its first group after the incumbent finis
 	await swap();
 	ta.write(1n);
 	ta.producer.finish();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	const groups: bigint[] = [];
 	for (let group = await sub.recvGroup(); group; group = await sub.recvGroup()) {
@@ -3681,7 +3681,7 @@ test("readers owed nothing below the incumbent's end end cleanly when the replac
 	const joiner = active.track("seq").subscribe();
 	await settle();
 	ta.producer.finish();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 
 	// Time 3 falls in group 1, the incumbent's latest, so the later reader takes it as the Rust does.
@@ -3711,7 +3711,7 @@ test("a reader joining before the replacement delivers keeps the incumbent when 
 	await swap();
 	const joiner = active.track("seq").subscribe();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3721,6 +3721,41 @@ test("a reader joining before the replacement delivers keeps the incumbent when 
 	first.close();
 	joiner.close();
 	close();
+});
+
+// A replacement cut off before it delivers is a refusal, as a read meeting it judges: `finished()`
+// keeps the incumbent's end rather than the replacement's cutoff. Mirrors the Rust
+// `a_replacement_aborted_without_history_keeps_the_incumbent`.
+test("finished keeps the incumbent when a replacement is cut off before it delivers", async () => {
+	const { a, b, swap, active, close } = await setup();
+	const ta = copy(a);
+	const tb = copy(b);
+	const first = active.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		expect(drain(first)).toEqual([0n]);
+		await swap();
+		await settle();
+		let outcome: string | undefined;
+		const finished = first.finished().then(
+			(end) => {
+				outcome = `end ${end.group}`;
+			},
+			(err) => {
+				outcome = String(err);
+			},
+		);
+		tb.producer.abort(new StreamError(StreamCode.app(7)));
+		await settle();
+		expect(outcome).toBeUndefined();
+		ta.write(1n);
+		ta.producer.finish();
+		await finished;
+		expect(outcome).toBe("end 2");
+	} finally {
+		first.close();
+		close();
+	}
 });
 
 // The incumbent is the source that last delivered, however many replacements answered since.
@@ -3739,8 +3774,8 @@ test("a reader joining after two undelivered replacements keeps the incumbent wh
 	await settle();
 	const joiner = active.track("seq").subscribe();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
-	tc.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
+	tc.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3764,7 +3799,7 @@ test("a fork made before the replacement delivers keeps the incumbent when the r
 	await swap();
 	const fork = sub.fork();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3785,7 +3820,7 @@ test("a serving copy that declares an end and then aborts short of it keeps the 
 	ta.producer.finishAt({ group: 1n, frame: 0 });
 	const group = await sub.recvGroup();
 	group?.close();
-	ta.producer.abort(new StreamError(StreamCode.app(0)));
+	ta.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	await expect(sub.recvGroup()).rejects.toThrow("64");
 
@@ -3805,7 +3840,7 @@ test("waiting for the end of a track whose replacement aborts before its first g
 	await swap();
 	const finished = sub.finished();
 	finished.catch(() => {});
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.producer.finish();
 	await expect(finished).resolves.toEqual({ group: 1n, frame: 0 });
@@ -3834,7 +3869,7 @@ test("a replacement that delivered is not undone by a reader whose window skippe
 	tb.write(1n);
 	await settle();
 	expect(drain(first)).toEqual([1n]);
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(() => drain(later)).toThrow("64");
 	ta.write(2n);
@@ -3861,7 +3896,7 @@ test("a replacement that aborts before its first group after the front concludes
 	await settle();
 	// No front is left to replace the replacement, but the incumbent still feeds the track.
 	front.conclude();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tb.producer.halt(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -3884,7 +3919,7 @@ test("waiting for the end of a track whose replacement was refused ends with the
 	finished.catch(() => {});
 
 	// The old copy failing with its route leaves only the refusal.
-	old.abort(new StreamError(StreamCode.SessionClosed));
+	old.halt(new StreamError(StreamCode.SessionClosed));
 	await expect(finished).rejects.toThrow("changed its properties");
 
 	sub.close();
@@ -3991,7 +4026,7 @@ test("a route that goes for good ends the track as its last copy does", async ()
 	ta.write(0n);
 	expect(drain(sub)).toEqual([0n]);
 
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	disposeA();
 	await settle();
 	expect(request.active.peek()).toBeUndefined();
@@ -4008,7 +4043,7 @@ test("a route that refuses the track while still serving ends the read with its 
 	const ta = copy(a);
 	const sub = active.track("seq").subscribe();
 	const read = sub.recvGroup().catch((e: unknown) => e);
-	ta.producer.abort(new StreamError(StreamCode.Internal));
+	ta.producer.halt(new StreamError(StreamCode.Internal));
 	expect(await isPending(read)).toBe(false);
 	const err = await read;
 	expect(err).toBeInstanceOf(StreamError);
@@ -4024,7 +4059,7 @@ test("a copy that fails mid-serve on a route still serving is subscribed afresh"
 	ta.write(0n);
 	expect(drain(sub)).toEqual([0n]);
 
-	ta.producer.abort(new StreamError(StreamCode.Internal));
+	ta.producer.halt(new StreamError(StreamCode.Internal));
 	const again = copy(a);
 	again.write(1n);
 	const group = await sub.recvGroup();
@@ -4045,7 +4080,7 @@ for (const delivered of [true, false]) {
 			expect(drain(sub)).toEqual([0n]);
 		}
 
-		ta.producer.abort(new StreamError(StreamCode.Unroutable));
+		ta.producer.halt(new StreamError(StreamCode.Unroutable));
 		await settle();
 		expect(sub.tryRecvGroup()).toBeUndefined();
 		expect(sub.closed.peek()).toBeUndefined();
@@ -4071,7 +4106,7 @@ test("a read stranded on a route asks it again once the table moves", async () =
 	await settle();
 	expect(drain(sub)).toEqual([0n]);
 
-	first.producer.abort(new StreamError(StreamCode.Unroutable));
+	first.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	// The route could serve again, but reading the handle is no news: the read keeps waiting.
 	const second = copy(a);
@@ -4103,7 +4138,7 @@ for (const answers of [true, false]) {
 		await settle();
 		expect(drain(sub)).toEqual([0n]);
 
-		first.producer.abort(new StreamError(StreamCode.Unroutable));
+		first.producer.halt(new StreamError(StreamCode.Unroutable));
 		await settle();
 		expect(sub.tryRecvGroup()).toBeUndefined();
 		// The stranded route could serve again, but a cheaper one is announced and has not answered.
@@ -4150,7 +4185,7 @@ test("a read stranded on a route asks it again once a pending takeover leaves, a
 	await settle();
 	expect(drain(sub)).toEqual([0n]);
 
-	first.producer.abort(new StreamError(StreamCode.Unroutable));
+	first.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	expect(sub.tryRecvGroup()).toBeUndefined();
 	const second = copy(a);
@@ -4218,7 +4253,7 @@ test("a read stranded on a route waits out a takeover that went pending in the s
 	await settle();
 	expect(drain(sub)).toEqual([0n]);
 
-	first.producer.abort(new StreamError(StreamCode.Unroutable));
+	first.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	expect(sub.tryRecvGroup()).toBeUndefined();
 	const second = copy(a);
@@ -4262,14 +4297,14 @@ test("a concluded front's copy that loses its route ends the read", async () => 
 
 	front.serve(b.consume());
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode.Unroutable));
+	tb.producer.halt(new StreamError(StreamCode.Unroutable));
 	front.conclude();
 	await settle();
 	ta.write(1n);
 	await settle();
 	expect(drain(sub)).toEqual([1n]);
 
-	ta.producer.abort(new StreamError(StreamCode.Unroutable));
+	ta.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	let ended: unknown;
 	try {
@@ -4298,7 +4333,7 @@ test("a replacement that loses its route is asked again once the table moves, th
 	const lost = copy(b);
 	front.serve(b.consume());
 	await settle();
-	lost.producer.abort(new StreamError(StreamCode.Unroutable));
+	lost.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -4330,9 +4365,9 @@ test("a replaced copy that loses its route after its replacement did waits on th
 	const lost = copy(b);
 	front.serve(b.consume());
 	await settle();
-	lost.producer.abort(new StreamError(StreamCode.Unroutable));
+	lost.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
-	ta.producer.abort(new StreamError(StreamCode.Unroutable));
+	ta.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	expect(sub.tryRecvGroup()).toBeUndefined();
 	expect(sub.closed.peek()).toBeUndefined();
@@ -4364,7 +4399,7 @@ test("a replaced copy that loses its route leaves its replacement's refusal stan
 	// The replacement has no such track.
 	front.serve(b.consume());
 	await settle();
-	ta.producer.abort(new StreamError(StreamCode.Unroutable));
+	ta.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	let ended: unknown;
 	try {
@@ -4390,7 +4425,7 @@ test("a local broadcast failing a track as unroutable ends the read", async () =
 	await settle();
 	expect(drain(sub)).toEqual([0n]);
 
-	ta.producer.abort(new StreamError(StreamCode.Unroutable));
+	ta.producer.halt(new StreamError(StreamCode.Unroutable));
 	await settle();
 	expect(() => sub.tryRecvGroup()).toThrow();
 
@@ -4641,7 +4676,7 @@ test("a replacement spliced before the first copy answers is still checked again
 	await settle();
 	expect((await sub.info()).priority).toBe(1);
 
-	old.abort(new StreamError(StreamCode.SessionClosed));
+	old.halt(new StreamError(StreamCode.SessionClosed));
 	await settle();
 	expect(() => sub.tryRecvGroup()).toThrow("changed its properties");
 
@@ -4749,7 +4784,7 @@ test("an ordered resumed reader owes no window group under its local floor", asy
 		expect(hooks.servingResolved(sub).map((range) => range?.start)).toEqual([10n, 100n]);
 		// The replacement places time 100 at group 80, the newest it holds at or before it, which the
 		// window leaves out. Group 10 is still owed, but under the local floor.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		tb.write(80n);
 		tb.write(120n);
 		front.serve(b.consume());
@@ -4789,7 +4824,7 @@ test("an ordered resumed reader owes no window group its copy declares skipped",
 		expect(ordered.tryNextGroup()?.start).toBe(10n);
 		// The replacement places time 100 at group 80, which the window leaves out, and skips the
 		// rest of the first range.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		hooks.skipTrackGroups(tb.producer, 11n, 31n);
 		tb.write(80n);
 		tb.write(120n);
@@ -4830,12 +4865,12 @@ test("an ordered resumed reader does not hold a failed copy for a group it can n
 		expect(ordered.tryNextGroup()?.start).toBe(10n);
 		// The replacement places time 100 at group 80, which the window leaves out, then fails
 		// without 11 to 30 ever landing on it.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		tb.write(80n);
 		tb.write(120n);
 		front.serve(b.consume());
 		await settle();
-		tb.producer.abort(new StreamError(StreamCode.SessionClosed));
+		tb.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		expect(ordered.tryNextGroup()?.start).toBe(120n);
 	} finally {
@@ -4924,7 +4959,7 @@ test("a resumed reader drops a taken group outside its window when the offered o
 			group.writeFrame({ payload: enc.encode(`${key}.0`), timestamp: Timestamp.unscaled(key) });
 			group.finish();
 		}
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		front.serve(b.consume());
 		await settle();
 		// Group 10 still goes out from the failed copy that holds it whole, once the replacement placed
@@ -5271,7 +5306,7 @@ for (const fails of [true, false]) {
 
 			const cut = new StreamError(StreamCode.app(6), { message: "cut" });
 			if (terminal === "drop") hooks.dropTrackGroups(tb.producer, 0n, 1n, { reason: "drop" });
-			else tb.producer.abort(cut);
+			else tb.producer.halt(cut);
 			expect(await isPending(read)).toBe(false);
 			if (terminal === "drop") await expect(read).rejects.toMatchObject({ code: StreamCode.NotFound });
 			else await expect(read).rejects.toBe(cut);
@@ -5509,8 +5544,8 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 	expect(recvDisposition(sub)).toBe("idle");
 	front.serve(c.consume());
 	await settle();
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-	tb.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
+	tb.producer.halt(new StreamError(StreamCode.SessionClosed));
 	await settle();
 	expect(recvDisposition(sub)).toBe("idle");
 	tc.write(1n);
@@ -6258,7 +6293,7 @@ test("a replacement after a park that aborts before any group leaves the parked 
 		front.park();
 		front.serve(sources[1].consume());
 		await settle();
-		tb.producer.abort(new StreamError(StreamCode.app(0)));
+		tb.producer.halt(new StreamError(StreamCode.app(0)));
 		await settle();
 		expect(sub.closed.peek()).toBeUndefined();
 		ta.write(1n);
@@ -6402,7 +6437,7 @@ test.each([true, false])(
 		expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
 
 		// The old route goes away, and the reader reads on and sees its copy end.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		const later = next();
 		await settle();
 		hooks.abortGroup(failing, new StreamError(StreamCode.SessionClosed));
@@ -6567,7 +6602,7 @@ test("a serving track verdict keeps its cause after delivering", async () => {
 		expect(first?.start).toBe(0n);
 		first?.close();
 		const cause = new StreamError(StreamCode.FrameTooLarge);
-		track.producer.abort(cause);
+		track.producer.halt(cause);
 		await expect(sub.recvGroup()).rejects.toBe(cause);
 	} finally {
 		sub.close();
@@ -6974,7 +7009,7 @@ test("the largest follows the serving copy across a swap without moving back, an
 	expect(hooks.peekLargest(sub).largest).toEqual({ group: 3n, frame: 0 });
 
 	// The route fails: its copy's stream ends, the logical track's does not.
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	let settled = false;
 	const next = sub.largest().finally(() => {
 		settled = true;
@@ -7199,7 +7234,7 @@ test.each([true, false])("a replaced copy backs a group before its first arrival
 	front.serve(b.consume());
 	await settle();
 	// Its route fails once replaced: closing cleanly would declare the track ends at group 1.
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 	front.serve(c.consume());
 	await settle();
 
@@ -7511,7 +7546,7 @@ test("a replaced copy whose session closed binds no end", async () => {
 	front.serve(b.consume());
 	await settle();
 	// A session close, local or remote, cancels the copy: a failed route, not an end at group 1.
-	ta.producer.abort(new SessionError(SessionCode.Cancel));
+	ta.producer.halt(new SessionError(SessionCode.Cancel));
 	tb.write(1n);
 	await settle();
 	expect(drain(sub)).toEqual([1n]);
@@ -8220,7 +8255,7 @@ test("a fetch its route already answered continues the group past that route's a
 		rest.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(rest.start) });
 	rest.finish();
 	answer(rest.consume());
-	queueMicrotask(() => ta.producer.abort(new StreamError(StreamCode.app(6), { message: "cut" })));
+	queueMicrotask(() => ta.producer.halt(new StreamError(StreamCode.app(6), { message: "cut" })));
 	expect(dec.decode((await read)?.payload)).toBe("0.1");
 	expect(await group.readFrame()).toBeUndefined();
 
@@ -8532,7 +8567,7 @@ test("a failed copy leaves a time start to the serving copy", async () => {
 		})();
 		await settle();
 		// The source fails before the group holding the start arrives.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		expect(read).toEqual([]);
 		// Nor does the reader report a start the failed copy placed.
@@ -8565,7 +8600,7 @@ test("a failed copy hands out its buffered group under ranges no copy places", a
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: null } }));
 	try {
 		ta.write(64n);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		const group = sub.tryRecvGroup();
 		expect(group?.start).toBe(64n);
@@ -8589,7 +8624,7 @@ test("a failed copy holding a group back is still subscribed afresh", async () =
 	await settle();
 	expect(sub.tryRecvGroup()).toBeUndefined();
 
-	ta.producer.abort(new StreamError(StreamCode.Internal));
+	ta.producer.halt(new StreamError(StreamCode.Internal));
 	const again = copy(a);
 	hooks.receiveTrack(again.producer);
 	again.write(66n);
@@ -8629,14 +8664,14 @@ test("failed copies holding groups back are each subscribed afresh", async () =>
 	await poll();
 	expect(read).toEqual([]);
 
-	ta.producer.abort(new StreamError(StreamCode.Internal));
+	ta.producer.halt(new StreamError(StreamCode.Internal));
 	const retry = copy(a);
 	hooks.receiveTrack(retry.producer);
 	retry.write(65n);
 	await poll();
 	expect(read).toEqual([]);
 
-	retry.producer.abort(new StreamError(StreamCode.Internal));
+	retry.producer.halt(new StreamError(StreamCode.Internal));
 	const again = copy(a);
 	hooks.receiveTrack(again.producer);
 	again.write(66n);
@@ -9158,7 +9193,7 @@ test("a nested front answers from the inner front's kept skips", async () => {
 		tb.write(4n);
 		inner.serve(b.consume());
 		await settle();
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+		ta.producer.halt(new StreamError(StreamCode.SessionClosed));
 		await settle();
 		expect(sub.isSkipped(1n, 3n)).toBe(true);
 		expect(hooks.skippedBelow(sub, 3n)).toBe(2n);
@@ -9171,3 +9206,53 @@ test("a nested front answers from the inner front's kept skips", async () => {
 		b.close();
 	}
 });
+
+// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front.rs: a lite-07
+// claim whose identity lost the path refusing a copy that delivered nothing ends the track,
+// whichever is learned first, rather than ask the claim again. A claim whose identity still wins,
+// another route's refusal, and a copy that delivered first wait for the table and ask again.
+for (const { name, claim, lost, delivered } of [
+	{ name: "the loss learned after the refusal", claim: true, lost: "after", delivered: false },
+	{ name: "the loss learned before the refusal", claim: true, lost: "before", delivered: false },
+	{ name: "a claim whose identity still wins", claim: true, lost: "never", delivered: false },
+	{ name: "a route that is no claim", claim: false, lost: "after", delivered: false },
+	{ name: "a copy that delivered first", claim: true, lost: "after", delivered: true },
+] as const) {
+	const ends = claim && lost !== "never" && !delivered;
+	test(`an unroutable refusal ${ends ? "ends the track" : "waits for the table"}: ${name}`, async () => {
+		let superseded = lost === "before";
+		const front = new Front(() => superseded);
+		const a = new BroadcastProducer();
+		front.serve(a.consume(), false, claim);
+		const first = copy(a);
+		const sub = front.consumer.track("seq").subscribe();
+		if (delivered) {
+			first.write(0n);
+			await settle();
+			expect(drain(sub)).toEqual([0n]);
+		}
+
+		const unroutable = expect.objectContaining({ code: StreamCode.Unroutable });
+		first.producer.halt(new StreamError(StreamCode.Unroutable));
+		await settle();
+		if (lost === "before" && ends) {
+			// The loss already learned, the refusal stands at once.
+			expect(() => sub.tryRecvGroup()).toThrow(unroutable);
+		} else {
+			// The read strands on the refusal, until the table moves.
+			expect(sub.tryRecvGroup()).toBeUndefined();
+			if (lost === "after") superseded = true;
+			const second = copy(a);
+			second.write(1n);
+			front.moved();
+			await settle();
+			await settle();
+			if (ends) expect(() => sub.tryRecvGroup()).toThrow(unroutable);
+			else expect(drain(sub)).toEqual([1n]);
+		}
+
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}

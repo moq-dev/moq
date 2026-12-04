@@ -1,7 +1,6 @@
 //! Read broadcasts, tracks, and groups.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -811,7 +810,6 @@ impl MoqMetaConsumer {
 #[derive(uniffi::Object)]
 pub struct MoqMetaGroup {
 	start: u64,
-	index: AtomicU64,
 	reads: Polled<moq_net::meta::Group>,
 }
 
@@ -819,7 +817,6 @@ impl MoqMetaGroup {
 	fn new(group: moq_net::meta::Group, driver: Background) -> Self {
 		Self {
 			start: group.start,
-			index: AtomicU64::new(group.index()),
 			reads: Polled::new(group).supervised(driver),
 		}
 	}
@@ -832,23 +829,13 @@ impl MoqMetaGroup {
 		self.start
 	}
 
-	/// The index of the next frame this reader returns, retained after cancellation.
-	pub fn index(&self) -> u64 {
-		self.index.load(Ordering::Acquire)
-	}
-
 	/// Read the next frame's header: its declared size and timestamp, without its payload.
 	///
 	/// Returns `None` when the group ends.
 	pub async fn next_header(&self) -> Result<Option<MoqFrameHeader>, MoqError> {
 		let header = self
 			.reads
-			.wait(|group, waiter| {
-				let header = ready!(group.poll_next_header(waiter))?;
-				// Publish the index under the cursor lock so concurrent reads cannot reorder it.
-				self.index.store(group.index(), Ordering::Release);
-				Poll::Ready(Ok(header))
-			})
+			.wait(|group, waiter| Poll::Ready(Ok(ready!(group.poll_next_header(waiter))?)))
 			.await?;
 		Ok(header.map(|header| MoqFrameHeader {
 			size: header.size,

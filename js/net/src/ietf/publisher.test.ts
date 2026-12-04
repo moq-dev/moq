@@ -1458,26 +1458,80 @@ test("a covering route's claim is compared relative to the served root", async (
 
 /**
  * A peer that refuses an advertisement with a retry interval of 0 is asking not to be
- * offered it again. Coming back anyway turns a permanent refusal (unauthorized,
- * uninterested) into a request every few seconds for the life of the session.
+ * offered it again, and a relay says the same when another session only still holds the
+ * name. So the offer comes back, but slowly: after 5 s and not before, on a wait that
+ * doubles, and once a minute at most from then on. That keeps a permanent refusal
+ * (unauthorized, uninterested) from becoming a request every few seconds for the life of
+ * the session.
  */
-test("a refusal that forbids retrying is not retried", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const { pub, origin } = publisher(pair.server);
-	publish(origin, Path.from("lonely"));
-
-	void pub.runPublishNamespaces();
-
-	const stream = await nextStream(pair.client);
-	expect(await readPublishNamespace(stream)).toBe(Path.from("lonely"));
-	await declinePublishNamespace(stream, 0n);
-
-	// Well past the retry the loop would otherwise take.
-	await noStream(pair.client, clock);
-
-	origin.close();
+test("a refusal that forbids retrying comes back on a slow backoff", async () => {
+	const times = await offerTimes(Array(8).fill("refuse"));
+	expectWaits(times, [5, 10, 20, 40, 60, 60, 60]);
 });
+
+/**
+ * An acceptance starts the wait over: a peer that took the namespace and refuses it again
+ * later is asked again after 5 s, not after the wait it had built up before.
+ */
+test("an acceptance resets the refusal wait", async () => {
+	// Refused twice, so the next refusal would wait 20 s. Taken, then ended by the peer,
+	// which brings the offer back at once.
+	const times = await offerTimes(["refuse", "refuse", "accept", "refuse", "refuse"]);
+	expect(times[3] - times[2]).toBeLessThan(SWEEP_SLACK);
+	expectWaits(times.slice(3), [5]);
+});
+
+/** How late our own retry may make an offer past its wait: one at its ceiling, plus a step. */
+const SWEEP_SLACK = 6_000;
+
+/** Expect each offer at `times` to come back after the next of `waits` seconds, never sooner. */
+function expectWaits(times: number[], waits: number[]) {
+	expect(times.length).toBeGreaterThan(waits.length);
+	waits.forEach((wait, i) => {
+		const gap = times[i + 1] - times[i];
+		if (gap < wait * 1000 || gap >= wait * 1000 + SWEEP_SLACK) {
+			throw new Error(`expected a ${wait} s wait: offers at ${times.join(", ")} ms`);
+		}
+	});
+}
+
+/**
+ * Offer one namespace to a peer that answers each offer with the next of `answers`: a
+ * refusal with a retry interval of 0, or an acceptance it then ends. The clock steps 100 ms
+ * at a time; returns when each offer came, in milliseconds from the first.
+ */
+async function offerTimes(answers: ("refuse" | "accept")[]): Promise<number[]> {
+	const { clock, pub, origin, streams, close } = clustered();
+	try {
+		wireOf(origin.route(Path.from("lonely"), { hidden: true })).update({ hops: [VIA], cost: 4n });
+		void pub.runPublishNamespaces();
+		await clock.advance(Duration.ZERO);
+
+		const times: number[] = [];
+		let elapsed = 0;
+		for (const answer of answers) {
+			while (streams.length === 0) {
+				if (elapsed > 600_000) throw new Error(`no offer after ${times.join(", ")} ms`);
+				await clock.advance(Duration.millis(100));
+				elapsed += 100;
+			}
+			times.push(elapsed);
+			const stream = await take(clock, streams);
+			if (answer === "accept") {
+				await acceptClustered(stream);
+				stream.writer.close();
+			} else {
+				expect(await stream.reader.u53()).toBe(PublishNamespace.id);
+				await PublishNamespace.decode(stream.reader, VERSION, CLUSTER);
+				await declinePublishNamespace(stream, 0n);
+			}
+			await clock.advance(Duration.ZERO);
+		}
+		return times;
+	} finally {
+		close();
+	}
+}
 
 /**
  * The same rule with no gap to observe: republishing a path swaps the routing front in one
@@ -2052,13 +2106,13 @@ test("a republish withdraws the solicited NAMESPACE and sends it again", async (
 
 /**
  * A REQUEST_ERROR on an update withdraws the advertisement, and the fresh offer that
- * brings it back waits out the interval the peer named, or never comes for an interval
- * of 0.
+ * brings it back waits out the interval the peer named, or the first long wait for an
+ * interval of 0.
  */
 test.each([
-	["waits out its retry interval", 10_000n],
-	["that forbids retrying is never re-offered", 0n],
-])("a refused update %s", async (_, retryInterval) => {
+	["waits out its retry interval", 10_000n, 9_000],
+	["that forbids retrying waits out a long wait of our own", 0n, 4_000],
+])("a refused update %s", async (_, retryInterval, quiet) => {
 	const { clock, pub, origin, streams, close } = clustered();
 	try {
 		const broadcast = origin.route(Path.from("mine"), { hidden: true });
@@ -2075,17 +2129,11 @@ test.each([
 		// Our side cancels too, which completes the withdrawal.
 		expect(await stream.reader.done().catch(error)).toMatchObject({ code: StreamCode.Cancel });
 
-		// Well past our own backoff, but inside the interval the peer asked for.
-		await clock.advance(Duration.millis(9_000));
+		// Well past our own backoff, but inside the wait.
+		await clock.advance(Duration.millis(quiet));
 		expect(streams).toHaveLength(0);
 
-		if (retryInterval === 0n) {
-			await clock.advance(Duration.millis(20_000));
-			expect(streams).toHaveLength(0);
-			return;
-		}
-
-		// Past the interval, the next backoff (at most its ceiling) brings it back.
+		// Past the wait, the next backoff (at most its ceiling) brings it back.
 		await advanceUntil(clock, () => streams.length > 0, 6_500);
 		const fresh = await take(clock, streams);
 		expect(await acceptClustered(fresh)).toMatchObject({ cost: 8n });
@@ -2285,7 +2333,7 @@ test("subscription completion sends PUBLISH_DONE on every supported draft", asyn
 
 			expect(await client.reader.u53()).toBe(SubscribeOk.id);
 			await SubscribeOk.decode(client.reader, version);
-			if (abort) track.abort(abort);
+			if (abort) track.halt(abort);
 			else {
 				track.finish();
 				track.close();
@@ -4119,7 +4167,7 @@ test("a resume looks its datagram track up again once its stream track aborted",
 	};
 	try {
 		await forward(2n, false);
-		track.abort(new Error("gone"));
+		track.halt(new Error("gone"));
 		// Only an abort evicts a track; its release settles asynchronously.
 		await Promise.resolve();
 		await forward(4n, true);

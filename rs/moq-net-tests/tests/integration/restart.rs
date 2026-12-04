@@ -779,17 +779,13 @@ impl Pool {
 	}
 }
 
-/// Subscribe to `path` through the claim. On moq-lite-07 the answer's exact route carries
-/// the claim's identity, so the first subscription continues on it. Older wires and
-/// moq-transport mint an identity per announcement, so the answer is another broadcast that
-/// resets the first subscription: wake the worker first and subscribe through the exact
-/// route.
-async fn claimed(version: Version, origin: &origin::Producer, path: &str) -> (broadcast::Consumer, track::Subscriber) {
-	if version != "moq-lite-07-wip".parse().unwrap() {
-		let cold = origin.consume().request(path, None).await.unwrap();
-		drop(cold.track("video").unwrap().subscribe(None).await);
-		settle().await;
-	}
+/// Subscribe to `path` through the claim. The answer's exact route carries an identity of
+/// its own, so it is another broadcast that resets the first subscription through the claim,
+/// on every wire: wake the worker first and subscribe through the exact route.
+async fn claimed(origin: &origin::Producer, path: &str) -> (broadcast::Consumer, track::Subscriber) {
+	let cold = origin.consume().request(path, None).await.unwrap();
+	drop(cold.track("video").unwrap().subscribe(None).await);
+	settle().await;
 	subscribe(origin, path).await
 }
 
@@ -806,11 +802,11 @@ async fn claim_restart(version: &str) {
 	let pool = Pool::new(&worker);
 	settle().await;
 
-	let (_sibling, mut sibling) = claimed(version, &edge, "pool/q").await;
+	let (_sibling, mut sibling) = claimed(&edge, "pool/q").await;
 	pool.write("pool/q", "q:0");
 	assert_eq!(read(&mut sibling).await, "q:0", "{version}");
 
-	let (old, mut first) = claimed(version, &edge, "pool/p").await;
+	let (old, mut first) = claimed(&edge, "pool/p").await;
 	for group in 0..3 {
 		pool.write("pool/p", &format!("old:{group}"));
 		assert_eq!(read(&mut first).await, format!("old:{group}"), "{version}");
@@ -819,7 +815,7 @@ async fn claim_restart(version: &str) {
 	pool.close("pool/p");
 	settle().await;
 
-	let (fresh, mut returning) = claimed(version, &edge, "pool/p").await;
+	let (fresh, mut returning) = claimed(&edge, "pool/p").await;
 	assert!(!fresh.is_clone(&old), "{version}: joined the old output");
 	assert_eq!(*pool.answered.borrow(), 3, "{version}: the worker was not asked again");
 	pool.write("pool/p", "new:0");

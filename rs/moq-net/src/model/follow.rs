@@ -11,8 +11,8 @@ use crate::{Error, Identity, Path, broadcast};
 /// and the cursor is rooted at the path, so it presents only the one a request resolves through,
 /// ranked as a request ranks them. Another route taking over is a
 /// [`Restart`](RouteKind::Restart), unless both carry the same identity: those serve one
-/// continuous stream, so it is an [`Update`](RouteKind::Update), as for a job's route
-/// continuing the prefix route it answered. An end followed by a start is a gap that ended any
+/// continuous stream, so it is an [`Update`](RouteKind::Update), as for a job's route that
+/// names its claim's identity. An end followed by a start is a gap that ended any
 /// request on the old route, even when both routes carry one identity. Routes beneath the path
 /// serve other broadcasts and are ignored.
 pub(crate) struct Follow {

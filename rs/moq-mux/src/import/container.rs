@@ -152,8 +152,8 @@ pub struct Finished<E: crate::container::ts::Catalog = ()> {
 }
 
 impl<E: crate::container::ts::Catalog> Finished<E> {
-	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
-	/// every group below its end finished.
+	/// Abort with `err` rather than dropping. Every media track already finished, so it keeps its
+	/// clean end.
 	pub fn abort(self, err: moq_net::Error) {
 		match self.inner {
 			FinishedImpl::Fmp4(finished) => finished.abort(err),

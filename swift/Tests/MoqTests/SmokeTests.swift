@@ -592,7 +592,7 @@ final class SmokeTests: XCTestCase {
         let request = try XCTUnwrap(requested)
         XCTAssertEqual(try request.path, "live/cam")
         let served = try request.route(hidden: true)
-        XCTAssertEqual(served.identity, dynamic.identity)
+        XCTAssertNotEqual(served.identity, dynamic.identity)
         let broadcast = served.broadcast
         XCTAssertTrue(broadcast === served.broadcast)
         // Only announcing answers the requester.
@@ -735,7 +735,6 @@ final class SmokeTests: XCTestCase {
             for try await header in group {
                 headers.append(header)
             }
-            XCTAssertEqual(group.index, 2)
         }
         XCTAssertEqual(starts, [0])
         XCTAssertEqual(headers.map(\.size), [3, 0])

@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10444](https://github.com/moq-dev/moq/issues/10444)): ✅ split the immediate [ES384 doc default](/quest/m3/auth-docs-es384.md) into `m3` and implement ML-DSA signing across Rust and JS (`@noble/post-quantum`, pure audited JS without WASM bundling), with no relay algorithm-denylist config flag (rejected: parking ML-DSA in `m5` until WebCrypto ships it; using a WASM build of `moq-auth` on JS; adding an optional relay `ES256`/`EdDSA` refusal flag).
+Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10444](https://github.com/moq-dev/moq/issues/10444)): ✅ split the immediate ES384 doc default (shipped) into `m3` and implement ML-DSA signing across Rust and JS (`@noble/post-quantum`, pure audited JS without WASM bundling), with no relay algorithm-denylist config flag (rejected: parking ML-DSA in `m5` until WebCrypto ships it; using a WASM build of `moq-auth` on JS; adding an optional relay `ES256`/`EdDSA` refusal flag).
 
 Changed 2026-12-03 (maintainer, review of [moq-dev/moq#10453](https://github.com/moq-dev/moq/pull/10453)): ✅ Rust uses `rind`'s `ml-dsa` feature, the crypto library `moq-auth` already runs on (rejected: `aws-lc-rs`, which left the workspace in the move to pure-Rust crypto; RustCrypto `ml-dsa`, a second crypto stack beside rind).
 
@@ -24,7 +24,3 @@ Public API: breaking in Rust: `KeyMaterial` (`rs/moq-auth/src/key.rs`, exposed a
 ## Closes
 
 - [#10444](https://github.com/moq-dev/moq/issues/10444)
-
-## Related
-
-- [Document ES384 as the asymmetric default for moq-auth](/quest/m3/auth-docs-es384.md) - immediate `m3` doc update from `#10444`
