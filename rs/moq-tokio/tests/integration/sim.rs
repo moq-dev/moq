@@ -446,11 +446,11 @@ fn webtransport_idle_timeout() {
 			web::Request::accept(conn).await.unwrap().ok().await.unwrap()
 		};
 		let connect = async {
-		let conn = client
-			.connect(&client_config, SERVER, "localhost")
-			.unwrap()
-			.await
-			.unwrap();
+			let conn = client
+				.connect(&client_config, SERVER, "localhost")
+				.unwrap()
+				.await
+				.unwrap();
 			web::Session::connect(conn, url::Url::parse("https://localhost/").unwrap())
 				.await
 				.unwrap()

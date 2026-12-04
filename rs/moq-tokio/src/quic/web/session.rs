@@ -1799,6 +1799,8 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn capsule_read_ends_quietly_with_connection() {
+		use moq_net::transport::Error as _;
+
 		let (client, server, _endpoints) = pair().await;
 
 		// A zero-length reserved frame, so the server sees the stream without a capsule.
@@ -1806,8 +1808,11 @@ mod tests {
 		send.write_all(&[0x21, 0x00][..]).await.unwrap();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		client.close(0u32.into(), "done");
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		let code = web_transport_proto::error_to_http3(42).try_into().unwrap();
+		client.close(code, "done");
+		let close = Arc::new(CloseReason::new(false));
+		Session::run_recv(server, recv, close.clone()).await;
+		assert_eq!(close.get().unwrap().session_error(), Some((42, "done".into())));
 		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
 	}
 
@@ -1823,7 +1828,7 @@ mod tests {
 		send.finish();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		Session::run_recv(server, recv, Arc::new(CloseReason::new(false))).await;
 		assert!(
 			logs_contain("failed to read capsule"),
 			"a truncated capsule stream was not reported"
