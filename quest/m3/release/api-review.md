@@ -117,6 +117,15 @@ removal). The final pass starts its source diff here instead. `kodecs-*`
 crates now publish from moq-dev/kodecs, so `just api-diff` here no longer
 sees VA-API or H.265: review their API in that repository.
 
+Third interim checkpoint (2026-12-04): [main at b0205e40a2](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c).
+All of the 2026-12-03 decisions except 2 landed as decided (decision 2 is in
+[moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492)); the draft
+review records the evidence and the new findings. The final pass starts its
+source diff here, reruns `just api-diff`, and re-reads #10492 and
+[moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446) as they land:
+#10492 settled on `finish`/`finish_at` plus a hard-stop `abort(err)`, so its
+cutoff API (`abort_at`, `cutoff()`, `SUBSCRIBE_ABORT`) never ships.
+
 The [maintainer's December 2 decision](https://github.com/moq-dev/moq/pull/10380#issuecomment-7362170249)
 approved five changes before 0.22.0. The [m2 planning PR](https://github.com/moq-dev/moq/pull/10396)
 assigns the implementation work.
