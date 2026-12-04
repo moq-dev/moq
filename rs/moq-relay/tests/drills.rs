@@ -1034,16 +1034,10 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 		Lane::Impaired => credit(lane, relay_config().quic),
 	};
 	// The gap FETCHes need history, which a moq-lite-05/06 copy never serves, so every
-	// session runs moq-lite-07, except that a moq-transport peer link carries the
-	// subscriber's session on moq-transport too.
-	// TODO: a moq-lite-07 subscriber behind a moq-transport peer link waits forever on
-	// groups its live subscription never accounts; run it on lite-07 once that is fixed.
+	// client session runs moq-lite-07.
 	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
-	let downstream = match link {
-		PeerLink::Transport => transport,
-		PeerLink::Steady | PeerLink::Flapping => lite07,
-	};
+	let downstream = lite07;
 	let mut config = relay_config();
 	config.quic = relay_quic();
 	config.listen.version = vec![lite07, transport];
