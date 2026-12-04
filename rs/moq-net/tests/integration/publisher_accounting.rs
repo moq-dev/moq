@@ -357,8 +357,13 @@ async fn check(case: Case<'_>) {
 		groups.sort();
 		groups
 	};
+	// The warm reader reads the newest group, so it needs one.
+	let grouped = (case.before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
 	for links in [0, 1, 2] {
 		for warm in [false, true] {
+			if warm && !grouped {
+				continue;
+			}
 			let (early, ordered, arrived) = read(&case, links, warm, unbounded).await;
 			if early != case.early || ordered != case.ordered || arrived != want_arrived {
 				wrong.push(format!(
@@ -488,6 +493,60 @@ async fn a_drop_between_appends() {
 		after: &[Step::Finish],
 		early: &["group 1", "gap 2..5 not found", "group 7"],
 		ordered: &["group 1", "gap 2..5 not found", "group 7", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish ends past the publisher's own drop above its newest group, skipping the keys
+/// between them it never produced, so the drop is a gap before the end on every path while the
+/// `Requests` handle that gave it is still held.
+#[kio::test]
+async fn a_finish_ends_past_its_own_drop() {
+	check(Case {
+		name: "finish past own drop",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Append(1), Step::DropGroups(4, 6)],
+		after: &[Step::Finish],
+		early: &["group 1"],
+		ordered: &["group 1", "gap 4..6 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish on a track that only dropped groups ends past them, skipping the keys below them.
+#[kio::test]
+async fn a_finish_ends_past_drops_alone() {
+	check(Case {
+		name: "finish past drops alone",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::DropGroups(1, 3)],
+		after: &[Step::Finish],
+		early: &[],
+		ordered: &["gap 1..3 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish after dropping only key 0 ends at 1. The drop comes once the readers parked: one
+/// before them reaches a relay's reader only at the end (moq-dev/moq#10214).
+#[kio::test]
+async fn a_finish_ends_past_a_dropped_first_key() {
+	check(Case {
+		name: "finish past dropped key 0",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[],
+		after: &[Step::DropGroups(0, 1), Step::Finish],
+		early: &[],
+		ordered: &["gap 0..1 not found", "end"],
 		join: None,
 	})
 	.await;
@@ -1048,8 +1107,7 @@ mod parity {
 			// Known divergences: a group created after its drop, which reaches only the readers the
 			// drop has not settled, as documented (moq-dev/moq#10454), and one created below a
 			// finished track's end, which an arrival reader of the publisher's own track holds back
-			// (moq-dev/moq#10455). A drop and an end that cross are refused, so `accepted` leaves
-			// those histories out.
+			// (moq-dev/moq#10455).
 			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
 				&& self.recreates(key)
 			{

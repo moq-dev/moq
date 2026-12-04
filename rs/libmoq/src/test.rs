@@ -2756,9 +2756,9 @@ fn raw_group_finish_at_sets_end_and_rejects_below_start() {
 }
 
 #[test]
-fn a_refused_track_finish_keeps_its_handle() {
+fn a_track_finish_ends_past_its_dropped_tail() {
 	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"a-refused-track-finish-keeps-its-handle");
+	let broadcast = publish_broadcast(origin, b"a-track-finish-ends-past-its-dropped-tail");
 	let name = b"dropped-tail";
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
@@ -2767,13 +2767,11 @@ fn a_refused_track_finish_keeps_its_handle() {
 	let group = id(append_group(track, 0));
 	assert_eq!(moq_publish_group_finish(group), 0);
 
-	// An end at the live edge would sit below the dropped group, so it is refused, and the
-	// handle can still declare one past it.
+	// The end lands past the dropped group, which a later drop can no longer reach past.
 	assert_eq!(moq_publish_requests_drop(dynamic, 1, 2), 0);
-	assert!(moq_publish_track_finish(track) < 0);
-	assert_eq!(moq_publish_track_finish_at(track, 2), 0);
-	assert!(moq_publish_requests_drop(dynamic, 2, 3) < 0, "past the end");
 	assert_eq!(moq_publish_track_finish(track), 0);
+	assert!(moq_publish_requests_drop(dynamic, 2, 3) < 0, "past the end");
+	assert_eq!(moq_publish_requests_drop(dynamic, 1, 2), 0);
 
 	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
 	assert_eq!(group_cb.recv_terminal(), 0);

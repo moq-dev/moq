@@ -200,6 +200,32 @@ test("a copy's drop past the end names nothing, as a relay past its SUBSCRIBE_EN
 	expect(await end).toBeUndefined();
 });
 
+test("finish ends past the publisher's own drops, skipping the keys up to them", async () => {
+	using clock = manual();
+	const cases: [string, bigint[], [bigint, bigint][], bigint, string[]][] = [
+		["no drops", [0n, 1n], [], 2n, ["group 0", "group 1"]],
+		["drops past the newest", [0n, 1n], [[2n, 4n]], 4n, ["group 0", "group 1", "gap 2..4 (not found)"]],
+		["a hole below the drop", [0n, 1n], [[3n, 4n]], 4n, ["group 0", "group 1", "gap 3..4 (not found)"]],
+		["drops only", [], [[1n, 3n]], 3n, ["gap 1..3 (not found)"]],
+		["a drop of key 0", [], [[0n, 1n]], 1n, ["gap 0..1 (not found)"]],
+		["a drop below the newest", [0n, 2n], [[1n, 2n]], 3n, ["group 0", "gap 1..2 (not found)", "group 2"]],
+	];
+	for (const [name, groups, drops, end, read] of cases) {
+		const local = new TrackProducer("test");
+		// Held throughout: readers end without waiting for it to go.
+		const requests = local.requests();
+		const reader = local.subscribe(withMax({ delay: { max: null } })).ordered();
+		for (const key of groups) put(local, key);
+		for (const [start, stop] of drops) requests.dropGroups(start, stop);
+		local.finish();
+		expect(items(reader), name).toEqual(read);
+		const done = reader.nextItem();
+		expect(await settlesWithin(done, clock), name).toBe(true);
+		expect(await done, name).toBeUndefined();
+		expect((await reader.finished()).group, name).toBe(end);
+	}
+});
+
 test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
 	const local = new TrackProducer("test");
 	const requests = local.requests();
@@ -209,7 +235,6 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	for (const end of [1n, 2n]) {
 		expect(() => local.finishAt({ group: end, frame: 0 })).toThrow(ProtocolViolation);
 	}
-	expect(() => local.finish()).toThrow(ProtocolViolation);
 
 	// An end past the drop is the publisher's: the drop is a gap before it.
 	local.finishAt({ group: 4n, frame: 0 });

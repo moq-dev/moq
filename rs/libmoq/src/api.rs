@@ -3852,8 +3852,8 @@ pub unsafe extern "C" fn moq_publish_datagrams_write(
 /// Finish a raw track and release its handle. No more groups or frames can be written.
 ///
 /// The broadcast keeps the finished track until it closes, so a late subscriber can still
-/// drain it. A failed finish keeps the handle, such as one refused at or below a group
-/// [moq_publish_requests_drop] gave up, which may still finish at a later end.
+/// drain it. The end lands past any group [moq_publish_requests_drop] gave up above the newest
+/// one.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

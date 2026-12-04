@@ -4905,6 +4905,53 @@ impl TrackState {
 		self.declare(end, TailState::Local, false)
 	}
 
+	/// End the track for [`Producer::finish`]: past its newest group, or past the highest group
+	/// this track's own publisher gave up above it with [`Requests::drop_groups`], so that drop
+	/// stays a gap before the end at every hop. A fill's miss there answers a reader that asked
+	/// past what the source had, so the end forgets it instead (see [`Self::declare`]). The keys
+	/// between the newest group and that drop the publisher never produced or gave up are
+	/// skipped, as an append past them would: finishing says nothing follows the newest group,
+	/// and a reader would otherwise wait on them for as long as the producer is held.
+	fn finish_local(&mut self) -> Result<()> {
+		let next = self.next_key();
+		let end = self.own_dropped_end(next).map_or(next, |end| end.max(next));
+		self.set_end(Position::group(end))?;
+		if next >= end {
+			return Ok(());
+		}
+		let mut holes = RangeSet::new();
+		holes.insert(next..end);
+		for run in self.produced.iter() {
+			holes.remove(run.clone());
+		}
+		for (run, _) in self.drops.overlapping(&(next..end)) {
+			holes.remove(run.clone());
+		}
+		for run in holes.iter().cloned().collect::<Vec<_>>() {
+			self.settle_run(run);
+		}
+		Ok(())
+	}
+
+	/// One past the highest group at or past `from` this track's own publisher gave up with
+	/// [`Requests::drop_groups`]. Those drops at or above `appended` are in `produced` (see
+	/// [`Self::record_settled`]), and a local track keeps every drop at or above its edge (see
+	/// [`Self::kept_drops`]).
+	fn own_dropped_end(&self, from: u64) -> Option<u64> {
+		if self.anchors.received() {
+			return None;
+		}
+		(self.produced.iter().rev())
+			.take_while(|run| run.end > from)
+			.find_map(|run| {
+				let run = run.start.max(from)..run.end;
+				(self.drops.overlapping(&run))
+					.filter(|(_, hole)| **hole != Hole::Skip)
+					.map(|(drop, _)| drop.end.min(run.end))
+					.last()
+			})
+	}
+
 	/// Refuse an end this track's own publisher declares at or below a group it gave up with
 	/// [`Requests::drop_groups`]: it contradicts itself. Every other drop there is forgotten
 	/// instead (see [`Self::declare`]): a copy's wire verdict, since refusing it would fail the
@@ -6794,13 +6841,15 @@ impl Producer {
 		Ok(())
 	}
 
-	/// End the track after its highest group, returning the [`Finished`] track: no group at
-	/// or above that end can be created, but an older group below it still can.
+	/// End the track after its highest group, or after the highest group
+	/// [`Requests::drop_groups`] gave up above it, returning the [`Finished`] track: no group at
+	/// or above that end can be created, but an older group below it still can. The keys
+	/// between the highest group and that drop that were never produced are skipped, so a
+	/// track that wrote groups 0 to 5 and dropped 8 and 9 ends at 10, with 6 and 7 skipped.
 	///
 	/// Other clones of this producer stay open handles, and refuse a group at or past the end
 	/// with [`Error::Closed`]. Fails with [`Error::Closed`] if the track already declared an
-	/// end, with [`Error::ProtocolViolation`] if [`Requests::drop_groups`] gave up a group at
-	/// or past it, or with the abort error.
+	/// end, or with the abort error.
 	pub fn finish(self) -> Result<Finished> {
 		self.finish_shared()?;
 		Ok(Finished { producer: self })
@@ -6820,7 +6869,6 @@ impl Producer {
 			return Ok(());
 		}
 		let mut state = self.modify()?;
-		let end = Position::group(state.next_key());
 		if let Outcome::Ending(declared) = &mut state.outcome
 			&& declared.tail.is_received()
 		{
@@ -6832,7 +6880,7 @@ impl Producer {
 			}
 			return Ok(());
 		}
-		state.set_end(end)
+		state.finish_local()
 	}
 
 	/// Declare the track's exclusive end, possibly ahead of the live edge.
@@ -29514,7 +29562,6 @@ mod test {
 				"an end at {end} sits at or below the drop"
 			);
 		}
-		assert!(matches!(producer.clone().finish(), Err(Error::ProtocolViolation)));
 		assert_eq!(producer.state.read().declared(), None, "nothing declared");
 
 		// An end past the drop is the publisher's: the drop is a gap before it.
@@ -29533,15 +29580,80 @@ mod test {
 			["group 0", "gap 1..3 (not found)", "group 3"],
 			"a refused drop records nothing"
 		);
+	}
+
+	/// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
+	/// skipping the keys up to it the publisher never produced, so readers end while its
+	/// `Requests` handle is still held. A fill's miss there moves nothing.
+	#[test]
+	#[cfg(feature = "async")]
+	fn finish_ends_past_its_own_drops() {
+		let every = || Subscription::default().with_max(None);
+		type Case = (
+			&'static str,
+			&'static [u64],
+			&'static [ops::Range<u64>],
+			u64,
+			&'static [&'static str],
+		);
+		let cases: &[Case] = &[
+			("no drops", &[0, 1], &[], 2, &["group 0", "group 1"]),
+			(
+				"drops past the newest",
+				&[0, 1],
+				&[2..4],
+				4,
+				&["group 0", "group 1", "gap 2..4 (not found)"],
+			),
+			(
+				"a hole below the drop",
+				&[0, 1],
+				&[3..4],
+				4,
+				&["group 0", "group 1", "gap 3..4 (not found)"],
+			),
+			("drops only", &[], &[1..3], 3, &["gap 1..3 (not found)"]),
+			("a drop of key 0", &[], &[0..1], 1, &["gap 0..1 (not found)"]),
+			(
+				"a drop below the newest",
+				&[0, 2],
+				&[1..2],
+				3,
+				&["group 0", "gap 1..2 (not found)", "group 2"],
+			),
+		];
+		for (name, groups, drops, end, read) in cases {
+			let producer = track_producer("test", None);
+			let requests = producer.requests();
+			let mut ordered = producer.subscribe(every()).ordered();
+			for key in *groups {
+				put(&producer, *key, None);
+			}
+			for run in *drops {
+				requests.drop_groups(run.clone()).unwrap();
+			}
+			let _finished = producer.clone().finish().unwrap();
+			assert_eq!(producer.state.read().declared(), Some(Position::group(*end)), "{name}");
+			assert_eq!(items(&mut ordered), *read, "{name}: ends with the handle held");
+		}
+
+		// A key the finish skipped is never produced: appending there is refused.
+		let producer = track_producer("test", None);
+		let requests = producer.requests();
+		put(&producer, 0, None);
+		requests.drop_groups(3..4).unwrap();
+		let _finished = producer.clone().finish().unwrap();
+		assert!(matches!(producer.append_key(1), Err(Error::Skipped)));
 
 		// A fill's miss past the newest group answers a reader that asked past what the source
-		// had, not the publisher: the end forgets it rather than refusing.
+		// had, not the publisher: the end stays after the newest group and forgets it.
 		let producer = track_producer("test", None);
 		let _requests = producer.requests();
-		let mut ordered = producer.subscribe(replay()).ordered();
+		let mut ordered = producer.subscribe(every()).ordered();
 		put(&producer, 0, None);
 		producer.give_up(3..4, Hole::Drop);
-		let _producer = producer.finish().unwrap();
+		let _finished = producer.clone().finish().unwrap();
+		assert_eq!(producer.state.read().declared(), Some(Position::group(1)));
 		assert_eq!(items(&mut ordered), ["group 0"], "the miss is no gap past the end");
 	}
 

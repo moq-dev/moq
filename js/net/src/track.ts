@@ -3685,19 +3685,47 @@ export class Producer {
 	}
 
 	/**
-	 * Declare the track's end after the highest key written, returning it as {@link Finished}.
-	 * A no-op once an end is declared or the track closed, so a cleanup path can finish whatever
+	 * Declare the track's end after the highest key written, or after the highest group
+	 * {@link Requests.dropGroups} gave up above it, returning it as {@link Finished}. The keys
+	 * between the highest key written and that drop that were never produced are skipped, so a
+	 * track that wrote groups 0 to 5 and dropped 8 and 9 ends at 10, with 6 and 7 skipped. A
+	 * no-op once an end is declared or the track closed, so a cleanup path can finish whatever
 	 * the track's state. A track that closed first keeps its outcome and declares no end, so its
 	 * readers' `finished()` rejects.
 	 *
 	 * Not terminal: groups below the end may still be written. Readers end once the live edge
-	 * reaches it. Throws, declaring nothing, if {@link Requests.dropGroups} gave up a group at or
-	 * past that end.
+	 * reaches it.
 	 */
 	finish(): Finished {
-		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
-			this.finishAt({ group: this.#received, frame: 0 });
+		if (this.#state.end.peek() !== undefined || this.#state.closed.peek() !== undefined) return this;
+		// Past the publisher's own drop above the newest group, so it stays a gap before the end at
+		// every hop. The keys up to it the publisher never produced are skipped, as an append past
+		// them would, or a reader would wait on them while the producer is held. Mirrors the Rust
+		// `TrackState::finish_local`.
+		const next = this.#received;
+		const end = max(next, this.#ownDroppedEnd(next) ?? next);
+		this.finishAt({ group: end, frame: 0 });
+		if (end > next) {
+			const kept = this.#kept(next, end);
+			for (const run of this.#state.drops.overlapping(next, end)) insertRun(kept, run.start, run.end);
+			for (const gap of runGaps(kept, next, end)) this.#settleRun(gap.start, gap.end, skipHole());
+		}
 		return this;
+	}
+
+	// One past the highest group at or past `from` this track's own publisher gave up with
+	// `Requests.dropGroups`: those at or above `#appended` are in `#produced` (see
+	// `#keepSettled`). Mirrors the Rust `TrackState::own_dropped_end`.
+	#ownDroppedEnd(from: bigint): bigint | undefined {
+		if (this.#copy) return undefined;
+		for (let i = this.#produced.length - 1; i >= 0; i--) {
+			const run = this.#produced[i];
+			if (run.end <= from) return undefined;
+			const own = this.#state.drops.overlapping(max(run.start, from), run.end).filter((drop) => drop.reason !== "skip");
+			const last = own.at(-1);
+			if (last) return min(last.end, run.end);
+		}
+		return undefined;
 	}
 
 	/**
