@@ -3,3 +3,9 @@
 # generated forced end is `end()` so it doesn't collide with it.
 [bindings.kotlin.rename]
 "MoqBroadcastProducer.close" = "end"
+
+# A track or datagram producer's exported `close()` releases its track, which is
+# exactly what Kotlin's AutoCloseable `close()` already does by releasing the
+# handle, so Kotlin keeps only that one.
+[bindings.kotlin]
+exclude = ["MoqTrackProducer.close", "MoqDatagramProducer.close"]

@@ -163,9 +163,10 @@ func (d *TrackDemand) Wanted() bool {
 	return d.inner.Wanted()
 }
 
-// WantedChanged blocks until Wanted changes and returns it. The first call returns at once.
-// End a track nobody wants by closing its producer once this returns false: a
-// reader that joined since is served by the next request for the track while a request handler is live.
+// WantedChanged blocks until Wanted changes and returns it. The first call returns at once. End a
+// track nobody wants by closing its producer once this returns false: a reader that joined since
+// reads Dropped, unless the producer served a track request and a request handler is live, which
+// the next request for the track then serves.
 func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 	return d.inner.WantedChanged(ctx)
 }
@@ -226,14 +227,10 @@ func (t *TrackProducer) Largest() (*Position, error) {
 	return t.inner.Largest()
 }
 
-// Abort closes the track with an application error code.
-func (t *TrackProducer) Abort(errorCode uint16) error {
-	return t.inner.Abort(errorCode)
-}
-
-// Close releases the producer on the calling goroutine without finishing its track: a
-// track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
+// Close releases the producer on the calling goroutine without finishing its track: a track nobody
+// wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
+// request and a request handler is live, which the next request for it then serves. The producer is
+// unusable afterwards.
 func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
@@ -250,7 +247,8 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 	return &TrackConsumer{inner: inner}, nil
 }
 
-// Finish ends the track at the live edge. The handle remains so Abort can still run.
+// Finish ends the track at the live edge. The handle remains for groups below its end until
+// Close.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }

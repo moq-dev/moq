@@ -1052,8 +1052,7 @@ struct MediaStreamProducer {
 ///
 /// Released before its finish, it ends each track with `Dropped` (a remote reader sees `Internal`):
 /// its input stopped mid-stream, and it serves no on-demand track. Still open when its broadcast
-/// closes, it ends them with `Unroutable`, which a moq-transport reader sees as `Internal`: its
-/// wire has no such code.
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaContainerProducer {
 	driver: crate::ffi::Background,
@@ -1064,10 +1063,10 @@ pub struct MoqMediaContainerProducer {
 /// Imports complete encoded frames onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackProducer {
 	inner: std::sync::Mutex<Option<MediaProducer>>,
@@ -1077,41 +1076,37 @@ pub struct MoqMediaTrackProducer {
 /// Imports a video byte stream onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackStreamProducer {
 	inner: std::sync::Mutex<Option<MediaStreamProducer>>,
 	children: Children,
 }
 
-// A media handle closed with its broadcast before its finish ends its tracks with the close's
-// cause. A released track handle lets its track end the way a dropped track does; a released
-// container ends its tracks with `Dropped`, since its importer would otherwise finish them as if
-// the input had ended, and it serves no on-demand track.
+// A media handle closed with its broadcast before its finish releases its importer, as dropping
+// the handle does.
 impl Child for MoqMediaContainerProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(container) = self.inner.lock().unwrap().take() {
-			container.import.abort(err);
-		}
+		let container = self.inner.lock().unwrap().take();
+		drop(container);
 	}
 }
 
 impl Drop for MoqMediaContainerProducer {
 	fn drop(&mut self) {
-		self.abort(moq_net::Error::Dropped);
+		Child::close(self);
 	}
 }
 
 impl Child for MoqMediaTrackProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(media) = self.inner.lock().unwrap().take() {
-			media.import.abort(err);
-		}
+		let media = self.inner.lock().unwrap().take();
+		drop(media);
 	}
 }
 
@@ -1123,11 +1118,10 @@ impl Drop for MoqMediaTrackProducer {
 }
 
 impl Child for MoqMediaTrackStreamProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(media) = self.inner.lock().unwrap().take() {
-			media.import.abort(err);
-		}
+		let media = self.inner.lock().unwrap().take();
+		drop(media);
 	}
 }
 

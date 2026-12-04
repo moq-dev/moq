@@ -129,8 +129,9 @@ class TrackDemand:
         """Wait for ``wanted`` to change and return it. The first call returns at once.
 
         End a track nobody wants by dropping every reference to its producer (``del producer``)
-        once this returns ``False``: a reader that joined since is served by the next request
-        for the track while a request handler is live.
+        once this returns ``False``: a reader that joined since reads ``Dropped``, unless the
+        producer served a track request and a request handler is live, which the next request
+        for the track then serves.
         """
         return await self._inner.wanted_changed()
 
@@ -192,14 +193,20 @@ class TrackProducer:
 
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
 
-    def abort(self, error_code: int) -> None:
-        """Abort this track with an application error code."""
-        self._inner.abort(error_code)
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        A track nobody wants ends cleanly, and a reader that still does reads ``Dropped`` unless
+        this track served a request, which the broadcast's next request for it then serves while a
+        request handler is live. A finished track lives on in its broadcast. Later calls raise
+        ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
-        The handle remains so :meth:`abort` can still run.
+        The handle remains for groups below the end until :meth:`close`.
         """
         self._inner.finish()
 

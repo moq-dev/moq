@@ -3903,24 +3903,15 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 	})
 }
 
-/// Abort a raw track with an application error code.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_abort(track: u32, error_code: u16) -> i32 {
-	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_abort(track, error_code)
-	})
-}
-
-/// Release a raw track handle without finishing or aborting it.
+/// Release a raw track handle without finishing it.
 ///
 /// This is how an on-demand publisher ends a track once its [moq_publish_track_demand] watcher
 /// reports `MOQ_DEMAND_UNWANTED`: a track nobody wants ends cleanly, and a subscriber that joined
-/// since is served by the broadcast's next track request ([moq_publish_requests]), or fails
-/// without a live handler, or when this handle served such a request and no subscriber joined
-/// since. A live [moq_publish_track_requests] handler on the track keeps it open like another
-/// handle, so cancel it with [moq_publish_requests_cancel] too. Returns zero, or a negative
-/// code if the handle is unknown.
+/// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
+/// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
+/// per join so a handler failing every time cannot loop. A live [moq_publish_track_requests]
+/// handler on the track keeps it open like another handle, so cancel it with
+/// [moq_publish_requests_cancel] too. Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {

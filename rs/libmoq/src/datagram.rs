@@ -57,14 +57,11 @@ pub extern "C" fn moq_publish_datagrams_finish(producer: u32) -> i32 {
 	ffi::enter(|| State::lock().publish.datagrams_finish(ffi::parse_id(producer)?))
 }
 
-/// Abort the datagram track with an application error and release its producer.
+/// Release the datagram producer without finishing its track: readers end with a drop, and its
+/// demand watchers end with zero. Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_datagrams_abort(producer: u32, error_code: u16) -> i32 {
-	ffi::enter(|| {
-		State::lock()
-			.publish
-			.datagrams_abort(ffi::parse_id(producer)?, error_code)
-	})
+pub extern "C" fn moq_publish_datagrams_free(producer: u32) -> i32 {
+	ffi::enter(|| State::lock().publish.datagrams_free(ffi::parse_id(producer)?))
 }
 
 unsafe fn priority(value: Option<i8>, present: *mut bool, out: *mut i8) -> Result<(), Error> {

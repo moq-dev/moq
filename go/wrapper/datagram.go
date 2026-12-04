@@ -60,8 +60,9 @@ func (p *DatagramProducer) PriorityChanged(ctx context.Context, last *int8) (*in
 // Finish ends the track; existing consumers drain their unread datagrams.
 func (p *DatagramProducer) Finish() error { return p.inner.Finish() }
 
-// Abort ends the track with an application error and discards unread datagrams.
-func (p *DatagramProducer) Abort(code uint16) error { return p.inner.Abort(code) }
+// Close releases the producer on the calling goroutine without finishing its track: readers
+// end with ErrDropped. The producer is unusable afterwards.
+func (p *DatagramProducer) Close() { p.inner.Destroy() }
 
 // DatagramConsumer reads live datagrams in arrival order from its own cursor.
 type DatagramConsumer struct{ inner *ffi.MoqDatagramConsumer }

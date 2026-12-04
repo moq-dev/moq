@@ -311,15 +311,6 @@ pub(crate) struct VideoEncoder {
 	children: crate::publish::Children,
 }
 
-impl crate::publish::Abort for Shared<VideoEncoder> {
-	fn abort(self, err: moq_net::Error) {
-		// The encoder and the bandwidth claim close with the producer.
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 /// A delivered frame: the decoded picture, retained until its id is freed, and
 /// the packed pixels [`moq_decode_video_read`] produces from it on first use.
 ///
