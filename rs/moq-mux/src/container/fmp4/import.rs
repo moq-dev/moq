@@ -168,9 +168,6 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 
 	track: moq_net::track::Producer,
 	group: Option<moq_net::group::Producer>,
-	/// A group a cut closed, which holds every sample it will and finishes once the next group
-	/// opens or nothing follows (see [`Passthrough::close`]).
-	closed: Option<moq_net::group::Producer>,
 
 	// Where the fragments planned so far leave the track, which [`Passthrough::plan`] advances
 	// before they are written, so each fragment of a moof is planned after the ones before it.
@@ -185,10 +182,6 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	/// The newest sample of every group before the latest one: every sample of the latest group
 	/// presents after it.
 	ceiling: Option<Timestamp>,
-	/// Where the latest group's last sample ends, which its GROUP_END declares, so a reader times
-	/// that sample as this source does rather than by the next group's start; `None` when a sample
-	/// left its end unknown.
-	reached: Option<Timestamp>,
 	/// The latest sync sample planned, whose leading pictures are the samples after it presenting
 	/// before it.
 	keyframe: Option<Timestamp>,
@@ -226,47 +219,21 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 
 	/// Close the open group, so the next fragment opens one at its own timestamp.
 	/// `end` is where its media stops, when known, which the bitrate estimate divides by.
-	///
-	/// The group itself finishes once the next one opens, or the track ends (see
-	/// [`end_group`](Self::end_group)): only then is it known where the next group starts, which
-	/// its GROUP_END may not pass, as after a sample overshooting it or a discontinuity restating
-	/// a time inside it.
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
 		self.open = false;
-		if let Some(group) = self.group.take() {
-			self.closed = Some(group);
-		}
 		self.estimator.cut(end);
-		self.publish_estimate()
-	}
-
-	/// Finish `group` whole at its last sample's end, or at `next`, the start of the group after
-	/// it, when that is earlier: a span never holds another group's start. Without either, or
-	/// when that falls below its frames (a discontinuity restating an earlier time), it finishes
-	/// with no end, and the next group's start times its last sample.
-	fn end_group(&mut self, group: moq_net::group::Producer, next: Option<Timestamp>) -> crate::Result<()> {
-		let end = match (self.reached.take(), next) {
-			(Some(reached), Some(next)) => Some(crate::container::earlier(reached, next)),
-			(reached, _) => reached,
-		};
-		let end = end
-			.and_then(|end| crate::start::end(&self.track, group.start, end))
-			.filter(|end| group.latest().is_none_or(|latest| latest.value() <= end.value()));
-		match end {
-			Some(end) => group.finish_at(end.value())?,
-			None => group.finish()?,
-		};
+		self.publish_estimate()?;
+		if let Some(group) = self.group.take() {
+			group.finish()?;
+		}
 		Ok(())
 	}
 
 	/// Close the open group and finish the track, or abort both with the cause when that fails.
 	fn finish(&mut self) -> crate::Result<()> {
 		// The importer keeps its own clone, whose appends the end refuses.
-		// Nothing follows the track's last group, so it ends at its last sample.
-		let last = self.closed.take().or(self.group.take());
-		if let Err(err) = last
-			.map_or(Ok(()), |group| self.end_group(group, None))
-			.and_then(|()| self.close(None))
+		if let Err(err) = self
+			.close(None)
 			.and_then(|()| Ok(self.track.clone().finish().map(drop)?))
 		{
 			// Held through the track's abort, which ends the open group with the cause too.
@@ -313,9 +280,6 @@ struct Sample {
 	pts: u64,
 	/// Presentation time once the edit list applies, at the track's scale.
 	timestamp: Timestamp,
-	/// Where its presentation ends: past `timestamp` by its duration, or the track's shortest
-	/// declared one, else at `timestamp` when neither is known.
-	end: Timestamp,
 	duration: Option<u32>,
 	flags: u32,
 	sync: bool,
@@ -733,13 +697,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			rendition,
 			track,
 			group: None,
-			closed: None,
 			open: false,
 			start: None,
 			key: None,
 			newest: None,
 			ceiling: None,
-			reached: None,
 			keyframe: None,
 			tainted: false,
 			member,
@@ -1601,7 +1563,6 @@ impl<E: crate::catalog::hang::CatalogExt> Fmp4Track<E> {
 					dts,
 					pts,
 					timestamp,
-					end: sample_end,
 					duration,
 					flags: sample.flags,
 					sync: sample.is_sync(),
@@ -1849,28 +1810,18 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 				tracing::debug!(dropped, "dropping samples that present before an earlier group ends");
 				self.sent.skip(dropped as u64);
 				run.dropped = true;
-				let Some(first) = run.samples.first() else {
+				let mut timestamps = run.samples.iter().map(|sample| sample.timestamp);
+				let Some(first) = timestamps.next() else {
 					return Ok(None);
 				};
-				// The end too, from the durations [`kept`] writes: each kept sample lasts until the
-				// next kept one decodes, and the last keeps its own. A dropped picture's reach is
-				// not the group's, which its GROUP_END says.
-				let (mut earliest, mut latest, mut end) = (first.timestamp, first.timestamp, first.timestamp);
-				for (index, sample) in run.samples.iter().enumerate() {
-					let reach = match (run.samples.get(index + 1), sample.timestamp.scale()) {
-						(Some(next), Some(scale)) => {
-							let written = next.dts.checked_sub(sample.dts).ok_or(Error::PtsOverflow)?;
-							sample.timestamp.checked_add(Timestamp::new(written, scale)?)?
-						}
-						_ => sample.end,
-					};
-					earliest = crate::container::earlier(earliest, sample.timestamp);
-					latest = crate::container::later(latest, sample.timestamp);
-					end = crate::container::later(end, reach);
-				}
+				let (earliest, latest) = timestamps.fold((first, first), |(min, max), timestamp| {
+					(
+						crate::container::earlier(min, timestamp),
+						crate::container::later(max, timestamp),
+					)
+				});
 				run.earliest = earliest;
 				run.latest = latest;
-				run.end = end;
 			}
 		}
 
@@ -1918,8 +1869,8 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		};
 		let mut writer = match land {
 			Land::Opens => {
-				if let Some(prev) = self.closed.take().or(self.group.take()) {
-					self.end_group(prev, Some(timestamp))?;
+				if let Some(prev) = self.group.take() {
+					prev.finish()?;
 				}
 				// Close the previous group for the bitrate estimator (used only when the
 				// descriptor didn't declare a bitrate).
@@ -1938,15 +1889,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		let run = &pending.run;
 		let timestamp = pending.placement.offset.apply(run.earliest)?;
 		let end = pending.placement.offset.apply(run.end)?;
-		// A sample ending past where it starts says where it ends; one that doesn't leaves the
-		// group's end unknown.
-		self.reached = match run.end > run.latest {
-			true => Some(
-				self.reached
-					.map_or(end, |reached| crate::container::later(reached, end)),
-			),
-			false => None,
-		};
 
 		// Audio is always independently decodable; video counts the IDRs it carries.
 		let keyframes = match kind {
@@ -2087,11 +2029,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in std::mem::take(&mut self.tracks).into_values() {
 			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => {
 				let group = passthrough.group.take();
-				// A group a cut closed holds every sample it will, only waiting on the next group's
-				// start: nothing follows now, so it ends whole at its last sample.
-				if let Some(closed) = passthrough.closed.take() {
-					let _ = passthrough.end_group(closed, None);
-				}
 				let _ = passthrough.track.abort(err.clone());
 				drop(group);
 			});
@@ -2179,9 +2116,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Apply the controls deferred while a fragment was publishing, in the order HLS issues them.
 	///
 	/// An audio-only segment that now carries a join closes here, at the end of the fragment that
-	/// filled it, so the relay sees each group finish without waiting for the next fragment. A
-	/// passthrough group then finishes once the next opens, which its GROUP_END may not pass
-	/// (see [`Passthrough::close`]).
+	/// filled it, so the relay sees each group finish without waiting for the next fragment.
 	fn settle(&mut self) -> Result<()> {
 		let full = self
 			.tracks
@@ -2815,12 +2750,7 @@ mod tests {
 			import.discontinuity().unwrap();
 			import.rejoin().unwrap();
 			import.decode(&sample[SIZE / 2..]).unwrap();
-			// A passthrough group finishes once the next opens, which its GROUP_END may not pass.
-			let mut closed = Vec::new();
-			if !passthrough {
-				closed = groups(&mut consumer);
-				assert_eq!(closed, [(0, Some(1))]);
-			}
+			assert_eq!(groups(&mut consumer), [(0, Some(1))], "passthrough: {passthrough}");
 			// The discontinuity lets the next fragment restate a decode time inside the last
 			// fragment, past its start: group starts strictly increase.
 			import
@@ -2831,8 +2761,7 @@ mod tests {
 			// The rejoined group is keyed by its own fragment: 512 ticks of the 22.05 kHz track
 			// passed through, or that in the unwrapped track's microseconds.
 			let start = if passthrough { 512 } else { 23_219 };
-			closed.extend(groups(&mut consumer));
-			assert_eq!(closed, [(0, Some(1)), (start, Some(1))], "passthrough: {passthrough}");
+			assert_eq!(groups(&mut consumer), [(start, Some(1))], "passthrough: {passthrough}");
 		}
 	}
 
@@ -2896,81 +2825,6 @@ mod tests {
 		assert_eq!(groups(&mut consumer), [(0, Some(1)), (start(&consumer, 4410), Some(1))]);
 	}
 
-	/// A passthrough group declares its GROUP_END where its last sample ends, so a pause after it
-	/// is not its content, and a reader times that sample as the source does. It finishes once the
-	/// next group opens, so a sample overshooting that group's start ends the group there instead:
-	/// no group starts inside another's span.
-	#[test]
-	fn a_passthrough_group_ends_at_its_last_sample() {
-		use futures::FutureExt;
-		const SIZE: usize = 64;
-		let (mut import, id, _) = initialized(true);
-		let mut consumer = replay(&import.tracks[&id].output);
-		let mut fragment = |decode_time: u64, duration: u32| {
-			import
-				.decode(&media_header_lasting(
-					id,
-					decode_time,
-					duration,
-					&[0],
-					SIZE as u32,
-					Some(SIZE),
-				))
-				.unwrap();
-			import.decode(&[0xA5; SIZE]).unwrap();
-		};
-		// 100 ms fills the join, which closes the group, and the media pauses for 900 ms.
-		fragment(0, 4410);
-		// 200 ms after the pause, its sample lasting past where the next fragment starts.
-		fragment(44_100, 8820);
-		fragment(52_000, 4410);
-		let _finished = import.finish().unwrap();
-
-		let mut ends = Vec::new();
-		while let Some(group) = consumer.recv_group().now_or_never().and_then(|r| r.ok().flatten()) {
-			ends.push((group.start, group.end()));
-		}
-		let at = |ticks| start(&consumer, ticks);
-		assert_eq!(
-			ends,
-			[
-				(0, Some(at(4410))),
-				(at(44_100), Some(at(52_000))),
-				(at(52_000), Some(at(56_410)))
-			]
-		);
-	}
-
-	/// A passthrough group a cut closed holds every sample it will, so an abort before the next
-	/// group opens, even once the next is planned, ends it whole at its last sample rather than
-	/// failing it with the abort.
-	#[test]
-	fn an_abort_ends_a_closed_passthrough_group_whole() {
-		use futures::FutureExt;
-		const SIZE: usize = 64;
-		let (mut import, id, _) = initialized(true);
-		let mut consumer = replay(&import.tracks[&id].output);
-		// 100 ms fills the join, which closes the group.
-		import
-			.decode(&media_header_lasting(id, 0, 4410, &[0], SIZE as u32, Some(SIZE)))
-			.unwrap();
-		import.decode(&[0xA5; SIZE]).unwrap();
-		// The next fragment is planned, but fails before its payload arrives.
-		import
-			.decode(&media_header_lasting(id, 4410, 4410, &[0], SIZE as u32, Some(SIZE)))
-			.unwrap();
-		import.abort(moq_net::Error::Transport("source failed".into()));
-
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.and_then(|r| r.ok().flatten())
-			.expect("the closed group");
-		assert!(matches!(group.next_frame().now_or_never(), Some(Ok(Some(_)))));
-		assert!(matches!(group.next_frame().now_or_never(), Some(Ok(None))));
-		assert_eq!(group.end(), Some(start(&consumer, 4410)));
-	}
-
 	/// Each audio track's group fills from its own first fragment, so one track lagging another's
 	/// clock never holds the shared segment open past a join.
 	#[test]
@@ -2995,8 +2849,7 @@ mod tests {
 	}
 
 	/// Audio-only fragments of one 23 ms sample, as ffmpeg's `-frag_duration` writes them, share a
-	/// group until it carries 100 ms, and the fragment that fills it closes it: at once, or for
-	/// passthrough once the next group opens, whose start its GROUP_END may not pass.
+	/// group until it carries 100 ms, and the fragment that fills it closes it at once.
 	#[test]
 	fn audio_only_fragments_share_a_group_until_it_fills() {
 		const SIZE: usize = 64;
@@ -3009,13 +2862,8 @@ mod tests {
 					.unwrap();
 				import.decode(&[0xA5; SIZE]).unwrap();
 			}
-			// Five fragments carry 116 ms, so the group is already closed. A passthrough group finishes
-			// once the next opens, which its GROUP_END may not pass.
-			let mut closed = Vec::new();
-			if !passthrough {
-				closed = groups(&mut consumer);
-				assert_eq!(closed, [(0, Some(5))]);
-			}
+			// Five fragments carry 116 ms, so the group is already closed.
+			assert_eq!(groups(&mut consumer), [(0, Some(5))], "passthrough: {passthrough}");
 			for fragment in 5..7 {
 				import
 					.decode(&media_header(id, fragment * 1024, &[0], SIZE as u32, Some(SIZE)))
@@ -3023,9 +2871,8 @@ mod tests {
 				import.decode(&[0xA5; SIZE]).unwrap();
 			}
 			let _finished = import.finish().unwrap();
-			closed.extend(groups(&mut consumer));
 			let second = start(&consumer, 5 * 1024);
-			assert_eq!(closed, [(0, Some(5)), (second, Some(2))], "passthrough: {passthrough}");
+			assert_eq!(groups(&mut consumer), [(second, Some(2))], "passthrough: {passthrough}");
 		}
 	}
 
