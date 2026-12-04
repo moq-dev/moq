@@ -1272,8 +1272,9 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Track, timeline: &Timeline) -> mp
 	}
 
 	let sizes: Vec<u32> = track.samples.iter().map(|sample| sample.size).collect();
+	// A shared size of zero means a table of sizes follows, so empty samples are listed one by one.
 	let stsz = match sizes.first() {
-		Some(&size) if sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
+		Some(&size) if size != 0 && sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
 			count: sizes.len() as u32,
 			size,
 		},
