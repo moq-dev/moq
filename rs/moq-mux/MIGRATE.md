@@ -119,10 +119,15 @@ Replace `consumer.set_max_delay(d)` with `consumer.set_delay(Delay::default().wi
 `json::Config::compression` and `with_compression` are removed: create the track with `moq_net::track::Info::default().with_compression(moq_net::track::Compression::Deflate)` instead. `Error::UnsupportedCompression` and `Error::Flate` are gone with them.
 The `binary` module and `catalog::Producer::binary_snapshot` and `binary_stream` are deleted, along with the moq-flate dependency: publish opaque bytes on a plain track, or JSON through `json_snapshot` and `json_stream`.
 
-### A decoder identity change publishes a new track ([#7110](https://github.com/moq-dev/moq/pull/7110))
+### A rendition identity change publishes a new track ([#7110](https://github.com/moq-dev/moq/pull/7110))
 
-A rendition never changes its identity in place: `codec`, `description`, `container`, `display_aspect_width`/`display_aspect_height`, and `interlaced` for video, and `codec`, `description`, `container`, `sample_rate`, and `channel_count` for audio (see `hang::catalog::VideoConfig::same_identity`).
-`container::Producer::set`, `replace`, and `stage` refuse such a change with `Error::IdentityChanged`; every other field still updates in place.
+A rendition's identity stays fixed for its track name.
+
+- Video uses `codec`, `description`, `container`, `display_aspect_width`, `display_aspect_height`, and `interlaced`.
+- Audio uses `codec`, `description`, `container`, `sample_rate`, and `channel_count`.
+- Text uses `format` and `container`.
+
+`container::Producer::set` returns `Error::IdentityChanged` for an in-place identity change. Publish the new configuration under a fresh track name.
 The codec importers (H.264, H.265, AV1, VP8, VP9) publish a stream whose identity changes, such as a new SPS profile or level, or a new avcC, under the next free `<name>/<n>` and finish the old track.
 TS AAC, MP2, AC-3, and E-AC-3, and FLV in-band audio start a new track when a frame header changes the format instead of ignoring it.
 Read `name()`, `demand()`, and `track()` from the importer after each write rather than caching them.
