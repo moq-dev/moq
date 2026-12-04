@@ -245,9 +245,10 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 		let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
 
 		// Only a source that finished finishes the track; every other ending aborts it.
-		// A rung retired, closed, or cut off from its source can have its name served
-		// again, and that serve starts over, so a finish here would declare an end below
-		// groups a relay still caches for the name. An abort declares no end.
+		// A rung closed or cut off from its source can have its name served again, and
+		// that serve starts over, so a finish here would declare an end below groups a
+		// relay still caches for the name. An abort declares no end. A retired rung's name
+		// is never minted again, so it ends for good with NotFound.
 		//
 		// Finished here rather than in `live`, because the boundary is only known once
 		// no fetch can still claim a group. `finish` sets the exclusive boundary one
@@ -263,7 +264,8 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 			}
 			(Ok(Ended::Retired), Ok(())) => {
 				serving.0 = None;
-				producer.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))?;
+				// Already closed if the name was served anew or its last consumer left meanwhile.
+				let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				Ok(())
 			}
 			// `serving` aborts the track on drop, so subscribers see an end rather than a stall.
@@ -821,9 +823,14 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 		located = locate(&track, fill, sequence, time) => located,
 		// Placing a time waits on the source's next group while it holds none, and a key past its
 		// newest group on the source producing it, which a retired rung's drain can't. Nothing
-		// says the source lacks it, so it is refused as never produced here, not dropped.
+		// says the source lacks it, so it is refused, not dropped: a key past the edge as never
+		// produced here, and a time retryably, since the source may already hold its group.
 		() = retire.fired(), if time || ahead => {
-			refuse(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			let refusal = match ahead {
+				true => moq_net::StreamError::NotFound,
+				false => moq_net::StreamError::Cancel,
+			};
+			refuse(moq_net::Error::Stream(refusal));
 			return Ok(());
 		}
 	};
