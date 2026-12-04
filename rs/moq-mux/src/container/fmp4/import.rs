@@ -2037,7 +2037,10 @@ mod tests {
 			};
 			let header = media_header(id, 0, &[4, 0], 4, Some(8));
 			let err = import.decode(&header).unwrap_err();
-			assert!(matches!(err, crate::Error::Cmaf(Error::BackwardsDataOffset)), "{err:?}");
+			assert!(
+				matches!(err, crate::Error::Isobmff(Error::BackwardsDataOffset)),
+				"{err:?}"
+			);
 			assert!(consumer.recv_group().now_or_never().is_none());
 			assert_eq!(import.decode(&[0xA5; 8]).unwrap_err().to_string(), err.to_string());
 			let _finished = import.finish().unwrap();
@@ -2091,7 +2094,7 @@ mod tests {
 				}
 				let err = import.decode(&[*last]).unwrap_err();
 				assert!(
-					matches!(err, crate::Error::Cmaf(Error::MetadataTooLarge { size: refused, .. }) if refused == size),
+					matches!(err, crate::Error::Isobmff(Error::MetadataTooLarge { size: refused, .. }) if refused == size),
 					"{kind:?}: {err:?}"
 				);
 				assert_eq!(import.decode(&[0xA5; 1024]).unwrap_err().to_string(), err.to_string());
@@ -2161,7 +2164,7 @@ mod tests {
 			let err = import.decode(&moof).unwrap_err();
 			let total: u64 = counts.iter().map(|&count| count as u64).sum();
 			assert!(
-				matches!(err, crate::Error::Cmaf(Error::TooManySamples(count)) if count == total),
+				matches!(err, crate::Error::Isobmff(Error::TooManySamples(count)) if count == total),
 				"{counts:?}: {err:?}"
 			);
 			assert!(import.moof.is_none());
@@ -2182,7 +2185,7 @@ mod tests {
 		let (mut import, _, _) = initialized(false);
 		let err = import.decode(&inherited_moof(id, &[fit + 1])).unwrap_err();
 		assert!(
-			matches!(err, crate::Error::Cmaf(Error::TooManySamples(count)) if count == u64::from(fit) + 1),
+			matches!(err, crate::Error::Isobmff(Error::TooManySamples(count)) if count == u64::from(fit) + 1),
 			"{err:?}"
 		);
 	}
@@ -2260,7 +2263,7 @@ mod tests {
 				match refused {
 					None => result.unwrap(),
 					Some(count) => assert!(
-						matches!(result, Err(crate::Error::Cmaf(Error::TooManySamples(refused))) if refused == *count as u64),
+						matches!(result, Err(crate::Error::Isobmff(Error::TooManySamples(refused))) if refused == *count as u64),
 						"{name}: {result:?}"
 					),
 				}
@@ -2333,7 +2336,7 @@ mod tests {
 			let (import, len, result, usage) = decode(count);
 			assert!(len <= MAX_METADATA_BYTES + 8);
 			assert!(
-				matches!(result, Err(crate::Error::Cmaf(Error::TooManyTracks(refused))) if refused == count),
+				matches!(result, Err(crate::Error::Isobmff(Error::TooManyTracks(refused))) if refused == count),
 				"{count}: {result:?}"
 			);
 			assert!(import.tracks.is_empty() && import.text.is_empty());

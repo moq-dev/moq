@@ -44,7 +44,8 @@ use mp4_atom::{Decode, Encode};
 
 use crate::Result;
 use crate::catalog::Stream;
-use crate::container::fmp4::{self, Chunk, Error};
+use crate::container::fmp4::{self, Chunk};
+use crate::container::isobmff::Error;
 
 /// The reserved box: the size of a 64-bit `mdat` header.
 const RESERVED: u64 = 16;

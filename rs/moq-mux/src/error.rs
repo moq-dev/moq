@@ -44,9 +44,9 @@ pub enum Error {
 	#[error("a locally published track can't reference another broadcast")]
 	ForeignBroadcast,
 
-	/// Error parsing or building CMAF moof+mdat fragments.
-	#[error("cmaf: {0}")]
-	Cmaf(#[from] crate::container::fmp4::Error),
+	/// Error reading, importing, or writing fragmented or regular MP4, or CMAF fragments.
+	#[error("isobmff: {0}")]
+	Isobmff(#[from] crate::container::isobmff::Error),
 
 	/// Error importing or exporting MPEG-TS.
 	#[error("ts: {0}")]

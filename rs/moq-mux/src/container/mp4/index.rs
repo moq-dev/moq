@@ -9,7 +9,8 @@ use hang::catalog::{AudioConfig, Container, VideoConfig};
 use mp4_atom::{Atom, Decode, DecodeMaybe, Encode};
 
 use crate::Result;
-use crate::container::fmp4::{self, Error, config, edit::Edit, metadata, sample};
+use crate::container::fmp4::{self, config, edit::Edit, metadata, sample};
+use crate::container::isobmff::Error;
 
 /// The sample index of an MP4 file, plain or fragmented, read through a seekable reader.
 ///
@@ -1482,7 +1483,7 @@ pub(super) mod tests {
 			tables.stts.entries[0].sample_count = timed;
 			assert!(matches!(
 				index_plain(3, &moov(tables, Vec::new())),
-				Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
+				Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
 			));
 		}
 		for (offsets, ok) in [(2, false), (3, true), (4, true)] {
@@ -1496,7 +1497,10 @@ pub(super) mod tests {
 			let result = index_plain(3, &moov(tables, Vec::new()));
 			assert_eq!(result.is_ok(), ok, "{offsets} offsets: {result:?}");
 			if !ok {
-				assert!(matches!(result, Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))));
+				assert!(matches!(
+					result,
+					Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
+				));
 			}
 		}
 
@@ -1506,7 +1510,7 @@ pub(super) mod tests {
 		// The third sample lies where the `moov` does.
 		assert!(matches!(
 			index_plain(2, &trimmed),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 	}
 
@@ -1547,19 +1551,19 @@ pub(super) mod tests {
 		};
 		assert!(matches!(
 			index_plain(3, &moov(huge, Vec::new())),
-			Err(crate::Error::Cmaf(Error::TooManyFileSamples(_)))
+			Err(crate::Error::Isobmff(Error::TooManyFileSamples(_)))
 		));
 		let mut past = stbl(3);
 		past.stco = Some(mp4_atom::Stco { entries: vec![1 << 30] });
 		assert!(matches!(
 			index_plain(3, &moov(past, Vec::new())),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 		let mut short = stbl(3);
 		short.stsc.entries[0].samples_per_chunk = 2;
 		assert!(matches!(
 			index_plain(3, &moov(short, Vec::new())),
-			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
+			Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
 		));
 	}
 
@@ -1576,7 +1580,7 @@ pub(super) mod tests {
 			reader.skipped(),
 			[Skipped {
 				id: 1,
-				error: crate::Error::Cmaf(Error::MultipleCodecs),
+				error: crate::Error::Isobmff(Error::MultipleCodecs),
 				..
 			}]
 		));
@@ -1731,7 +1735,7 @@ pub(super) mod tests {
 			assert!(
 				matches!(
 					index(data),
-					Err(crate::Error::Cmaf(Error::NonMonotonicDecodeTime { .. }))
+					Err(crate::Error::Isobmff(Error::NonMonotonicDecodeTime { .. }))
 				),
 				"{fragments:?}"
 			);
@@ -1858,7 +1862,7 @@ pub(super) mod tests {
 		assert_eq!(pts(&tracks[0].samples), [0, 100, 200]);
 
 		data.extend_from_slice(&[0, 0, 1, 0, b'm', b'o', b'o', b'v', 0, 0]);
-		assert!(matches!(index(data), Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))));
+		assert!(matches!(index(data), Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))));
 	}
 
 	/// A `moov` declaring more than the file holds is refused before any of it is read.
@@ -1867,7 +1871,7 @@ pub(super) mod tests {
 		let mut data = mp4_box(b"moov", &[]);
 		data[..4].copy_from_slice(&[0, 0, 0, 1]);
 		data.extend_from_slice(&(fmp4::MAX_MOOV_BYTES + 17).to_be_bytes());
-		assert!(matches!(index(data), Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))));
+		assert!(matches!(index(data), Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))));
 	}
 
 	/// Where the box `kind` starts in `data`, at or after `from`.
@@ -1987,7 +1991,7 @@ pub(super) mod tests {
 		for (tables, samples) in [(one_chunk, 2), (later_chunk, 2), (huge, 10_000)] {
 			let result = index_plain(samples, &moov(tables, Vec::new()));
 			assert!(
-				matches!(result, Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))),
+				matches!(result, Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))),
 				"{result:?}"
 			);
 		}
@@ -2002,7 +2006,7 @@ pub(super) mod tests {
 		tables.stsc.entries[0].sample_description_index = 2;
 		assert!(matches!(
 			index_plain(3, &moov(tables.clone(), Vec::new())),
-			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
+			Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
 		));
 		tables.stsc.entries[0].sample_description_index = 0;
 		assert_eq!(index_plain(3, &moov(tables, Vec::new())).unwrap().len(), 3);
@@ -2055,7 +2059,7 @@ pub(super) mod tests {
 		moov(tables.clone(), Vec::new()).encode(&mut data).unwrap();
 		assert!(matches!(
 			index(data),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 
 		// The same samples in a `free` box.
@@ -2063,7 +2067,7 @@ pub(super) mod tests {
 		moov(stbl(4), Vec::new()).encode(&mut data).unwrap();
 		assert!(matches!(
 			index(data),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 
 		// The `moov` first and an `mdat` declaring four samples of which three arrived.
@@ -2112,7 +2116,7 @@ pub(super) mod tests {
 		assert!(matches!(
 			reader.skipped(),
 			[Skipped {
-				error: crate::Error::Cmaf(Error::ExternalData),
+				error: crate::Error::Isobmff(Error::ExternalData),
 				..
 			}]
 		));

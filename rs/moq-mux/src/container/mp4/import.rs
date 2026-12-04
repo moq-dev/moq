@@ -11,7 +11,8 @@ use super::index::{self, Allowance, Config, Declared, Presented, Presenter, Samp
 use crate::Result;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
-use crate::container::fmp4::{self, Error};
+use crate::container::fmp4;
+use crate::container::isobmff::Error;
 
 /// Imports an MP4, fed in chunks split anywhere, into a MoQ broadcast.
 ///
@@ -26,16 +27,16 @@ use crate::container::fmp4::{self, Error};
 /// written for streaming has it, each sample publishes as it arrives and the import holds no more
 /// than the sample arriving. With the `moov` last, as most recorders leave it, the import holds the
 /// media until the `moov` arrives, up to 64 MiB, and refuses more with
-/// [`MediaBeforeMoov`](fmp4::Error::MediaBeforeMoov). A [`Reader`](super::Reader) reads such a file
+/// [`MediaBeforeMoov`](Error::MediaBeforeMoov). A [`Reader`](super::Reader) reads such a file
 /// from a seekable source instead, seeking to the `moov`. The import walks the `moov`'s sample
 /// tables as it publishes rather than indexing them, so a table of identical sizes, which costs the
 /// `moov` nothing per sample, costs the import nothing either.
 ///
 /// Samples publish in file order, so one that starts before the previous one ends, such as a track
 /// stored out of decode order or two samples sharing bytes, is refused with
-/// [`BackwardsDataOffset`](fmp4::Error::BackwardsDataOffset). Each sample must also arrive before
+/// [`BackwardsDataOffset`](Error::BackwardsDataOffset). Each sample must also arrive before
 /// the next `moof`, which a fragment's media follows, or it is refused with
-/// [`SampleOutsideMedia`](fmp4::Error::SampleOutsideMedia). An empty sample carries nothing and is
+/// [`SampleOutsideMedia`](Error::SampleOutsideMedia). An empty sample carries nothing and is
 /// dropped where it is listed, wherever it points, and one larger than a frame holds, 32 MiB, is
 /// refused before its bytes are held.
 ///
@@ -50,7 +51,7 @@ use crate::container::fmp4::{self, Error};
 /// same time joins the group before, and the next audio fragment opens the group the video's
 /// keyframe started. Fragmented audio that pauses keeps the video keyframes from its last sample
 /// on, up to 16 past those the other audio follows, and audio that resumes at a keyframe dropped
-/// beyond those is refused with [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes) rather
+/// beyond those is refused with [`AudioBehindKeyframes`](Error::AudioBehindKeyframes) rather
 /// than grouped wrongly, until it catches up to a keyframe still kept.
 ///
 /// Audio in a file without video, before the video's first keyframe, or past its last once the
@@ -247,7 +248,7 @@ fn at_or_before(a: Timestamp, b: Timestamp) -> bool {
 
 /// The most video keyframes kept for paused audio to resume behind, past those queued audio
 /// follows. Audio resuming behind all of them, at or past one dropped, is refused with
-/// [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes).
+/// [`AudioBehindKeyframes`](Error::AudioBehindKeyframes).
 const IDLE_KEYFRAMES: usize = 16;
 
 /// How long an audio group spans without a video keyframe for the audio to follow.
@@ -1175,7 +1176,7 @@ mod tests {
 		}
 		assert!(matches!(
 			import.decode(&[0]),
-			Err(crate::Error::Cmaf(Error::MediaBeforeMoov))
+			Err(crate::Error::Isobmff(Error::MediaBeforeMoov))
 		));
 	}
 
@@ -1211,11 +1212,11 @@ mod tests {
 		);
 		assert!(matches!(
 			import.finish(),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 
 		let (import, ..) = self::import();
-		assert!(matches!(import.finish(), Err(crate::Error::Cmaf(Error::NoMoov))));
+		assert!(matches!(import.finish(), Err(crate::Error::Isobmff(Error::NoMoov))));
 	}
 
 	/// The most samples a small `moov` may declare, each a byte of audio lasting two seconds,
@@ -1311,7 +1312,7 @@ mod tests {
 		let (mut import, ..) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Cmaf(Error::MultipleCodecs))
+			Err(crate::Error::Isobmff(Error::MultipleCodecs))
 		));
 	}
 
@@ -1328,7 +1329,7 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Cmaf(Error::BackwardsDataOffset))
+			Err(crate::Error::Isobmff(Error::BackwardsDataOffset))
 		));
 	}
 
@@ -1605,7 +1606,7 @@ mod tests {
 			let (mut import, _catalog, _consumer) = import();
 			let err = import.decode(&data).unwrap_err();
 			assert!(
-				matches!(err, crate::Error::Cmaf(Error::AudioBehindKeyframes)),
+				matches!(err, crate::Error::Isobmff(Error::AudioBehindKeyframes)),
 				"resuming at {resume} ms: {err:?}"
 			);
 		}
@@ -1811,7 +1812,7 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
 		));
 	}
 
@@ -1916,7 +1917,7 @@ mod tests {
 			import.decode(suffix).unwrap();
 			let result = import.finish();
 			assert_eq!(
-				matches!(result, Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))),
+				matches!(result, Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))),
 				refused,
 				"{suffix:?}"
 			);
