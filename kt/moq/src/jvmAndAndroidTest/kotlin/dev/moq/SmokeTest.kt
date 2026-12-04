@@ -412,15 +412,7 @@ class SmokeTest {
             group.finish()
             track.finish()
 
-            val groups =
-                meta
-                    .groupsAsArrived()
-                    .map { read ->
-                        val headers = read.headers().toList()
-                        assertEquals(2uL, read.index())
-                        read.start() to headers
-                    }
-                    .toList()
+            val groups = meta.groupsAsArrived().map { it.start() to it.headers().toList() }.toList()
             assertEquals(
                 listOf(
                     0uL to

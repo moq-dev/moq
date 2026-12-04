@@ -256,7 +256,6 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
   - `.info() → TrackInfo`
   - `.update(subscription)`
 - **`MetaGroup`**. Async iterator of `FrameHeader`s.
-  - `.index` is the index of the next frame header.
   - `await .next_header() → FrameHeader | None` returns a frame's `size` and `timestamp`; `None` ends the group.
 
 Every handle whose cleanup is `cancel()` is an async context manager, so exiting `async with` releases it: the consumers (`media.CatalogConsumer`, `media.TrackConsumer`, `media.GroupConsumer`, `TrackConsumer`, `audio.Consumer`, `video.Consumer`, `GroupConsumer`, `MetaConsumer`, `MetaGroup`, `json.SnapshotConsumer`, `json.StreamConsumer`, `json.WindowConsumer`, `AnnounceConsumer`, `Following`) and the dynamic sources (`Route`, `Claim`, `BroadcastRequests`, `TrackRequests`).
