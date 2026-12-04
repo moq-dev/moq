@@ -1488,26 +1488,33 @@ where
 
 	/// Flush any buffered frames, then abort the track with `err`
 	/// ([`moq_net::track::Producer::abort`]) and release its catalog rendition, for a source that
-	/// failed after producing media.
+	/// failed after producing media. The producer stays a dead handle, refusing every write.
 	///
 	/// Unlike [`abort`](Self::abort), the buffered frames are written first, so a local reader
 	/// already draining gets them before `err`. A reader joining later, or one behind a relay
 	/// whose groups were still in flight, gets `err`.
-	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<()> {
+	pub fn fail(&mut self, err: moq_net::Error) -> crate::Result<()> {
 		self.end_with(Some(err))
 	}
 
 	/// Flush and end the track, cleanly or aborted with `err`, for an owner that keeps this producer.
+	/// An aborted track releases its rendition: nobody can subscribe to it, so the catalog stops
+	/// advertising it while the owner still holds this producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group ends with the cause rather than staying open.
 			let _ = self.inner.clone().abort(cause.reason());
+			self.rendition = None;
 			return Err(cause);
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => self.inner.clone().abort(err)?,
+			Some(err) => {
+				let aborted = self.inner.clone().abort(err);
+				self.rendition = None;
+				aborted?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -1960,6 +1967,22 @@ mod tests {
 			(buffered.jitter, buffered.delay),
 			(Some(std::time::Duration::from_millis(960)), None)
 		);
+	}
+
+	/// A failed rendition leaves the catalog at once, even while its owner keeps the producer: its
+	/// track is aborted, so nobody could subscribe to it.
+	#[test]
+	fn a_failed_rendition_leaves_the_catalog() {
+		let (_broadcast, catalog, tracks) = renditions(&["failed", "live"]);
+		let Ok([mut failed, _live]) = <[_; 2]>::try_from(tracks) else {
+			unreachable!("two renditions")
+		};
+		failed.write(frame(1_000_000, true)).unwrap();
+		failed.fail(moq_net::Error::App(7)).unwrap();
+		let renditions = catalog.snapshot().video.renditions;
+		assert!(!renditions.contains_key("failed"));
+		assert!(renditions.contains_key("live"));
+		assert!(failed.write(frame(2_000_000, true)).is_err());
 	}
 
 	/// A finished rendition may be kept around, but its media stops holding the others back.

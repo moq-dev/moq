@@ -402,11 +402,10 @@ impl Producer {
 		self.failed.clone().map_or(Ok(()), Err)
 	}
 
-	/// Abort the track, so subscribers stop waiting on it while this producer is still held.
-	/// A local reader already draining gets every packet published before it.
+	/// Abort the track and release its rendition, so subscribers stop waiting on it while this
+	/// producer is still held. A local reader already draining gets every packet published before it.
 	fn fail_track(&mut self) {
-		let _ = self.track.cut(None);
-		let _ = self.track.track().clone().abort(moq_net::StreamError::Internal.into());
+		let _ = self.track.fail(moq_net::StreamError::Internal.into());
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.

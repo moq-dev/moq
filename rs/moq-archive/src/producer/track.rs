@@ -29,11 +29,6 @@ pub(super) async fn record<S: ObjectStore>(
 ) -> Result<(String, Option<End>)> {
 	let mut track = Track::new(shared, &name, stored)?;
 	while let Some(info) = track.idle(&queue).await? {
-		// A run continues the track, so an end an earlier session stored no longer stands, even
-		// when this run stores none: one left behind could seal the archive short of what it holds.
-		if track.end.take().is_some() {
-			track.forget_end().await?;
-		}
 		track.end = track.run(&info).await?;
 	}
 	Ok((name, track.end))
@@ -57,6 +52,8 @@ struct Track<S> {
 	/// Writes owed to the store, in order.
 	puts: Vec<(Path, Bytes)>,
 	end: Option<End>,
+	/// Whether an earlier session stored an `end` that a run continuing the track must delete.
+	stored_end: bool,
 }
 
 struct Building {
@@ -92,6 +89,7 @@ impl<S: ObjectStore> Track<S> {
 			superseded: VecDeque::new(),
 			puts: Vec::new(),
 			end: None,
+			stored_end: false,
 		};
 		let Some(stored) = stored else {
 			return Ok(track);
@@ -99,6 +97,7 @@ impl<S: ObjectStore> Track<S> {
 
 		track.timescale = stored.info.timescale;
 		track.info = Some(stored.info);
+		track.stored_end = stored.end.is_some();
 		track.end = stored.end;
 		track.next = stored.next;
 		track.newest = stored.newest;
@@ -192,6 +191,12 @@ impl<S: ObjectStore> Track<S> {
 		// The listing's info may describe an identity the name no longer resolves to, so the
 		// subscribed one's properties are what its frames are stored under.
 		self.properties(subscriber.info()).await?;
+		// This run continues the track, so an end an earlier session stored no longer stands, even
+		// when this run stores none: one left behind could seal the archive short of what it holds.
+		if self.stored_end {
+			self.forget_end().await?;
+			self.stored_end = false;
+		}
 
 		// Groups in key order: one the track still owes is waited for until the publisher resolves
 		// it, and one it skipped or dropped costs nothing.

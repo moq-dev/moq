@@ -499,6 +499,8 @@ async fn changed_properties_fail_the_resume() {
 		),
 		"{err}"
 	);
+	// The refused run recorded nothing, so the stored end still stands.
+	assert!(end(&store, "video").await.is_some());
 }
 
 /// A prefix in another format version, such as one a main build wrote before the format shipped,
