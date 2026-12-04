@@ -40,7 +40,9 @@ export interface Refusal {
 async function writeRefusal(w: Writer, version: IetfVersion, kind: RequestKind, refusal: Refusal): Promise<void> {
 	const errorCode = toRequestCode(refusal.condition, kind, version);
 	// 0 asks the peer never to retry. As in Rust's `retry_interval`, the code must leave the
-	// request open too: UNINTERESTED tells an offer to stop, and the rest are verdicts.
+	// request open too: UNINTERESTED is a verdict on an offer, as are the rest. Our own
+	// publisher still offers a namespace refused with 0 again on a slow backoff, since 0 is
+	// also all a relay can say while another session holds the name.
 	const open = errorCode === 0x0 || errorCode === 0x6 || errorCode === 0x10;
 	const err = new RequestError({
 		errorCode,
