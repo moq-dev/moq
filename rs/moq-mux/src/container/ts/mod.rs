@@ -39,6 +39,7 @@ mod psi;
 mod release;
 mod release_clock;
 pub mod republish;
+pub mod rtp;
 mod schedule;
 mod si;
 mod step;
@@ -87,5 +88,7 @@ mod release_test;
 mod revision_test;
 #[cfg(test)]
 mod routes_test;
+#[cfg(test)]
+mod rtp_test;
 #[cfg(test)]
 mod step_test;

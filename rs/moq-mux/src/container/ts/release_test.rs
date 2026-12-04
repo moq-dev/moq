@@ -1409,3 +1409,61 @@ async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading(
 	assert_paced(&released, &[&head, &tail[taken..]]);
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
 }
+
+/// `intervals` 40 ms PCR intervals of a multiplex at a constant 940 kb/s: 25 packets each, the
+/// PCR first, the tables and a video random access point every `gop`.
+fn constant_rate(intervals: u64, gop: u64) -> Vec<u8> {
+	let mut mux = fixture::Mux::default();
+	for i in 0..intervals {
+		mux.packet(0x1ff, fixture::Flags::pcr(1_000 * fixture::MS + i * 40 * fixture::MS));
+		let mut fill = 24;
+		if i % gop == 0 {
+			fixture::program(&mut mux, 0x1ff);
+			mux.packet(0x100, fixture::ACCESS);
+			fill -= 3;
+		}
+		mux.fill(0x100, fill);
+	}
+	mux.bytes()
+}
+
+/// The RTP datagrams by sequence number a release of `imported` sends at 940 kb/s.
+async fn rtp(imported: &Imported) -> std::collections::BTreeMap<u16, Bytes> {
+	let source = crate::source::announced(&imported.consumer).await;
+	let release = Release::new(source, CatalogFormat::Hang, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let (released, release) = drain(release).await;
+	let pid = release.pcr_pid().unwrap();
+	// The wall clock 22,000 PCR wraps since 1970, as the source's clock would read in 2028.
+	let wall = kio::clock::Wall::UNIX_EPOCH + Duration::from_nanos(22_000 * fixture::WRAP / 27 * 1_000);
+	let mut packetizer = super::rtp::Packetizer::new(940_000, 7).unwrap();
+	let mut sent = std::collections::BTreeMap::new();
+	for (at, frame) in &released {
+		packetizer.push(&frame.payload, pid, *at, wall).unwrap();
+		while let Some(datagram) = packetizer.pop() {
+			let sequence = u16::from_be_bytes([datagram.payload[2], datagram.payload[3]]);
+			sent.insert(sequence, datagram.payload);
+		}
+	}
+	sent
+}
+
+/// Two importers of one constant-rate multiplex, the second started 13 PCR intervals later,
+/// group it apart, and releases of each send an SMPTE ST 2022-7 receiver the same RTP datagram
+/// under every sequence number both send.
+#[tokio::test(start_paused = true)]
+async fn releases_of_independent_imports_send_the_same_rtp() {
+	let data = constant_rate(400, 10);
+	let a = rtp(&import(&data).await).await;
+	let late = import(&data[13 * 25 * 188..]).await;
+	assert_ne!(late.objects[0].payload, import(&data).await.objects[0].payload);
+	let b = rtp(&late).await;
+	assert!(b.len() > 1_000, "{} datagrams", b.len());
+	for (sequence, payload) in &b {
+		assert_eq!(Some(payload), a.get(sequence), "sequence {sequence}");
+	}
+	let (first, last) = (b.keys().next().unwrap(), b.keys().last().unwrap());
+	assert!(a.range(first..=last).all(|(sequence, _)| b.contains_key(sequence)));
+}

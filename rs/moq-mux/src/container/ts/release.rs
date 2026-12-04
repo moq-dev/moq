@@ -265,6 +265,11 @@ impl Release {
 		self.jitter.out_of_tolerance()
 	}
 
+	/// The PID whose PCRs time the release, once the catalog or the multiplex's PMT names it.
+	pub fn pcr_pid(&self) -> Option<u16> {
+		self.clock.pid()
+	}
+
 	/// Snapshot how the release clock is keeping up with the source.
 	pub fn stats(&self) -> super::stats::Release {
 		let mut stats = super::stats::Release::of(&self.jitter);

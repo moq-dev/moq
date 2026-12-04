@@ -176,6 +176,22 @@ exporters only where each had the successor: a `--delay` longer than the
 arrival jitter by a PCR interval. Runs that come due while stdout blocks go
 out together once it drains, so a stalled reader sees a burst whatever the
 delay. It takes no `--mux-rate`.
+
+`--rtp udp://HOST:PORT` sends it as RTP (RFC 2250) instead, for an SMPTE ST
+2022-7 pair from a constant-rate source. Each datagram carries seven packets,
+and which ones, its sequence number and its 90 kHz timestamp follow from their
+place on the source's PCR at `--rtp-rate`, the multiplex's exact rate in b/s.
+Two exports reading the source through independent importers and relays so send
+the same datagrams, under the same `--ssrc` (by default a hash of the broadcast
+name). The export anchors on eight consecutive PCRs, then sends each datagram
+once the next PCR confirms that no packet before it was lost, 100 ms after its
+last packet's time. A datagram it cannot place as its partner does, at a join,
+around a loss or after a clock break, it withholds, for the receiver to take
+from the other leg. It counts the PCR's 26.5 h wraps from the wall clock, so
+the legs need clocks within a minute of each other, and it fails rather than
+number a multiplex apart from its partner: PCRs drifting off `--rtp-rate`, or
+sitting within their jitter of a packet boundary.
+
 `--follow` and `--stitch` carry it across the broadcast's returns and
 replacements: a restarted import is a new publisher identity, so `--stitch`
 writes its packets verbatim from the first group its live subscription delivers,

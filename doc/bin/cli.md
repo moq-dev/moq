@@ -540,8 +540,9 @@ A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
 as at startup rather than read the step as drift.
 
-`export ts --passthrough` writes the source's packets back out unchanged; see
-[passthrough](/bin/ts#passthrough-mode).
+`export ts --passthrough` writes the source's packets back out unchanged, or
+with `--rtp udp://HOST:PORT --rtp-rate BPS` sends them as RTP for an ST 2022-7
+pair; see [passthrough](/bin/ts#passthrough-mode).
 
 A stdout export ends when its catalog ends and its media has drained, so
 finishing only the media tracks leaves it waiting for catalog updates.

@@ -1,0 +1,417 @@
+//! Stream-clocked RTP (RFC 2250) for a constant-rate passthrough multiplex, so that two exports
+//! of one source, reading it through independent importers and relays, send an SMPTE ST 2022-7
+//! receiver the same datagrams.
+//!
+//! A [`Packetizer`] numbers each TS packet by its place on the source's PCR at the multiplex
+//! rate both legs are told (`rate`), never by what this export received or sent: packet `n` of
+//! the stream is the one whose PCR time, unwrapped, is `n` packet times from zero. Datagram `k`
+//! carries packets `7k` to `7k + 6`, under sequence number `k` and the 90 kHz time of its first
+//! packet, each modulo its field's width, so a leg that joins late, restarts or loses packets
+//! numbers what it does send exactly as its partner does.
+//!
+//! The place comes from the PCRs, so the packetizer sends only what they confirm. It anchors on
+//! eight consecutive PCRs that agree, then holds each packet until the next PCR shows that
+//! no packet was lost or added before it. A datagram it cannot fill with packets it is sure of,
+//! at a join, a loss, or a clock break, is withheld rather than padded, so a receiver merging
+//! the pair takes the partner's intact copy. A PCR off its anchored place by less than a packet
+//! means the multiplex does not run at `rate`, and fails the export: numbering it would split
+//! the pair silently.
+//!
+//! The 33-bit PCR wraps every 26.5 hours. Each anchoring counts the wraps from the wall clock,
+//! which every leg reads alike when NTP keeps them within a minute, so legs that anchored on
+//! either side of a wrap still agree.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use bytes::Bytes;
+use kio::clock::{Instant, Wall};
+use mpeg2ts::ts::TsPacket;
+
+use super::error::unsupported;
+use super::import::{discontinuity_indicator, pcr};
+use super::mux_rate::PCR_WRAP;
+
+/// TS packets a datagram carries: the most a 1500-byte MTU takes (SMPTE ST 2022-2).
+pub const PACKETS: usize = 7;
+
+/// How long after the release of its last packet a datagram is due: ISO 13818-1's longest PCR
+/// interval, so the PCR confirming its packets' place has arrived by then, and each datagram
+/// keeps the spacing the release gave its packets.
+pub const HOLD: Duration = Duration::from_millis(100);
+
+/// The consecutive PCRs that must agree on the packets' places before any is numbered.
+const ACQUIRE: usize = 8;
+
+/// RTP's static payload type for MPEG-2 TS (RFC 3551).
+const PAYLOAD_TYPE: u8 = 33;
+
+/// Version 2, no padding, extension or contributing sources (RFC 3550 5.1).
+const VERSION: u8 = 0x80;
+
+const HEADER: usize = 12;
+
+const PCR_HZ: u128 = 27_000_000;
+
+const PACKET_BITS: u64 = TsPacket::SIZE as u64 * 8;
+
+/// One packet's time on the PCR, in ticks, scaled by the rate in bits per second, so that every
+/// comparison of a PCR with a packet count is exact.
+const PACKET: i128 = PACKET_BITS as i128 * PCR_HZ as i128;
+
+/// How near half a wrap from the wall clock a PCR may anchor: past it, two legs whose wall
+/// clocks differ by that much could count its wraps one apart.
+const WRAP_MARGIN: u128 = 60 * PCR_HZ;
+
+/// Cuts a constant-rate passthrough multiplex into the RTP datagrams every leg of a 2022-7 pair
+/// sends alike.
+pub struct Packetizer {
+	rate: u64,
+	ssrc: u32,
+	/// The PID whose PCRs place the packets.
+	pid: Option<u16>,
+	/// Packets pushed so far: the offset of the next one.
+	pushed: u64,
+	/// Packets neither sent nor withheld, oldest first, each with when it was released.
+	pending: VecDeque<([u8; TsPacket::SIZE], Instant)>,
+	state: State,
+	ready: VecDeque<Datagram>,
+	withheld: u64,
+	anchors: u64,
+	/// PCRs in a row that moved off the one before while anchoring.
+	moved: usize,
+}
+
+enum State {
+	/// Collecting consecutive PCRs that agree, the first one after the packets pending.
+	Acquiring(Vec<Mark>),
+	Anchored(Anchor),
+}
+
+/// A PCR, at its packet's offset.
+#[derive(Clone, Copy)]
+struct Mark {
+	offset: u64,
+	pcr: u64,
+	/// The PCR with its wraps counted, in ticks.
+	unwrapped: u128,
+}
+
+struct Anchor {
+	/// The stream index of the packet at offset 0.
+	base: i128,
+	/// The PCRs' anchored residual: [`Mark::residual`] where every packet sits on its place.
+	residual: i128,
+	/// The last PCR confirmed.
+	last: Mark,
+	/// The offset past the last packet confirmed.
+	confirmed: u64,
+}
+
+/// A datagram, due [`HOLD`] after [`released`](Self::released).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Datagram {
+	/// When the release wrote the last of its packets.
+	pub released: Instant,
+	/// The RTP header and the seven TS packets it carries.
+	pub payload: Bytes,
+}
+
+enum Judged {
+	/// Where the anchor puts it, give or take a quarter packet of PCR jitter.
+	On,
+	/// Off by less than a packet: the rate is not the multiplex's.
+	Off(i128),
+	/// Off by a packet or more: packets were lost or added, or the clock jumped.
+	Moved,
+}
+
+impl Mark {
+	/// The first PCR of an anchoring, its wraps counted from the wall clock.
+	fn first(offset: u64, pcr: u64, wall: Wall) -> crate::Result<Self> {
+		let nanos = wall
+			.checked_duration_since(Wall::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_nanos();
+		let since = (nanos * PCR_HZ / 1_000_000_000).saturating_sub(u128::from(pcr));
+		let wrap = u128::from(PCR_WRAP);
+		if (since % wrap).abs_diff(wrap / 2) < WRAP_MARGIN {
+			return Err(unsupported!(
+				"the MPEG-TS PCR sits half a 33-bit wrap from the wall clock, so legs could count its wraps apart"
+			)
+			.into());
+		}
+		let wraps = (since + wrap / 2) / wrap;
+		Ok(Self {
+			offset,
+			pcr,
+			unwrapped: wraps * wrap + u128::from(pcr),
+		})
+	}
+
+	/// A later PCR, `offset` packets in, unwrapped from this one.
+	fn next(&self, offset: u64, pcr: u64) -> Self {
+		let ahead = (pcr + PCR_WRAP - self.pcr) % PCR_WRAP;
+		Self {
+			offset,
+			pcr,
+			unwrapped: self.unwrapped + u128::from(ahead),
+		}
+	}
+
+	/// How far the PCR runs past the place of the packet at offset 0, scaled by the rate.
+	fn residual(&self, rate: u64) -> i128 {
+		self.unwrapped as i128 * i128::from(rate) - i128::from(self.offset) * PACKET
+	}
+}
+
+impl Packetizer {
+	/// Number packets at `rate` bits per second, the multiplex's exact rate and the same on
+	/// every leg, and send them under `ssrc`.
+	pub fn new(rate: u64, ssrc: u32) -> crate::Result<Self> {
+		if rate < PACKET_BITS * PACKETS as u64 {
+			return Err(unsupported!("an RTP rate of {rate} b/s fills less than a datagram a second").into());
+		}
+		Ok(Self {
+			rate,
+			ssrc,
+			pid: None,
+			pushed: 0,
+			pending: VecDeque::new(),
+			state: State::Acquiring(Vec::new()),
+			ready: VecDeque::new(),
+			withheld: 0,
+			anchors: 0,
+			moved: 0,
+		})
+	}
+
+	/// Take the next run of whole TS packets, released at `released`, placed by the PCRs on
+	/// `pcr_pid`, with `wall` the wall time, from which an anchoring counts the PCR's wraps.
+	///
+	/// Fails if the PCRs show that the multiplex does not run at the rate given, or sit so near
+	/// a packet boundary or half a wrap that two legs could number them apart.
+	pub fn push(&mut self, packets: &[u8], pcr_pid: u16, released: Instant, wall: Wall) -> crate::Result<()> {
+		let (packets, rest) = packets.as_chunks::<{ TsPacket::SIZE }>();
+		if !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
+			return Err(crate::Error::InvalidTsObject);
+		}
+		if self.pid != Some(pcr_pid) {
+			self.pid = Some(pcr_pid);
+			self.restart();
+		}
+		for packet in packets {
+			let offset = self.pushed;
+			self.pushed += 1;
+			let clock = packet_pid(packet) == pcr_pid;
+			if clock && discontinuity_indicator(packet) {
+				self.restart();
+			}
+			self.pending.push_back((*packet, released));
+			if clock && let Some(pcr) = pcr(packet) {
+				self.clock(offset, pcr, wall)?;
+			}
+			// No PCR has confirmed a second of packets: what they hold is past placing.
+			if self.pending.len() as u64 > self.rate / PACKET_BITS {
+				self.restart();
+			}
+		}
+		self.cut();
+		Ok(())
+	}
+
+	/// The next datagram due, oldest first.
+	pub fn pop(&mut self) -> Option<Datagram> {
+		self.ready.pop_front()
+	}
+
+	/// How many packets were withheld for want of a place both legs agree on.
+	pub fn withheld(&self) -> u64 {
+		self.withheld
+	}
+
+	/// How many times the packetizer anchored on the PCRs.
+	pub fn anchors(&self) -> u64 {
+		self.anchors
+	}
+
+	/// Withhold every packet pending and anchor afresh.
+	fn restart(&mut self) {
+		self.withhold(self.pending.len());
+		self.state = State::Acquiring(Vec::new());
+	}
+
+	fn withhold(&mut self, count: usize) {
+		self.pending.drain(..count);
+		self.withheld += count as u64;
+	}
+
+	/// Withhold the packets pending before `offset`.
+	fn withhold_before(&mut self, offset: u64) {
+		let front = self.pushed - self.pending.len() as u64;
+		self.withhold(offset.saturating_sub(front) as usize);
+	}
+
+	fn judge(deviation: i128) -> Judged {
+		match deviation.unsigned_abs() {
+			off if off <= PACKET.unsigned_abs() / 4 => Judged::On,
+			off if off < PACKET.unsigned_abs() * 3 / 4 => Judged::Off(deviation),
+			_ => Judged::Moved,
+		}
+	}
+
+	fn off_rate(&self, deviation: i128) -> crate::Error {
+		let nanos = deviation * 1_000_000_000 / (PCR_HZ as i128 * i128::from(self.rate));
+		unsupported!(
+			"an MPEG-TS PCR runs {nanos} ns off where {} b/s places its packet: the multiplex does not run \
+			 at --rtp-rate, or its PCRs wander more than a quarter packet",
+			self.rate
+		)
+		.into()
+	}
+
+	/// Place the PCR the packet at `offset` carries.
+	fn clock(&mut self, offset: u64, pcr: u64, wall: Wall) -> crate::Result<()> {
+		let rate = self.rate;
+		match &mut self.state {
+			State::Acquiring(marks) => {
+				let mark = match marks.last() {
+					Some(last) => last.next(offset, pcr),
+					None => Mark::first(offset, pcr, wall)?,
+				};
+				let deviation = marks.first().map(|first| mark.residual(rate) - first.residual(rate));
+				match deviation.map(Self::judge) {
+					None | Some(Judged::On) => {}
+					Some(Judged::Off(deviation)) => return Err(self.off_rate(deviation)),
+					// Every PCR off the last by packets: no loss, a rate a long way off.
+					Some(Judged::Moved) if self.moved + 1 >= ACQUIRE => {
+						return Err(self.off_rate(deviation.unwrap_or_default()));
+					}
+					Some(Judged::Moved) => {
+						self.moved += 1;
+						self.state = State::Acquiring(Vec::new());
+						return self.clock(offset, pcr, wall);
+					}
+				}
+				if marks.is_empty() {
+					marks.push(mark);
+					self.withhold_before(offset);
+					return Ok(());
+				}
+				marks.push(mark);
+				if marks.len() == ACQUIRE {
+					let anchor = Self::anchor(marks, rate)?;
+					self.state = State::Anchored(anchor);
+					self.anchors += 1;
+					self.moved = 0;
+				}
+			}
+			State::Anchored(anchor) => {
+				let mark = anchor.last.next(offset, pcr);
+				match Self::judge(mark.residual(rate) - anchor.residual) {
+					Judged::On => {
+						anchor.last = mark;
+						anchor.confirmed = offset + 1;
+					}
+					Judged::Off(deviation) => return Err(self.off_rate(deviation)),
+					Judged::Moved => {
+						self.cut();
+						self.withhold_before(offset);
+						self.state = State::Acquiring(Vec::new());
+						return self.clock(offset, pcr, wall);
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// The anchor `marks` agree on: their mean residual, refused if the spread they show could
+	/// put a partner anchoring on other PCRs of the stream across a packet boundary.
+	fn anchor(marks: &[Mark], rate: u64) -> crate::Result<Anchor> {
+		let residuals = marks.iter().map(|mark| mark.residual(rate));
+		let (low, high) = residuals.clone().fold((i128::MAX, i128::MIN), |(low, high), residual| {
+			(low.min(residual), high.max(residual))
+		});
+		let residual = residuals.sum::<i128>().div_euclid(marks.len() as i128);
+		let spread = high - low;
+		let place = |residual: i128| (residual + PACKET / 2).div_euclid(PACKET);
+		if place(low - spread) != place(high + spread) {
+			return Err(unsupported!(
+				"MPEG-TS PCRs sit too near the boundary between two packets at --rtp-rate for legs to agree \
+				 which packet each is on; a jitter-free constant-rate clock keeps them clear of it"
+			)
+			.into());
+		}
+		let last = *marks.last().expect("an anchoring has its PCRs");
+		Ok(Anchor {
+			base: place(residual),
+			residual,
+			last,
+			confirmed: last.offset + 1,
+		})
+	}
+
+	/// Cut every datagram the confirmed packets complete, withholding the packets of one begun
+	/// before them.
+	fn cut(&mut self) {
+		let State::Anchored(anchor) = &self.state else {
+			return;
+		};
+		let (base, confirmed) = (anchor.base, anchor.confirmed);
+		loop {
+			let front = self.pushed - self.pending.len() as u64;
+			let index = i128::from(front) + base;
+			let into = index.rem_euclid(PACKETS as i128) as usize;
+			if into != 0 {
+				let partial = (PACKETS - into).min(self.pending.len());
+				if partial == 0 {
+					return;
+				}
+				self.withhold(partial);
+				continue;
+			}
+			if front + PACKETS as u64 > confirmed {
+				return;
+			}
+			let mut payload = Vec::with_capacity(HEADER + PACKETS * TsPacket::SIZE);
+			payload.extend_from_slice(&[VERSION, PAYLOAD_TYPE]);
+			payload.extend_from_slice(&sequence(index as u128).to_be_bytes());
+			payload.extend_from_slice(&timestamp(index as u128, self.rate).to_be_bytes());
+			payload.extend_from_slice(&self.ssrc.to_be_bytes());
+			let mut released = None;
+			for (packet, at) in self.pending.drain(..PACKETS) {
+				payload.extend_from_slice(&packet);
+				released = Some(at);
+			}
+			self.ready.push_back(Datagram {
+				released: released.expect("a datagram has its packets"),
+				payload: Bytes::from(payload),
+			});
+		}
+	}
+}
+
+/// The sequence number of the datagram starting at stream packet `index`.
+fn sequence(index: u128) -> u16 {
+	(index / PACKETS as u128) as u16
+}
+
+/// The RTP timestamp of the datagram starting at stream packet `index`: its first packet's
+/// time at `rate`, at 90 kHz, modulo 2^32.
+fn timestamp(index: u128, rate: u64) -> u32 {
+	(index * u128::from(PACKET_BITS) * 90_000 / u128::from(rate)) as u32
+}
+
+/// The SSRC every leg of the broadcast at `path` derives alike: FNV-1a over the path. The
+/// collision resolution of RFC 3550 8.2 is not applied: it would have each leg pick its own.
+pub fn ssrc(path: &str) -> u32 {
+	path.bytes().fold(0x811c_9dc5, |hash: u32, byte| {
+		(hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+	})
+}
+
+fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
+	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
+}
