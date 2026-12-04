@@ -166,9 +166,9 @@ class Route:
         return self._broadcast
 
     @property
-    def identity(self) -> Identity | None:
+    def identity(self) -> Identity:
         """The stream this route serves, minted at creation unless one was named, and kept
-        across :meth:`withdraw`, :meth:`announce`, and cancellation. Never ``None``."""
+        across :meth:`withdraw`, :meth:`announce`, and cancellation."""
         return self._inner.identity()
 
     def announce(self) -> None:

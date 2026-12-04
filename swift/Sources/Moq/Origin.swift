@@ -109,8 +109,8 @@ public final class Route: Sendable {
     }
 
     /// The stream this route serves, minted at creation unless one was named, and kept once
-    /// cancelled. Never `nil`.
-    public var identity: Identity? { ffi.identity() }
+    /// cancelled.
+    public var identity: Identity { ffi.identity() }
 
     /// Make the route visible, or keep it so; throws `Closed` once its broadcast closed, and
     /// `Unroutable` when a job's route would cost more than its visible claim at the claim's
