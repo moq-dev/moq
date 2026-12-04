@@ -1205,11 +1205,9 @@ fn advance<S: Shape>(
 					..
 				}))) => {
 					if parse_bucket_track(&listed).is_some_and(|(bucket, _)| bucket.as_str() == name) {
-						match node.reader {
-							// Take the offer now rather than wait on a retry
-							// that may stay pending.
-							Reader::Retrying { .. } => node.reader = Reader::Waiting,
-							_ => node.reader.rearm(),
+						// A pending retry yields only to an offer that survives the drain.
+						if !matches!(node.reader, Reader::Retrying { .. }) {
+							node.reader.rearm();
 						}
 						listing.offered = Some(listed);
 					}
@@ -1261,6 +1259,11 @@ fn advance<S: Shape>(
 			// current listing keeps reporting offers, where a new one would first
 			// replay its inventory as if it were news.
 			Reader::Retrying { pending, .. } if node.listing.is_some() => {
+				// Take a fresh offer now rather than wait on a retry that may stay pending.
+				if node.listing.as_ref().is_some_and(|listing| listing.offered.is_some()) {
+					node.reader = Reader::Waiting;
+					continue;
+				}
 				let result = match pending.poll_ok(waiter) {
 					Poll::Ready(result) => result,
 					Poll::Pending => return changed,
