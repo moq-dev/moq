@@ -800,10 +800,10 @@ async fn an_archive_without_markers_stays_open() {
 	);
 }
 
-/// Closing the broadcast ends a followed archive and cancels the tracks it still served live,
-/// the open newest group included.
+/// Closing the broadcast ends a followed archive and the tracks it still served live, the open
+/// newest group included, as unroutable: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn closing_the_broadcast_cancels_the_live_tracks() {
+async fn closing_the_broadcast_ends_the_live_tracks_as_unroutable() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -816,14 +816,11 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	broadcast.close();
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
-	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
-		"{err}"
-	);
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
 /// A continuation that skips frames of the open group fails the replay, and the open group ends
-/// short with the dropped track.
+/// short with the track, unroutable once the replay closed its broadcast.
 #[tokio::test(start_paused = true)]
 async fn a_gapped_continuation_drops_the_open_group() {
 	let archive = Archive::new();
@@ -839,10 +836,7 @@ async fn a_gapped_continuation_drops_the_open_group() {
 	archive.object("video", 2, vec![frames(true, 0, 2..3)]).await;
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
-		"{err}"
-	);
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
 /// A store failure ends the replay, closes the broadcast, then drops every served track, the
@@ -861,10 +855,7 @@ async fn a_store_failure_drops_the_served_tracks() {
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
 	let err = group.read_frame().await.unwrap_err();
-	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
-		"{err}"
-	);
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 	let Err(err) = reader.next_group().await else {
 		panic!("the track is dropped");
 	};

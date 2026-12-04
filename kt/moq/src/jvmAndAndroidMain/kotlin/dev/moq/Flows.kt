@@ -48,9 +48,8 @@ fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
     pull({ cancel() }) { requestedTrack() }
 
 /**
- * Stream of the fills readers of one track need; an aborted track throws its cause. The handler
- * holds the track open, so a finished or released track keeps asking while readers do until the
- * collection ends.
+ * Stream of the fills readers of one track need; an aborted track throws its cause. It completes
+ * once the track's producer closes, finished or not: the handler doesn't keep the track open.
  */
 fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 

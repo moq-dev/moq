@@ -337,8 +337,8 @@ pub struct MoqTrackRequests {
 }
 
 impl MoqTrackRequests {
-	/// Wrap `inner` as a child of the broadcast `children` belongs to: it keeps its track open
-	/// like a producer, so the broadcast's close cancels it.
+	/// Wrap `inner` as a child of the broadcast `children` belongs to, so the broadcast's close
+	/// cancels it, as it does a handler on a request never accepted.
 	fn child(inner: moq_net::track::Requests, children: &Children) -> Result<Arc<Self>, MoqError> {
 		children.adopt(Arc::new(Self {
 			reads: Polled::new(inner),

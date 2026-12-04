@@ -5301,8 +5301,7 @@ fn track_demand_ends_cleanly_on_free() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A track's fill handler keeps it open like a producer does, so closing the broadcast ends the
-/// handler too, and the track closes with it.
+/// Closing the broadcast ends its tracks' fill handlers too, and the track closes with it.
 #[test]
 fn closing_a_broadcast_ends_its_fill_handlers() {
 	let origin = id(moq_origin_create());
@@ -5322,6 +5321,68 @@ fn closing_a_broadcast_ends_its_fill_handlers() {
 	assert_eq!(code, 0, "the released track nobody wants ends cleanly");
 	assert!(protocol.is_none());
 	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A live fill handler keeps no track open: freeing the track unfinished ends it for its readers,
+/// and ends the handler with `0`.
+#[test]
+fn freeing_a_track_ends_its_fill_handler() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"fill-handler-free");
+	let name = b"data";
+	let track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	let demand_cb = ProtocolCallback::new();
+	let _watcher = id(unsafe { moq_publish_track_demand(track, Some(protocol_callback), demand_cb.ptr) });
+	assert_eq!(demand_cb.recv().0, moq_demand::MOQ_DEMAND_UNWANTED as i32);
+	let fill_cb = Callback::new();
+	let _requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+
+	assert_eq!(moq_publish_track_free(track), 0);
+	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its track");
+	let (code, protocol) = demand_cb.recv();
+	assert_eq!(code, 0, "the released track nobody wants ends cleanly");
+	assert!(protocol.is_none());
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// Closing a broadcast ends a track still open on it, and read, as its publisher leaving: the
+/// reader fails with `Unroutable`, whose verdict is to look for another route.
+#[test]
+fn closing_a_broadcast_ends_its_open_tracks_as_unroutable() {
+	// The verdict is read inside the callback, where the error it delivers is recorded.
+	extern "C" fn retry_callback(user_data: *mut c_void, code: i32) {
+		let tx = unsafe { &*(user_data as *const mpsc::Sender<(i32, i32)>) }.clone();
+		let _ = tx.send((code, moq_error_retry()));
+	}
+
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"close-unroutable");
+	let consume = consume_local(broadcast);
+	let name = b"data";
+	let _track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	let (tx, rx) = mpsc::channel::<(i32, i32)>();
+	let tx = Box::into_raw(Box::new(tx));
+	let _reader = id(unsafe {
+		moq_consume_track(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			std::ptr::null(),
+			Some(retry_callback),
+			tx as *mut c_void,
+		)
+	});
+
+	assert_eq!(moq_publish_close(broadcast), 0);
+	let (code, retry) = rx.recv_timeout(TIMEOUT).expect("the reader outlived its broadcast");
+	assert!(code < 0, "the reader fails, got {code}");
+	assert_eq!(retry, moq_retry::MOQ_RETRY_REROUTE as i32);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+	drop(unsafe { Box::from_raw(tx) });
 }
 
 #[test]

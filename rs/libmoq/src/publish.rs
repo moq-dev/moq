@@ -117,8 +117,8 @@ enum Family {
 #[derive(Clone)]
 pub struct Children {
 	family: Arc<std::sync::Mutex<Family>>,
-	/// Closed with the broadcast, ending the fill handlers of its tracks: each keeps its track
-	/// open like a producer.
+	/// Closed with the broadcast, ending the fill handlers of its tracks, those of a request
+	/// never accepted included.
 	ended: kio::Producer<()>,
 }
 
@@ -1015,7 +1015,7 @@ impl Publish {
 		loop {
 			// The handler is owned here, so returning drops it and rejects whatever is pending.
 			// `biased` so a pending close always wins over a ready request, and a track's handler
-			// ends with its broadcast, releasing the track it holds open.
+			// ends with its broadcast.
 			let res = tokio::select! {
 				biased;
 				_ = &mut close => return Ok(()),

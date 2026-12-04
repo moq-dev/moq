@@ -1604,7 +1604,9 @@ mod tests {
 		// A rung's media max age, as `serve` accepts it, so its history is still fresh to fill.
 		let timed =
 			hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
-		let source_fills = source.create_track("video", timed.clone()).unwrap().requests();
+		// Held, so the source track stays live: a fill handler alone keeps none open.
+		let source_track = source.create_track("video", timed.clone()).unwrap();
+		let source_fills = source_track.requests();
 
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", timed).unwrap();
@@ -2127,7 +2129,9 @@ mod tests {
 		rung.ending = signal;
 		let timed =
 			hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
-		let source_fills = source.create_track("video", timed.clone()).unwrap().requests();
+		// Held, so the source track stays live: a fill handler alone keeps none open.
+		let source_track = source.create_track("video", timed.clone()).unwrap();
+		let source_fills = source_track.requests();
 
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", timed).unwrap();

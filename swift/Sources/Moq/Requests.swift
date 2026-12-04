@@ -121,8 +121,8 @@ public final class TrackRequests: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// Wait for the next fill. Throws the abort once the track is aborted; this handler holds the
-    /// track open, so a finished or released track keeps asking while readers do, until `cancel()`.
+    /// Wait for the next fill. Throws the abort once the track is aborted; `nil` once the track's
+    /// producer closed, finished or not, since this handler doesn't keep the track open.
     public func requestedFill() async throws -> Fill? {
         try await ffi.requestedFill().map { Fill($0) }
     }

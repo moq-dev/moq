@@ -326,9 +326,8 @@ type TrackRequests struct {
 }
 
 // RequestedFill waits for the next fill, failing with the track's cause once it is aborted.
-// (nil, nil) is for a track no reader can ask a fill of again, which this handler never sees
-// yet: it holds the track open, so a finished or released track keeps asking while readers do.
-// Cancel it to stop serving.
+// (nil, nil) once the track's producer closed, finished or not: this handler doesn't keep the
+// track open, so a fill loop ends with it. Cancel it to stop serving sooner.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {

@@ -5813,8 +5813,7 @@ async fn closing_a_broadcast_ends_its_open_tracks() {
 	assert!(matches!(media.finish(), Err(MoqError::Closed)));
 }
 
-/// A track's fill handler keeps it open like a producer does, so closing the broadcast cancels
-/// the handler too, and the track closes with it.
+/// Closing the broadcast cancels its tracks' fill handlers, and the track closes with it.
 #[tokio::test(start_paused = true)]
 async fn closing_a_broadcast_cancels_its_fill_handlers() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -5826,6 +5825,30 @@ async fn closing_a_broadcast_cancels_its_fill_handlers() {
 	assert!(matches!(track.requests(), Err(MoqError::Closed)));
 	let closed = kio::clock::timeout(TIMEOUT, async { while demand.wanted_changed().await.is_ok() {} });
 	closed.await.expect("the track stayed open");
+}
+
+/// A held fill handler keeps no track open: closing the producer unfinished ends the track for its
+/// readers, and `requested_fill` returns `None`, so a fill loop exits. A finished track lives on
+/// in its broadcast, whose close cancels the handler (see above).
+#[tokio::test(start_paused = true)]
+async fn a_held_fill_handler_keeps_no_track_open() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("filled".into(), Some(timed_info())).unwrap();
+	let requests = track.requests().unwrap();
+	let reader = subscribe(&broadcast, "filled").await;
+	let waiting = {
+		let requests = requests.clone();
+		tokio::spawn(async move { requests.requested_fill().await })
+	};
+	track.close();
+	let loop_end = kio::clock::timeout(TIMEOUT, waiting)
+		.await
+		.expect("the fill loop outlived its track")
+		.unwrap();
+	assert!(matches!(loop_end, Ok(None)), "the fill loop ends with its track");
+	let err = ended(&reader, "filled").await;
+	assert!(matches!(err, MoqError::Dropped), "{err:?}");
+	broadcast.close().unwrap();
 }
 
 /// A track handle released without a finish, as a garbage collector does, ends its track as
