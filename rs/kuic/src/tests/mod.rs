@@ -30,6 +30,7 @@ use crate::{
 	cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
+	datagram,
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::{Datagram, FrameStruct, FrameType},
 	packet::{Header, InitialHeader, PacketNumber, SpaceId},
@@ -41,6 +42,7 @@ use util::*;
 
 mod acked;
 mod characterize;
+mod endpoint_paths;
 mod keep_alive;
 mod probe;
 mod provider;
@@ -992,9 +994,12 @@ fn stop_stream() {
 
 	assert_matches!(
 		pair.client_send(client_ch, s).write(&mut &b"foo"[..]),
-		Err(send::Error::Stopped)
+		Err(send::Error::Stopped(ERROR))
 	);
-	assert_matches!(pair.client_send(client_ch, s).finish(), Err(send::Error::Stopped));
+	assert_matches!(
+		pair.client_send(client_ch, s).finish(),
+		Err(send::Error::Stopped(ERROR))
+	);
 }
 
 #[test]
@@ -2694,7 +2699,7 @@ fn stop_opens_bidi() {
 
 	assert_matches!(
 		pair.server_send(server_ch, s).write(&mut &b"foo"[..]),
-		Err(send::Error::Stopped)
+		Err(send::Error::Stopped(ERROR))
 	);
 	assert_eq!(
 		peek(|waiter| pair.server_send(server_ch, s).poll_end(waiter)),
@@ -3156,7 +3161,10 @@ fn stop_before_finish() {
 	pair.server_recv(server_ch, s).stop(ERROR).unwrap();
 	pair.drive();
 
-	assert_matches!(pair.client_send(client_ch, s).finish(), Err(send::Error::Stopped));
+	assert_matches!(
+		pair.client_send(client_ch, s).finish(),
+		Err(send::Error::Stopped(ERROR))
+	);
 }
 
 #[test]
@@ -3778,12 +3786,12 @@ fn datagram_larger_than_send_buffer_is_too_large() {
 	assert_matches!(
 		pair.client_datagrams(client_ch)
 			.send(Bytes::from_static(&[0; 2]), Default::default()),
-		Err(send::Error::TooLarge)
+		Err(datagram::Error::TooLarge)
 	);
 	assert_matches!(
 		pair.client_datagrams(client_ch)
 			.send(Bytes::from_static(&[0; 2]), Default::default()),
-		Err(send::Error::TooLarge)
+		Err(datagram::Error::TooLarge)
 	);
 }
 
@@ -3805,7 +3813,7 @@ fn datagram_unsupported() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 
 	match pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()) {
-		Err(send::Error::Unsupported) => {}
+		Err(datagram::Error::Unsupported) => {}
 		Err(e) => panic!("unexpected error: {e}"),
 		Ok(_) => panic!("unexpected success"),
 	}
@@ -3822,7 +3830,7 @@ fn datagram_disabled_locally() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 	assert_matches!(
 		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -3846,7 +3854,7 @@ fn datagram_zero_limit_unsupported() {
 	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
 	assert_matches!(
 		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -6929,7 +6937,7 @@ fn oversized_datagrams_are_dropped() {
 		}
 		match sent {
 			Ok(()) => {}
-			Err(send::Error::TooLarge) => break,
+			Err(datagram::Error::TooLarge) => break,
 			Err(err) => panic!("unexpected error: {err}"),
 		}
 	}

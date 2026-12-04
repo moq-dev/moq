@@ -2819,8 +2819,9 @@ impl Producer {
 	}
 
 	/// Give up this copy of the group for now: its readers end with [`StreamError::Cancel`],
-	/// and the track stops caching it at once as if it were evicted, recording nothing of the
-	/// group. Dropping the writer ends readers the same way but leaves the slot for a later
+	/// and the track stops caching it at once as if it were evicted, though an end declared
+	/// above it settles clean only once the group is created again whole, skipped, or dropped.
+	/// Dropping the writer ends readers the same way but leaves the slot for a later
 	/// scan, so prefer this. A reader still owed it asks the track's [`track::Requests`]
 	/// for it again, or reads it as not found once no handler is left to serve it. Use
 	/// [`Self::skip`] for a group that will never exist.
@@ -3563,6 +3564,21 @@ impl Handle {
 				(None, _) => true,
 				(Some(cap), Some(end)) => end <= cap as u64,
 				(Some(_), None) => false,
+			}
+	}
+
+	/// Whether the writer finished this copy holding every frame in `frames`: what it wrote,
+	/// not its transport cap, reaches `frames.end`, or the group's end when that is `None`.
+	pub(super) fn finished_holding(&self, frames: Bounds) -> bool {
+		let state = self.state.read();
+		let Some(written) = state.outcome.frames() else {
+			return false;
+		};
+		state.outcome.error().is_none()
+			&& state.offset as u64 <= frames.start
+			&& match frames.end {
+				None => state.range_end.is_none(),
+				Some(end) => written as u64 >= end,
 			}
 	}
 

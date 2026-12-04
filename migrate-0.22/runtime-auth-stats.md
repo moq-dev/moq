@@ -778,7 +778,7 @@ plain peer, even for an upstream). Keep `"peer": true` beside any `link` until n
 runs; a grant naming a link with `peer` false is refused with `Error::InvalidGrant`.
 
 A grant is read only from a JSON object, and a field outside `publish`, `subscribe`, `root`,
-`mounts`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
+`mounts`, `exclude_hidden`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
 An auth server sends a field newer than the relay only when `Request::relay` (absent before
 0.22) names a relay that reads it. A reply the relay cannot read or accept is a final
 refusal, not an outage to retry.

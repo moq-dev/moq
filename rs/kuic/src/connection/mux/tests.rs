@@ -663,7 +663,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"late"), send::Options::default()),
-		Err(send::Error::ConnectionLost)
+		Err(datagram::Error::ConnectionLost)
 	);
 
 	// Draft-00 has none
@@ -672,7 +672,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"hello"), send::Options::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 

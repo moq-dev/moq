@@ -13,7 +13,7 @@ import * as Identity from "./identity.ts";
 import type { Session as IetfSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
-import { type DropRun, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
+import { type DropRun, type Hole, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -813,6 +813,71 @@ test("a front's held group sees its serving copy's fatal abort", async () => {
 		handle.close();
 		source.close();
 		installed.close();
+	}
+});
+
+/**
+ * A front's ordered reader reports a run its copy gave up before the group above it, even when both
+ * land before the next read, exactly as a reader of the copy itself does. Mirrors the Rust
+ * `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it`.
+ */
+test("a front's ordered read reports a drop landing with the group above it", async () => {
+	const HOUR = 3_600_000;
+	const holes: Hole[] = [{ reason: "drop" }, staleHole(HOUR), { reason: "old" }];
+	// Every item an ordered reader hands out right now.
+	const items = (ordered: track.Ordered) => {
+		const read: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+			read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+		return read;
+	};
+	// The copy's own lowest group, if any, and where the read starts.
+	for (const [below, from] of [
+		[undefined, 0n],
+		[undefined, 1n],
+		[0n, 1n],
+	] as const) {
+		for (const hole of holes) {
+			const name = `${JSON.stringify(hole)}, ${below} from ${from}`;
+			const clock = new Manual();
+			const installed = install(clock);
+			const front = new Front();
+			const source = new BroadcastProducer();
+			const handle = source.consume();
+			const ta = copy(source);
+			hooks.receiveTrack(ta.producer);
+			if (below !== undefined) ta.write(below);
+			front.serve(handle);
+			const budget = withMax({ ranges: [{ start: from }], delay: { max: Duration.millis(HOUR) } });
+			const routed = front.consumer.track("seq").subscribe(budget).ordered();
+			const direct = ta.producer.subscribe(budget).ordered();
+			try {
+				await clock.advance(Duration.ZERO);
+				const first = items(routed);
+				expect(first, name).toEqual(items(direct));
+				hooks.dropTrackGroups(ta.producer, from, 4n, hole);
+				ta.write(4n);
+				await clock.advance(Duration.ZERO);
+				const got = items(routed);
+				expect(got, name).toEqual(items(direct));
+				// Where the drop settles the read and its time start places, the gap goes out before
+				// group 4, as in Rust. The plain reader differs from Rust's for the rest, as the front
+				// follows it: see https://github.com/moq-dev/moq/issues/10497.
+				if (hole.maxAge === undefined && (from === 0n || below !== undefined))
+					expect([...first, ...got], name).toEqual([
+						...(below === undefined ? [] : [`group ${below}`]),
+						`gap ${from}..4`,
+						"group 4",
+					]);
+			} finally {
+				routed.close();
+				direct.close();
+				front.consumer.close();
+				handle.close();
+				source.close();
+				installed.close();
+			}
+		}
 	}
 });
 

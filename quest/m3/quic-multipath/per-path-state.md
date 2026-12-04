@@ -76,7 +76,6 @@ fallback, and the order timers fire in.
 ## Required
 
 - [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the packet builder seals with a path
-- [The endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md) - events carry a path
 
 ## Related
 

@@ -155,7 +155,9 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 	let mut written = Vec::new();
 	let mut aborted = Vec::new();
 	// Whether the reader moved to new ranges: a live join the publisher places after every
-	// group was aborted starts at the next group, so it reads nothing until one comes.
+	// group was aborted starts at the next group, so it reads nothing until one comes. An
+	// update to the ranges it already has moves nothing.
+	let mut ranges = Ranges::Back;
 	let mut updated = false;
 	let mut open: Option<group::Producer> = None;
 	let mut latest: Option<u64> = None;
@@ -197,9 +199,10 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 				aborted.push(open.start);
 				open.abort();
 			}
-			Op::Update(ranges) => {
-				reader.update(ranges.subscription()).ok()?;
-				updated = true;
+			Op::Update(next) => {
+				reader.update(next.subscription()).ok()?;
+				updated |= next != ranges;
+				ranges = next;
 			}
 			Op::Deliver => kio::clock::sim::advance(LATENCY).await,
 		}

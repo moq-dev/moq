@@ -939,6 +939,15 @@ pub(crate) struct TrackState {
 	// group above it is checked against it as well as its cached neighbors; one at or below
 	// it may have lost its lower bound. One entry, so nothing grows with the cache.
 	evicted: Option<(u64, Timestamp)>,
+	// The keys from the lowest through the highest whose live copy was given up unfinished
+	// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
+	// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
+	// resolves once a copy of it finishes whole or it is given up for good, which retires the
+	// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
+	// nothing grows with the groups given up. The cost: a key inside it that resolved and left
+	// the cache before the low end reached it, as when two cuts resolve out of key order, still
+	// holds the end, so a later track abort reports its error rather than a clean end.
+	cut: Option<ops::RangeInclusive<u64>>,
 	// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	// so one at most per cached group and one below them all. It is still the immediate
 	// successor of the group below it, which a read judges by and a time start past it is
@@ -2067,6 +2076,8 @@ impl TrackState {
 
 	/// Take group `key` out of the cache, raising the eviction watermark to its start.
 	fn uncache(&mut self, key: u64) -> Option<Slot> {
+		// Judged while the slot still shows whether a copy of it finished.
+		self.retire_cut();
 		let slot = self.remove_slot(key)?;
 		// Its copies may live on for their holders, but no longer as the live edge, nor held.
 		for group in slot.copies() {
@@ -2600,6 +2611,7 @@ impl TrackState {
 			self.drops_bill.sub(before - after);
 		}
 		self.drops_revision += 1;
+		self.retire_cut();
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
@@ -2794,6 +2806,12 @@ impl TrackState {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
 		{
+			if !slot.is_settled() {
+				self.cut = Some(match self.cut.take() {
+					Some(cut) => (*cut.start()).min(key)..=(*cut.end()).max(key),
+					None => key..=key,
+				});
+			}
 			let now = self.cache.pool().now_wall();
 			self.lost.expire(now, self.arrival_grace());
 			// Its frames are gone, so it holds nothing a fill could not hold again.
@@ -5193,7 +5211,60 @@ impl TrackState {
 			Outcome::Severing(cut) if cut.bound.tail == TailState::Local => true,
 			_ => self.reaches(fin),
 		};
-		reached && !self.owes(fin) && self.lookup.range(..fin).all(|(_, slot)| slot.is_settled())
+		reached && self.cut_below(fin).is_none() && !self.owes(fin) && self.unsettled_below(fin).next().is_none()
+	}
+
+	/// The cached slots below `fin` still unsettled ([`Slot::is_settled`]), skipping a key given
+	/// up for good, which the end does not wait for whatever copy of it failed.
+	fn unsettled_below(&self, fin: u64) -> impl Iterator<Item = &Slot> {
+		(self.lookup.range(..fin))
+			.filter(|&(&key, slot)| !slot.is_settled() && self.hole_end(key, true).is_none())
+			.map(|(_, slot)| slot)
+	}
+
+	/// The lowest key below `fin` in [`Self::cut`] still unresolved, so `fin` cannot settle clean.
+	fn cut_below(&self, fin: u64) -> Option<u64> {
+		self.cut_from().filter(|&key| key < fin)
+	}
+
+	/// The lowest key in [`Self::cut`] still unresolved: no copy of it since restored every frame
+	/// the track promised ([`Self::restores`]), and it was not given up for good. Each step
+	/// passes a cached slot or a hole's run.
+	fn cut_from(&self) -> Option<u64> {
+		let cut = self.cut.as_ref()?;
+		let mut key = *cut.start();
+		while key <= *cut.end() {
+			if let Some(end) = self.hole_end(key, true) {
+				key = end;
+			} else if self.restores(key) {
+				key = key.checked_add(1)?;
+			} else {
+				return Some(key);
+			}
+		}
+		None
+	}
+
+	/// Whether a cached copy of group `key` finished holding every frame the track promised of
+	/// it: from frame 0, through the group's end or, written, through the declared end inside it.
+	fn restores(&self, key: u64) -> bool {
+		let frames = group::Bounds {
+			start: 0,
+			end: self
+				.declared()
+				.filter(|at| at.group == key && at.frame != 0)
+				.map(|at| at.frame),
+		};
+		(self.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.finished_holding(frames)))
+	}
+
+	/// Move [`Self::cut`]'s low end past the keys resolved now, before the cache or the drops
+	/// forget what resolved them.
+	fn retire_cut(&mut self) {
+		self.cut = match (self.cut_from(), self.cut.take()) {
+			(Some(from), Some(cut)) => Some(from..=*cut.end()),
+			_ => None,
+		};
 	}
 
 	/// Record that the end settled before a write that could reopen it: an abort, a late
@@ -5494,12 +5565,23 @@ impl TrackState {
 		if self.is_complete() {
 			// An abort after the end settled keeps the clean end; until then a group below it
 			// may still abort, which would cut the track off, so wait for each slot to settle
-			// ([`Slot::is_settled`]). One whose last serving copy aborts leaves the outcome to
-			// the track's own abort or drop.
+			// ([`Slot::is_settled`]). One whose last serving copy aborts, even once reclaimed
+			// ([`Self::cut`]), leaves the outcome to the track's own abort or drop.
 			if self.outcome.aborted().is_none()
 				&& let Some(fin) = self.final_key()
 			{
-				for (_, slot) in self.lookup.range(..fin).filter(|(_, slot)| !slot.is_settled()) {
+				// A copy of it finishing resolves it; one created or a hole recorded changes the
+				// track, which wakes the wait. Judged again after watching, so a copy finishing
+				// meanwhile is seen.
+				while let Some(cut) = self.cut_below(fin) {
+					for group in self.lookup.get(&cut).into_iter().flat_map(Slot::copies) {
+						let _ = group.poll_closed(waiter);
+					}
+					if self.cut_below(fin) == Some(cut) {
+						return Poll::Pending;
+					}
+				}
+				for slot in self.unsettled_below(fin) {
 					// Watch every copy, since a serving head that aborts hands the slot back to
 					// the live group, then judge again so a copy closing meanwhile is seen.
 					for group in slot.copies() {
@@ -5542,14 +5624,10 @@ impl TrackState {
 		}
 	}
 
-	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now, no copy held
-	/// on it may still take the group, and no unsettled end waits on it: there the slot keeps
-	/// the end from settling clean, leaving the outcome to the track's own abort or drop (see
-	/// [`Self::poll_outcome`]).
+	/// [`Self::reclaim_aborted`] for slot `key` if its copy was given up for now and no copy
+	/// held on it may still take the group.
 	fn reclaim_abandoned(&mut self, key: u64) {
-		let holds_end =
-			self.outcome.bound().is_some_and(|end| !end.settled()) && self.final_key().is_some_and(|fin| key < fin);
-		if !holds_end && !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
+		if !self.holds.contains_key(&key) && self.lookup.get(&key).is_some_and(Slot::is_abandoned) {
 			self.reclaim_aborted(key);
 		}
 	}
@@ -27975,6 +28053,235 @@ mod test {
 		producer.abort(Error::Timeout).unwrap();
 		let res = consumer.recv_group().now_or_never().expect("should not block");
 		assert!(matches!(res, Err(Error::Timeout)));
+	}
+
+	/// A group given up unfinished holds the end open once the track reclaims its slot,
+	/// whether the end was declared before or after, so a track abort cuts the track off.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_reclaimed_aborted_group_still_holds_the_end() {
+		let noop = kio::Waiter::noop();
+		for declared_first in [false, true] {
+			let mut producer = track_producer("test", Info::timed());
+			let consumer = producer.consume();
+
+			let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+			producer
+				.create_empty(group::Info { start: 1 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			if declared_first {
+				producer.finish_at(Position::group(2)).unwrap();
+			}
+			head.abort();
+			assert!(!producer.state.read().lookup.contains_key(&0), "reclaimed at once");
+			if !declared_first {
+				producer.finish_at(Position::group(2)).unwrap();
+			}
+			assert!(producer.poll_closed(&noop).is_pending(), "{declared_first}");
+
+			producer.clone().abort(Error::Timeout).unwrap();
+			let closed = producer.poll_closed(&noop);
+			assert!(
+				matches!(closed, Poll::Ready(Err(Error::Timeout))),
+				"{declared_first}: {closed:?}"
+			);
+			let complete = consumer.poll_complete(&noop);
+			assert!(
+				matches!(complete, Poll::Ready(Err(Error::Timeout))),
+				"{declared_first}: {complete:?}"
+			);
+		}
+	}
+
+	/// A reclaimed cut stops holding the end once its key resolves: a copy of it created again
+	/// finishes, or it is skipped or dropped for good. The wait parked on the end wakes, the end
+	/// settles clean, and a later track abort keeps it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_resolved_cut_releases_the_end() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		for resolve in ["refill", "skip", "drop"] {
+			let mut producer = track_producer("test", Info::timed());
+			let requests = producer.requests();
+			let consumer = producer.consume();
+			let noop = kio::Waiter::noop();
+
+			let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+			producer
+				.create_empty(group::Info { start: 1 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			head.abort();
+			producer.finish_at(Position::group(2)).unwrap();
+			let woken = Arc::new(AtomicBool::new(false));
+			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+			assert!(producer.poll_closed(&waiter).is_pending(), "{resolve}");
+
+			match resolve {
+				"refill" => {
+					let refill = producer.create_empty(group::Info { start: 0 }).unwrap();
+					assert!(producer.poll_closed(&waiter).is_pending(), "{resolve}: still written");
+					woken.store(false, Ordering::SeqCst);
+					refill.finish().unwrap();
+				}
+				"skip" => requests.skip_groups(0..1),
+				_ => requests.drop_groups(0..1),
+			}
+			assert!(woken.load(Ordering::SeqCst), "{resolve}: resolving wakes the wait");
+			assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))), "{resolve}");
+
+			producer.clone().abort(Error::Timeout).unwrap();
+			let closed = producer.poll_closed(&noop);
+			assert!(matches!(closed, Poll::Ready(Ok(()))), "{resolve}: {closed:?}");
+			let complete = consumer.poll_complete(&noop);
+			assert!(matches!(complete, Poll::Ready(Ok(()))), "{resolve}: {complete:?}");
+		}
+	}
+
+	/// A cut resolved by a whole copy stays resolved once the cache lets that copy go, and a
+	/// group that finished between two cuts holds nothing once the lower one resolves.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_resolved_cut_outlives_its_copy() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		producer
+			.create_empty(group::Info { start: 1 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		head.abort();
+		let refill = producer.create_empty(group::Info { start: 0 }).unwrap();
+		refill.finish().unwrap();
+		producer.state.write().ok().expect("open").uncache(0).expect("cached");
+		producer.state.write().ok().expect("open").uncache(1).expect("cached");
+		producer.finish_at(Position::group(2)).unwrap();
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
+	}
+
+	/// A refill that starts past frame 0 restores less than the track promised, so the cut it
+	/// answers still holds the end, and a later track abort cuts the track off.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_refill_short_of_frame_zero_leaves_the_cut() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		producer
+			.create_empty(group::Info { start: 1 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		head.abort();
+		producer.finish_at(Position::group(2)).unwrap();
+
+		let _fetch = consumer.fetch_group(
+			0,
+			group::Fetch {
+				frame_start: 1,
+				..Default::default()
+			},
+		);
+		let mut fetched = dynamic
+			.requested_fill_group()
+			.await
+			.unwrap()
+			.accept(Info::timed())
+			.unwrap()
+			.expect("a fresh group");
+		fetched
+			.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"tail")))
+			.unwrap();
+		fetched.finish().unwrap();
+		assert!(producer.poll_closed(&noop).is_pending());
+
+		producer.clone().abort(Error::Timeout).unwrap();
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Err(Error::Timeout))), "{closed:?}");
+	}
+
+	/// A refill of the group the end cuts inside restores it once it writes up to that end,
+	/// whether or not its transport caps it there; one finished short of it still holds the
+	/// end, so a track abort cuts the track off.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_refill_reaching_a_mid_group_end_resolves_the_cut() {
+		let noop = kio::Waiter::noop();
+		for (bounded, written) in [(false, 2), (false, 1), (true, 2), (true, 1)] {
+			let mut producer = track_producer("test", Info::timed());
+			let dynamic = producer.requests();
+			let consumer = producer.consume();
+			let mut head = producer.create_empty(group::Info { start: 0 }).unwrap();
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"a")))
+				.unwrap();
+			producer.finish_at(Position { group: 0, frame: 2 }).unwrap();
+			head.abort();
+			assert!(producer.poll_closed(&noop).is_pending());
+
+			let _fetch = consumer.fetch_group(0, None);
+			let mut fetched = match bounded {
+				true => (producer.state.write().ok().unwrap())
+					.insert_group_request(0, group::Bounds { start: 0, end: Some(2) }, None)
+					.unwrap(),
+				false => dynamic
+					.requested_fill_group()
+					.await
+					.unwrap()
+					.accept(Info::timed())
+					.unwrap(),
+			}
+			.expect("a fresh group");
+			for payload in [&b"a"[..], &b"b"[..]].into_iter().take(written) {
+				fetched
+					.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(payload)))
+					.unwrap();
+			}
+			fetched.finish().unwrap();
+			if written == 2 {
+				let closed = producer.poll_closed(&noop);
+				assert!(matches!(closed, Poll::Ready(Ok(()))), "{bounded}: {closed:?}");
+				continue;
+			}
+			assert!(
+				producer.poll_closed(&noop).is_pending(),
+				"{bounded}: finished short of the end"
+			);
+			producer.clone().abort(Error::Timeout).unwrap();
+			let closed = producer.poll_closed(&noop);
+			assert!(
+				matches!(closed, Poll::Ready(Err(Error::Timeout))),
+				"{bounded}: {closed:?}"
+			);
+		}
+	}
+
+	/// A group dropped for good while still open below the end no longer holds it: the end
+	/// settles clean at once rather than once a scan reclaims the dropped copy.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_group_dropped_below_the_end_does_not_hold_it() {
+		let noop = kio::Waiter::noop();
+		let mut producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		let _head = producer.create_empty(group::Info { start: 0 }).unwrap();
+		producer
+			.create_empty(group::Info { start: 1 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		producer.finish_at(Position::group(2)).unwrap();
+		assert!(producer.poll_closed(&noop).is_pending());
+		requests.drop_groups(0..1);
+		let closed = producer.poll_closed(&noop);
+		assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
 	}
 
 	/// A local session closing is a dead route to the origin, not finished content, so a

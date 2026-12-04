@@ -1286,12 +1286,26 @@ mod tests {
 		assert!(!unlimited.probes());
 	}
 
-	/// Each end's controller on a live loopback connection, and whether the client's offers
-	/// moq-net a probe target.
+	/// What each end of a live loopback connection reports of its congestion controller.
 	struct Live {
-		client: Box<dyn kongest::Controller>,
-		server: Box<dyn kongest::Controller>,
+		client: Controller,
+		server: Controller,
+	}
+
+	/// Whether a connection offers moq-net a probe target, which only a controller that probes
+	/// for bandwidth does, and its congestion window.
+	struct Controller {
 		probe: bool,
+		cwnd: u64,
+	}
+
+	impl Controller {
+		fn of(conn: &crate::quic::driver::connection::Connection) -> Self {
+			Self {
+				probe: conn.probe().is_some(),
+				cwnd: conn.stats().path.cwnd,
+			}
+		}
 	}
 
 	/// Dials a loopback server with `quic` on both ends.
@@ -1321,7 +1335,7 @@ mod tests {
 		let accepted = tokio::spawn(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
-			conn.congestion_state()
+			Controller::of(&conn)
 		});
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
@@ -1347,8 +1361,7 @@ mod tests {
 				.await
 				.expect("connect failed");
 			Live {
-				client: session.connection().congestion_state(),
-				probe: session.connection().probe().is_some(),
+				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),
 			}
 		})
@@ -1362,14 +1375,13 @@ mod tests {
 	async fn default_reaches_the_live_connection() {
 		// The knob left unset, the way a binary that never mentions it runs.
 		let live = live(crate::quic::Config::default()).await;
-		assert!(live.client.probes(), "client controller cannot probe");
-		assert!(live.server.probes(), "server controller cannot probe");
 		// BBRv3 can probe, so moq-net gets a target to write.
-		assert!(live.probe, "BBRv3 connection has no probe target");
+		assert!(live.client.probe, "client controller cannot probe");
+		assert!(live.server.probe, "server controller cannot probe");
 	}
 
-	/// Loopback test: a configured `cubic` runs both ends' live connections. CUBIC has a
-	/// slow-start threshold and cannot probe, which BBRv3 can.
+	/// Loopback test: a configured `cubic` runs both ends' live connections. CUBIC cannot probe,
+	/// which BBRv3 can, and has a bounded window, which the unlimited controller does not.
 	#[tokio::test]
 	async fn cubic_reaches_the_live_connection() {
 		let quic = crate::quic::Config {
@@ -1377,10 +1389,9 @@ mod tests {
 			..Default::default()
 		};
 		let live = live(quic).await;
-		assert!(!live.probe, "CUBIC connection has a probe target");
 		for (end, controller) in [("client", live.client), ("server", live.server)] {
-			assert!(!controller.probes(), "{end} is not running CUBIC");
-			assert!(controller.metrics().ssthresh.is_some(), "{end} is not running CUBIC");
+			assert!(!controller.probe, "{end} is not running CUBIC");
+			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
 		}
 	}
 
