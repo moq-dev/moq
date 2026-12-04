@@ -1209,6 +1209,33 @@ mod tests {
 		(owner, registry, client, session, lease, token)
 	}
 
+	/// A lease that asks its session to reconnect drains it as a shutdown would while the
+	/// relay keeps running: the client hears a GOAWAY back to this relay and stays served
+	/// until the drain deadline closes it.
+	#[tokio::test(start_paused = true)]
+	async fn a_reconnect_drains_the_session_with_a_goaway() {
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let lease = super::super::Lease::new("/room", consumer).unwrap();
+		let (client, session, lease) = connect(lease).await;
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		tokio::task::yield_now().await;
+
+		assert_eq!(producer.revoke(lease::Reason::Reconnect), lease::Reason::Reconnect);
+		let draining = client.draining();
+		let goaway = kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+		assert_eq!(goaway.uri(), "", "the GOAWAY points back at this relay");
+		kio::clock::sleep(Duration::from_secs(4)).await;
+		assert!(
+			!supervising.is_finished(),
+			"the session is served until the drain deadline"
+		);
+		supervising.await.unwrap().expect("a drained session is no failure");
+		client.closed().await;
+	}
+
 	/// A peer that closes a session held only by in-band credentials closes it cleanly:
 	/// the close withdraws those credentials, which is its effect, not a verdict.
 	#[tokio::test(start_paused = true)]

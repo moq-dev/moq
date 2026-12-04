@@ -627,12 +627,12 @@ fn join(prefixes: &Prefixes) -> String {
 }
 
 /// The session failure a lease end exposes to a client, which is also how the session's
-/// stats count it: `expired` for an expired grant, a clean close for a shutdown, and
-/// `application` for any other reason.
+/// stats count it: `expired` for an expired grant, a clean close for a shutdown or a
+/// reconnect, and `application` for any other reason.
 pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
-		lease::Reason::Shutdown => moq_net::Error::GoingAway,
+		lease::Reason::Shutdown | lease::Reason::Reconnect => moq_net::Error::GoingAway,
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }

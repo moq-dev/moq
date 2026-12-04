@@ -524,7 +524,12 @@ admissions itself, without the HTTP: leave `[auth]` empty and take
 refusal. Pass the shared `moq_auth::Refusal` in `auth::Error::Refused` to
 `Admission::refuse`, using the same verified-root rule as an HTTP server.
 A fixed lease never changes; a `lease::Producer` the application keeps
-re-checks, updates, and revokes on its own clock. The relay still closes the
+re-checks, updates, and revokes on its own clock. Revoking with
+`lease::Reason::Reconnect` asks the session to move to a fresh one instead,
+such as when a bound on its lifetime is reached or its credential must be
+presented again: the relay sends a GOAWAY pointing back at itself and keeps
+serving the session until the client leaves or `drain_timeout` passes, as a
+shutdown drains it, and the `end` reports `reconnect`. The relay still closes the
 session at the grant's `expires`, and a connection whose admission is still
 unanswered at its `listen.timeout` handshake deadline is closed; a token
 presented in band is refused after ten seconds. `Admission::attached()` marks a token presented
