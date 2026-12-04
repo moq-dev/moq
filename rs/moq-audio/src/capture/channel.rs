@@ -1,14 +1,14 @@
 //! A bounded handoff from a realtime capture callback to the async capture loop.
 //!
 //! [`Sender::push`] never blocks: when the reader falls behind, the newest
-//! buffer is dropped and counted. The reader observes that as a
-//! [`gap`](Receiver::gap) and re-anchors its timeline, since the encoder's PTS
-//! advances by sample count and would otherwise compress the missing audio out
-//! and drift behind wall clock forever.
+//! buffer is dropped and counted, and the next buffer that fits carries the
+//! [`gap`](Receiver::gap). The reader re-anchors its timeline there, since the
+//! encoder's PTS advances by sample count and would otherwise compress the
+//! missing audio out and drift behind wall clock forever.
 
 use std::sync::{
 	Arc,
-	atomic::{AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 	let sender = Sender {
 		tx,
 		dropped: dropped.clone(),
+		pending: AtomicBool::new(false),
 	};
 	let receiver = Receiver {
 		rx,
@@ -46,21 +47,36 @@ pub(super) fn bounded<T>() -> (Sender<T>, Receiver<T>) {
 	(sender, receiver)
 }
 
+/// One queued item and whether items were dropped just before it.
+struct Item<T> {
+	value: T,
+	gap: bool,
+}
+
 /// The realtime end of the queue.
 pub(super) struct Sender<T> {
-	tx: mpsc::Sender<T>,
+	tx: mpsc::Sender<Item<T>>,
 	dropped: Arc<AtomicU64>,
+	/// An item was dropped and no later one has been queued to carry the gap.
+	pending: AtomicBool,
 }
 
 impl<T> Sender<T> {
 	/// Enqueue without ever blocking, dropping the newest item when the queue is
 	/// full. Drop-newest keeps the buffers already queued for the in-order
 	/// encoder; either choice leaves the same gap.
-	pub(super) fn push(&self, item: T) {
-		match self.tx.try_send(item) {
+	pub(super) fn push(&self, value: T) {
+		let gap = self.pending.load(Ordering::Relaxed);
+		match self.tx.try_send(Item { value, gap }) {
+			Ok(()) => {
+				if gap {
+					self.pending.store(false, Ordering::Relaxed);
+				}
+			}
 			// A closed queue means the reader is gone, i.e. we're shutting down.
-			Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+			Err(mpsc::error::TrySendError::Closed(_)) => {}
 			Err(mpsc::error::TrySendError::Full(_)) => {
+				self.pending.store(true, Ordering::Relaxed);
 				self.dropped.fetch_add(1, Ordering::Relaxed);
 			}
 		}
@@ -69,7 +85,7 @@ impl<T> Sender<T> {
 
 /// The async end of the queue.
 pub(super) struct Receiver<T> {
-	rx: mpsc::Receiver<T>,
+	rx: mpsc::Receiver<Item<T>>,
 	dropped: Arc<AtomicU64>,
 	gap: bool,
 	unreported: u64,
@@ -80,24 +96,21 @@ impl<T> Receiver<T> {
 	/// Await the next item, or `None` once the [`Sender`] is gone and the queue is
 	/// drained. Cancel-safe: drop the future to stop reading.
 	pub(super) async fn recv(&mut self) -> Option<T> {
-		let item = self.rx.recv().await;
-		self.observe();
-		item
+		let item = self.rx.recv().await?;
+		self.gap = item.gap;
+		self.report();
+		Some(item.value)
 	}
 
-	/// Whether anything was dropped since the last call, i.e. the item just
-	/// returned is not contiguous with the previous one. Clears the flag.
+	/// Whether anything was dropped just before the item just returned, i.e. it
+	/// is not contiguous with the previous one. Clears the flag.
 	pub(super) fn gap(&mut self) -> bool {
 		std::mem::take(&mut self.gap)
 	}
 
-	/// Fold any drops into the gap flag and the throttled log.
-	fn observe(&mut self) {
-		let dropped = self.dropped.swap(0, Ordering::Relaxed);
-		if dropped > 0 {
-			self.gap = true;
-			self.unreported += dropped;
-		}
+	/// Fold any drops into the throttled log.
+	fn report(&mut self) {
+		self.unreported += self.dropped.swap(0, Ordering::Relaxed);
 
 		if self.unreported == 0 {
 			return;
@@ -149,11 +162,19 @@ mod tests {
 			tx.push(id);
 		}
 
-		// The drop happened while these were queued, so it surfaces on the first
-		// read that observes it and only once.
+		// The dropped item was newer than everything queued, so the gap belongs
+		// to the next item that fits, not to those already waiting.
 		assert_eq!(rx.recv().await, Some(0));
+		assert!(!rx.gap());
+		tx.push(DEPTH + 1);
+		for id in 1..DEPTH {
+			assert_eq!(rx.recv().await, Some(id));
+			assert!(!rx.gap(), "{id}");
+		}
+		assert_eq!(rx.recv().await, Some(DEPTH + 1));
 		assert!(rx.gap());
-		assert_eq!(rx.recv().await, Some(1));
+		tx.push(DEPTH + 2);
+		assert_eq!(rx.recv().await, Some(DEPTH + 2));
 		assert!(!rx.gap());
 	}
 
