@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Cluster::peer_link` returns the origin handles, session limits, and stats a cluster peer link runs with, for a link over a session the embedder dialed or accepted itself on a transport the relay has no listener for. The relay's own dials use it.
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
 - QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 - `limits::Client::resolve` and `limits::Peer::resolve` are public, so a session the embedder accepts on its own transport runs under the same limits as the relay's.

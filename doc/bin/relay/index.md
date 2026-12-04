@@ -107,6 +107,12 @@ relay.with_web(web).run().await?;
 - To give a session you accept on your own transport the same caps as the
   relay's, run it under `config.limits.client.resolve()`, or
   `config.limits.peer.resolve()` for a cluster peer.
+- To link to a cluster peer over a session you dialed or accepted yourself,
+  take one `relay.cluster().peer_link(upstream)` per link and hand its
+  publisher, subscriber, limits, and stats to the session. Pin the session's
+  peer node from the identity your transport authenticated, so reconnects count
+  as the same peer. The relay does not track the link, so close it yourself
+  when `relay.shutdown()` fires.
 - To decide admissions yourself, leave `[auth]` empty and answer
   `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
 - To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:

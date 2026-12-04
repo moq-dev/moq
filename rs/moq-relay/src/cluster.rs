@@ -1622,6 +1622,34 @@ pub(crate) struct Admitted {
 	pub stats: moq_net::stats::Session,
 }
 
+/// What a cluster peer link runs with, from [`Cluster::peer_link`].
+///
+/// Hand it to the session of a link this relay did not dial or accept itself,
+/// such as one over a transport the embedder runs: [`publisher`](Self::publisher)
+/// to its `with_publisher`, [`subscriber`](Self::subscriber) to its
+/// `with_subscriber`, and so on, on a [`moq_net::Client`] or an accepted
+/// [`moq_net::server::Handshake`].
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PeerLink {
+	/// Every route this relay offers the peer, hidden ones included.
+	pub publisher: origin::Consumer,
+	/// Where the peer's routes enter the cluster, marked as learned on a peer link.
+	pub subscriber: origin::Producer,
+	/// The [`Options::peer`] session limits.
+	pub limits: moq_net::session::Limits,
+	/// The link's presence in the cluster's stats tier.
+	pub stats: moq_net::stats::Session,
+}
+
+impl std::fmt::Debug for PeerLink {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("PeerLink")
+			.field("limits", &self.limits)
+			.finish_non_exhaustive()
+	}
+}
+
 impl Cluster {
 	/// The request caps for an admitted session: only a `peer` grant gets the peer policy.
 	pub(crate) fn limits(&self, lease: &auth::Lease) -> moq_net::session::Limits {
@@ -1942,6 +1970,50 @@ impl Cluster {
 			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
 		}
 		origin.scope(&token.root, &token.publish.path).ok()
+	}
+
+	/// Returns the origin handles, limits, and stats of a cluster peer link, as the
+	/// relay's own dials run with.
+	///
+	/// For a link over a session the embedder established itself, dialed or
+	/// accepted, on a transport the relay has no listener or dialer for. The
+	/// embedder decides that the remote end is a cluster peer: the link reads every
+	/// broadcast, hidden ones included, and publishes anywhere. An `upstream` link
+	/// is never offered a route learned on another upstream link, as with
+	/// [`Peer::with_upstream`].
+	///
+	/// Each call starts a new presence in the stats; take one per link and keep it
+	/// across the link's reconnects.
+	///
+	/// Pin the session's peer node with
+	/// [`Client::with_peer_node`](moq_net::Client::with_peer_node) or
+	/// [`Handshake::with_peer_node`](moq_net::server::Handshake::with_peer_node),
+	/// derived from the identity the transport authenticated, so reconnects and
+	/// redundant links to the same relay count as one peer and routes never loop
+	/// between them.
+	///
+	/// The relay does not track the session: its graceful shutdown neither waits for
+	/// the link nor sends it a GOAWAY. Watch [`Relay::shutdown`](crate::Relay::shutdown)
+	/// to close the link alongside the relay's own sessions.
+	pub fn peer_link(&self, upstream: bool) -> PeerLink {
+		// The peer's routes entered the cluster elsewhere. A peer that predates the
+		// hidden opt-in still discovers our hidden routes; see `Cluster::scope`.
+		let subscriber = match upstream {
+			true => self.origin.clone().with_link(origin::Link::Upstream),
+			false => self.origin.clone().with_link(origin::Link::Peer),
+		};
+		// Cluster peers carry no auth root, so presence is keyed under the empty root
+		// within the cluster tier.
+		let stats = self
+			.stats
+			.tier(self.cluster_tier())
+			.session(moq_net::stats::SessionInfo::new(Path::empty()));
+		PeerLink {
+			publisher: subscriber.consume().with_hidden(true),
+			subscriber,
+			limits: self.shared.peer_limits,
+			stats,
+		}
 	}
 
 	/// The origin marked with the grant's link and with its mounts applied,
@@ -2553,26 +2625,14 @@ impl Cluster {
 			}
 		};
 
-		// Cluster dials use their configured stats tier. Cluster peers carry no auth
-		// root, so presence is keyed under the empty root within the cluster tier.
-		// The peer's routes entered the cluster elsewhere, and an upstream peer is
-		// never offered another upstream's. A peer that predates the hidden opt-in
-		// still discovers our hidden routes; see `Cluster::scope`.
-		let origin = match target.upstream {
-			true => self.origin.clone().with_link(origin::Link::Upstream),
-			false => self.origin.clone().with_link(origin::Link::Peer),
-		};
 		// The link is one presence across reconnects: each session it dials records how it
 		// ended, and the last one to end decides whether the link failed.
-		let stats = self
-			.stats
-			.tier(self.cluster_tier())
-			.session(moq_net::stats::SessionInfo::new(Path::empty()));
+		let link = self.peer_link(target.upstream);
 		let mut client = client
-			.with_publisher(origin.consume().with_hidden(true))
-			.with_subscriber(origin)
-			.with_stats(stats)
-			.with_limits(self.shared.peer_limits);
+			.with_publisher(link.publisher)
+			.with_subscriber(link.subscriber)
+			.with_stats(link.stats)
+			.with_limits(link.limits);
 		if let Some(cost) = target.cost {
 			client = client.with_cost(cost);
 		}
@@ -5491,6 +5551,39 @@ mod tests {
 			.collect::<Vec<_>>();
 		prefixes.sort();
 		assert_eq!(prefixes, ["ingest", "mesh"]);
+	}
+
+	/// A link from `peer_link` reads hidden routes and marks the routes it learns as
+	/// a peer's, so an upstream link is never offered another upstream's.
+	#[tokio::test]
+	async fn a_peer_link_runs_as_a_peer_grant() {
+		let mut options = Options::new(Config::default());
+		options.peer.announces = 7;
+		let cluster = Cluster::spawn(options).expect("cluster");
+		let all = moq_net::Prefixes::all();
+		let client = auth::Granted::new("/", &moq_auth::Grant::new(all.clone(), all)).unwrap();
+
+		let _hidden = cluster
+			.publisher(&client)
+			.expect("client")
+			.route(".hidden", Default::default());
+		let peer = cluster.peer_link(false);
+		let _mesh = peer.subscriber.route("mesh", Default::default());
+		let core = cluster.peer_link(true);
+		let _core = core.subscriber.route("core", Default::default());
+		let other = cluster.peer_link(true);
+		assert_eq!(other.limits.announces, 7, "the peer limits");
+
+		let prefixes = |link: PeerLink| {
+			let mut routes = link.publisher.routes();
+			let mut prefixes = std::iter::from_fn(|| try_next_announced(&mut routes))
+				.map(|announce| announce.prefix.to_string())
+				.collect::<Vec<_>>();
+			prefixes.sort();
+			prefixes
+		};
+		assert_eq!(prefixes(peer), [".hidden", "core", "mesh"]);
+		assert_eq!(prefixes(other), [".hidden", "mesh"]);
 	}
 
 	/// A `/.cluster` request on a cluster without LAN discovery is refused.
