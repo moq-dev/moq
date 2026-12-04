@@ -186,10 +186,6 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	/// that sample as this source does rather than by the next group's start; `None` when a sample
 	/// left its end unknown.
 	reached: Option<Timestamp>,
-	/// The GROUP_END of a group closed before the next one opened, which that one may not start
-	/// below: a fragment opening just inside it, as one after an overshooting sample duration
-	/// does, is stamped at it instead.
-	ended: Option<Timestamp>,
 	/// The latest sync sample planned, whose leading pictures are the samples after it presenting
 	/// before it.
 	keyframe: Option<Timestamp>,
@@ -226,44 +222,34 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 
 	/// Close the open group, so the next fragment opens one at its own timestamp.
-	/// `end` is where its media stops, when known, which the bitrate estimate divides by. A cut
-	/// with no `end`, as for a rejoin or discontinuity, declares no GROUP_END: the next fragment may
-	/// restate a time inside this group.
+	/// `end` is where its media stops, when known, which the bitrate estimate divides by.
+	///
+	/// The group itself finishes once the next one opens, or the track ends (see
+	/// [`end_group`](Self::end_group)): only then is it known where the next group starts, which
+	/// its GROUP_END may not pass, as after a sample overshooting it or a discontinuity restating
+	/// a time inside it.
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
 		self.open = false;
 		self.estimator.cut(end);
-		self.publish_estimate()?;
-		if let Some(group) = self.group.take() {
-			match end {
-				Some(_) => self.end_group(group, None)?,
-				None => {
-					self.reached = None;
-					group.finish()?;
-				}
-			}
-		}
-		Ok(())
+		self.publish_estimate()
 	}
 
 	/// Finish `group` whole at its last sample's end, or at `next`, the start of the group after
-	/// it, when that is earlier: a span never holds another group's start. Without either, it
-	/// finishes with no end, and the next group's start times its last sample.
+	/// it, when that is earlier: a span never holds another group's start. Without either, or
+	/// when that falls below its frames (a discontinuity restating an earlier time), it finishes
+	/// with no end, and the next group's start times its last sample.
 	fn end_group(&mut self, group: moq_net::group::Producer, next: Option<Timestamp>) -> crate::Result<()> {
 		let end = match (self.reached.take(), next) {
 			(Some(reached), Some(next)) => Some(crate::container::earlier(reached, next)),
 			(reached, _) => reached,
 		};
-		match end.and_then(|end| crate::start::end(&self.track, group.start, end)) {
-			Some(end) => {
-				group.finish_at(end.value())?;
-				if next.is_none() {
-					self.ended = Some(end);
-				}
-			}
-			None => {
-				group.finish()?;
-			}
-		}
+		let end = end
+			.and_then(|end| crate::start::end(&self.track, group.start, end))
+			.filter(|end| group.latest().is_none_or(|latest| latest.value() <= end.value()));
+		match end {
+			Some(end) => group.finish_at(end.value())?,
+			None => group.finish()?,
+		};
 		Ok(())
 	}
 
@@ -744,7 +730,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			newest: None,
 			ceiling: None,
 			reached: None,
-			ended: None,
 			keyframe: None,
 			tainted: false,
 			member,
@@ -1796,8 +1781,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 					first = crate::container::earlier(first, timestamp);
 				}
 			}
-			// Stamped at the GROUP_END before it when it starts inside it, as `start` stamps it.
-			let first = self.ended.map_or(first, |ended| crate::container::later(first, ended));
 			let next = crate::start::key(&self.track, first)?;
 			match self.key {
 				Some(latest) if next <= latest && self.open => opens = false,
@@ -1903,14 +1886,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		// Carry the fragment's earliest presentation time as the frame timestamp, in the
 		// track's native timescale and shifted onto the catalog clock. Consumers present the
 		// fragment at it; `tfdt` only places the samples relative to each other.
-		let mut timestamp = placement.offset.apply(run.earliest)?;
-		if matches!(land, Land::Opens)
-			&& let Some(ended) = self.ended.take()
-			&& timestamp < ended
-		{
-			tracing::debug!(?timestamp, ?ended, "a fragment starts inside the group before it");
-			timestamp = ended;
-		}
+		let timestamp = placement.offset.apply(run.earliest)?;
 		let size = prefix
 			.len()
 			.checked_add(run.samples.iter().map(|sample| sample.range.len()).sum())
@@ -2811,7 +2787,12 @@ mod tests {
 			import.discontinuity().unwrap();
 			import.rejoin().unwrap();
 			import.decode(&sample[SIZE / 2..]).unwrap();
-			assert_eq!(groups(&mut consumer), [(0, Some(1))], "passthrough: {passthrough}");
+			// A passthrough group finishes once the next opens, which its GROUP_END may not pass.
+			let mut closed = Vec::new();
+			if !passthrough {
+				closed = groups(&mut consumer);
+				assert_eq!(closed, [(0, Some(1))]);
+			}
 			// The discontinuity lets the next fragment restate a decode time inside the last
 			// fragment, past its start: group starts strictly increase.
 			import
@@ -2822,7 +2803,8 @@ mod tests {
 			// The rejoined group is keyed by its own fragment: 512 ticks of the 22.05 kHz track
 			// passed through, or that in the unwrapped track's microseconds.
 			let start = if passthrough { 512 } else { 23_219 };
-			assert_eq!(groups(&mut consumer), [(start, Some(1))], "passthrough: {passthrough}");
+			closed.extend(groups(&mut consumer));
+			assert_eq!(closed, [(0, Some(1)), (start, Some(1))], "passthrough: {passthrough}");
 		}
 	}
 
@@ -2887,9 +2869,9 @@ mod tests {
 	}
 
 	/// A passthrough group declares its GROUP_END where its last sample ends, so a pause after it
-	/// is not its content, and a reader times that sample as the source does. A fragment starting
-	/// inside that end, after a sample overshooting its successor, is stamped at it, so no group
-	/// starts inside another's span.
+	/// is not its content, and a reader times that sample as the source does. It finishes once the
+	/// next group opens, so a sample overshooting that group's start ends the group there instead:
+	/// no group starts inside another's span.
 	#[test]
 	fn a_passthrough_group_ends_at_its_last_sample() {
 		use futures::FutureExt;
@@ -2925,8 +2907,8 @@ mod tests {
 			ends,
 			[
 				(0, Some(at(4410))),
-				(at(44_100), Some(at(52_920))),
-				(at(52_920), Some(at(56_410)))
+				(at(44_100), Some(at(52_000))),
+				(at(52_000), Some(at(56_410)))
 			]
 		);
 	}
@@ -2955,7 +2937,8 @@ mod tests {
 	}
 
 	/// Audio-only fragments of one 23 ms sample, as ffmpeg's `-frag_duration` writes them, share a
-	/// group until it carries 100 ms, and the fragment that fills it closes it at once.
+	/// group until it carries 100 ms, and the fragment that fills it closes it: at once, or for
+	/// passthrough once the next group opens, whose start its GROUP_END may not pass.
 	#[test]
 	fn audio_only_fragments_share_a_group_until_it_fills() {
 		const SIZE: usize = 64;
@@ -2968,8 +2951,13 @@ mod tests {
 					.unwrap();
 				import.decode(&[0xA5; SIZE]).unwrap();
 			}
-			// Five fragments carry 116 ms, so the group is already closed.
-			assert_eq!(groups(&mut consumer), [(0, Some(5))], "passthrough: {passthrough}");
+			// Five fragments carry 116 ms, so the group is already closed. A passthrough group finishes
+			// once the next opens, which its GROUP_END may not pass.
+			let mut closed = Vec::new();
+			if !passthrough {
+				closed = groups(&mut consumer);
+				assert_eq!(closed, [(0, Some(5))]);
+			}
 			for fragment in 5..7 {
 				import
 					.decode(&media_header(id, fragment * 1024, &[0], SIZE as u32, Some(SIZE)))
@@ -2977,8 +2965,9 @@ mod tests {
 				import.decode(&[0xA5; SIZE]).unwrap();
 			}
 			let _finished = import.finish().unwrap();
+			closed.extend(groups(&mut consumer));
 			let second = start(&consumer, 5 * 1024);
-			assert_eq!(groups(&mut consumer), [(second, Some(2))], "passthrough: {passthrough}");
+			assert_eq!(closed, [(0, Some(5)), (second, Some(2))], "passthrough: {passthrough}");
 		}
 	}
 
