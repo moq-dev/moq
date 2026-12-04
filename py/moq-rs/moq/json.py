@@ -168,7 +168,7 @@ class SnapshotConsumer(_Stream[Timed]):
         self._cursor: _SnapshotCursor | None = _SnapshotCursor()
 
     def position(self) -> Position | None:
-        """The group and frame of the last state yielded, or ``None`` before a yield or after cancellation."""
+        """The group and frame of the newest state yielded, or ``None`` before a yield or after cancellation."""
         cursor = self._cursor
         if cursor is None or cursor.position is None:
             return None
@@ -190,8 +190,11 @@ class SnapshotConsumer(_Stream[Timed]):
         if snapshot is None:
             return None
         value = Timed._from_ffi(snapshot.value)
-        if self._cursor is not None:
-            self._cursor.position = (snapshot.position.group, snapshot.position.frame)
+        cursor = self._cursor
+        if cursor is not None:
+            position = (snapshot.position.group, snapshot.position.frame)
+            if cursor.position is None or position > cursor.position:
+                cursor.position = position
         return value
 
     def cancel(self) -> None:

@@ -70,6 +70,7 @@ func TestTracks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snapshotConsumer.Cancel()
+	copyOfConsumer := *snapshotConsumer
 	for viewers := 1; viewers <= 4; viewers++ {
 		at := moq.TimestampFromScale(uint64(viewers)*1000, scale)
 		if err := snapshot.Update(map[string]any{"viewers": viewers}, at); err != nil {
@@ -101,12 +102,12 @@ func TestTracks(t *testing.T) {
 	}
 	value, err = snapshotConsumer.Next(ctx)
 	expect(value, err, 2)
-	value, err = snapshotConsumer.Latest(ctx)
+	value, err = copyOfConsumer.Latest(ctx)
 	expect(value, err, 4)
 	if position := snapshotConsumer.Position(); position == nil || *position != (moq.Position{Group: 1000, Frame: 3}) {
 		t.Fatalf("latest snapshot position = %v", position)
 	}
-	snapshotConsumer.Cancel()
+	copyOfConsumer.Cancel()
 	if position := snapshotConsumer.Position(); position != nil {
 		t.Fatalf("cancelled snapshot position = %v", position)
 	}

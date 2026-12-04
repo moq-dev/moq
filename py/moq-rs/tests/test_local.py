@@ -847,6 +847,38 @@ async def test_json_snapshot_position_after_cancelled_read(monkeypatch):
     producer.finish()
 
 
+async def test_json_snapshot_position_with_overlapping_reads(monkeypatch):
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000))
+    producer = moq.json.SnapshotProducer(broadcast, track)
+    consumer = moq.json.SnapshotConsumer(broadcast.consume(), "status")
+
+    ffi = moq_ffi.MoqJsonSnapshotConsumer
+    native = ffi.read
+    completed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read(inner, latest):
+        snapshot = await native(inner, latest)
+        if snapshot is not None and snapshot.position.frame == 0:
+            completed.set()
+            await release.wait()
+        return snapshot
+
+    monkeypatch.setattr(ffi, "read", read)
+    producer.update({"viewers": 1}, moq.Timestamp(0, 1_000))
+    older = asyncio.create_task(anext(consumer))
+    await asyncio.wait_for(completed.wait(), timeout=5.0)
+    producer.update({"viewers": 2}, moq.Timestamp(1, 1_000))
+    assert await consumer.latest() == moq.json.Timed({"viewers": 2}, moq.Timestamp(1, 1_000))
+
+    release.set()
+    assert (await older).value == {"viewers": 1}
+    assert consumer.position() == moq.Position(group=0, frame=1)
+    consumer.cancel()
+    producer.finish()
+
+
 async def test_json_stream_roundtrip():
     broadcast = moq.BroadcastProducer()
     producer = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", moq.TrackInfo(timescale=1_000)))

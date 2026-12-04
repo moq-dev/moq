@@ -168,7 +168,12 @@ func timed(value *ffi.MoqJsonValue) *Timed {
 // SnapshotConsumer receives each reconstructed JSON state.
 type SnapshotConsumer struct {
 	inner *ffi.MoqJsonSnapshotConsumer
-	mu    sync.Mutex
+	state *snapshotState
+}
+
+// Copies of a SnapshotConsumer share its subscription and its delivery state.
+type snapshotState struct {
+	mu sync.Mutex
 	// Cancel clears cursor so a read already returning cannot publish a position.
 	cursor *snapshotCursor
 }
@@ -201,17 +206,18 @@ func NewSnapshotConsumer(broadcast *moq.BroadcastConsumer, name string, options 
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotConsumer{inner: inner, cursor: &snapshotCursor{}}, nil
+	return &SnapshotConsumer{inner: inner, state: &snapshotState{cursor: &snapshotCursor{}}}, nil
 }
 
 // Position returns the group and frame of the newest state yielded, or nil before a yield or after cancellation.
 func (c *SnapshotConsumer) Position() *moq.Position {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cursor == nil || c.cursor.position == nil {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	cursor := c.state.cursor
+	if cursor == nil || cursor.position == nil {
 		return nil
 	}
-	position := *c.cursor.position
+	position := *cursor.position
 	return &position
 }
 
@@ -234,14 +240,14 @@ func (c *SnapshotConsumer) read(ctx context.Context, latest bool) (*Timed, error
 	if err != nil || snapshot == nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	if c.cursor != nil {
-		last, next := c.cursor.position, snapshot.Position
+	c.state.mu.Lock()
+	if cursor := c.state.cursor; cursor != nil {
+		last, next := cursor.position, snapshot.Position
 		if last == nil || next.Group > last.Group || (next.Group == last.Group && next.Frame > last.Frame) {
-			c.cursor.position = &next
+			cursor.position = &next
 		}
 	}
-	c.mu.Unlock()
+	c.state.mu.Unlock()
 	return timed(&snapshot.Value), nil
 }
 
@@ -252,9 +258,9 @@ func (c *SnapshotConsumer) All(ctx context.Context) iter.Seq2[*Timed, error] {
 
 // Cancel stops current and future reads.
 func (c *SnapshotConsumer) Cancel() {
-	c.mu.Lock()
-	c.cursor = nil
-	c.mu.Unlock()
+	c.state.mu.Lock()
+	c.state.cursor = nil
+	c.state.mu.Unlock()
 	c.inner.Cancel()
 }
 
