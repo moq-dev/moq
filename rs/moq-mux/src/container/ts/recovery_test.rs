@@ -1725,7 +1725,12 @@ fn leading_out(video: &Ledger, group: usize) -> usize {
 		.iter()
 		.filter(|unit| unit.group == group && unit.leading)
 		.collect();
-	assert!(!units.is_empty(), "group {group} has leading pictures");
+	// A precondition on the clip: an encoder that ignores the profile's GOP layout (x265 4.3+107
+	// dropped `radl`) encodes none.
+	assert!(
+		!units.is_empty(),
+		"group {group} has no leading pictures: the FFmpeg on PATH ignored the profile's GOP layout"
+	);
 	units.iter().filter(|unit| unit.output).count()
 }
 
