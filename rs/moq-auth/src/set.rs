@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 /// JWK Set to spec <https://datatracker.ietf.org/doc/html/rfc7517#section-5>
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct KeySet {
 	/// Vec of an arbitrary number of Json Web Keys
 	pub keys: Vec<Arc<Key>>,
