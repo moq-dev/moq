@@ -511,6 +511,7 @@ test("a job never costs more than its claim at the claim's prefix", async () => 
 	claim.withdraw();
 	expect(() => claim.setCost(3n)).toThrow("unroutable");
 	job.setCost(6n);
+	claim.setAuth(undefined);
 	expect(() => claim.announce()).toThrow("unroutable");
 	expect(claim.announced).toBe(false);
 	claim.setCost(6n);

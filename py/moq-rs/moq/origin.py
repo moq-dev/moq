@@ -175,7 +175,8 @@ class Route:
         """Make the route visible, or keep it so.
 
         A route from :meth:`BroadcastRequest.route` also answers the requesters waiting on
-        its path. Raises ``moq.Error.Closed`` once its broadcast closed.
+        its path. Raises ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable``
+        when a job's route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.announce()
 
@@ -233,7 +234,11 @@ class Claim(_Stream[BroadcastRequest]):
         return self._inner.identity()
 
     def announce(self) -> None:
-        """Make the claim visible, or keep it so."""
+        """Make the claim visible, or keep it so.
+
+        Raises ``Unroutable``, staying hidden, when it would cost less than a visible job's
+        route at its own prefix.
+        """
         self._inner.announce()
 
     def withdraw(self) -> None:

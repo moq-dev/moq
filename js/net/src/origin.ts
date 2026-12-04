@@ -1809,7 +1809,7 @@ export class Producer implements Table {
 		const change = (next: WireRoute) => {
 			if (producer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 			if (this.#state.closed.peek() !== undefined) throw new Error("origin is closed");
-			if (claim?.exceeds(next.cost)) throw unroutable();
+			if (next.cost !== info.cost && claim?.exceeds(next.cost)) throw unroutable();
 			info = next;
 			if (announced()) this.#advertiseExact(path, front, info);
 		};
@@ -1825,6 +1825,8 @@ export class Producer implements Table {
 			info: () => (announced() ? this.#state.advertisedLocal.peek().get(path) : undefined),
 			update: (next) => {
 				const named = WireRoute.normalize(next);
+				// Refused before it is kept, so a refused price never lingers for a later change.
+				if (claim?.exceeds(named.cost)) throw unroutable();
 				info = named.identity === undefined ? { ...named, identity: info.identity, epoch: info.epoch } : named;
 				announce();
 			},
@@ -2042,7 +2044,7 @@ export class Producer implements Table {
 				announced: () => inserted && this.#state.closed.peek() === undefined,
 				change: (changed) => {
 					const next = WireRoute.normalize({ ...current, ...changed });
-					if (own && server.undercuts(next.cost)) throw unroutable();
+					if (own && next.cost !== current.cost && server.undercuts(next.cost)) throw unroutable();
 					update(next);
 				},
 				close: release,

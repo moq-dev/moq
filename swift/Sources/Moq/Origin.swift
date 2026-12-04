@@ -112,7 +112,9 @@ public final class Route: Sendable {
     /// cancelled. Never `nil`.
     public var identity: Identity? { ffi.identity() }
 
-    /// Make the route visible, or keep it so; throws `Closed` once its broadcast closed.
+    /// Make the route visible, or keep it so; throws `Closed` once its broadcast closed, and
+    /// `Unroutable` when a job's route would cost more than its visible claim at the claim's
+    /// own prefix.
     public func announce() throws {
         try ffi.announce()
     }
@@ -164,7 +166,8 @@ public final class Claim: AsyncSequence, Sendable {
     /// whatever its jobs do.
     public var identity: Identity { ffi.identity() }
 
-    /// Make the claim visible, or keep it so.
+    /// Make the claim visible, or keep it so; throws `Unroutable`, staying hidden, when it
+    /// would cost less than a visible job's route at its own prefix.
     public func announce() throws {
         try ffi.announce()
     }

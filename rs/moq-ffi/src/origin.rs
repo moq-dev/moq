@@ -479,7 +479,8 @@ impl MoqRoute {
 	/// on its path through the claim, which resolve it afresh under the route's own identity.
 	/// Errors with `Closed` once its broadcast closed, and with a protocol
 	/// `Unroutable` when a request's route can never announce because the request was
-	/// released or its claim retracted meanwhile.
+	/// released or its claim retracted meanwhile, or would cost more than its visible claim
+	/// at the claim's own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
 		let identity = self.with(|route| {
 			route.announce()?;
@@ -560,7 +561,8 @@ impl MoqClaim {
 		MoqIdentity::wrap(last.clone())
 	}
 
-	/// Make the claim visible, or keep it so.
+	/// Make the claim visible, or keep it so. Errors with `Unroutable`, staying hidden, when
+	/// it would cost less than a visible job's route at its own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
 		let identity = self.with(|claim| {
 			claim.announce()?;

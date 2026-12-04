@@ -2464,8 +2464,10 @@ pub extern "C" fn moq_route_identity(route: u32) -> i32 {
 /// Make a route visible, or keep it so.
 ///
 /// A route from [moq_broadcast_request_route] also releases the requesters waiting on its
-/// path through the claim, which resolve the route afresh. Fails once its broadcast closed, and when a request's route can never announce
-/// because the request was released or its claim retracted meanwhile.
+/// path through the claim, which resolve the route afresh. Fails once its broadcast closed,
+/// and when a request's route can never announce because the request was released or its
+/// claim retracted meanwhile, or would cost more than its visible claim at the claim's own
+/// prefix.
 ///
 /// Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2556,7 +2558,8 @@ pub extern "C" fn moq_claim_identity(claim: u32) -> i32 {
 
 /// Make a claim visible, or keep it so.
 ///
-/// Returns zero on success, or a negative code on failure.
+/// Fails, staying hidden, when the claim would cost less than a visible job's route at its
+/// own prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_announce(claim: u32) -> i32 {
 	ffi::enter(move || {

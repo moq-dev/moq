@@ -2928,7 +2928,13 @@ impl Producer {
 		advertised: bool,
 		options: RouteOptions,
 	) -> Result<Claim, Error> {
-		let announcing = Announcing::new(self, prefix)?;
+		let mut announcing = Announcing::new(self, prefix)?;
+		// A handle's priority ranks the link a session lands its routes through, never a claim
+		// created here: that would outrank the jobs answering it, which an exact route never
+		// takes, and keep winning their paths.
+		if publisher.is_some() {
+			announcing.priority = Priority::default();
+		}
 		let serve = kio::Shared::<ServeState>::default();
 		{
 			let mut state = serve.lock();
@@ -3376,7 +3382,8 @@ impl RouteState {
 		// One rollback for both failures: closed before the check, or between it and the update.
 		let result = match self.announcement.is_live() {
 			Ok(true) => self.announcement.update_if(control.info(), |_| true).map(drop),
-			Ok(false) => self.announcement.priced(control.options.cost),
+			Ok(false) if control.options.cost != previous.cost => self.announcement.priced(control.options.cost),
+			Ok(false) => Ok(()),
 			Err(err) => Err(err),
 		};
 		if result.is_err() {
@@ -15244,14 +15251,27 @@ mod tests {
 		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
 		job.set_cost(4).unwrap();
 		job.announce().unwrap();
-		// So does a hidden claim, and a job priced up meanwhile keeps it from announcing.
+		// So does a hidden claim, and a job priced up meanwhile keeps it from announcing, though
+		// a change that keeps its price stands.
 		claim.withdraw();
 		assert!(matches!(claim.set_cost(3), Err(Error::Unroutable)));
 		job.set_cost(6).unwrap();
+		claim.set_auth(None).unwrap();
 		assert!(matches!(claim.announce(), Err(Error::Unroutable)));
 		assert!(claim.route().is_none(), "the claim announced below its job");
 		claim.set_cost(6).unwrap();
 		claim.announce().unwrap();
+
+		// A handle's link priority never ranks a claim created here above its job.
+		let carol = producer
+			.clone()
+			.with_priority(Priority::new(1))
+			.claim("room/carol", RouteOptions::default())
+			.unwrap();
+		let pending = consumer.request("room/carol", None);
+		let job = queued(&carol).await.route(RouteOptions::default()).unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(job.identity()));
+		drop(job);
 
 		// Under a broader claim, the job is more specific and wins whatever it costs.
 		let broad = producer.claim("room", RouteOptions::default()).unwrap();

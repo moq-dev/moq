@@ -109,7 +109,8 @@ func (r *Route) Identity() *Identity {
 
 // Announce makes the route visible, or keeps it so. A route from
 // [BroadcastRequest.Route] also answers the requesters waiting on its path.
-// Errors with ErrClosed once its broadcast is closed.
+// Errors with ErrClosed once its broadcast is closed, and Unroutable when a
+// job's route would cost more than its visible claim at the claim's own prefix.
 func (r *Route) Announce() error {
 	return r.inner.Announce()
 }
@@ -160,7 +161,9 @@ func (c *Claim) Identity() *Identity {
 	return c.inner.Identity()
 }
 
-// Announce makes the claim visible, or keeps it so.
+// Announce makes the claim visible, or keeps it so. It fails Unroutable,
+// staying hidden, when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) Announce() error {
 	return c.inner.Announce()
 }
