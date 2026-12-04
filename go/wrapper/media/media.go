@@ -467,7 +467,7 @@ func FlvContainerFormat() *ContainerFormat {
 const (
 	// DecodeStartOldest decodes everything the track still holds: what a recorder, an export, or anything reading a finished track wants.
 	DecodeStartOldest = ffi.MoqDecodeStartOldest
-	// DecodeStartLatest joins at the group covering the live edge less the playout delay (plus an audio track's warmup) and skips the older cached backlog: what a live player wants. A reopened decoder reaches back over media it may already have played, which a player switching renditions trims at what it played last.
+	// DecodeStartLatest joins at the group covering the live edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the track's max age keep groups, and skips the older cached backlog: what a live player wants. A reopened decoder reaches back over media it may already have played, which a player switching renditions trims at what it played last.
 	DecodeStartLatest = ffi.MoqDecodeStartLatest
 )
 

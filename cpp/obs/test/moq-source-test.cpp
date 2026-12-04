@@ -1157,6 +1157,63 @@ int main()
 				   : "trailing replacement audio takes over where the old ended");
 	}
 
+	// A replacement that decoded only audio the old rendition already output, then failed,
+	// leaves the old one playing.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// A live edge for the join to wait on, wholly behind what OBS already holds.
+		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
+		     timestamp_us += 20'000)
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+		auto *ctx = static_cast<moq_source *>(source);
+		std::shared_ptr<Track> old;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			old = ctx->connection->audio;
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		// The replacement decodes the trailing frames, all of them audio OBS already holds.
+		std::shared_ptr<Track> pending;
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			pending = ctx->connection->pending_audio;
+			return pending && pending->decoding;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			CHECK(conn->audio == old);
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, pending, misaligned, audio));
+			CHECK(conn->audio == old);
+			CHECK(!conn->pending_audio);
+		}
+		const int output = g_output_audio;
+		CHECK(publisher.WriteUntil([&] { return g_output_audio >= output + 3; }));
+		destroySource(source);
+	}
+	report("failed replacement audio leaves the old playing");
+
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{
 		TestRelay relay;

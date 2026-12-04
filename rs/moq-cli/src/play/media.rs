@@ -177,7 +177,8 @@ impl<O: Output> Media<O> {
 		let mut speaker = None;
 		// Retired audio sinks still playing out what they hold.
 		let mut tails = tokio::task::JoinSet::new();
-		// Where the last audio rendition's media ended, which its replacement resumes at: a join
+		// The last audio rendition's track and where its media ended, which a replacement on the
+		// same broadcast's timeline resumes at: a join
 		// reaches back by the playout delay, which that rendition already played.
 		let mut resume = None;
 		let mut viewport = self.viewport.clone();
@@ -252,7 +253,8 @@ impl<O: Output> Media<O> {
 								// the other, a rendition switch costs that delay in silence, so the
 								// tail plays out while the replacement fills.
 								if let Some(Tail { sink, end }) = tail {
-									resume = end;
+									let track = audio.running().filter(|running| running.task == task).map(|running| running.track.clone());
+									resume = track.zip(end);
 									tails.spawn(drain(sink));
 								}
 								finished
@@ -406,7 +408,10 @@ impl<O: Output> Media<O> {
 									changed: self.drained.clone(),
 									output: self.output.clone(),
 									stretch: self.args.stretch(),
-									resume: resume.take(),
+									resume: resume
+										.take()
+										.filter(|(track, _)| track.same_broadcast(&ready.reference))
+										.map(|(_, at)| at),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
 								let retire = Arc::new(tokio::sync::Notify::new());
@@ -585,8 +590,6 @@ impl<O: Output> Media<O> {
 
 			// The last sink went quiet.
 			if !audio.playing() && tails.is_empty() && speaker.take().is_some() {
-				// Nothing it could replay still sounds, and a later rendition may be on another timeline.
-				resume = None;
 				self.playhead.clear();
 				self.drained.notify_one();
 			}
@@ -1468,6 +1471,8 @@ async fn play_audio<O: Output>(
 		// Declared ends no frame has crossed yet. A short utterance can declare its
 		// end before its first PCM, so ends queue until a frame crosses them.
 		let mut ends = VecDeque::new();
+		// The newest end the trimmed reach-back declared, until a trimmed frame crosses it.
+		let mut paused = None;
 		// The subscription reaches the estimator's ceiling past the shared delay wherever that
 		// moves, never below what it opened with, so every frame late enough to move the target
 		// is observed, whatever the stretch.
@@ -1519,18 +1524,26 @@ async fn play_audio<O: Output>(
 			// rendition already played, so they go with its frames.
 			let event = match (event, resume) {
 				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
+					let start = Duration::try_from(frame.timestamp)?;
 					match resumed(frame, at, join_reach, sample_rate, stride)? {
 						Some(frame) => {
 							resume = None;
+							// A declared silence no trimmed frame closed spans the switch, so the
+							// first frame after it still starts an utterance.
+							ends.extend(paused.take());
 							Ok(Some(moq_audio::decode::Read::Frame(frame)))
 						}
-						None => continue,
+						None => {
+							paused = paused.filter(|end| start < *end);
+							continue;
+						}
 					}
 				}
 				(Ok(Some(moq_audio::decode::Read::Gap { .. })), Some(_)) => continue,
 				(Ok(Some(moq_audio::decode::Read::End { end, .. })), Some(at))
 					if (at.saturating_sub(join_reach)..=at).contains(&Duration::try_from(end)?) =>
 				{
+					paused = Some(Duration::try_from(end)?);
 					continue;
 				}
 				(event, _) => event,

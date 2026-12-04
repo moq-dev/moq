@@ -151,7 +151,9 @@ struct Track {
 	std::unique_ptr<VideoDecoder> video_decoder;
 	AudioLayout audio_layout;
 	uint64_t audio_frames = 0;
-	// Where the audio the rendition this one replaced output ends, in OBS nanoseconds, until a
+	// A candidate that decoded a frame, which the audio it replaces holds its output for.
+	bool decoding = false;
+	// Where the audio the rendition this one replaces output ends, in OBS nanoseconds, until a
 	// frame passes it.
 	std::optional<uint64_t> resume;
 
@@ -888,14 +890,20 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	const uint64_t frames = plane / sizeof(float);
 	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
 	const uint64_t timestamp = moq_source_nanoseconds(frame.timestamp);
-	// A candidate's first frame commits it. Its Latest join reaches back over audio the
-	// rendition it replaces already output, so it resumes where that ended, fixed now: the old
-	// one stops here, and a replacement trailing it would otherwise never catch up. Only the
-	// same publisher continues that timeline; a restarted one starts its own.
-	if (track == conn->pending_audio) {
-		if (conn->audio && conn->audio->identity == track->identity)
+	// A candidate's Latest join reaches back over audio the rendition it replaces already
+	// output, so it resumes where that ended, fixed at its first decoded frame: the old one holds
+	// its output from then, or a candidate trailing it would never catch up. Only the same
+	// publisher's same broadcast continues that timeline; a restarted one starts its own.
+	if (track == conn->pending_audio && !track->decoding) {
+		track->decoding = true;
+		if (conn->audio && conn->audio->identity == track->identity &&
+		    conn->audio->audio_config->broadcast.value_or("") == track->audio_config->broadcast.value_or(""))
 			track->resume = conn->audio_end;
-		conn->audio = std::move(conn->pending_audio);
+	}
+	// It still reads, so it plays on if the candidate fails before its first output.
+	if (track == conn->audio && conn->pending_audio && conn->pending_audio->decoding) {
+		moq_source_read_audio(ctx, conn, track);
+		return false;
 	}
 	// A frame further back than any join reaches is on a timeline that does not continue the
 	// old one, so it plays whole.
@@ -920,6 +928,8 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	audio.timestamp = timestamp + skip * 1'000'000'000 / layout.sample_rate;
 	conn->audio_end = audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate;
 
+	if (track == conn->pending_audio)
+		conn->audio = std::move(conn->pending_audio);
 	if (++track->audio_frames == 1)
 		LOG_INFO("First audio frame output: %u samples, %u Hz, %u ch", audio.frames, layout.sample_rate,
 			 layout.channels);
