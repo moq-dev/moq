@@ -11,8 +11,14 @@ trait, which the application implements by depending on `kongest` itself.
 
 Non-goals: no CLI, TOML, or environment form (a controller has no text
 form), no moq-ffi binding constructor (a per-packet callback across FFI costs
-too much), and nothing in moq-uring, whose config already takes a factory
-(`rs/moq-uring/src/quic/driver/mod.rs`).
+too much), and no new moq-uring API: its config already takes a factory
+(`rs/moq-uring/src/quic/transport.rs`), so the relay's io_uring runtime
+carries `Custom` through unchanged. Two limits stay for now and are documented
+on the variant: moq-tokio never enables peer receive timestamps, so a custom
+controller sees `kongest::Acked::received` as `None` (the
+[realtime bake-off](/quest/m5/quic-realtime.md) owns turning them on), and the
+probe hooks `Controller::paces_probe` and `on_probe_target` stay behind
+kongest's `lab` feature, so a custom controller can't size native probes.
 
 ## Plan
 
@@ -44,21 +50,31 @@ Guidance for the PR:
 - The variant is `Custom(Arc<dyn kongest::Factory + Send + Sync>)`; the
   enum's "a new algorithm joins as a variant named after it" stays true for
   algorithms moq-tokio ships. `Resolved::congestion_control` carries it to
-  both backends through the existing `From<CongestionControl>` for the
-  factory (`rs/moq-tokio/src/quic.rs`, applied in
-  `rs/moq-tokio/src/quic/backend.rs`).
+  every runtime through the existing `From<CongestionControl>` for the
+  factory: `rs/moq-tokio/src/quic/backend.rs` (both call sites) and
+  `rs/moq-relay/src/uring.rs`, each now `.clone().into()`.
+- kongest re-exports `kio::clock::Instant` (`pub use`), since `Controller`'s
+  methods and event structs name it: an application depending only on
+  `kongest` must be able to implement the trait without matching kio's
+  version by hand.
 - Text forms refuse it: serde skips the variant (serializing a config holding
   it is an error, not a silent `bbr`), `FromStr` and the `usage_rs` value
   list name only `bbr`, `cubic`, `unlimited`. If `usage_rs::ValueEnum` cannot
   skip a variant, implement its parsing by hand.
-- `Debug` prints `Custom(..)`; equality, if kept, compares the factory by
-  `Arc::ptr_eq`. Drop `Copy`, and fix callers that relied on it
-  (moq-relay's config, moq-ffi's `MoqCongestionControl` mapping, OBS and
-  other wrappers only construct named variants).
+- Only `Copy` goes. `Debug`, `PartialEq`, `Eq`, and `Hash` are written by
+  hand, comparing and hashing `Custom` by its `Arc`'s pointer, because
+  moq-ffi's `MoqCongestionControl` derives them over the enum and exports
+  them to every binding (`rs/moq-ffi/src/session.rs`, `uniffi::export(Debug,
+  Eq, Hash)`), so bindings keep `Hashable`/`hashCode`/`__hash__`. Fix the
+  callers that copied it (the two moq-tokio backend sites, moq-relay's
+  `uring.rs`, and moq-relay's config tests).
 - Test: a factory counting its `build` calls runs on a real dialed and
   accepted connection, and each text form refuses or skips `Custom`.
-- `rs/moq-tokio/MIGRATE.md` notes the lost `Copy`; `doc/` gains a line on the
-  Rust-only option next to the existing congestion-control lines.
+- The PR's Impact section carries the breaking note (the lost `Copy`), which
+  the release cut writes into `MIGRATE.md`. `doc/` gains a line on the
+  Rust-only option next to the existing congestion-control lines, and
+  `rs/kongest/README.md` says applications may implement `Factory` and
+  install it as `Custom`, beside picking a named algorithm.
 
 ## Related
 
