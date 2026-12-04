@@ -748,14 +748,20 @@ enum Reader<F> {
 	Waiting,
 	/// Awaiting the subscription handshake: the reader has subscribed, and the
 	/// track's info resolving shows whether the track exists.
-	Subscribing(Box<moq_json::snapshot::Consumer<F>>),
+	Subscribing(Box<SnapshotReader<F>>),
 	/// Reading frames. Boxed: the snapshot consumer dwarfs the other variants,
 	/// and one lives per node in a map.
-	Active(Box<moq_json::snapshot::Consumer<F>>),
+	Active(Box<SnapshotReader<F>>),
 	/// The subscription failed or the track ended; the node no longer reads. It
 	/// lingers until it reannounces or, once unannounced, its grace elapses,
 	/// still contributing its last frame.
 	Ended,
+}
+
+struct SnapshotReader<F> {
+	consumer: moq_json::snapshot::Consumer<F>,
+	/// Keep the selected bucket track's name even if its listing withdraws it.
+	listed_name: Option<Arc<str>>,
 }
 
 struct Listing {
@@ -826,6 +832,37 @@ impl<S: Shape> Node<S> {
 	/// Take a fresh frame.
 	fn observe(&mut self, frame: S::Frame) {
 		self.shape.observe(frame);
+	}
+
+	/// Accept a snapshot unless the same track already delivered a newer one.
+	fn observe_snapshot(
+		&mut self,
+		track: Option<Arc<str>>,
+		frame: moq_json::Timed<S::Frame>,
+		retired: &mut S::Merged,
+	) -> bool {
+		if let Some(track) = track {
+			match &mut self.last_snapshot {
+				Some((last_track, at)) if *last_track == track => {
+					// A retry can join behind our last snapshot. Applying older
+					// counters would fold them as a reset.
+					if frame.at < *at {
+						return false;
+					}
+					if frame.at > *at {
+						*at = frame.at;
+						self.retry_spent = false;
+					}
+				}
+				last_snapshot => {
+					*last_snapshot = Some((track, frame.at));
+					self.retry_spent = false;
+				}
+			}
+		}
+		self.settle_adopted(&frame.value, retired);
+		self.observe(frame.value);
+		true
 	}
 
 	/// Settle an adopted contribution on the new identity's first frame: one the
@@ -1165,7 +1202,7 @@ fn advance<S: Shape>(
 					}
 				},
 				Poll::Ready(Ok(broadcast)) => match broadcast.track(name) {
-					Ok(track) => node.reader = subscribing(track, config),
+					Ok(track) => node.reader = subscribing(track, config, None),
 					Err(err) => {
 						tracing::debug!(?err, name, "stats: node missing track");
 						return changed | node.depart();
@@ -1193,16 +1230,16 @@ fn advance<S: Shape>(
 					return changed;
 				};
 				let track = listing.tracks.broadcast().track(&offered);
-				listing.subscribed = Some(offered);
+				listing.subscribed = Some(offered.clone());
 				match track {
-					Ok(track) => node.reader = subscribing(track, config),
+					Ok(track) => node.reader = subscribing(track, config, Some(offered)),
 					Err(err) => {
 						tracing::debug!(?err, name, "stats: node missing track");
 						changed |= node.wait_after_end(origin, true);
 					}
 				}
 			}
-			Reader::Subscribing(reader) => match reader.poll_info(waiter) {
+			Reader::Subscribing(reader) => match reader.consumer.poll_info(waiter) {
 				Poll::Ready(Ok(_)) => {
 					let Reader::Subscribing(reader) = std::mem::replace(&mut node.reader, Reader::Waiting) else {
 						unreachable!("matched above");
@@ -1218,20 +1255,10 @@ fn advance<S: Shape>(
 				}
 				Poll::Pending => return changed,
 			},
-			Reader::Active(reader) => match reader.poll_latest(waiter) {
+			Reader::Active(reader) => match reader.consumer.poll_latest(waiter) {
 				Poll::Ready(Ok(Some(frame))) => {
-					if let Some(track) = node.listing.as_ref().and_then(|listing| listing.subscribed.as_ref())
-						&& node
-							.last_snapshot
-							.as_ref()
-							.is_none_or(|(last_track, at)| track != last_track || frame.at > *at)
-					{
-						node.last_snapshot = Some((track.clone(), frame.at));
-						node.retry_spent = false;
-					}
-					node.settle_adopted(&frame.value, retired);
-					node.observe(frame.value);
-					changed = true;
+					let track = reader.listed_name.clone();
+					changed |= node.observe_snapshot(track, frame, retired);
 				}
 				// The subscription ended: the serving session died (a failover to
 				// an identical route delivers no announce update) or the track
@@ -1277,8 +1304,12 @@ fn resolve<F>(origin: &origin::Consumer, path: &Path, identity: Identity) -> Rea
 fn subscribing<F: serde::de::DeserializeOwned>(
 	track: moq_net::track::Consumer,
 	config: &moq_json::snapshot::consumer::Config,
+	listed_name: Option<Arc<str>>,
 ) -> Reader<F> {
-	Reader::Subscribing(Box::new(moq_json::snapshot::Consumer::new(track, config.clone())))
+	Reader::Subscribing(Box::new(SnapshotReader {
+		consumer: moq_json::snapshot::Consumer::new(track, config.clone()),
+		listed_name,
+	}))
 }
 
 #[cfg(test)]
@@ -1664,6 +1695,44 @@ mod tests {
 				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 				.unwrap();
 		}
+	}
+
+	#[test]
+	fn bucket_retry_ignores_older_snapshots() {
+		let mut node = Node {
+			reader: Reader::Waiting,
+			listing: None,
+			retry_spent: false,
+			last_snapshot: None,
+			path: Path::from_static(".stats/node/a"),
+			identity: "a".parse().unwrap(),
+			shape: Bucketed::default(),
+			departed: None,
+			adopted: false,
+		};
+		let epoch = bucket_epoch();
+		let track: Arc<str> = crate::bucket_track(Path::from_static("acme"), &epoch).into();
+		let snapshot = |stamp, bytes| {
+			let mut bucket = Bucket::default();
+			bucket.publisher.bytes = bytes;
+			moq_json::Timed::new(
+				BucketFrame {
+					epoch: epoch.clone(),
+					tiers: BTreeMap::from([(String::new(), bucket)]),
+				},
+				Timestamp::from_millis(stamp).unwrap(),
+			)
+		};
+		let mut totals = BTreeMap::new();
+		assert!(node.observe_snapshot(Some(track.clone()), snapshot(2, 120), &mut totals));
+		node.depart();
+		node.retry_spent = true;
+		assert!(!node.observe_snapshot(Some(track.clone()), snapshot(1, 100), &mut totals));
+		assert!(node.retry_spent);
+		assert!(node.observe_snapshot(Some(track), snapshot(3, 140), &mut totals));
+		assert!(!node.retry_spent);
+		node.shape.contribute(&mut totals);
+		assert_eq!(totals[""].publisher.bytes, 140);
 	}
 
 	#[tokio::test(start_paused = true)]
