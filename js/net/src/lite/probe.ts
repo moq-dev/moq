@@ -12,6 +12,15 @@ function guardProbe(version: Version) {
 	}
 }
 
+/**
+ * @internal The PROBE bitrate a transport's `estimatedSendRate` gives: whole bits per second, or
+ * undefined when it is missing, negative, NaN, or infinite, which no PROBE can carry.
+ */
+export function probeBitrate(rate: number | null | undefined): number | undefined {
+	if (rate == null || !Number.isFinite(rate) || rate < 0) return undefined;
+	return Math.min(Math.round(rate), Number.MAX_SAFE_INTEGER);
+}
+
 /** The metrics a PROBE message carries. Each is independently optional. */
 export interface ProbeInit {
 	/** Estimated send bitrate in bits per second. Omit if unknown. */

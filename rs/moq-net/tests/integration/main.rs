@@ -26,7 +26,6 @@ mod dial_split_horizon;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;
-mod errored_end;
 mod extensions;
 mod failed_group;
 mod failover_chain;

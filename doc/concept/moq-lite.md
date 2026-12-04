@@ -12,10 +12,10 @@ against any moq-transport relay (including
 implement in an afternoon. The wire spec is
 [draft-lcurley-moq-lite](/draft/moq-lite).
 
-Rust and TypeScript speak moq-lite 01 through 06 and moq-transport drafts 18
-through 22. Clients offer `moq-lite-06` first. moq-lite 07 is still in progress
-(`moq-lite-07-wip`, and only when both sides enable it). It is the version that
-carries [publisher identities](#publisher-identities).
+Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
+through 22. Clients offer `moq-lite-07` first and fall back to older versions.
+moq-lite 07 is the version that carries
+[publisher identities](#publisher-identities).
 
 ## Terminology
 
@@ -95,10 +95,8 @@ and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A track can also
-finish with an error, such as a replayed recording whose source failed: readers
-get its groups, then the error. Only moq-lite-07 carries that error across a
-hop; older versions reset instead. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. A track that fails
+aborts instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.
@@ -225,7 +223,7 @@ JS.
 
 ## Authorization
 
-On moq-lite 07 (`moq-lite-07-wip`, opt-in) each side presents a token on its
+On moq-lite 07 each side presents a token on its
 own Auth stream and learns what it may publish and subscribe to: a set of
 [path prefixes](#grants-and-listings), delivered exactly as issued. Right after setup both sides present the credential the connection
 already carried (the URL token, a client certificate, or nothing), so a
@@ -269,7 +267,10 @@ group whatever the budget, so a subscription there reads older groups only from 
 starting group it names. A live join over moq-lite 06 still gets the backlog its
 budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
-history.
+history. Our endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED`
+and never send one: a group missed over those versions is asked whole on a
+subscription of its own, which a previous-release relay answers only from its
+cache, and part of a group arrives only on the live feed.
 
 Native Rust subscriptions, track queries, and announcement interest on
 QUIC, WebTransport, or qmux fail locally when the peer has granted no stream
@@ -345,7 +346,8 @@ every moq-lite version, and from moq-lite 05 also reports that group as dropped.
 Its reader ends with that error after the frames that arrived, and no later
 stream carries the rest, even for a reader of history. A reader that still
 wants the group fetches it, which returns it whole on a stream the subscriber
-opens, outside the cap.
+opens, outside the cap. Over moq-lite 05 and 06 that fetch is a subscription of its
+own, whose group stream the publisher opens under the same cap.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another
@@ -387,7 +389,7 @@ A group ends one of three ways: finished at the time it ends, so it is whole;
 closed, so every frame written arrives but it may have held more, as when a
 relay stops sending a group that went stale; or aborted with an error. A
 finished group's end also bounds how long it stays fresh, so the last group of
-a paused track still ages out. Over the work-in-progress moq-lite 07 groups
+a paused track still ages out. Over moq-lite 07 groups
 never overlap: a group runs from its start to its end, and the time
 between one group's end and the next group's start belongs to no group and is
 reported as skipped, so a reader sees a gap at once. Older versions and
@@ -434,7 +436,7 @@ earlier drafts use `TIMESCALE`, with every frame at its Group ID.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one
-DEFLATE stream, which only the work-in-progress moq-lite 07 carries. A relay
+DEFLATE stream, which only moq-lite 07 carries. A relay
 forwards it as received and inflates each group once for every other
 subscriber, moq-transport included, so readers always see the original frames.
 
@@ -527,7 +529,7 @@ its newest source timestamp. Existing readers continue into that group too.
 
 Each relay judges a request against its own cache and clock and forwards it
 upstream when needed, all the way to the publisher. Carrying refresh across
-sessions requires opt-in moq-lite 07 (`moq-lite-07-wip`) at every hop. Older
+sessions requires moq-lite 07 at every hop. Older
 moq-lite versions do not carry refresh; moq-transport's dynamic-groups feature
 carries it with a ratio of zero, so any join after a delta asks for a new group.
 Tracks that opt out, JSON append streams, and importers that cannot force
@@ -545,7 +547,7 @@ datagram that doesn't fit isn't delivered.
 Datagram tracks have a namespace apart from stream tracks, so `audio` as
 datagrams and `audio` as streams are two independent tracks. A broadcast's
 track listing says which kind each track is, and lists datagram tracks only
-over the work-in-progress moq-lite 07; elsewhere the application knows the kind
+over moq-lite 07; elsewhere the application knows the kind
 from its catalog or by convention. In
 Rust, `broadcast.create_datagrams(name, info)` publishes one and
 `broadcast.datagrams(name)` reads it. In JavaScript use

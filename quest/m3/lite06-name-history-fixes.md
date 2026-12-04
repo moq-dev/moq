@@ -4,7 +4,7 @@
 
 `TrackRun::name_history` on `moq-lite-05/06` marks queued history drops as withdrawable until actually sent and never marks narrowed-budget cached history `Final`, so a later widening still serves cached groups and a double widening never loses groups depending on cache debt.
 
-Non-goals: changing `moq-lite-05/06` wire formats or re-enabling legacy anchor emulation removed by `lite06-refuse-anchors`.
+Non-goals: changing `moq-lite-05/06` wire formats or re-adding `lite-05/06` `FETCH`.
 
 ## Plan
 

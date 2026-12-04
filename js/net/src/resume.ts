@@ -610,8 +610,6 @@ class Reader implements ResumeSource {
 	 * copies agree.
 	 */
 	#declared?: track.Position;
-	// The error a copy's end carried, kept with the boundary so releasing that copy keeps it.
-	#declaredError?: Error;
 	/** The subscriber's record of groups handed out, as the last read passed it. */
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
@@ -2147,8 +2145,7 @@ class Reader implements ResumeSource {
 						hooks.peekLargest(copy.sub).ended &&
 						!(copy.sub.closed.peek() instanceof Error),
 				);
-			if (end && settled && !this.#declaredError && finalKey(end) <= owed)
-				return this.#conclude() ? { kind: "done" } : { kind: "idle" };
+			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
 			// A refusal from a route that still serves is the track's answer.
 			if (!routeFailed(ended)) return this.#fail(ended);
@@ -2720,15 +2717,7 @@ class Reader implements ResumeSource {
 	#learnEnd(): track.Position | undefined {
 		for (const copy of this.#copies) {
 			const end = hooks.subscriberEnd(copy.sub);
-			if (!end) continue;
-			this.#declare(end);
-			// Only a copy at the end that stands says how the track ended there.
-			const declared = this.#declared;
-			const same =
-				declared !== undefined &&
-				((declared.group === end.group && declared.frame === end.frame) ||
-					(end.frame === 0 && finalKey(end) === finalKey(declared)));
-			if (same) this.#declaredError ??= hooks.subscriberEndError(copy.sub);
+			if (end) this.#declare(end);
 		}
 		return this.#declared;
 	}
@@ -2936,11 +2925,11 @@ class Reader implements ResumeSource {
 		return serving && hooks.servingEnd(serving.sub);
 	}
 
-	/** The error the logical track's end carries, if it does not end cleanly. */
-	endError(): Error | undefined {
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined {
 		this.sync();
-		this.#learnEnd();
-		return this.#declaredError;
+		const end = this.#learnEnd();
+		return end && finalKey(end);
 	}
 
 	async finished(): Promise<track.Position> {
@@ -4110,13 +4099,8 @@ export class Front {
 		// settle it on a failure recovery could still continue, releasing the route, or ending
 		// the budget's watch, while it is read.
 		void hooks.groupClosed(fetched.group).then(() => current.release());
-		// The budget is watched for as long as the group is read, or until released while a held
-		// reply awaits its acknowledgement, as the fetch's own subscription is.
-		void (
-			(options as broadcast.FetchFrom | undefined)?.held
-				? hooks.groupReleased(fetched.group)
-				: hooks.groupDone(fetched.group)
-		).then(() => judge.close());
+		// The budget is watched for as long as the group is read, as the fetch's own subscription is.
+		void hooks.groupDone(fetched.group).then(() => judge.close());
 		return fetched.group;
 	}
 

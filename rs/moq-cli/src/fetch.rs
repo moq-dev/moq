@@ -308,7 +308,7 @@ mod tests {
 				"--connect-tls-fingerprint".to_string(),
 				fixture.fingerprint.clone(),
 				"--connect-version".to_string(),
-				"moq-lite-07-wip".to_string(),
+				"moq-lite-07".to_string(),
 			];
 
 			let publisher = Fixture::new().await;

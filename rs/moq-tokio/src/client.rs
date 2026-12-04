@@ -58,7 +58,7 @@ impl Config {
 pub struct Client {
 	pub(crate) moq: moq_net::Client,
 	/// The node from [`Client::with_peer_node`], or `None` for a fresh one per [`Connection`](crate::Connection).
-	pub(crate) peer_node: Option<std::num::NonZeroU64>,
+	pub(crate) peer_node: Option<moq_net::NodeId>,
 	/// The single resolved set of protocol versions, used for credentials and moq ALPNs across
 	/// every transport (passed into the QUIC backend's `connect` and used directly for
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Client::new`] so the ALPN list
@@ -261,7 +261,7 @@ impl Client {
 	/// Pin the Node ID a dialed peer's routes are attributed to, for a peer whose
 	/// identity the caller has established; see [`moq_net::Client::with_peer_node`].
 	/// Without one, each [`Connection`](crate::Connection) draws its own and keeps it across reconnects.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self.moq = self.moq.with_peer_node(node);
 		self
@@ -1300,7 +1300,7 @@ mod tests {
 		let ws_addr: crate::connect::Addr = Url::parse(&format!("http://localhost:{ws_port}")).unwrap().into();
 
 		// Keep this aligned with the newest default Lite version, as in tests/integration/broadcast.rs.
-		let expected_version: moq_net::Version = "moq-lite-06".parse().expect("invalid version");
+		let expected_version: moq_net::Version = "moq-lite-07".parse().expect("invalid version");
 
 		let server_handle = tokio::spawn(async move {
 			let request = server.accept().await.expect("no incoming connection");

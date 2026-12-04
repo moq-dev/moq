@@ -17,7 +17,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Lite-05/06 copies refuse a range naming a key, which their upstream numbers by sequence.
-const LITE: &[&str] = &["moq-lite-07-wip"];
+const LITE: &[&str] = &["moq-lite-07"];
 
 const TRANSPORT: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
@@ -175,7 +175,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 			.unwrap();
 		let asked = track.subscription().expect("the publisher holds the demand").ranges;
 		match *version {
-			"moq-lite-07-wip" => assert_eq!(asked, sparse, "{version}"),
+			"moq-lite-07" => assert_eq!(asked, sparse, "{version}"),
 			_ => assert_eq!(asked.len(), 1, "{version}: one span, got {asked:?}"),
 		}
 
@@ -195,7 +195,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 /// edge, not every group from the oldest, directly or through a relay.
 #[kio::test]
 async fn a_live_viewer_asks_lite07_upstream_for_the_live_edge() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	for relay in [false, true] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
@@ -856,7 +856,7 @@ async fn a_covered_bounded_subscription_stays_open() {
 async fn a_relay_with_holes_answers_a_wide_past_range_plus_live() {
 	// With no budget only SUBSCRIBE_DROP settles the holes, so that path is tested on its own.
 	for budget in [None, Some(BUDGET)] {
-		holes_through_a_relay("moq-lite-07-wip", budget).await;
+		holes_through_a_relay("moq-lite-07", budget).await;
 	}
 }
 

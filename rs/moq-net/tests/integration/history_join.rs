@@ -29,7 +29,7 @@ async fn each_joining_viewer_reads_the_held_group() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-22",
 		"moq-transport-23",
 	] {

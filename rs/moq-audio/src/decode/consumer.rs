@@ -1585,7 +1585,7 @@ mod tests {
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		let writer = track.requests();
 		let group = writer.create_group(legacy(timestamp, payload)).unwrap();
-		writer.drop_groups(from..group.start);
+		writer.drop_groups(from..group.start).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -1598,7 +1598,7 @@ mod tests {
 		let lost = writer
 			.create_group(moq_net::frame::Frame::new(lost, Bytes::new()))
 			.unwrap();
-		writer.drop_groups(lost.start..lost.start + 1);
+		writer.drop_groups(lost.start..lost.start + 1).unwrap();
 		writer
 			.create_group(legacy(timestamp, payload))
 			.unwrap()
@@ -1643,7 +1643,7 @@ mod tests {
 	) -> (moq_net::Session, moq_net::Session) {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);
@@ -2202,7 +2202,7 @@ mod tests {
 							let group = writer
 								.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
 								.unwrap();
-							writer.drop_groups(0..group.start);
+							writer.drop_groups(0..group.start).unwrap();
 							group
 						}
 						false => track

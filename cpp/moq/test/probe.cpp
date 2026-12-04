@@ -424,7 +424,7 @@ int main()
 
 	moq::ServerConfig server_config;
 	server_config.bind = "127.0.0.1:0";
-	server_config.versions = {"moq-lite-07-wip"};
+	server_config.versions = {"moq-lite-07"};
 	server_config.tls.generate = {"localhost"};
 	server_config.publish = origin;
 	auto server = ok(moq::Server::init(server_config), "server init");

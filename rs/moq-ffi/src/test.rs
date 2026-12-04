@@ -456,6 +456,7 @@ fn h264_init() -> Vec<u8> {
 fn origin_config_set_cache_capacity() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig {
 		cache_capacity_bytes: Some(4096),
+		..Default::default()
 	});
 	assert_eq!(origin.inner().config().pool.capacity(), Some(4096));
 	assert_eq!(
@@ -6505,7 +6506,7 @@ fn without_runtime() {
 
 #[tokio::test]
 async fn server_client_roundtrip() {
-	server_client_run_end("moq-lite-07-wip").await;
+	server_client_run_end("moq-lite-07").await;
 }
 
 #[tokio::test]
@@ -6669,7 +6670,7 @@ async fn server_client_run_end(version: &str) {
 	else {
 		panic!("withdrawal falsely declared the unfinished track complete");
 	};
-	if version == "moq-lite-07-wip" {
+	if version == "moq-lite-07" {
 		assert_protocol(&error, crate::error::MoqErrorScope::Stream, MoqProtocolKind::Unroutable);
 	} else {
 		// The IETF PUBLISH_DONE registry has no Unroutable, so the publisher sends INTERNAL_ERROR
@@ -6770,8 +6771,8 @@ async fn roundtrip(media: &MoqMediaTrackProducer, track: &MoqMediaTrackConsumer,
 	}
 }
 
-/// A server publishing `path` and a client following it over default versions, which
-/// negotiate lite-06: the server's broadcast, the client's view of it, the client's session,
+/// A server publishing `path` and a client following it over `versions`, the defaults when
+/// empty: the server's broadcast, the client's view of it, the client's session,
 /// and what keeps the server side alive.
 async fn datagram_connection(
 	path: &str,
@@ -6820,10 +6821,10 @@ async fn datagram_connection(
 	(broadcast, remote, session, (server, server_origin, server_session))
 }
 
-/// A native datagram-only reader reaches a publisher on the default lite-06 path.
+/// A native datagram-only reader reaches a publisher over the lite-06 bridge.
 #[tokio::test]
-async fn datagrams_cross_a_default_connection() {
-	let (broadcast, remote, session, _server) = datagram_connection("sensor", vec![]).await;
+async fn datagrams_cross_lite06() {
+	let (broadcast, remote, session, _server) = datagram_connection("sensor", vec!["moq-lite-06".into()]).await;
 	let producer = broadcast
 		.create_datagrams(
 			"events".into(),
@@ -6857,16 +6858,21 @@ async fn datagrams_cross_a_default_connection() {
 	assert!(matches!(session.state().phase, MoqConnectionPhase::Connected { version } if version == "moq-lite-06"));
 }
 
-/// An on-demand datagram-only track reaches a reader on the default lite-06 path while a
+/// An on-demand datagram-only track reaches a reader over the lite-06 bridge while a
 /// stream handler leaves the name unanswered: the datagram handler's answer serves it.
 #[tokio::test]
+async fn requested_datagrams_cross_lite06() {
+	requested_datagrams_cross(vec!["moq-lite-06".into()], "moq-lite-06").await;
+}
+
+#[tokio::test]
 async fn requested_datagrams_cross_a_default_connection() {
-	requested_datagrams_cross(vec![], "moq-lite-06").await;
+	requested_datagrams_cross(vec![], "moq-lite-07").await;
 }
 
 #[tokio::test]
 async fn requested_datagrams_cross_lite07() {
-	requested_datagrams_cross(vec!["moq-lite-07-wip".into()], "moq-lite-07-wip").await;
+	requested_datagrams_cross(vec!["moq-lite-07".into()], "moq-lite-07").await;
 }
 
 /// Reads a datagram track a datagram handler accepts over `versions`, which negotiate
@@ -6899,8 +6905,10 @@ async fn requested_datagrams_cross(versions: Vec<String>, negotiated: &str) {
 }
 
 /// A replacement session from the same publisher re-announces every route while the old one
-/// is still open, as a GOAWAY drain does. Under another identity that is another identity: the
-/// next `available()` hands it out, and reading it carries on past the old session's close.
+/// is still open, as a GOAWAY drain does. Below lite-07 the receiver mints each session's
+/// identity, so that is another identity: the next `available()` hands it out, and reading it
+/// carries on past the old session's close. Lite-07 carries the publisher's own identity, so
+/// there the replacement is the same broadcast.
 #[tokio::test]
 async fn follow_follows_a_minted_replacement() {
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
@@ -6939,6 +6947,7 @@ async fn follow_follows_a_minted_replacement() {
 			tls: insecure_tls(),
 			bind: Some("127.0.0.1:0".into()),
 			consume: Some(viewer.clone()),
+			versions: vec!["moq-lite-06".into()],
 			..Default::default()
 		})
 		.unwrap();
@@ -7284,6 +7293,100 @@ async fn follow_waits_for_another_identity_after_a_dropped_takeover() {
 		.unwrap();
 	takeover.close().unwrap();
 	next.close().unwrap();
+}
+
+/// A server relaying through one `proxy` origin forwards one client's broadcast to another
+/// over moq-lite-07, which forwards only an origin's own broadcasts without it.
+#[tokio::test]
+async fn a_proxy_origin_relays_between_sessions() {
+	const LITE_07: &str = "moq-lite-07";
+	let relay = MoqOriginProducer::new(MoqOriginConfig {
+		proxy: true,
+		..Default::default()
+	});
+	let server = MoqServer::new(MoqServerConfig {
+		versions: vec![LITE_07.into()],
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		publish: Some(relay.clone()),
+		consume: Some(relay.clone()),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = kio::clock::timeout(TIMEOUT, server.listen())
+		.await
+		.expect("listen timed out")
+		.expect("listen failed");
+	let url = format!("https://{addr}");
+
+	let accept_server = server.clone();
+	let accept = tokio::spawn(async move {
+		let mut sessions = Vec::new();
+		for _ in 0..2 {
+			let request = accept_server
+				.accept()
+				.await
+				.expect("accept errored")
+				.expect("accept returned None");
+			sessions.push(request.accept(None, None).await.expect("handshake failed"));
+		}
+		sessions
+	});
+
+	let connect = |publish: Option<Arc<MoqOriginProducer>>, consume: Option<Arc<MoqOriginProducer>>| {
+		MoqClient::new(MoqClientConfig {
+			versions: vec![LITE_07.into()],
+			tls: insecure_tls(),
+			bind: Some("127.0.0.1:0".into()),
+			publish,
+			consume,
+			..Default::default()
+		})
+		.unwrap()
+	};
+	let source = MoqOriginProducer::new(MoqOriginConfig::default());
+	let publisher = kio::clock::timeout(TIMEOUT, connect(Some(source.clone()), None).connect(url.clone()))
+		.await
+		.expect("publisher connect timed out")
+		.expect("publisher connect failed");
+	let sink = MoqOriginProducer::new(MoqOriginConfig::default());
+	let viewer = kio::clock::timeout(TIMEOUT, connect(None, Some(sink.clone())).connect(url))
+		.await
+		.expect("viewer connect timed out")
+		.expect("viewer connect failed");
+	let sessions = kio::clock::timeout(TIMEOUT, accept)
+		.await
+		.expect("server accept timed out")
+		.expect("server accept task panicked");
+
+	let broadcast = create_announced(&source, "relayed");
+	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
+
+	let following = sink.consume().follow("relayed".into(), None).unwrap();
+	let relayed = kio::clock::timeout(TIMEOUT, following.available())
+		.await
+		.expect("the relay never forwarded the broadcast")
+		.unwrap()
+		.unwrap();
+	let consumer = relayed.subscribe_track("events".into(), None).await.unwrap();
+	track.append_group(group_frame(b"relayed")).unwrap().finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
+		.await
+		.expect("relayed frame timed out")
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.payload, b"relayed");
+
+	following.cancel();
+	broadcast.close().unwrap();
+	for session in [&publisher, &viewer] {
+		session.shutdown();
+		session.closed().await.unwrap();
+	}
+	for session in sessions {
+		session.cancel(0);
+	}
+	server.cancel();
 }
 
 #[tokio::test]
@@ -9509,7 +9612,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_without_waiter_survives_session_disposal() {
-	let (publisher, subscriber) = memory_pair("moq-lite-07-wip").await;
+	let (publisher, subscriber) = memory_pair("moq-lite-07").await;
 	let broadcast = create_announced(&publisher.publish(), "tail");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "tail").await;
@@ -9534,7 +9637,7 @@ async fn shutdown_without_waiter_survives_session_disposal() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_failure_survives_a_discarded_waiter() {
-	let (publisher, subscriber) = memory_pair("moq-lite-07-wip").await;
+	let (publisher, subscriber) = memory_pair("moq-lite-07").await;
 	let broadcast = create_announced(&publisher.publish(), "live");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "live").await;
@@ -9560,7 +9663,7 @@ async fn shutdown_failure_survives_a_discarded_waiter() {
 /// A track's reader sees `Closed` when the session under it closes, whichever side closed it.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_its_tracks_as_closed() {
-	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+	for version in ["moq-lite-07", "moq-transport-18"] {
 		for publisher_closes in [false, true] {
 			let (publisher, subscriber) = memory_pair(version).await;
 			let broadcast = create_announced(&publisher.publish(), "live");
@@ -9588,7 +9691,7 @@ async fn a_closed_session_ends_its_tracks_as_closed() {
 #[tokio::test(start_paused = true)]
 async fn a_clean_close_ends_the_grant_watch_as_a_shutdown() {
 	for closes_watched in [false, true] {
-		let (a, b) = memory_pair("moq-lite-07-wip").await;
+		let (a, b) = memory_pair("moq-lite-07").await;
 		let grants = a.grants();
 		// The watch reports whatever the session grants first, then ends with the session.
 		let ended = tokio::spawn(async move {
@@ -9614,7 +9717,7 @@ async fn a_clean_close_ends_the_grant_watch_as_a_shutdown() {
 /// A group read cut by a clean session close is a shutdown too, whichever side closed it.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
-	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+	for version in ["moq-lite-07", "moq-transport-18"] {
 		for publisher_closes in [false, true] {
 			let (publisher, subscriber) = memory_pair(version).await;
 			let broadcast = create_announced(&publisher.publish(), "live");
@@ -9659,7 +9762,7 @@ async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
 
 /// Real sockets exercise the FFI runtime and both accepted/client session handles.
 async fn shutdown_pair() -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
-	session_pair("moq-lite-07-wip").await
+	session_pair("moq-lite-07").await
 }
 
 /// A server, a client session connected to it on `version`, and the session it accepted.
@@ -9935,7 +10038,7 @@ async fn answered(session: &MoqSession) -> Result<(), MoqError> {
 /// no tokens of its own refuses another one as unsupported.
 #[tokio::test]
 async fn auth_reads_the_peer_grant() {
-	let (server, client, accepted) = kio::clock::timeout(TIMEOUT, session_pair("moq-lite-07-wip"))
+	let (server, client, accepted) = kio::clock::timeout(TIMEOUT, session_pair("moq-lite-07"))
 		.await
 		.expect("pair");
 
@@ -9985,7 +10088,7 @@ async fn auth_refuses_a_token_nothing_carries() {
 /// refusal carries the peer's code. Each grant consumer follows the changes on its own.
 #[tokio::test]
 async fn auth_tokens_join_and_leave_the_union() {
-	let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let mut config = moq_tokio::listen::Config::default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.version = vec![version];
@@ -10013,7 +10116,7 @@ async fn auth_tokens_join_and_leave_the_union() {
 	});
 
 	let client = MoqClient::new(MoqClientConfig {
-		versions: vec!["moq-lite-07-wip".into()],
+		versions: vec!["moq-lite-07".into()],
 		bind: Some("127.0.0.1:0".into()),
 		once: true,
 		..Default::default()
@@ -10125,8 +10228,8 @@ async fn next_token(
 /// peer holds withdraws it and ends the wait.
 #[tokio::test]
 async fn a_credential_is_answered_over_auth_and_cancelled_while_held() {
-	let (addr, mut tokens, serving, _) = token_server("moq-lite-07-wip").await;
-	let session = token_client(addr, "moq-lite-07-wip").await;
+	let (addr, mut tokens, serving, _) = token_server("moq-lite-07").await;
+	let session = token_client(addr, "moq-lite-07").await;
 	assert!(matches!(
 		session.credential(String::new()),
 		Err(MoqError::Config { .. })

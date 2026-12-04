@@ -150,7 +150,7 @@ func WithServerPublishOrigin(o *OriginProducer) ServerOption {
 
 // WithServerConsumeOrigin sets the origin that receives broadcasts published by incoming
 // sessions. Without it, each session gets its own fresh origin; pass the publish origin here
-// too to let sessions see each other's broadcasts.
+// too, created with OriginConfig.Proxy, to let sessions see each other's broadcasts.
 func WithServerConsumeOrigin(o *OriginProducer) ServerOption {
 	return func(c *serverConfig) { c.consume = o }
 }
