@@ -1,4 +1,4 @@
-# [S] Hand off infra/nix and infra/mbx to shared nix.kixel.quest and public B2 mbx cache
+# [M] Hand off infra/nix and infra/mbx to shared nix.kixel.quest and public B2 mbx cache
 
 ## Goal
 
@@ -33,13 +33,24 @@ Changed 2026-11-27 upstream ([kixel.quest's shared Nix cache](https://github.com
 - `release` ships its own `release-nix.yml`, which still signs with `NIX_SIGNING_KEY` and writes `nix-moq-dev`. Land the writer and `flake.nix` trust changes on `release` (through the cut or an infrastructure backport) before phase 2, or a patch tag published after the alias move misses both hostnames (found re-reviewing [moq-dev/moq#9727](https://github.com/moq-dev/moq/pull/9727)).
 - Once nothing on `main` or `release` reads them, delete the `NIX_SIGNING_KEY`, `NIX_B2_*`, and `MBX_B2_*` secrets (repository and `cache-write` Environment), the B2 application keys behind them, and the `mbx-moq-dev` bucket; then delete the `cache-write` Environment once it holds no secret, with each workflow's `environment: cache-write`.
 
+Decided 2026-12-04 (maintainer, `/quest-import` of [#10585](https://github.com/moq-dev/moq/issues/10585)): ✅ build caches leave the Backblaze B2 account a media service shares, since that service mints per-object keys there with an account-wide `writeKeys` key, which could mint a write key for any cache bucket. They move to a new B2 account holding only build caches (separate from the media account and from the ops backup account), folded into this quest (rejected: a separate quest):
+
+- Any bucket `moq` still owns after the handoff (at least `maven-moq-dev`, behind `infra/maven` and `release-kt-*.yml`) moves to that account with the same privacy, encryption, and lifecycle rules, its consumers switch without downtime, and the old buckets and keys are deleted.
+- Confirm the shared `nix.kixel.quest` and `mbx-public` buckets are not on the media account; if they are, file it in [kixel-ai/kixel.quest](https://github.com/kixel-ai/kixel.quest) and link it under Waiting.
+- Check what the new account bills before moving.
+
 Tests: clean container test substituting both the current `devShells.default` and a released `moq-relay` tag from `nix.moq.dev` and `nix.kixel.quest`; a package-tag `release-nix.yml` run uploads through the exchange; a scheduled Nightly writes and a manually dispatched one only reads the shared `mbx` cache; confirm a Nightly macOS/Windows run hits the shared public `mbx` B2 cache; `just check` passes after deleting `infra/nix/` and `infra/mbx/`.
 
 ## Waiting
 
 - kixel-ai/kixel.quest: `nix.kixel.quest` is live with its OIDC exchange, which admits `moq`'s package release tags ([its quest](https://github.com/kixel-ai/kixel.quest/blob/main/quest/m0/nix-cache.md)); check once `https://nix.kixel.quest/nix-cache-info` responds 200. Phase 1 needs only this; the `nix.moq.dev` alias move follows it.
 - kixel-ai/kixel.quest: the shared public B2 `mbx-public` bucket and the exchange's scoped keys for it are live ([its quest](https://github.com/kixel-ai/kixel.quest/blob/main/quest/m0/mbx-public.md)); check once that quest's file is deleted on kixel.quest's `main`.
+- Maintainer (action): create the caches-only B2 account (it needs the account owner's signup and billing) and add its master key to Bitwarden Secrets Manager; check that `bws` lists it.
 - kixel-ai/quest: `quest cache push` ships on `main`; check once `quest cache push --help` is available in `moq`'s pinned `quest` flake input.
+
+## Closes
+
+- [#10585](https://github.com/moq-dev/moq/issues/10585)
 
 ## Related
 
