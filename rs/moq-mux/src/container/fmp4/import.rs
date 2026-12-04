@@ -767,6 +767,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				timescale: moq_net::Timescale::new(trak.mdia.mdhd.timescale as u64)?,
 				edit,
 				end_decode_time: None,
+				published_end: None,
 				discontinuity: false,
 				unended: None,
 				ended: None,
@@ -2091,6 +2092,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		for track in self.text.values_mut() {
 			track.end_decode_time = None;
+			track.published_end = None;
 			track.discontinuity = true;
 		}
 		for track in self.tracks.values_mut() {

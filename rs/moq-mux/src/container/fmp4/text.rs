@@ -39,8 +39,10 @@ pub(super) struct Track {
 	pub timescale: Timescale,
 	/// The edit list, applied to every cue's presentation time.
 	pub edit: Edit,
-	/// The exclusive decode end of the previous fragment; the next one may not start before it.
+	/// The exclusive decode end of the previous fragment, or none after a discontinuity.
 	pub end_decode_time: Option<u64>,
+	/// The exclusive decode end of the last published sample; the next one may not start before it.
+	pub published_end: Option<u64>,
 	pub discontinuity: bool,
 	/// A final sample with no duration, held until the track's next `tfdt` ends it.
 	pub unended: Option<Unended>,
@@ -55,6 +57,8 @@ const MAX_UNENDED_BYTES: usize = super::MAX_HELD_BYTES / super::MAX_TRACKS;
 #[derive(Clone)]
 pub(super) struct Sample {
 	pub range: std::ops::Range<usize>,
+	/// Its decode time.
+	dts: u64,
 	source: Timestamp,
 	timestamp: Timestamp,
 	/// Unknown for a final sample that the next fragment ends.
@@ -63,8 +67,6 @@ pub(super) struct Sample {
 
 pub(super) struct Unended {
 	sample: Sample,
-	/// Its decode time, which the next fragment's `tfdt` ends.
-	dts: u64,
 	/// Set once its bytes arrive.
 	data: Option<bytes::Bytes>,
 }
@@ -77,9 +79,7 @@ impl Track {
 		timebase: &mut crate::catalog::Timebase<E>,
 	) -> crate::Result<Vec<Sample>> {
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
-		if self.end_decode_time.is_some_and(|end| dts < end) {
-			return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into());
-		}
+		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
 		if let Some(unended) = self.unended.take() {
 			// A discontinuity forgot the end, so this `tfdt` is on another timeline.
 			if self.end_decode_time.is_none() {
@@ -88,7 +88,10 @@ impl Track {
 			let data = unended.data.ok_or(Error::InvalidSubtitle(
 				"subtitle fragment follows a durationless sample in the same moof",
 			))?;
-			let duration = Timestamp::new(dts - unended.dts, self.timescale)?;
+			let duration = dts
+				.checked_sub(unended.sample.dts)
+				.ok_or(Error::InvalidSubtitle("subtitle fragment overlaps the previous one"))?;
+			let duration = Timestamp::new(duration, self.timescale)?;
 			self.ended = Some((unended.sample, duration, data));
 		}
 		let mut samples = Vec::with_capacity(sample::count(traf) as usize);
@@ -113,6 +116,7 @@ impl Track {
 			};
 			let sample = Sample {
 				range,
+				dts: start,
 				source: Timestamp::new(pts, self.timescale)?,
 				timestamp: timebase.shift(Timestamp::new(presented, self.timescale)?)?,
 				duration,
@@ -123,7 +127,6 @@ impl Track {
 				}
 				self.unended = Some(Unended {
 					sample: sample.clone(),
-					dts: start,
 					data: None,
 				});
 			}
@@ -134,7 +137,21 @@ impl Track {
 	}
 
 	/// Publish a sample whose bytes have arrived, or hold an unended one until it is ended.
+	///
+	/// A sample without cues is dropped: ffmpeg writes empty documents that overlap the next cue.
 	pub fn write(&mut self, sample: &Sample, data: &[u8]) -> crate::Result<()> {
+		let cues = match self.format {
+			Format::Vtt { .. } => vtt_cues(data),
+			Format::Ttml => ttml::cues(data),
+		};
+		if !cues {
+			// Rendered over no time only to refuse one that is malformed.
+			self.render(sample, sample.timestamp, data)?;
+			if sample.duration.is_none() {
+				self.unended = None;
+			}
+			return Ok(());
+		}
 		match sample.duration {
 			Some(duration) => self.publish(sample, duration, data),
 			None => {
@@ -170,13 +187,31 @@ impl Track {
 	}
 
 	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {
+		if self.published_end.is_some_and(|end| sample.dts < end) {
+			return Err(Error::InvalidSubtitle("subtitle sample overlaps the previous one").into());
+		}
 		if self.discontinuity {
 			self.producer.discontinuity()?;
 			self.discontinuity = false;
 		}
+		let end = sample.timestamp.checked_add(duration)?;
+		let payload = self.render(sample, end, data)?;
+		self.producer.write(crate::container::Frame {
+			timestamp: sample.timestamp,
+			decode: None,
+			duration: Some(duration),
+			keyframe: true,
+			payload,
+		})?;
+		self.producer.cut(None)?;
+		self.published_end = Some(sample.dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?);
+		Ok(())
+	}
+
+	/// Serialize a sample presenting until `end` on the catalog clock.
+	fn render(&self, sample: &Sample, end: Timestamp, data: &[u8]) -> crate::Result<bytes::Bytes> {
 		let Sample { source, timestamp, .. } = *sample;
-		let end = timestamp.checked_add(duration)?;
-		let payload = match &self.format {
+		Ok(match &self.format {
 			Format::Vtt { header } => vtt(header, data, timestamp, end)?,
 			Format::Ttml => ttml::rewrite(
 				data,
@@ -185,17 +220,22 @@ impl Track {
 			)
 			.map_err(Error::InvalidSubtitle)?
 			.into(),
-		};
-		self.producer.write(crate::container::Frame {
-			timestamp,
-			decode: None,
-			duration: Some(duration),
-			keyframe: true,
-			payload,
-		})?;
-		self.producer.cut(None)?;
-		Ok(())
+		})
 	}
+}
+
+/// Whether a WebVTT sample holds a cue: one of only `vtte` and `vtta` boxes presents nothing.
+fn vtt_cues(mut data: &[u8]) -> bool {
+	if data.is_empty() {
+		return true;
+	}
+	while !data.is_empty() {
+		match Any::decode_maybe(&mut data) {
+			Ok(Some(Any::Unknown(kind, _))) if matches!(kind.as_ref(), b"vtte" | b"vtta") => {}
+			_ => return true,
+		}
+	}
+	false
 }
 
 fn vtt(header: &str, mut data: &[u8], start: Timestamp, end: Timestamp) -> crate::Result<bytes::Bytes> {

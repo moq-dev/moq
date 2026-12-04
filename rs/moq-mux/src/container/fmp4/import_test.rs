@@ -3870,7 +3870,12 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	);
 }
 
-const EMPTY_TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div></div></body></tt>"#;
+/// ffmpeg's document for a fragment that passes no subtitle time.
+fn empty() -> Vec<u8> {
+	br#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+	</div></body></tt>"#
+		.to_vec()
+}
 
 /// ffmpeg's live TTML writes each fragment's sample with no duration, and repeats an empty document
 /// at the same decode time for each fragment that passes no subtitle time. Each sample ends at its
@@ -3878,7 +3883,6 @@ const EMPTY_TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div></d
 #[tokio::test(start_paused = true)]
 async fn durationless_ttml_samples_end_at_the_next_fragment() {
 	let doc = || TTML.as_bytes().to_vec();
-	let empty = || EMPTY_TTML.as_bytes().to_vec();
 	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
 	for (decode_time, sample, duration) in [
 		(100_000, doc(), 0),
@@ -3923,6 +3927,68 @@ async fn durationless_ttml_samples_end_at_the_next_fragment() {
 			(102_000, r#"begin="00:01:42" end="00:01:42.25""#.to_string()),
 		]
 	);
+}
+
+/// At each cue start, ffmpeg's live TTML writes documents without cues that run past it, then
+/// rewinds the `tfdt` for the cue's document. Samples without cues are dropped, so only cues are
+/// checked for overlap, and a cue overlapping another is still refused.
+#[tokio::test(start_paused = true)]
+async fn ttml_samples_without_cues_are_dropped() {
+	let doc = || TTML.as_bytes().to_vec();
+	let bare = || br#"<tt xml:lang="" xmlns="http://www.w3.org/ns/ttml" />"#.to_vec();
+	let import = |fragments: &[(u64, Vec<u8>, u32)]| {
+		let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+		for (decode_time, sample, duration) in fragments {
+			input.extend(webvtt_fragment(*decode_time, std::slice::from_ref(sample), *duration));
+		}
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		let result = importer.decode(&input);
+		(result, importer, catalog, consumer)
+	};
+
+	let (result, importer, catalog, consumer) = import(&[
+		(0, bare(), 100),
+		(500, bare(), 67),
+		(500, doc(), 0),
+		(1500, empty(), 0),
+		(1500, empty(), 0),
+		(1500, bare(), 100),
+		(1550, doc(), 450),
+	]);
+	result.unwrap();
+	let _finished = importer.finish().unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut spans = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		let payload = std::str::from_utf8(&frame.payload).unwrap();
+		let body = payload.split("<body ").nth(1).unwrap().split('>').next().unwrap();
+		spans.push(body.to_string());
+	}
+	assert_eq!(
+		spans,
+		[
+			r#"begin="00:00:00.5" end="00:00:01.5""#,
+			r#"begin="00:00:01.55" end="00:00:02""#
+		]
+	);
+
+	// Cues still may not overlap, whether the earlier one has a duration or the next tfdt ends it.
+	for fragments in [
+		[(0, doc(), 1000), (500, doc(), 1000)],
+		[(500, doc(), 0), (400, doc(), 1000)],
+	] {
+		let (result, ..) = import(&fragments);
+		assert!(
+			matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+			"{result:?}"
+		);
+	}
 }
 
 /// A durationless text sample that no later fragment on its timeline ends, or one too large to

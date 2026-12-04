@@ -10,6 +10,7 @@ use std::ops::Range;
 /// The TTML namespace, which a sample entry must list and a document's root must use.
 pub(super) const NAMESPACE: &str = "http://www.w3.org/ns/ttml";
 const PARAMETER: &str = "http://www.w3.org/ns/ttml#parameter";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 const NANOS: u128 = 1_000_000_000;
 
@@ -69,6 +70,42 @@ pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestam
 		};
 	}
 	Ok(edit.apply())
+}
+
+/// Whether a TTML `document` presents anything: a `body` holding more than empty `div`s.
+///
+/// One that can't be parsed counts, so [`rewrite`] refuses it. A `div` with an attribute outside
+/// the TTML namespaces (such as an IMSC background image) counts too.
+pub(super) fn cues(document: &[u8]) -> bool {
+	let Ok(document) = std::str::from_utf8(document) else {
+		return true;
+	};
+	let Ok(tree) = roxmltree::Document::parse(document) else {
+		return true;
+	};
+	let root = tree.root_element();
+	if root.tag_name().namespace() != Some(NAMESPACE) || root.tag_name().name() != "tt" {
+		return true;
+	}
+	let Some(body) = root
+		.children()
+		.find(|node| node.tag_name().namespace() == Some(NAMESPACE) && node.tag_name().name() == "body")
+	else {
+		return false;
+	};
+	body.descendants().skip(1).any(|node| {
+		if node.is_text() {
+			return !node.text().unwrap_or_default().trim().is_empty();
+		}
+		node.is_element()
+			&& (node.tag_name().namespace() != Some(NAMESPACE)
+				|| node.tag_name().name() != "div"
+				|| node.attributes().any(|attribute| {
+					attribute
+						.namespace()
+						.is_some_and(|namespace| !namespace.starts_with(NAMESPACE) && namespace != XML)
+				}))
+	})
 }
 
 /// Splices replacement text into the original document, keeping every other byte verbatim.
