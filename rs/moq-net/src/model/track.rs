@@ -29592,49 +29592,49 @@ mod test {
 		type Case = (
 			&'static str,
 			&'static [u64],
-			&'static [ops::Range<u64>],
+			Option<ops::Range<u64>>,
 			u64,
 			&'static [&'static str],
 		);
 		let cases: &[Case] = &[
-			("no drops", &[0, 1], &[], 2, &["group 0", "group 1"]),
+			("no drops", &[0, 1], None, 2, &["group 0", "group 1"]),
 			(
 				"drops past the newest",
 				&[0, 1],
-				&[2..4],
+				Some(2..4),
 				4,
 				&["group 0", "group 1", "gap 2..4 (not found)"],
 			),
 			(
 				"a hole below the drop",
 				&[0, 1],
-				&[3..4],
+				Some(3..4),
 				4,
 				&["group 0", "group 1", "gap 3..4 (not found)"],
 			),
-			("drops only", &[], &[1..3], 3, &["gap 1..3 (not found)"]),
-			("a drop of key 0", &[], &[0..1], 1, &["gap 0..1 (not found)"]),
+			("drops only", &[], Some(1..3), 3, &["gap 1..3 (not found)"]),
+			("a drop of key 0", &[], Some(0..1), 1, &["gap 0..1 (not found)"]),
 			(
 				"a drop below the newest",
 				&[0, 2],
-				&[1..2],
+				Some(1..2),
 				3,
 				&["group 0", "gap 1..2 (not found)", "group 2"],
 			),
 		];
-		for (name, groups, drops, end, read) in cases {
+		for (name, groups, drops, end, read) in cases.iter().cloned() {
 			let producer = track_producer("test", None);
 			let requests = producer.requests();
 			let mut ordered = producer.subscribe(every()).ordered();
-			for key in *groups {
+			for key in groups {
 				put(&producer, *key, None);
 			}
-			for run in *drops {
+			if let Some(run) = drops {
 				requests.drop_groups(run.clone()).unwrap();
 			}
 			let _finished = producer.clone().finish().unwrap();
-			assert_eq!(producer.state.read().declared(), Some(Position::group(*end)), "{name}");
-			assert_eq!(items(&mut ordered), *read, "{name}: ends with the handle held");
+			assert_eq!(producer.state.read().declared(), Some(Position::group(end)), "{name}");
+			assert_eq!(items(&mut ordered), read, "{name}: ends with the handle held");
 		}
 
 		// A key the finish skipped is never produced: appending there is refused.
