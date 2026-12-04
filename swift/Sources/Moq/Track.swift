@@ -174,11 +174,6 @@ public final class MetaGroup: AsyncSequence, Sendable {
         ffi.start()
     }
 
-    /// The index of the next frame this reader returns.
-    public var index: UInt64 {
-        ffi.index()
-    }
-
     /// The next frame's header, without its payload, or `nil` once the group ends.
     public func nextHeader() async throws -> FrameHeader? {
         try await ffi.nextHeader()

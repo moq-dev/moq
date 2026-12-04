@@ -357,7 +357,7 @@ Each frame replaces the preceding revision of the same segment in that group. A 
     {"text": "like", "start": 12.48, "end": 12.61, "confidence": 0.98},
     {"text": "a", "start": 12.62, "end": 12.70}
   ],
-  "entities": [{"label": "phrase", "value": "like a", "start_word": 0, "end_word": 2}]
+  "entities": [{"label": "phrase", "value": "like a", "words": {"start": 0, "end": 2}}]
 }
 ~~~
 
@@ -366,8 +366,8 @@ A player displaying live captions compares each revision's end with the shared p
 
 Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
 Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
-Each entity has string `label` and `value`, integer word indices, and optional `confidence` in the same range.
-Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= start_word < end_word <= words.length`.
+Each entity has string `label` and `value`, a `words` object, and optional `confidence` in the same range.
+An entity's `words.start` and `words.end` are integer word indices, not seconds. Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= words.start < words.end <= n`, where `n` is the segment's word count.
 
 ## Data Tracks {#data}
 Non-media application tracks are split by payload encoding into `json` (UTF-8 JSON values) and `binary` (opaque bytes):
