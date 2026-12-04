@@ -704,19 +704,25 @@ async fn fetches(
 		// ends, before `serve` ends the track, and its release skips the keys below the newest
 		// group that no fill produced, as any last handle's does.
 		let mut finishing = finishing.clone();
-		// A retired rung gives these up for good; a rung its catalog ends may yet serve them.
-		let refusal = match retired {
-			true => moq_net::StreamError::NotFound,
-			false => moq_net::StreamError::Cancel,
-		};
+		// Set once every admitted fill is done, so nothing left can produce a refused group.
+		let drained = &std::sync::atomic::AtomicBool::new(false);
 		let refuse = async move {
 			loop {
 				tokio::select! {
 					biased;
 					_ = finishing.wait_for(|finished| *finished) => break,
-					// Refused for now, recording nothing: the fetch ends at once.
+					// Refused, recording nothing: the fetch ends at once. A retired rung gives the
+					// groups up for good once its drain is done; until then an admitted fill may
+					// still produce one, and a rung its catalog ends may yet serve them, so the
+					// refusal stays retryable.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(refusal.clone())),
+						Ok(fill) => {
+							let refusal = match retired && drained.load(std::sync::atomic::Ordering::Relaxed) {
+								true => moq_net::StreamError::NotFound,
+								false => moq_net::StreamError::Cancel,
+							};
+							fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(refusal));
+						}
 						Err(_) => break,
 					},
 				}
@@ -732,6 +738,7 @@ async fn fetches(
 					tracing::warn!(%err, "transcode fetch task panicked");
 				}
 			}
+			drained.store(true, std::sync::atomic::Ordering::Relaxed);
 		};
 		tokio::join!(refuse, drain);
 	} else {
@@ -1071,8 +1078,9 @@ async fn drop_gap(
 		},
 		() = retire.fired() => {
 			// Nothing says the source lost the rest, so it is refused rather than named lost: a
-			// later reader asks the rung that replaces this one.
-			fill.refuse_groups(rest, moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			// later reader asks the rung that replaces this one. The retired rung never produces
+			// it, so it is refused as not found, as `fetch` does past the source's edge.
+			fill.refuse_groups(rest, moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			return Ok(());
 		}
 	};
