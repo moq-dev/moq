@@ -1097,7 +1097,8 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 			.unwrap();
 		// Anchored at the first group, whose range never goes stale: every group is either
 		// read or reported given up, never skipped as behind the live edge.
-		let subscription = Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let subscription =
+			Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let sub = kio::clock::timeout(TIMEOUT, setup.remote.track(&name).unwrap().subscribe(subscription))
 			.await
 			.expect("subscribe timeout")
@@ -1151,8 +1152,8 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 							panic!("track {} timed out with groups {keys:?} unresolved", sub.name());
 						}
 					}
-						.expect("group")
-						.expect("track ended");
+					.expect("group")
+					.expect("track ended");
 					match item {
 						moq_net::track::Item::Group(mut group) => {
 							let read = kio::clock::timeout(TIMEOUT, group.read_frame())
