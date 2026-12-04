@@ -70,19 +70,24 @@ one-group refusal.
   `G+1`), `poll_settle` (open live `largest_filter` refusal on a
   `moq-transport` upstream), and `fill_range`/`RunFill` (draft 20+
   `SUBSCRIBE`/`REQUEST_UPDATE` fills).
-- Mixed-draft `moq-transport` upstream translation: on a draft-20/22/23
-  upstream, forward `FetchType::Filtered` (`Relative(1)`, `Absolute`,
-  `Unfiltered`) directly. A draft-18 upstream cannot encode
-  `FetchType::Filtered`, so only ranges with a wire-equivalent draft-18
-  `Standalone` request translate cleanly: explicit bounded ranges (`Absolute`
-  with an explicit end, or `lite-07` bounded group ranges, converting inclusive
-  object ends to draft-18 exclusive `object + 1` and whole-group ends to
-  object `0`), or implicit-`Largest` filters on a finished track whose final
-  group is proven (translated to exact `Standalone` bounds). An
-  implicit-`Largest` filter (`Relative(1)`, `Absolute { end: None }`,
-  `Unfiltered`) on a live draft-18 upstream has no wire-equivalent standalone
-  request (translating to whole-group `Standalone` fails on an open live group
-  or resolves a stale local edge), so refuse it cleanly with `NOT_SUPPORTED`.
+- Mixed-draft `moq-transport` upstream translation: because
+  [ietf-timestamp-ids-all-drafts](/quest/m3/ietf-timestamp-ids-all-drafts.md)
+  lands first, every supported `moq-transport` draft (18, 20, 22, and 23) uses
+  identical `moq-timestamp-03` Group IDs and Object IDs on timed tracks (and
+  identical dense ordinals on untimed tracks), so no cross-draft Object ID
+  translation is needed. On a draft-20/22/23 upstream, forward
+  `FetchType::Filtered` (`Relative(1)`, `Absolute`, `Unfiltered`) directly. A
+  draft-18 upstream cannot encode `FetchType::Filtered`, so only ranges with a
+  wire-equivalent draft-18 `Standalone` request translate cleanly: explicit
+  bounded ranges (`Absolute` with an explicit end, or `lite-07` bounded group
+  ranges, converting inclusive object ends to draft-18 exclusive `object + 1`
+  and whole-group ends to object `0`), or implicit-`Largest` filters on a
+  finished track whose final group is proven (translated to exact `Standalone`
+  bounds). An implicit-`Largest` filter (`Relative(1)`,
+  `Absolute { end: None }`, `Unfiltered`) on a live draft-18 upstream has no
+  wire-equivalent standalone request (translating to whole-group `Standalone`
+  fails on an open live group or resolves a stale local edge), so refuse it
+  cleanly with `NOT_SUPPORTED`.
 - Proxying a range also needs `ietf/subscriber.rs` to accept
   `FetchObject::EndOfRange`, which it now refuses. An answer built from the
   cache follows [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s
@@ -131,6 +136,10 @@ Public API: none. Wire: none (existing messages only).
 
 - [#8577](https://github.com/moq-dev/moq/issues/8577) - a Standalone FETCH that spans more than one group is refused
 - [#10611](https://github.com/moq-dev/moq/issues/10611) - a lite-07 range behind a moq-transport peer link gets `not found` for groups the origin holds
+
+## Required
+
+- [Use moq-timestamp Object IDs across all moq-transport drafts](/quest/m3/ietf-timestamp-ids-all-drafts.md) - removes the legacy `0x08` / dense-ordinal shim first so drafts 18, 20, 22, and 23 share one Object ID space during mixed-draft proxying
 
 ## Related
 
