@@ -102,3 +102,23 @@ What the first pass learned:
   it.
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
+
+Interim passes: [the draft review](https://github.com/moq-dev/moq/pull/10382)
+inventoried 1,138 first-parent commits through
+[`eb929f283b`](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5)
+on 2026-12-02 and traced the November picks. The [maintainer decision](https://github.com/moq-dev/moq/pull/10382#issuecomment-7362088359)
+was to ship the HLS pending-fetch scan as-is in 0.22.0. The
+[measurement issue](https://github.com/moq-dev/moq/issues/10383) tracks its cost,
+with any fix going into a 0.22.x patch. The maintainer rejected making the
+measurement a cut blocker. On 2026-12-04 it judged the 76 first-parent commits
+through [`480f1cb712`](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef5811ae0f783a9b89fcca3433)
+and pre-reviewed the open m2 PRs. The maintainer settled its 13 decisions on
+2026-12-03; that PR's `## Decisions` records each, and
+[moq-dev/moq#10550](https://github.com/moq-dev/moq/pull/10550) applies the
+ones that change this repository. A third interim pass on 2026-12-04 judged
+the 47 first-parent commits through
+[`b0205e40a2`](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
+and re-read the open m2 PRs against #10492's settled shape (`finish`/`finish_at`
+plus a hard-stop `abort(err)`, no cutoff). Before the cut, judge only
+first-parent commits after `b0205e40a2` through the candidate, in every
+milestone, including whatever those PRs land as.
