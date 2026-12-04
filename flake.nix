@@ -121,6 +121,22 @@
           }
         );
 
+        # rpm 6.1.0 callocs its string pool without constructing the pool's
+        # std::shared_mutex, so on Darwin any query that builds a dependency
+        # set (--provides, -l) aborts with "mutex lock failed". Backport the
+        # upstream fix until a release carries it; Linux keeps the cached build.
+        rpm = pkgs.rpm.overrideAttrs (
+          old:
+          pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+            patches = (old.patches or [ ]) ++ [
+              (pkgs.fetchpatch {
+                url = "https://github.com/rpm-software-management/rpm/commit/c1fe256483b4802af27c2fe67a31443ac4045bd4.patch";
+                hash = "sha256-Kb9umLIxIJcp8VTx8+kVPTiHLjCiYWQSSqf4tkI1Cl4=";
+              })
+            ];
+          }
+        );
+
         # Rust dependencies
         rustDeps =
           with pkgs;
