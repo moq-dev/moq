@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
+- `tls::Listen::resolver` serves the certificates a rustls `ResolvesServerCert` picks, in place of the certificate files, `generate`, or `identity`, for an embedder that obtains its certificates itself, such as from an ACME CA. Client authentication still follows `root`.
+
 ## [0.19.23](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.22...moq-tokio-v0.19.23) - 2026-10-06
 
 ### Fixed

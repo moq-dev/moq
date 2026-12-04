@@ -7,12 +7,13 @@
 use std::{
 	io,
 	pin::Pin,
+	sync::Arc,
 	task::{Context, Poll},
 	time::Duration,
 };
 
 use axum_server::tls_rustls::RustlsConfig;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 
@@ -30,6 +31,8 @@ pub(crate) enum Classified {
 	Rtmp(Stream),
 	/// `tls://`: its ClientHello offered a moq ALPN, and the handshake negotiated one.
 	Qmux(Box<TlsStream<Accepted>>),
+	/// Its handshake negotiated a handshake-only ALPN, and it was closed after it.
+	Handshake,
 }
 
 /// The TLS a listener terminates: HTTP's config, and `tls://`'s when it is served.
@@ -39,6 +42,8 @@ pub(crate) struct Tls {
 	/// The policy behind `http`, which builds each client's identity against its roots.
 	pub(crate) serve: moq_tokio::tls::Serve,
 	pub(crate) qmux: Option<moq_tokio::tcp::TlsAcceptor>,
+	/// The ALPNs whose whole exchange is the handshake, such as ACME's `acme-tls/1`.
+	pub(crate) handshake: Arc<[Vec<u8>]>,
 }
 
 /// Classify `accepted`, terminating TLS with `tls` when the listener serves it.
@@ -76,11 +81,22 @@ pub(crate) async fn classify(accepted: Accepted, tls: Option<&Tls>) -> io::Resul
 			Some(qmux) => qmux.config(),
 			None => tls.http.get_inner(),
 		};
-		Ok::<_, io::Error>((start.into_stream(config).await?, qmux.is_some()))
+		let stream = start.into_stream(config).await?;
+		let handshake_only = stream
+			.get_ref()
+			.1
+			.alpn_protocol()
+			.is_some_and(|alpn| tls.handshake.iter().any(|only| only.as_slice() == alpn));
+		Ok::<_, io::Error>((stream, qmux.is_some(), handshake_only))
 	};
-	let (mut tls, qmux) = kio::clock::timeout(TLS_HANDSHAKE, handshake)
+	let (mut tls, qmux, handshake_only) = kio::clock::timeout(TLS_HANDSHAKE, handshake)
 		.await
 		.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+	if handshake_only {
+		// The peer has what it came for. A failed close_notify changes nothing.
+		let _ = kio::clock::timeout(TLS_HANDSHAKE, tls.shutdown()).await;
+		return Ok(Classified::Handshake);
+	}
 	if qmux {
 		return Ok(Classified::Qmux(Box::new(tls)));
 	}

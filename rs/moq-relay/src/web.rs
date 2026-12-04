@@ -147,6 +147,27 @@ pub struct Https {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+
+	/// Serve the certificates this resolver picks, in place of `cert` and `key`.
+	///
+	/// The HTTPS counterpart of [`moq_tokio::tls::Listen::resolver`], for an
+	/// embedder that obtains its certificates itself. Client authentication still
+	/// follows `root`. Not settable from the CLI or a config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+
+	/// ALPN protocols whose whole exchange is the TLS handshake, offered after
+	/// `h2` and `http/1.1`.
+	///
+	/// A connection that negotiates one of them is closed once its handshake
+	/// completes, without reaching the HTTP server. An ACME client answering the
+	/// TLS-ALPN-01 challenge (RFC 8737) adds `acme-tls/1` here, next to a
+	/// [`resolver`](Self::resolver) that serves the validation certificate. Not
+	/// settable from the CLI or a config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub handshake_alpn: Vec<Vec<u8>>,
 }
 
 /// Shared state passed to all web handler routes. An internal detail: callers
@@ -334,13 +355,14 @@ impl Web {
 				("--web-https-cert", !https.cert.is_empty()),
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
+				("web::Https::resolver", https.resolver.is_some()),
+				("web::Https::handshake_alpn", !https.handshake_alpn.is_empty()),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
 			}
 		}
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			let (serve, tls) =
-				build_https_config(&self.config.https.cert, &self.config.https.key, &self.config.https.root)?;
+			let (serve, tls) = https_config(&self.config.https)?;
 			self.https_tls = Some((RustlsConfig::from_config(tls), serve));
 		}
 		if let Some(listen) = self.config.http.listen
@@ -526,6 +548,7 @@ impl Web {
 						http: rustls_config,
 						serve,
 						qmux: tls_stream,
+						handshake: config.https.handshake_alpn.clone().into(),
 					},
 					ws,
 					rtmp,
@@ -595,6 +618,33 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 		);
 	}
 	response
+}
+
+/// Build the HTTPS listener's TLS from its resolver, else from its certificate files.
+fn https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
+	let (serve, config) = match &https.resolver {
+		Some(resolver) => {
+			anyhow::ensure!(
+				https.cert.is_empty() && https.key.is_empty(),
+				"web.https.cert and web.https.key cannot be combined with a certificate resolver"
+			);
+			let mut tls = moq_tokio::tls::Listen::default();
+			tls.root = https.root.clone();
+			tls.resolver = Some(resolver.clone());
+			let serve = tls.load().context("failed to load https TLS")?;
+			let config = serve
+				.config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+				.context("failed to build https TLS config")?;
+			(serve, config)
+		}
+		None => build_https_config(&https.cert, &https.key, &https.root)?,
+	};
+	if https.handshake_alpn.is_empty() {
+		return Ok((serve, config));
+	}
+	let mut config = Arc::unwrap_or_clone(config);
+	config.alpn_protocols.extend(https.handshake_alpn.iter().cloned());
+	Ok((serve, Arc::new(config)))
 }
 
 /// Load the HTTPS listener's TLS policy and build its [`rustls::ServerConfig`].
@@ -757,6 +807,9 @@ impl<S: Send + 'static> Accept<crate::listener::Accepted, S> for WebAcceptor {
 				crate::listener::Classified::Qmux(stream) => {
 					this.serve_qmux(stream);
 					return Err(std::io::Error::other("handed off a tls:// connection"));
+				}
+				crate::listener::Classified::Handshake => {
+					return Err(std::io::Error::other("closed a handshake-only TLS connection"));
 				}
 			};
 			let tls = stream.tls();
@@ -1813,6 +1866,86 @@ mod tests {
 		assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 	}
 
+	/// A resolver serving the certificate chain and key in these PEM files.
+	fn file_resolver(cert: &std::path::Path, key: &std::path::Path) -> Arc<dyn rustls::server::ResolvesServerCert> {
+		use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+		let chain = CertificateDer::pem_file_iter(cert)
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap();
+		let key = PrivateKeyDer::from_pem_file(key).unwrap();
+		let certified = rustls::sign::CertifiedKey::from_der(chain, key, &moq_tokio::crypto::provider()).unwrap();
+		Arc::new(rustls::sign::SingleCertAndKey::from(certified))
+	}
+
+	#[tokio::test]
+	async fn https_config_refuses_a_resolver_next_to_files() {
+		let dir = TempDir::new().unwrap();
+		let (_ca, cert, key) = make_certs(&dir);
+		let https = Https {
+			resolver: Some(file_resolver(&cert, &key)),
+			cert: vec![cert],
+			key: vec![key],
+			..Default::default()
+		};
+		assert!(https_config(&https).is_err(), "a resolver hides the certificate files");
+	}
+
+	/// A handshake-only ALPN completes its handshake on the resolver's certificate
+	/// and closes, while HTTP on the same listener still reaches the server.
+	#[tokio::test]
+	async fn handshake_alpn_closes_after_the_handshake() {
+		kio::clock::host_time(); // real TLS sockets
+		use axum_server::AddrListener;
+		use rustls::pki_types::{CertificateDer, pem::PemObject};
+		let dir = TempDir::new().unwrap();
+		let (ca, cert, key) = make_certs(&dir);
+		let https = Https {
+			resolver: Some(file_resolver(&cert, &key)),
+			handshake_alpn: vec![b"acme-tls/1".to_vec()],
+			..Default::default()
+		};
+		let (serve, config) = https_config(&https).unwrap();
+		assert_eq!(
+			config.alpn_protocols,
+			vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()]
+		);
+		let tls = crate::listener::Tls {
+			http: RustlsConfig::from_config(config),
+			serve,
+			qmux: None,
+			handshake: https.handshake_alpn.clone().into(),
+		};
+
+		let mut roots = rustls::RootCertStore::empty();
+		for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
+			roots.add(cert.unwrap()).unwrap();
+		}
+		let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+		let addr = bound.local_addr().unwrap();
+		let listener = crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("https"), None).unwrap();
+		for (alpn, handshake_only) in [(&b"acme-tls/1"[..], true), (&b"http/1.1"[..], false)] {
+			let mut client = rustls::ClientConfig::builder()
+				.with_root_certificates(roots.clone())
+				.with_no_client_auth();
+			client.alpn_protocols = vec![alpn.to_vec()];
+			let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+			let ((accepted, _), connected) =
+				tokio::try_join!(listener.accept_stream(), tokio::net::TcpStream::connect(addr)).unwrap();
+			let (classified, client) = tokio::join!(
+				crate::listener::classify(accepted, Some(&tls)),
+				connector.connect("localhost".try_into().unwrap(), connected)
+			);
+			let client = client.expect("the handshake completes on the resolver's certificate");
+			assert_eq!(client.get_ref().1.alpn_protocol(), Some(alpn));
+			match classified.unwrap() {
+				crate::listener::Classified::Handshake => assert!(handshake_only),
+				crate::listener::Classified::Http(_) => assert!(!handshake_only),
+				_ => panic!("neither handshake-only nor HTTP"),
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn build_https_config_rejects_missing_ca() {
 		let dir = TempDir::new().unwrap();
@@ -2471,11 +2604,26 @@ mod tests {
 	/// not ignored.
 	#[tokio::test]
 	async fn https_settings_require_the_https_listener() {
+		/// Resolves no certificate: only whether one is set matters here.
+		#[derive(Debug)]
+		struct NoCertificate;
+		impl rustls::server::ResolvesServerCert for NoCertificate {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				None
+			}
+		}
+
 		type Set = fn(&mut Https);
-		let cases: [(&str, Set); 3] = [
+		let cases: [(&str, Set); 5] = [
 			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
 			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
 			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),
+			("web::Https::resolver", |https| {
+				https.resolver = Some(Arc::new(NoCertificate))
+			}),
+			("web::Https::handshake_alpn", |https| {
+				https.handshake_alpn = vec![b"acme-tls/1".to_vec()]
+			}),
 		];
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
@@ -3087,6 +3235,7 @@ mod tests {
 				http: RustlsConfig::from_config(tls),
 				serve,
 				qmux: None,
+				handshake: Default::default(),
 			};
 			let acceptor = WebAcceptor::tls(tls, false, rtmp::Handoff::default(), acceptor_state());
 			let ((stream, _service), _client) = socket_step(async {

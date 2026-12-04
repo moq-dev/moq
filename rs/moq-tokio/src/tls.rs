@@ -1271,6 +1271,17 @@ pub struct Listen {
 	#[serde(skip)]
 	pub identity: Option<Identity>,
 
+	/// Serve the certificates this resolver picks, in place of `cert`, `key`,
+	/// `generate` and `identity`, which it can't be combined with.
+	///
+	/// For an embedder that obtains its certificates itself, such as from an ACME
+	/// CA. Client authentication still follows [`root`](Self::root). The resolver's
+	/// certificates have no reported fingerprints. Not settable from the CLI or a
+	/// config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+
 	/// Refuse a client that presents no certificate chaining to [`root`](Self::root),
 	/// instead of admitting it unauthenticated. Needs `root`.
 	///
@@ -1361,6 +1372,9 @@ impl Listen {
 	/// File-backed certificates reload on the caller's Tokio runtime, else the fallback,
 	/// which must outlive every listener using the result.
 	pub fn load(&self) -> Result<Serve> {
+		if let Some(resolver) = &self.resolver {
+			return Serve::resolver(resolver.clone(), self);
+		}
 		self.refuse_deprecated()?;
 		let provider = crypto::provider();
 		let certs = Arc::new(ServeCerts::new(provider.clone()));
@@ -1383,6 +1397,7 @@ impl Listen {
 			|| !self.root.is_empty()
 			|| self.require
 			|| self.identity.is_some()
+			|| self.resolver.is_some()
 	}
 
 	/// The released spellings in use, each paired with what replaced it.
@@ -1521,6 +1536,9 @@ impl Listen {
 	/// `vec![b"h2".to_vec(), b"http/1.1".to_vec()]`); pass an empty list for a
 	/// protocol like RTMPS that doesn't use ALPN.
 	pub fn server_config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
+		if let Some(resolver) = &self.resolver {
+			return Serve::resolver(resolver.clone(), self)?.config(alpn);
+		}
 		self.refuse_deprecated()?;
 		let provider = crypto::provider();
 
@@ -2741,6 +2759,44 @@ mod tests {
 		let resolver = Arc::new(Fixed(identity.certified().rustls.clone()));
 		assert!(matches!(
 			Serve::resolver(resolver, &config),
+			Err(Error::ConflictingResolver)
+		));
+	}
+
+	/// A resolver set on the listen config serves every listener built from it, the
+	/// QUIC identity and the plain-TLS config alike, and still refuses other sources.
+	#[tokio::test]
+	async fn listen_resolver_serves_load_and_server_config() {
+		let identity = Identity::generate(["localhost"]).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(rustls::sign::SingleCertAndKey::from(
+			identity.certified().rustls.clone(),
+		));
+		let listen = Listen {
+			resolver: Some(resolver.clone()),
+			..Default::default()
+		};
+		assert!(listen.configured());
+		let client = Arc::new(
+			Connect {
+				insecure: Some(true),
+				..Default::default()
+			}
+			.build()
+			.unwrap(),
+		);
+		let serve = listen.load().unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
+		handshake_kinds(client.clone(), serve.config(Vec::new()).unwrap()).unwrap();
+		handshake_kinds(client, listen.server_config(Vec::new()).unwrap()).unwrap();
+
+		let both = Listen {
+			resolver: Some(resolver),
+			generate: vec!["localhost".into()],
+			..Default::default()
+		};
+		assert!(matches!(both.load(), Err(Error::ConflictingResolver)));
+		assert!(matches!(
+			both.server_config(Vec::new()),
 			Err(Error::ConflictingResolver)
 		));
 	}
