@@ -590,7 +590,7 @@ impl<E: CatalogExt> Producer<E> {
 		let sent = Arc::default();
 		let report = if let Some(reports) = config.report {
 			let stats = crate::report::Stats::create(broadcast, Arc::clone(&sent))?;
-			catalog.stats = Some(hang::catalog::Stats::new(crate::report::STATS_TRACK));
+			catalog.stats = Some(hang::catalog::Stats::new(hang::stats::TRACK));
 			Some(reports.register(stats))
 		} else {
 			None

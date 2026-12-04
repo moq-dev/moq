@@ -376,8 +376,9 @@ pub(super) fn temporal_poc(descriptors: &[super::catalog::Descriptor]) -> Result
 	Ok(proportional)
 }
 
-// Both codecs publish one AU before inspecting the next, committing parameter
-// sets only after that AU is accepted. EOF and PMT retirement use the same path.
+// Both codecs publish one AU before inspecting the next. HEVC commits parameter
+// sets only after that AU is accepted, and AVC updates its parser in place.
+// EOF and PMT retirement use the same path.
 macro_rules! publish {
 	($name:ident, $codec:ident) => {
 		pub(super) fn $name(
