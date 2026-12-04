@@ -317,6 +317,9 @@ for [cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.m
 child of [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md),
 which leaves Required. The rename is mechanical: if #10446 needs a lite-07
 wire change, it lands before the cut PR or the cut PR picks it up.
+[moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492) also changes
+lite-07's track-end wire (without SUBSCRIBE_ABORT in its final shape), so it
+lands before or together with the cut PR.
 
 ## Related
 
