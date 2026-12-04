@@ -468,6 +468,8 @@ struct TrackState {
 	generation: Option<Generation>,
 	/// The last generation's tracks once [`Import::finish`] ended them, kept servable while held.
 	finished: Option<moq_mux::container::fmp4::Finished>,
+	/// Tracks a finished generation failed on their own, by name; see [`Finished::failed`].
+	failed: Vec<String>,
 	next_sequence: Option<u64>,
 	media_range: RangeCursor,
 	/// Consecutive failed ingest attempts, reset by any successful one. See
@@ -498,6 +500,7 @@ impl TrackState {
 			sink,
 			generation: None,
 			finished: None,
+			failed: Vec::new(),
 			next_sequence: None,
 			media_range: RangeCursor::default(),
 			failures: 0,
@@ -708,7 +711,12 @@ impl TrackState {
 			if self.next_sequence != Some(sequence) || previous.discontinuity != Some(discontinuity_sequence) {
 				previous.importer.rejoin()?;
 			}
-			drop(previous.importer.finish()?);
+			// A truncated segment is a decode failure, which ends the import rather than retrying.
+			let finished = previous.importer.finish().map_err(|source| Error::Decode {
+				rendition: self.label.clone(),
+				source,
+			})?;
+			self.failed.extend_from_slice(finished.failed());
 		}
 		self.generation = Some(Generation {
 			map: resource,
@@ -819,9 +827,16 @@ impl TrackState {
 #[must_use = "dropping it releases the finished tracks and catalog"]
 pub struct Finished {
 	import: Import,
+	failed: Vec<String>,
 }
 
 impl Finished {
+	/// The tracks that failed on their own while the rest finished, by name: a text cue no later
+	/// fragment ended; see [`moq_mux::container::fmp4::Finished::failed`].
+	pub fn failed(&self) -> &[String] {
+		&self.failed
+	}
+
 	/// Abort every finished track and the catalog with `err`.
 	pub fn abort(self, err: moq_net::Error) {
 		self.import.abort(err);
@@ -978,18 +993,23 @@ impl Import {
 	/// broadcast to a [`moq_mux::Linger`] to keep them up for late subscribers.
 	///
 	/// A rendition that fails to finish fails the whole import: every other track and the catalog
-	/// end with that error instead of a clean finish.
+	/// end with that error instead of a clean finish. A track that failed on its own is listed in
+	/// [`Finished::failed`] instead.
 	pub fn finish(mut self) -> Result<Finished> {
+		let mut failed = Vec::new();
 		let result = (|| {
 			for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
 				if let Some(generation) = track.generation.take() {
-					track.finished = Some(generation.importer.finish()?);
+					let finished = generation.importer.finish()?;
+					track.failed.extend_from_slice(finished.failed());
+					track.finished = Some(finished);
 				}
+				failed.append(&mut track.failed);
 			}
 			self.sink.catalog.finish()
 		})();
 		match result {
-			Ok(()) => Ok(Finished { import: self }),
+			Ok(()) => Ok(Finished { import: self, failed }),
 			Err(err) => {
 				self.abort(moq_net::Error::Transport(format!("{err:#}")));
 				Err(err.into())
@@ -2736,7 +2756,8 @@ mod tests {
 		assert_eq!(snapshot.audio.renditions.len(), 1);
 		let (groups, error) = group_stamps(&mut text);
 		assert!(groups.is_empty());
-		assert!(error.is_some(), "the held cue's track ends cleanly");
+		assert!(error.is_some(), "the held cue fails its track");
+		assert_eq!(track.failed.len(), 1, "the failed text track is reported");
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
@@ -2777,7 +2798,8 @@ mod tests {
 "
 		);
 		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
-		assert!(track.consume_segments(&local, &after, &base).await.is_err());
+		let result = track.consume_segments(&local, &after, &base).await;
+		assert!(matches!(result, Err(Error::Decode { .. })), "{result:?}");
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
