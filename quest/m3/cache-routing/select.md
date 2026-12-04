@@ -56,7 +56,7 @@ on warmth; starting only after the cut, as decided 2026-11-17). The cut now
 waits on the mesh replay (`test/mesh-replay/`) and the flaws the audit found, so the port has that long. If it has landed and been
 through the mesh replay when the cut is made, its wire is in lite-07; if
 not, lite-07 freezes without it and the wire moves to the next wip version.
-[The cut](/quest/m2/lite07-finalize.md) checks it as one of its steps. The
+[The cut](https://github.com/moq-dev/moq/pull/10595) checks it as one of its steps. The
 reason for the change: a deployment expects warm pulls to cut what its
 backbone carries by a large part, and a release is the only way its
 production mesh gets them.
@@ -555,7 +555,6 @@ lite-07 freezes changes.
 
 ## Required
 
-- [The lite-07 cut](/quest/m2/lite07-finalize.md) - the port's wire goes in the first wip version after it
 - [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
 
 ## Related

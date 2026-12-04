@@ -1491,13 +1491,6 @@ impl Renewal {
 	}
 }
 
-/// A Node ID for a dialed peer whose identity nothing established, drawn as
-/// `moq_tokio::Connection` draws its own: below 2^53, so JavaScript reads it exactly.
-fn random_node() -> std::num::NonZeroU64 {
-	use rand::RngExt as _;
-	std::num::NonZeroU64::MIN.saturating_add(kio::clock::rng().random_range(0..(1u64 << 53) - 1))
-}
-
 /// Build the task that dials and redials one peer.
 fn dialer<'a>(cluster: &'a Cluster, token: &'a PeerToken) -> impl FnMut(DialTarget, PeerToken) -> Child<()> + 'a {
 	move |target, peer| {
@@ -1862,7 +1855,7 @@ impl Cluster {
 		};
 		// A cluster peer (a `peer` grant, which the LAN credential also gets) discovers
 		// hidden routes whether or not it asks. A peer that predates the hidden opt-in
-		// (below moq-lite-07-wip, or moq-transport without MoQ Hidden) would otherwise
+		// (below moq-lite-07, or moq-transport without MoQ Hidden) would otherwise
 		// lose every dot path during a rolling upgrade. A client certificate alone is a
 		// fact for the auth server, never this exemption.
 		// TODO: drop the exemption once deployed peers all opt in.
@@ -2586,7 +2579,7 @@ impl Cluster {
 		// One node for every session this attempt dials, so a replacement that takes over
 		// from a session that could not renew its token in band is the same peer
 		// reconnecting: routes learned on either stay off both.
-		let client = client.with_peer_node(random_node());
+		let client = client.with_peer_node(moq_net::NodeId::random());
 		// Counted by the relay's drain before the first dial, so a drain that starts
 		// while the session connects still waits for it.
 		let serving = self.shared.shutdown.serve_link();
@@ -4636,9 +4629,13 @@ mod tests {
 
 		node.set_lan_credential("listener-proof");
 		let accept = node.clone();
+		// The id the acceptor's session assigns the dialer, pinned so the route it lands
+		// can be matched against it.
+		let accepted_node = moq_net::NodeId::random();
 		tokio::spawn(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
+				let request = request.with_peer_node(accepted_node);
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
 				tokio::spawn(async move {
 					conn.run().await;
@@ -4663,7 +4660,7 @@ mod tests {
 			upstream: false,
 			token: None,
 		};
-		let _dial = fingerprint.dial_lan_target(&target).expect("dial");
+		let dial = fingerprint.dial_lan_target(&target).expect("dial");
 
 		let mut announced = fingerprint.origin.consume().routes();
 		let (update, _) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
@@ -4671,8 +4668,14 @@ mod tests {
 			.expect("timed out waiting for from-node")
 			.expect("origin closed");
 		assert_eq!(update.prefix.as_str(), "from-node");
-		// The dialer marks what the peer forwards: it entered at `node`, not here.
-		assert_eq!(update.route.entered_from(), Some(node.origin.node().get()));
+		// The dialer marks what the peer forwards as entering through the session, by
+		// the id the connection assigned the peer rather than the node `node` declares.
+		let entered = update
+			.route
+			.peer_node()
+			.expect("a peer's route counted as entering here");
+		assert_eq!(entered, dial.peer_node());
+		assert_ne!(entered, node.origin.node());
 
 		let _from_fp = fingerprint
 			.origin
@@ -4685,8 +4688,14 @@ mod tests {
 				.expect("timed out waiting for from-fingerprint")
 				.expect("origin closed");
 			if update.prefix.as_str() == "from-fingerprint" {
-				// The acceptor marks a LAN peer the same way.
-				assert_eq!(update.route.entered_from(), Some(fingerprint.origin.node().get()));
+				// The acceptor marks a LAN peer the same way, by the id its session assigned
+				// the peer rather than the node the dialer declares.
+				let entered = update
+					.route
+					.peer_node()
+					.expect("a peer's route counted as entering here");
+				assert_eq!(entered, accepted_node);
+				assert_ne!(entered, fingerprint.origin.node());
 				break;
 			}
 		}
@@ -4695,7 +4704,7 @@ mod tests {
 		let mut local = node.origin.consume().local().routes();
 		let update = try_next_announced(&mut local).expect("from-node is local");
 		assert_eq!(update.prefix.as_str(), "from-node");
-		assert_eq!(update.route.entered_from(), None);
+		assert_eq!(update.route.peer_node(), None);
 		assert!(
 			try_next_announced(&mut local).is_none(),
 			"a peer's broadcast is not local"
@@ -4858,7 +4867,7 @@ mod tests {
 	#[cfg(feature = "test-support")]
 	#[test]
 	fn a_rotated_peer_token_renews_in_band_on_lite_07() {
-		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07-wip", Some("new"), 0));
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", Some("new"), 0));
 		let presented = |attached, token: &str| Presented {
 			attached,
 			token: token.to_string(),
@@ -4900,7 +4909,7 @@ mod tests {
 	#[cfg(feature = "test-support")]
 	#[test]
 	fn a_removed_peer_token_replaces_the_session() {
-		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07-wip", None, 0));
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", None, 0));
 		let tokens: Vec<_> = seen.iter().map(|seen| (seen.attached, seen.token.as_str())).collect();
 		assert_eq!(tokens, [(false, "old"), (false, "")]);
 		assert_eq!(accepted, 2);
@@ -5209,7 +5218,7 @@ mod tests {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		server.listen.tls.generate = vec!["localhost".into()];
-		server.listen.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		server.listen.version = vec!["moq-lite-07".parse().unwrap()];
 		let server = server.init().expect("server");
 		let fingerprint = server
 			.certificates()
@@ -5241,7 +5250,7 @@ mod tests {
 
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.tls.insecure = Some(true);
-		connect.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		connect.version = vec!["moq-lite-07".parse().unwrap()];
 		connect.tokens = vec!["template-setup".parse().unwrap(), "template-auth".parse().unwrap()];
 
 		let config = Config {
@@ -5428,9 +5437,11 @@ mod tests {
 		let mut announced = cluster.origin.consume().routes();
 		let forwarded = try_next_announced(&mut announced).expect("forwarded");
 		assert_eq!(forwarded.prefix.as_str(), "forwarded");
-		assert!(forwarded.route.entered_from().is_some());
+		// Announced in process, so no session landed it: the peer link shows only in the
+		// local view leaving it out below.
+		assert_eq!(forwarded.route.peer_node(), None);
 		let ingest = try_next_announced(&mut announced).expect("ingest");
-		assert_eq!(ingest.route.entered_from(), None);
+		assert_eq!(ingest.route.peer_node(), None);
 
 		let mut local = cluster.origin.consume().local().routes();
 		assert_eq!(

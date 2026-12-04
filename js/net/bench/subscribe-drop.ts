@@ -5,7 +5,7 @@ import { randomHop } from "../src/hop.ts";
 import { hooks } from "../src/internal.ts";
 import { Publisher } from "../src/lite/publisher.ts";
 import { decodeSubscribeResponseMaybe, Subscribe } from "../src/lite/subscribe.ts";
-import { ALPN_07_WIP, Version } from "../src/lite/version.ts";
+import { ALPN_07, Version } from "../src/lite/version.ts";
 import { createMockTransportPair, textFrame } from "../src/mock.ts";
 import { Producer as OriginProducer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
@@ -43,7 +43,7 @@ try {
 				await Promise.all(
 					origins.flatMap(({ origin }) =>
 						Array.from({ length: subscribers }, async () => {
-							const pair = createMockTransportPair(ALPN_07_WIP);
+							const pair = createMockTransportPair(ALPN_07);
 							pair.server.createUnidirectionalStream = async () => {
 								throw new Error("no stream slot");
 							};

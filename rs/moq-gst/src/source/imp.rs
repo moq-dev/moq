@@ -1789,7 +1789,7 @@ impl Play {
 				// carries it from its last group to its end, so its end is looked for before this
 				// play lets go: the same identity announced again would hand a new subscription
 				// the track's last group.
-				if drained(&mut track) {
+				if track.drained() {
 					finished.insert(rendition, &shape.track, attached, false);
 				}
 				return;
@@ -1889,35 +1889,6 @@ impl Play {
 					return;
 				}
 			}
-		}
-	}
-}
-
-/// Whether `track` holds nothing but its end, polled until one parks without waking itself. Past
-/// one stop marker, any item still unread, or a failure, is not the end, so a publisher's input
-/// never keeps this going.
-fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>) -> bool {
-	/// Records a wake of the poll that called it.
-	struct Woken(AtomicBool);
-
-	impl std::task::Wake for Woken {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::Release);
-		}
-	}
-
-	let woken = Arc::new(Woken(AtomicBool::new(false)));
-	let waiter = kio::Waiter::new(woken.clone().into());
-	let mut marked = false;
-	loop {
-		match track.poll_read(&waiter) {
-			std::task::Poll::Ready(Ok(None)) => return true,
-			// The final stop marker, which a track's end follows.
-			std::task::Poll::Ready(Ok(Some(moq_mux::container::Read::End { .. })))
-				if !std::mem::replace(&mut marked, true) => {}
-			std::task::Poll::Ready(_) => return false,
-			std::task::Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
-			std::task::Poll::Pending => return false,
 		}
 	}
 }
@@ -5730,7 +5701,11 @@ mod session_tests {
 	impl Relay {
 		fn new() -> Self {
 			super::RUNTIME.block_on(async {
-				let origin = moq_tokio::origin::spawn();
+				// A relay carries what one session publishes to another, which lite-07 does only
+				// from a proxying origin.
+				let mut origin_config = moq_net::origin::Config::default();
+				origin_config.proxy = true;
+				let origin = moq_tokio::origin::spawn_config(origin_config);
 				let mut config = moq_tokio::listen::Config::default();
 				config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 				let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();

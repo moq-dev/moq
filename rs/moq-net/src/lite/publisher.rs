@@ -46,9 +46,10 @@ pub(super) struct PublisherConfig {
 	pub peer_setup: super::PeerSetup,
 	/// Receive-side GOAWAY signal: recorded when the peer's Goaway stream arrives.
 	pub goaway: crate::goaway::Protocol,
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 	/// Our tokens' grants, which bound what we announce and serve, and the app's
 	/// claim on answering the peer's tokens.
 	pub auth: crate::auth::Link,
@@ -77,7 +78,7 @@ struct Shared {
 	// pinned with `with_peer_node`), standing in wherever the
 	// peer declines to declare one. Backs both the announce filter and the serving
 	// origin, so a peer that names itself nowhere on the wire is still split-horizoned.
-	peer_node: Option<Hop>,
+	peer_node: crate::NodeId,
 	// The excluded origin handle, resolved once: the peer sends exactly one
 	// SETUP, so its declared id never changes for the session.
 	serving: std::sync::OnceLock<origin::Consumer>,
@@ -190,7 +191,7 @@ impl Shared {
 		origin: origin::Consumer,
 		broadcast: &crate::Path,
 		identity: Option<&crate::Identity>,
-		node: Option<crate::route::NodeId>,
+		node: Option<crate::route::NodeName>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<origin::Consumer>> {
 		let claim = origin.resolve(broadcast).zip(identity.cloned());
@@ -241,10 +242,7 @@ impl Shared {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = match declared.or(self.peer_node) {
-			Some(peer) => self.origin.clone().excluding(peer),
-			None => self.origin.clone(),
-		};
+		let origin = self.origin.clone().excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
 		Poll::Ready(self.serving.get_or_init(|| origin).clone())
@@ -998,7 +996,7 @@ impl AnnounceServe {
 		// announce stream; lite-06+ reads the session-wide SETUP Hop
 		// parameter, the same identity the subscribe path excludes. A peer that
 		// declares nothing falls back to the identity the session assigned it.
-		let assigned: Hop = self.shared.peer_node.unwrap_or(Hop::UNKNOWN);
+		let assigned: Hop = self.shared.peer_node.into();
 		let exclude_hop: Option<Hop> = match self.shared.version.has_exclude_hop() {
 			true => Some(match interest.exclude_hop {
 				Hop::UNKNOWN => assigned,
@@ -1622,7 +1620,7 @@ trait Request: Sized {
 	/// The origin node the request names (lite-07), or 0 to let this side select, and
 	/// how many leading segments of its broadcast make up the prefix of the route it
 	/// follows.
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId>;
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName>;
 
 	/// Start answering, once the broadcast resolves. `track` is the name [`Request::take_track`]
 	/// moved out of `msg`, which no longer holds it.
@@ -2185,7 +2183,7 @@ impl Request for TrackInfoServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2301,7 +2299,7 @@ impl Request for TracksServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2414,7 +2412,7 @@ impl Request for SubscribeServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2673,10 +2671,7 @@ impl Request for SubscribeServe {
 							if let Some(span) = span {
 								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: span }))?;
 							}
-							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd {
-								group: end,
-								error: None,
-							}))?;
+							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd { group: end }))?;
 							Poll::Ready(Ok(ControlFlow::Break(())))
 						}
 					};
@@ -3118,7 +3113,7 @@ impl Request for DatagramServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -3382,35 +3377,6 @@ mod test {
 		match recv_next(&mut subscriber, false).await.unwrap() {
 			Recv::Finished => {}
 			_ => panic!("expected finished once the boundary is reached"),
-		}
-	}
-
-	/// Without the end error on the wire, an errored end is not declared early: a clean
-	/// boundary could let the subscriber settle before the reset at the end arrives.
-	#[kio::test]
-	async fn recv_next_withholds_an_errored_boundary_without_the_end_error() {
-		use futures::FutureExt;
-
-		for (end_error, capped) in [(false, false), (true, false), (false, true)] {
-			let mut producer = track_producer("test");
-			let subscriber = producer.subscribe(None);
-			// A range that stops short of the end is owed no error, so its boundary goes out.
-			let mut subscriber = match capped {
-				true => subscriber.with_range(..3),
-				false => subscriber,
-			};
-			producer.end_at(track::Position::group(7), Some(Error::App(7))).unwrap();
-			let next = |subscriber: &mut track::Subscriber| {
-				kio::wait(|waiter| poll_recv_next(subscriber, Admit::All, true, end_error, waiter)).now_or_never()
-			};
-			match (end_error || capped, next(&mut subscriber)) {
-				(true, Some(Ok(Recv::Boundary(end)))) => {
-					assert_eq!(end.group, 7);
-					assert_eq!(end.error.is_some(), end_error);
-				}
-				(false, None) => {}
-				_ => panic!("end_error={end_error} capped={capped}: unexpected boundary"),
-			}
 		}
 	}
 
@@ -4665,14 +4631,10 @@ fn final_key(end: track::Position) -> u64 {
 /// [`Recv::Boundary`] in an idle moment (after groups), so the caller can send
 /// SUBSCRIBE_END as soon as the ending is known rather than waiting for the live edge to reach
 /// it. The caller clears `emit_boundary` after the first boundary so it fires once.
-///
-/// When `end_error` is set, the boundary carries the error an errored end has, and reaching
-/// that end finishes like a clean one. Otherwise reaching it is the error, which resets.
 fn poll_recv_next(
 	track: &mut track::Subscriber,
 	admit: Admit,
 	emit_boundary: bool,
-	end_error: bool,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Recv, Error>> {
 	{
@@ -4686,30 +4648,13 @@ fn poll_recv_next(
 		match next {
 			Poll::Ready(Ok(Some(group))) => return Poll::Ready(Ok(Recv::Group(group))),
 			Poll::Ready(Ok(None)) => groups_finished = true,
-			Poll::Ready(Err(_)) if end_error && track.ended_with_error() => groups_finished = true,
 			Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 			Poll::Pending => {}
 		}
 		// No live data ready: report the boundary (if declared) before signalling Finished, so a
 		// future boundary reaches the subscriber while the trailing groups are still in flight.
 		if emit_boundary && let Poll::Ready(res) = track.poll_finished(waiter) {
-			let error = track.end_error();
-			// Without the end error on the wire, an errored end is only the reset at that end: a
-			// clean boundary sent early could let the subscriber settle before the reset arrives.
-			// A range that stops short of the end is owed no error, so its boundary goes out.
-			let withheld = !end_error
-				&& !groups_finished
-				&& error.is_some()
-				&& res.as_ref().is_ok_and(|end| track.reaches(final_key(*end)));
-			if !withheld {
-				let error = error.filter(|_| end_error);
-				return Poll::Ready(res.map(|end| {
-					Recv::Boundary(lite::SubscribeEnd {
-						group: final_key(end),
-						error: error.as_ref().map(StreamError::from),
-					})
-				}));
-			}
+			return Poll::Ready(res.map(|end| Recv::Boundary(lite::SubscribeEnd { group: final_key(end) })));
 		}
 		if groups_finished {
 			return Poll::Ready(Ok(Recv::Finished));
@@ -4721,7 +4666,7 @@ fn poll_recv_next(
 /// The async form of [`poll_recv_next`], for callers with nothing else to poll.
 #[cfg(test)]
 async fn recv_next(track: &mut track::Subscriber, emit_boundary: bool) -> Result<Recv, Error> {
-	kio::wait(|waiter| poll_recv_next(track, Admit::All, emit_boundary, true, waiter)).await
+	kio::wait(|waiter| poll_recv_next(track, Admit::All, emit_boundary, waiter)).await
 }
 
 /// Bound `group` to what this subscription asked for, or `None` when it cannot be served
@@ -6698,8 +6643,7 @@ impl TrackRun {
 			(Some(_), None) => Admit::None,
 			(Some(_), Some(waiting)) => Admit::Above(waiting),
 		};
-		let end_error = self.ctx.version.has_end_error();
-		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, end_error, waiter);
+		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
 		// With nothing left to hand out, no group that gave way waits unread.
 		if polled.is_pending() && matches!(admit, Admit::Best) {
 			self.gave_way = false;
@@ -13475,7 +13419,7 @@ mod serve_group_test {
 		// of zero, which the end gives up on at once, and SUBSCRIBE_END at 3.
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 1, 2, 0, 1, 2, 3, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 1, 2, 0, 1, 1, 3]
 		);
 	}
 
@@ -16385,7 +16329,7 @@ mod serve_group_test {
 				.now_or_never()
 				.is_none()
 		);
-		assert_eq!(*log.writes.lock().unwrap(), [1, 2, 0, 0]);
+		assert_eq!(*log.writes.lock().unwrap(), [1, 1, 0]);
 	}
 
 	/// A declared end is sent before stream credit, and a group that expires first is dropped.
@@ -16412,7 +16356,7 @@ mod serve_group_test {
 		assert_eq!(
 			*log.writes.lock().unwrap(),
 			// The OLD (5) names groups [0, 1), judged under the reader's max age of zero.
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0],
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2],
 			"the expired group is dropped and the end precedes stream credit"
 		);
 
@@ -16424,7 +16368,7 @@ mod serve_group_test {
 		assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2]
 		);
 	}
 }
@@ -16477,7 +16421,7 @@ mod tests {
 			version: Version::Lite06,
 			peer_setup,
 			goaway,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16684,7 +16628,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16721,7 +16665,7 @@ mod tests {
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17062,7 +17006,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17199,7 +17143,7 @@ mod tests {
 				version,
 				peer_setup,
 				goaway,
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				subscriptions: Default::default(),
 				auth: crate::auth::Link::new(false),
 				peer_grant: Default::default(),
@@ -17266,7 +17210,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17318,7 +17262,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17561,7 +17505,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						subscriptions: Default::default(),
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
@@ -17711,7 +17655,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
 						client: false,
@@ -17844,7 +17788,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -18009,7 +17953,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18269,7 +18213,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18766,7 +18710,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,

@@ -1879,7 +1879,7 @@ impl Inner {
 		if let Ok(mut state) = TrackState::modify(&self.state)
 			&& state.declared().is_none()
 		{
-			let _ = state.set_end(Position::group(final_key), None);
+			let _ = state.set_end(Position::group(final_key));
 		}
 	}
 }

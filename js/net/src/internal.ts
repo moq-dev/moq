@@ -867,8 +867,8 @@ export interface ResumeSource {
 	 * ranges stays open or without a serving copy.
 	 */
 	servingEnd(): bigint | undefined;
-	/** The error the logical track's end carries, if it does not end cleanly. */
-	endError(): Error | undefined;
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined;
 	/** Resolve with the logical track's exclusive end once known. */
 	finished(): Promise<Position>;
 	/** The serving copy's newest buffered frame, which a wire answer names as its edge. */
@@ -986,10 +986,10 @@ export const hooks: {
 	 * past the grace, or the track closes, since QUIC may deliver a lower group's stream after
 	 * a higher one. Mirrors the Rust `finish_at` on a `received()` copy; assigned by `track.ts`.
 	 */
-	endTrack: (producer: Producer, end: Position, error?: Error) => void;
+	endTrack: (producer: Producer, end: Position) => void;
 	/**
 	 * Settle a received copy's pending tail once its subscription finishes cleanly, preserving the
-	 * declared end and error. Mirrors the Rust `Producer::finish_shared` on a declared end;
+	 * declared end. Mirrors the Rust `Producer::finish_shared` on a declared end;
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
@@ -1107,8 +1107,6 @@ export const hooks: {
 	 * forwarding it. Readers await `finished()` instead. Assigned by `track.ts`.
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
-	/** The error that end carries, if the track does not end cleanly. Assigned by `track.ts`. */
-	subscriberEndError: (subscriber: Subscriber) => Error | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**
@@ -1926,9 +1924,6 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	subscriberEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberEndError: () => {
 		throw new Error("track.ts not loaded");
 	},
 	subscriberHoldings: () => {

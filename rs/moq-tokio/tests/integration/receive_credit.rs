@@ -646,7 +646,7 @@ fn group_stream(subscribe: u64, sequence: u64, size: usize) -> Vec<u8> {
 /// partial frame, the TRACK_INFO still arrives, and the groups that are left are then read.
 #[tokio::test]
 async fn groups_waiting_for_track_info_give_way_first() {
-	let setup = reversed("moq-lite-07-wip").await;
+	let setup = reversed("moq-lite-07").await;
 
 	// Subscription 0: an urgent track's frame, half sent and holding its credit.
 	let (urgent, mut urgent_sub) = setup.subscribe("urgent", 100).await;
@@ -721,7 +721,7 @@ async fn groups_waiting_for_track_info_give_way_first() {
 /// Once a group stream gives way, the header completes and its group is delivered.
 #[tokio::test]
 async fn a_header_still_arriving_outlasts_group_streams() {
-	let setup = reversed("moq-lite-07-wip").await;
+	let setup = reversed("moq-lite-07").await;
 	let _track = setup.broadcast.broadcast().create_track("video", timed()).unwrap();
 	// History: the publisher's own track never gets a frame to place a live join at, and the
 	// raw streams below carry every group.

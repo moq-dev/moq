@@ -11,7 +11,7 @@ Non-goals: changing the `moq-lite-07` wire format or `lite-05/06` recovery.
 Found in [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307) (tracked in [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346)).
 
 Decided 2026-12-02 (maintainer, `/quest-import` pre-`0.22.0` triage):
-- ✅ No `moq-lite-07` wire change is needed: place this fix in `m3` and clear [lite07-finalize](/quest/m2/lite07-finalize.md)'s `## Waiting` item (rejected: blocking `lite-07` freeze on an `m2` wire change).
+- ✅ No `moq-lite-07` wire change is needed: place this fix in `m3` and clear [lite07-finalize](https://github.com/moq-dev/moq/pull/10595)'s `## Waiting` item (rejected: blocking `lite-07` freeze on an `m2` wire change).
 - ✅ Combine a local arrival-order staleness hold with a lite-07 `Joined` recovery range carrying the merged live `Max Age`: hold a live-join arrival-order reader's staleness verdict on recovered groups until keys just above them are accounted for (matching `TrackState::join_start`), AND pass the merged recovery `Max Age` on the lite-07 recovery via `Joined(start, 0, max_age)` with `Position(end, 0)` `End` (already valid on the `moq-lite-07` wire), so the publisher avoids sending already-expired groups while local judgment remains sound under out-of-order QUIC arrival and multi-reader fanout with differing widened maxes (rejected: local arrival-order hold only; `Joined` recovery only without local hold).
 
 Implementation and verification (update Rust and JS together):
@@ -36,4 +36,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [A widened front reader asks stale keys again](/quest/m3/widened-front-reader-asks-stale-again.md) - resumed front reader widening
-- [Prove cache and proven-gap soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md) - lite-07 gap/expiry invariants

@@ -218,11 +218,14 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.
 	let finished = importer.finish()?;
+	// The other tracks finished, so they still linger; the failed ones fail the import after.
+	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
 	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
 		.wait()
 		.await;
+	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
 

@@ -13,7 +13,14 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
  * the parsed value is missing was a repeat.
  */
 export function parse(bytes: Uint8Array): unknown {
-	const value: unknown = JSON.parse(decoder.decode(bytes));
+	let text: string;
+	try {
+		text = decoder.decode(bytes);
+	} catch {
+		// `TextDecoder` reports invalid UTF-8 as a `TypeError`; report it like any other malformed frame.
+		throw new SyntaxError("invalid UTF-8 in JSON frame");
+	}
+	const value: unknown = JSON.parse(text);
 	if (colons(bytes) !== check(value)) throw new DuplicateKey();
 	return value;
 }

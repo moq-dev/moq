@@ -35,7 +35,7 @@ import {
 	ALPN_04,
 	ALPN_05,
 	ALPN_06,
-	ALPN_07_WIP,
+	ALPN_07,
 	hasRanges,
 	hasTrackStream,
 	keepsSubscribeOpen,
@@ -130,7 +130,7 @@ test("a lite GOAWAY keeps the session open, and a second one closes it", async (
 for (const [alpn, version] of [
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	for (const complete of [false, true]) {
 		test(`duplicate SETUP closes ${alpn} with PROTOCOL_VIOLATION (complete=${complete})`, async () => {
@@ -332,7 +332,7 @@ for (const [alpn, version] of [
 	[ALPN_04, Version.DRAFT_04],
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	// A publisher that finishes a track and closes must not cut the final group short.
 	test(`close delivers a finished track's final group over ${versionName(version)}`, async () => {
@@ -596,7 +596,7 @@ for (const [alpn, version] of [
 }
 
 /** A publisher serving a finished track to a raw subscriber that has read up to the FIN. */
-async function servedRawSubscription(alpn: string = ALPN_07_WIP, version: Version = Version.DRAFT_07) {
+async function servedRawSubscription(alpn: string = ALPN_07, version: Version = Version.DRAFT_07) {
 	const pair = createMockTransportPair(alpn);
 	const origin = new Producer();
 	const broadcastRoute = origin.route(Path.from("room"));
@@ -655,7 +655,7 @@ async function servedRawSubscription(alpn: string = ALPN_07_WIP, version: Versio
 for (const [alpn, version] of [
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	test(`a ${versionName(version)} subscriber withholding FIN holds close until the deadline`, async () => {
 		const deadline = mockDeadline();
@@ -715,7 +715,7 @@ test("abort during the close drain ends the session at once", async () => {
 test("close waits for a request served while withdrawals are in flight", async () => {
 	const deadline = mockDeadline();
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	// Lite-07 withdraws on its unidirectional Announce Stream.
 	const fin = holdFins(pair.server);
 	const source = new Producer();
@@ -834,7 +834,7 @@ test("a malformed complete GOAWAY closes the session", async () => {
 		[ALPN_04, Version.DRAFT_04],
 		[ALPN_05, Version.DRAFT_05],
 		[ALPN_06, Version.DRAFT_06],
-		[ALPN_07_WIP, Version.DRAFT_07],
+		[ALPN_07, Version.DRAFT_07],
 	] as const) {
 		const pair = createMockTransportPair(alpn);
 		const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
@@ -865,7 +865,7 @@ test("a malformed complete GOAWAY closes the session", async () => {
 for (const [alpn, version] of [
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	test(`an unknown stream type is stopped: ${alpn}`, async () => {
 		const pair = createMockTransportPair(alpn);
@@ -905,7 +905,7 @@ for (const violation of ["a partial group", "a group past the declared end"] as 
 			: "a group past the declared end closes the session with PROTOCOL_VIOLATION",
 		async () => {
 			const version = violation === "a partial group" ? Version.DRAFT_06 : Version.DRAFT_07;
-			const pair = createMockTransportPair(violation === "a partial group" ? ALPN_06 : ALPN_07_WIP);
+			const pair = createMockTransportPair(violation === "a partial group" ? ALPN_06 : ALPN_07);
 			const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
 			try {
 				const track = wireOf(connection).consume(Path.from("room")).track("video").subscribe();
@@ -1071,7 +1071,7 @@ for (const [name, violate] of [
 	],
 ] as [string, (pair: { server: MockTransport }) => Promise<void>][]) {
 	test(`${name} closes moq-lite-07 with PROTOCOL_VIOLATION`, async () => {
-		const pair = createMockTransportPair(ALPN_07_WIP);
+		const pair = createMockTransportPair(ALPN_07);
 		const origin = new Producer();
 		const connection = new Connection({
 			url: new URL("https://relay.example/"),
@@ -1130,7 +1130,7 @@ function announceWriter(quic: MockTransport): { reset(code?: number): void; stop
 // leaving, its routes end, and the session's close says why.
 for (const name of ["resets", "stops"] as const) {
 	test(`an Announce Stream the peer ${name} ends its routes and leaves the session's close to say why`, async () => {
-		const pair = createMockTransportPair(ALPN_07_WIP);
+		const pair = createMockTransportPair(ALPN_07);
 		const serverAnnounce = announceWriter(pair.server);
 		const clientAnnounce = announceWriter(pair.client);
 		const up = new Producer();
@@ -1192,7 +1192,7 @@ for (const [code, transport] of [
 	[0, "websocket"],
 ] as const) {
 	test(`an Announce Stream the peer resets with code ${code} over ${transport} closes moq-lite-07 with PROTOCOL_VIOLATION`, async () => {
-		const pair = createMockTransportPair(ALPN_07_WIP);
+		const pair = createMockTransportPair(ALPN_07);
 		if (transport === "websocket") Object.assign(pair.client, { transport });
 		const serverAnnounce = announceWriter(pair.server);
 		const down = new Producer();
@@ -1221,7 +1221,7 @@ for (const [code, transport] of [
 // A peer that stops this side's Announce Stream as it asks for a prefix is leaving too: the reader
 // waiting on that ANNOUNCE_REQUEST is not failed with the stop, and the session stays open.
 test("an ANNOUNCE_REQUEST the peer stops leaves its reader and the session open", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const clientAnnounce = announceWriter(pair.client);
 	const down = new Producer();
 	const url = new URL("https://localhost/test");
@@ -1254,7 +1254,7 @@ test("an ANNOUNCE_REQUEST the peer stops leaves its reader and the session open"
 // Over the WebSocket fallback, which reports a session's close as such, a code-0 stop is the peer's
 // internal error: what this side said is lost, so the session closes with INTERNAL, not cleanly.
 test("an Announce Stream the peer stops with code 0 over websocket closes moq-lite-07 with INTERNAL", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	Object.assign(pair.client, { transport: "websocket" });
 	const clientAnnounce = announceWriter(pair.client);
 	const down = new Producer();
@@ -1279,7 +1279,7 @@ test("an Announce Stream the peer stops with code 0 over websocket closes moq-li
 // prefixes it asked for are still answered.
 test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 answering", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const up = new Producer();
 	const down = new Producer();
 	const fromClient = new Producer();
@@ -1326,7 +1326,7 @@ test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 an
 // which resets the stream and keeps the session.
 test("a bidirectional stream of the Announce type is unknown to moq-lite-07", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
 	let closed = false;
 	void pair.client.closed.then(() => {
@@ -1351,7 +1351,7 @@ test("a bidirectional stream of the Announce type is unknown to moq-lite-07", as
 for (const [alpn, version] of [
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	test(`a bidirectional stream of FETCH's type 3 is refused with NOT_SUPPORTED: ${alpn}`, async () => {
 		const pair = createMockTransportPair(alpn);

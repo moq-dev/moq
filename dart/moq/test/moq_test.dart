@@ -427,7 +427,7 @@ void main() {
   );
 
   test('both sides read the grant their peer gave them', () async {
-    const version = ['moq-lite-07-wip'];
+    const version = ['moq-lite-07'];
     final server = await listen(versions: version);
     final accepted = accept(server);
 
@@ -477,7 +477,7 @@ void main() {
   test(
     'a credential is answered, names a route and a claim, and cancels',
     () async {
-      const version = ['moq-lite-07-wip'];
+      const version = ['moq-lite-07'];
       final server = await listen(versions: version);
       final accepted = accept(server);
 
@@ -643,7 +643,7 @@ void main() {
       options: ListenOptions(
         bind: '127.0.0.1:0',
         tlsGenerate: const ['localhost'],
-        versions: const ['moq-lite-07-wip'],
+        versions: const ['moq-lite-07'],
         publish: origin,
       ),
     ).timeout(timeout);
@@ -663,7 +663,7 @@ void main() {
       options: ConnectOptions(
         tls: ClientTls(insecure: true, hostName: 'localhost'),
         bind: '127.0.0.1:0',
-        versions: const ['moq-lite-07-wip'],
+        versions: const ['moq-lite-07'],
         timeout: Duration(seconds: 5),
         race: Duration.zero,
         resolutionDelay: Duration.zero,

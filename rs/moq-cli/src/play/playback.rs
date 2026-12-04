@@ -22,6 +22,11 @@ pub(super) struct Track {
 }
 
 impl Track {
+	/// Whether `other` is on the same broadcast, and so on the same timeline.
+	pub(super) fn same_broadcast(&self, other: &Self) -> bool {
+		self.broadcast == other.broadcast
+	}
+
 	/// The track the rendition `id`, configured by `config` in `source`'s catalog, plays from.
 	pub(super) fn of(source: &moq_mux::Source, config: &impl Reference, id: &str) -> Self {
 		Self {

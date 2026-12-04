@@ -14,7 +14,7 @@ use moq_net::{Timestamp, Version};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 /// Group keys past 2^32, so each range's times take five bytes on the wire.
 const BASE: u64 = 1 << 32;

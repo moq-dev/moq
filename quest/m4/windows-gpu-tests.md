@@ -47,6 +47,12 @@ quest as related, so they sit in m4 rather than the lab.
   confirms in its own repository that its Output panel reports no readback on
   this machine.
 
+- `wgc_nv12_encodes_with_matching_color_on_gpu_and_software` also fails on an RTX 5060 Ti
+  host (`mediafoundation 640x480 SPS color`): the Media Foundation H.264 MFT's output for a
+  BT.601 640x480 D3D11 texture omits the SPS color description. Decide whether the MFT
+  ignores the `MF_MT_*` color attributes for texture input or the test expects more than
+  `set_color`'s request-not-guarantee contract, and fix whichever is wrong.
+
 Fix only a defect a run hits, and record the driver version each test ran on.
 Running them here gives them no CI caller, so `sh/gh/test-inventory.allow`
 keeps naming the parent quest as their owner.
@@ -56,6 +62,10 @@ Public API: none. Wire: none.
 ## Hosts
 
 - windows - a Windows GPU with Direct3D11 video processing and a Media Foundation hardware H.264 encoder
+
+## Closes
+
+- [#10569](https://github.com/moq-dev/moq/issues/10569)
 
 ## Related
 

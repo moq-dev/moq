@@ -6,6 +6,7 @@ Base: published versions on `origin/release` (merge base d0b086e71b). Candidate:
 
 ### Corrections to `## Unreleased`
 
+- "A client certificate alone lists no hidden routes (#6509)": lite-07 was finalized as `moq-lite-07` (https://github.com/moq-dev/moq/pull/10595). Replace "a peer below moq-lite-07-wip" with "a peer below moq-lite-07".
 - "`Lease::new` validates its grant": release's `Lease::new` returned `Lease`; the entry never says it is now fallible, and it misses the capped-grant refusal. Replace with:
   > `auth::Lease::new` returns `Result<Lease, auth::Error>` and refuses a grant `Grant::validate` refuses, as an auth server's answer already was: one that grants nothing, marks a non-peer upstream, revalidates without a bound, names an invalid tier or label, has expired (refused as `Refusal` reason `expired`), or caps a bitrate, which a lease built this way cannot enforce. Add `?` and fix the grant an embedder builds.
 - "Shutdown reports deadline cuts separately from end reports": `session::View`, `shutdown::Tally`, and `shutdown::Drained` are `#[non_exhaustive]` since [#8268](https://github.com/moq-dev/moq/pull/8268), so "add it to struct literals" is wrong. Replace the second paragraph with:
