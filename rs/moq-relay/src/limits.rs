@@ -55,7 +55,11 @@ impl Default for Client {
 }
 
 impl Client {
-	pub(crate) fn resolve(&self) -> moq_net::session::Limits {
+	/// The session limits a client session runs under.
+	///
+	/// For an embedder that accepts sessions on its own transport, so they get the
+	/// same limits as the relay's clients.
+	pub fn resolve(&self) -> moq_net::session::Limits {
 		resolve(self.announces, self.live_edges)
 	}
 }
@@ -101,7 +105,8 @@ impl Default for Peer {
 }
 
 impl Peer {
-	pub(crate) fn resolve(&self) -> moq_net::session::Limits {
+	/// The session limits a cluster peer session runs under.
+	pub fn resolve(&self) -> moq_net::session::Limits {
 		resolve(self.announces, self.live_edges)
 	}
 }
