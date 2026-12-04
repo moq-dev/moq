@@ -15,8 +15,8 @@ import uniffi.moq.MoqServer
  * accept or reject. To serve broadcasts to every session, pass a shared [ServerConfig.publish]
  * origin and create routes on it.
  *
- * [Server] is [AutoCloseable]; `use { ... }` (or [close]) stops accepting new sessions. In-flight
- * sessions stay alive until their handles are dropped or cancelled.
+ * [Server] is [AutoCloseable]; `use { ... }` (or [close]) stops accepting new sessions and closes
+ * every connection.
  */
 class Server
 internal constructor(
@@ -74,8 +74,8 @@ internal constructor(
      * Accept every session in a loop, holding each one alive in its own coroutine until it closes,
      * so memory does not grow with past connections.
      *
-     * Returns when the server stops accepting. To inspect or reject requests, collect [requests]
-     * instead.
+     * Finishes after the server stops accepting and all of its sessions have closed. To inspect or
+     * reject requests, collect [requests] instead.
      */
     suspend fun serve(): Unit = coroutineScope {
         requests().collect { request ->
@@ -93,9 +93,8 @@ internal constructor(
     }
 
     /**
-     * Stop accepting new sessions and release the native server handle, closing the listening
-     * socket before it returns so the address can be bound again immediately. In-flight sessions
-     * stay alive until their handles are dropped.
+     * Stop accepting new sessions, close every connection, and release the listening socket before
+     * returning so the address can be bound again immediately.
      */
     override fun close() {
         // Serialized, so a concurrent second close returns only once the first has shut down.

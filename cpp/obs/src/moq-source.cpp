@@ -1119,6 +1119,8 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		output.format = moq::AudioSampleFormat::kF32Planar;
 		output.sample_rate = layout->sample_rate;
 		output.channels = layout->channels;
+		// A live player joins at the newest group instead of replaying the track's backlog.
+		output.start = moq::DecodeStart::kLatest;
 		// Follows the rendition's broadcast and track itself, like moq_source_subscribe_track.
 		track->call =
 			moq::AudioConsumer::subscribe(conn->consumer, id, config, output)
