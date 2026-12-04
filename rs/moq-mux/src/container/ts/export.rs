@@ -429,6 +429,8 @@ struct Track {
 	timing: Timing,
 	/// The receiver's buffers for an audio or verbatim track; video's come from [`Timing`].
 	buffer: Option<Buffer>,
+	/// The output pads to a multiplex rate, which times each packet exactly ([`Self::fit`]).
+	padded: bool,
 	/// The audio frames muxed into a PES that has yet to go out.
 	pack: Option<Pack>,
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
@@ -488,6 +490,7 @@ impl Track {
 			keyframe: None,
 			timing: Timing::default(),
 			buffer: None,
+			padded: false,
 			pack: None,
 			released: None,
 		}
@@ -735,14 +738,25 @@ impl Track {
 		}
 	}
 
-	/// The bytes a PES of the track has for its frames, and how many frames of `len` bytes
-	/// that holds: B holds the PES header with the frames (ISO 13818-1 2.4.2.3).
-	fn fit(&self, len: usize) -> (usize, u128) {
+	/// The bytes a PES of the track has for its frames, and how many frames of `len` bytes, each
+	/// `frame` nanoseconds long, that holds: B holds the PES header with the frames (ISO 13818-1
+	/// 2.4.2.3), unpadded beside the frames of the PES before it that decode after its slot opens.
+	///
+	/// An unpadded schedule times a slot's packets only to the slot, and a PES goes out in the
+	/// slot its last byte is due by, which opens up to two slots and the drain ahead of its first
+	/// frame's decode; a PES filling B whole could only go out within one frame of it. Padded, the
+	/// schedule times each packet and sends it in that frame.
+	fn fit(&self, len: usize, frame: u128) -> (usize, u128) {
+		let behind = match self.padded {
+			true => 0,
+			false => (2 * PCR_INTERVAL + self.drain()).as_nanos() / frame.max(1),
+		};
 		let size = self
 			.buffer()
 			.and_then(|buffer| buffer.size)
 			.unwrap_or(0)
 			.saturating_sub(PES_PREFIX_LEN + PES_OPTIONAL_LEN)
+			.saturating_sub(usize::try_from(behind).unwrap_or(usize::MAX).saturating_mul(len))
 			.min(usize::from(u16::MAX) - PES_OPTIONAL_LEN);
 		(size, (size / len.max(1)).max(1) as u128)
 	}
@@ -767,8 +781,8 @@ impl Track {
 			_ => payload.len(),
 		};
 		let place = place(timestamp, samples, rate);
-		let behind = place % self.fit(len).1;
 		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
+		let behind = place % self.fit(len, frame).1;
 		let spans = (delay / 2).as_nanos() / frame.max(1) + 1;
 		Some((place - behind % spans, self.psi_slot(timestamp)))
 	}
@@ -1751,6 +1765,9 @@ where
 		}
 		self.program.mux_rate_override = Some(mux_rate);
 		self.program.mux_rate = sanitize_mux_rate(mux_rate);
+		for track in self.program.tracks.values_mut() {
+			track.padded = self.program.mux_rate.is_some();
+		}
 		self.program.led_rate = self.program.mux_rate;
 		self.program.schedule.set_rate(self.program.mux_rate);
 		self
@@ -2767,6 +2784,7 @@ where
 			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
 		for (name, track) in self.program.tracks.iter_mut() {
+			track.padded = self.program.mux_rate.is_some();
 			if let Some(buffer) = track
 				.buffer
 				.as_mut()
@@ -4026,7 +4044,8 @@ where
 	) -> Result<()> {
 		let budget = self.budget().as_nanos();
 		let track = self.program.tracks.get(name).context("missing track")?;
-		let (size, fit) = track.fit(payload.len());
+		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
+		let (size, fit) = track.fit(payload.len(), frame);
 		let place = place(unit.timestamp, samples, rate);
 		// A PTS is a whole 90 kHz tick, so the frames run on within one of where they end.
 		let joins = start.is_some()
