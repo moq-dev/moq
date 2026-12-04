@@ -33,6 +33,12 @@ pub enum TextFormat {
 	/// One JSON segment revision per frame, grouped by utterance.
 	#[display("transcript")]
 	Transcript,
+	/// Raw CEA-608 byte pairs for one caption channel (`CC1` to `CC4`, named by the rendition's
+	/// `channel`). Each payload holds one or more 2-byte pairs in presentation order, odd parity bits
+	/// kept as transmitted and padding pairs omitted. The decoder is stateful across frames and
+	/// groups, so a consumer resets it on a track switch, group gap, or discontinuity.
+	#[display("cea608")]
+	Cea608,
 
 	/// An unknown or unsupported format string, preserved verbatim so a newer format survives an
 	/// older consumer.
@@ -49,6 +55,7 @@ impl FromStr for TextFormat {
 			"ttml" => Self::Ttml,
 			"utf8" => Self::Utf8,
 			"transcript" => Self::Transcript,
+			"cea608" => Self::Cea608,
 			_ => Self::Unknown(s.to_string()),
 		})
 	}
@@ -97,6 +104,13 @@ mod tests {
 		let parsed = TextFormat::from_str("cea708").unwrap();
 		assert_eq!(parsed, TextFormat::Unknown("cea708".to_string()));
 		assert_eq!(parsed.to_string(), "cea708");
+	}
+
+	#[test]
+	fn format_cea608_round_trips() {
+		let parsed = TextFormat::from_str("cea608").unwrap();
+		assert_eq!(parsed, TextFormat::Cea608);
+		assert_eq!(parsed.to_string(), "cea608");
 	}
 
 	#[test]

@@ -117,6 +117,14 @@ pub struct TextConfig {
 	#[serde(default)]
 	pub label: Option<String>,
 
+	/// The caption channel within the source's in-band caption data that this rendition carries:
+	/// `CC1` to `CC4` for [`TextFormat::Cea608`] (later `SERVICE1` to `SERVICE63` for 708). Unlike
+	/// `label`, which is for display only, this identifies the channel. Unknown values are kept
+	/// verbatim so a republish preserves them.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
+	pub channel: Option<String>,
+
 	/// Container format for frame encoding. Defaults to "legacy" (a microsecond timestamp prefix
 	/// followed by the cue payload).
 	#[serde(default)]
@@ -167,6 +175,7 @@ impl TextConfig {
 			role: TextRole::default(),
 			lang: None,
 			label: None,
+			channel: None,
 			container: Container::default(),
 			jitter: None,
 			delay: None,
@@ -221,6 +230,7 @@ mod test {
 		assert!(!output.contains("lang"), "empty lang leaked: {output}");
 		assert!(!output.contains("label"), "empty label leaked: {output}");
 		assert!(!output.contains("broadcast"), "empty broadcast leaked: {output}");
+		assert!(!output.contains("channel"), "empty channel leaked: {output}");
 
 		let decoded: Text = serde_json::from_str(&output).unwrap();
 		assert_eq!(decoded.renditions["subs"].role, TextRole::Subtitle);
@@ -241,5 +251,19 @@ mod test {
 		// And it survives a republish verbatim, so a relaying consumer doesn't erase it.
 		let output = serde_json::to_string(&decoded).expect("failed to encode");
 		assert_eq!(encoded, output, "unknown role not preserved");
+	}
+
+	#[test]
+	fn channel_roundtrip() {
+		let encoded = r#"{"renditions":{"cc1":{"format":"cea608","role":"caption","label":"English","channel":"CC1","container":{"kind":"legacy"}},"svc":{"format":"cea708","role":"caption","channel":"SERVICE9","container":{"kind":"legacy"}}}}"#;
+
+		let decoded: Text = serde_json::from_str(encoded).expect("failed to decode");
+		assert_eq!(decoded.renditions["cc1"].format, TextFormat::Cea608);
+		assert_eq!(decoded.renditions["cc1"].channel.as_deref(), Some("CC1"));
+		assert_eq!(decoded.renditions["cc1"].label.as_deref(), Some("English"));
+		assert_eq!(decoded.renditions["svc"].channel.as_deref(), Some("SERVICE9"));
+
+		let output = serde_json::to_string(&decoded).expect("failed to encode");
+		assert_eq!(encoded, output, "channel not preserved");
 	}
 }
