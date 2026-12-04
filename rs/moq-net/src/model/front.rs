@@ -757,18 +757,27 @@ impl Front {
 				track.ended = Some(Ended::Finished);
 				finish(name, actions);
 			}
+			// A cutoff is its publisher's word whatever its error and however much the copy
+			// delivered: the track is cut off there, and the route that cut it off is not asked
+			// again. Only a switch already under way continues past it, through the arms below.
+			Err(err)
+				if self.upstream.is_none()
+					&& let Some(at) = cutoff =>
+			{
+				track.state = TrackState::Idle;
+				track.ended = Some(Ended::Aborted);
+				actions.push(Action::Cut { track: name, at, err });
+			}
 			// Died mid-serve after delivering from the same identity: normal failover,
 			// re-splice at the first missing group from the serving source, or from the
 			// route a switch already under way moves to, whatever the error, since the
 			// route it leaves may be what failed. A copy still read from a source that
 			// closed during the switch has no serving source to judge the identity by, so
 			// the route the switch asks speaks for it. What that copy died of is no
-			// serving copy's loss: the route's answer is its own verdict, as while waiting. A
-			// cutoff is its publisher's word whatever its error, so only a switch continues it:
-			// the route that cut it off is not asked again.
+			// serving copy's loss: the route's answer is its own verdict, as while waiting.
 			Err(err)
 				if delivered
-					&& (self.upstream.is_some() || cutoff.is_none() && err.transient())
+					&& (self.upstream.is_some() || err.transient())
 					&& (self.serving.map(|(_, candidate)| candidate))
 						.or(self.upstream)
 						.is_some_and(|candidate| candidate.carried) =>
@@ -1207,57 +1216,63 @@ mod tests {
 		front
 	}
 
-	/// A copy's cutoff is its publisher's word, local or received, whatever its error: the track
-	/// is cut off there rather than its route asked again. Only a switch already under way
-	/// continues past it.
+	/// A copy's cutoff is its publisher's word, local or received, whatever its error and
+	/// whether or not the copy delivered a group: the track is cut off there rather than its
+	/// route asked again or waited on (an `Unroutable` cutoff strands nothing). Only a switch
+	/// already under way continues past it.
 	#[test]
 	fn a_cutoff_cuts_the_track_off_unless_a_switch_continues_it() {
-		let ended = |err: Error| Event::TrackEnded {
+		let ended = |err: Error, delivered: bool| Event::TrackEnded {
 			track: name("video"),
 			source: 100,
 			closing: false,
 			result: Err(err),
-			delivered: true,
+			delivered,
 			cutoff: Some(track::Position::group(3)),
 		};
 		assert!(Error::Dropped.transient());
+		assert!(Error::Unroutable.unroutable());
 		for candidate in [remote(1), local(1)] {
-			for err in [Error::App(7), Error::Dropped] {
-				let mut front = serving(candidate, 100);
-				assert_actions(
-					front.step(ended(err.clone())),
-					&[Action::Cut {
-						track: name("video"),
-						at: track::Position::group(3),
-						err,
-					}],
-				);
+			for err in [Error::App(7), Error::Dropped, Error::Unroutable] {
+				for delivered in [true, false] {
+					let mut front = serving(candidate, 100);
+					assert_actions(
+						front.step(ended(err.clone(), delivered)),
+						&[Action::Cut {
+							track: name("video"),
+							at: track::Position::group(3),
+							err: err.clone(),
+						}],
+					);
+				}
 			}
 		}
 
-		let mut front = serving(remote(1), 100);
-		front.step(Event::Selected {
-			best: Some(remote(2)),
-			serving_closing: false,
-			superseded: false,
-		});
-		let actions = front.step(ended(Error::App(7)));
-		assert!(
-			!actions
-				.iter()
-				.any(|action| matches!(action, Action::Cut { .. } | Action::Abort { .. })),
-			"{actions:?}"
-		);
-		let actions = front.step(Event::Resolved {
-			route: 2,
-			result: Ok(200),
-		});
-		assert!(
-			actions
-				.iter()
-				.any(|action| matches!(action, Action::Query { source: 200, .. })),
-			"{actions:?}"
-		);
+		for delivered in [true, false] {
+			let mut front = serving(remote(1), 100);
+			front.step(Event::Selected {
+				best: Some(remote(2)),
+				serving_closing: false,
+				superseded: false,
+			});
+			let actions = front.step(ended(Error::App(7), delivered));
+			assert!(
+				!actions
+					.iter()
+					.any(|action| matches!(action, Action::Cut { .. } | Action::Abort { .. })),
+				"{actions:?}"
+			);
+			let actions = front.step(Event::Resolved {
+				route: 2,
+				result: Ok(200),
+			});
+			assert!(
+				actions
+					.iter()
+					.any(|action| matches!(action, Action::Query { source: 200, .. })),
+				"{actions:?}"
+			);
+		}
 	}
 
 	#[test]
