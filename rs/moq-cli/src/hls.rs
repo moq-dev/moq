@@ -209,11 +209,8 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 		}
 		Err(err) => Err(err.into()),
 	};
-	if let Err(err) = ran {
-		// Subscribers see why the import failed rather than a dropped producer.
-		importer.abort(moq_net::Error::Transport(format!("{err:#}")));
-		return Err(err);
-	}
+	// A failure returns, dropping the import's tracks unfinished.
+	ran?;
 
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.

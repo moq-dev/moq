@@ -4048,11 +4048,9 @@ mod tests {
 			)
 		}
 
-		/// The publisher loses its session: the track fails.
+		/// The publisher drops the track unfinished, as when it loses its session.
 		fn cut(self) {
-			self.track
-				.abort(moq_net::Error::Transport("connection lost".into()))
-				.unwrap();
+			drop(self);
 		}
 
 		/// The track ends cleanly, staying retained while the handle lives.

@@ -508,9 +508,9 @@ impl TrackState {
 
 	/// Give up on this rendition's current importer generation after repeated failures.
 	///
-	/// Dropping the importer ends its tracks and retires their catalog entries and HLS records, so
-	/// players stop selecting a rendition that no longer advances; a later successful step rebuilds
-	/// it from the init segment.
+	/// Dropping the importer drops its tracks unfinished and retires their catalog entries and HLS
+	/// records, so players stop selecting a rendition that no longer advances; a later successful
+	/// step rebuilds it from the init segment.
 	fn evict(&mut self) {
 		self.generation = None;
 		self.reanchor();
@@ -765,8 +765,8 @@ impl TrackState {
 		//
 		// Once the importer has read part of a segment it cannot take that segment again from the
 		// start, so a failed fetch past that point retires the generation and the next pass
-		// rejoins with a gap. A decode failure keeps it instead: it ends the import, and the
-		// tracks are aborted with the cause rather than dropped.
+		// rejoins with a gap. A decode failure keeps it instead: it ends the import, whose drop
+		// leaves the tracks unfinished.
 		let mut evict = false;
 		let streamed = loop {
 			let chunk = match body.chunk().await {
@@ -803,14 +803,7 @@ impl TrackState {
 /// An [`Import`] whose tracks and catalog finished, keeping them servable while held.
 #[must_use = "dropping it releases the finished tracks and catalog"]
 pub struct Finished {
-	import: Import,
-}
-
-impl Finished {
-	/// Abort every finished track and the catalog with `err`.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
+	_import: Import,
 }
 
 /// HLS import that pulls an HLS master or media playlist and feeds the bytes into the
@@ -962,42 +955,16 @@ impl Import {
 	/// The finished tracks stay servable while the import is held, so hand it and the
 	/// broadcast to a [`moq_mux::Linger`] to keep them up for late subscribers.
 	///
-	/// A rendition that fails to finish fails the whole import: every other track and the catalog
-	/// end with that error instead of a clean finish.
+	/// A rendition that fails to finish fails the whole import, dropping every track and the
+	/// catalog unfinished. Dropping the [`Import`] without finishing does the same.
 	pub fn finish(mut self) -> Result<Finished> {
-		let result = (|| {
-			for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
-				if let Some(generation) = track.generation.take() {
-					track.finished = Some(generation.importer.finish()?);
-				}
-			}
-			self.sink.catalog.finish()
-		})();
-		match result {
-			Ok(()) => Ok(Finished { import: self }),
-			Err(err) => {
-				self.abort(moq_net::Error::Transport(format!("{err:#}")));
-				Err(err.into())
-			}
-		}
-	}
-
-	/// Abort every rendition's importer and the catalog with `err` so subscribers see the real
-	/// cause.
-	///
-	/// Call this when the import is torn down with a known error; simply dropping the
-	/// [`Import`] instead lets its tracks end as [`moq_net::Error::Dropped`]. Consumes
-	/// the import: every rendition is dead afterwards.
-	pub fn abort(mut self, err: moq_net::Error) {
 		for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
 			if let Some(generation) = track.generation.take() {
-				generation.importer.abort(err.clone());
-			}
-			if let Some(finished) = track.finished.take() {
-				finished.abort(err.clone());
+				track.finished = Some(generation.importer.finish()?);
 			}
 		}
-		self.sink.catalog.clone().abort(err);
+		self.sink.catalog.finish()?;
+		Ok(Finished { _import: self })
 	}
 
 	/// Perform a single import step for all active tracks.

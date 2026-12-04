@@ -289,14 +289,6 @@ impl Moving {
 	}
 }
 
-impl Drop for Transcoder {
-	fn drop(&mut self) {
-		// The owner exists before `run` is polled. A cancelled prologue must end the
-		// already registered catalog too. Abort preserves an earlier clean finish or error.
-		self.derived.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use moq_net::frame::Frame;
@@ -3040,7 +3032,7 @@ mod tests {
 	}
 
 	/// A rung finishes only when its source track finishes. Any other end, here
-	/// the source aborting, aborts the rung: a finish would declare an end that a
+	/// the source dropping, drops the rung: a finish would declare an end that a
 	/// later serve of the same name, starting over, could fall below.
 	#[tokio::test(start_paused = true)]
 	async fn a_rung_finishes_only_with_its_source() {
@@ -3068,11 +3060,7 @@ mod tests {
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),
-				false => source
-					._track
-					.clone()
-					.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-					.unwrap(),
+				false => drop(source._track),
 			}
 
 			let ended = loop {
@@ -3083,10 +3071,7 @@ mod tests {
 			};
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
-				false => assert!(
-					matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-					"an aborted source aborts the rung"
-				),
+				false => assert!(ended.is_err(), "a dropped source drops the rung: {:?}", ended.map(|_| ())),
 			}
 			transcoder.abort();
 		}

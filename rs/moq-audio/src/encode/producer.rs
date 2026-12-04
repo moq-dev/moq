@@ -89,8 +89,9 @@ pub struct Producer {
 	/// samples on a clock of its own.
 	drift: Option<Drift>,
 	track: Publish,
-	/// The published track and its name, still watchable once a failure aborted the mux producer.
-	net_track: moq_net::track::Producer,
+	/// The published track's demand and name, still watchable once a failure dropped the mux
+	/// producer. The demand is weak, so it doesn't keep a failed track alive.
+	demand: moq_net::track::Demand,
 	name: String,
 	pending: Vec<f32>,
 	backlog: Backlog,
@@ -133,13 +134,13 @@ type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::
 /// past its packet.
 enum Publish {
 	Live(Box<Mux>),
-	/// The mux producer was aborted, which released the catalog rendition: every later call
-	/// reports the cause rather than stamping what follows.
+	/// The mux producer was dropped unfinished, which released the catalog rendition: every later
+	/// call reports the cause rather than stamping what follows.
 	Failed(Error),
 }
 
 impl Publish {
-	/// The mux producer, or the cause of the failure that aborted it.
+	/// The mux producer, or the cause of the failure that dropped it.
 	fn live(&mut self) -> Result<&mut Mux, Error> {
 		match self {
 			Self::Live(track) => Ok(track.as_mut()),
@@ -191,20 +192,12 @@ impl Reserved {
 		// Lite05 subscribers know what scale to expect and the model layer accepts
 		// Frame::timestamp on append, plus whatever max age the catalog declared.
 		let track = create(catalog.track_info(hang::catalog::PRIORITY.audio))?;
-		// Held to end the track if the catalog refuses the rendition, so a subscriber already
-		// waiting on it learns that rather than reading a drop.
-		let held = track.clone();
-		let track = match catalog.audio(
+		// A rendition the catalog refuses drops the track unfinished.
+		let track = catalog.audio(
 			track,
 			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
 			None,
-		) {
-			Ok(track) => track,
-			Err(err) => {
-				let _ = held.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-				return Err(err.into());
-			}
-		};
+		)?;
 
 		Ok(Self { track })
 	}
@@ -212,7 +205,7 @@ impl Reserved {
 	/// Build the encoder for `input` and register the rendition describing it.
 	///
 	/// Separate from [`encode`](Self::encode), which cannot fail, so a layout the
-	/// codec rejects leaves the track intact to abort with that error. A `drift`
+	/// codec rejects drops the track before anything is published. A `drift`
 	/// encode always resamples, so its ratio can follow the input's timestamps.
 	fn register(&mut self, input: Input, options: &Options, drift: Option<Drift>) -> Result<Registered, Error> {
 		let remix = (input.layout != options.config.layout)
@@ -282,7 +275,7 @@ impl Reserved {
 			remix: registered.remix,
 			resampler: registered.resampler,
 			drift: registered.drift,
-			net_track: self.track.track().clone(),
+			demand: self.track.demand(),
 			name: self.track.name().to_string(),
 			track: Publish::Live(Box::new(self.track)),
 			pending: Vec::new(),
@@ -362,9 +355,9 @@ impl Producer {
 	/// hold the track info they set, so options that change it end the track with
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
-	/// request names the track, so [`Options::track`] must be `None`. A config the codec refuses
-	/// rejects the request with [`NotFound`](moq_net::StreamError::NotFound), or ends the
-	/// accepted track with it.
+	/// request names the track, so [`Options::track`] must be `None`. A failure before the request
+	/// is accepted rejects it with [`NotFound`](moq_net::StreamError::NotFound); one after, such as
+	/// a config the codec refuses, drops the accepted track unfinished.
 	pub fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
 		catalog: moq_mux::catalog::Producer<E>,
@@ -407,19 +400,12 @@ impl Producer {
 		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
 	) -> Result<Self, Error> {
 		let mut reserved = Reserved::new(catalog, options, create)?;
-		match reserved.register(input, options, drift) {
-			Ok(registered) => Ok(reserved.encode(registered)),
-			Err(err) => {
-				// A subscriber may already be waiting on the track; tell it the track won't be served.
-				reserved
-					.track
-					.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-				Err(err)
-			}
-		}
+		// A failure drops the reserved track unfinished.
+		let registered = reserved.register(input, options, drift)?;
+		Ok(reserved.encode(registered))
 	}
 
-	/// The cause of an earlier publish failure, which aborted the track.
+	/// The cause of an earlier publish failure, which dropped the track.
 	fn check(&self) -> Result<(), Error> {
 		match &self.track {
 			Publish::Live(_) => Ok(()),
@@ -427,13 +413,13 @@ impl Producer {
 		}
 	}
 
-	/// Abort the track and release its catalog rendition, so subscribers stop waiting on it while
-	/// this producer is still held, keeping `cause` for every later call. A local reader already
-	/// draining gets every packet published before the error.
+	/// Drop the track unfinished and release its catalog rendition, so subscribers stop waiting
+	/// on it while this producer is still held, keeping `cause` for every later call. The open
+	/// group is cut first, so a local reader already draining gets every packet published before
+	/// the failure.
 	fn fail_track(&mut self, cause: Error) {
 		if let Publish::Live(mut track) = std::mem::replace(&mut self.track, Publish::Failed(cause)) {
 			let _ = track.cut(None);
-			(*track).abort(moq_net::StreamError::Internal.into());
 		}
 	}
 
@@ -446,12 +432,16 @@ impl Producer {
 	/// subscription state is observable before any frames arrive. Watch it via
 	/// [`wanted`](moq_net::track::Demand::wanted) / [`wanted_changed`](moq_net::track::Demand::wanted_changed).
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.net_track.demand()
+		self.demand.clone()
 	}
 
+	/// The published track, or the cause of the failure that dropped it.
 	#[cfg(any(feature = "capture", test))]
-	pub(crate) fn track(&self) -> &moq_net::track::Producer {
-		&self.net_track
+	pub(crate) fn track(&self) -> Result<&moq_net::track::Producer, Error> {
+		match &self.track {
+			Publish::Live(track) => Ok(track.track()),
+			Publish::Failed(err) => Err(err.clone()),
+		}
 	}
 
 	/// Whether a [`Kind::Voice`](super::Kind::Voice) encode is sending its talker, or
@@ -717,7 +707,10 @@ impl Producer {
 		self.backlog.expire(now);
 		// Replayed groups land as fresh arrivals, so only this cut keeps a rejoining live
 		// subscriber from receiving all the retained audio before the live edge.
-		if active && let Some(budget) = self.net_track.subscription().and_then(|sub| replay_budget(&sub)) {
+		if active
+			&& let Publish::Live(track) = &self.track
+			&& let Some(budget) = track.subscription().and_then(|sub| replay_budget(&sub))
+		{
 			self.backlog.expire_within(now, budget);
 		}
 		// Live input completes the partial frame within one codec frame, so only idle refreshes expire it.
@@ -910,8 +903,8 @@ impl Producer {
 	/// the track.
 	///
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
-	/// keeps the track and its catalog rendition published, and can still
-	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
+	/// keeps the track and its catalog rendition published. A finish that fails drops the track
+	/// unfinished instead.
 	pub fn finish(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
 			// Subscribers get an error rather than an end that would claim the source was published
@@ -1008,18 +1001,10 @@ impl Producer {
 		}
 		Ok(())
 	}
-
-	/// Abort the track with `err` instead of finishing it, so subscribers see the
-	/// real cause rather than [`moq_net::Error::Dropped`]. Pending samples are dropped.
-	pub fn abort(self, err: moq_net::Error) {
-		if let Publish::Live(track) = self.track {
-			(*track).abort(err);
-		}
-	}
 }
 
 /// An audio track whose [`Producer`] [finished](Producer::finish) it: every packet is published,
-/// and it can still be watched or aborted, but not written to.
+/// and it can still be watched, but not written to.
 ///
 /// Dropping it releases the track like dropping a [`Producer`].
 ///
@@ -1042,12 +1027,6 @@ impl Finished {
 	/// A watch-only handle to the track's subscriber demand; see [`Producer::demand`].
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.demand()
-	}
-
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the clean
-	/// end [`Producer::finish`] declared instead once every group below it finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 
@@ -1140,7 +1119,7 @@ mod tests {
 		);
 	}
 
-	/// A packet that fails to publish aborts the track and releases its catalog rendition while the
+	/// A packet that fails to publish drops the track and releases its catalog rendition while the
 	/// producer is still held, and every later call reports the same cause.
 	#[tokio::test]
 	async fn a_failed_publish_releases_the_rendition() {
@@ -1156,7 +1135,7 @@ mod tests {
 		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
 
 		// Another handle ends the track, so the next packet has nowhere to go.
-		producer.track().clone().abort(moq_net::Error::App(1)).unwrap();
+		drop(producer.track().unwrap().clone().finish().unwrap());
 		let err = producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap_err();
 		assert!(!catalog.snapshot().audio.renditions.contains_key(&name));
 		let again = producer.write(&pcm_frame(&[0.5; 1920], 20_000)).unwrap_err();
@@ -1197,9 +1176,10 @@ mod tests {
 	}
 
 	/// A rendition the catalog refuses after the request was accepted, here a name another
-	/// producer claims, ends the track with `NotFound` rather than leaving it to drop.
+	/// producer claims, drops the track: the reader's renewal was already spent on this request,
+	/// so it reads the drop rather than waiting on another.
 	#[tokio::test]
-	async fn a_requested_producer_ends_a_track_the_catalog_refuses() {
+	async fn a_requested_producer_drops_a_track_the_catalog_refuses() {
 		let input = Input::default();
 		let options = Options {
 			config: Config::from_input(super::super::Codec::Pcm, &input),
@@ -1229,10 +1209,7 @@ mod tests {
 
 		let request = requests.requested_track().await.unwrap();
 		assert!(Producer::requested(request, catalog, input, &options).is_err());
-		assert!(matches!(
-			reader.recv_group().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-		));
+		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Dropped)));
 	}
 
 	/// A request names its track, so a requested producer given a name of its own fails and
@@ -1457,7 +1434,7 @@ mod tests {
 		producer
 			.write(&pcm_frame(&vec![0.5; 1920], at(0).as_micros().unwrap() as u64))
 			.unwrap();
-		let open = producer.track().largest().expect("a group opened").group;
+		let open = producer.track().unwrap().largest().expect("a group opened").group;
 		producer.set_active(false, at(1)).unwrap();
 		producer
 			.write(&pcm_frame(&vec![0.5; 1920], at(1).as_micros().unwrap() as u64))
@@ -1470,7 +1447,7 @@ mod tests {
 
 		producer.set_active(true, at(2)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(1).as_micros().unwrap() as u64
 		);
 		let _finished = producer.finish().unwrap();
@@ -1505,13 +1482,13 @@ mod tests {
 		// Each turn replays one retained frame.
 		producer.set_active(true, at(3)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(0).as_micros().unwrap() as u64
 		);
 		producer.set_active(false, at(3)).unwrap();
 		producer.set_active(true, at(3)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(1).as_micros().unwrap() as u64
 		);
 		let _finished = producer.finish().unwrap();

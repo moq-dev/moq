@@ -161,17 +161,6 @@ impl Rung {
 	}
 }
 
-/// Keeps a cancelled serving future from dropping an unfinished output track.
-struct Serving(Option<moq_net::track::Producer>);
-
-impl Drop for Serving {
-	fn drop(&mut self) {
-		if let Some(producer) = self.0.take() {
-			let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
-	}
-}
-
 /// `None` is a live group not claimed yet: it is created with its first encoded frame, so
 /// until then there is nothing to end.
 /// The output group once claimed, and the source group's start it mirrors, which frame 0 is
@@ -211,7 +200,8 @@ impl std::ops::DerefMut for Writing {
 enum Ended {
 	/// The source track finished: finish this one too, once nothing else can add a group.
 	Finished,
-	/// Anything else (retired, closed under us, or the source gone without finishing): abort.
+	/// Anything else (retired, closed under us, or the source gone without finishing): drop it
+	/// unfinished.
 	Unfinished,
 }
 
@@ -226,9 +216,7 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 	// In the source's timescale, so each output group has its source group's key.
 	let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(rung.scale);
 	let mut producer = request.accept(info);
-	let serving = Serving(Some(producer.clone()));
 	async move {
-		let mut serving = serving;
 		let (finished, mut finishing) = tokio::sync::watch::channel(false);
 
 		let live = async {
@@ -240,10 +228,10 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 		};
 		let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
 
-		// Only a source that finished finishes the track; every other ending aborts it.
-		// A rung retired, closed, or cut off from its source can have its name served
-		// again, and that serve starts over, so a finish here would declare an end below
-		// groups a relay still caches for the name. An abort declares no end.
+		// Only a source that finished finishes the track; every other ending drops it
+		// unfinished. A rung retired, closed, or cut off from its source can have its name
+		// served again, and that serve starts over, so a finish here would declare an end
+		// below groups a relay still caches for the name. A drop declares no end.
 		//
 		// Finished here rather than in `live`, because the boundary is only known once
 		// no fetch can still claim a group. `finish` sets the exclusive boundary one
@@ -252,12 +240,10 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 		// to count, so finishing then would reject the very group it was fetching.
 		match (live, fetches) {
 			(Ok(Ended::Finished), Ok(())) => {
-				// Released with `serving`, the last clone, which then no longer aborts it.
 				drop(producer.finish()?);
-				serving.0 = None;
 				Ok(())
 			}
-			// `serving` aborts the track on drop, so subscribers see an end rather than a stall.
+			// Returning drops the track unfinished, so subscribers see an end rather than a stall.
 			(live, fetches) => live.map(|_| ()).and(fetches),
 		}
 	}
@@ -375,11 +361,8 @@ async fn live(
 				// The output track closed; nothing more to serve.
 				return Ok(Ended::Unfinished);
 			},
-			() = rung.broadcast.closed() => {
-				// A broadcast end carries no error; stop the idle rung explicitly.
-				producer.clone().abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
-				return Ok(Ended::Unfinished);
-			}
+			// A broadcast end carries no error; stop the idle rung.
+			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
 			() = retire.fired() => {
 				// Retired while idle, which is the common case: the ladder is
 				// resized long before anyone asks for the rung it dropped.
@@ -400,10 +383,7 @@ async fn live(
 				}
 				continue;
 			}
-			() = rung.broadcast.closed() => {
-				producer.clone().abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
-				return Ok(Ended::Unfinished);
-			}
+			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
 			() = retire.fired() => {
 				retiring = true;
 				continue;
@@ -605,9 +585,6 @@ async fn live(
 					if let Some(output) = current.take() {
 						output.abort();
 					}
-					producer
-						.clone()
-						.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					return Ok(Ended::Unfinished);
 				}
 			}

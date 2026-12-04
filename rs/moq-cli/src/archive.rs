@@ -617,9 +617,7 @@ mod tests {
 			.await
 			.expect("the export subscribes")
 			.unwrap();
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		drop(track);
 		drop(gone);
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!recording.is_finished(), "a dropped publisher ended the export");

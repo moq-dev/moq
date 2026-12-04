@@ -455,12 +455,9 @@ impl<S: Stream> Client<S> {
 					tracing::debug!(%err, "error closing RTMP pull");
 				}
 			}
-			// The read loop failed (a protocol error): abort with the real cause so
-			// subscribers see it instead of a bare drop's Error::Dropped.
-			Err(err) => {
-				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(err.into());
-			}
+			// The read loop failed (a protocol error): returning drops the publisher's tracks
+			// unfinished.
+			Err(err) => return Err(err.into()),
 		}
 		Ok(())
 	}
@@ -468,8 +465,8 @@ impl<S: Stream> Client<S> {
 	/// Read FLV tags from the remote and feed them to `publisher` until the remote
 	/// completes the play (`true`) or the connection closes (`false`).
 	///
-	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller,
-	/// which aborts the publisher with the cause rather than dropping it silently.
+	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller, which
+	/// drops the publisher unfinished rather than finishing it.
 	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<bool> {
 		let mut buffer = [0u8; READ_BUFFER];
 
@@ -727,16 +724,6 @@ impl Publisher {
 		self.route.broadcast().close();
 		Ok(())
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the remote dropped, a protocol error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcast.
-	fn abort(self, err: moq_net::Error) {
-		self.catalog.abort(err.clone());
-		self.importer.abort(err);
-		self.route.broadcast().close();
-	}
 }
 
 #[cfg(test)]
@@ -872,7 +859,7 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			drop(publisher);
 		}
 	}
 	#[tokio::test(start_paused = true)]
@@ -1178,7 +1165,7 @@ mod tests {
 		until(OLD_DELTA).await;
 		assert!(!contains(&received, NEW_IDR), "the push left its identity");
 
-		old.abort(moq_net::Error::Transport("connection lost".into()));
+		drop(old);
 		drop(old_catalog);
 		drop(old_route);
 		assert!(pushed.await.unwrap().is_err(), "the push ended cleanly");

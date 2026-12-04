@@ -830,13 +830,13 @@ mod tests {
 		assert_eq!(start.elapsed(), Duration::ZERO, "a listed segment waited");
 	}
 
-	/// A failed media track answers every listing with an uncacheable error rather than ending it
+	/// A dropped media track answers every listing with an uncacheable error rather than ending it
 	/// as a complete recording.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_media_track_answers_an_uncacheable_error() {
+	async fn a_dropped_media_track_answers_an_uncacheable_error() {
 		let origin = moq_tokio::origin::spawn();
 		let broadcast = origin.route("live", run()).expect("publish");
-		let (_catalog, _registration, track, mut media) =
+		let (mut catalog, _registration, track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 		media.write(vp8_frame(6_000_000, true)).unwrap();
@@ -845,10 +845,17 @@ mod tests {
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".2.m4s").await;
 		assert_eq!(status(&app, "/live/manifest.mpd").await, StatusCode::OK);
 
-		// The track fails while its rendition stays in the catalog.
-		track
-			.abort(moq_net::Error::Transport("connection lost".into()))
-			.unwrap();
+		// The track drops unfinished while its rendition stays in the catalog, as a relay's copy
+		// does when its upstream is lost: dropping the producer retires the rendition, so list it
+		// again at once.
+		let rendition = catalog.snapshot().video.renditions["video0"].clone();
+		drop((track, media));
+		catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.video
+			.renditions
+			.insert("video0".into(), rendition);
 		for uri in [&format!("/live/@{AT}/video/video0/media.m3u8"), "/live/manifest.mpd"] {
 			let deadline = kio::clock::now().saturating_add(TIMEOUT);
 			let response = loop {
@@ -862,7 +869,6 @@ mod tests {
 			assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
 			assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
 		}
-		drop(media);
 	}
 
 	/// Only the URLs the renderers emit are served: the init under its hash, segments under the
