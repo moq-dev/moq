@@ -180,7 +180,7 @@ impl<O: Output> Media<O> {
 		// The last audio rendition's track and where its media ended, which a replacement on the
 		// same broadcast's timeline resumes at: a join
 		// reaches back by the playout delay, which that rendition already played.
-		let mut resume = None;
+		let mut resume: Option<(Track, Duration)> = None;
 		let mut viewport = self.viewport.clone();
 		// Cleared once the window is gone, or there never was one, which leaves the viewport as is.
 		let mut viewing = true;
@@ -252,9 +252,8 @@ impl<O: Output> Media<O> {
 								// holds its own before its first sample sounds. Played one after
 								// the other, a rendition switch costs that delay in silence, so the
 								// tail plays out while the replacement fills.
-								if let Some(Tail { sink, end }) = tail {
-									let track = audio.running().filter(|running| running.task == task).map(|running| running.track.clone());
-									resume = track.zip(end);
+								if let Some((Tail { sink, end }, track)) = tail {
+									resume = end.map(|end| (track, end));
 									tails.spawn(drain(sink));
 								}
 								finished
@@ -425,9 +424,12 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let consumer = ready.consumer;
 								let retired = retire.clone();
+								// The tail carries its own track, which the half may no longer hold
+								// as running by the time it is collected.
+								let track = ready.reference.clone();
 								tasks.spawn(async move {
 									let result = until_stopped(play_audio(consumer, player, retired.notified()), stopped).await;
-									(Kind::Audio, task, result)
+									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
 								});
 								let listening = Listening { demand, retire, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
