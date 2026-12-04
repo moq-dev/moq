@@ -730,6 +730,11 @@ pub(crate) mod test_util {
 		{
 			return None;
 		}
+		// Code point 2 means "unspecified": a flagged description of 2s still
+		// leaves the decoder guessing, so it describes nothing.
+		if [vui.colour_primaries, vui.transfer_characteristics, vui.matrix_coefficients].contains(&2) {
+			return None;
+		}
 		Some(Described {
 			primaries: vui.colour_primaries,
 			transfer: vui.transfer_characteristics,
