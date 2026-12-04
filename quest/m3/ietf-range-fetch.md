@@ -64,8 +64,13 @@ one-group refusal.
   (draft 20+ `FETCH` forms), and `fill_range`/`RunFill` (draft 20+
   `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
   `ietf/subscriber.rs` to accept `FetchObject::EndOfRange`, which it now
-  refuses. An answer built from the cache cuts `FETCH_OK`'s End Location at
-  the largest object, and a start past it stays `INVALID_RANGE`. Groups go
+  refuses. An answer built from the cache follows
+  [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s live-group rule:
+  implicit-`Largest` filters cap at `Largest Object` on origin and `lite`
+  upstreams, explicit whole-group or past-edge ranges stop before an open live
+  final group or refuse it rather than capping it in place, a `moq-transport`
+  upstream proxies the `FETCH` upstream as-is instead of guessing a live edge
+  from cache, and a start past `Largest Object` stays `INVALID_RANGE`. Groups go
   out in order on the one fetch stream, the next group fetched only when the
   stream has room, stopping when the requester cancels; a moq-transport
   downstream marks proven holes with End of Non-Existent Range (`0x8C`).
@@ -101,5 +106,5 @@ Public API: none. Wire: none (existing messages only).
 
 ## Related
 
-- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the live-group `Largest Object` cap for single-group FETCHes
+- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and refusal rule (implicit-`Largest` filters capped on origin/`lite`, explicit whole-group live FETCHes refused, `moq-transport`-relayed live caps deferred to proxying here)
 - [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
