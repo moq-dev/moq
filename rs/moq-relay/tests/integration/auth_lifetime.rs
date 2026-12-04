@@ -989,8 +989,8 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 
 		// The subscriber lets go of the deafened path. On lite-07 it first shows the lost
 		// claim unavailable for a moment, in case another route brings it back, and hands
-		// that out still: wait until it has, then move the clock past that moment with a
-		// re-check that changes nothing.
+		// that out still: wait until it has, then move the clock past that moment (800 ms)
+		// but short of the next re-check, so the wider grant below is the one that runs.
 		use moq_net::origin::RouteKind;
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
@@ -1004,7 +1004,8 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		})
 		.await
 		.expect("the deafened path stayed available");
-		clock.advance(CADENCE);
+		let hold = CADENCE * 9 / 10;
+		clock.advance(hold);
 		let offline = kio::clock::timeout(TIMEOUT, following.available())
 			.await
 			.expect("the deafened path never went offline")
@@ -1013,7 +1014,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 
 		// Undeafen: the path is announced again and a new subscription flows.
 		script.on_revalidate(Answer::Grant(grant(Duration::from_secs(3600))));
-		clock.advance(CADENCE);
+		clock.advance(CADENCE - hold);
 		let broadcast = kio::clock::timeout(TIMEOUT, following.available())
 			.await
 			.expect("the undeafened path was never announced again")
