@@ -3178,6 +3178,31 @@ describe("Session.accept (server role)", () => {
 		expect(params.type).toBe("transport_parameters");
 		session.close();
 	});
+
+	test("a write during WebSocket CLOSING preserves the session's peer close reason", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const ws = new FakeServerSocket("wss://example/test", "qmux-01");
+			const session = Session.accept(ws, { config: { idleTimeout: null } });
+			ws.onmessage?.({ data: Frame.encode({ type: "transport_parameters", params: peerParams() }, "qmux-01") });
+			await session.ready;
+			await clock.advance(Duration.ZERO);
+			const sent = ws.sent.length;
+
+			ws.readyState = 2; // CLOSING
+			ws.onmessage?.({ data: Frame.encode({ type: "ping_request", sequence: 1n }, "qmux-01") });
+			await clock.advance(Duration.ZERO);
+			expect(ws.sent).toHaveLength(sent);
+
+			ws.readyState = 3; // CLOSED
+			ws.onclose?.({ code: 1001, reason: "going away" });
+			const error = await expectSessionFailure(session);
+			expect(error.message).toBe("Connection closed: 1001 going away");
+		} finally {
+			installed.close();
+		}
+	});
 });
 
 // STREAM frame sizing. What we accept is bounded by the `max_record_size` we

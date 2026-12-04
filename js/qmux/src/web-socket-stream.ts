@@ -145,13 +145,17 @@ function validCloseCode(code: number | undefined): code is number {
  *  resize (see {@link WebSocketStream.setHighWaterMark}) takes effect mid-drain.
  *  Returns `undefined` synchronously when there's already room - no microtask
  *  on the hot path. */
-function drain(ws: WebSocketLike, highWaterMark: () => number): Promise<void> | undefined {
+function drain(
+	ws: WebSocketLike,
+	highWaterMark: () => number,
+	rejectAfterClose: () => Promise<never>,
+): Promise<void> | undefined {
 	if (ws.bufferedAmount <= highWaterMark()) return undefined;
 	return (async () => {
 		while (ws.bufferedAmount > highWaterMark()) {
 			// The socket closed mid-write: reject so the failure propagates rather
 			// than resolving the write as if it had succeeded.
-			if (ws.readyState > OPEN) throw new Error("WebSocket is closing");
+			if (ws.readyState !== OPEN) return rejectAfterClose();
 			await sleep(Duration.millis(10));
 		}
 	})();
@@ -194,6 +198,11 @@ export class WebSocketStream implements WebSocketStreamLike {
 		this.closed = closed.promise;
 		// Avoid unhandled-rejection noise if a caller only awaits `closed`.
 		this.opened.catch(() => {});
+		// Give consumers the peer's close code and reason before a failed write can end their session.
+		const rejectAfterClose = () =>
+			closed.promise.then(() => {
+				throw new Error("WebSocket closed");
+			});
 
 		// The socket's lifecycle: once `closed`, every half has been settled with `error`.
 		let state: { kind: "live" } | { kind: "closed"; error: Error } = { kind: "live" };
@@ -228,9 +237,9 @@ export class WebSocketStream implements WebSocketStreamLike {
 					queued -= sizes.shift() ?? 0;
 					if (state.kind === "closed") throw state.error;
 					// In CLOSING, send() silently drops data before onclose reports the peer's reason.
-					if (ws.readyState !== OPEN) throw new Error("WebSocket is closing");
+					if (ws.readyState !== OPEN) return rejectAfterClose();
 					ws.send(chunk);
-					return drain(ws, () => this.#highWaterMark);
+					return drain(ws, () => this.#highWaterMark, rejectAfterClose);
 				},
 				// A WebSocket has no half-close, so closing/aborting the writable closes
 				// the whole socket. Without this, `writer.close()` would leave it open.

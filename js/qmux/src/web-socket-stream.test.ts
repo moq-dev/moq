@@ -242,24 +242,35 @@ describe("WebSocketStream ponyfill", () => {
 		}
 	});
 
-	test("a write rejects during CLOSING and closed waits for the peer's close event", async () => {
-		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
-		const ws = FakeWebSocket.last as FakeWebSocket;
-		ws.open();
-		const writer = (await wss.opened).writable.getWriter();
-		let closed = false;
-		void wss.closed.then(() => {
-			closed = true;
-		});
+	test.each(["new", "backpressured"])(
+		"a %s write during CLOSING rejects after the peer's close event",
+		async (kind) => {
+			const clock = manual();
+			const wss = new WebSocketStream("wss://x", { webSocket: ctor, highWaterMark: 1 });
+			const ws = FakeWebSocket.last as FakeWebSocket;
+			ws.open();
+			const writer = (await wss.opened).writable.getWriter();
+			const events: string[] = [];
+			void wss.closed.then(() => events.push("closed"));
 
-		ws.readyState = 2; // CLOSING
-		await expect(writer.write(new Uint8Array(1))).rejects.toThrow();
-		expect(ws.sent).toHaveLength(0);
-		expect(closed).toBe(false);
+			if (kind === "new") ws.readyState = 2;
+			const write = writer.write(new Uint8Array(2));
+			void write.then(
+				() => events.push("written"),
+				() => events.push("rejected"),
+			);
+			await clock.advance(Duration.ZERO);
+			ws.readyState = 2; // CLOSING
+			await clock.advance(POLLS);
+			expect(ws.sent).toHaveLength(kind === "new" ? 0 : 1);
+			expect(events).toEqual([]);
 
-		ws.fireClose(4001, "peer shutdown");
-		expect(await wss.closed).toEqual({ closeCode: 4001, reason: "peer shutdown" });
-	});
+			ws.fireClose(4001, "peer shutdown");
+			expect(await wss.closed).toEqual({ closeCode: 4001, reason: "peer shutdown" });
+			await expect(write).rejects.toThrow();
+			expect(events).toEqual(["closed", "rejected"]);
+		},
+	);
 
 	test("a close removes the abort listener", async () => {
 		const abort = new AbortController();
