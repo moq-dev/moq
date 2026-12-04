@@ -23,9 +23,9 @@
 # `moq auth serve`. Clients that print the grant the relay sent back over AUTH
 # must report exactly what their token implies, and a final round per enforcing
 # publisher mints a token that excludes its broadcast: the publisher must fail
-# loud with Unauthorized and no subscriber may see data. AUTH is only on the
-# work-in-progress moq-lite-07, so those clients dial it alone while the rest keep
-# their defaults, and the matrix also crosses versions through the relay.
+# loud with Unauthorized and no subscriber may see data. AUTH is only on
+# moq-lite-07, so those clients dial it alone while the rest keep their
+# defaults, and the matrix also crosses versions through the relay.
 #
 # `--versions` reruns the matrix and the tails with every client pinned to one
 # version per pass, such as each even moq-transport draft (`--versions ietf`).
@@ -2617,7 +2617,7 @@ run_hls_grid() {
     mkfifo "$fifo"
     exec 9<>"$fifo"
     for publisher in rust "$runtime"; do
-        # A native JS publisher defaults to moq-lite-06, whose relay copy serves live media alone.
+        # Pin the native JS publisher to the pass's history version: moq-lite-06's relay copy serves live media alone.
         local version=()
         [[ "$publisher" == rust ]] || version=("$(history_version)")
         harness_spawn "$name-$publisher-pub" "$LOGS/$name-$publisher-pub.log" run_hls_publisher "$fifo" "$publisher" "$(token_url --publish "$broadcast-$publisher")" "$broadcast-$publisher" ${version[@]+"${version[@]}"}

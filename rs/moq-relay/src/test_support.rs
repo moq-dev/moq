@@ -22,15 +22,11 @@ pub struct TestRelay {
 /// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
 /// certificate, and public access to every path.
 ///
-/// It also accepts the work-in-progress moq-lite-07, for a client that opts in.
 /// Adjust it, such as `stats.enabled = true`, then pass it to [`TestRelay::start`].
 pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().expect("valid address"));
-	config.listen.version = std::iter::once("moq-lite-07".parse().expect("valid version"))
-		.chain(moq_net::Versions::default().iter().copied())
-		.collect();
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
@@ -39,7 +35,6 @@ pub fn test_config() -> Config {
 
 /// Bind a public test relay on ephemeral loopback ports without TOML or port probes.
 ///
-/// It also accepts the work-in-progress moq-lite-07, for a client that opts in.
 /// It ignores SIGINT and SIGTERM, which reach every relay in a `cargo test`
 /// process, so a sibling test raising one cannot stop it; fire
 /// [`Relay::shutdown_trigger`] instead. Start from [`test_config`] with

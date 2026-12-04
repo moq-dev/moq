@@ -15,16 +15,14 @@ pub enum Version {
 	/// implicitly assigns the next ordinal, and `ended`/`restart` reference that id
 	/// instead of repeating the path. Also adds the route cost carried alongside the
 	/// hop chain, ranking above hop count in route selection. Advertised over ALPN
-	/// as `moq-lite-06` and preferred by the default version sets.
+	/// as `moq-lite-06`.
 	Lite06,
 	/// Lite-07. Adds the hidden opt-in to ANNOUNCE_REQUEST: without it, a route with
 	/// a `.`-prefixed segment below the requested prefix is left out. SUBSCRIBE_DROP
 	/// accounts for every group the subscription will not deliver.
 	/// ANNOUNCE_START may copy a path head from a live
 	/// announcement on the same stream, and name a Route ID in place of the hop chain.
-	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges. The wire format is
-	/// still work-in-progress, so it is advertised over ALPN as `moq-lite-07` and
-	/// only when explicitly requested; the default version sets leave it out.
+	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges.
 	Lite07,
 }
 

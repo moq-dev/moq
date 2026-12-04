@@ -1639,7 +1639,6 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	config.connect = dial();
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
-	// lite-07 is work in progress and off by default.
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	config.listen.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
 	let edge = RelayHost::start(config).await;

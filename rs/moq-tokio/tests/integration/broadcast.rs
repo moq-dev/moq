@@ -1302,16 +1302,16 @@ async fn route_reannounce_test(version: Option<&str>) {
 	handle.await.expect("server panicked").expect("server failed");
 }
 
-/// Route re-advertisement on the default version (lite-06: ANNOUNCE_RESTART by id).
+/// Route re-advertisement on the default version, lite-07 (an explicit ANNOUNCE_RESTART by id).
 #[tokio::test]
 async fn broadcast_route_reannounce() {
 	route_reannounce_test(None).await;
 }
 
-/// Route re-advertisement on the opt-in lite-07 (an explicit ANNOUNCE_RESTART by id).
+/// Route re-advertisement on lite-06 (ANNOUNCE_RESTART by id).
 #[tokio::test]
-async fn broadcast_route_reannounce_lite_07() {
-	route_reannounce_test(Some("moq-lite-07")).await;
+async fn broadcast_route_reannounce_lite_06() {
+	route_reannounce_test(Some("moq-lite-06")).await;
 }
 
 // ── Raw QUIC (moqt://) – same version on both sides ─────────────────

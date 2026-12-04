@@ -291,7 +291,6 @@ async fn announced_until(announcements: &mut moq_net::origin::Routes, until: &st
 /// by exact path needs no opt-in.
 #[tokio::test]
 async fn hidden_broadcasts_need_a_lite07_opt_in() {
-	// lite-07 is work-in-progress and off by default, so the relay must enable it.
 	let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let lite06: moq_net::Version = "moq-lite-06".parse().unwrap();
 	let (port, web_handle) = spawn_versioned_relay(vec![lite07, lite06]).await;

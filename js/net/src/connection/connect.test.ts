@@ -84,19 +84,24 @@ async function offered(alpn: string, props: Omit<ConnectProps, "url"> = {}) {
 	}
 }
 
-test("WebTransport offers lite-06 first by default", async () => {
-	const { protocols } = await offered(ALPN_06);
-	expect(protocols?.[0]).toBe("moq-lite-06");
-	expect(protocols).not.toContain(ALPN_07);
+test("WebTransport offers lite-07 first by default, falling back to lite-06", async () => {
+	const { protocols, version } = await offered(ALPN_07);
+	expect(protocols?.slice(0, 2)).toEqual(["moq-lite-07", "moq-lite-06"]);
+	expect(version).toBe("moq-lite-07");
 	// The draft-23 port is partial, so it is offered only when named.
 	expect(protocols).not.toContain(Ietf.ALPN.DRAFT_23);
 	expect(protocols).toContain(Ietf.ALPN.DRAFT_22);
 });
 
-test("WebTransport negotiates lite-07 only when explicitly offered", async () => {
-	const { protocols, version } = await offered(ALPN_07, { versions: ["moq-lite-07"] });
-	expect(protocols).toEqual(["moq-lite-07"]);
-	expect(version).toBe("moq-lite-07");
+test("a default offer negotiates lite-06 with an older server", async () => {
+	const { version } = await offered(ALPN_06);
+	expect(version).toBe("moq-lite-06");
+});
+
+test("the wip lite-07 identifier is refused", async () => {
+	await expect(offered(ALPN_07, { versions: ["moq-lite-07-wip"] })).rejects.toThrow(
+		"unsupported version: moq-lite-07-wip",
+	);
 });
 
 test("a raw QUIC URL dials WebTransport over https", async () => {
@@ -752,7 +757,7 @@ async function websocketOffer(props: Omit<ConnectProps, "url">): Promise<string[
 test("the WebSocket fallback offers the same versions", async () => {
 	const defaults = await websocketOffer({});
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_06))).toBe(true);
-	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(false);
+	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
 	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.
