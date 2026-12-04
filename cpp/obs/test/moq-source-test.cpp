@@ -1651,10 +1651,12 @@ int main()
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, true);
-		void *source = createSource();
+		// Before createSource, since the catalog may blank before it returns.
 		const int blanks = g_blank_calls;
+		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
-		CHECK(g_blank_calls > blanks);
+		// One blank for dialing, at least one for the missing video.
+		CHECK(g_blank_calls >= blanks + 2);
 		CHECK(g_output_frames == 0);
 		destroySource(source);
 	}
