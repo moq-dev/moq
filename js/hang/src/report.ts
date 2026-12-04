@@ -13,21 +13,32 @@ import type { SnapshotInput } from "./stats.ts";
 /** How often a reporter writes: about once a second, as the hang draft asks. */
 export const INTERVAL = Duration.secs(1);
 
-/** Connection measurements for a publisher or viewer report, in wire units. */
+/** Which way the reported media crosses the connection: a publisher sends, a viewer receives. */
+export type Direction = "send" | "receive";
+
+/**
+ * Connection measurements for a report of media crossing the connection in `direction`, in wire
+ * units. The rate is the estimate in that direction: the transport's send rate, or the peer's PROBE
+ * estimate of what it sends us. Only a sender reports its sent bytes, which its readers need to grade
+ * the counters.
+ */
 export function transport(
+	direction: Direction,
 	started: Instant,
 	probe?: Moq.Connection.Probe,
 	sample?: Moq.Connection.Sample,
 ): SnapshotInput["transport"] {
 	const time = now();
+	const send = direction === "send";
+	const rate = send ? sample?.estimatedSendRate : probe?.estimatedRecvRate;
 	return {
 		uptime: Math.floor(time.since(started).asMillis()),
 		rtt: probe?.rtt && Math.floor(probe.rtt.asMillis()),
 		age: sample && Math.floor(time.since(sample.at).asMillis()),
-		sentBytes: sample?.bytesSent,
+		sentBytes: send ? sample?.bytesSent : undefined,
 		lostBytes: sample?.bytesLost,
 		lostPackets: sample?.packetsLost,
-		rate: sample?.estimatedSendRate === undefined ? undefined : Math.floor(sample.estimatedSendRate),
+		rate: rate === undefined ? undefined : Math.floor(rate),
 	};
 }
 

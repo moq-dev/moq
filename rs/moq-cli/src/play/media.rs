@@ -392,6 +392,7 @@ impl<O: Output> Media<O> {
 								let task = spawned;
 								let (delay, held) = tokio::sync::watch::channel(None);
 								let player = AudioPlayback {
+									report: self.echo.as_ref().map(|_| source.received(&ready.name)),
 									delay: held,
 									speaker: speaker.clone().expect("opened above"),
 									presentation: self.presentation.clone(),
@@ -777,7 +778,6 @@ impl<O: Output> Media<O> {
 			candidates,
 			|rendition, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
-				decode.report = self.echo.as_ref().map(|_| source.received(&name));
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
 				// asked for, so a smaller budget would skip a group the playhead could
@@ -1154,6 +1154,29 @@ struct AudioPlayback<O: Output> {
 	delay: tokio::sync::watch::Receiver<Option<Duration>>,
 	/// How far audio may trail the clock before it skips ahead; zero turns the time stretch off.
 	stretch: Duration,
+	/// The rendition's feedback counters, when feedback is solicited.
+	report: Option<Arc<moq_mux::report::Received>>,
+}
+
+/// Add what an audio consumer read and decoded since `last` to its rendition's feedback.
+fn report_read(report: &moq_mux::report::Received, last: &mut moq_audio::decode::Stats, now: moq_audio::decode::Stats) {
+	// The consumer's counters only grow.
+	let mut delta = hang::echo::Rendition::default();
+	delta.frames = now.frames.saturating_sub(last.frames);
+	delta.bytes = now.bytes.saturating_sub(last.bytes);
+	delta.decoded = now.decoded.saturating_sub(last.decoded);
+	delta.errors = now.errors.saturating_sub(last.errors);
+	delta.arrival = now.arrival.clone();
+	report.add(&delta);
+	*last = now;
+}
+
+/// Add the underruns a sink counted since `last` to its rendition's feedback.
+fn report_played(report: &moq_mux::report::Received, last: &mut u64, now: moq_audio::playback::Stats) {
+	let mut delta = hang::echo::Rendition::default();
+	delta.underruns = now.underruns.saturating_sub(*last);
+	report.add(&delta);
+	*last = now.underruns;
 }
 
 /// Play a track until it ends, or until `retired` resolves, which ends it where
@@ -1172,6 +1195,7 @@ async fn play_audio<O: Output>(
 		output,
 		delay: stated,
 		stretch,
+		report,
 	} = playback;
 
 	// The playout delay is the consumer's to size, from how unevenly packets arrive,
@@ -1192,7 +1216,6 @@ async fn play_audio<O: Output>(
 	let layout = consumer.layout();
 	let channels = layout.channels();
 	let mut input = moq_audio::playback::Input::default();
-	input.report = consumer.options().report.clone();
 	input.format = moq_audio::Format::F32;
 	input.sample_rate = sample_rate;
 	input.layout = layout;
@@ -1312,6 +1335,7 @@ async fn play_audio<O: Output>(
 		}
 	};
 	let receive = async {
+		let mut read = moq_audio::decode::Stats::default();
 		let mut stated = stated.clone();
 		let mut retired = std::pin::pin!(retired);
 		// Media went missing since the last frame, so the next one does not continue it.
@@ -1354,6 +1378,9 @@ async fn play_audio<O: Output>(
 				}
 				_ = role.delay_changed(seen) => continue,
 			};
+			if let Some(report) = &report {
+				report_read(report, &mut read, consumer.stats());
+			}
 			let event = match event {
 				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
 				event => event,
@@ -1404,6 +1431,8 @@ async fn play_audio<O: Output>(
 		}
 	};
 	let play = async {
+		// The underruns the current sink counted, as of the last write.
+		let mut underruns = 0;
 		let mut catalog = stated.clone();
 		// Sleep until `deadline`, recomputing it whenever the shared or the catalog delay
 		// changes, so a change while asleep never leaves audio on a stale deadline.
@@ -1524,6 +1553,10 @@ async fn play_audio<O: Output>(
 			// timeline region the player skipped.
 			if timing.reset_sink {
 				silent = false;
+				if let Some(report) = &report {
+					report_played(report, &mut underruns, sink.stats());
+				}
+				underruns = 0;
 				drop(sink);
 				// The media either side of the break is unrelated, so its arrivals
 				// stop holding the clock and the playhead starts over.
@@ -1592,10 +1625,13 @@ async fn play_audio<O: Output>(
 				quiet -= frames as u64;
 			}
 			let written = sink.write(&frame.data)?;
+			if let Some(report) = &report {
+				report_played(report, &mut underruns, sink.stats());
+			}
 			anchor(&mut sink, timing.end);
 			let trimmed = written.dropped_sample_frames as u64;
 			if trimmed > 0 {
-				if let Some(report) = &input.report {
+				if let Some(report) = &report {
 					report.late(1);
 				}
 				output.send(Event::Trimmed {
@@ -1631,6 +1667,9 @@ async fn play_audio<O: Output>(
 			}
 		}
 
+		if let Some(report) = &report {
+			report_played(report, &mut underruns, sink.stats());
+		}
 		Ok::<_, anyhow::Error>(sink)
 	};
 	let (_, sink) = tokio::try_join!(receive, play)?;
@@ -1788,6 +1827,7 @@ mod tests {
 		.unwrap();
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -1826,6 +1866,7 @@ mod tests {
 		.unwrap();
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -1954,6 +1995,7 @@ mod tests {
 		let recorder = Recorder::default();
 		let (_catalog, stated) = tokio::sync::watch::channel(None);
 		let playback = AudioPlayback {
+			report: None,
 			delay: stated,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -2030,6 +2072,7 @@ mod tests {
 		let (_catalog, stated) = tokio::sync::watch::channel(catalog);
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: stated,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -2107,6 +2150,7 @@ mod tests {
 		.unwrap();
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -2263,6 +2307,7 @@ mod tests {
 		.await
 		.unwrap();
 		let audio_play = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: media.drained.clone(),
 			speaker: recorder.clone(),
@@ -2405,6 +2450,7 @@ mod tests {
 		.await
 		.unwrap();
 		let audio_play = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: media.drained.clone(),
 			speaker: recorder.clone(),
@@ -2566,6 +2612,7 @@ mod tests {
 		.unwrap();
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: Default::default(),
 			speaker: recorder.clone(),
@@ -2650,6 +2697,7 @@ mod tests {
 		.unwrap();
 		let recorder = Recorder::default();
 		let playback = AudioPlayback {
+			report: None,
 			delay: tokio::sync::watch::channel(None).1,
 			changed: Default::default(),
 			speaker: recorder.clone(),

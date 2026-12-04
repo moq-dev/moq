@@ -2,6 +2,9 @@
 use crate::snapshot::{Millis, Number, is_zero};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
+/// The publisher snapshot track an import names in its catalog's `stats` section.
+pub const TRACK: &str = "stats.json";
+
 /// One cumulative publisher report, keyed by the catalog's rendition IDs.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -56,7 +59,8 @@ pub struct Transport {
 	#[serde_as(as = "Option<Millis>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub rtt: Option<Duration>,
-	/// Latest estimated connection bitrate, in bits per second.
+	/// Latest estimated connection bitrate in the direction the reported media crosses it, in bits
+	/// per second: a publisher's send rate, a viewer's receive rate.
 	#[serde_as(as = "Option<Number>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub rate: Option<u64>,

@@ -79,11 +79,37 @@ impl Received {
 	pub fn frame(&self, timestamp: moq_net::Timestamp, bytes: usize) {
 		self.frames.fetch_add(1, Relaxed);
 		self.bytes.fetch_add(bytes as u64, Relaxed);
-		// A clock before the MoQ epoch has no wire encoding, so such an arrival is never recorded,
-		// and neither is a scale-less track's unscaled key, which has no media time.
-		let Some(wall) = crate::clock::host_wall() else {
-			return;
-		};
+		if let Some(wall) = crate::clock::host_wall() {
+			self.arrive(timestamp, wall);
+		}
+	}
+
+	/// Fold in what a reader counted on its own since its previous fold, such as an audio decoder
+	/// and its sink: `delta`'s counters add to these, and its arrival, when it has one, becomes the
+	/// newest.
+	pub fn add(&self, delta: &hang::echo::Rendition) {
+		self.frames.fetch_add(delta.frames, Relaxed);
+		self.bytes.fetch_add(delta.bytes, Relaxed);
+		self.decoded.fetch_add(delta.decoded, Relaxed);
+		self.late.fetch_add(delta.late, Relaxed);
+		self.errors.fetch_add(delta.errors, Relaxed);
+		self.underruns.fetch_add(delta.underruns, Relaxed);
+		if delta.stalls != 0 || !delta.stalled.is_zero() {
+			let mut stalls = self.video_stalls.lock().unwrap();
+			stalls.count += delta.stalls;
+			stalls.duration += delta.stalled;
+		}
+		if let Some(arrival) = &delta.arrival
+			&& crate::clock::encodable(arrival.wall)
+		{
+			self.arrive(arrival.timestamp, arrival.wall);
+		}
+	}
+
+	/// Record media `timestamp` as the newest, arriving at `wall`. A clock before the MoQ epoch has
+	/// no wire encoding, so the caller never passes one, and a scale-less track's unscaled key,
+	/// which has no media time, is never recorded.
+	fn arrive(&self, timestamp: moq_net::Timestamp, wall: Wall) {
 		let Ok(micros) = timestamp.as_micros() else {
 			return;
 		};
@@ -108,11 +134,6 @@ impl Received {
 	/// Count frames discarded because they were too late for presentation.
 	pub fn late(&self, count: u64) {
 		self.late.fetch_add(count, Relaxed);
-	}
-
-	/// Count one contiguous audio buffer underrun.
-	pub fn underrun(&self) {
-		self.underruns.fetch_add(1, Relaxed);
 	}
 
 	/// Record the start of a video playout stall.
@@ -358,5 +379,38 @@ mod tests {
 		let report = &registry.received()["hd"];
 		assert_eq!((report.frames, report.bytes), (1, 100));
 		assert_eq!(report.arrival, None);
+	}
+
+	/// A reader that counts on its own and folds the deltas in reports what counting each frame
+	/// here would, except that an arrival before the MoQ epoch is never recorded.
+	#[test]
+	fn folded_deltas_match_counting_each_frame() {
+		let wall = Wall::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+		crate::clock::fake_host_wall(wall);
+		let first = moq_net::Timestamp::from_millis(40).unwrap();
+		let second = moq_net::Timestamp::from_millis(80).unwrap();
+
+		let counted = Received::default();
+		counted.frame(first, 100);
+		counted.decoded();
+		counted.frame(second, 50);
+		counted.error();
+		counted.late(2);
+
+		let folded = Received::default();
+		let mut delta = hang::echo::Rendition::default();
+		(delta.frames, delta.bytes, delta.decoded) = (1, 100, 1);
+		delta.arrival = Some(hang::echo::Arrival::new(first, wall));
+		folded.add(&delta);
+		let mut delta = hang::echo::Rendition::default();
+		(delta.frames, delta.bytes, delta.errors, delta.late) = (1, 50, 1, 2);
+		delta.arrival = Some(hang::echo::Arrival::new(second, wall));
+		folded.add(&delta);
+		assert_eq!(folded.stats(), counted.stats());
+
+		let mut unset = hang::echo::Rendition::default();
+		unset.arrival = Some(hang::echo::Arrival::new(first, Wall::UNIX_EPOCH));
+		folded.add(&unset);
+		assert_eq!(folded.stats(), counted.stats(), "an arrival before the MoQ epoch is dropped");
 	}
 }
