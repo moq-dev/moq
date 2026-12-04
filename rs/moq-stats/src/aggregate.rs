@@ -1205,7 +1205,12 @@ fn advance<S: Shape>(
 					..
 				}))) => {
 					if parse_bucket_track(&listed).is_some_and(|(bucket, _)| bucket.as_str() == name) {
-						node.reader.rearm();
+						match node.reader {
+							// Take the offer now rather than wait on a retry
+							// that may stay pending.
+							Reader::Retrying { .. } => node.reader = Reader::Waiting,
+							_ => node.reader.rearm(),
+						}
 						listing.offered = Some(listed);
 					}
 				}
@@ -1906,15 +1911,14 @@ mod tests {
 		assert!(node.request().is_none(), "a replay re-armed the retry");
 	}
 
-	#[test]
-	fn a_failed_retry_keeps_the_live_listing() {
-		// The old broadcast may still be listing while a new route can't serve the path.
-		let (origin, _driver) = origin::Producer::new(origin::Config::default());
-		let old = broadcast::Producer::new(broadcast::Info::default());
-		let mut requests = old.requests();
-		let lister = requests.lister().unwrap();
-		let bucket = Path::from_static("acme");
-		let track: Arc<str> = crate::bucket_track(bucket, &bucket_epoch()).into();
+	/// A node at `.stats/node/a` whose read of bucket `acme`'s listed track
+	/// just failed with its retry armed, listed by `old` and resolving `a` on `origin`.
+	fn failed_listed_read(
+		origin: &origin::Consumer,
+		old: &broadcast::Producer,
+	) -> (Node<Bucketed>, broadcast::Lister, Arc<str>) {
+		let lister = old.requests().lister().unwrap();
+		let track: Arc<str> = crate::bucket_track(Path::from_static("acme"), &bucket_epoch()).into();
 		lister.add(track.clone(), timed()).unwrap();
 		lister.synced();
 		let mut tracks = old.consume().tracks().unwrap();
@@ -1938,14 +1942,23 @@ mod tests {
 			departed: None,
 			adopted: false,
 		};
-		let origin = origin.consume();
-		let config = Default::default();
-		let mut totals = BTreeMap::new();
 		let listed = ListedTrack {
 			name: track.clone(),
 			retry: Retry::Armed,
 		};
-		node.end_listed(&origin, Some(listed), true);
+		node.end_listed(origin, Some(listed), true);
+		(node, lister, track)
+	}
+
+	#[test]
+	fn a_failed_retry_keeps_the_live_listing() {
+		// The old broadcast may still be listing while a new route can't serve the path.
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let origin = origin.consume();
+		let old = broadcast::Producer::new(broadcast::Info::default());
+		let mut requests = old.requests();
+		let (mut node, lister, track) = failed_listed_read(&origin, &old);
+		let (config, waiter, mut totals) = (Default::default(), Waiter::noop(), BTreeMap::new());
 		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
 		assert!(matches!(node.reader, Reader::Stalled { .. }));
 
@@ -1953,6 +1966,33 @@ mod tests {
 		lister.add(track, timed()).unwrap();
 		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
 		assert!(requests.poll_requested_track(&waiter).is_ready());
+	}
+
+	#[test]
+	fn an_offer_during_a_retry_is_taken_at_once() {
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		// A claim that never answers keeps the retry's resolution pending.
+		let options = origin::RouteOptions::default().with_identity("a".parse().unwrap(), 0);
+		let _claim = origin.claim(".stats/node", options).unwrap();
+		let origin = origin.consume();
+		let old = broadcast::Producer::new(broadcast::Info::default());
+		let mut requests = old.requests();
+		let (mut node, lister, _) = failed_listed_read(&origin, &old);
+		let (config, waiter, mut totals) = (Default::default(), Waiter::noop(), BTreeMap::new());
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(matches!(node.reader, Reader::Retrying { .. }));
+
+		let next: Arc<str> = crate::bucket_track(
+			Path::from_static("acme"),
+			&"01900000-0000-7000-8000-000000000100".parse().unwrap(),
+		)
+		.into();
+		lister.add(next, timed()).unwrap();
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(
+			requests.poll_requested_track(&waiter).is_ready(),
+			"the offer waited on the retry"
+		);
 	}
 
 	#[test]
