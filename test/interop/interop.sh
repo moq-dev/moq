@@ -91,6 +91,8 @@ PROFILE="${INTEROP_PROFILE:-debug}"
 # prebuilt (mirrors test/smoke's RELAY_BIN/CLI_BIN escape hatch).
 RELAY="${RELAY_BIN:-}"
 MOQ="${CLI_BIN:-}"
+# `--linger 0s` when the CLI takes it; see `build_cargo`.
+CLI_LINGER=()
 
 require_value() {
     # require_value <flag> "$@": the flag plus the rest of the argv. Ensures a
@@ -450,7 +452,7 @@ run_native_media() {
     audio=$(cd "$CLIENTS/js" && bun src/native.ts audio) || return 1
     rust_connect "$MEDIA_URL"
     ffmpeg_fmp4 "$audio" "$codecs" "$video" "$offset" |
-        RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --broadcast "$broadcast" import --max-age 5s fmp4
+        RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
 }
 
 # shellcheck disable=SC2329  # invoked indirectly via media_runs
@@ -666,6 +668,13 @@ build_cargo() {
     harness_stage bin/moq "$MOQ"
     RELAY="$HARNESS_RUN/bin/moq-relay"
     MOQ="$HARNESS_RUN/bin/moq"
+    # A CLI publisher ends on stdin EOF, after its subscribers are done, so it closes at once
+    # rather than serving its finished broadcast for the default 30 s linger.
+    # TEMPORARY migration, delete once the released CLI takes `import --linger`: before it, an
+    # import lingers for its max-age (1-5 s here) and refuses the flag.
+    local help
+    help=$("$MOQ" import --help 2>&1) || true
+    if [[ "$help" == *--linger* ]]; then CLI_LINGER=(--linger 0s); fi
     if [[ -n "${INTEROP_SUB_MOQ:-}" ]]; then
         harness_stage bin/moq-sub "$INTEROP_SUB_MOQ"
         INTEROP_SUB_MOQ="$HARNESS_RUN/bin/moq-sub"
@@ -1144,9 +1153,8 @@ run_publisher() {
     client_flags "$lang"
     case "$lang" in
         rust)
-            # A finished import stays up for its linger (a released CLI: its max-age);
-            # `stop_publisher` allows 10 s to close. The wire-compat FETCH lanes keep the
-            # video-only Annex-B input.
+            # `stop_publisher` allows 10 s to close, so a finished import closes at once
+            # (CLI_LINGER). The wire-compat FETCH lanes keep the video-only Annex-B input.
             local connect
             rust_connect "$url"
             if [[ "$AUDIO" -eq 1 ]]; then
@@ -1155,11 +1163,11 @@ run_publisher() {
                 # max-age the oldest group a joining reader is served goes stale as soon as the
                 # next group lands, cutting it mid-read and failing the gap check.
                 ffmpeg_fmp4 "$(tone_source "$tone")" "$(publisher_codecs rust)" | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 5s fmp4
+                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
             else
                 # INTEROP_PUB_ANNEXB names the Annex-B source for a released CLI, which calls it `avc3`.
                 ffmpeg_h264 | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 1s "${INTEROP_PUB_ANNEXB:-h264}"
+                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}"
             fi
             ;;
         python)
@@ -1205,7 +1213,7 @@ start_publisher() {
 # Stop a publisher the way a real one ends, so it closes its session and the idle-out check
 # below counts only real stalls. A stdin-fed client finishes once ffmpeg exits and its input
 # ends; the browser driver and the native JS client close on SIGTERM. Whatever is still
-# running after the wait is killed, and its connection then fails the round as an idle-out.
+# running after the wait is killed and fails the run.
 stop_publisher() {
     local pid="$1" lang="$2" deadline=$((SECONDS + 10))
     case "$lang" in
@@ -1218,7 +1226,9 @@ stop_publisher() {
         sleep 0.1
     done
     if ! harness_exited "$pid"; then
-        echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
+        echo "  FAIL  publisher '$lang' was still running 10 s after it was stopped; killing it"
+        record fail case="publisher stop" publisher="$lang" detail="still running 10 s after it was stopped"
+        overall=1
     fi
     harness_reap "$pid"
 }
@@ -2842,6 +2852,18 @@ else
             fi
         fi
     done
+fi
+
+# A track producer dropped unfinished means some client or the relay lost a track's end; the
+# round that did it may still have passed. Released binaries are not held to it.
+if [[ "$IN_TREE" -eq 1 ]]; then
+    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
+    if [[ -n "$unfinished" ]]; then
+        echo "  FAIL  a track::Producer was dropped without finish() or abort(), in:"
+        while IFS= read -r log; do echo "        $log"; done <<<"$unfinished"
+        record fail case="unfinished producer" detail="track::Producer dropped without finish() or abort()"
+        overall=1
+    fi
 fi
 
 if [[ "$overall" -eq 0 ]]; then
