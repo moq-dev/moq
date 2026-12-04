@@ -42,8 +42,9 @@ export class Timeline {
 
 	/**
 	 * When a file timestamp, in signed microseconds, on the given pass should be published, on our
-	 * clock. A timestamp before the span's start, such as a track the span didn't cover, stays
-	 * signed until it lands on the clock, which saturates at the clock's origin.
+	 * clock. A timestamp before the span's start, such as an open-GOP frame presented before the
+	 * first packet's timestamp, stays signed until it lands on the clock, which saturates at the
+	 * clock's origin.
 	 */
 	at(micros: number, loop: number): Instant {
 		const start = this.#zero.saturatingAdd(this.#duration.mul(loop));

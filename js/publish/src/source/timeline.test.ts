@@ -54,7 +54,7 @@ describe("Timeline", () => {
 	test("keeps a negative file timestamp signed until it lands on the clock", () => {
 		const timeline = new Timeline(ZERO, span(10));
 
-		// Audio priming an edit list shifts before zero lands before the anchor, not at an error.
+		// A sample stamped before the span's start lands before the anchor, not at an error.
 		expect(timeline.at(-20_000, 0)).toEqual(at(980_000));
 		expect(timeline.at(-20_000, 1)).toEqual(at(10_980_000));
 		// Past the clock's origin it saturates there.
@@ -88,12 +88,23 @@ describe("Timeline", () => {
 		expect(new Timeline(ZERO, span(0)).position(at(26_000_000))).toEqual({ micros: 25_000_000, loop: 0 });
 	});
 
+	test("anchors a negative start, such as audio priming an edit list shifts before zero", () => {
+		const timeline = new Timeline(ZERO, { start: -0.02, end: 10 });
+
+		expect(timeline.at(-20_000, 0)).toEqual(ZERO);
+		expect(timeline.at(0, 0)).toEqual(at(1_020_000));
+		expect(timeline.at(-20_000, 1)).toEqual(at(11_020_000));
+		expect(timeline.position(at(11_030_000))).toEqual({ micros: -10_000, loop: 1 });
+	});
+
 	// An MPEG-TS PTS starts wherever the recording did, which must not delay the first pass.
 	test("anchors the span's start rather than zero", () => {
 		const timeline = new Timeline(ZERO, { start: 120, end: 121 });
 
 		expect(timeline.at(120_000_000, 0)).toEqual(ZERO);
+		// A track starting later keeps its offset from the earliest on every pass.
 		expect(timeline.at(120_500_000, 0)).toEqual(at(1_500_000));
+		expect(timeline.at(120_500_000, 1)).toEqual(at(2_500_000));
 		expect(timeline.at(120_000_000, 1)).toEqual(at(2_000_000));
 		expect(timeline.position(at(2_250_000))).toEqual({ micros: 120_250_000, loop: 1 });
 	});
