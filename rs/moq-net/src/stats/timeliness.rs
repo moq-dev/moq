@@ -179,9 +179,13 @@ impl Arrivals {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`].
+	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`]. One completing
+	/// while no track ingests, of a group still arriving as its track was released, starts none.
 	pub(super) fn arrived(&self, now: Instant) -> bool {
 		let mut arrived = self.lock();
+		if arrived.ingesting == 0 {
+			return false;
+		}
 		let stalled = arrived
 			.last
 			.is_some_and(|last| now.saturating_duration_since(last) > STALL);
@@ -369,6 +373,7 @@ mod tests {
 	fn a_paused_publisher_records_a_stall_and_no_drift() {
 		let mut timeliness = Timeliness::default();
 		let arrivals = Arrivals::default();
+		let _video = arrivals.ingest();
 		let start = Instant::now();
 		let mut stalls = 0;
 		// Paused from 10 s to 40 s, then resuming on a timeline re-anchored to real time.
@@ -383,6 +388,7 @@ mod tests {
 	#[test]
 	fn a_sparse_track_is_no_stall_while_another_keeps_pace() {
 		let arrivals = Arrivals::default();
+		let (_video, _data) = (arrivals.ingest(), arrivals.ingest());
 		let start = Instant::now();
 		let at = |ms| start.saturating_add(Duration::from_millis(ms));
 		let mut stalls = 0;
@@ -452,6 +458,8 @@ mod tests {
 		drop(video);
 		assert!(arrivals.arrived(at(2000)), "a track still ingests");
 		drop(captions);
+		// A group still arriving as its track is released completes after.
+		assert!(!arrivals.arrived(at(2500)));
 		// The relay resubscribes a minute later, for a new viewer.
 		let _video = Timing::new(arrivals.clone()).ingesting();
 		assert!(!arrivals.arrived(at(62_000)));
