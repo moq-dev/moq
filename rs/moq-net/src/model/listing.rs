@@ -1321,40 +1321,6 @@ mod tests {
 		assert_eq!(drain(&mut tracks), NONE);
 	}
 
-	/// An abort handle ends a listed track the way its producer's abort does: unlisted, with
-	/// its name free for a new track.
-	#[test]
-	fn an_abort_handle_unlists_the_track_it_ends() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		assert!(!handle.is_closed());
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
-		let _again = broadcast.create_track("a", None).unwrap();
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
-	/// An abort handle keeps no track open: once every producer dropped, the track closed and
-	/// the handle does nothing.
-	#[test]
-	fn an_abort_handle_keeps_no_dropped_track_alive() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		drop(a);
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
-		assert_eq!(drain(&mut tracks), NONE);
-	}
-
 	#[test]
 	fn a_staged_track_is_listed_until_dropped_uncommitted() {
 		let broadcast = Info::new().produce();

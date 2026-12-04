@@ -355,8 +355,10 @@ impl Producer {
 		drop(unlist);
 	}
 
-	/// End the track with an error.
-	pub fn abort(self, err: Error) {
+	/// End the track with an error, for a session or relay resetting it on the wire.
+	///
+	/// Publishers stop a track by dropping it instead, which carries no error.
+	pub(crate) fn abort(self, err: Error) {
 		let unlist = self.state.lock().end(Err(err));
 		drop(unlist);
 	}

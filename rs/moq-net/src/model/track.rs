@@ -7318,7 +7318,9 @@ impl Producer {
 		self.state.read().declared()
 	}
 
-	/// Abort the track with the given error.
+	/// Abort the track with the given error, for a session or relay resetting it on the wire.
+	///
+	/// Publishers stop a track by dropping it instead, which carries no error.
 	///
 	/// Consumes the handle, since nothing can be written to an aborted track. Consumers
 	/// still draining get the finished groups, then the abort error. Open groups, fetched
@@ -7333,7 +7335,8 @@ impl Producer {
 	///
 	/// [`finish`](Self::finish) is deliberately not terminal: it declares the final
 	/// key, and lower-numbered groups may still be written afterwards.
-	pub fn abort(self, err: Error) -> Result<()> {
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort(self, err: Error) -> Result<()> {
 		// Unlisted first, so the track leaves the listing before its name is free again.
 		self.alive.unlist(false);
 		commit_abort(self.modify()?, err, None).abort();
@@ -7347,47 +7350,6 @@ impl Producer {
 		self.alive.unlist(false);
 		commit_abort(self.modify()?, err, Some(retry)).abort();
 		Ok(())
-	}
-
-	/// End the track as dropping its last producer does, except it is never asked for again: a
-	/// track nobody wants closes cleanly at its live edge, and one a reader still wants aborts
-	/// with [`Error::Dropped`]. A track whose end was declared ([`finish_at`](Self::finish_at))
-	/// is sealed at that end instead of aborted, so its readers end cleanly.
-	///
-	/// For a producer whose content the track's next producer could not continue, such as a log
-	/// riding one group, where dropping would hand a reader still wanting the track to that next
-	/// producer. Decided under the lock a reader joins the track under, so one joining after
-	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
-	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
-	pub fn abandon(self) {
-		// Unlisted first, so the track leaves the listing before its name is free again. It
-		// finished if its producer declared its end.
-		let finished = self.state.read().outcome.end().is_some();
-		self.alive.unlist(finished);
-		// Publishing ends either way, and a closed track can't release it later.
-		if let Ok(mut state) = self.state.write() {
-			state.release_ingress();
-		}
-		match self.state.write_unwanted() {
-			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
-			kio::Unwanted::Wanted => {
-				let Ok(mut state) = self.modify() else { return };
-				match std::mem::take(&mut state.outcome) {
-					// As at a drop: groups still missing below the declared end can no longer
-					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
-					Outcome::Ending(end) => {
-						state.outcome = Outcome::Sealed(end);
-						state.close_cache();
-						state.close();
-					}
-					outcome => {
-						state.outcome = outcome;
-						commit_abort(state, Error::Dropped, None).abort();
-					}
-				}
-			}
-			kio::Unwanted::Closed => {}
-		}
 	}
 
 	/// Abort an unwanted track, returning the producer unchanged if consumers remain.
@@ -7490,12 +7452,6 @@ impl Producer {
 	/// Create a weak reference that doesn't prevent auto-close.
 	pub(super) fn weak(&self) -> TrackWeak {
 		TrackWeak::new(self.name.clone(), &self.state)
-	}
-
-	/// A handle that aborts the track without keeping it open, for an owner that hands this
-	/// producer out and must end the track on its own shutdown.
-	pub fn abort_handle(&self) -> AbortHandle {
-		AbortHandle(Arc::downgrade(&self.alive))
 	}
 
 	/// Create a [`Demand`]: a cloneable, watch-only handle to this track's
@@ -7675,11 +7631,10 @@ impl Finished {
 		self.producer.create_empty(group)
 	}
 
-	/// Abort the track with the given error; see [`Producer::abort`].
-	///
-	/// Once every group below the end finished, readers still get the clean end
-	/// [`Producer::finish`] declared.
-	pub fn abort(self, err: Error) -> Result<()> {
+	/// Abort the track as a session resetting a finished copy does, for tests; see
+	/// [`Producer::abort`].
+	#[cfg(test)]
+	pub(crate) fn abort(self, err: Error) -> Result<()> {
 		self.producer.abort(err)
 	}
 
@@ -8306,33 +8261,6 @@ impl EdgesBench {
 			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
-	}
-}
-
-/// Aborts a track without keeping it open, from [`Producer::abort_handle`].
-///
-/// Holding one neither keeps the track alive nor counts as its producer, so a track whose
-/// producers all dropped closes as usual and the handle then does nothing.
-#[derive(Clone)]
-pub struct AbortHandle(std::sync::Weak<Alive>);
-
-impl AbortHandle {
-	/// Whether the track closed: aborted, or every producer gone.
-	pub fn is_closed(&self) -> bool {
-		self.0.upgrade().is_none_or(|alive| alive.state.is_closed())
-	}
-
-	/// Abort the track with `err`, as [`Producer::abort`] does, unless it already closed.
-	pub fn abort(&self, err: Error) {
-		let Some(alive) = self.0.upgrade() else {
-			return;
-		};
-		// Unlisted first, as `Producer::abort` does, so the name is free only once it left.
-		alive.unlist(false);
-		let Ok(state) = alive.state.write() else {
-			return;
-		};
-		commit_abort(state, err, None).abort();
 	}
 }
 
@@ -26810,27 +26738,6 @@ mod test {
 
 		// A group never produced below a later one is given up, and the end is clean.
 		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "group 2"]);
-	}
-
-	/// Abandoning a track a reader wants keeps the end it declared, as a drop does, even while
-	/// a clone survives: the reader ends cleanly short of it rather than with `Dropped`.
-	#[test]
-	#[cfg(feature = "async")]
-	fn an_abandon_keeps_a_declared_end() {
-		let mut producer = track_producer("test", Info::timed());
-		producer
-			.create_empty(group::Info { start: 0 })
-			.unwrap()
-			.finish()
-			.unwrap();
-		producer.finish_at(Position::group(3)).unwrap();
-
-		let mut ordered = producer.subscribe(replay()).ordered();
-		let kept = producer.clone();
-		producer.abandon();
-
-		assert_eq!(items(&mut ordered), ["group 0"]);
-		assert!(kept.is_closed());
 	}
 
 	/// A finished track ends both readers with nothing left in range, whether the range
