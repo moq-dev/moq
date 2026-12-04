@@ -369,7 +369,9 @@ class InventoryTest(unittest.TestCase):
             esac
         """,
         )
-        self.write("rs/justfile", RS + "\n    slow:\n        sh/group.sh sweep\n\n    fast:\n        sh/group.sh quick\n")
+        self.write(
+            "rs/justfile", RS + "\n    slow:\n        sh/group.sh sweep\n\n    fast:\n        sh/group.sh quick\n"
+        )
         self.write("justfile", JUSTFILE + "        just rs fast\n")
         orphans = self.orphans()
         self.assertIn("recipe rs::slow", orphans)
@@ -442,7 +444,9 @@ class InventoryTest(unittest.TestCase):
         self.write("rs/tool/src/main.rs", "mod shared;\nfn main() {}\n")
         self.write("rs/tool/src/shared.rs", '#[test]\n#[ignore = "slow"]\nfn sweep() {}\n')
         orphans, _ = module.inventory(self.root)
-        self.assertEqual([where for key, where in orphans if key == "ignore tool::shared::sweep"], ["rs/tool/src/shared.rs:2"])
+        self.assertEqual(
+            [where for key, where in orphans if key == "ignore tool::shared::sweep"], ["rs/tool/src/shared.rs:2"]
+        )
 
     def test_a_bun_workspace_covers_its_tests_once_its_runner_is_reached(self):
         self.write("package.json", '{"workspaces": ["js/net"]}')

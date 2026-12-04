@@ -352,8 +352,9 @@ def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
         if isinstance(node, ast.If) and labels(node.test) is not None:
             while True:
                 branches.append((labels(node.test), node.body))
-                if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) and labels(node.orelse[0].test) is not None:
-                    node = node.orelse[0]
+                chained = node.orelse[0] if len(node.orelse) == 1 else None
+                if isinstance(chained, ast.If) and labels(chained.test) is not None:
+                    node = chained
                     continue
                 if node.orelse:
                     branches.append((["*"], node.orelse))
@@ -371,9 +372,7 @@ def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
         return set(range(nodes[0].lineno, nodes[-1].end_lineno + 1))
 
     source = text.splitlines()
-    functions = {
-        node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     names = defaultdict(set)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
@@ -390,7 +389,7 @@ def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
                     stack.append(span([functions[name]]))
         return "\n".join(source[line - 1] for line in sorted(lines))
 
-    top = set().union(*(span([node]) for node in tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))))
+    top = set().union(*(span([node]) for node in tree.body if node not in functions.values()))
     return reach(top, set()), [[(labels, reach(span(body), span(body))) for labels, body in branches]]
 
 
@@ -587,7 +586,8 @@ class Graph:
                 # A mention that is not a command may pass any argument.
                 calls = arguments[path] if runs and len(arguments[path]) == count else None
                 for key, part in self.select(path, calls):
-                    if (path, key) in seen or (skip and any((path, key, build) in self.walked for build in (False, True))):
+                    walked = any((path, key, build) in self.walked for build in (False, True))
+                    if (path, key) in seen or (skip and walked):
                         continue
                     seen.add((path, key))
                     pending.append((part, path))
