@@ -792,6 +792,8 @@ pub(crate) struct TrackState {
 	// The track's timeline at ingest, which the live groups metered against `ingress`
 	// sample. Empty until an ingress scope is attached.
 	timing: stats::Timing,
+	// Counts the track among its broadcast's ingesting ones while `ingress` is attached.
+	ingesting: stats::Ingesting,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -3960,11 +3962,13 @@ impl TrackState {
 	fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
 		self.timing = stats::Timing::default();
+		self.ingesting = stats::Ingesting::default();
 	}
 
 	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
 	fn attach_ingress(&mut self, scope: stats::Scope) {
 		self.timing = scope.timing();
+		self.ingesting = self.timing.ingesting();
 		self.ingress = scope;
 	}
 

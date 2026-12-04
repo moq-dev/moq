@@ -140,6 +140,22 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 	});
 });
 
+test("ingress timeliness decodes, a missing bucket or counter reading zero", () => {
+	const traffic = TrafficSchema.parse({ drift: { "50ms": 900, "2s": 40 }, timestamp_regressions: 2, stalls: 1 });
+	expect(traffic.drift).toEqual({
+		"50ms": 900,
+		"100ms": 0,
+		"250ms": 0,
+		"500ms": 0,
+		"1s": 0,
+		"2s": 40,
+		"5s": 0,
+		inf: 0,
+	});
+	expect(traffic).toMatchObject({ timestamp_regressions: 2, stalls: 1 });
+	expect(TrafficSchema.parse({}).drift.inf).toBe(0);
+});
+
 test("a path reads since when each side holds it announced", () => {
 	const usage = UsageSchema.parse({
 		subscriber: { announces_started: 1 },

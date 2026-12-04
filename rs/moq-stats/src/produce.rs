@@ -1249,8 +1249,6 @@ impl BucketTrack {
 	}
 }
 
-/// Each prefix of `path` from the root down to `path` itself, paired with the
-/// next segment below it (`None` at `path`). An escaped `/` stays in its segment.
 /// `traffic` as a bucket track's per-path row carries it: without the ingress timeliness
 /// counters, which the totals and prefix tracks report, so a row per path stays small.
 fn path_row(mut traffic: Traffic) -> Traffic {
@@ -1260,6 +1258,8 @@ fn path_row(mut traffic: Traffic) -> Traffic {
 	traffic
 }
 
+/// Each prefix of `path` from the root down to `path` itself, paired with the
+/// next segment below it (`None` at `path`). An escaped `/` stays in its segment.
 fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 	let mut parts = moq_net::path::parts(path);
 	let mut end = Some(0);

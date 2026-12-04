@@ -9,6 +9,18 @@ const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object
 /** Payload a subscriber skipped for falling behind its delay budget. */
 export const ContentSchema = zeros({ bytes: counter, frames: counter, groups: counter });
 
+/** Bytes by a sampled media-time value, one bucket per upper edge, the last open above `5s`. */
+export const HistogramSchema = zeros({
+	"50ms": counter,
+	"100ms": counter,
+	"250ms": counter,
+	"500ms": counter,
+	"1s": counter,
+	"2s": counter,
+	"5s": counter,
+	inf: counter,
+});
+
 /** Cumulative traffic counters for one slice of a node's traffic; a live count is `*_started - *_ended`. */
 export const TrafficSchema = zeros({
 	announces_started: counter,
@@ -25,6 +37,12 @@ export const TrafficSchema = zeros({
 	datagrams: counter,
 	inflated: counter,
 	stale: ContentSchema,
+	// Ingress only: live timed frames' bytes by how late they arrived against their track's
+	// pace, frames below the newest timestamp of the group before theirs, and the
+	// publisher's pauses over a second.
+	drift: HistogramSchema,
+	timestamp_regressions: counter,
+	stalls: counter,
 });
 
 /** Sessions refused before admission, by reason. */

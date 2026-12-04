@@ -98,6 +98,16 @@ export const BucketFrameSchema: ZodMiniObject<{
 				broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 				bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 				datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+				drift: ZodMiniPrefault<ZodMiniObject<{
+					100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					1s: ZodMiniDefault<ZodMiniNumber<number>>;
+					250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					2s: ZodMiniDefault<ZodMiniNumber<number>>;
+					500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					5s: ZodMiniDefault<ZodMiniNumber<number>>;
+					inf: ZodMiniDefault<ZodMiniNumber<number>>;
+				}, $strip>>;
 				fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -107,8 +117,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 					frames: ZodMiniDefault<ZodMiniNumber<number>>;
 					groups: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
+				stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 				subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 				subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+				timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 			subscriber: ZodMiniPrefault<ZodMiniObject<{
 				announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -118,6 +130,16 @@ export const BucketFrameSchema: ZodMiniObject<{
 				broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 				bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 				datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+				drift: ZodMiniPrefault<ZodMiniObject<{
+					100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					1s: ZodMiniDefault<ZodMiniNumber<number>>;
+					250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					2s: ZodMiniDefault<ZodMiniNumber<number>>;
+					500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+					5s: ZodMiniDefault<ZodMiniNumber<number>>;
+					inf: ZodMiniDefault<ZodMiniNumber<number>>;
+				}, $strip>>;
 				fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -127,8 +149,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 					frames: ZodMiniDefault<ZodMiniNumber<number>>;
 					groups: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
+				stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 				subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 				subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+				timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
@@ -139,6 +163,16 @@ export const BucketFrameSchema: ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -148,8 +182,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		sessions: ZodMiniPrefault<ZodMiniObject<{
 			announces_peak: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -216,6 +252,16 @@ export const BucketFrameSchema: ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -225,8 +271,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>>>;
 }, $strip>;
@@ -307,6 +355,16 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -316,8 +374,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		subscriber: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -327,6 +387,16 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -336,8 +406,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>>>;
 	publisher: ZodMiniPrefault<ZodMiniObject<{
@@ -348,6 +420,16 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -357,8 +439,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	sessions: ZodMiniPrefault<ZodMiniObject<{
 		announces_peak: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -425,6 +509,16 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -434,8 +528,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>;
 
@@ -471,6 +567,17 @@ export const FailuresSchema: ZodMiniPrefault<ZodMiniObject<{
 	transport: ZodMiniDefault<ZodMiniNumber<number>>;
 }, $strip>>;
 
+export const HistogramSchema: ZodMiniPrefault<ZodMiniObject<{
+	100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+	1s: ZodMiniDefault<ZodMiniNumber<number>>;
+	250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+	2s: ZodMiniDefault<ZodMiniNumber<number>>;
+	500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+	50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+	5s: ZodMiniDefault<ZodMiniNumber<number>>;
+	inf: ZodMiniDefault<ZodMiniNumber<number>>;
+}, $strip>>;
+
 export interface NodeEvent {
 	active: boolean;
 	node: Path.Valid;
@@ -503,6 +610,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -512,8 +629,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		subscriber: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -523,6 +642,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -532,8 +661,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>>>;
 	publisher: ZodMiniPrefault<ZodMiniObject<{
@@ -544,6 +675,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -553,8 +694,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
 		announced: ZodMiniPrefault<ZodMiniObject<{
@@ -569,6 +712,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -578,8 +731,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		subscriber: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -589,6 +744,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -598,8 +763,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
 	subscriber: ZodMiniPrefault<ZodMiniObject<{
@@ -610,6 +777,16 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -619,8 +796,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>>;
 
@@ -638,6 +817,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -647,8 +836,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		subscriber: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -658,6 +849,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -667,8 +868,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>>>;
 	publisher: ZodMiniPrefault<ZodMiniObject<{
@@ -679,6 +882,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -688,8 +901,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
 		announced: ZodMiniPrefault<ZodMiniObject<{
@@ -704,6 +919,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -713,8 +938,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 		subscriber: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -724,6 +951,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 			bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+			drift: ZodMiniPrefault<ZodMiniObject<{
+				100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				1s: ZodMiniDefault<ZodMiniNumber<number>>;
+				250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				2s: ZodMiniDefault<ZodMiniNumber<number>>;
+				500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+				5s: ZodMiniDefault<ZodMiniNumber<number>>;
+				inf: ZodMiniDefault<ZodMiniNumber<number>>;
+			}, $strip>>;
 			fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -733,8 +970,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 				frames: ZodMiniDefault<ZodMiniNumber<number>>;
 				groups: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
+			stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+			timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
 	subscriber: ZodMiniPrefault<ZodMiniObject<{
@@ -745,6 +984,16 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -754,8 +1003,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>;
 
@@ -955,6 +1206,16 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -964,8 +1225,10 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	sessions: ZodMiniPrefault<ZodMiniObject<{
 		announces_peak: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1032,6 +1295,16 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1041,8 +1314,10 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>>;
 
@@ -1055,6 +1330,16 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1064,8 +1349,10 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	sessions: ZodMiniPrefault<ZodMiniObject<{
 		announces_peak: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1132,6 +1419,16 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1141,8 +1438,10 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>;
 
@@ -1156,6 +1455,16 @@ export const TrafficSchema: ZodMiniPrefault<ZodMiniObject<{
 	broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 	bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 	datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+	drift: ZodMiniPrefault<ZodMiniObject<{
+		100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+		1s: ZodMiniDefault<ZodMiniNumber<number>>;
+		250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+		2s: ZodMiniDefault<ZodMiniNumber<number>>;
+		500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+		50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+		5s: ZodMiniDefault<ZodMiniNumber<number>>;
+		inf: ZodMiniDefault<ZodMiniNumber<number>>;
+	}, $strip>>;
 	fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 	frames: ZodMiniDefault<ZodMiniNumber<number>>;
 	groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1165,8 +1474,10 @@ export const TrafficSchema: ZodMiniPrefault<ZodMiniObject<{
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
+	stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 	subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 	subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+	timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 }, $strip>>;
 
 export type Usage = infer<typeof UsageSchema>;
@@ -1184,6 +1495,16 @@ export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1193,8 +1514,10 @@ export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	subscriber: ZodMiniPrefault<ZodMiniObject<{
 		announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1204,6 +1527,16 @@ export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
 		broadcasts_started: ZodMiniDefault<ZodMiniNumber<number>>;
 		bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		datagrams: ZodMiniDefault<ZodMiniNumber<number>>;
+		drift: ZodMiniPrefault<ZodMiniObject<{
+			100ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			1s: ZodMiniDefault<ZodMiniNumber<number>>;
+			250ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			2s: ZodMiniDefault<ZodMiniNumber<number>>;
+			500ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			50ms: ZodMiniDefault<ZodMiniNumber<number>>;
+			5s: ZodMiniDefault<ZodMiniNumber<number>>;
+			inf: ZodMiniDefault<ZodMiniNumber<number>>;
+		}, $strip>>;
 		fetches: ZodMiniDefault<ZodMiniNumber<number>>;
 		frames: ZodMiniDefault<ZodMiniNumber<number>>;
 		groups: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1213,8 +1546,10 @@ export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
 			frames: ZodMiniDefault<ZodMiniNumber<number>>;
 			groups: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
+		stalls: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
+		timestamp_regressions: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 }, $strip>>;
 

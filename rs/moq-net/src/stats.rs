@@ -196,9 +196,9 @@ pub use outcomes::{Failure, Failures, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
-pub(crate) use timeliness::Timing;
 use timeliness::{Arrivals, HistogramCounters};
 pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
+pub(crate) use timeliness::{Ingesting, Timing};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
 ///
@@ -612,8 +612,9 @@ pub struct Traffic {
 	pub timestamp_regressions: u64,
 	/// Ingress only: gaps longer than [`STALL`] between two complete frames of one
 	/// publisher's broadcast, on any of its live timed tracks: a publisher that stopped
-	/// sending. A sparse track is covered by the others; a broadcast whose timed tracks
-	/// all send less often than that counts each gap.
+	/// sending. Only while one of its tracks ingests throughout: a gap while none does, as
+	/// on a relay between viewers, is none. A sparse track is covered by the others it
+	/// ingests beside; one ingesting alone, a lone viewer's captions say, counts each gap.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub stalls: u64,
 }
@@ -2093,24 +2094,31 @@ impl Meter {
 		self.counters.as_ref().map(|c| self.side.counters(c))
 	}
 
-	/// The ingress counters a live group's frames sample the track's timeline into.
-	fn timeliness(&self) -> Option<&Counters> {
-		self.counters().filter(|_| matches!(self.side, Side::Subscriber))
-	}
-
 	/// A frame of group `group` opened at `timestamp` on a live track's `timing`: count it
 	/// in `timestamp_regressions` if it falls below the newest timestamp of the group
 	/// before it. Called before the group checks the frame, so a frame it refuses for
-	/// going backwards still counts.
+	/// going backwards still counts. A `timing` is only ever an ingress scope's, so this
+	/// meter is the ingress one.
 	pub(crate) fn opened(&self, timing: &Timing, group: u64, timestamp: Timestamp) {
 		if timestamp.scale().is_none() {
 			return;
 		}
-		let (Some(counters), Some(mut timeliness)) = (self.timeliness(), timing.lock()) else {
+		let (Some(counters), Some(timeliness)) = (self.counters(), timing.lock()) else {
 			return;
 		};
-		if timeliness.opened(group, timestamp.value()) {
+		if timeliness.regressed(group, timestamp.value()) {
 			counters.timestamp_regressions.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// The group accepted the frame [opened](Self::opened) at `timestamp`: it raises the
+	/// newest timestamp the group after it is compared with.
+	pub(crate) fn accepted(&self, timing: &Timing, group: u64, timestamp: Timestamp) {
+		if timestamp.scale().is_none() || self.counters().is_none() {
+			return;
+		}
+		if let Some(mut timeliness) = timing.lock() {
+			timeliness.accepted(group, timestamp.value());
 		}
 	}
 
@@ -2118,13 +2126,13 @@ impl Meter {
 	/// record its drift, and a stall if the broadcast's previous frame on any track
 	/// completed more than [`STALL`] before.
 	pub(crate) fn completed(&self, timing: &Timing, timestamp: Timestamp, bytes: u64, now: Instant) {
-		let Ok(media) = timestamp.as_micros() else {
-			return;
-		};
 		if timestamp.scale().is_none() {
 			return;
 		}
-		let (Some(counters), Some(mut timeliness)) = (self.timeliness(), timing.lock()) else {
+		let Ok(media) = timestamp.as_micros() else {
+			return;
+		};
+		let (Some(counters), Some(mut timeliness)) = (self.counters(), timing.lock()) else {
 			return;
 		};
 		let drift = timeliness.completed(media, now);

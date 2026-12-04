@@ -4,7 +4,7 @@
 use std::{
 	collections::{BTreeMap, VecDeque},
 	sync::{
-		Arc, Mutex, PoisonError,
+		Arc, Mutex, MutexGuard, PoisonError,
 		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
@@ -161,21 +161,59 @@ impl HistogramCounters {
 }
 
 /// When one publisher session's broadcast last completed a live timed frame, on any of
-/// its tracks: shared by the broadcast's ingress scope and every track it meters, so a
-/// sparse track never reads as a stall while another keeps pace.
+/// its tracks, and how many of its tracks ingest now: shared by the broadcast's ingress
+/// scope and every track it meters, so a sparse track never reads as a stall while
+/// another keeps pace. A gap while none ingests, as when a relay between viewers drops
+/// its upstream subscriptions, is no stall.
 #[derive(Clone, Default)]
-pub(super) struct Arrivals(Arc<Mutex<Option<Instant>>>);
+pub(super) struct Arrivals(Arc<Mutex<Arrived>>);
+
+#[derive(Default)]
+struct Arrived {
+	last: Option<Instant>,
+	ingesting: usize,
+}
 
 impl Arrivals {
+	fn lock(&self) -> MutexGuard<'_, Arrived> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`].
 	pub(super) fn arrived(&self, now: Instant) -> bool {
-		let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-		let stalled = last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
+		let mut arrived = self.lock();
+		let stalled = arrived
+			.last
+			.is_some_and(|last| now.saturating_duration_since(last) > STALL);
 		// Frames of different tracks complete on their own tasks, so `now` may run behind.
-		if last.is_none_or(|last| now > last) {
-			*last = Some(now);
+		if arrived.last.is_none_or(|last| now > last) {
+			arrived.last = Some(now);
 		}
 		stalled
+	}
+
+	/// One more track of the broadcast ingests, until the guard drops.
+	fn ingest(&self) -> Ingesting {
+		self.lock().ingesting += 1;
+		Ingesting(Some(self.clone()))
+	}
+}
+
+/// One track of a broadcast ingesting, from its ingress scope's attach to its release.
+/// Once none does, the broadcast's next frame starts a new gap. Empty by default.
+#[derive(Default)]
+pub(crate) struct Ingesting(Option<Arrivals>);
+
+impl Drop for Ingesting {
+	fn drop(&mut self) {
+		let Some(arrivals) = &self.0 else {
+			return;
+		};
+		let mut arrived = arrivals.lock();
+		arrived.ingesting -= 1;
+		if arrived.ingesting == 0 {
+			arrived.last = None;
+		}
 	}
 }
 
@@ -199,6 +237,12 @@ impl Timing {
 	pub(super) fn broadcast(&self) -> Option<&Arrivals> {
 		self.0.as_ref().map(|shared| &shared.1)
 	}
+
+	/// The track this timeline belongs to ingests, until the guard drops: held by the
+	/// track, not by its groups, which a cache keeps after the track stops.
+	pub(crate) fn ingesting(&self) -> Ingesting {
+		self.broadcast().map(Arrivals::ingest).unwrap_or_default()
+	}
 }
 
 /// What one track's timeline has seen: a window of its lowest arrival offsets, and its
@@ -218,12 +262,16 @@ impl Timeliness {
 	/// A frame of group `group` opened at `timestamp`, in its track's timescale: whether
 	/// it falls below the newest timestamp of the group before it. Frames within a group
 	/// are not compared, since B-frame reordering makes them non-monotonic there.
-	pub(super) fn opened(&mut self, group: u64, timestamp: u64) -> bool {
-		let regressed = self
-			.groups
+	pub(super) fn regressed(&self, group: u64, timestamp: u64) -> bool {
+		self.groups
 			.range(..group)
 			.next_back()
-			.is_some_and(|(_, &newest)| timestamp < newest);
+			.is_some_and(|(_, &newest)| timestamp < newest)
+	}
+
+	/// A frame of group `group` at `timestamp` that the group accepted: it raises the
+	/// group's newest, which a refused frame must not, or it would set the next group's bar.
+	pub(super) fn accepted(&mut self, group: u64, timestamp: u64) {
 		if let Some(newest) = self.groups.get_mut(&group) {
 			*newest = (*newest).max(timestamp);
 		} else if self.groups.len() < GROUPS || self.groups.first_key_value().is_some_and(|(&first, _)| first < group) {
@@ -232,7 +280,6 @@ impl Timeliness {
 				self.groups.pop_first();
 			}
 		}
-		regressed
 	}
 
 	/// A frame at `timestamp` microseconds of media time completed at `now`: how late it
@@ -350,32 +397,65 @@ mod tests {
 		assert!(arrivals.arrived(at(11_100)), "every track silent for over a second");
 	}
 
+	/// A frame the group accepts: whether it regressed.
+	fn accept(timeliness: &mut Timeliness, group: u64, timestamp: u64) -> bool {
+		let regressed = timeliness.regressed(group, timestamp);
+		timeliness.accepted(group, timestamp);
+		regressed
+	}
+
 	#[test]
 	fn a_regression_counts_across_groups_but_not_within_one() {
 		let mut timeliness = Timeliness::default();
 		// Group 1 reorders its frames, as B-frames do.
 		for timestamp in [1000, 1080, 1040, 1120, 1100] {
-			assert!(!timeliness.opened(1, timestamp));
+			assert!(!accept(&mut timeliness, 1, timestamp));
 		}
 		// Group 2 starts past group 1's newest, and group 3 below group 2's.
-		assert!(!timeliness.opened(2, 1200));
-		assert!(!timeliness.opened(2, 1300));
-		assert!(timeliness.opened(3, 1250));
+		assert!(!accept(&mut timeliness, 2, 1200));
+		assert!(!accept(&mut timeliness, 2, 1300));
+		assert!(accept(&mut timeliness, 3, 1250));
 		// A late frame of an earlier group compares only with the group before it.
-		assert!(!timeliness.opened(1, 1110));
-		assert!(timeliness.opened(2, 1050));
+		assert!(!accept(&mut timeliness, 1, 1110));
+		assert!(accept(&mut timeliness, 2, 1050));
 	}
 
 	#[test]
 	fn only_the_latest_groups_are_kept() {
 		let mut timeliness = Timeliness::default();
 		for group in 0..100 {
-			timeliness.opened(group, group * 100);
+			accept(&mut timeliness, group, group * 100);
 		}
 		assert_eq!(timeliness.groups.len(), GROUPS);
 		// A group older than every one kept has no known predecessor.
-		assert!(!timeliness.opened(10, 0));
+		assert!(!accept(&mut timeliness, 10, 0));
 		assert_eq!(timeliness.groups.len(), GROUPS);
+	}
+
+	#[test]
+	fn a_refused_frame_sets_no_bar_for_the_next_group() {
+		let mut timeliness = Timeliness::default();
+		accept(&mut timeliness, 1, 1000);
+		// Group 1's far-future frame is refused, so it counts against group 0 alone.
+		assert!(!timeliness.regressed(1, 90_000));
+		assert!(!accept(&mut timeliness, 2, 1040));
+	}
+
+	#[test]
+	fn a_gap_while_no_track_ingests_is_no_stall() {
+		let arrivals = Arrivals::default();
+		let start = Instant::now();
+		let at = |ms| start.saturating_add(Duration::from_millis(ms));
+		let video = arrivals.ingest();
+		let captions = arrivals.ingest();
+		assert!(!arrivals.arrived(at(0)));
+		drop(video);
+		assert!(arrivals.arrived(at(2000)), "a track still ingests");
+		drop(captions);
+		// The relay resubscribes a minute later, for a new viewer.
+		let _video = Timing::new(arrivals.clone()).ingesting();
+		assert!(!arrivals.arrived(at(62_000)));
+		assert!(arrivals.arrived(at(64_000)));
 	}
 
 	#[test]
