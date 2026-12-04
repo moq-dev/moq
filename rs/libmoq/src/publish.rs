@@ -1322,7 +1322,7 @@ impl Publish {
 	pub fn track_finish(&mut self, track: Id) -> Result<(), Error> {
 		let id = track;
 		let raw = &self.tracks.get(id).ok_or(Error::TrackNotFound)?.inner;
-		// A refused end leaves the handle, which may still declare a later end or abort.
+		// A failed finish leaves the handle, which may still declare a later end or abort.
 		if raw.finished().is_none() {
 			drop(raw.clone().finish()?);
 		}
