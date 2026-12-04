@@ -59,7 +59,7 @@ impl Request {
 		if !response.status.is_client_error() && !response.status.is_server_error() {
 			return Err(HandshakeError::Status(response.status.as_u16()).into());
 		}
-		let finished = self.connect.reject(response).await?;
+		let (finished, _recv) = self.connect.reject(response).await?;
 		// Either way the connection closes next; a peer that never acknowledges idles out.
 		let _ = kio::clock::timeout(CLOSE_GRACE, finished).await;
 		self.conn.close(H3_NO_ERROR.into(), "");

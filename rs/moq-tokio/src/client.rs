@@ -122,12 +122,6 @@ impl Client {
 			#[cfg(feature = "test-support")]
 			sim,
 		} = config;
-		#[cfg(feature = "test-support")]
-		let (host, network) = match sim {
-			Some(Sim::Host(host)) => (Some(host), None),
-			Some(Sim::Network(network)) => (None, Some(network)),
-			None => (None, None),
-		};
 
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a dial that quietly ignored half of what it was given.
@@ -153,17 +147,17 @@ impl Client {
 			// Every dial goes through the network, so a bound socket would only run its
 			// driver on a real runtime beside the simulator.
 			#[cfg(feature = "test-support")]
-			_ if network.is_some() => None,
+			_ if matches!(sim, Some(Sim::Network(_))) => None,
 			#[cfg(not(feature = "test-support"))]
 			true => Some(crate::quic::Client::new(&config, &quic)?),
 			#[cfg(feature = "test-support")]
-			true => Some(match host {
-				Some(host) => crate::quic::Client::simulated(&config, &quic, host)?,
-				None => crate::quic::Client::new(&config, &quic)?,
+			true => Some(match sim.clone() {
+				Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
+				_ => crate::quic::Client::new(&config, &quic)?,
 			}),
 			// A simulated host reaches its network only over QUIC.
 			#[cfg(feature = "test-support")]
-			false if host.is_some() => return Err(missing_quic_suite()),
+			false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
 			false => None,
 		};
 
@@ -214,7 +208,10 @@ impl Client {
 			#[cfg(test)]
 			prober: None,
 			#[cfg(feature = "test-support")]
-			network,
+			network: match sim {
+				Some(Sim::Network(network)) => Some(network),
+				_ => None,
+			},
 		})
 	}
 

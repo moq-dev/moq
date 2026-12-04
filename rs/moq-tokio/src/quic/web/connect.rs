@@ -66,10 +66,14 @@ impl Connecting {
 		})
 	}
 
-	/// Send an error response, returning its finished stream to wait on its delivery.
-	pub async fn reject(self, response: ConnectResponse) -> Result<crate::quic::driver::send::Finished, super::Error> {
+	/// Send an error response, returning its finished stream to wait on its delivery and the
+	/// request stream, held so the peer sees no STOP_SENDING before the close.
+	pub async fn reject(
+		self,
+		response: ConnectResponse,
+	) -> Result<(crate::quic::driver::send::Finished, crate::quic::driver::recv::Stream), super::Error> {
 		let connect = self.respond(response).await?;
-		Ok(connect.send.finish())
+		Ok((connect.send.finish(), connect.recv))
 	}
 }
 
