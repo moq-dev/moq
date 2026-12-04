@@ -1036,8 +1036,10 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	// The gap FETCHes need history, which a moq-lite-05/06 copy never serves, so every
 	// session runs moq-lite-07, except that a moq-transport peer link carries the
 	// subscriber's session on moq-transport too.
-	// TODO: a moq-lite-07 subscriber behind a moq-transport peer link waits forever on
-	// groups its live subscription never accounts; run it on lite-07 once that is fixed.
+	// TODO: a moq-lite-07 subscriber recovers a gap as one range, which a moq-transport
+	// peer link refuses (it serves history one group per FETCH), so the gap fails rather
+	// than arriving. Run it on lite-07 once quest/m3/ietf-range-fetch.md serves ranges;
+	// tests/integration/transport_peer_history.rs guards that it never hangs meanwhile.
 	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
 	let downstream = match link {

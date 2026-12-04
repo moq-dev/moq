@@ -217,9 +217,9 @@ test.each([Version.DRAFT_06])("a republish restarts the advertisement (version %
 	pair.server.close();
 });
 
-// Delivers `sequences` in the given order, finishes the track (with `error`, if given), and
+// Delivers `sequences` in the given order, finishes the track, and
 // returns the SUBSCRIBE_END the publisher put on the wire.
-async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05, error?: Error): Promise<SubscribeEnd> {
+async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05): Promise<SubscribeEnd> {
 	using clock = manual();
 	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_05);
 	const origin = new OriginProducer();
@@ -247,8 +247,7 @@ async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05,
 		// arrives late opens no stream at all, so there is nothing firmer to wait on.
 		await clock.advance(Duration.ZERO);
 	}
-	if (error) track.fail(error);
-	else track.finish();
+	track.finish();
 	track.close();
 
 	try {
@@ -3581,13 +3580,6 @@ test("lite draft-05: subscribe end is 0 when no groups were produced", async () 
 	expect((await subscribeEnd([])).group).toBe(0n);
 });
 
-// Lite-07 forwards an errored end's error with its boundary, so the subscriber keeps the history.
-test("lite draft-07: subscribe end carries the track's error", async () => {
-	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
-	expect([end.group, end.error]).toEqual([2n, 71]);
-	expect((await subscribeEnd([0, 1], Version.DRAFT_07)).error).toBeUndefined();
-});
-
 // The boundary clears every produced group even when a sequence was skipped.
 test("lite draft-07: subscribe end names the final boundary", async () => {
 	const end = await subscribeEnd([0, 2], Version.DRAFT_07);
@@ -3639,64 +3631,6 @@ test("lite draft-07: subscribe end precedes groups below a declared finish", asy
 	} finally {
 		publisher.close();
 		client.close();
-	}
-});
-
-// Before lite-07 an errored end goes out only as the reset at that end: a clean SUBSCRIBE_END
-// sent early could let the subscriber settle before the reset arrives.
-test("lite draft-06: an errored end is not declared early", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN_06);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_06, randomHop(), origin.consume());
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_06 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_06);
-	if (!server) throw new Error("publisher never accepted the subscribe stream");
-	void publisher.runSubscribe(
-		new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "video", priority: 0 }),
-		server,
-	);
-
-	try {
-		const first = hooks.createEmpty(track, 0n);
-		first.writeFrame(textFrame("hello", Timestamp.fromMillis(0)));
-		first.finish();
-		// An errored end past the live edge, which only a received copy forwards: group 1 is still
-		// to come below it.
-		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
-
-		const start = await decodeSubscribeResponse(client.reader, Version.DRAFT_06);
-		expect("start" in start).toBe(true);
-		const pending = decodeSubscribeResponse(client.reader, Version.DRAFT_06);
-		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(false);
-
-		const second = hooks.createEmpty(track, 1n);
-		second.writeFrame(textFrame("hello", Timestamp.fromMillis(1)));
-		second.finish();
-		await expect(pending).rejects.toBeDefined();
-	} finally {
-		publisher.close();
-		client.close();
-	}
-});
-
-// A subscription capped short of an errored end is owed no error, so its boundary still goes out.
-test("lite draft-06: a subscription capped short of an errored end gets its boundary", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
-	try {
-		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
-		sub.track.fail(new StreamError(StreamCode.app(7)));
-		for (;;) {
-			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("end" in resp)) continue;
-			expect(resp.end.group).toBe(4n);
-			break;
-		}
-	} finally {
-		await sub.close();
 	}
 });
 
@@ -4279,10 +4213,19 @@ test("lite draft-05: a group waiting for a stream slot survives the track finish
 // millisecond. The varint encoder converts with `BigInt`, which throws on a fraction,
 // and `runProbe`'s catch would then close the probe stream for the rest of the
 // session. Drive the real loop so removing the rounding fails this test.
-test("runProbe rounds a fractional smoothedRtt instead of killing the stream", async () => {
+// `estimatedSendRate` is a double as well, so it may be fractional, NaN, or infinite.
+const PROBE_RATES: [string, number, number | undefined][] = [
+	["a whole", 1_000_000, 1_000_000],
+	["a fractional", 1_000_000.6, 1_000_001],
+	["a zero", 0, 1],
+	["a NaN", Number.NaN, undefined],
+	["an infinite", Number.POSITIVE_INFINITY, undefined],
+	["a negative", -5, undefined],
+];
+test.each(PROBE_RATES)("runProbe rounds a fractional smoothedRtt and sanitizes %s send rate", async (_, rate, want) => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN_05, {
-		stats: { estimatedSendRate: 1_000_000, smoothedRtt: 12.34 },
+		stats: { estimatedSendRate: rate, smoothedRtt: 12.34 },
 	});
 	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop());
 
@@ -4299,7 +4242,7 @@ test("runProbe rounds a fractional smoothedRtt instead of killing the stream", a
 		const probe = await clock.drive(ProbeMessage.decodeMaybe(client.reader, Version.DRAFT_05));
 		expect(probe).toBeDefined();
 		expect(probe?.rtt).toBe(12);
-		expect(probe?.bitrate).toBe(1_000_000);
+		expect(probe?.bitrate).toBe(want);
 	} finally {
 		client.close();
 		await probing;

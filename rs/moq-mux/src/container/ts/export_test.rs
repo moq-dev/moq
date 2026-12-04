@@ -13501,3 +13501,135 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 	let _finished = import.finish().unwrap();
 	export.unwrap().await.unwrap()
 }
+
+/// Unpadded MP2, packed as many frames a PES as its 3,584-byte B leaves room for, keeps within B
+/// (ISO 13818-1 2.4.2.6) as a receiver times each packet: between the PCRs around it. The
+/// schedule times a slot's packets only to the slot, so a PES filling B whole would go out before
+/// the last frames of the PES ahead of it leave.
+#[tokio::test(start_paused = true)]
+async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
+	// 96 kb/s stereo at 48 kHz: 1,152 samples, 24 ms and 288 bytes a frame.
+	const FRAME: u64 = 24_000;
+	const LEN: usize = 288;
+	const B: i128 = 3_584;
+	const WRAP: i128 = (1 << 33) * 300;
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track(
+			broadcast.unique_name(".mp2"),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	let mut config = AudioConfig::new(AudioCodec::Mp2, 48_000, 2);
+	config.container = Container::Legacy;
+	catalog
+		.modify(catalog.next_timestamp())
+		.unwrap()
+		.audio
+		.renditions
+		.insert(track.name().to_string(), config);
+	let mut producer = Producer::new(track, HangWire::legacy(Kind::Audio));
+	let mut payload = vec![0; LEN];
+	payload[..4].copy_from_slice(&[0xff, 0xfd, 0x64, 0x00]);
+	for i in 0..250u64 {
+		if i > 0 && i.is_multiple_of(25) {
+			producer.cut(None).unwrap();
+		}
+		producer
+			.write(Frame {
+				timestamp: Timestamp::from_micros(i * FRAME).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(payload.clone()),
+				keyframe: i.is_multiple_of(25),
+			})
+			.unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	let ts = drain(consumer).await;
+
+	// Each PCR (27 MHz, unwrapped) by packet index, and each packet on the audio PID with the
+	// PES bytes it carries.
+	let mut pcrs: Vec<(usize, i128)> = Vec::new();
+	let mut audio: Vec<(usize, i128)> = Vec::new();
+	// Each PES's PTS (27 MHz, its 33 bits as carried), header bytes and first packet.
+	let mut starts: Vec<(i128, i128, usize)> = Vec::new();
+	let mut audio_pid = None;
+	for (index, packet) in ts.chunks(188).enumerate() {
+		let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
+		let mut offset = 4;
+		if packet[3] & 0x20 != 0 {
+			if packet[4] >= 7 && packet[5] & 0x10 != 0 {
+				let b = &packet[6..12];
+				let base = (i128::from(b[0]) << 25)
+					| (i128::from(b[1]) << 17)
+					| (i128::from(b[2]) << 9)
+					| (i128::from(b[3]) << 1)
+					| (i128::from(b[4]) >> 7);
+				let mut ticks = base * 300 + ((i128::from(b[4] & 1) << 8) | i128::from(b[5]));
+				if let Some(&(_, last)) = pcrs.last() {
+					ticks += (last - ticks + WRAP / 2).div_euclid(WRAP) * WRAP;
+				}
+				pcrs.push((index, ticks));
+			}
+			offset += 1 + usize::from(packet[4]);
+		}
+		if packet[3] & 0x10 == 0 || offset >= 188 {
+			continue;
+		}
+		let body = &packet[offset..];
+		if packet[1] & 0x40 != 0 && body.starts_with(&[0, 0, 1, 0xc0]) {
+			let q = &body[9..14];
+			let pts = (i128::from((q[0] >> 1) & 7) << 30)
+				| (i128::from(q[1]) << 22)
+				| (i128::from(q[2] >> 1) << 15)
+				| (i128::from(q[3]) << 7)
+				| (i128::from(q[4]) >> 1);
+			starts.push((pts * 300, 9 + i128::from(body[8]), audio.len()));
+			audio_pid = Some(pid);
+		}
+		if audio_pid == Some(pid) {
+			audio.push((index, body.len() as i128));
+		}
+	}
+	assert!(pcrs.len() > 10, "too few PCRs: {}", pcrs.len());
+	// A packet arrives where the PCRs around it put it, at the edge segment's slope past them.
+	let at = |index: usize| -> i128 {
+		let k = pcrs.partition_point(|&(i, _)| i <= index).clamp(1, pcrs.len() - 1);
+		let ((i0, t0), (i1, t1)) = (pcrs[k - 1], pcrs[k]);
+		t0 + (t1 - t0) * (index as i128 - i0 as i128) / (i1 as i128 - i0 as i128)
+	};
+
+	// Bytes enter B as each packet arrives; each frame leaves at its decode time, the PES header
+	// with the first.
+	let mut removals: Vec<(i128, i128)> = Vec::new();
+	for (n, &(pts, header, first)) in starts.iter().enumerate() {
+		let end = starts.get(n + 1).map_or(audio.len(), |next| next.2);
+		let bytes: i128 = audio[first..end].iter().map(|&(_, bytes)| bytes).sum();
+		let frames = (bytes - header) / LEN as i128;
+		assert_eq!(frames * LEN as i128 + header, bytes, "PES {n} carries whole frames");
+		let time = at(audio[first].0);
+		let pts = pts + (time - pts + WRAP / 2).div_euclid(WRAP) * WRAP;
+		for k in 0..frames {
+			let size = LEN as i128 + if k == 0 { header } else { 0 };
+			removals.push((pts + k * i128::from(FRAME) * 27, size));
+		}
+	}
+	removals.sort();
+	assert!(removals.len() >= 200, "too few frames decoded: {}", removals.len());
+
+	let (mut arrived, mut removed, mut next, mut peak) = (0, 0, 0, 0);
+	for &(index, bytes) in &audio {
+		let time = at(index);
+		while next < removals.len() && removals[next].0 <= time {
+			removed += removals[next].1;
+			next += 1;
+		}
+		arrived += bytes;
+		peak = peak.max(arrived - removed);
+	}
+	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
+}

@@ -68,8 +68,10 @@ segment. Within one broadcast prefix:
 - Data objects are keyed by their first group's start and frame index. On a
   timed track a group's start is its time, so the sorted key listing is the
   index, with no manifest or timeline object.
-- Each track's `end` records its final position or stream error. The broadcast's
-  `.end` marks the recording complete, after its track markers are written.
+- Each track's `end` records the final position of a clean end. A track that
+  stopped without finishing has none, and replay ends it cleanly after its
+  newest stored group, so everything recorded stays playable. The broadcast's
+  `.end` marks the recording complete.
 
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting

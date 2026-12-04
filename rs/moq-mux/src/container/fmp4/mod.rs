@@ -12,6 +12,7 @@ mod import;
 pub(crate) mod metadata;
 mod muxer;
 mod sample;
+pub mod stats;
 mod text;
 
 pub use export::*;

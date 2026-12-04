@@ -4717,6 +4717,53 @@ mod tests {
 		test.listed("video0", 21).await;
 	}
 
+	// A publisher giving its track up mid-playlist with NotFound, as a retired transcode rung
+	// does, leaves each listed segment served or missing (a 404), never failed (a 500).
+	#[tokio::test(start_paused = true)]
+	async fn a_track_given_up_mid_playlist_answers_its_listed_segments_as_missing() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		for sequence in 0..2 {
+			video0.gop(sequence);
+		}
+		// Segment 2's group ended, as a listed segment's always has, and the cache let it go, so
+		// serving it asks the track that gives up, as a relay's copy asks upstream.
+		let _requests = video0.track.requests();
+		let frame = vp8_frame(4_000_000, true);
+		let lost = create_with(
+			&video0.track,
+			hang::container::Frame {
+				timestamp: frame.timestamp,
+				payload: frame.payload,
+			},
+		)
+		.finish()
+		.unwrap();
+		let _next = video0.open(6_000);
+		let listed = numbers(&test.listed("video0", 2).await);
+		assert_eq!(listed, [0, 1, 2]);
+
+		let rendition = test.rendition("video0");
+		let id = |segment| segments::Id {
+			generation: None,
+			tag: rendition.tag().to_string(),
+			at: segments::At::Sequence(segment),
+		};
+		moq_net::fuzz::evict(lost);
+		video0
+			.track
+			.clone()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+			.unwrap();
+		for segment in listed {
+			let got = rendition.segment(&id(segment)).await;
+			match segment {
+				2 => assert!(matches!(got, Ok(None)), "segment 2 is missing: {got:?}"),
+				_ => assert!(matches!(got, Ok(Some(_))), "segment {segment} is held: {got:?}"),
+			}
+		}
+	}
+
 	// A peek picks the segment `next` yields: if its media is lost in between, `next` fails rather
 	// than yield a later segment than the caller reserved for.
 	#[tokio::test(start_paused = true)]

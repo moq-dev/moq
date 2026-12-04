@@ -80,9 +80,6 @@ impl Default for Options {
 /// track.
 pub struct Producer {
 	encoder: Encoder,
-	/// A publish that failed after the codec advanced past its packet, which ended the track with an
-	/// error: every later call reports the cause rather than stamping what follows.
-	failed: Option<Error>,
 	bitrate: moq_net::bandwidth::Rate,
 	input: Input,
 	/// Converts the input layout to the codec's, when they differ.
@@ -91,7 +88,10 @@ pub struct Producer {
 	/// Steers the resampler onto the input's timestamps, for a capture whose device counts
 	/// samples on a clock of its own.
 	drift: Option<Drift>,
-	track: moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+	track: Publish,
+	/// The published track and its name, still watchable once a failure aborted the mux producer.
+	net_track: moq_net::track::Producer,
+	name: String,
 	pending: Vec<f32>,
 	backlog: Backlog,
 	active: bool,
@@ -125,6 +125,27 @@ pub struct Producer {
 	activity: Activity,
 	/// Whether a voice encode declared the end of speech, and drops packets until it resumes.
 	silent: bool,
+}
+
+type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
+
+/// Where a producer publishes: its mux producer, until a publish fails after the codec advanced
+/// past its packet.
+enum Publish {
+	Live(Box<Mux>),
+	/// The mux producer was aborted, which released the catalog rendition: every later call
+	/// reports the cause rather than stamping what follows.
+	Failed(Error),
+}
+
+impl Publish {
+	/// The mux producer, or the cause of the failure that aborted it.
+	fn live(&mut self) -> Result<&mut Mux, Error> {
+		match self {
+			Self::Live(track) => Ok(track.as_mut()),
+			Self::Failed(err) => Err(err.clone()),
+		}
+	}
 }
 
 /// Where a timeline begins: emitted PTS = `at + frames_produced / codec_rate`.
@@ -257,12 +278,13 @@ impl Reserved {
 			reset_pending: false,
 			bitrate,
 			encoder: registered.encoder,
-			failed: None,
 			input: registered.input,
 			remix: registered.remix,
 			resampler: registered.resampler,
 			drift: registered.drift,
-			track: self.track,
+			net_track: self.track.track().clone(),
+			name: self.track.name().to_string(),
+			track: Publish::Live(Box::new(self.track)),
 			pending: Vec::new(),
 			group_samples: registered.group_samples,
 			grouped: 0,
@@ -397,33 +419,39 @@ impl Producer {
 		}
 	}
 
-	/// The cause of an earlier publish failure, which ended the track.
+	/// The cause of an earlier publish failure, which aborted the track.
 	fn check(&self) -> Result<(), Error> {
-		self.failed.clone().map_or(Ok(()), Err)
+		match &self.track {
+			Publish::Live(_) => Ok(()),
+			Publish::Failed(err) => Err(err.clone()),
+		}
 	}
 
-	/// End the track with an error past everything published, so subscribers stop waiting on it
-	/// while this producer is still held. Readers keep every packet published before it.
-	fn fail_track(&mut self) {
-		let _ = self.track.cut(None);
-		let _ = self.track.track().clone().fail(moq_net::StreamError::Internal.into());
+	/// Abort the track and release its catalog rendition, so subscribers stop waiting on it while
+	/// this producer is still held, keeping `cause` for every later call. A local reader already
+	/// draining gets every packet published before the error.
+	fn fail_track(&mut self, cause: Error) {
+		if let Publish::Live(mut track) = std::mem::replace(&mut self.track, Publish::Failed(cause)) {
+			let _ = track.cut(None);
+			(*track).abort(moq_net::StreamError::Internal.into());
+		}
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.
 	pub fn track_name(&self) -> &str {
-		self.track.name()
+		&self.name
 	}
 
 	/// A watch-only handle to the track's subscriber demand, created eagerly so
 	/// subscription state is observable before any frames arrive. Watch it via
 	/// [`wanted`](moq_net::track::Demand::wanted) / [`wanted_changed`](moq_net::track::Demand::wanted_changed).
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.track().demand()
+		self.net_track.demand()
 	}
 
 	#[cfg(any(feature = "capture", test))]
 	pub(crate) fn track(&self) -> &moq_net::track::Producer {
-		self.track.track()
+		&self.net_track
 	}
 
 	/// Whether a [`Kind::Voice`](super::Kind::Voice) encode is sending its talker, or
@@ -449,14 +477,14 @@ impl Producer {
 		let previous = encoder.bitrate();
 		encoder.set_bitrate(bitrate)?;
 		// Advertise the configured target in place, so encoded-byte estimates cannot replace it.
-		if let Err(err) = self.track.set_bitrate(encoder.bitrate().as_bps()) {
+		if let Err(err) = self.track.live()?.set_bitrate(encoder.bitrate().as_bps()) {
 			// Keep the encoder on what the catalog still advertises. It accepted that rate before,
 			// so the publish error is the one to report.
 			let _ = encoder.set_bitrate(previous);
 			return Err(err.into());
 		}
 		self.bitrate = encoder.bitrate();
-		self.track.report_bitrate(self.bitrate);
+		self.track.live()?.report_bitrate(self.bitrate);
 		Ok(())
 	}
 
@@ -488,7 +516,9 @@ impl Producer {
 			* u128::from(self.input.layout.channels())
 			* self.encoder.frame_size() as u128;
 		let scaled = u128::from(samples) * u128::from(self.encoder.codec_rate()) + *remainder;
-		self.track.report_skipped((scaled / denominator) as u64);
+		if let Publish::Live(track) = &self.track {
+			track.report_skipped((scaled / denominator) as u64);
+		}
 		*remainder = scaled % denominator;
 	}
 
@@ -647,7 +677,7 @@ impl Producer {
 		// A break before anything was published, such as history expiring before the first
 		// subscriber, has nothing to separate.
 		if discontinuity && !self.decoder_boundary {
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 			self.decoder_boundary = true;
 		}
 		let encoder = &mut self.encoder;
@@ -673,8 +703,7 @@ impl Producer {
 			// The codec and its timestamp queue already advanced past this packet, so no later
 			// write could stamp what follows: end the producer with the cause.
 			if let Err(err) = self.publish_gated(packet, stamp) {
-				self.fail_track();
-				self.failed = Some(err.clone());
+				self.fail_track(err.clone());
 				return Err(err);
 			}
 		}
@@ -688,7 +717,7 @@ impl Producer {
 		self.backlog.expire(now);
 		// Replayed groups land as fresh arrivals, so only this cut keeps a rejoining live
 		// subscriber from receiving all the retained audio before the live edge.
-		if active && let Some(budget) = self.track.track().subscription().and_then(|sub| replay_budget(&sub)) {
+		if active && let Some(budget) = self.net_track.subscription().and_then(|sub| replay_budget(&sub)) {
 			self.backlog.expire_within(now, budget);
 		}
 		// Live input completes the partial frame within one codec frame, so only idle refreshes expire it.
@@ -705,15 +734,15 @@ impl Producer {
 		// A group ending in priming stays open for the packet that moves on, as `publish` leaves it.
 		if self.active
 			&& !active
-			&& !self.track.needs_keyframe()
+			&& !self.track.live()?.needs_keyframe()
 			&& let Some(end) = self.published
 		{
-			self.track.cut(Some(end))?;
+			self.track.live()?.cut(Some(end))?;
 		}
 		self.active = active;
 		// One codec frame per turn lets capture keep draining while catching up.
 		if active && let Some(raw) = self.backlog.pop() {
-			self.track.history(raw.stamp.start);
+			self.track.live()?.history(raw.stamp.start);
 			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
 		}
 		Ok(())
@@ -744,12 +773,6 @@ impl Producer {
 	#[cfg(any(feature = "capture", test))]
 	pub(crate) fn backlog_deadline(&self) -> Option<std::time::Duration> {
 		self.backlog.deadline()
-	}
-
-	/// Whether unencoded history is still retained.
-	#[cfg(feature = "capture")]
-	pub(crate) fn retains(&self) -> bool {
-		!self.backlog.is_empty()
 	}
 
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
@@ -787,10 +810,10 @@ impl Producer {
 		}
 		if !std::mem::replace(&mut self.silent, true) && !self.decoder_boundary {
 			// Bound a group the join left open where speech ended, so the marker follows it.
-			if !self.track.needs_keyframe() {
-				self.track.cut(Some(stamp.start))?;
+			if !self.track.live()?.needs_keyframe() {
+				self.track.live()?.cut(Some(stamp.start))?;
 			}
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 			self.decoder_boundary = true;
 		}
 		Ok(())
@@ -799,7 +822,7 @@ impl Producer {
 	fn publish(&mut self, encoded: Encoded, stamp: Stamp) -> Result<(), Error> {
 		// Every packet decodes on its own, so a group may start at any of them: the first packet
 		// after a cut opens one. Codecs recover independently after a dropped group.
-		let keyframe = self.track.needs_keyframe();
+		let keyframe = self.track.live()?.needs_keyframe();
 		if keyframe {
 			self.grouped = 0;
 		}
@@ -810,7 +833,7 @@ impl Producer {
 			keyframe,
 			duration: None,
 		};
-		self.track.write(mux_frame)?;
+		self.track.live()?.write(mux_frame)?;
 		self.published = (stamp.end > stamp.start).then_some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
@@ -819,7 +842,7 @@ impl Producer {
 		// continues it. Priming stamped at the floor ends where it starts, as the packet after it
 		// does: group starts strictly increase, so the group stays open for the packet that moves on.
 		if self.grouped >= self.group_samples && stamp.end > stamp.start {
-			self.track.cut(Some(stamp.end))?;
+			self.track.live()?.cut(Some(stamp.end))?;
 		}
 		Ok(())
 	}
@@ -875,7 +898,7 @@ impl Producer {
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
 		// A marker already ends what was published, such as a voice encode's pause.
 		if !self.decoder_boundary {
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 		}
 		self.pending_discontinuity = false;
 		self.decoder_boundary = true;
@@ -889,32 +912,19 @@ impl Producer {
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
 	/// keeps the track and its catalog rendition published, and can still
 	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
-	pub fn finish(self) -> Result<Finished, Error> {
-		self.end(None)
-	}
-
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed: subscribers keep
-	/// every packet published, then get `err` instead of the end of stream.
-	#[cfg(feature = "capture")]
-	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
-		self.end(Some(err))
-	}
-
-	/// Publish everything still held, then end the track with `err` or cleanly.
-	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
+	pub fn finish(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
-			// Every published packet stays readable, then subscribers get an error rather than an
-			// end that would claim the source was published whole: `err` when the source failed.
-			let _ = self
-				.track
-				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));
+			// Subscribers get an error rather than an end that would claim the source was published
+			// whole.
+			self.fail_track(cause.clone());
 			return Err(cause);
 		}
-		let track = match err {
-			None => self.track.finish()?,
-			Some(err) => self.track.fail(err)?,
-		};
-		Ok(Finished { track })
+		match self.track {
+			Publish::Live(track) => Ok(Finished {
+				track: (*track).finish()?,
+			}),
+			Publish::Failed(err) => Err(err),
+		}
 	}
 
 	/// Publish everything the codec, resampler, and backlog still hold.
@@ -922,7 +932,7 @@ impl Producer {
 		// Preserve the final retained history after capture ends, even without live demand.
 		self.active = true;
 		while let Some(raw) = self.backlog.pop() {
-			self.track.history(raw.stamp.start);
+			self.track.live()?.history(raw.stamp.start);
 			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
 		}
 		if self.reset_pending {
@@ -958,7 +968,7 @@ impl Producer {
 		// A gap no full frame carried, such as history expiring right before capture ended,
 		// still separates the final partial frame from the epoch before it.
 		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 			self.decoder_boundary = true;
 		}
 
@@ -981,7 +991,7 @@ impl Producer {
 		}
 		if discard_padding > 0 {
 			Self::publish_terminal(
-				&mut self.track,
+				self.track.live()?,
 				Terminal {
 					packets,
 					end,
@@ -1002,7 +1012,9 @@ impl Producer {
 	/// Abort the track with `err` instead of finishing it, so subscribers see the
 	/// real cause rather than [`moq_net::Error::Dropped`]. Pending samples are dropped.
 	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
+		if let Publish::Live(track) = self.track {
+			(*track).abort(err);
+		}
 	}
 }
 
@@ -1032,9 +1044,8 @@ impl Finished {
 		self.track.demand()
 	}
 
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the end the
-	/// track declared instead once every group below it finished: the clean end after
-	/// [`Producer::finish`], or the capture's error when the source failed.
+	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
 	}
@@ -1127,6 +1138,31 @@ mod tests {
 			packet(&mut reader).await.unwrap().timestamp,
 			Timestamp::from_micros(20_000).unwrap()
 		);
+	}
+
+	/// A packet that fails to publish aborts the track and releases its catalog rendition while the
+	/// producer is still held, and every later call reports the same cause.
+	#[tokio::test]
+	async fn a_failed_publish_releases_the_rendition() {
+		let input = Input::default();
+		let options = Options {
+			config: Config::from_input(super::super::Codec::Pcm, &input),
+			..Options::default()
+		};
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+		let name = producer.track_name().to_owned();
+		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
+
+		// Another handle ends the track, so the next packet has nowhere to go.
+		producer.track().clone().abort(moq_net::Error::App(1)).unwrap();
+		let err = producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap_err();
+		assert!(!catalog.snapshot().audio.renditions.contains_key(&name));
+		let again = producer.write(&pcm_frame(&[0.5; 1920], 20_000)).unwrap_err();
+		assert_eq!(again.to_string(), err.to_string());
+		assert_eq!(producer.track_name(), name);
+		assert!(producer.finish().is_err());
 	}
 
 	/// A renewal served with options that change its track info ends the track with
@@ -1698,7 +1734,7 @@ mod tests {
 			.unwrap();
 		// A full retained frame, then half of one.
 		producer.write(&pcm_frame(&vec![0.1; 2880], 1_020_000)).unwrap();
-		// Past the partial frame's retention too, as when a failed source's history runs out.
+		// Past the partial frame's retention too.
 		producer
 			.set_active(false, Timestamp::from_micros(31_100_000).unwrap())
 			.unwrap();
