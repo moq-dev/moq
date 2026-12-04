@@ -62,8 +62,8 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  			node: minted.node,
 -			source: minted.source,
 +			source: std::mem::ManuallyDrop::new(minted.source),
- 			datagram_requests: minted.datagrams,
- 			dynamic: minted.dynamic,
+ 			datagram_requests: minted.handlers.datagrams,
+ 			dynamic: minted.handlers.tracks,
  			route: minted.route,
 @@ -2695,7 +2698,7 @@ impl kio::Task for SourceServe {
  					let serve = TrackServe {

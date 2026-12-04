@@ -2823,10 +2823,8 @@ struct MintedSource {
 	/// The node every request names (lite-07), or none to let the peer select.
 	node: Option<crate::route::NodeId>,
 	source: crate::model::broadcast::SourceGuard,
-	/// The source's track handler, registered before its requester could ask for a track.
-	dynamic: crate::broadcast::Requests,
-	/// The source's datagram handler, registered as early for the same reason.
-	datagrams: crate::broadcast::DatagramRequests,
+	/// The source's handlers, registered before its requester could ask it for anything.
+	handlers: crate::model::broadcast::SourceHandlers,
 	/// Closes when the route that minted the source goes.
 	route: kio::Consumer<()>,
 }
@@ -3001,18 +2999,15 @@ impl SourceServe {
 	fn new(subscriber: Subscriber, minted: MintedSource) -> Self {
 		let closed = subscriber.session.clone();
 		Self {
-			lister: minted
-				.dynamic
-				.lister()
-				.expect("only the source answers its broadcast's listings"),
+			lister: minted.handlers.lister,
 			listing: None,
 			subscriber,
 			path: minted.path,
 			identity: minted.identity,
 			node: minted.node,
 			source: minted.source,
-			datagram_requests: minted.datagrams,
-			dynamic: minted.dynamic,
+			datagram_requests: minted.handlers.datagrams,
+			dynamic: minted.handlers.tracks,
 			route: minted.route,
 			closed,
 			tracks: kio::Tasks::new(),
@@ -9638,13 +9633,11 @@ mod tests {
 		let source = crate::broadcast::Info::new().produce();
 		let consumer = source.consume();
 		let route = kio::Producer::new(());
-		let dynamic = source.requests();
 		let _ = subscriber.sources.try_push(MintedSource {
 			path: Path::from_static("room"),
 			identity: None,
 			node: None,
-			datagrams: dynamic.datagrams(),
-			dynamic,
+			handlers: crate::model::broadcast::SourceHandlers::new(source.requests()),
 			source: crate::model::broadcast::SourceGuard::new(source, true),
 			route: route.consume(),
 		});
@@ -9683,8 +9676,7 @@ mod tests {
 		});
 		let broadcast = crate::broadcast::Info::new().produce().with_validity(validity);
 		let consumer = broadcast.consume();
-		let dynamic = broadcast.requests();
-		let datagrams = dynamic.datagrams();
+		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast.requests());
 		let route = kio::Producer::new(());
 		let serve = SourceServe::new(
 			subscriber,
@@ -9693,8 +9685,7 @@ mod tests {
 				identity: None,
 				node: None,
 				source: crate::model::broadcast::SourceGuard::new(broadcast, true),
-				dynamic,
-				datagrams,
+				handlers,
 				route: route.consume(),
 			},
 		);
@@ -14251,25 +14242,27 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 		} else {
 			crate::model::broadcast::RequestValidity::for_source(&entry.dynamic, request.path())
 		};
-		let source = subscriber.origin.create_source(path.clone(), validity);
+		// The source is whole before the requester sees it: relayed, and with every
+		// handler in place, so what it asks for before the serve machine first runs
+		// queues instead of failing `NotFound`, and its listing waits for the peer's.
+		// Accepted before the push, so the requester holds the source before its serve
+		// machine can see it unheld.
+		let source = crate::model::broadcast::SourceGuard::new(
+			subscriber.origin.create_source(path.clone(), validity),
+			subscriber.version.has_datagram_tracks(),
+		);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
 		if subscriber.version.has_meta() {
 			source.serve_meta();
 		}
-		// The handlers exist before the requester sees the source, so a track or
-		// datagram track it asks for before the serve machine first runs queues
-		// instead of failing `NotFound`. Accepted before the push, so the requester
-		// holds the source before its serve machine can see it unheld.
-		let dynamic = source.requests();
-		let datagrams = dynamic.datagrams();
-		request.serve(&source);
+		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
+		request.serve(&*source);
 		let _ = subscriber.sources.try_push(MintedSource {
 			path,
 			identity: entry.route.identity.clone(),
 			node,
-			source: crate::model::broadcast::SourceGuard::new(source, subscriber.version.has_datagram_tracks()),
-			dynamic,
-			datagrams,
+			source,
+			handlers,
 			route: entry.live.consume(),
 		});
 	}
