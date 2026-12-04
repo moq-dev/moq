@@ -2804,7 +2804,8 @@ impl Legacy {
 /// answer on. The requester reads TRACK_INFO as the publisher accepting the name, but the
 /// datagrams flow on the SUBSCRIBE it sends alongside, a separate stream that can arrive
 /// later. That SUBSCRIBE reads from a clone of the hold, keeping its position, rather than
-/// from its own arrival, which would lose what was written in between. The requester keeps
+/// from its own arrival, which would lose what was written in between, up to the track's
+/// 20 ms datagram age: a SUBSCRIBE arriving later skips what expired. The requester keeps
 /// its TRACK open until the SUBSCRIBE has a response, so the hold outlasts its arrival.
 ///
 /// A hold is matched by the track it reads, not by name, so one left on a track a route
