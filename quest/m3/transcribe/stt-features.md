@@ -46,14 +46,15 @@ Guidance:
     final speaker split moves onto a new `id` are never translated or dubbed
     twice. Remap each entity's
     half-open `[start_word, end_word)` indices relative to its split segment's
-    `words` slice, and drop any entity whose span crosses a speaker boundary.
+    `words` slice, emitted as the entity's `words: {start, end}`, and drop any entity whose span crosses a speaker boundary.
   - Redaction: repeated `redact=<kind>` parameters (for example `pii`,
     `pci`, `phi`, `numbers`, or granular Deepgram redaction labels); Deepgram
     masks the returned `transcript` and `words` directly.
   - Entity detection: `detect_entities=true`, mapping Deepgram's final
     `entities` array (`label`, `value`, `start_word`, `end_word`,
     `confidence`, half-open `[start_word, end_word)` requiring `words`) onto
-    the final segment's `entities` field.
+    the final segment's `entities` field, writing Deepgram's indices as
+    each entity's `words: {start, end}` (hang's transcript schema).
   - Keyterm prompting: repeated `keyterm=<term>` query parameters (never
     comma-joined). Validate non-empty keyterms and any provider limits at
     config setup rather than failing silently at runtime.

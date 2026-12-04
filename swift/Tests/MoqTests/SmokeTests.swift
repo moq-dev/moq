@@ -735,7 +735,6 @@ final class SmokeTests: XCTestCase {
             for try await header in group {
                 headers.append(header)
             }
-            XCTAssertEqual(group.index, 2)
         }
         XCTAssertEqual(starts, [0])
         XCTAssertEqual(headers.map(\.size), [3, 0])

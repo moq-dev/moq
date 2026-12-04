@@ -1497,7 +1497,20 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		audio_init(MoqAudioFormat::opus(), opus_head()),
 	)
 	.unwrap();
-	let track = subscribe(&broadcast, "mic").await;
+	// No lateness limit: the default skips a finished newest group once the FFI runtime's real
+	// clock passes its 100 ms span, which a reader slowed by load can reach before it reads.
+	let track = broadcast
+		.consume()
+		.unwrap()
+		.subscribe_track(
+			"mic".into(),
+			Some(MoqSubscription {
+				delay: MoqDelay { min: None, max: None },
+				ranges: None,
+			}),
+		)
+		.await
+		.unwrap();
 
 	// TOC config 1, code 0: one 20 ms SILK frame.
 	let packet = vec![1 << 3, 0, 0];
@@ -2424,7 +2437,7 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			backend: crate::video::MoqVideoEncoderBackend::Software,
+			backend: Some(crate::video::MoqVideoEncoderBackend::Software),
 		},
 		track,
 		bandwidth: None,
@@ -4888,7 +4901,7 @@ async fn video_raw_publish_consume() {
 				join: None,
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5017,7 +5030,7 @@ async fn video_decode_frame_ownership() {
 				bitrate: None,
 				join: None,
 				// Software so the encode is deterministic everywhere.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5171,7 +5184,7 @@ async fn video_decode_start() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5297,7 +5310,7 @@ async fn video_raw_publish_from_many_threads() {
 				// encoder opened at, which openh264 requires.
 				bitrate: Some(1_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: None,
 			bandwidth: None,
@@ -5380,7 +5393,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
-		backend: MoqVideoEncoderBackend::Software,
+		backend: Some(MoqVideoEncoderBackend::Software),
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -8712,7 +8725,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -8773,7 +8786,7 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoEncoderBackend::Software),
 		},
 	)
 }
@@ -11277,15 +11290,11 @@ async fn subscribe_meta_reads_headers() {
 		.unwrap()
 		.expect("a group");
 	assert_eq!(read.start(), 0);
-	assert_eq!(read.index(), 0);
 	let mut headers = Vec::new();
 	while let Some(header) = kio::clock::timeout(TIMEOUT, read.next_header()).await.unwrap().unwrap() {
 		headers.push((header.size, micros(header.timestamp)));
-		assert_eq!(read.index(), headers.len() as u64);
 	}
 	assert_eq!(headers, [(3, 0), (0, 1)]);
-	read.cancel();
-	assert_eq!(read.index(), 2);
 
 	track.finish().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();

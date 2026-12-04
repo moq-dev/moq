@@ -112,15 +112,12 @@ impl MoqVideoCodec {
 	}
 }
 
-/// Which encoder implementation to use.
+/// A specific encoder implementation, for when automatic selection picks the wrong one.
 ///
 /// These bindings compile VideoToolbox (macOS, iOS), Media Foundation (Windows),
 /// MediaCodec (Android), OpenH264 (software), and NVENC, VAAPI, and V4L2 (Linux).
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqVideoEncoderBackend {
-	/// Prefer a platform hardware encoder, falling back to software with a logged
-	/// warning that names why each hardware one was skipped.
-	Auto,
 	/// Hardware only; fails if none is available. On Android this means
 	/// MediaCodec, whichever encoder the device prefers for the codec, which is a
 	/// software one on a device without hardware for it, such as an emulator. A
@@ -131,8 +128,7 @@ pub enum MoqVideoEncoderBackend {
 	/// A specific backend that moq-ffi compiles: `"videotoolbox"` (macOS, iOS),
 	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"nvenc"` /
 	/// `"vaapi"` / `"v4l2"` (Linux), or `"openh264"` (software).
-	/// Naming one this build lacks fails with a no-encoder error, so reach for
-	/// this only when [`Auto`](Self::Auto) picks the wrong one.
+	/// Naming one this build lacks fails with a no-encoder error.
 	Named {
 		/// The encoder backend name to open.
 		name: String,
@@ -142,7 +138,6 @@ pub enum MoqVideoEncoderBackend {
 impl From<MoqVideoEncoderBackend> for moq_video::encode::Backend {
 	fn from(backend: MoqVideoEncoderBackend) -> Self {
 		match backend {
-			MoqVideoEncoderBackend::Auto => Self::Auto,
 			MoqVideoEncoderBackend::Hardware => Self::Hardware,
 			MoqVideoEncoderBackend::Software => Self::Software,
 			MoqVideoEncoderBackend::Named { name } => Self::Named(name),
@@ -199,9 +194,11 @@ pub struct MoqVideoEncoderOutput {
 	/// refused.
 	#[uniffi(default = None)]
 	pub join: Option<std::time::Duration>,
-	/// Encoder implementation preference. Pass
-	/// [`MoqVideoEncoderBackend::Auto`] unless you need a specific backend.
-	pub backend: MoqVideoEncoderBackend,
+	/// Which encoder to use. `None` prefers a platform hardware encoder, falling
+	/// back to software with a logged warning that names why each hardware one was
+	/// skipped.
+	#[uniffi(default = None)]
+	pub backend: Option<MoqVideoEncoderBackend>,
 }
 
 /// Input, codec settings, and publication ownership for a video producer.
@@ -269,7 +266,7 @@ fn video_encoder_config(
 	let framerate = input.framerate.try_into()?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = output.codec.inner;
-	config.backend = output.backend.clone().into();
+	config.backend = output.backend.clone().map(Into::into).unwrap_or_default();
 	config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 	if let Some(join) = output.join {
 		config.join = join;
@@ -953,11 +950,9 @@ impl MoqVideoProducer {
 	}
 }
 
-/// Which decoder implementation to use.
+/// A specific decoder implementation, for when automatic selection picks the wrong one.
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqVideoDecoderBackend {
-	/// Prefer a platform hardware decoder, falling back to software.
-	Auto,
 	/// Hardware only; fails if none is available.
 	Hardware,
 	/// Software only, such as OpenH264 for H.264.
@@ -973,7 +968,6 @@ pub enum MoqVideoDecoderBackend {
 impl From<MoqVideoDecoderBackend> for moq_video::decode::Backend {
 	fn from(backend: MoqVideoDecoderBackend) -> Self {
 		match backend {
-			MoqVideoDecoderBackend::Auto => Self::Auto,
 			MoqVideoDecoderBackend::Hardware => Self::Hardware,
 			MoqVideoDecoderBackend::Software => Self::Software,
 			MoqVideoDecoderBackend::Named { name } => Self::Named(name),
@@ -1004,8 +998,8 @@ pub struct MoqVideoDecoderOutput {
 	/// [`MoqVideoDecodedFrame::pixels`] never meets a surface it cannot read.
 	///
 	/// Only a platform with a [`MoqVideoSurface`] variant accepts it (macOS and iOS
-	/// today). On those platforms, surface output uses VideoToolbox. Auto and
-	/// hardware select it, and software or any other named backend fails with
+	/// today). On those platforms, surface output uses VideoToolbox. Automatic and
+	/// hardware selection pick it, and software or any other named backend fails with
 	/// [`MoqError::Unsupported`].
 	#[uniffi(default = false)]
 	pub surface: bool,
@@ -1013,9 +1007,9 @@ pub struct MoqVideoDecoderOutput {
 	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
-	/// Which decoder to use. `None` selects it automatically and may pick the
-	/// higher-latency V4L2 decoder on a Raspberry Pi 4. Choose software for
-	/// lower-latency H.264 playback with OpenH264.
+	/// Which decoder to use. `None` prefers a platform hardware decoder, falling
+	/// back to software, and may pick the higher-latency V4L2 decoder on a
+	/// Raspberry Pi 4. Choose software for lower-latency H.264 playback with OpenH264.
 	#[uniffi(default = None)]
 	pub backend: Option<MoqVideoDecoderBackend>,
 }
@@ -1416,7 +1410,7 @@ mod finish_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoEncoderBackend::Software),
 		};
 		for (numerator, denominator) in [(30_000, 1001), (60_000, 2002), (24_000, 1001)] {
 			let config = video_encoder_config(
@@ -1470,7 +1464,7 @@ mod finish_tests {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(500_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 		)
 		.await
@@ -1532,7 +1526,7 @@ mod rung_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoEncoderBackend::Software),
 		}
 	}
 

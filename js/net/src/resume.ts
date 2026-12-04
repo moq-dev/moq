@@ -64,7 +64,7 @@ import {
 	type GroupRecover,
 	type Held,
 	hooks,
-	insertDrop,
+	insertDrops,
 	insertRun,
 	type Land,
 	NO_MAX_DELAY,
@@ -1838,9 +1838,7 @@ class Reader implements ResumeSource {
 				for (const gap of runGaps(held, run.start, run.end))
 					this.#drops = removeRun(this.#drops, gap.start, gap.end);
 			}
-			for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
-				this.#queueDrop(serving, dropped);
-			}
+			this.#collectDrops(serving);
 		}
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
@@ -1948,16 +1946,39 @@ class Reader implements ResumeSource {
 		}
 	}
 
+	// Queue every run the serving copy gave up since the last call. An ordered read calls it before
+	// the copy hands out a group too: that hand-out folds the copy's record past the keys below it,
+	// where it would no longer report a run it gave up there, as the Rust `take_drops_below` finds.
+	#collectDrops(serving: Copy): void {
+		// Folded in at once: a peer controls how many runs a drain returns. The copy reports each key
+		// once, so they are disjoint.
+		const runs: DropRun[] = [];
+		for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
+			const run = this.#dropRun(serving, dropped);
+			if (run) runs.push(run);
+		}
+		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+		this.#drops = insertDrops(this.#drops, runs);
+	}
+
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
+		const run = this.#dropRun(serving, dropped);
+		if (run) this.#drops = insertDrops(this.#drops, [run]);
+	}
+
+	// The run to queue for one the serving copy gave up, if it says anything of the track.
+	#dropRun(serving: Copy, dropped: Recv & { kind: "drop" }): DropRun | undefined {
 		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
 		// it failed while buffered is handed out to continue through its recovery. Only a skip it
 		// failed with, or a stale verdict, says anything of the track.
-		if (dropped.failed && dropped.reason === "drop") return;
+		if (dropped.failed && dropped.reason === "drop") return undefined;
+		if (dropped.start >= dropped.end) return undefined;
 		// A stale run the copy holds came from its upstream, which a new subscription may supersede.
 		const received =
 			dropped.maxAge !== undefined && hooks.staleHeld(serving.sub, dropped.start, dropped.end).length > 0;
-		this.#drops = insertDrop(this.#drops, dropped.start, dropped.end, { ...dropped, received });
+		const { start, end, reason, maxAge, cap, refusal } = dropped;
+		return { start, end, reason, maxAge, cap, received, own: undefined, refusal };
 	}
 
 	// Take `copy`'s next group past the newest handed out. Under `dispositions`, the serving copy
@@ -1966,6 +1987,7 @@ class Reader implements ResumeSource {
 	// group still comes out, to continue through its recovery.
 	#take(copy: Copy, ordered: boolean, dispositions: boolean, admit?: bigint): Recv {
 		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+		if (ordered && copy === this.#serving()) this.#collectDrops(copy);
 		const serving = dispositions ? this.#serving() : undefined;
 		const recv = take(copy, ordered, newest, copy === serving && "budget", admit);
 		if (recv.kind === "drop" && serving) this.#queueDrop(serving, recv);

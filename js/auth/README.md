@@ -55,10 +55,10 @@ or as a CLI, which writes base64url-encoded JSON with a random `kid`, as `moq au
 moq-auth generate --out key.jwk
 ```
 
-The default is HS256, you can choose other algorithms with `--algorithm`:
+The default is HS256, you can choose other algorithms with `--algorithm`. Prefer `ES384` for asymmetric keys, since `ES256` and `EdDSA` rely on 256-bit curves:
 
 ```bash
-moq-auth generate --out key.jwk --algorithm ES256
+moq-auth generate --out key.jwk --algorithm ES384
 ```
 
 ### Signing

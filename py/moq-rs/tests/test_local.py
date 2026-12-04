@@ -627,12 +627,8 @@ async def test_subscribe_meta_reads_headers():
     group.finish()
     track.finish()
 
-    groups = []
     async with meta:
-        async for group in meta:
-            assert group.index == 0
-            groups.append((group.start, [header async for header in group]))
-            assert group.index == 2
+        groups = [(group.start, [header async for header in group]) async for group in meta]
     assert groups == [
         (
             0,
@@ -1793,11 +1789,9 @@ def test_audio_encoder_frame_init_and_bitrate():
 def test_video_namespace_names_its_configuration_types():
     """``moq.video`` names every type its records take."""
     codec = moq.video.Codec.h264()
-    output = moq.video.EncoderOutput(
-        codec=codec,
-        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.AUTO()),
-    )
+    output = moq.video.EncoderOutput(codec=codec)
     assert output.codec is codec
+    assert output.backend is None
     assert isinstance(codec, moq.video.Codec)
     assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
     assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")

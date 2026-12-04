@@ -13,7 +13,7 @@ public enum Video {
     /// Selects the decoder and configures what a `Consumer` delivers.
     /// Set `backend: .software` to use OpenH264 for H.264.
     public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
-    /// Selects a decoder.
+    /// A specific decoder; a `nil` backend prefers a platform hardware decoder, falling back to software.
     public typealias DecoderBackend = MoqFFI.MoqVideoDecoderBackend
     /// One raw picture with its presentation timestamp.
     public typealias Frame = MoqFFI.MoqVideoFrame
@@ -71,7 +71,8 @@ public enum Video {
     public typealias Codec = MoqFFI.MoqVideoCodec
     /// A CPU pixel layout (I420 or RGBA).
     public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
-    /// Which encoder implementation to use: automatic, hardware, software, or one named backend.
+    /// A specific encoder: hardware, software, or one named backend; a `nil` backend prefers a
+    /// platform hardware encoder, falling back to software.
     public typealias EncoderBackend = MoqFFI.MoqVideoEncoderBackend
 
     /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
