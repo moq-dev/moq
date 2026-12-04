@@ -143,6 +143,11 @@ impl Edit {
 		i64::try_from(shifted).map_err(|_| Error::PtsOverflow)
 	}
 
+	/// Where the edit's start presents: after its leading empty edits.
+	pub fn presentation_start(&self) -> u64 {
+		self.delay
+	}
+
 	/// The media time where the presentation ends: a sample presenting at or after it is cut.
 	pub fn end(&self) -> Option<u64> {
 		self.end

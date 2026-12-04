@@ -69,11 +69,15 @@ pub enum Config {
 /// Times count the track's [`timescale`](Track::timescale), after its edit list: the edit's
 /// start presents at zero, or later by the edit's leading empty time. An edit list other than
 /// leading empty edits and one media edit at rate 1, such as a splice or a rate change, plays the
-/// media whole from its first media edit's start, with a warning. The first sample is a
-/// keyframe at or after the edit's start, and the last is the last one in decode order that
-/// presents before the edit's end. The pictures decoding before it that present at or after the
-/// end are kept, since it may reference them, so a B-frame before the end still decodes. A sample
-/// of a leading picture that presents before the edit's start is left out. An Opus track keeps
+/// media whole from its first media edit's start, with a warning. The first sample is the first
+/// keyframe at or after the edit's start or, when a picture that isn't one presents first, the
+/// latest keyframe before the start, as `ffmpeg -ss` with `-c copy` cuts a file. Its pictures
+/// before the start present at the start, so a decoder has what the first pictures reference.
+/// The last sample is the last one in decode order that presents before the edit's end. The
+/// pictures decoding before it that present at or after the end are kept, since it may reference
+/// them, so a B-frame before the end still decodes. A leading picture that presents before both
+/// the edit's start and the keyframe the presentation opens at is left out, as is an empty
+/// sample. An Opus track keeps
 /// the samples its OpusHead pre-skip covers, which a decoder given the catalog entry's description
 /// trims, as the fMP4 import publishes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +120,11 @@ impl<R: Read + Seek> Reader<R> {
 		let len = reader.seek(SeekFrom::End(0))?;
 		let mut moov = None;
 		let mut fragments = Vec::new();
-		let mut layout = Layout { len, mdat: Vec::new() };
+		let mut layout = Layout {
+			len,
+			mdat: Vec::new(),
+			media: 0,
+		};
 		let mut position = 0;
 		while let Some(atom) = TopLevel::read(&mut reader, position, len)? {
 			match atom.kind {
@@ -133,7 +141,10 @@ impl<R: Read + Seek> Reader<R> {
 				// Decoded once the moov says which tracks they belong to, so only one is held.
 				mp4_atom::Moof::KIND => fragments.push(atom.start..atom.end),
 				// An empty `mdat` holds no sample, so only one with a payload is kept.
-				mp4_atom::Mdat::KIND if atom.payload < atom.end => layout.mdat.push(atom.payload..atom.end),
+				mp4_atom::Mdat::KIND if atom.payload < atom.end => {
+					layout.media += atom.end - atom.payload;
+					layout.mdat.push(atom.payload..atom.end);
+				}
 				_ => {}
 			}
 			position = atom.end;
@@ -287,14 +298,11 @@ pub(super) struct Layout {
 	len: u64,
 	/// The `mdat` payloads in file order, a final one cut short ending at `len`.
 	mdat: Vec<Range<u64>>,
+	/// How many bytes the `mdat` payloads hold, summed as the boxes are read.
+	media: u64,
 }
 
 impl Layout {
-	/// How many bytes the `mdat` payloads hold.
-	fn media_bytes(&self) -> u64 {
-		self.mdat.iter().map(|mdat| mdat.end - mdat.start).sum()
-	}
-
 	/// Where a sample of `size` bytes at `offset` ends, checked to lie within one `mdat` payload.
 	/// An empty sample may lie anywhere in the file.
 	fn check(&self, offset: u64, size: u32) -> Result<u64> {
@@ -517,9 +525,9 @@ pub(super) struct Declared {
 	/// Where the last sample listed ends on the decode timeline, which a fragment without a
 	/// `tfdt` continues from.
 	next_dts: i64,
-	/// When the latest listing of samples, its tables' or a fragment's, starts decoding, which a
+	/// The latest decode time listed, the last sample's or a later fragment's `tfdt`, which a
 	/// fragment's `tfdt` must pass.
-	decode_base: Option<i64>,
+	last_dts: Option<i64>,
 }
 
 /// A track a file declares that a [`Reader`] or [`Import`](super::Import) skips.
@@ -642,7 +650,7 @@ pub(super) fn declare(
 				.map_or(1, |trex| trex.default_sample_description_index),
 			audio,
 			next_dts: table.end,
-			decode_base: (table.len() > 0).then_some(0),
+			last_dts: table.last_dts(),
 			table,
 			samples: VecDeque::new(),
 		});
@@ -755,8 +763,8 @@ fn run_length<T, V>(entries: &[T], at: &mut (usize, u32), entry: impl Fn(&T) -> 
 /// A regular MP4 track's sample tables, walked one sample at a time in decode order.
 ///
 /// The chunks must hold exactly the samples the sizes list, the durations cover every one of
-/// them, and every chunk name the track's one sample description, so a walk only meets samples
-/// the tables agree on.
+/// them, a composition offset table cover every one too, and every chunk name the track's one
+/// sample description, so a walk only meets samples the tables agree on.
 pub(super) struct Table {
 	sizes: mp4_atom::StszSamples,
 	/// Each chunk's file offset.
@@ -848,13 +856,21 @@ impl Table {
 			.map(|entry| i128::from(entry.sample_count) * i128::from(entry.sample_delta))
 			.sum();
 		let end = i64::try_from(end).map_err(|_| Error::PtsOverflow)?;
+		// A sample past a present `ctts` would present as it decodes, so a B-frame there would be
+		// mistimed.
+		let ctts = stbl.ctts.take().map(|ctts| ctts.entries);
+		if let Some(ctts) = &ctts
+			&& ctts.iter().map(|entry| u64::from(entry.sample_count)).sum::<u64>() < u64::from(count)
+		{
+			return Err(Error::InvalidSampleTable("the composition offsets list fewer samples than the sizes").into());
+		}
 
 		Ok(Self {
 			sizes,
 			chunks,
 			stsc,
 			stts,
-			ctts: stbl.ctts.take().map(|ctts| ctts.entries).unwrap_or_default(),
+			ctts: ctts.unwrap_or_default(),
 			sync: stbl.stss.take().map(|stss| stss.entries),
 			audio,
 			charged,
@@ -874,6 +890,14 @@ impl Table {
 	/// How many samples the tables list.
 	fn len(&self) -> usize {
 		self.count as usize
+	}
+
+	/// When the last sample listed decodes, or `None` without samples.
+	fn last_dts(&self) -> Option<i64> {
+		// The durations cover exactly the samples listed, so the last entry with a sample is the
+		// last sample's.
+		let last = self.stts.iter().rev().find(|entry| entry.sample_count > 0)?;
+		Some(self.end - i64::from(last.sample_delta))
 	}
 
 	/// The next sample in decode order, checked against the file's `layout` when it is known, or
@@ -936,9 +960,9 @@ impl Table {
 
 impl Declared {
 	/// Append the samples of one track fragment whose data offsets count from `base`, and return
-	/// where its data ends. A fragment without a `tfdt` continues from the track's last sample,
-	/// and one with a `tfdt` must start after the previous fragment, or the tables, did, and no
-	/// earlier than its last sample ends.
+	/// where its data ends. A fragment without a `tfdt` continues from where the track's last
+	/// sample ends, and one with a `tfdt` must start after the last sample, or the previous
+	/// `tfdt`, decodes, though it may start before the last sample ends.
 	///
 	/// The fragment must name the track's one sample description, in its `tfhd` or its `trex`.
 	fn fragment(
@@ -956,23 +980,23 @@ impl Declared {
 			Some(tfdt) => i64::try_from(tfdt.base_media_decode_time).map_err(|_| Error::PtsOverflow)?,
 			None => self.next_dts,
 		};
-		// A stale `tfdt` lands two different samples on the same time, as the fMP4 import refuses,
-		// and one before the last sample listed ends rewinds the decode order.
-		let stale = || self.decode_base.filter(|&previous| dts <= previous);
-		let rewound = || (dts < self.next_dts).then_some(self.next_dts);
-		if traf.tfdt.is_some()
-			&& let Some(previous) = stale().or_else(rewound)
-		{
-			return Err(Error::NonMonotonicDecodeTime {
-				track: self.id,
-				decode_time: moq_net::Timestamp::new(dts.unsigned_abs(), self.timescale)?,
-				previous: moq_net::Timestamp::new(previous.unsigned_abs(), self.timescale)?,
+		// A stale `tfdt` lands two different samples on the same time or rewinds the decode order,
+		// as the fMP4 import refuses. A live recording may start a fragment slightly before the
+		// previous sample's stated duration ends, which the fMP4 import accepts too.
+		if traf.tfdt.is_some() {
+			if let Some(previous) = self.last_dts.filter(|&previous| dts <= previous) {
+				return Err(Error::NonMonotonicDecodeTime {
+					track: self.id,
+					decode_time: moq_net::Timestamp::new(dts.unsigned_abs(), self.timescale)?,
+					previous: moq_net::Timestamp::new(previous.unsigned_abs(), self.timescale)?,
+				}
+				.into());
 			}
-			.into());
+			self.last_dts = Some(dts);
 		}
-		self.decode_base = Some(dts);
 		let end = runs(traf, base, self.defaults, |offset, sample, cts| {
 			let duration = sample.duration.unwrap_or(0);
+			self.last_dts = Some(dts);
 			self.samples.push_back(Raw {
 				offset,
 				size: sample.size,
@@ -1012,7 +1036,7 @@ impl Declared {
 		// Reserved for no more samples than the media has bytes, so a table declaring more than the
 		// file holds reserves nothing for them before its walk fails. Empty samples, which hold no
 		// bytes, grow it past that.
-		let media = usize::try_from(layout.media_bytes()).unwrap_or(usize::MAX);
+		let media = usize::try_from(layout.media).unwrap_or(usize::MAX);
 		let listed = (self.table.len() + self.samples.len()).min(media);
 		samples
 			.try_reserve_exact(listed)
@@ -1041,13 +1065,21 @@ const MAX_REORDERED: usize = 16;
 /// Applies a track's edit list to its samples in decode order.
 pub(super) struct Presenter {
 	edit: Edit,
-	/// Whether a keyframe at or after the edit's start has opened the presentation.
-	started: bool,
-	/// Whether the presentation ended at the edit's end.
-	ended: bool,
-	/// The pictures since the last one presenting before the edit's end, which present at or after
-	/// it. A picture decoding after them may still present before the end and reference them.
-	held: Vec<Sample>,
+	state: State,
+}
+
+/// How far a [`Presenter`] got through its track.
+enum State {
+	/// Nothing presents yet. `preroll` holds the samples from the latest keyframe before the
+	/// edit's start, with that keyframe's media time, which open the presentation when the first
+	/// sample at or after the start isn't a keyframe.
+	Waiting { preroll: Option<(i64, Vec<Sample>)> },
+	/// The presentation opened at the keyframe at media time `opening`. `held` are the pictures
+	/// since the last one presenting before the edit's end, which present at or after it: a
+	/// picture decoding after them may still present before the end and reference them.
+	Presenting { opening: i64, held: Vec<Sample> },
+	/// The presentation ended at the edit's end.
+	Ended,
 }
 
 /// What [`Presenter::present`] made of a sample.
@@ -1057,7 +1089,8 @@ pub(super) enum Presented {
 	/// The sample presents at or after the edit's end, and is held until a picture decoding after
 	/// it presents before the end.
 	Held,
-	/// The sample precedes the edit's start, or the first keyframe at or after it.
+	/// The sample presents nothing yet: it is empty, a leading picture, or before the edit's start
+	/// or the keyframe the presentation opens at, where it may still join the opening.
 	Skipped,
 	/// The presentation ended: no picture decoding after the held ones presents before the edit's
 	/// end, so they are dropped, and every later sample is too.
@@ -1068,60 +1101,91 @@ impl Presenter {
 	pub fn new(edit: Edit) -> Self {
 		Self {
 			edit,
-			started: false,
-			ended: false,
-			held: Vec::new(),
+			state: State::Waiting { preroll: None },
 		}
 	}
 
 	/// Place `raw`, the next sample in decode order, on the presentation timeline, adding to `out`
 	/// the samples that present.
 	///
+	/// An empty sample carries nothing to decode, so it is dropped before it opens or joins the
+	/// presentation. A decoder starts at a keyframe, so the presentation opens at the first one at
+	/// or after the edit's start, or, when a picture that isn't one presents first, at the latest
+	/// keyframe before the start, as `ffmpeg -ss` with `-c copy` cuts a file. The pictures from
+	/// that keyframe that present before the start present at it. A leading picture presenting
+	/// before both the start and the keyframe the presentation opened at references a picture
+	/// before that keyframe, and is dropped.
+	///
 	/// A picture presenting at or after the edit's end is held, and published with the next one
 	/// that presents before the end, which may reference it, so B-frames before the end are kept.
 	/// A keyframe past the end, or more held pictures than a decoder reorders, ends the
 	/// presentation.
 	pub fn present(&mut self, raw: Raw, out: &mut impl Extend<Sample>) -> Result<Presented> {
-		if self.ended {
-			return Ok(Presented::Ended);
+		if raw.size == 0 && !matches!(self.state, State::Ended) {
+			return Ok(Presented::Skipped);
 		}
 		// A version 1 `ctts` can present a sample before zero, which precedes any edit.
 		let presented = match u64::try_from(raw.pts) {
 			Ok(pts) => self.edit.present(pts)?,
 			Err(_) => None,
 		};
-		let Some(pts) = presented else {
-			return Ok(Presented::Skipped);
-		};
 		let sample = Sample {
 			offset: raw.offset,
 			size: raw.size,
-			pts,
+			pts: presented.unwrap_or(self.edit.presentation_start()),
 			dts: self.edit.decode(raw.dts)?,
 			duration: raw.duration,
 			keyframe: raw.keyframe,
 		};
-		if self
-			.edit
-			.end()
-			.is_some_and(|end| i128::from(raw.pts) >= i128::from(end))
-		{
-			if !self.started || raw.keyframe || self.held.len() == MAX_REORDERED {
-				self.ended = true;
-				self.held = Vec::new();
-				return Ok(Presented::Ended);
+		let past_end = presented.is_some()
+			&& self
+				.edit
+				.end()
+				.is_some_and(|end| i128::from(raw.pts) >= i128::from(end));
+		match &mut self.state {
+			State::Ended => Ok(Presented::Ended),
+			State::Waiting { preroll } if presented.is_none() => {
+				match preroll {
+					_ if raw.keyframe => *preroll = Some((raw.pts, vec![sample])),
+					Some((_, samples)) => samples.push(sample),
+					None => {}
+				}
+				Ok(Presented::Skipped)
 			}
-			self.held.push(sample);
-			return Ok(Presented::Held);
+			State::Waiting { .. } if past_end => {
+				self.state = State::Ended;
+				Ok(Presented::Ended)
+			}
+			State::Waiting { preroll } => {
+				let opening = match (raw.keyframe, preroll.take()) {
+					(true, _) => raw.pts,
+					(false, Some((opening, samples))) => {
+						out.extend(samples);
+						opening
+					}
+					(false, None) => return Ok(Presented::Skipped),
+				};
+				out.extend([sample]);
+				self.state = State::Presenting {
+					opening,
+					held: Vec::new(),
+				};
+				Ok(Presented::Kept)
+			}
+			State::Presenting { opening, .. } if presented.is_none() && raw.pts < *opening => Ok(Presented::Skipped),
+			State::Presenting { held, .. } if past_end => {
+				if raw.keyframe || held.len() == MAX_REORDERED {
+					self.state = State::Ended;
+					return Ok(Presented::Ended);
+				}
+				held.push(sample);
+				Ok(Presented::Held)
+			}
+			State::Presenting { held, .. } => {
+				out.extend(held.drain(..).chain([sample]));
+				Ok(Presented::Kept)
+			}
 		}
-		// A decoder starts at a keyframe, so a sample before the first one has nothing to decode
-		// against.
-		self.started |= raw.keyframe;
-		if !self.started {
-			return Ok(Presented::Skipped);
-		}
-		out.extend(self.held.drain(..).chain([sample]));
-		Ok(Presented::Kept)
 	}
 }
 
@@ -1304,16 +1368,48 @@ pub(super) mod tests {
 		assert_eq!(index_plain(10, &spliced).unwrap().len(), 8);
 	}
 
-	/// The presentation starts at the first keyframe at or after the edit's start, so a decoder
-	/// needs no sample before it.
+	/// The presentation starts at a keyframe at the edit's start.
 	#[test]
 	fn the_presentation_starts_at_a_keyframe() {
 		let mut tables = stbl(10);
 		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
-		let samples = index_plain(10, &video(moov(tables, vec![edit(0, Some(200))]))).unwrap();
-		assert_eq!(pts(&samples), [300, 400, 500, 600, 700]);
+		let samples = index_plain(10, &video(moov(tables, vec![edit(0, Some(500))]))).unwrap();
+		assert_eq!(pts(&samples), [0, 100, 200, 300, 400]);
 		assert!(samples[0].keyframe);
-		assert_eq!(samples[0].dts, 300);
+		assert_eq!(samples[0].offset, 8 + 5 * u64::from(SIZE));
+	}
+
+	/// An edit starting between keyframes, as `ffmpeg -ss` with `-c copy` writes, opens the
+	/// presentation at the keyframe before its start, whose pictures before the start present at
+	/// it, rather than dropping the pictures until the next keyframe.
+	#[test]
+	fn an_edit_between_keyframes_opens_at_the_keyframe_before() {
+		let mut tables = stbl(10);
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		let samples = index_plain(10, &video(moov(tables, vec![edit(0, Some(200))]))).unwrap();
+		assert_eq!(pts(&samples), [0, 0, 0, 100, 200, 300, 400, 500, 600, 700]);
+		assert!(samples[0].keyframe);
+		assert_eq!((samples[0].offset, samples[0].dts), (8, -200));
+
+		// A trim shorter than the keyframe interval still presents its pictures.
+		let mut tables = stbl(10);
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		let samples = index_plain(10, &video(moov(tables, vec![edit(200, Some(200))]))).unwrap();
+		assert_eq!(pts(&samples), [0, 0, 0, 100]);
+	}
+
+	/// An empty keyframe holds nothing to decode against, so the presentation opens at the next
+	/// keyframe with bytes rather than at a picture that references the empty one.
+	#[test]
+	fn an_empty_keyframe_opens_no_presentation() {
+		let mut tables = stbl(3);
+		tables.stsz.samples = mp4_atom::StszSamples::Different {
+			sizes: vec![0, SIZE, SIZE],
+		};
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 3] });
+		let samples = index_plain(2, &video(moov(tables, Vec::new()))).unwrap();
+		assert_eq!(pts(&samples), [200]);
+		assert!(samples[0].keyframe);
 	}
 
 	/// A version 1 `ctts` presents samples before they decode, and one before zero precedes the
@@ -1376,8 +1472,9 @@ pub(super) mod tests {
 		assert_eq!(pts(&tracks[0].samples), [0, 120, 40, 80]);
 	}
 
-	/// Durations for fewer or more samples than the sizes list are refused, and a sample past the
-	/// edit's end must still lie within an `mdat`, though it presents nothing.
+	/// Durations for fewer or more samples than the sizes list are refused, as are composition
+	/// offsets for fewer, and a sample past the edit's end must still lie within an `mdat`, though
+	/// it presents nothing.
 	#[test]
 	fn tables_are_checked_past_what_presents() {
 		for timed in [1, 4] {
@@ -1387,6 +1484,20 @@ pub(super) mod tests {
 				index_plain(3, &moov(tables, Vec::new())),
 				Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 			));
+		}
+		for (offsets, ok) in [(2, false), (3, true), (4, true)] {
+			let mut tables = stbl(3);
+			tables.ctts = Some(mp4_atom::Ctts {
+				entries: vec![mp4_atom::CttsEntry {
+					sample_count: offsets,
+					sample_offset: 100,
+				}],
+			});
+			let result = index_plain(3, &moov(tables, Vec::new()));
+			assert_eq!(result.is_ok(), ok, "{offsets} offsets: {result:?}");
+			if !ok {
+				assert!(matches!(result, Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))));
+			}
 		}
 
 		// The second sample ends the edit, so the third is checked walking past its end.
@@ -1601,9 +1712,9 @@ pub(super) mod tests {
 		assert!(samples.iter().all(|sample| sample.keyframe));
 	}
 
-	/// A fragment whose `tfdt` doesn't pass the previous fragment's start on its track is refused,
-	/// whether that one stated its own or continued the one before, and so is one that passes it
-	/// but starts before its last sample ends, rewinding the decode order.
+	/// A fragment whose `tfdt` doesn't pass the last sample's decode time on its track is refused,
+	/// whether that sample's fragment stated its own or continued the one before. One starting
+	/// after the last sample decodes but before it ends, as a live recording's may, is not.
 	#[test]
 	fn a_stale_tfdt_is_refused() {
 		for fragments in [
@@ -1625,13 +1736,13 @@ pub(super) mod tests {
 				"{fragments:?}"
 			);
 		}
-		// A `tfdt` where the last sample ends, or past it, is not stale.
+		// A `tfdt` before the last sample ends, where it ends, or past it, is not stale.
 		let mut data = fragmented_moov();
-		for tfdt in [Some(0), Some(200), Some(500)] {
+		for tfdt in [Some(0), Some(150), Some(350), Some(600)] {
 			append_fragment(&mut data, 2, tfdt);
 		}
 		let samples = index(data).unwrap().remove(0).samples;
-		assert_eq!(pts(&samples), [0, 100, 200, 300, 500, 600]);
+		assert_eq!(pts(&samples), [0, 100, 150, 250, 350, 450, 600, 700]);
 	}
 
 	/// Without base offsets, a track fragment's data follows the previous one's, a skipped

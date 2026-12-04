@@ -51,7 +51,11 @@ use crate::container::fmp4::{self, Error};
 /// keyframe started. Fragmented audio that pauses keeps the video keyframes from its last sample
 /// on, up to 16 past those the other audio follows, and audio that resumes at a keyframe dropped
 /// beyond those is refused with [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes) rather
-/// than grouped wrongly. A file without video opens an audio group each second.
+/// than grouped wrongly, until it catches up to a keyframe still kept.
+///
+/// Audio in a file without video, before the video's first keyframe, or past its last once the
+/// video has nothing more queued or listed, opens a group each second, each of eight frames at
+/// least, so a short video beside long audio still leaves a late joiner near the live edge.
 pub struct Import<E: CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
@@ -149,33 +153,31 @@ struct Output {
 	/// The keyframes of a followed track, as each presents, from the latest at or before the
 	/// earliest audio still to publish or to resume.
 	keyframes: VecDeque<Timestamp>,
-	/// The earliest keyframe of a followed track, past the [`IDLE_KEYFRAMES`] kept, dropped while
-	/// paused audio might still resume at or after it.
-	dropped: Option<Timestamp>,
+	/// The earliest video keyframe past an audio track's last sample, dropped while the track
+	/// paused, until it publishes a sample at or after a keyframe still kept. Resuming at or
+	/// after it, the track can't tell which group it belongs to.
+	missed: Option<Timestamp>,
 	/// The video keyframe an audio track's open group follows.
 	follows: Option<Timestamp>,
 	/// When an audio track's last published sample presents, which a later sample of it presents
 	/// at or after.
 	last: Option<Timestamp>,
-	/// Where an audio track's open group starts, and the frames it holds, in a file without video.
+	/// Where an audio track's open group starts, and the frames it holds.
 	group: Option<(Timestamp, u32)>,
 }
 
 impl Output {
 	/// Walk the next sample listed through the edit list, queueing what it presents, and return
 	/// whether one was listed. A sample the edit list drops costs `allowance` unless its table or
-	/// fragment paid for it already, as all but a table of one non-zero size do.
+	/// fragment paid for it already, as all but a table of one non-zero size do. An empty sample,
+	/// which the edit list drops whatever its offset says, opens no group and anchors no clock.
 	///
-	/// An empty sample carries nothing to publish, so whatever its offset says, it is dropped
-	/// before the edit list sees it: it opens no presentation or group and anchors no clock. Its
-	/// table or fragment paid for it.
+	/// A sample larger than a frame holds is refused as it is queued, before any of its bytes are
+	/// held.
 	fn pull(&mut self, allowance: &mut Allowance) -> Result<bool> {
 		let Some(raw) = self.declared.next(None)? else {
 			return Ok(false);
 		};
-		if raw.size == 0 {
-			return Ok(true);
-		}
 		let queued = self.samples.len();
 		match self.presenter.present(raw, &mut self.samples)? {
 			Presented::Ended => {
@@ -185,6 +187,13 @@ impl Output {
 			}
 			Presented::Skipped if !raw.charged => allowance.take(1)?,
 			Presented::Kept | Presented::Held | Presented::Skipped => {}
+		}
+		if self
+			.samples
+			.range(queued..)
+			.any(|sample| sample.size as usize > fmp4::MAX_HELD_BYTES)
+		{
+			return Err(moq_net::Error::FrameTooLarge.into());
 		}
 		if self.followed {
 			for sample in self.samples.range(queued..).filter(|sample| sample.keyframe) {
@@ -241,12 +250,11 @@ fn at_or_before(a: Timestamp, b: Timestamp) -> bool {
 /// [`AudioBehindKeyframes`](fmp4::Error::AudioBehindKeyframes).
 const IDLE_KEYFRAMES: usize = 16;
 
-/// How long an audio group spans in a file without video, which has no keyframes for the audio
-/// to follow.
+/// How long an audio group spans without a video keyframe for the audio to follow.
 const AUDIO_GROUP: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The fewest frames an audio group holds in a file without video, so a file of tiny frames a
-/// second apart costs no group per byte.
+/// The fewest frames an audio group holds without a video keyframe to follow, so tiny frames a
+/// second apart cost no group per byte.
 const AUDIO_GROUP_FRAMES: u32 = 8;
 
 enum Media {
@@ -442,7 +450,7 @@ impl<E: CatalogExt> Import<E> {
 				samples: VecDeque::new(),
 				followed: video == Some(index),
 				keyframes: VecDeque::new(),
-				dropped: None,
+				missed: None,
 				follows: None,
 				last: None,
 				group: None,
@@ -514,10 +522,6 @@ impl<E: CatalogExt> Import<E> {
 			if sample.offset < file.published {
 				return Err(Error::BackwardsDataOffset.into());
 			}
-			// A frame can't hold more, so refuse the sample before holding its bytes.
-			if sample.size as usize > fmp4::MAX_HELD_BYTES {
-				return Err(moq_net::Error::FrameTooLarge.into());
-			}
 			let end = sample
 				.offset
 				.checked_add(u64::from(sample.size))
@@ -567,50 +571,71 @@ impl<E: CatalogExt> Import<E> {
 			};
 			let keyframe = match (&track.media, file.video) {
 				(Media::Video(_), _) => sample.keyframe,
-				// An audio sample opens a group at the first video keyframe at or before it that the
-				// open group doesn't follow yet.
-				(Media::Audio(_), Some(video)) => {
-					tracks[video].reach(source, file.lookahead, &mut file.allowance)?;
-					let keyframes = &tracks[video].keyframes;
-					let passed = keyframes.partition_point(|keyframe| at_or_before(*keyframe, source));
-					// The keyframe it follows was dropped, so which group it belongs to is unknown.
-					if passed == 0
-						&& tracks[video]
-							.dropped
-							.is_some_and(|dropped| at_or_before(dropped, source))
-					{
-						return Err(Error::AudioBehindKeyframes.into());
-					}
-					let latest = passed.checked_sub(1).map(|at| keyframes[at]);
+				(Media::Audio(_), video) => {
+					// The video keyframe the sample follows, `None` before the video's first one or in a
+					// file without video, and whether the video has none queued or listed after it.
+					let (follows, exhausted) = match video {
+						Some(video) => {
+							tracks[video].reach(source, file.lookahead, &mut file.allowance)?;
+							let followed = &tracks[video];
+							let keyframes = &followed.keyframes;
+							let passed = keyframes.partition_point(|keyframe| at_or_before(*keyframe, source));
+							let latest = passed.checked_sub(1).map(|at| keyframes[at]);
+							let exhausted = passed == keyframes.len() && followed.samples.is_empty();
+							let track = &mut tracks[index];
+							let follows = match latest {
+								// It caught up to a keyframe still kept.
+								Some(_) => {
+									track.missed = None;
+									latest
+								}
+								// The keyframe it follows was dropped, so which group it belongs to is
+								// unknown.
+								None if track.missed.is_some_and(|missed| at_or_before(missed, source)) => {
+									return Err(Error::AudioBehindKeyframes.into());
+								}
+								// Audio resuming before the first keyframe dropped after its last sample
+								// stays in the group it paused in.
+								None => track.follows,
+							};
+							(follows, exhausted)
+						}
+						None => (None, true),
+					};
 					let track = &mut tracks[index];
-					let opens = track.media.needs_keyframe() || (latest.is_some() && latest != track.follows);
-					if opens {
-						track.follows = latest;
-					}
-					track.last = Some(source);
-					opens
-				}
-				// Without video, an audio group spans a second.
-				(Media::Audio(_), None) => {
 					let spanned = |start| match (crate::container::time(start), crate::container::time(timestamp)) {
 						(Some(start), Some(at)) => at.saturating_sub(start) >= AUDIO_GROUP,
 						_ => false,
 					};
+					// An audio group opens at the first sample at or after each video keyframe. Before
+					// the first, and past the last once the video has no more, it opens as in a file
+					// without video.
 					let opens = track.media.needs_keyframe()
-						|| track
-							.group
-							.is_none_or(|(start, frames)| frames >= AUDIO_GROUP_FRAMES && spanned(start));
+						|| match follows {
+							Some(_) if follows != track.follows => true,
+							Some(_) if !exhausted => false,
+							_ => track
+								.group
+								.is_none_or(|(start, frames)| frames >= AUDIO_GROUP_FRAMES && spanned(start)),
+						};
+					if follows.is_some() {
+						track.follows = follows;
+					}
 					match &mut track.group {
 						Some((_, frames)) if !opens => *frames += 1,
 						group => *group = Some((timestamp, 1)),
 					}
+					track.last = Some(source);
 					opens
 				}
 			};
 			let track = &mut tracks[index];
 			// Legacy frames carry no decode time, so the producer is told how far a B-frame
-			// presents after it decodes.
-			if let Ok(delay) = u64::try_from(i128::from(sample.pts) - i128::from(sample.dts))
+			// presents after it decodes. Nothing presents before the edit's start, so a picture
+			// decoding earlier, such as one opening the presentation before the start, waits only
+			// from there.
+			let decodes = i128::from(sample.dts).max(i128::from(track.declared.edit.presentation_start()));
+			if let Ok(delay) = u64::try_from(i128::from(sample.pts) - decodes)
 				&& delay > 0
 			{
 				track.media.reorder(Timestamp::new(delay, timescale)?.try_into()?);
@@ -863,8 +888,7 @@ impl File {
 				}
 			}
 		}
-		let tracked = &mut tracks[video];
-		let keyframes = &tracked.keyframes;
+		let keyframes = &tracks[video].keyframes;
 		let from = |at: Timestamp| {
 			keyframes
 				.partition_point(|keyframe| at_or_before(*keyframe, at))
@@ -877,16 +901,27 @@ impl File {
 			Some(Some(at)) => from(at).min(followed),
 		};
 		let stale = needed.max(followed.saturating_sub(IDLE_KEYFRAMES));
-		// Paused audio resuming before the first keyframe dropped after its last sample still
-		// belongs to the group it paused in, so only that keyframe marks where refusal starts.
-		let dropped = keyframes.range(needed..stale).find(|keyframe| match paused {
-			Some(Some(at)) => !at_or_before(**keyframe, at),
-			_ => true,
-		});
-		if let Some(&dropped) = dropped {
-			tracked.dropped.get_or_insert(dropped);
+		if stale == 0 {
+			return;
 		}
-		tracked.keyframes.drain(..stale);
+		// Paused audio resuming before the first keyframe dropped after its last sample still
+		// belongs to the group it paused in, so only that keyframe marks where its refusal starts.
+		let missed: Vec<Option<Timestamp>> = tracks
+			.iter()
+			.map(|track| match track.media {
+				Media::Audio(_) if track.samples.is_empty() => keyframes
+					.range(..stale)
+					.find(|keyframe| track.last.is_none_or(|last| !at_or_before(**keyframe, last)))
+					.copied(),
+				_ => None,
+			})
+			.collect();
+		for (track, missed) in tracks.iter_mut().zip(missed) {
+			if let Some(missed) = missed {
+				track.missed.get_or_insert(missed);
+			}
+		}
+		tracks[video].keyframes.drain(..stale);
 	}
 }
 
@@ -1828,8 +1863,8 @@ mod tests {
 		assert_eq!(groups(&mut tracks[0]), [only]);
 	}
 
-	/// An empty sample pointing at the end of a final `free` box, as the reader accepts, doesn't
-	/// fail the finish.
+	/// An empty sample pointing at the end of a final `free` box, as the reader accepts, is
+	/// dropped by both, and doesn't fail the finish.
 	#[tokio::test(start_paused = true)]
 	async fn an_empty_sample_at_the_end_of_the_file_is_dropped() {
 		let mut tables = stbl(2);
@@ -1847,7 +1882,7 @@ mod tests {
 		data.extend(mdat(1));
 		data.extend(super::super::index::tests::mp4_box(b"free", &[0; 4]));
 
-		assert_eq!(indexed(&data)[0].len(), 2);
+		assert_eq!(indexed(&data)[0].len(), 1);
 		assert_eq!(streamed(&data, 7).await[0].len(), 1);
 	}
 
@@ -1887,6 +1922,106 @@ mod tests {
 			);
 			assert_eq!(result.is_ok(), !refused, "{suffix:?}");
 		}
+	}
+
+	/// An edit starting between keyframes publishes from the keyframe before it, as the reader
+	/// indexes it, and the pictures before the start add nothing to the reorder delay.
+	#[tokio::test(start_paused = true)]
+	async fn an_edit_between_keyframes_publishes_from_the_keyframe_before() {
+		use super::super::index::tests::{edit, video};
+
+		let mut tables = stbl(10);
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		let mut data = mdat(10);
+		video(moov(tables, vec![edit(0, Some(200))])).encode(&mut data).unwrap();
+
+		let mut expected = from_zero(indexed(&data));
+		assert_eq!(expected[0].len(), 10);
+		assert_eq!(groups(&mut expected[0]), [0, 300_000]);
+		for chunk in [7, data.len()] {
+			let mut tracks = streamed(&data, chunk).await;
+			groups(&mut tracks[0]);
+			assert_eq!(tracks, expected, "writes of {chunk} bytes");
+		}
+
+		let (mut import, catalog, _consumer) = import();
+		import.decode(&data).unwrap();
+		let _finished = import.finish().unwrap();
+		let snapshot = catalog.snapshot();
+		let config = snapshot.video.renditions.values().next().unwrap();
+		assert_eq!(config.jitter, None, "{config:?}");
+	}
+
+	/// Audio past the end of a shorter video, or before the video's first keyframe, opens a group
+	/// each second rather than one for the rest of the file.
+	#[tokio::test(start_paused = true)]
+	async fn audio_without_a_keyframe_to_follow_groups_by_the_second() {
+		use super::super::index::tests::{edit, video};
+
+		// Ten 100 ms video samples with keyframes 500 ms apart, delayed by `delay` ms, stored
+		// before thirty 100 ms audio samples.
+		for (delay, expected) in [
+			(0, [0, 500_000, 1_500_000, 2_500_000]),
+			(2000, [0, 1_000_000, 2_000_000, 2_500_000]),
+		] {
+			let edits = match delay {
+				0 => Vec::new(),
+				delay => vec![edit(delay, None), edit(0, Some(0))],
+			};
+			let mut tables = stbl(10);
+			tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+			let mut file = video(moov(tables, edits));
+			let mut audio = moov(stbl(30), Vec::new()).trak.remove(0);
+			audio.tkhd.track_id = 2;
+			audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
+				entries: vec![8 + 10 * SIZE],
+			});
+			file.trak.push(audio);
+			let mut data = mdat(40);
+			file.encode(&mut data).unwrap();
+
+			let mut tracks = streamed(&data, data.len()).await;
+			assert_eq!(groups(&mut tracks[1]), expected, "video delayed by {delay} ms");
+		}
+	}
+
+	/// Audio that caught up to a kept keyframe after a pause, and then pauses again while the video
+	/// runs on, resumes in its group: only a keyframe dropped during the latest pause refuses it.
+	#[tokio::test(start_paused = true)]
+	async fn audio_that_caught_up_resumes_in_its_group() {
+		use super::super::index::tests::video;
+
+		let video = video(moov(stbl(0), Vec::new())).trak.remove(0);
+		let mut data = empty_moov(vec![video, opus(2)]);
+		// Audio at 0 s, video alone with keyframes at 1 to 17 s, audio at 18 s with the video's
+		// keyframe, video alone to 40 s, then audio again at 18.1 s.
+		data.extend(fragment(data.len() as u64, &[1, 2], 0));
+		for time in (1000..=17_000).step_by(1000) {
+			data.extend(fragment(data.len() as u64, &[1], time));
+		}
+		data.extend(fragment(data.len() as u64, &[1, 2], 18_000));
+		for time in (19_000..=40_000).step_by(1000) {
+			data.extend(fragment(data.len() as u64, &[1], time));
+		}
+		data.extend(fragment(data.len() as u64, &[2], 18_100));
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(groups(&mut tracks[1]), [0, 18_000_000]);
+	}
+
+	/// A fragment listing a sample larger than a frame holds is refused with its `moof`, before
+	/// any of the sample's bytes arrive.
+	#[test]
+	fn a_fragment_sample_larger_than_a_frame_is_refused_with_its_moof() {
+		let mut data = empty_moov(vec![opus(1)]);
+		let start = data.len();
+		let fragment = long_fragment(start as u64, 1, fmp4::MAX_HELD_BYTES as u32 + 1, 0);
+		let moof = fragment.windows(4).position(|window| window == b"mdat").unwrap() - 4;
+		data.extend_from_slice(&fragment[..moof]);
+		let (mut import, _catalog, _consumer) = import();
+		assert!(matches!(
+			import.decode(&data),
+			Err(crate::Error::Moq(moq_net::Error::FrameTooLarge))
+		));
 	}
 
 	/// A sample larger than a frame holds is refused before its bytes are held.
