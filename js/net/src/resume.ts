@@ -650,6 +650,7 @@ class Reader implements ResumeSource {
 		this.#shell = shell;
 		this.within = {
 			contains: (key) => this.#inWindow(key),
+			open: () => this.#window().open(),
 			budget: () => this.#readerBudget(),
 			end: () => shell.cursor.peek().end,
 			changed: [shell.cursor, shell.subscription],

@@ -3860,6 +3860,9 @@ type Drift = {
 	end?: bigint;
 	// Judged within these groups rather than this reader's window, as a fetch is (every group).
 	scope?: Scope;
+	// Whether these groups stop short of the whole track: a cap, or a window that ends. The max
+	// age then judges against the whole track too; see `Subscriber.#maxAgePast`.
+	short: boolean;
 };
 
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
@@ -4133,7 +4136,11 @@ export class Subscriber {
 		return this.#fetch ? Budget.uniform(NO_MAX_DELAY) : this.#window.budget();
 	}
 
-	#drift(scope = this.#fetch ? WHOLE : undefined, end = scope ? undefined : this.#cursor.peek().end): Drift {
+	#drift(
+		scope = this.#fetch ? WHOLE : undefined,
+		end = scope ? undefined : this.#cursor.peek().end,
+		open = scope !== undefined || this.#window.open(),
+	): Drift {
 		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
 		// newer group outside its one-group window still supersedes it. A moved group's scope
 		// brings its own end, unbounded when its logical reader's is.
@@ -4156,7 +4163,7 @@ export class Subscriber {
 
 		const bound = info?.maxAge?.asMillis();
 		const named = this.#expiryBudget();
-		return { budget: named.clamped(bound), named, bound, presentation, end, scope };
+		return { budget: named.clamped(bound), named, bound, presentation, end, scope, short: end !== undefined || !open };
 	}
 
 	// {@link #drift} as a fetch judges its group, against the whole track, bounded by the track's
@@ -4259,7 +4266,28 @@ export class Subscriber {
 	// from another copy, or outliving this subscriber. Once closed, only the wall clock judges
 	// it, from the arrivals kept at close. `walked` finds what lies above `key` along a walk, and
 	// without its `own`, judges it as a key this track does not hold, so its own end bounds nothing.
+	//
+	// A group past the track's max age is stale too, judged against the whole track as a fetch
+	// judges it wherever this reader's drift stops short of it (see {@link #maxAgePast}), unless
+	// `walked` judges it along a walk.
 	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
+		if (this.#driftedAt(key, drift, wake, held, walked)) return true;
+		const whole = walked ? undefined : this.#maxAgePast(drift);
+		return whole !== undefined && this.#driftedAt(key, whole, wake);
+	}
+
+	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
+	// stops short of it: a cap, or a window that ends, such as a bounded range. Its own budget only
+	// ever judges within its window; the max age is the publisher's, and holds whatever follows the
+	// window. Within it, the reader's budget, never wider than the max age, already judges what this
+	// would. Mirrors the Rust `TrackState::aged_past`.
+	#maxAgePast(drift: Drift): Drift | undefined {
+		return drift.bound !== undefined && drift.short ? this.#driftFetched() : undefined;
+	}
+
+	// {@link #staleAt} within `drift` alone. A fill's stretches judge only this: a stretch shares
+	// one successor within the reader's window. Mirrors the Rust `TrackState::poll_drifted_wall`.
+	#driftedAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
 		const walk = walked?.walk;
 		const arrival = this.#arrivals
 			? undefined
@@ -4619,7 +4647,7 @@ export class Subscriber {
 			// The group above must be stale too: keys stale only by the newest group's arrival stay
 			// owed, so a group landing late below it still restarts their clock for a fill to ask. Its
 			// verdict bounds none of theirs, though, so each is judged by its own.
-			if (!this.#staleAt(gap.end, judged)) break;
+			if (!this.#driftedAt(gap.end, judged)) break;
 			if (!scanned) {
 				scanned = true;
 				const producer = this.#state.producer;
@@ -5458,7 +5486,7 @@ export class Subscriber {
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
 			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#staleAt(run.end - 1n, drift, true)) stale.push(run);
+					if (this.#driftedAt(run.end - 1n, drift, true)) stale.push(run);
 					else owed ??= run.start;
 				}
 			}
@@ -5763,7 +5791,7 @@ export class Subscriber {
 	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker): void {
 		for (const [stretch] of drift.budget.runs(start, end)) {
 			for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-				if (!this.#staleAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
+				if (!this.#driftedAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
 			}
 		}
 	}
@@ -6021,7 +6049,7 @@ export class Subscriber {
 			for (const gap of runGaps(keptDone(kept), run.start, run.end)) {
 				for (const [stretch, budget] of drift.budget.runs(gap.start, gap.end)) {
 					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
-						if (this.#staleAt(part.end - 1n, drift, true)) {
+						if (this.#driftedAt(part.end - 1n, drift, true)) {
 							giveUp(part, budget);
 							continue;
 						}
@@ -6036,7 +6064,7 @@ export class Subscriber {
 			for (const covered of [...fills.covered(run.start, run.end, kept.asker)]) {
 				for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
 					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
-						if (this.#staleAt(part.end - 1n, drift, true)) giveUp(part, budget);
+						if (this.#driftedAt(part.end - 1n, drift, true)) giveUp(part, budget);
 						else insertRun(out, part.start, part.end);
 					}
 				}
@@ -6366,7 +6394,7 @@ export class Subscriber {
 			if (within) {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
-					const own = subscriber.#drift(within.contains, within.end());
+					const own = subscriber.#drift(within.contains, within.end(), within.open());
 					const named = within.budget();
 					return { ...own, budget: named.clamped(own.bound), named };
 				};
@@ -7272,7 +7300,7 @@ export class Subscriber {
 					continue;
 				}
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#staleAt(run.end - 1n, drift, true)) {
+					if (this.#driftedAt(run.end - 1n, drift, true)) {
 						insertRun(this.#givenUp, run.start, run.end);
 						this.#giveUp(run, staleHole(budget));
 					} else waiting = true;

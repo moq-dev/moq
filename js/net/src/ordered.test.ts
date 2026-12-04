@@ -1063,3 +1063,27 @@ test("a local ordered reader ends its wait however a handler answers", async () 
 		producer.close();
 	}
 });
+
+// A bounded range judges its last group against the track's max age past its end, as a fetch of it
+// does: one with no end of its own whose successor puts it past the max age is old, though nothing
+// in the range follows it. One within the max age is served, and the reader's own budget still
+// judges only within its range. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
+test("a bounded range refuses its last group past max age", () => {
+	for (const [edge, want] of [
+		[2500, "gap 0..1 (old)"],
+		[1500, "group 0"],
+	] as const) {
+		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
+		for (const millis of [0, 1000, edge]) {
+			const group = hooks.appendNext(producer);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(millis)));
+			group.finish();
+		}
+		const wide = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }] })).ordered();
+		expect(items(wide)).toEqual([want]);
+		const zero = producer
+			.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ start: 0n, end: 0n }] }))
+			.ordered();
+		expect(items(zero)).toEqual([want]);
+	}
+});

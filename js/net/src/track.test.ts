@@ -6028,18 +6028,17 @@ test("a stale skip at the max age bound may not be taken", async () => {
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
 		expect(hooks.taking(subscriber)(2n)).toBe(false);
 
-		// Another reader keeps group 1 cached while 2 and 3 idle out.
+		// A cache hit keeps group 1 cached while 2 and 3 idle out: past the max age, no read of it,
+		// bounded or not, hands it out.
 		await clock.advanceTo(10_000 + window - 1);
-		const keeper = producer.subscribe(
-			withMax({ order: "ascending", delay: { max: null }, ranges: [{ start: 1n, end: 2n }] }),
-		);
-		expect(keeper.tryRecvGroup()?.start).toBe(1n);
+		const keeper = hooks.cachedGroup(subscriber, 1n);
+		expect(keeper?.start).toBe(1n);
 		await clock.advanceTo(10_000 + window + SWEEP_LAG_MS + 1);
 		await settle();
 		expect(hooks.holdsGroup(subscriber, 1n, true)).toBe(true);
 		expect(hooks.holdsGroup(subscriber, 3n, false)).toBe(false);
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
-		keeper.close();
+		keeper?.close();
 	} finally {
 		producer.close();
 		clock.installed.close();
