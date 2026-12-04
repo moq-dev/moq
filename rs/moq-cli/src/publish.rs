@@ -695,7 +695,9 @@ impl Publish {
 					linger: self.linger,
 					sections: self.sections,
 				};
-				decode(decoder, catalog, tokio::io::stdin(), publication).await
+				// Boxed, as is the capture: debug builds give each branch's future its own stack
+				// temporaries, and the platform capture runs on the main thread's 1 MiB on Windows.
+				crate::boxed(|| decode(decoder, catalog, tokio::io::stdin(), publication)).await
 			}
 			#[cfg(feature = "capture")]
 			Source::Capture {
@@ -704,75 +706,85 @@ impl Publish {
 				video,
 				audio,
 				gate,
-			} => {
-				drop(gate);
-				let mut report = self.report;
-				let has_video = video.is_some();
-				// Each enabled medium publishes its own track onto the shared
-				// broadcast + catalog. Both stamp frames on the catalog's
-				// advertised clock, so HLS/DASH wall times match the mapping on
-				// the wire. In demand mode, video captures only while
-				// subscribed and audio retains raw PCM until then. Both run on this task rather
-				// than a spawn: on macOS the audio future holds ObjC handles
-				// across an await, so it is `!Send`.
-				let video_fut = {
-					let broadcast = broadcast.clone();
-					let catalog = catalog.clone();
-					async move {
-						match video {
-							Some(options) => {
-								let (_publication, driver) =
-									moq_video::encode::publish_capture(broadcast, catalog, options)?;
-								driver.run().await.map_err(anyhow::Error::from)
-							}
-							None => Ok(()),
-						}
-					}
-				};
-				let audio_fut = async move {
-					match audio {
-						Some(audio) => publish_audio(broadcast, catalog, audio).await,
-						None => Ok(Ok(())),
-					}
-				};
-
-				// A video failure ends the publish. An audio failure that outlasted its reopens
-				// ends only the audio track: the video keeps publishing, and the command reports
-				// the audio failure once the video ends.
-				let capture = async {
-					let mut video_fut = std::pin::pin!(video_fut);
-					let mut audio_fut = std::pin::pin!(audio_fut);
-					tokio::select! {
-						result = &mut video_fut => {
-							result?;
-							audio_fut.await?
-						}
-						result = &mut audio_fut => {
-							let ended = result?;
-							if let Err(err) = &ended && has_video {
-								tracing::error!(error = %format_args!("{err:#}"), "audio capture ended; video keeps publishing");
-							}
-							video_fut.await.and(ended)
-						}
-					}
-				};
-				// Written beside the encoders, so a capture waiting on its first viewer still reports.
-				let result = match report.as_mut() {
-					Some(report) => tokio::select! {
-						result = capture => result,
-						never = report.run() => match never {},
-					},
-					None => capture.await,
-				};
-				match (&result, report) {
-					(Ok(()), Some(mut report)) => report.finish(),
-					(Err(err), Some(report)) => report.abort(moq_net::Error::Transport(err.to_string())),
-					(_, None) => {}
-				}
-				result
-			}
+			} => crate::boxed(|| capture(broadcast, catalog, video, audio, gate, self.report)).await,
 		}
 	}
+}
+
+/// Drive the capture encoders onto the shared broadcast + catalog until the devices stop,
+/// writing `report` beside them.
+#[cfg(feature = "capture")]
+async fn capture(
+	broadcast: moq_net::broadcast::Producer,
+	catalog: moq_mux::catalog::Producer,
+	video: Option<moq_video::encode::Capture>,
+	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
+	gate: moq_mux::catalog::Reserved,
+	mut report: Option<crate::report::Stats>,
+) -> anyhow::Result<()> {
+	drop(gate);
+	let has_video = video.is_some();
+	// Each enabled medium publishes its own track onto the shared
+	// broadcast + catalog. Both stamp frames on the catalog's
+	// advertised clock, so HLS/DASH wall times match the mapping on
+	// the wire. In demand mode, video captures only while
+	// subscribed and audio retains raw PCM until then. Both run on this task rather
+	// than a spawn: on macOS the audio future holds ObjC handles
+	// across an await, so it is `!Send`.
+	// Boxed once at creation: a debug build otherwise copies each inline future through
+	// this frame's stack at every move, and on Windows it runs on the main thread's 1 MiB.
+	let mut video_fut = Box::pin({
+		let broadcast = broadcast.clone();
+		let catalog = catalog.clone();
+		async move {
+			match video {
+				Some(options) => {
+					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
+					crate::boxed(|| driver.run()).await.map_err(anyhow::Error::from)
+				}
+				None => Ok(()),
+			}
+		}
+	});
+	let mut audio_fut = Box::pin(async move {
+		match audio {
+			Some(audio) => publish_audio(broadcast, catalog, audio).await,
+			None => Ok(Ok(())),
+		}
+	});
+
+	// A video failure ends the publish. An audio failure that outlasted its reopens
+	// ends only the audio track: the video keeps publishing, and the command reports
+	// the audio failure once the video ends.
+	let capture = Box::pin(async move {
+		tokio::select! {
+			result = &mut video_fut => {
+				result?;
+				audio_fut.await?
+			}
+			result = &mut audio_fut => {
+				let ended = result?;
+				if let Err(err) = &ended && has_video {
+					tracing::error!(error = %format_args!("{err:#}"), "audio capture ended; video keeps publishing");
+				}
+				video_fut.await.and(ended)
+			}
+		}
+	});
+	// Written beside the encoders, so a capture waiting on its first viewer still reports.
+	let result = match report.as_mut() {
+		Some(report) => tokio::select! {
+			result = capture => result,
+			never = report.run() => match never {},
+		},
+		None => capture.await,
+	};
+	match (&result, report) {
+		(Ok(()), Some(mut report)) => report.finish(),
+		(Err(err), Some(report)) => report.abort(moq_net::Error::Transport(err.to_string())),
+		(_, None) => {}
+	}
+	result
 }
 
 /// Publish the captured audio, reopening the device and its track when the capture fails
@@ -799,7 +811,7 @@ async fn publish_audio(
 	let result = loop {
 		let mut live = None;
 		let attempt = async {
-			let capture = moq_audio::capture::Producer::open(config.clone()).await?;
+			let capture = crate::boxed(|| moq_audio::capture::Producer::open(config.clone())).await?;
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
 			options.encode = encode.clone();
@@ -807,7 +819,7 @@ async fn publish_audio(
 			let (_publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
-			let mut publish = Box::pin(driver.run());
+			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
 					draining.spawn(publish);
