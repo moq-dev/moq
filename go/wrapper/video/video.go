@@ -37,12 +37,9 @@ func I420PixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatI420() }
 // RgbaPixelFormat is tightly-packed RGBA, four bytes per pixel.
 func RgbaPixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatRgba() }
 
-// EncoderBackend selects the encoder backend; build one with AutoEncoder, HardwareEncoder,
+// EncoderBackend selects a specific encoder backend; build one with HardwareEncoder,
 // SoftwareEncoder, or NamedEncoder.
 type EncoderBackend = ffi.MoqVideoEncoderBackend
-
-// AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendAuto{} }
 
 // HardwareEncoder requires a hardware encoder, failing if none is available.
 func HardwareEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendHardware{} }
@@ -61,8 +58,25 @@ type FrameRate = ffi.MoqVideoFrameRate
 // EncoderInput declares the pixel layout, resolution, and framerate of written frames.
 type EncoderInput = ffi.MoqVideoEncoderInput
 
-// EncoderOutput configures the codec, bitrate, join, and backend preference; a nil Join keyframes every 2 seconds.
-type EncoderOutput = ffi.MoqVideoEncoderOutput
+// EncoderOutput configures the codec, bitrate, join, and backend preference.
+type EncoderOutput struct {
+	Codec Codec
+	// Bitrate is the target in bits per second; nil derives one from the resolution and framerate.
+	Bitrate *uint64
+	// Join is the time between join points; nil keyframes every 2 seconds.
+	Join *time.Duration
+	// Backend selects the encoder. Nil prefers a platform hardware encoder, falling back to
+	// software.
+	Backend EncoderBackend
+}
+
+func (o EncoderOutput) ffi() (ffi.MoqVideoEncoderOutput, error) {
+	var backend *EncoderBackend
+	if o.Backend != nil {
+		backend = &o.Backend
+	}
+	return ffi.MoqVideoEncoderOutput{Codec: o.Codec, Bitrate: o.Bitrate, Join: o.Join, Backend: backend}, bridge.NonNegative(o.Join, "join")
+}
 
 // Frame is one raw picture with its presentation timestamp.
 type Frame = ffi.MoqVideoFrame
@@ -70,12 +84,9 @@ type Frame = ffi.MoqVideoFrame
 // Packet is one encoded access unit from an Encoder.
 type Packet = ffi.MoqVideoPacket
 
-// DecoderBackend selects the decoder backend; build one with AutoDecoder, HardwareDecoder,
+// DecoderBackend selects a specific decoder backend; build one with HardwareDecoder,
 // SoftwareDecoder, or NamedDecoder.
 type DecoderBackend = ffi.MoqVideoDecoderBackend
-
-// AutoDecoder prefers a platform hardware decoder, falling back to software.
-func AutoDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendAuto{} }
 
 // HardwareDecoder requires a hardware decoder.
 func HardwareDecoder() DecoderBackend { return ffi.MoqVideoDecoderBackendHardware{} }
@@ -97,8 +108,8 @@ type DecoderOutput struct {
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
 	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
 	Start media.DecodeStart
-	// Backend selects the decoder. Nil selects it automatically and may pick the
-	// higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareDecoder for OpenH264.
+	// Backend selects the decoder. Nil prefers a platform hardware decoder, falling back to
+	// software, and may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareDecoder for OpenH264.
 	Backend DecoderBackend
 }
 
@@ -173,7 +184,8 @@ func NewRequestedProducer(ctx context.Context, catalog *media.CatalogProducer, r
 }
 
 func (o ProducerOptions) ffi() (ffi.MoqVideoProducerOptions, error) {
-	if err := bridge.NonNegative(o.Output.Join, "join"); err != nil {
+	output, err := o.Output.ffi()
+	if err != nil {
 		return ffi.MoqVideoProducerOptions{}, err
 	}
 	var bw **ffi.MoqAllocator
@@ -185,7 +197,7 @@ func (o ProducerOptions) ffi() (ffi.MoqVideoProducerOptions, error) {
 	if o.Lower != nil {
 		lower = &o.Lower.inner
 	}
-	return ffi.MoqVideoProducerOptions{Input: o.Input, Output: o.Output, Track: o.Track, Bandwidth: bw, Lower: lower}, nil
+	return ffi.MoqVideoProducerOptions{Input: o.Input, Output: output, Track: o.Track, Bandwidth: bw, Lower: lower}, nil
 }
 
 // Demand returns a watch-only handle to whether the track has subscribers.
@@ -233,11 +245,12 @@ type Encoder struct{ inner *ffi.MoqVideoEncoder }
 
 // NewEncoder opens a codec-only encoder, blocking while it starts.
 func NewEncoder(ctx context.Context, input EncoderInput, output EncoderOutput) (*Encoder, error) {
-	if err := bridge.NonNegative(output.Join, "join"); err != nil {
+	raw, err := output.ffi()
+	if err != nil {
 		return nil, err
 	}
 	inner, err := bridge.Call(ctx, nil, func(ctx context.Context) (*ffi.MoqVideoEncoder, error) {
-		return ffi.MoqVideoEncoderOpen(ctx, input, output)
+		return ffi.MoqVideoEncoderOpen(ctx, input, raw)
 	})
 	if err != nil {
 		return nil, err
