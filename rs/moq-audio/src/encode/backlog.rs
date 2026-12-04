@@ -17,6 +17,8 @@ pub(super) struct Raw {
 	pub end: Timestamp,
 	pub reset: bool,
 	pub discontinuity: bool,
+	/// The input stopped after this frame, so a marker follows its packet.
+	pub ends: bool,
 }
 
 /// Codec-sized PCM, bounded by both elapsed time and sample count.
@@ -92,6 +94,16 @@ impl Backlog {
 		}
 	}
 
+	/// Mark the newest retained frame as the last before a break, so the break is declared once
+	/// that frame is published rather than ahead of it. False when nothing is retained.
+	pub fn end(&mut self) -> bool {
+		let Some(last) = self.frames.back_mut() else {
+			return false;
+		};
+		last.ends = true;
+		true
+	}
+
 	pub fn pop(&mut self) -> Option<Raw> {
 		self.frames.pop_front()
 	}
@@ -128,6 +140,7 @@ mod tests {
 				end: Timestamp::from_micros(20_000).unwrap(),
 				reset: false,
 				discontinuity: false,
+				ends: false,
 			});
 		}
 		assert_eq!(backlog.frames.len(), 50);

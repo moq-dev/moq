@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `encode::Publication::set_muted` mutes a capture publication without ending
+  its track. The track declares an end, as a voice encode's pause does, so
+  players stay subscribed and fill the pause with comfort noise; nothing
+  captured while muted is encoded or retained, and the audio after the unmute
+  is stamped at its capture instant. `Publication::level` keeps measuring the
+  input while muted.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
 - [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
 - [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.

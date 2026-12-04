@@ -619,7 +619,7 @@ impl Producer {
 		let reset = std::mem::take(&mut self.reset_pending);
 		let discontinuity = std::mem::take(&mut self.pending_discontinuity);
 		if self.active && self.backlog.is_empty() {
-			return self.encode_frame(samples, stamp, reset, discontinuity);
+			return self.encode_frame(samples, stamp, reset, discontinuity, false);
 		}
 		// Only a frame that waits needs its own copy.
 		self.backlog.push(Raw {
@@ -628,6 +628,7 @@ impl Producer {
 			end,
 			reset,
 			discontinuity,
+			ends: false,
 		});
 		Ok(())
 	}
@@ -642,7 +643,16 @@ impl Producer {
 		Ok(Stamp { start, end })
 	}
 
-	fn encode_frame(&mut self, samples: &[f32], stamp: Stamp, reset: bool, discontinuity: bool) -> Result<(), Error> {
+	/// Encode and publish one codec frame. `ends` declares a break right after it, for a retained
+	/// frame that was the last before a [`discontinuity`](Self::discontinuity).
+	fn encode_frame(
+		&mut self,
+		samples: &[f32],
+		stamp: Stamp,
+		reset: bool,
+		discontinuity: bool,
+		ends: bool,
+	) -> Result<(), Error> {
 		self.check()?;
 		// A break before anything was published, such as history expiring before the first
 		// subscriber, has nothing to separate.
@@ -656,7 +666,12 @@ impl Producer {
 			self.in_flight.clear();
 		}
 		encoder.encode(samples)?;
-		self.publish_ready(Some(stamp))
+		self.publish_ready(Some(stamp))?;
+		if ends && !self.decoder_boundary {
+			self.track.discontinuity()?;
+			self.decoder_boundary = true;
+		}
+		Ok(())
 	}
 
 	/// Publish every packet the codec has ready, each stamped with the frame it pairs with:
@@ -714,7 +729,7 @@ impl Producer {
 		// One codec frame per turn lets capture keep draining while catching up.
 		if active && let Some(raw) = self.backlog.pop() {
 			self.track.history(raw.stamp.start);
-			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
+			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity, raw.ends)?;
 		}
 		Ok(())
 	}
@@ -873,12 +888,16 @@ impl Producer {
 	/// decoder reports it as [`Read::End`](crate::decode::Read::End), and a player
 	/// fills it with comfort noise rather than counting a gap.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
-		// A marker already ends what was published, such as a voice encode's pause.
-		if !self.decoder_boundary {
-			self.track.discontinuity()?;
+		// Audio a capture retains for a later subscriber comes before the break, so the marker
+		// follows it out instead of going ahead of it now.
+		if !self.backlog.end() {
+			// A marker already ends what was published, such as a voice encode's pause.
+			if !self.decoder_boundary {
+				self.track.discontinuity()?;
+			}
+			self.decoder_boundary = true;
 		}
 		self.pending_discontinuity = false;
-		self.decoder_boundary = true;
 		self.reset_state();
 		Ok(())
 	}
@@ -923,7 +942,7 @@ impl Producer {
 		self.active = true;
 		while let Some(raw) = self.backlog.pop() {
 			self.track.history(raw.stamp.start);
-			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
+			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity, raw.ends)?;
 		}
 		if self.reset_pending {
 			self.encoder.reset();

@@ -25,6 +25,8 @@ use crate::{Error, Frame, Level};
 /// stay over 100 ms behind for a second, such as after a suspended host, re-anchor the timeline so
 /// the gap lands in the PTS; over 100 ms ahead, input is dropped until they catch up.
 ///
+/// [`Publication::set_muted`] stops publishing without ending the track.
+///
 /// `#[non_exhaustive]`: construct via [`Capture::new`] and set
 /// fields, so new publication settings can be added without changing
 /// [`publish_capture`].
@@ -137,9 +139,11 @@ pub fn publish_capture<E: CatalogExt>(
 		revision: 0,
 	});
 	let level = kio::Producer::new(Level::default());
+	let muted = kio::Producer::new(false);
 	let publication = Publication {
 		state: state.consume(),
 		level: level.consume(),
+		muted: muted.clone(),
 		observed: 0,
 		track_name,
 	};
@@ -152,17 +156,19 @@ pub fn publish_capture<E: CatalogExt>(
 		clock,
 		state,
 		level,
+		muted: muted.consume(),
 	};
 	Ok((publication, driver))
 }
 
-/// A handle that observes a capture publication.
+/// A handle that observes and mutes a capture publication.
 ///
-/// Clones observe the same MoQ track. Dropping it changes nothing: the
-/// [`Driver`] owns the publication.
+/// Clones observe and mute the same MoQ track. Dropping it changes nothing: the
+/// [`Driver`] owns the publication, and a mute stays as the last handle set it.
 pub struct Publication {
 	state: kio::Consumer<Published>,
 	level: kio::Consumer<Level>,
+	muted: kio::Producer<bool>,
 	observed: u64,
 	track_name: Arc<str>,
 }
@@ -172,6 +178,7 @@ impl Clone for Publication {
 		Self {
 			state: self.state.clone(),
 			level: self.level.clone(),
+			muted: self.muted.clone(),
 			observed: self.state.read().revision,
 			track_name: self.track_name.clone(),
 		}
@@ -202,8 +209,36 @@ impl Publication {
 	///
 	/// Measured after the capture processing chain, so it is what a local meter
 	/// or an active-speaker check wants. Zero while the input is closed.
+	///
+	/// A mute leaves it measuring the input, so a UI can tell a muted talker they
+	/// are speaking. A meter that should read zero while muted checks
+	/// [`muted`](Self::muted) first.
 	pub fn level(&self) -> Level {
 		*self.level.read()
+	}
+
+	/// Stop or resume publishing the captured audio, without ending the track.
+	///
+	/// A mute ends the published audio where it stands, as a voice encode does when its talker
+	/// falls silent: subscribers stay subscribed, decoders read
+	/// [`Read::End`](crate::decode::Read::End), and players fill the pause with comfort noise.
+	/// Nothing captured while muted is encoded or retained for a later subscriber. Unmuting
+	/// resumes with the next captured buffer, stamped at its capture instant like every other,
+	/// so the audio stays on the clock its video uses across the pause.
+	///
+	/// The capture keeps reading and [`level`](Self::level) keeps measuring. A mute set before
+	/// the [`Driver`] runs publishes nothing until unmuted.
+	pub fn set_muted(&self, muted: bool) {
+		if let Ok(mut current) = self.muted.write()
+			&& *current != muted
+		{
+			*current = muted;
+		}
+	}
+
+	/// Whether the publication is muted, as [`set_muted`](Self::set_muted) last set it.
+	pub fn muted(&self) -> bool {
+		*self.muted.read()
 	}
 
 	/// Wait for a lifecycle change, or return `None` after the driver exits.
@@ -252,6 +287,7 @@ pub struct Driver {
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
+	muted: kio::Consumer<bool>,
 }
 
 impl fmt::Debug for Driver {
@@ -343,25 +379,37 @@ impl Driver {
 			failed: false,
 		};
 		let reader = &mut self.capture;
+		let mute = &self.muted;
+		let mut muted = *mute.read();
 		let mut lost_remainder = 0;
 		retention.refresh(producer)?;
 		let failure = loop {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
+				// Ahead of the read, so a buffer waiting when the mute lands is not published.
+				now = mute_changed(mute, muted) => {
+					muted = now;
+					// Unmuting needs nothing: the anchor the mute dropped is taken from the next buffer.
+					if muted {
+						producer.discontinuity()?;
+					}
+				}
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
 						Err(error) => break error,
 					};
-					if samples.gap {
+					// While muted nothing is published to lose, and the mute already dropped the anchor.
+					if samples.gap && !muted {
 						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
 						producer.reanchor();
 					}
 					if samples.data.is_empty() { continue; }
-					let timestamp = stamp(&retention.clock, samples.captured)?;
 					retention.level(Level::measure(&samples.data));
 					retention.refresh(producer)?;
+					if muted { continue; }
+					let timestamp = stamp(&retention.clock, samples.captured)?;
 					producer.write(&frame(&samples.data, timestamp)?)?;
 				}
 				changed = retention.changed(producer) => changed?,
@@ -413,6 +461,19 @@ fn publish_level(level: &kio::Producer<Level>, now: Level) {
 	let Ok(mut published) = level.write() else { return };
 	if *published != now {
 		*published = now;
+	}
+}
+
+/// Wait until the requested mute differs from `applied`, and return it. Once every
+/// [`Publication`] is gone nothing can change it, so this waits forever.
+async fn mute_changed(mute: &kio::Consumer<bool>, applied: bool) -> bool {
+	let changed = mute.wait(|muted| match **muted != applied {
+		true => Poll::Ready(**muted),
+		false => Poll::Pending,
+	});
+	match changed.await {
+		Ok(muted) => muted,
+		Err(_) => std::future::pending().await,
 	}
 }
 
@@ -577,6 +638,53 @@ mod tests {
 				return frame;
 			}
 		}
+	}
+
+	/// A live subscription's reach that keeps a mute's end: one at zero skips to the newest group
+	/// and past the marker before it.
+	const MAX: Duration = Duration::from_secs(30);
+
+	/// The next frame, and how many ends came before it.
+	async fn next_frame(track: &mut Track<Wire>) -> (usize, moq_mux::container::Frame) {
+		let mut ends = 0;
+		loop {
+			match track.read().await.unwrap() {
+				Some(Read::Frame { frame, .. }) => return (ends, frame),
+				Some(Read::End { .. }) => ends += 1,
+				Some(_) => {}
+				None => panic!("the track ended"),
+			}
+		}
+	}
+
+	/// Push a stereo block of `value` captured `at` past the epoch, and wait until the capture
+	/// fans it out.
+	async fn push(
+		samples: &kio::Queue<Result<Samples, Error>>,
+		observer: &mut capture::Consumer,
+		epoch: Instant,
+		at: Duration,
+		value: f32,
+	) {
+		let mut block = Samples::plain(vec![value; 1920], false);
+		block.captured = Some(epoch.saturating_add(at));
+		samples.try_push(Ok(block)).unwrap();
+		observer.read().await.unwrap();
+	}
+
+	/// Wait until the driver has read a block of `value`, which publishes its level.
+	async fn measured(publication: &Publication, value: f32) {
+		let level = Level::measure(&[value; 1920]);
+		while publication.level() != level {
+			tokio::task::yield_now().await;
+		}
+	}
+
+	fn values(frame: &moq_mux::container::Frame) -> Vec<f32> {
+		crate::Format::F32
+			.as_interleaved_f32(&frame.payload, 2)
+			.unwrap()
+			.into_owned()
 	}
 
 	async fn status(publication: &mut Publication, reached: impl Fn(&Status) -> bool) {
@@ -982,6 +1090,295 @@ mod tests {
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());
 		assert!(publication.is_finished());
+	}
+
+	/// A mute ends the published audio without ending the track: the subscriber stays, reads an
+	/// end, and the audio after the unmute is the next captured buffer at its capture instant.
+	/// Nothing captured while muted is published, yet the level goes on measuring it.
+	#[tokio::test(start_paused = true)]
+	async fn a_mute_ends_the_audio_and_an_unmute_resumes_at_the_capture_instant() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (0, 100_000));
+
+				publication.set_muted(true);
+				assert!(publication.muted());
+				for at in [120, 140, 160] {
+					push(&samples, &mut observer, epoch, ms(at), 0.5).await;
+				}
+				// The meter shows the muted input.
+				measured(&publication, 0.5).await;
+				assert!(matches!(publication.state().status(), Status::Live));
+
+				publication.set_muted(false);
+				push(&samples, &mut observer, epoch, ms(300), 0.75).await;
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!(ends, 1, "the mute declared one end");
+				assert_eq!(frame.timestamp.as_micros().unwrap(), 300_000);
+				assert!(values(&frame).iter().all(|value| *value == 0.75));
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A mute set before the driver runs publishes nothing, so the first audio is the first buffer
+	/// captured after the unmute, with no end ahead of it. Clones share the mute, and a mute with
+	/// no audio since the last one declares no second end.
+	#[tokio::test(start_paused = true)]
+	async fn a_mute_is_shared_by_clones_and_declares_each_end_once() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				publication.set_muted(true);
+				let other = publication.clone();
+				assert!(other.muted());
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.5).await;
+				measured(&publication, 0.5).await;
+				other.set_muted(false);
+				assert!(!publication.muted());
+				push(&samples, &mut observer, epoch, ms(200), 0.25).await;
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (0, 200_000));
+
+				publication.set_muted(true);
+				push(&samples, &mut observer, epoch, ms(220), 0.5).await;
+				measured(&publication, 0.5).await;
+				publication.set_muted(false);
+				// Let the driver see the unmute before the second mute, which then has nothing to end.
+				for _ in 0..32 {
+					tokio::task::yield_now().await;
+				}
+				publication.set_muted(true);
+				push(&samples, &mut observer, epoch, ms(240), 0.625).await;
+				measured(&publication, 0.625).await;
+				publication.set_muted(false);
+				push(&samples, &mut observer, epoch, ms(400), 0.75).await;
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 400_000));
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A mute while the audio waits for a subscriber ends the retained audio where the mute
+	/// landed: a later subscriber replays it, reads the end, then gets the audio after the unmute.
+	/// Nothing captured while muted is retained.
+	#[tokio::test(start_paused = true)]
+	async fn a_mute_ends_the_retained_audio_where_it_landed() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(true);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				measured(&publication, 0.25).await;
+				publication.set_muted(true);
+				push(&samples, &mut observer, epoch, ms(120), 0.5).await;
+				measured(&publication, 0.5).await;
+				publication.set_muted(false);
+				push(&samples, &mut observer, epoch, ms(200), 0.75).await;
+				measured(&publication, 0.75).await;
+
+				let mut track = subscribe(&broadcast, MAX).await;
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (0, 100_000));
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 200_000));
+				assert!(values(&frame).iter().all(|value| *value == 0.75));
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A player decodes a mute as a declared end, which it fills with comfort noise, rather than
+	/// as a loss: no audio from the muted span, and the audio after the unmute on the capture clock.
+	#[tokio::test(start_paused = true)]
+	async fn a_player_decodes_a_mute_as_an_end() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog,
+					epoch,
+				} = fixture_codec(false, Codec::Opus);
+				let config = catalog.snapshot().audio.renditions.get("audio").unwrap().clone();
+				let options = crate::decode::Options {
+					delay: crate::decode::Delay::default().with_max(Duration::from_secs(60)),
+					..crate::decode::Options::new()
+				};
+				let mut player = crate::decode::Consumer::new(&broadcast, &config, "audio", options)
+					.await
+					.unwrap();
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				// Read alongside the player, to know each packet is out before muting.
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				for index in 0..5 {
+					push(&samples, &mut observer, epoch, ms(100 + index * 20), 0.25).await;
+					next_frame(&mut track).await;
+				}
+				publication.set_muted(true);
+				for index in 0..5 {
+					push(&samples, &mut observer, epoch, ms(200 + index * 20), 0.5).await;
+				}
+				measured(&publication, 0.5).await;
+				publication.set_muted(false);
+				for index in 0..5 {
+					push(&samples, &mut observer, epoch, ms(1_000 + index * 20), 0.25).await;
+				}
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 1_000_000));
+
+				let (mut before, mut after, mut ends) = (Vec::new(), Vec::new(), 0);
+				while after.is_empty() {
+					match player.read().await.unwrap().expect("the track goes on") {
+						crate::decode::Read::Frame(frame) => {
+							let at = frame.timestamp.as_micros().unwrap();
+							match ends {
+								0 => before.push(at),
+								_ => after.push(at),
+							}
+						}
+						crate::decode::Read::End { .. } => ends += 1,
+						crate::decode::Read::Gap { .. } => panic!("a mute read as loss"),
+					}
+				}
+				assert_eq!(ends, 1);
+				assert!(before.iter().all(|at| *at < 200_000), "{before:?}");
+				assert_eq!(after[0], 1_000_000);
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// The mute on a real microphone: the track reads an end soon after the mute, carries none of
+	/// the muted audio, and resumes after the unmute. Real time, since the device captures on its
+	/// own clock.
+	#[tokio::test]
+	#[ignore = "needs an input device; run by just rs audio-devices"]
+	async fn mutes_a_real_microphone() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let capture = capture::Producer::open(capture::Config::default())
+					.await
+					.expect("an input device");
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let consumer = broadcast.consume();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let clock = catalog.clock();
+				let mut options = Capture::new(capture.consume());
+				options.encode.track = Some("audio".into());
+				options.retain = false;
+				let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&consumer, MAX).await;
+				let within = Duration::from_secs(5);
+				let now = || clock.now().as_micros().unwrap();
+
+				kio::clock::timeout(within, next_frame(&mut track))
+					.await
+					.expect("audio before the mute");
+				publication.set_muted(true);
+				let muted = now();
+				let ended = async {
+					loop {
+						match track.read().await.unwrap() {
+							Some(Read::End { end, .. }) => return end,
+							Some(_) => {}
+							None => panic!("the track ended"),
+						}
+					}
+				};
+				let end = kio::clock::timeout(within, ended).await.expect("an end after the mute");
+				assert!(end.as_micros().unwrap() <= muted + 100_000, "the end lagged the mute");
+
+				kio::clock::sleep(Duration::from_millis(500)).await;
+				publication.set_muted(false);
+				let unmuted = now();
+				let (ends, frame) = kio::clock::timeout(within, next_frame(&mut track))
+					.await
+					.expect("audio after the unmute");
+				let at = frame.timestamp.as_micros().unwrap();
+				assert_eq!(ends, 0);
+				// A buffer read just after the unmute may have started just before it.
+				assert!(
+					at + 50_000 >= unmuted,
+					"muted audio was published: {at} us, unmuted at {unmuted} us"
+				);
+				assert!(at < unmuted + 1_000_000, "{at} us, unmuted at {unmuted} us");
+
+				encode_task.abort();
+				capture_task.abort();
+			})
+			.await;
 	}
 
 	/// A gap resumes on the shared capture clock, unless the block before it ran past that: a
