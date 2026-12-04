@@ -1022,7 +1022,11 @@ mod tests {
 		let encode = header.encode(&mut buf, crate::INITIAL_MTU.into());
 		let header_len = buf.len();
 		buf.resize(header_len + 16 + client.packet.local.tag_len(), 0);
-		encode.finish(&mut buf, &*client.header.local, Some((path::Id::ZERO, 0, &*client.packet.local)));
+		encode.finish(
+			&mut buf,
+			&*client.header.local,
+			Some((path::Id::ZERO, 0, &*client.packet.local)),
+		);
 
 		for byte in &buf {
 			print!("{byte:02x}");

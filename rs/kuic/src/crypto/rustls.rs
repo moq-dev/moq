@@ -918,16 +918,16 @@ mod tests {
 	const PAYLOAD: &[u8] = b"a payload of frames";
 
 	/// `PAYLOAD` sealed by kuic on `path`, header first and tag last
-	fn seal(key: &Box<dyn PacketKey>, path: path::Id, packet: u64) -> Vec<u8> {
+	fn seal(key: &dyn crypto::PacketKey, path: path::Id, packet: u64) -> Vec<u8> {
 		let mut buf = [HEADER, PAYLOAD, &[0; 16]].concat();
-		crypto::PacketKey::encrypt(key, path, packet, &mut buf, HEADER.len());
+		key.encrypt(path, packet, &mut buf, HEADER.len());
 		buf
 	}
 
 	/// What kuic opens of `sealed` on `path`
-	fn open(key: &Box<dyn PacketKey>, path: path::Id, packet: u64, sealed: &[u8]) -> Result<BytesMut, CryptoError> {
+	fn open(key: &dyn crypto::PacketKey, path: path::Id, packet: u64, sealed: &[u8]) -> Result<BytesMut, CryptoError> {
 		let mut payload = BytesMut::from(&sealed[HEADER.len()..]);
-		crypto::PacketKey::decrypt(key, path, packet, HEADER, &mut payload)?;
+		key.decrypt(path, packet, HEADER, &mut payload)?;
 		Ok(payload)
 	}
 
@@ -1049,15 +1049,15 @@ mod tests {
 	#[test]
 	fn matches_picoquic_on_path_2() {
 		const SECRET: [u8; 32] = [
-			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 35, 26, 27,
-			28, 29, 30, 31,
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 35, 26, 27, 28,
+			29, 30, 31,
 		];
 		const HEADER: &[u8] = b"This is a test";
 		const PAYLOAD: &[u8] = b"The quick brown fox jumps over the lazy dog";
 		const EXPECTED: [u8; 59] = [
-			123, 139, 232, 52, 136, 25, 201, 143, 250, 89, 87, 39, 37, 63, 0, 210, 220, 227, 186, 140, 183, 251,
-			13, 203, 6, 116, 204, 100, 166, 64, 43, 185, 174, 85, 212, 163, 242, 141, 24, 166, 62, 228, 187,
-			137, 248, 31, 152, 126, 240, 151, 79, 51, 253, 130, 43, 114, 173, 234, 254,
+			123, 139, 232, 52, 136, 25, 201, 143, 250, 89, 87, 39, 37, 63, 0, 210, 220, 227, 186, 140, 183, 251, 13,
+			203, 6, 116, 204, 100, 166, 64, 43, 185, 174, 85, 212, 163, 242, 141, 24, 166, 62, 228, 187, 137, 248, 31,
+			152, 126, 240, 151, 79, 51, 253, 130, 43, 114, 173, 234, 254,
 		];
 
 		// TLS 1.3's HKDF-Expand-Label with no context (RFC 8446 section 7.1), as QUIC derives a
@@ -1065,7 +1065,11 @@ mod tests {
 		let suite = moq_crypto::provider::rind()
 			.cipher_suites
 			.iter()
-			.find_map(|suite| suite.tls13().filter(|s| s.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256))
+			.find_map(|suite| {
+				suite
+					.tls13()
+					.filter(|s| s.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
+			})
 			.unwrap();
 		let expander = suite.hkdf_provider.expander_for_okm(&OkmBlock::new(&SECRET));
 		let expand = |label: &[u8], out: &mut [u8]| {

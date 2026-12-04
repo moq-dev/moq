@@ -242,7 +242,13 @@ impl PacketKey for Clear {
 	}
 
 	/// Strips the tag without checking it, so a corrupted packet still reaches the frames.
-	fn decrypt(&self, _path: path::Id, _packet: u64, _header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
+	fn decrypt(
+		&self,
+		_path: path::Id,
+		_packet: u64,
+		_header: &[u8],
+		payload: &mut BytesMut,
+	) -> Result<(), CryptoError> {
 		let len = payload.len().checked_sub(TAG_LEN).ok_or(CryptoError)?;
 		payload.truncate(len);
 		Ok(())
