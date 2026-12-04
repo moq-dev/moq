@@ -98,7 +98,7 @@ pub struct Output {
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Stats {
-	/// Packets read off the track.
+	/// Packets read off the track, including any a [`Backpressure`] gate still holds encoded.
 	pub frames: u64,
 	/// Payload bytes of those packets.
 	pub bytes: u64,
@@ -561,9 +561,6 @@ impl Consumer {
 			};
 
 			let timestamp = mux_frame.timestamp;
-			self.stats.frames += 1;
-			self.stats.bytes += mux_frame.payload.len() as u64;
-			self.stats.arrival = Some(hang::echo::Arrival::new(timestamp, kio::clock::wall()));
 
 			// Undeclared holes are routine: a skipped stalled group, a packet the
 			// decoder refused, an ingest that resynced. Drop the timeline's state at
@@ -866,6 +863,11 @@ impl Consumer {
 					let landed = self.track.arrival().unwrap_or_else(now);
 					match &read {
 						Encoded::Frame { frame, .. } => {
+							// Counted as read, not as the gate admits it, so a packet held encoded is
+							// in the stats and its arrival is not delayed by the hold.
+							self.stats.frames += 1;
+							self.stats.bytes += frame.payload.len() as u64;
+							self.stats.arrival = Some(hang::echo::Arrival::new(frame.timestamp, kio::clock::wall()));
 							if let Some(scale) = frame.timestamp.scale() {
 								let arrival = jitter::millis(landed.duration_since(self.origin));
 								let media = frame.timestamp.value() as f64 * 1000.0 / scale.as_u64() as f64;
@@ -3026,6 +3028,14 @@ mod tests {
 		}
 		assert_eq!(read(&mut consumer, Duration::from_secs(1)).await, None);
 		assert_eq!(consumer.pending.len(), 10, "every packet is read and held encoded");
+		let stats = consumer.stats();
+		assert_eq!(
+			(stats.frames, stats.decoded),
+			(10, 0),
+			"a held packet counts as read, not decoded"
+		);
+		let arrival = stats.arrival.expect("the newest read packet's arrival").timestamp;
+		assert_eq!(Duration::try_from(arrival).unwrap(), PACKET * 9);
 		write(100);
 		assert_eq!(read(&mut consumer, Duration::ZERO).await, Some(Duration::ZERO));
 
