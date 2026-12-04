@@ -9082,21 +9082,13 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 
 /// Listen on an ephemeral loopback port with a generated certificate.
 fn listen(cb: &Callback) -> (u32, String, String) {
-	listen_versions(cb, &[])
-}
-
-/// [listen], accepting only `versions`, or every default version when empty.
-fn listen_versions(cb: &Callback, versions: &[&str]) -> (u32, String, String) {
 	let bind = "127.0.0.1:0";
 	let generate = [moq_str("localhost")];
-	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config: moq_server_config = unsafe { std::mem::zeroed() };
 	config.bind = bind.as_ptr() as *const c_char;
 	config.bind_len = bind.len();
 	config.tls_generate = generate.as_ptr();
 	config.tls_generate_len = generate.len();
-	config.versions = versions.as_ptr();
-	config.versions_len = versions.len();
 	let server = id(unsafe { moq_server_listen(&config, Some(channel_callback), cb.ptr) });
 
 	let mut addr = moq_str("");
@@ -9118,23 +9110,8 @@ fn listen_versions(cb: &Callback, versions: &[&str]) -> (u32, String, String) {
 /// Dial `url`, pinning `fingerprint`, announcing `publish` to the peer and with `consume`
 /// receiving the peer's broadcasts.
 fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_data: *mut c_void) -> u32 {
-	dial_pinned_versions(url, fingerprint, &[], publish, consume, user_data)
-}
-
-/// [dial_pinned], offering only `versions`, or every default version when empty.
-fn dial_pinned_versions(
-	url: &str,
-	fingerprint: &str,
-	versions: &[&str],
-	publish: u32,
-	consume: u32,
-	user_data: *mut c_void,
-) -> u32 {
 	let fingerprints = [moq_str(fingerprint)];
-	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config = client_config();
-	config.versions = versions.as_ptr();
-	config.versions_len = versions.len();
 	config.tls_fingerprints = fingerprints.as_ptr();
 	config.tls_fingerprints_len = fingerprints.len();
 	config.tls_host_name = "localhost".as_ptr() as *const c_char;
@@ -9156,35 +9133,25 @@ fn dial_pinned_versions(
 ///
 /// The relay accepts both sessions, as a relay server does: a server asks its peer about
 /// everything, while a client session asks only about what a local reader watches, which
-/// a session forwarding the relay's origin downstream is not.
+/// a session forwarding the relay's origin downstream is not, and moq-lite-07 forwards
+/// another session's broadcast only from a `proxy` origin.
 #[test]
 fn announce_route_crosses_a_relay_session() {
-	announce_route_crosses_a_relay(&[]);
-}
-
-/// [announce_route_crosses_a_relay_session] over moq-lite-07, which forwards another
-/// session's broadcast only from a `proxy` origin.
-#[test]
-fn announce_route_crosses_a_relay_session_lite_07() {
-	announce_route_crosses_a_relay(&["moq-lite-07-wip"]);
-}
-
-fn announce_route_crosses_a_relay(versions: &[&str]) {
 	let source = id(moq_origin_create());
 	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
-	let (server, addr, fingerprint) = listen_versions(&server_cb, versions);
+	let (server, addr, fingerprint) = listen(&server_cb);
 	let url = format!("https://{addr}/");
 
 	let upstream_client_cb = States::new();
-	let upstream_client = dial_pinned_versions(&url, &fingerprint, versions, source, 0, upstream_client_cb.ptr);
+	let upstream_client = dial_pinned(&url, &fingerprint, source, 0, upstream_client_cb.ptr);
 	let upstream_cb = States::new();
 	let upstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), 0, relay, Some(state_callback), upstream_cb.ptr)
 	});
 	let downstream_client_cb = States::new();
-	let downstream_client = dial_pinned_versions(&url, &fingerprint, versions, 0, sink, downstream_client_cb.ptr);
+	let downstream_client = dial_pinned(&url, &fingerprint, 0, sink, downstream_client_cb.ptr);
 	let downstream_cb = States::new();
 	let downstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), relay, 0, Some(state_callback), downstream_cb.ptr)
@@ -9500,8 +9467,9 @@ fn server_accepts_a_session() {
 		unsafe { moq_session_request_peer_implementation(request, &mut implementation) },
 		0
 	);
-	// The default lite-06 session ignores the later Implementation parameter.
-	assert_eq!(borrowed_string(implementation.data, implementation.len), None);
+	// The default lite-07 session carries the client's Implementation parameter.
+	let implementation = borrowed_string(implementation.data, implementation.len).expect("implementation");
+	assert!(implementation.starts_with("libmoq/"), "{implementation}");
 
 	let session_cb = States::new();
 	let session = id(unsafe { moq_session_request_accept(request, served, 0, Some(state_callback), session_cb.ptr) });
@@ -10573,9 +10541,9 @@ fn a_credential_needs_a_token_and_a_session() {
 /// On moq-lite 07 the peer's AUTH verdict answers a credential: a grant, or its refusal code.
 #[test]
 fn a_moq_lite_peer_answers_a_credential_over_auth() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_once(&server.addr, "moq-lite-07-wip", 0);
+	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
 
 	let granted = mint(client, b"granted");
 	let answer = answering(granted);
@@ -10624,9 +10592,9 @@ fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
 /// A dialed session presents its credentials again on every reconnect, with no new mint.
 #[test]
 fn a_credential_rides_every_reconnect() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, false);
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, false);
 	recv_connected(&states);
 
 	let credential = mint(client, b"kept");
@@ -10654,9 +10622,9 @@ fn a_credential_rides_every_reconnect() {
 /// and ends its wait.
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	// Nothing answers SETUP yet, so the session stays offline.
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, true);
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");
 	let answer = answering(cancelled);
@@ -10680,9 +10648,9 @@ fn freeing_a_credential_offline_cancels_it() {
 /// its wait.
 #[test]
 fn freeing_a_credential_awaiting_auth_cancels_it() {
-	let server = AuthServer::new("moq-lite-07-wip");
+	let server = AuthServer::new("moq-lite-07");
 	server.admit();
-	let (client, states) = dial_once(&server.addr, "moq-lite-07-wip", 0);
+	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
 
 	let held = mint(client, b"held");
 	let answer = answering(held);
@@ -10699,8 +10667,8 @@ fn freeing_a_credential_awaiting_auth_cancels_it() {
 /// Closing a session ends the wait of a credential still waiting for it.
 #[test]
 fn a_pending_credential_ends_with_its_session() {
-	let server = AuthServer::new("moq-lite-07-wip");
-	let (client, states) = dial_tcp(&server.addr, "moq-lite-07-wip", 0, true);
+	let server = AuthServer::new("moq-lite-07");
+	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 	let credential = mint(client, b"pending");
 	let answer = answering(credential);
 	assert_eq!(moq_session_close(client), 0);

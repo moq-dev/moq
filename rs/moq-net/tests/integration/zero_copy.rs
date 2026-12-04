@@ -19,7 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const VERSIONS: &[&str] = &[
 	"moq-lite-03",
 	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-22",
 	"moq-transport-23",
 ];

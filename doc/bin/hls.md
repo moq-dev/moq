@@ -84,11 +84,11 @@ broadcast.
 A [broadcast archive](/concept/archives) is served the same
 way, with no second stored copy: record a broadcast, republish it, and export
 the republished broadcast. Through this project's publishers and relays,
-recording needs moq-lite 07 on every network hop for track discovery; see
-[Archives](/concept/archives#discover-and-record) for how each hop opts in.
+recording needs moq-lite 07, the default, on every network hop for track
+discovery; see [Archives](/concept/archives#discover-and-record).
 
 ```bash
-moq --connect https://relay.example.com/anon --connect-version moq-lite-07-wip --broadcast event export archive s3://recordings
+moq --connect https://relay.example.com/anon --broadcast event export archive s3://recordings
 moq --connect https://relay.example.com/anon --broadcast event-replay.hang import archive s3://recordings/event/@<token>
 moq --connect https://relay.example.com/anon --broadcast event-replay.hang export hls --hls-listen '[::]:8089'
 ```

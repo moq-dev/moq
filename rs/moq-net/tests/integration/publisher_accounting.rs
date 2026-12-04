@@ -230,7 +230,7 @@ async fn read(
 	warm: bool,
 	relay: fn() -> cache::Pool,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1, (case.pool)());
 	let mut hops = vec![publisher.clone()];
 	let mut pairs = Vec::new();

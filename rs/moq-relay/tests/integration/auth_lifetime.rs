@@ -215,12 +215,6 @@ async fn spawn_relay_config(
 ) -> (u16, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	// Opt in to lite-07 beside the defaults, so a client pinned to it can reach the AUTH stream.
-	config.version = moq_net::Versions::default()
-		.iter()
-		.copied()
-		.chain(["moq-lite-07-wip".parse().unwrap()])
-		.collect();
 	let server = config.init(Default::default()).expect("server init");
 	let mut server = server.listen().await.expect("listen");
 	let port = server.tcp_local_addr().expect("TCP listener is configured").port();
@@ -255,13 +249,7 @@ async fn spawn_ws_relay_with(
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-	// Opt in to lite-07 beside the defaults, as `spawn_relay_config` does.
-	let mut listen = moq_tokio::listen::Config::default();
-	listen.version = moq_net::Versions::default()
-		.iter()
-		.copied()
-		.chain(["moq-lite-07-wip".parse().unwrap()])
-		.collect();
+	let listen = moq_tokio::listen::Config::default();
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
 		.expect("valid listen config")
@@ -611,7 +599,7 @@ async fn a_configured_token_is_the_connection_credential() {
 		value: b"credential".to_vec(),
 	};
 	for (versions, setup, query) in [
-		(vec!["moq-lite-07-wip"], Some(token.clone()), None),
+		(vec!["moq-lite-07"], Some(token.clone()), None),
 		(vec!["moq-lite-06"], None, Some("jwt=credential")),
 	] {
 		let script = Script::new(grant(Duration::from_secs(3600)));
@@ -855,7 +843,7 @@ async fn a_moved_tier_retags_the_live_session() {
 #[tokio::test]
 async fn a_rechecked_grant_resizes_live_sessions() {
 	let clock = crate::manual();
-	let runs = ["tcp", "ws"].map(|scheme| ["moq-lite-06", "moq-lite-07-wip"].map(|version| (scheme, version)));
+	let runs = ["tcp", "ws"].map(|scheme| ["moq-lite-06", "moq-lite-07"].map(|version| (scheme, version)));
 	for (scheme, version) in runs.into_iter().flatten() {
 		let label = format!("{scheme} {version}");
 		let client = || client_versions(vec![version.parse().unwrap()]);
@@ -2085,7 +2073,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		};
 		let client = || {
 			let mut config = moq_tokio::connect::Config::default();
-			config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+			config.version = vec!["moq-lite-07".parse().unwrap()];
 			config.websocket.delay = Some((Duration::ZERO).into());
 			config.init(Default::default()).unwrap().with_reconnect(false)
 		};

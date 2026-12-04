@@ -177,7 +177,7 @@ fn produce_origin(hop: u64, pool: Option<cache::Pool>) -> origin::Producer {
 
 /// Have `to` pull what `from` publishes over lite-07, priced at `cost` when given.
 async fn link(from: &origin::Producer, to: &origin::Producer, cost: Option<u64>) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	options.cost = cost;

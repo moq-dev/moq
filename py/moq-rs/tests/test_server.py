@@ -38,7 +38,7 @@ async def test_server_client_roundtrip():
     """Server publishes a broadcast; a client connects and receives a frame."""
     origin = moq.OriginProducer()
     async with moq.Server(
-        "127.0.0.1:0", versions=["moq-lite-07-wip"], tls_generate=["localhost"], publish=origin
+        "127.0.0.1:0", versions=["moq-lite-07"], tls_generate=["localhost"], publish=origin
     ) as server:
         # Publish a broadcast on the server side.
         published = origin.route("hello", hidden=True)
@@ -67,7 +67,7 @@ async def test_server_client_roundtrip():
                 f"https://{server.local_addr}",
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
-                versions=["moq-lite-07-wip"],
+                versions=["moq-lite-07"],
             ) as client:
                 async for announcement in routes(client.announced()):
                     assert announcement.prefix == "hello"
@@ -654,7 +654,7 @@ async def _await_grant(session: moq.Session, want: moq.Grant) -> None:
 
 async def test_session_auth_reads_the_grant():
     """Both sides read the grant their peer gave them; a peer that verifies no tokens refuses one."""
-    version = ["moq-lite-07-wip"]
+    version = ["moq-lite-07"]
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
         sessions: list = []
         accepted = asyncio.Event()
@@ -695,7 +695,7 @@ async def test_session_auth_reads_the_grant():
 
 async def test_session_credential_lifecycle():
     """A credential is answered by the peer, names a route and a claim, and cancels."""
-    version = ["moq-lite-07-wip"]
+    version = ["moq-lite-07"]
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
         sessions: list = []
 
@@ -747,7 +747,7 @@ async def test_session_credential_lifecycle():
 async def test_proxy_origin_relays_between_sessions():
     """A server relaying through one proxy origin forwards one client's broadcast to
     another over moq-lite-07, which forwards only an origin's own broadcasts without it."""
-    versions = ["moq-lite-07-wip"]
+    versions = ["moq-lite-07"]
     relay = moq.OriginProducer(proxy=True)
     async with moq.Server(
         "127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=relay, consume=relay

@@ -57,7 +57,7 @@ async function read(request: Moq.Origin.Requesting | Moq.Origin.Following): Prom
 	}
 }
 
-const options = { versions: ["moq-lite-07-wip"], websocket: { enabled: transport === "websocket" } };
+const options = { versions: ["moq-lite-07"], websocket: { enabled: transport === "websocket" } };
 const reader = await Moq.Connection.connect({ ...options, url: endpoint(subscribeUrl), consume: received });
 let publisher: Awaited<ReturnType<typeof Moq.Connection.connect>> | undefined;
 const late = Moq.Path.from(`${prefix}/late`);

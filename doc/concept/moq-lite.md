@@ -12,10 +12,10 @@ against any moq-transport relay (including
 implement in an afternoon. The wire spec is
 [draft-lcurley-moq-lite](/draft/moq-lite).
 
-Rust and TypeScript speak moq-lite 01 through 06 and moq-transport drafts 18
-through 22. Clients offer `moq-lite-06` first. moq-lite 07 is still in progress
-(`moq-lite-07-wip`, and only when both sides enable it). It is the version that
-carries [publisher identities](#publisher-identities).
+Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
+through 22. Clients offer `moq-lite-07` first and fall back to older versions.
+moq-lite 07 is the version that carries
+[publisher identities](#publisher-identities).
 
 ## Terminology
 
@@ -223,7 +223,7 @@ JS.
 
 ## Authorization
 
-On moq-lite 07 (`moq-lite-07-wip`, opt-in) each side presents a token on its
+On moq-lite 07 each side presents a token on its
 own Auth stream and learns what it may publish and subscribe to: a set of
 [path prefixes](#grants-and-listings), delivered exactly as issued. Right after setup both sides present the credential the connection
 already carried (the URL token, a client certificate, or nothing), so a
@@ -389,7 +389,7 @@ A group ends one of three ways: finished at the time it ends, so it is whole;
 closed, so every frame written arrives but it may have held more, as when a
 relay stops sending a group that went stale; or aborted with an error. A
 finished group's end also bounds how long it stays fresh, so the last group of
-a paused track still ages out. Over the work-in-progress moq-lite 07 groups
+a paused track still ages out. Over moq-lite 07 groups
 never overlap: a group runs from its start to its end, and the time
 between one group's end and the next group's start belongs to no group and is
 reported as skipped, so a reader sees a gap at once. Older versions and
@@ -436,7 +436,7 @@ earlier drafts use `TIMESCALE`, with every frame at its Group ID.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one
-DEFLATE stream, which only the work-in-progress moq-lite 07 carries. A relay
+DEFLATE stream, which only moq-lite 07 carries. A relay
 forwards it as received and inflates each group once for every other
 subscriber, moq-transport included, so readers always see the original frames.
 
@@ -529,7 +529,7 @@ its newest source timestamp. Existing readers continue into that group too.
 
 Each relay judges a request against its own cache and clock and forwards it
 upstream when needed, all the way to the publisher. Carrying refresh across
-sessions requires opt-in moq-lite 07 (`moq-lite-07-wip`) at every hop. Older
+sessions requires moq-lite 07 at every hop. Older
 moq-lite versions do not carry refresh; moq-transport's dynamic-groups feature
 carries it with a ratio of zero, so any join after a delta asks for a new group.
 Tracks that opt out, JSON append streams, and importers that cannot force
@@ -547,7 +547,7 @@ datagram that doesn't fit isn't delivered.
 Datagram tracks have a namespace apart from stream tracks, so `audio` as
 datagrams and `audio` as streams are two independent tracks. A broadcast's
 track listing says which kind each track is, and lists datagram tracks only
-over the work-in-progress moq-lite 07; elsewhere the application knows the kind
+over moq-lite 07; elsewhere the application knows the kind
 from its catalog or by convention. In
 Rust, `broadcast.create_datagrams(name, info)` publishes one and
 `broadcast.datagrams(name)` reads it. In JavaScript use
