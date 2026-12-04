@@ -2365,7 +2365,8 @@ impl Follow {
 	/// successor starts; the segments that completes. A group that failed or declared no end leaves
 	/// its segment to its successor. Its successor is placed only after this, so the content end
 	/// listed is the one the fragment reads from the group when fetched (see [`Fetch`]): its
-	/// GROUP_END, else the successor's start, whichever arrived first.
+	/// GROUP_END, else the successor's start. An untimed group has no end to wait for, so it is
+	/// left to its successor at once.
 	///
 	/// A segment holding an in-band resize is not completed early: the catalog update declaring
 	/// it may still follow, and a retire hands over only groups no listed segment holds (see

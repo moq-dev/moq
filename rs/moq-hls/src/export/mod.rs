@@ -1941,8 +1941,8 @@ mod tests {
 	// with no listed segment has at once, and not only until the catalog closes.
 	#[tokio::test(start_paused = true)]
 	async fn the_first_video_wait_needs_a_listable_video() {
-		// The inline `video0` lists a segment; `video1`'s init builds from the catalog alone, but
-		// it lists nothing.
+		// The inline `video0` lists nothing while its open group holds its segment; `video1`'s init
+		// builds from the catalog alone, but it lists nothing either.
 		let (origin, broadcast, mut catalog, _video1) = inline_pair("video0").await;
 		// Its earlier groups already left the cache, and the open one lists nothing until it ends.
 		let (_media, open) = open_tail(broadcast.broadcast(), "video0", 1);
