@@ -673,6 +673,13 @@ impl Recovery {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
 		// knows which group it still holds past the run.
+		//
+		// That includes a run whose end is a group already arriving live: a reader whose cache
+		// holds nothing asks for the gap below it, and the publisher answers with that group's
+		// start, which is enough to account for the gap, so the fill delivers nothing itself
+		// (the group arrives live). The extra SUBSCRIBE is kept: ending the range at the gap
+		// would still cost the round trip, and could leave the fill waiting on a start the
+		// publisher has no group to give.
 		let one_start = !serve.subscriber.version.has_group_end();
 		let end = (!one_start).then_some(groups.end);
 		let subscription = Subscription::default()
