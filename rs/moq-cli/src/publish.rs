@@ -790,7 +790,7 @@ async fn capture(
 /// mid-session, as a USB microphone re-enumerating or a sample-rate change does.
 ///
 /// moq-audio never reopens a failed device, so this loop does. Each reopen publishes a new track,
-/// since the failed one ends with its error. Returns once the track closes, or with the last
+/// since the failed one is aborted first. Returns once the track closes, or with the last
 /// failure once failures outlast [`Reopen::BUDGET`].
 ///
 /// A first open or publication that fails is a setup problem, such as a wrong device id or a
@@ -802,9 +802,6 @@ async fn publish_audio(
 	catalog: moq_mux::catalog::Producer,
 	(config, encode, retain): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
 ) -> anyhow::Result<anyhow::Result<()>> {
-	// A failed track keeps serving its retained audio until it is served or expires, up to
-	// `--max-age`, without holding up the reopen or the report.
-	let mut draining = tokio::task::JoinSet::new();
 	let mut reopen = Reopen::default();
 	let mut published = false;
 	let result = loop {
@@ -821,7 +818,8 @@ async fn publish_audio(
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
-					draining.spawn(publish);
+					// The capture's failure reaches the driver, which aborts its track before the reopen.
+					let _ = publish.await;
 					result
 				}
 				result = &mut publish => result,
@@ -834,7 +832,6 @@ async fn publish_audio(
 		if !published {
 			return Err(err);
 		}
-		while draining.try_join_next().is_some() {}
 		match reopen.failed(live, kio::clock::Instant::now()) {
 			Some(wait) => {
 				tracing::warn!(error = %format_args!("{err:#}"), ?wait, "audio capture failed; reopening");
@@ -843,9 +840,6 @@ async fn publish_audio(
 			None => break Err(err.context(format!("audio capture kept failing for {:?}", Reopen::BUDGET))),
 		}
 	};
-	// Report at once: the failed tracks keep draining in the background while the video runs,
-	// each ending with its error, and are dropped when the command exits.
-	draining.detach_all();
 	Ok(result)
 }
 
