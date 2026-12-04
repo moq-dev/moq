@@ -2,10 +2,10 @@ import { Duration } from "@moq/clock";
 import { Terminal } from "../src/audio/terminal";
 
 // Decoder count × callback size checks that trimming costs a span calculation,
-// A track joined mid-stream: no group below the first frame is known skipped.
-const mid = { isSkipped: () => false };
 // independent of the PCM payload size. Periodic gaps exercise the priming path.
 const CALLBACKS = 4096;
+// A track joined mid-stream: no group below the first frame is known skipped.
+const mid = { isSkipped: () => false };
 // No timing suffix on warmup: the trend report would read that dimension as a measurement.
 console.log("decoders,frames,warmup,ns_per_callback");
 let retained = 0;
