@@ -553,15 +553,9 @@ it("never changes the buffered ranges it already reported", async () => {
 	const dispose = playback.decoder.out.buffered.subscribe((ranges) => seen.push([ranges, show(ranges)]));
 	try {
 		feeds.push(0, sample(0n, 0), sample(0n, 20_000, false));
-		await waitFor(
-			playback.decoder.out.buffered,
-			(ranges) => ranges.at(-1)?.end.asMicros() === 20_000,
-		);
+		await waitFor(playback.decoder.out.buffered, (ranges) => ranges.at(-1)?.end.asMicros() === 20_000);
 		feeds.push(0, sample(0n, 40_000, false));
-		await waitFor(
-			playback.decoder.out.buffered,
-			(ranges) => ranges.at(-1)?.end.asMicros() === 40_000,
-		);
+		await waitFor(playback.decoder.out.buffered, (ranges) => ranges.at(-1)?.end.asMicros() === 40_000);
 		expect(seen.map(([, shown]) => shown)).toContain("0-20000");
 		for (const [ranges, shown] of seen) expect(show(ranges)).toBe(shown);
 		expect(show(playback.decoder.out.buffered.peek())).toBe(seen.at(-1)?.[1] ?? "");
