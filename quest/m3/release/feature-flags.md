@@ -100,8 +100,13 @@ the findings and the remaining re-check. Both [approved](https://github.com/moq-
 changes landed: V4L2 in the Linux UniFFI and C artifacts
 ([moq-dev/moq#10434](https://github.com/moq-dev/moq/pull/10434)) and the private
 `_relay` feature in moq-net and moq-tokio
-([moq-dev/moq#10428](https://github.com/moq-dev/moq/pull/10428)). What remains is
-re-checking the landings after 480f1cb712 through the release candidate.
+([moq-dev/moq#10428](https://github.com/moq-dev/moq/pull/10428)). A third
+interim delta through
+[b0205e40a2](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
+(2026-12-04) found no feature change: the kodecs bumps add no crate, and the
+new `wgc` recipe uses existing features. What remains is re-checking the
+landings after b0205e40a2 through the release candidate, including what the
+open m2 PRs land as.
 
 ## Related
 
