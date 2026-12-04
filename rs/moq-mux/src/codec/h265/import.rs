@@ -151,7 +151,7 @@ impl Import {
 		match self.publish_pending() {
 			Ok(()) => self.track.finish(),
 			Err(err) => {
-				let _ = self.track.fail(err.reason());
+				let _ = self.track.end_with(Some(err.reason()));
 				Err(err)
 			}
 		}
