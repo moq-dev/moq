@@ -1216,8 +1216,8 @@ int main()
 	report("failed replacement audio leaves the old playing");
 
 	// A replacement that decoded only audio the old rendition already output, then stalled while
-	// still subscribed, leaves the old one playing once the old runs further ahead of it than
-	// any join reaches.
+	// still subscribed, leaves the old one playing once the old reads on past both playout delays
+	// and the replacement's warmup without it decoding again.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1255,17 +1255,13 @@ int main()
 			auto pending = ctx->connection->pending_audio;
 			return pending && pending->decoding;
 		}));
-		// The replacement gets nothing more while the old rendition runs on, a second of media
-		// per write burst.
+		// The replacement gets nothing more while the old rendition runs on. The old one holds
+		// its output meanwhile, so the end of what OBS holds jumps by the wait once it hands back:
+		// the two playout delays a cold estimate starts at, far under the 20 s any join reaches.
 		const int output = g_output_audio;
-		CHECK(WaitFor(
-			[&] {
-				for (int i = 0; i < 50; i++)
-					publisher.Write();
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
-				return g_output_audio >= output + 3;
-			},
-			std::chrono::seconds(10)));
+		const uint64_t held = g_audio_end;
+		CHECK(publisher.WriteUntil([&] { return g_output_audio >= output + 3; }));
+		CHECK(g_audio_end - held < 2'000'000'000);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			CHECK(ctx->connection->audio == old);

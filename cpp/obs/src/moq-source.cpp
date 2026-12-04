@@ -9,6 +9,7 @@
 #include <moq/moq.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -39,9 +40,10 @@ extern "C" {
 #include "moq-worker.h"
 #include "logger.h"
 
-// The furthest a Latest join reaches back, in nanoseconds: the longest playout delay plus the
-// longest warmup, each capped at moq-mux's DELAY_MAX of 10 s.
-static constexpr uint64_t kResumeReach = 20'000'000'000;
+// moq-mux's DELAY_MAX, in nanoseconds: the cap on a playout delay and on a catalog warmup.
+static constexpr uint64_t kDelayMax = 10'000'000'000;
+// The furthest any Latest join reaches back: the longest playout delay plus the longest warmup.
+static constexpr uint64_t kResumeReach = 2 * kDelayMax;
 
 // Map a catalog video codec string to an FFmpeg codec ID
 static AVCodecID codec_string_to_id(const char *codec, size_t len)
@@ -156,8 +158,11 @@ struct Track {
 	// Where the audio the rendition this one replaces output ends, in OBS nanoseconds, until a
 	// frame passes it.
 	std::optional<uint64_t> resume;
-	// Where a candidate's decoded audio ends so far, in OBS nanoseconds.
-	uint64_t decoded = 0;
+	// Where the newest frame this track read starts, in OBS nanoseconds.
+	uint64_t latest = 0;
+	// For a decoding candidate, how far the audio it replaces may read on without it decoding
+	// another frame before it counts as stalled, in OBS nanoseconds.
+	uint64_t deadline = 0;
 
 	// Video reads encoded frames to decode here; audio reads PCM moq-audio decoded.
 	std::shared_ptr<moq::MediaTrackConsumer> consumer;
@@ -861,6 +866,21 @@ static void moq_source_stop_audio(const std::shared_ptr<Connection> &conn, const
 static void moq_source_read_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				  const std::shared_ptr<Track> &track);
 
+// An audio track's current playout delay, in OBS nanoseconds.
+static uint64_t moq_source_audio_delay(const Track &track)
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(track.audio_consumer->delay()).count();
+}
+
+// An audio track's catalog warmup, capped as moq-audio caps it, in OBS nanoseconds.
+static uint64_t moq_source_audio_warmup(const Track &track)
+{
+	if (!track.audio_config || !track.audio_config->warmup)
+		return 0;
+	const auto warmup = std::chrono::duration_cast<std::chrono::nanoseconds>(*track.audio_config->warmup);
+	return std::min(static_cast<uint64_t>(warmup.count()), kDelayMax);
+}
+
 // Takes one decoded read under the source lock. A candidate's first frame commits it, and
 // any failure stops the track. On a frame `audio` points into it, for output once the lock
 // is released. A gap or encoder end needs nothing here: OBS buffers by timestamp, so the
@@ -909,12 +929,16 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 		    conn->audio_end->broadcast == track->audio_config->broadcast.value_or(""))
 			track->resume = conn->audio_end->at;
 		track->decoding = true;
-		track->decoded = timestamp + frames * 1'000'000'000 / layout.sample_rate;
+		// Each frame of a healthy candidate lands within its playout delay of the last, and the
+		// old one's within its own, so a candidate silent for both plus its warmup has stalled.
+		if (conn->audio)
+			track->deadline = conn->audio->latest + moq_source_audio_delay(*track) +
+					  moq_source_audio_warmup(*track) + moq_source_audio_delay(*conn->audio);
 	}
-	// It still reads, so it plays on if the candidate fails before its first output. A candidate
-	// further behind it than any join reaches has stalled, so it plays on then too.
+	track->latest = timestamp;
+	// It still reads, so it plays on if the candidate fails or stalls before its first output.
 	if (track == conn->audio && conn->pending_audio && conn->pending_audio->decoding) {
-		if (timestamp <= conn->pending_audio->decoded + kResumeReach) {
+		if (timestamp <= conn->pending_audio->deadline) {
 			moq_source_read_audio(ctx, conn, track);
 			return false;
 		}
