@@ -248,7 +248,8 @@ of what was "everything before the cut" (2026-10-20). Breaking covers every
 published surface, as the root [questline](/quest/README.md) defines: the
 public Rust, JS, and bindings API, a frozen wire version, the hang catalog
 JSON, a stored or exported container format, and CLI flags, config keys, and
-environment variables. A change to lite-07-wip or to a `main`-only API the
+environment variables. A change to the next wip version (lite-08-wip; decided
+2026-12-04, maintainer, since lite-07 is final) or to a `main`-only API the
 cut would publish counts, because it could not land after the cut without
 another breaking release. A non-urgent fix that breaks joins m2; an urgent
 one joins m0. Placed in the re-cut: group-drops (its shape is open, but
