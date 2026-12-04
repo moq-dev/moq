@@ -2,27 +2,27 @@ import { objectType } from "./aac.ts";
 
 let loading: Promise<boolean> | undefined;
 
-// The browser's own audio codecs, read before any load: a load that fails partway can leave the
-// polyfill's globals installed, which a retry must not mistake for native support.
-let native: { encoder?: typeof AudioEncoder; decoder?: typeof AudioDecoder } | undefined;
+// The browser's own AudioDecoder, read when the first load starts: a load that fails partway can
+// leave the polyfill's globals installed, which a retry must not mistake for native support.
+let attempted: { decoder?: typeof AudioDecoder } | undefined;
 
 /**
  * Load the libav WebCodecs polyfill (Opus, plus AAC decoding) if AudioEncoder/AudioDecoder are missing. Resolves true once available.
  *
  * Its worker and wasm load from `base`, the calling package's hosted directory, or from beside libav's own module when undefined.
- * The first call's `base` wins, since the page shares one polyfill.
+ * The first successful load's `base` wins, since the page shares one polyfill.
  */
 export async function polyfill(base?: URL): Promise<boolean> {
 	// The library installs its own globals before its load resolves, so once loading, every caller
 	// waits for it rather than seeing those globals and using an AudioDecoder that refuses AAC.
 	if (loading !== undefined) return await loading;
-	native ??= { encoder: globalThis.AudioEncoder, decoder: globalThis.AudioDecoder };
-	if (native.encoder && native.decoder) {
+	if (!attempted && globalThis.AudioEncoder && globalThis.AudioDecoder) {
 		return true;
 	}
 
 	// A failed load (say, a dropped network fetch) leaves the next call free to try again.
-	const attempt = load(base, native.decoder).catch((err: unknown) => {
+	attempted ??= { decoder: globalThis.AudioDecoder };
+	const attempt = load(base, attempted.decoder).catch((err: unknown) => {
 		if (loading === attempt) loading = undefined;
 		throw err;
 	});
