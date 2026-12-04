@@ -4279,10 +4279,19 @@ test("lite draft-05: a group waiting for a stream slot survives the track finish
 // millisecond. The varint encoder converts with `BigInt`, which throws on a fraction,
 // and `runProbe`'s catch would then close the probe stream for the rest of the
 // session. Drive the real loop so removing the rounding fails this test.
-test("runProbe rounds a fractional smoothedRtt instead of killing the stream", async () => {
+// `estimatedSendRate` is a double as well, so it may be fractional, NaN, or infinite.
+const PROBE_RATES: [string, number, number | undefined][] = [
+	["a whole", 1_000_000, 1_000_000],
+	["a fractional", 1_000_000.6, 1_000_001],
+	["a zero", 0, 1],
+	["a NaN", Number.NaN, undefined],
+	["an infinite", Number.POSITIVE_INFINITY, undefined],
+	["a negative", -5, undefined],
+];
+test.each(PROBE_RATES)("runProbe rounds a fractional smoothedRtt and sanitizes %s send rate", async (_, rate, want) => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN_05, {
-		stats: { estimatedSendRate: 1_000_000, smoothedRtt: 12.34 },
+		stats: { estimatedSendRate: rate, smoothedRtt: 12.34 },
 	});
 	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop());
 
@@ -4299,7 +4308,7 @@ test("runProbe rounds a fractional smoothedRtt instead of killing the stream", a
 		const probe = await clock.drive(ProbeMessage.decodeMaybe(client.reader, Version.DRAFT_05));
 		expect(probe).toBeDefined();
 		expect(probe?.rtt).toBe(12);
-		expect(probe?.bitrate).toBe(1_000_000);
+		expect(probe?.bitrate).toBe(want);
 	} finally {
 		client.close();
 		await probing;

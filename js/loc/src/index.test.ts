@@ -85,6 +85,27 @@ test("decode skips an unknown property whose value needs all 62 bits", () => {
 	expect(decode(buildFrame(props, new Uint8Array([1]))).timestamp).toBe(1_000);
 });
 
+test("decode skips unknown properties whose type ids need more than 53 bits", () => {
+	// Timestamp, then an even id at 2^62 + 14 and an odd id one past it.
+	const props = concat(
+		Varint.encode(PROP_TIMESTAMP),
+		Varint.encode(7),
+		Varint.encode(2n ** 62n - 2n),
+		Varint.encode(1),
+		Varint.encode(1),
+		Varint.encode(2),
+		new Uint8Array([0xaa, 0xbb]),
+	);
+	expect(decode(buildFrame(props, new Uint8Array([1]))).timestamp).toBe(7);
+});
+
+test("decode rejects property type ids past 64 bits", () => {
+	// Five even deltas near 2^62, each with a zero value, carry the id past 2^64.
+	const step = concat(Varint.encode(2n ** 62n - 2n), Varint.encode(0));
+	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(7), step, step, step, step, step);
+	expect(() => decode(buildFrame(props, new Uint8Array([1])))).toThrow("exceeds 64 bits");
+});
+
 test("decode reads the draft-03 timestamp property", () => {
 	const props = concat(Varint.encode(PROP_TIMESTAMP_DRAFT03), Varint.encode(4242));
 	expect(decode(buildFrame(props, new Uint8Array([0x01]))).timestamp).toBe(4242);
