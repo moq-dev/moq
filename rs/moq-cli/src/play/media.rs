@@ -177,6 +177,9 @@ impl<O: Output> Media<O> {
 		let mut speaker = None;
 		// Retired audio sinks still playing out what they hold.
 		let mut tails = tokio::task::JoinSet::new();
+		// Where the last audio rendition's media ended, which its replacement resumes at: a join
+		// reaches back by the playout delay, which that rendition already played.
+		let mut resume = None;
 		let mut viewport = self.viewport.clone();
 		// Cleared once the window is gone, or there never was one, which leaves the viewport as is.
 		let mut viewing = true;
@@ -233,7 +236,7 @@ impl<O: Output> Media<O> {
 								Kind::Audio => audio.is_current(task),
 							};
 							let finished = if current {
-								let (finished, sink) = result?;
+								let (finished, tail) = result?;
 								if kind == Kind::Audio {
 									// A replacement is a track boundary whose timestamps need not
 									// continue this one.
@@ -247,7 +250,9 @@ impl<O: Output> Media<O> {
 								// holds its own before its first sample sounds. Played one after
 								// the other, a rendition switch costs that delay in silence, so the
 								// tail plays out while the replacement fills.
-								if let Some(sink) = sink {
+								resume = None;
+								if let Some(Tail { sink, end }) = tail {
+									resume = end;
 									tails.spawn(drain(sink));
 								}
 								finished
@@ -401,6 +406,7 @@ impl<O: Output> Media<O> {
 									changed: self.drained.clone(),
 									output: self.output.clone(),
 									stretch: self.args.stretch(),
+									resume: resume.take(),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
 								let retire = Arc::new(tokio::sync::Notify::new());
@@ -1156,6 +1162,16 @@ struct AudioPlayback<O: Output> {
 	stretch: Duration,
 	/// The rendition's feedback counters, when feedback is solicited.
 	report: Option<Arc<moq_mux::report::Received>>,
+	/// Where the media of the rendition this one replaces ended, so a join reaching back past
+	/// it resumes there rather than replay what that rendition already played.
+	resume: Option<Duration>,
+}
+
+/// What a played-out audio track leaves: its sink, still holding a delay of audio, and the
+/// media time where what it wrote ends.
+struct Tail<S> {
+	sink: S,
+	end: Option<Duration>,
 }
 
 /// An audio consumer whose counters reach its rendition's feedback: folded in after each read, and
@@ -1282,7 +1298,7 @@ async fn play_audio<O: Output>(
 	consumer: moq_audio::decode::Consumer,
 	playback: AudioPlayback<O>,
 	retired: impl Future<Output = ()>,
-) -> anyhow::Result<<O::Speaker as Speaker>::Sink> {
+) -> anyhow::Result<Tail<<O::Speaker as Speaker>::Sink>> {
 	let AudioPlayback {
 		changed,
 		speaker,
@@ -1293,6 +1309,7 @@ async fn play_audio<O: Output>(
 		delay: stated,
 		stretch,
 		report,
+		mut resume,
 	} = playback;
 
 	// The playout delay is the consumer's to size, from how unevenly packets arrive,
@@ -1486,6 +1503,18 @@ async fn play_audio<O: Output>(
 			let event = match event {
 				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
 				event => event,
+			};
+			let event = match (event, resume) {
+				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
+					match resumed(frame, at, max_delay, sample_rate, stride)? {
+						Some(frame) => {
+							resume = None;
+							Ok(Some(moq_audio::decode::Read::Frame(frame)))
+						}
+						None => continue,
+					}
+				}
+				(event, _) => event,
 			};
 			let ended = matches!(event, Ok(None));
 			let delay = consumer.delay();
@@ -1771,10 +1800,38 @@ async fn play_audio<O: Output>(
 			}
 		}
 
-		Ok::<_, anyhow::Error>(sink.into_inner())
+		let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
+		Ok::<_, anyhow::Error>(Tail {
+			sink: sink.into_inner(),
+			end,
+		})
 	};
-	let (_, sink) = tokio::try_join!(receive, play)?;
-	Ok(sink)
+	let (_, tail) = tokio::try_join!(receive, play)?;
+	Ok(tail)
+}
+
+/// `frame` with whatever starts before `at` cut off, or `None` if all of it does. A frame
+/// starting more than `reach` before `at` is on a timeline that does not continue the one `at`
+/// is on, so it plays whole: no join reaches back that far.
+fn resumed(
+	mut frame: moq_audio::Frame,
+	at: Duration,
+	reach: Duration,
+	sample_rate: u32,
+	stride: usize,
+) -> anyhow::Result<Option<moq_audio::Frame>> {
+	let start = Duration::try_from(frame.timestamp)?;
+	if start >= at || start + reach < at {
+		return Ok(Some(frame));
+	}
+	let length = frame.data.len() / stride;
+	let skip = (((at - start).as_secs_f64() * sample_rate as f64).round() as usize).min(length);
+	if skip == length {
+		return Ok(None);
+	}
+	frame.data = frame.data.slice(skip * stride..);
+	frame.timestamp = moq_net::Timestamp::try_from(start + Duration::from_secs_f64(skip as f64 / sample_rate as f64))?;
+	Ok(Some(frame))
 }
 
 /// The highest output latency the device reported within [`OUTPUT_WINDOW`].
@@ -1960,6 +2017,33 @@ mod tests {
 		video
 	}
 
+	/// A replacement resumes where the rendition it replaces ended: a frame wholly before that point
+	/// is dropped, one straddling it loses its head, and one past it or too far back to be a
+	/// reach-back plays whole.
+	#[test]
+	fn a_replacement_resumes_at_the_switch() {
+		// 20 ms mono frames at 48 kHz, so a sample is one f32.
+		let stride = size_of::<f32>();
+		let frame = |ms: u64| {
+			moq_audio::Frame::new(
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				Bytes::from(vec![0u8; 960 * stride]),
+			)
+		};
+		let at = Duration::from_millis(2_000);
+		let reach = Duration::from_millis(500);
+		let resume = |ms| resumed(frame(ms), at, reach, SAMPLE_RATE, stride).unwrap();
+
+		assert!(resume(1_600).is_none(), "a replayed frame played");
+		assert!(resume(1_980).is_none(), "a frame ending at the switch played");
+		let cut = resume(1_990).expect("its tail is past the switch");
+		assert_eq!(Duration::try_from(cut.timestamp).unwrap(), at);
+		assert_eq!(cut.data.len(), 480 * stride);
+		assert_eq!(resume(2_000).unwrap().data.len(), 960 * stride);
+		// Further back than any join reaches: another timeline, not a replay.
+		assert_eq!(resume(1_000).unwrap().data.len(), 960 * stride);
+	}
+
 	#[test]
 	fn renditions_shaped_like_the_viewport_come_first() {
 		let video = oriented();
@@ -2051,6 +2135,7 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder,
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let _sink = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
 	}
@@ -2090,11 +2175,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2219,11 +2306,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::from_secs(5),
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2297,11 +2386,13 @@ mod tests {
 			latency: AUDIO_BUFFER_MIN,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2374,11 +2465,13 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2531,6 +2624,7 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let video_play = Video {
 			report: None,
@@ -2674,6 +2768,7 @@ mod tests {
 			latency: audio_latency,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let video_play = Video {
 			report: None,
@@ -2689,6 +2784,7 @@ mod tests {
 			play_audio(consumer, audio_play, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2836,11 +2932,13 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
@@ -2921,11 +3019,13 @@ mod tests {
 			latency: delay,
 			output: recorder.clone(),
 			stretch: Duration::ZERO,
+			resume: None,
 		};
 		let task = tokio::spawn(async move {
 			play_audio(consumer, playback, std::future::pending())
 				.await
 				.unwrap()
+				.sink
 				.finish()
 				.await;
 		});
