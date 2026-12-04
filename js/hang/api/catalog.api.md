@@ -635,10 +635,12 @@ export const TranscriptSchema: ZodMiniObject<{
 	end: ZodMiniNumber<number>;
 	entities: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
 		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
-		end_word: ZodMiniInt;
 		label: ZodMiniString<string>;
-		start_word: ZodMiniInt;
 		value: ZodMiniString<string>;
+		words: ZodMiniObject<{
+			end: ZodMiniInt;
+			start: ZodMiniInt;
+		}, $strip>;
 	}, $strip>>>;
 	final: ZodMiniBoolean<boolean>;
 	id: ZodMiniInt;
