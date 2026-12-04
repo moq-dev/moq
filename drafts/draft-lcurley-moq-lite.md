@@ -876,10 +876,9 @@ SUBSCRIBE_END Message {
   Type (i) = 0x1,
   Message Length (i),
   Group (i),              ; exclusive end of Track (0 = ended with no Groups)
-  Error Code opt(i),      ; 0 = clean, else stream error code + 1
 }
 ~~~
-Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable, and the subscriber surfaces `Error Code` upon reaching `Group`.
+Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~
@@ -1135,7 +1134,7 @@ This document has no IANA actions.
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
-- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, and half-open `SUBSCRIBE_DROP` spans; Subscribe Streams remain open until subscriber FIN.
 - A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
 - Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.

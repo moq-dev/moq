@@ -8,7 +8,7 @@ The wire layer: generic over transport and media-agnostic. Protocol state-machin
 - A relay reports what it knows now and never blocks on peers (only exception: a track listing's synced mark waits for upstream while tracks still flow live).
 - New capabilities are additive `SETUP` extensions; receivers ignore unknown parameters. Respond to every feature a peer may use, but don't request new ones.
 - IETF-only features stay minimal inside the IETF layer with no public API. Match drafts with old ones listed explicitly and the newest as fallthrough.
-- On lite-05/06, keep what released clients use and refuse anything else with `NOT_SUPPORTED` rather than emulating it on the old wire.
+- On lite-05/06, keep what released clients use or main's own readers need through a legacy hop, and refuse anything else with `NOT_SUPPORTED` rather than emulating it on the old wire. Released lite-05/06 subscriptions are always live from the latest group, never a mid-group join.
 - `Timestamp` carries a scale: `.convert()` before arithmetic, seed max with `Option` (never `ZERO`); rewound peer timestamps must never panic or cost unbounded work.
 - `connect`/`accept` return `(Session, Driver)`; `Driver` holds no `Session` clone so spawning it never keeps the session alive.
 

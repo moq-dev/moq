@@ -9047,21 +9047,13 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 
 /// Listen on an ephemeral loopback port with a generated certificate.
 fn listen(cb: &Callback) -> (u32, String, String) {
-	listen_versions(cb, &[])
-}
-
-/// [`listen`] accepting only `versions`, or the defaults when empty.
-fn listen_versions(cb: &Callback, versions: &[&str]) -> (u32, String, String) {
 	let bind = "127.0.0.1:0";
 	let generate = [moq_str("localhost")];
-	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config: moq_server_config = unsafe { std::mem::zeroed() };
 	config.bind = bind.as_ptr() as *const c_char;
 	config.bind_len = bind.len();
 	config.tls_generate = generate.as_ptr();
 	config.tls_generate_len = generate.len();
-	config.versions = versions.as_ptr();
-	config.versions_len = versions.len();
 	let server = id(unsafe { moq_server_listen(&config, Some(channel_callback), cb.ptr) });
 
 	let mut addr = moq_str("");
@@ -9106,15 +9098,15 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 ///
 /// The relay accepts both sessions, as a relay server does: a server asks its peer about
 /// everything, while a client session asks only about what a local reader watches, which
-/// a session forwarding the relay's origin downstream is not. Pinned to lite-06: on
-/// lite-07 an origin forwards what it learned only with `proxy`, which libmoq lacks.
+/// a session forwarding the relay's origin downstream is not, and moq-lite-07 forwards
+/// another session's broadcast only from a `proxy` origin.
 #[test]
 fn announce_route_crosses_a_relay_session() {
 	let source = id(moq_origin_create());
-	let relay = id(moq_origin_create());
+	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
-	let (server, addr, fingerprint) = listen_versions(&server_cb, &["moq-lite-06"]);
+	let (server, addr, fingerprint) = listen(&server_cb);
 	let url = format!("https://{addr}/");
 
 	let upstream_client_cb = States::new();

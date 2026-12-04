@@ -47,13 +47,6 @@ impl Version {
 		)
 	}
 
-	/// Whether a copy received over this version resolves relative and time range anchors
-	/// as its publisher would: the start resolves from the budget and the answer reports the
-	/// largest. Added in lite-07; an earlier copy refuses them.
-	pub(crate) fn resolves_anchors(self) -> bool {
-		self.resolves_start() && self.has_largest()
-	}
-
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
 	/// layout changes.
 	///
@@ -61,12 +54,6 @@ impl Version {
 	/// SUBSCRIBE_START/END, and per-frame timestamp prefixes.
 	pub(crate) fn has_track_stream(self) -> bool {
 		!matches!(self, Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04)
-	}
-
-	/// Whether the session supports the FETCH control stream (0x3). Present in lite-05 and
-	/// lite-06 only; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
-	pub(crate) fn has_fetch(self) -> bool {
-		matches!(self, Self::Lite05 | Self::Lite06)
 	}
 
 	/// Whether the PROBE message carries the RTT field. Added in lite-04; lite-03
@@ -302,15 +289,6 @@ impl Version {
 	/// never produced), or SUBSCRIBE_OLD (stale under a `Max Age`), each scoped as its own. Added
 	/// in lite-07; earlier versions carry only a drop, which reads as stale.
 	pub(crate) fn has_skip(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
-	/// Whether SUBSCRIBE_END carries the error the track ended with, so an errored end
-	/// keeps its history across a hop. Added in lite-07; earlier versions can only reset.
-	pub(crate) fn has_end_error(self) -> bool {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06

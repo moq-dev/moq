@@ -836,13 +836,17 @@ async fn a_moved_tier_retags_the_live_session() {
 	relay.abort();
 }
 
-/// A re-check resizes the live session in place, over TCP and WebSocket: a narrower
-/// grant resets the deafened path with `Unauthorized` while a sibling under the same
-/// prefix keeps flowing, a wider one brings the path back, and neither session closes.
+/// A re-check resizes the live session in place, over TCP and WebSocket and on lite-06
+/// and lite-07: a narrower grant resets the deafened path with `Unauthorized` and takes it
+/// offline while a sibling under the same prefix keeps flowing, a wider one brings the path
+/// back, and neither session closes.
 #[tokio::test]
 async fn a_rechecked_grant_resizes_live_sessions() {
 	let clock = crate::manual();
-	for scheme in ["tcp", "ws"] {
+	let runs = ["tcp", "ws"].map(|scheme| ["moq-lite-06", "moq-lite-07"].map(|version| (scheme, version)));
+	for (scheme, version) in runs.into_iter().flatten() {
+		let label = format!("{scheme} {version}");
+		let client = || client_versions(vec![version.parse().unwrap()]);
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		let auth = build_auth(script.spawn().await);
 		let (port, relay) = match scheme {
@@ -879,9 +883,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		let sub_consumer = sub_origin.consume();
 		let sub_session = kio::clock::timeout(
 			TIMEOUT,
-			// Pinned below lite-07, where a path re-granted under the same identity is not
-			// routable again: https://github.com/moq-dev/moq/issues/10598.
-			client_versions(vec!["moq-lite-06".parse().unwrap()])
+			client()
 				.with_subscriber(sub_origin)
 				.with_reconnect(false)
 				.connect(url.clone()),
@@ -890,10 +892,16 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		.expect("subscriber connect timeout")
 		.expect("subscriber connect failed");
 
+		// Watches the deafened path come and go.
+		let mut following = sub_consumer.follow("alice/audio", None).unwrap();
+		let mut audio_routes = sub_consumer.routes();
 		let mut subs = Vec::new();
 		for path in ["alice/audio", "alice/video"] {
-			let broadcast = kio::clock::timeout(TIMEOUT, sub_consumer.follow(path, None).unwrap().available())
-				.await
+			let available = match path {
+				"alice/audio" => kio::clock::timeout(TIMEOUT, following.available()).await,
+				_ => kio::clock::timeout(TIMEOUT, sub_consumer.follow(path, None).unwrap().available()).await,
+			};
+			let broadcast = available
 				.expect("announcement timeout")
 				.expect("announced broadcast resolves")
 				.unwrap();
@@ -906,6 +914,17 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 					.expect("subscribe"),
 			);
 		}
+		// Read past the path's announcement, so its loss is what comes next.
+		kio::clock::timeout(TIMEOUT, async {
+			loop {
+				let event = audio_routes.next().await.expect("the origin closed");
+				if event.announce.prefix.as_str() == "alice/audio" {
+					break;
+				}
+			}
+		})
+		.await
+		.expect("the path was never announced");
 		let send = |index: usize, sequence: u64| {
 			let group = tracks[index]
 				.1
@@ -939,13 +958,13 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 				.expect("the deafened track never ended")
 			{
 				Ok(Some(_)) => continue,
-				Ok(None) => panic!("{scheme}: the deafened track finished instead of ending"),
+				Ok(None) => panic!("{label}: the deafened track finished instead of ending"),
 				Err(err) => break err,
 			}
 		};
 		assert!(
 			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
-			"{scheme}: {err:?}"
+			"{label}: {err:?}"
 		);
 
 		send(1, 1);
@@ -954,16 +973,41 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			.expect("recv_group timeout")
 			.expect("recv_group failed")
 			.expect("the sibling track closed");
-		assert_eq!(group.start, 1, "{scheme}");
+		assert_eq!(group.start, 1, "{label}");
+
+		// The subscriber lets go of the deafened path. On lite-07 it first shows the lost
+		// claim unavailable for a moment, in case another route brings it back, and hands
+		// that out still: wait until it has, then move the clock past that moment (800 ms)
+		// but short of the next re-check, so the wider grant below is the one that runs.
+		use moq_net::origin::RouteKind;
+		kio::clock::timeout(TIMEOUT, async {
+			loop {
+				let event = audio_routes.next().await.expect("the origin closed");
+				let shown = event.announce.prefix.as_str() == "alice/audio";
+				let gone = matches!(event.kind, RouteKind::End | RouteKind::Offline);
+				if shown && (gone || !event.announce.route.available()) {
+					break;
+				}
+			}
+		})
+		.await
+		.expect("the deafened path stayed available");
+		let hold = CADENCE * 9 / 10;
+		clock.advance(hold);
+		let offline = kio::clock::timeout(TIMEOUT, following.available())
+			.await
+			.expect("the deafened path never went offline")
+			.expect("follow");
+		assert!(offline.is_none(), "{label}: the deafened path is still handed out");
 
 		// Undeafen: the path is announced again and a new subscription flows.
 		script.on_revalidate(Answer::Grant(grant(Duration::from_secs(3600))));
-		clock.advance(CADENCE);
-		let broadcast = kio::clock::timeout(TIMEOUT, sub_consumer.follow("alice/audio", None).unwrap().available())
+		clock.advance(CADENCE - hold);
+		let broadcast = kio::clock::timeout(TIMEOUT, following.available())
 			.await
 			.expect("the undeafened path was never announced again")
 			.expect("announced broadcast resolves")
-			.unwrap();
+			.expect("the undeafened path is handed out again");
 		let mut audio = broadcast
 			.track("media")
 			.unwrap()
@@ -983,7 +1027,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			}
 		}
 
-		assert_open_until_closed(&script, [pub_session, sub_session], &format!("{scheme}: a resize")).await;
+		assert_open_until_closed(&script, [pub_session, sub_session], &format!("{label}: a resize")).await;
 		relay.abort();
 	}
 }

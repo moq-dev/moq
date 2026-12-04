@@ -1879,7 +1879,7 @@ impl Inner {
 		if let Ok(mut state) = TrackState::modify(&self.state)
 			&& state.declared().is_none()
 		{
-			let _ = state.set_end(Position::group(final_key), None);
+			let _ = state.set_end(Position::group(final_key));
 		}
 	}
 }
@@ -2048,6 +2048,7 @@ impl GroupFill {
 	}
 
 	/// Poll until no reader waits on this group, as [`FillGroups::poll_unwanted`].
+	#[cfg(test)]
 	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.poll_unwanted(self.key, waiter)
 	}

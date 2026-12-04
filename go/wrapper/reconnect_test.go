@@ -28,18 +28,15 @@ type relay struct {
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0) and accepts sessions until ctx ends. Every session shares one origin,
-// so one client's broadcast reaches another. Close releases the socket before
-// it returns, so a restart reuses the port with no retry.
+// host:0) and accepts sessions until ctx ends. Every session shares one proxy origin, so one
+// client's broadcast reaches another. Close releases the socket before it
+// returns, so a restart reuses the port with no retry.
 func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
-	// Pinned to moq-lite-06: on moq-lite-07 an origin forwards what one session
-	// publishes to another only with proxy, which the bindings do not expose yet.
-	origin := moq.NewOriginProducer()
+	origin := moq.NewOriginProducerWithConfig(moq.OriginConfig{Proxy: true})
 	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
-		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin),
-		moq.WithServerVersions("moq-lite-06"))
+		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
@@ -113,8 +110,8 @@ func waitConnects(t *testing.T, ctx context.Context, session *moq.Session, want 
 	}
 }
 
-// awaitAnnouncement drains announcements until path is present.
-func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) {
+// awaitAnnouncement drains announcements until path is present, returning its route.
+func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) moq.RouteInfo {
 	t.Helper()
 
 	for {
@@ -126,7 +123,7 @@ func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.Announc
 			t.Fatalf("announcement stream ended before %q", path)
 		}
 		if ann, ok := event.(moq.AnnounceEventPresent); ok && ann.Announce.Prefix == path {
-			return
+			return ann.Announce.Route
 		}
 	}
 }
@@ -220,7 +217,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	}
 	defer announced.Cancel()
 
-	awaitAnnouncement(t, ctx, announced, "live")
+	first := awaitAnnouncement(t, ctx, announced, "live")
 
 	before, err := subscriber.Request(ctx, "live", nil)
 	if err != nil {
@@ -260,8 +257,13 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 		t.Fatalf("not serving after reconnect: %+v", state)
 	}
 
-	// The publisher re-announces the broadcast the fresh relay never saw.
-	awaitAnnouncement(t, ctx, announced, "live")
+	// The publisher re-announces the broadcast the fresh relay never saw. A minted
+	// identity (moq-lite-06) is the session's, so it arrives as a new route; the
+	// route's own identity (moq-lite-07) is one stream across the restart, so the
+	// announcement rides out the gap and the request below waits for the route.
+	if first.Identity.IsMinted() {
+		awaitAnnouncement(t, ctx, announced, "live")
+	}
 
 	// The subscriber resolves the re-announced broadcast again and receives
 	// frames, which is how a worker follows a relay restart: the old handle's

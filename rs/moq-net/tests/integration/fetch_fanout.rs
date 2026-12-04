@@ -66,14 +66,12 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 				let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
 				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"payload");
 				assert!(group.read_frame().await.unwrap().is_none());
-				// FETCH's lite stream type is 3 on lite-05/06; lite-07 uses one-shot SUBSCRIBE (2).
-				let lite07 = version == "moq-lite-07".parse::<Version>().unwrap();
-				let fetch_kind = if lite07 { 2 } else { 3 };
+				// Lite-07 fetches with a one-shot SUBSCRIBE (2).
 				let fetches = upstream
 					.client_transport
 					.bidi_types()
 					.into_iter()
-					.filter(|kind| *kind == fetch_kind)
+					.filter(|kind| *kind == 2)
 					.count();
 				assert_eq!(fetches, round as usize + 1, "{version}: viewer {i}, group {key}");
 			}
@@ -85,12 +83,7 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 			1,
 			"metadata is learned once"
 		);
-		let lite07 = version == "moq-lite-07".parse::<Version>().unwrap();
-		if lite07 {
-			assert!(!types.contains(&3), "lite-07 must never send FETCH");
-		} else {
-			assert!(!types.contains(&2), "a fetch-only relay must never subscribe");
-		}
+		assert!(!types.contains(&3), "lite-07 must never send FETCH");
 		assert!(track.subscription().is_none());
 	}
 }
@@ -99,7 +92,7 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 /// past what the relay's copy knows: the request the read makes, never a fill beside it.
 #[kio::test]
 async fn a_group_fetched_as_written_is_asked_upstream_once() {
-	// Lite-07 asks with a bounded SUBSCRIBE (2). A copy received over lite-05/06 answers no fetch.
+	// Lite-07 asks with a bounded SUBSCRIBE (2).
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let kind = 2;
 	let publisher = origin(1);

@@ -653,7 +653,6 @@ impl Consumer {
 				skips_queued: RangeSet::new(),
 				floor_skips: None,
 				declared: None,
-				declared_error: None,
 			})
 		});
 		// Subscribed to the serving copy at once, so groups it has now are the reader's
@@ -1976,30 +1975,6 @@ impl Subscriber {
 		route.poll_largest(seen, bounds, waiter)
 	}
 
-	/// The final key and the error the logical track ended with, once the serving copy
-	/// completed and its groups drained to that end.
-	pub(super) fn end_error(&self) -> Option<(u64, Error)> {
-		let reader = self.reader();
-		let serving = reader
-			.copies
-			.last()
-			.filter(|copy| Some(copy.generation) == reader.generation)?;
-		if !matches!(serving.done, Some(Ok(_)))
-			|| !matches!(serving.track.poll_complete(&kio::Waiter::noop()), Poll::Ready(Ok(())))
-		{
-			return None;
-		}
-		Some((reader.declared?.final_key()?, reader.declared_error.clone()?))
-	}
-
-	/// The error the logical track's declared end carries, reached or not.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn declared_error(&self) -> Option<Error> {
-		let mut reader = self.reader();
-		reader.learn_end(None);
-		reader.declared_error.clone()
-	}
-
 	/// The local group filter, as [`track::Subscriber::poll_largest`] reports within it.
 	pub(super) fn bounds(&self) -> track::Bounds {
 		let mut reader = self.reader();
@@ -2412,9 +2387,6 @@ struct Reader {
 	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
 	/// nothing checks that copies agree.
 	declared: Option<Position>,
-	/// The first error a copy's end carried, from a copy at the end [`Self::declared`] holds, kept
-	/// with the end so a route switch keeps it.
-	declared_error: Option<Error>,
 	this: Weak<Mutex<Reader>>,
 	route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
@@ -3003,14 +2975,6 @@ impl Reader {
 					self.declared = Some(end);
 				}
 				Some(_) => {}
-			}
-			// A copy over a version with no end error declares the same end cleanly. Only a copy
-			// at the end that stands says how the track ended there.
-			let same = self
-				.declared
-				.is_some_and(|declared| declared == end || end.frame == 0 && end.final_key() == declared.final_key());
-			if same && self.declared_error.is_none() {
-				self.declared_error = copy.track.declared_error();
 			}
 		}
 	}
@@ -6028,35 +5992,6 @@ mod test {
 		);
 	}
 
-	/// A route switch keeps the error the logical end was declared with, even when the copy
-	/// serving at the end declares that end cleanly.
-	#[kio::test]
-	async fn an_errored_end_survives_a_route_switch() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let mut a = copy();
-		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, HOUR);
-		write(&a, 0);
-		a.end_at(Position::group(1), Some(Error::App(7))).unwrap();
-		let mut b = copy();
-		routes.serve(b.consume());
-		write(&b, 0);
-		b.finish_at(Position::group(1)).unwrap();
-		assert_eq!(
-			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-			Poll::Ready(Position::group(1))
-		);
-		assert!(matches!(sub.end_error(), Some(Error::App(7))));
-		assert!(!sub.ended_with_error(), "group 0 is still to read");
-		assert_eq!(recv(&mut sub).start, 0);
-		assert!(matches!(
-			sub.poll_recv_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::App(7)))
-		));
-		assert!(sub.ended_with_error());
-	}
-
 	/// The first end any copy declares stands, refined only by a mid-group end just before
 	/// it. A copy contradicting it breaks the track's identity, which hurts only this track:
 	/// the reader never fails or panics over it.
@@ -6087,34 +6022,6 @@ mod test {
 				Poll::Ready(end),
 				"{first:?} then {next:?}"
 			);
-		}
-	}
-
-	/// A mid-group end carries the error its copy declared it with, as does a copy at that
-	/// end that can name only the group boundary just after it.
-	#[kio::test]
-	async fn a_mid_group_end_keeps_the_error_it_was_declared_with() {
-		let end = Position { group: 4, frame: 3 };
-		for boundary in [false, true] {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let mut a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, HOUR);
-			match boundary {
-				false => a.end_at(end, Some(Error::App(7))).unwrap(),
-				true => {
-					a.finish_at(end).unwrap();
-					let mut b = copy();
-					b.end_at(Position::group(5), Some(Error::App(7))).unwrap();
-					routes.serve(b.consume());
-				}
-			}
-			assert_eq!(
-				sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-				Poll::Ready(end)
-			);
-			assert!(matches!(sub.end_error(), Some(Error::App(7))), "boundary={boundary}");
 		}
 	}
 
@@ -6160,28 +6067,6 @@ mod test {
 			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
 			Poll::Ready(Position::group(3))
 		);
-	}
-
-	/// Only a copy at the end that stands says how the track ended: another copy's end, with
-	/// its error, leaves the first end clean.
-	#[kio::test]
-	async fn a_contradicting_copys_end_error_leaves_the_end_clean() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let mut a = copy();
-		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, HOUR);
-		write(&a, 4);
-		assert_eq!(recv(&mut sub).start, 4);
-		a.finish_at(Position::group(5)).unwrap();
-		let mut b = copy();
-		b.end_at(Position::group(6), Some(Error::App(7))).unwrap();
-		routes.serve(b.consume());
-		assert_eq!(
-			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-			Poll::Ready(Position::group(5))
-		);
-		assert!(sub.end_error().is_none());
 	}
 
 	/// A copy holding a group past an end another copy declared never fails the reader.

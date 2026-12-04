@@ -23,7 +23,6 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import * as Lite from "./index.ts";
-import { Publisher as LitePublisher } from "./publisher.ts";
 import { Subscriber as LiteSubscriber } from "./subscriber.ts";
 
 const enc = new TextEncoder();
@@ -655,10 +654,10 @@ test("copy fill: a group reset to make room ends", async () => {
 });
 
 // A copy holding group 2 from frame 3 only, as one whose subscription started mid-group does, asks
-// its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
-// refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
-// SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets it whole over FETCH", async (alpn) => {
+// its publisher for the head once a bounded reader wants the group whole. The publisher refused
+// group 2 to the subscription and has it only once the fill asks. On lite-07 that refusal's
+// SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its fill.
+test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets it whole", async (alpn) => {
 	// The copy the session receives, caught as its subscription starts.
 	let copy: Producer | undefined;
 	const internal = LiteSubscriber.prototype as unknown as {
@@ -673,18 +672,6 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 		copy ??= entry.track;
 		return runResponses.call(this, stream, entry);
 	});
-	// The groups the publisher serves over FETCH, in order.
-	const fetched: bigint[] = [];
-	const runFetch = LitePublisher.prototype.runFetch;
-	const fetchSpy = spyOn(LitePublisher.prototype, "runFetch").mockImplementation(function (
-		this: LitePublisher,
-		msg,
-		stream,
-	) {
-		fetched.push(msg.group);
-		return runFetch.call(this, msg, stream);
-	});
-
 	const pair = createMockTransportPair(alpn);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -723,7 +710,6 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 			tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
 		tail.finish();
 		archived = true;
-		const before = fetched.length;
 
 		const bounded = remote.track("video").subscribe(
 			withMax({
@@ -737,13 +723,10 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 		for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
 			got.push(dec.decode(frame.payload));
 		expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-		// Fills go over SUBSCRIBE, never FETCH.
-		expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
 		bounded.close();
 		open.close();
 	} finally {
 		spy.mockRestore();
-		fetchSpy.mockRestore();
 		remote.close();
 		requests.close();
 		broadcast.close();

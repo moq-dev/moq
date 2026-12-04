@@ -6,7 +6,6 @@ import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { NativeSession } from "./ietf/session.ts";
 import { Subscribe as IetfSubscribe } from "./ietf/subscribe.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
-import { Fetch } from "./lite/fetch.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { Subscribe as LiteSubscribe } from "./lite/subscribe.ts";
 import { Track } from "./lite/track.ts";
@@ -22,87 +21,79 @@ import { wireOf } from "./wire.ts";
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const path = Path.from("room/video");
 
-test.each(["lite", "ietf", "fetch", "track"] as const)(
-	"%s cancellation withdraws unanswered origin requests",
-	async (kind) => {
-		const pair = createMockTransportPair();
-		const origin = new Producer();
-		const dynamic = origin.claim(Path.from("room"));
-		const publisher =
-			kind === "ietf"
-				? new IetfPublisher({
-						quic: pair.server,
-						session: new NativeSession(pair.server, IetfVersion.DRAFT_22, false),
-						publish: origin.consume(),
-						requiresSolicitation: false,
-					})
-				: new LitePublisher(pair.server, LiteVersion.DRAFT_06, randomHop(), origin.consume());
-		const tasks: Promise<void>[] = [];
-		try {
-			for (let i = 0; i < 32; i++) {
-				const name = Path.from(`room/${i}`);
-				let input!: ReadableStreamDefaultController<Uint8Array>;
-				const stream = new Stream({
-					version: kind === "ietf" ? IetfVersion.DRAFT_22 : LiteVersion.DRAFT_06,
-					readable: new ReadableStream({
-						start(c) {
-							input = c;
-						},
-					}),
-					writable: new WritableStream(),
-				});
-				const task =
-					publisher instanceof IetfPublisher
-						? publisher.runSubscribe(
-								new IetfSubscribe({
-									requestId: BigInt(i * 2),
-									trackNamespace: name,
-									trackName: "video",
-									subscriberPriority: 0,
+test.each(["lite", "ietf", "track"] as const)("%s cancellation withdraws unanswered origin requests", async (kind) => {
+	const pair = createMockTransportPair();
+	const origin = new Producer();
+	const dynamic = origin.claim(Path.from("room"));
+	const publisher =
+		kind === "ietf"
+			? new IetfPublisher({
+					quic: pair.server,
+					session: new NativeSession(pair.server, IetfVersion.DRAFT_22, false),
+					publish: origin.consume(),
+					requiresSolicitation: false,
+				})
+			: new LitePublisher(pair.server, LiteVersion.DRAFT_06, randomHop(), origin.consume());
+	const tasks: Promise<void>[] = [];
+	try {
+		for (let i = 0; i < 32; i++) {
+			const name = Path.from(`room/${i}`);
+			let input!: ReadableStreamDefaultController<Uint8Array>;
+			const stream = new Stream({
+				version: kind === "ietf" ? IetfVersion.DRAFT_22 : LiteVersion.DRAFT_06,
+				readable: new ReadableStream({
+					start(c) {
+						input = c;
+					},
+				}),
+				writable: new WritableStream(),
+			});
+			const task =
+				publisher instanceof IetfPublisher
+					? publisher.runSubscribe(
+							new IetfSubscribe({
+								requestId: BigInt(i * 2),
+								trackNamespace: name,
+								trackName: "video",
+								subscriberPriority: 0,
+							}),
+							stream,
+						)
+					: kind === "track"
+						? publisher.runTrackInfo(new Track(name, "video"), stream)
+						: publisher.runSubscribe(
+								new LiteSubscribe({
+									id: BigInt(i),
+									broadcast: name,
+									track: "video",
+									priority: 0,
 								}),
 								stream,
-							)
-						: kind === "fetch"
-							? publisher.runFetch(
-									new Fetch({ broadcast: name, track: "video", group: 0n, priority: 0 }),
-									stream,
-								)
-							: kind === "track"
-								? publisher.runTrackInfo(new Track(name, "video"), stream)
-								: publisher.runSubscribe(
-										new LiteSubscribe({
-											id: BigInt(i),
-											broadcast: name,
-											track: "video",
-											priority: 0,
-										}),
-										stream,
-									);
-				let ended = false;
-				tasks.push(
-					task.finally(() => {
-						ended = true;
-					}),
-				);
-				input.error(new Error("request cancelled"));
-				await settle();
-				expect(ended).toBe(true);
-			}
-			// A new path is the only queued work: none of the cancelled paths reaches the handler.
-			const local = origin.request(path);
-			const requests = dynamic.requested();
-			expect((await requests.next()).value?.path).toBe(path);
-			local.close();
-			await requests.return?.();
-		} finally {
-			origin.close();
-			await Promise.allSettled(tasks);
-			publisher.close();
-			pair.client.close();
-			pair.server.close();
+							);
+			let ended = false;
+			tasks.push(
+				task.finally(() => {
+					ended = true;
+				}),
+			);
+			input.error(new Error("request cancelled"));
+			await settle();
+			expect(ended).toBe(true);
 		}
-	},
-);
+		// A new path is the only queued work: none of the cancelled paths reaches the handler.
+		const local = origin.request(path);
+		const requests = dynamic.requested();
+		expect((await requests.next()).value?.path).toBe(path);
+		local.close();
+		await requests.return?.();
+	} finally {
+		origin.close();
+		await Promise.allSettled(tasks);
+		publisher.close();
+		pair.client.close();
+		pair.server.close();
+	}
+});
 
 test("a cancelled lite subscribe leaves the held request unwanted", async () => {
 	const pair = createMockTransportPair();
@@ -497,46 +488,6 @@ test.each([0, 1])(
 		}
 	},
 );
-
-test("a normal FETCH request FIN keeps unanswered origin demand alive", async () => {
-	const pair = createMockTransportPair();
-	const origin = new Producer();
-	const dynamic = origin.claim(Path.from("room"));
-	const requests = dynamic.requested();
-	const publisher = new LitePublisher(pair.server, LiteVersion.DRAFT_06, randomHop(), origin.consume());
-	let input!: ReadableStreamDefaultController<Uint8Array>;
-	const stream = new Stream({
-		version: LiteVersion.DRAFT_06,
-		readable: new ReadableStream({
-			start(c) {
-				input = c;
-			},
-		}),
-		writable: new WritableStream(),
-	});
-	let ended = false;
-	const task = publisher
-		.runFetch(new Fetch({ broadcast: path, track: "video", group: 0n, priority: 0 }), stream)
-		.finally(() => {
-			ended = true;
-		});
-	const request = (await requests.next()).value;
-	if (!request) throw new Error("expected request");
-	try {
-		input.close();
-		await settle();
-		expect(ended).toBe(false);
-		request.reject(new Error("handler refused"));
-		await task;
-		expect(ended).toBe(true);
-	} finally {
-		origin.close();
-		publisher.close();
-		pair.client.close();
-		pair.server.close();
-		await requests.return?.();
-	}
-});
 
 test.each(["accept", "reject"] as const)(
 	"cancellation racing %s releases only the cancelled waiter",

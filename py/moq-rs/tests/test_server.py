@@ -742,3 +742,37 @@ async def test_session_credential_lifecycle():
                 pass
             for session in sessions:
                 session.cancel(0)
+
+
+async def test_proxy_origin_relays_between_sessions():
+    """A server relaying through one proxy origin forwards one client's broadcast to
+    another over moq-lite-07, which forwards only an origin's own broadcasts without it."""
+    versions = ["moq-lite-07"]
+    relay = moq.OriginProducer(proxy=True)
+    async with moq.Server(
+        "127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=relay, consume=relay
+    ) as server:
+        serve_task = asyncio.create_task(server.serve())
+        url = f"https://{server.local_addr}"
+        tls = moq.ClientTls(insecure=True)
+        try:
+            async with (
+                moq.Client(url, versions=versions, tls=tls, bind="127.0.0.1:0") as publisher,
+                moq.Client(url, versions=versions, tls=tls, bind="127.0.0.1:0") as viewer,
+            ):
+                published = publisher.route("relayed")
+                track = published.broadcast.publish_track("data", moq.TrackInfo(timescale=1_000_000))
+                async with viewer.follow("relayed") as following:
+                    broadcast = await asyncio.wait_for(following.available(), timeout=10)
+                    assert broadcast is not None
+                    reader = await asyncio.wait_for(broadcast.subscribe_track("data"), timeout=10)
+                    track.append_group(b"relayed", moq.Timestamp(0, 1_000_000)).finish()
+                    frame = await asyncio.wait_for(reader.read_frame(), timeout=10)
+                    assert frame is not None and frame.payload == b"relayed"
+                published.broadcast.close()
+        finally:
+            serve_task.cancel()
+            try:
+                await serve_task
+            except asyncio.CancelledError:
+                pass

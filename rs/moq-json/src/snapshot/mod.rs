@@ -307,6 +307,59 @@ mod test {
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}
 
+	/// A frame that fails to decode leaves no base for the rest of its group, so the reader drops
+	/// that group and resyncs from the next snapshot instead of ending or applying deltas to stale
+	/// state.
+	#[test]
+	fn a_frame_that_fails_to_decode_resyncs_from_the_next_group() {
+		let bad: [&'static [u8]; 3] = [br#"{"a":1,"a":2}"#, br#"{"a":"#, b"\"\xff\""];
+		let frame = |ms: u64, payload: &'static [u8]| {
+			Frame::new(
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				Bytes::from_static(payload),
+			)
+		};
+		let waiter = kio::Waiter::noop();
+		let read = |consumer: &mut Consumer<Value>, skip: bool| match skip {
+			true => consumer.poll_latest(&waiter),
+			false => consumer.poll_next(&waiter),
+		};
+		for payload in bad {
+			for skip in [false, true] {
+				let track = moq_net::broadcast::Info::new()
+					.produce()
+					.create_track("test", timed())
+					.unwrap();
+				let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
+
+				// A malformed delta, read frame by frame or caught up through as a backlog.
+				let mut group = track.append_group(frame(0, br#"{"keep":true,"n":0}"#)).unwrap();
+				if !skip {
+					assert!(
+						matches!(read(&mut consumer, skip), Poll::Ready(Ok(Some(v))) if v.value == json!({ "keep": true, "n": 0 }))
+					);
+				}
+				group.write_frame(frame(1, payload)).unwrap();
+				group.write_frame(frame(2, br#"{"n":1}"#)).unwrap();
+				assert!(
+					read(&mut consumer, skip).is_pending(),
+					"nothing to yield from the group"
+				);
+
+				// A malformed snapshot: the delta after it is not applied as a snapshot.
+				let mut group = track.append_group(frame(3, payload)).unwrap();
+				group.write_frame(frame(4, br#"{"n":2}"#)).unwrap();
+				assert!(
+					read(&mut consumer, skip).is_pending(),
+					"nothing to yield from the group"
+				);
+
+				let _group = track.append_group(frame(5, br#"{"n":3}"#)).unwrap();
+				assert!(matches!(read(&mut consumer, skip), Poll::Ready(Ok(Some(v))) if v.value == json!({ "n": 3 })));
+			}
+		}
+	}
+
 	#[test]
 	fn a_cut_makes_the_next_update_a_snapshot_group() {
 		let (mut producer, mut track) = producer(cfg(true));
