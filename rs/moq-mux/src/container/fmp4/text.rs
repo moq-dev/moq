@@ -45,7 +45,7 @@ pub(super) struct Track {
 	pub published_end: Option<u64>,
 	pub discontinuity: bool,
 	/// A final sample with no duration, held until the track's next `tfdt` ends it.
-	pub unended: Option<Unended>,
+	pub held: Option<Held>,
 	/// The held sample a later fragment ended, published once that fragment is validated.
 	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
 }
@@ -65,10 +65,11 @@ pub(super) struct Sample {
 	duration: Option<Timestamp>,
 }
 
-pub(super) struct Unended {
-	sample: Sample,
-	/// Set once its bytes arrive.
-	data: Option<bytes::Bytes>,
+pub(super) enum Held {
+	/// Planned in the current moof, before its bytes arrive.
+	Planned,
+	/// Its bytes arrived, waiting for the track's next `tfdt` to end it.
+	Arrived { sample: Sample, data: bytes::Bytes },
 }
 
 impl Track {
@@ -80,19 +81,25 @@ impl Track {
 	) -> crate::Result<Vec<Sample>> {
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
 		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
-		if let Some(unended) = self.unended.take() {
+		match self.held.take() {
+			None => {}
+			Some(Held::Planned) => {
+				return Err(
+					Error::InvalidSubtitle("subtitle fragment follows a durationless sample in the same moof").into(),
+				);
+			}
 			// A discontinuity forgot the end, so this `tfdt` is on another timeline.
-			if self.end_decode_time.is_none() {
+			Some(Held::Arrived { .. }) if self.end_decode_time.is_none() => {
 				return Err(Error::UnendedTextSample.into());
 			}
-			let data = unended.data.ok_or(Error::InvalidSubtitle(
-				"subtitle fragment follows a durationless sample in the same moof",
-			))?;
-			let duration = dts
-				.checked_sub(unended.sample.dts)
-				.ok_or(Error::InvalidSubtitle("subtitle fragment overlaps the previous one"))?;
-			let duration = Timestamp::new(duration, self.timescale)?;
-			self.ended = Some((unended.sample, duration, data));
+			Some(Held::Arrived { sample, data }) => {
+				let duration = match dts.checked_sub(sample.dts) {
+					None => return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into()),
+					Some(0) => return Err(Error::InvalidSubtitle("subtitle sample ends where it starts").into()),
+					Some(duration) => Timestamp::new(duration, self.timescale)?,
+				};
+				self.ended = Some((sample, duration, data));
+			}
 		}
 		let mut samples = Vec::with_capacity(sample::count(traf) as usize);
 		for resolved in resolver.resolve(traf, self.defaults)? {
@@ -125,10 +132,7 @@ impl Track {
 				if sample.range.len() > MAX_UNENDED_BYTES {
 					return Err(Error::UnendedTextSampleTooLarge(sample.range.len()).into());
 				}
-				self.unended = Some(Unended {
-					sample: sample.clone(),
-					data: None,
-				});
+				self.held = Some(Held::Planned);
 			}
 			samples.push(sample);
 		}
@@ -148,15 +152,17 @@ impl Track {
 			// Rendered over no time only to refuse one that is malformed.
 			self.render(sample, sample.timestamp, data)?;
 			if sample.duration.is_none() {
-				self.unended = None;
+				self.held = None;
 			}
 			return Ok(());
 		}
 		match sample.duration {
 			Some(duration) => self.publish(sample, duration, data),
 			None => {
-				let unended = self.unended.as_mut().expect("planned unended sample");
-				unended.data = Some(bytes::Bytes::copy_from_slice(data));
+				self.held = Some(Held::Arrived {
+					sample: sample.clone(),
+					data: bytes::Bytes::copy_from_slice(data),
+				});
 				Ok(())
 			}
 		}
@@ -165,8 +171,6 @@ impl Track {
 	/// Publish the held sample a validated fragment ended.
 	pub fn flush(&mut self) -> crate::Result<()> {
 		match self.ended.take() {
-			// ffmpeg flushes an empty document for each fragment that passes no subtitle time.
-			Some((_, duration, _)) if duration.is_zero() => Ok(()),
 			Some((sample, duration, data)) => self.publish(&sample, duration, &data),
 			None => Ok(()),
 		}
@@ -174,16 +178,21 @@ impl Track {
 
 	/// Drop the held sample, whose end a rejoin lost.
 	pub fn rejoin(&mut self) {
-		self.unended = None;
+		self.held = None;
 	}
 
-	/// End the track, failing if a sample is still held: nothing follows to end it.
+	/// End the track, failing it if a sample is still held: nothing follows to end it.
+	///
+	/// One only planned never arrived, so the input's own refusal or truncation reports it.
 	pub fn finish(&mut self) -> crate::Result<()> {
-		let ended = self.producer.end();
-		if self.unended.take().is_some() {
-			return Err(Error::UnendedTextSample.into());
+		match self.held.take() {
+			Some(Held::Arrived { .. }) => {
+				let err: crate::Error = Error::UnendedTextSample.into();
+				self.producer.end_with(Some(err.reason()))?;
+				Err(err)
+			}
+			_ => self.producer.end(),
 		}
-		ended
 	}
 
 	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {

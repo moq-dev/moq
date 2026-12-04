@@ -74,8 +74,8 @@ pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestam
 
 /// Whether a TTML `document` presents anything: a `body` holding more than empty `div`s.
 ///
-/// One that can't be parsed counts, so [`rewrite`] refuses it. A `div` with an attribute outside
-/// the TTML namespaces (such as an IMSC background image) counts too.
+/// One that can't be parsed counts, so [`rewrite`] refuses it. A `div` with any attribute but
+/// `xml:*` counts too, since a style or background image can draw it.
 pub(super) fn cues(document: &[u8]) -> bool {
 	let Ok(document) = std::str::from_utf8(document) else {
 		return true;
@@ -100,11 +100,7 @@ pub(super) fn cues(document: &[u8]) -> bool {
 		node.is_element()
 			&& (node.tag_name().namespace() != Some(NAMESPACE)
 				|| node.tag_name().name() != "div"
-				|| node.attributes().any(|attribute| {
-					attribute
-						.namespace()
-						.is_some_and(|namespace| !namespace.starts_with(NAMESPACE) && namespace != XML)
-				}))
+				|| node.attributes().any(|attribute| attribute.namespace() != Some(XML)))
 	})
 }
 

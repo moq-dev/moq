@@ -3879,7 +3879,7 @@ fn empty() -> Vec<u8> {
 
 /// ffmpeg's live TTML writes each fragment's sample with no duration, and repeats an empty document
 /// at the same decode time for each fragment that passes no subtitle time. Each sample ends at its
-/// track's next `tfdt`, and a sample that ends where it starts is never shown.
+/// track's next `tfdt`, and the empty documents publish nothing.
 #[tokio::test(start_paused = true)]
 async fn durationless_ttml_samples_end_at_the_next_fragment() {
 	let doc = || TTML.as_bytes().to_vec();
@@ -3993,8 +3993,8 @@ async fn ttml_samples_without_cues_are_dropped() {
 
 /// A durationless text sample that no later fragment on its timeline ends, or one too large to
 /// hold until one does, fails with its own error.
-#[test]
-fn unended_text_samples_are_refused() {
+#[tokio::test(start_paused = true)]
+async fn unended_text_samples_are_refused() {
 	let doc = TTML.as_bytes().to_vec();
 	let import = || {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -4012,11 +4012,51 @@ fn unended_text_samples_are_refused() {
 		);
 	};
 
+	// Subscribers read the cues before it, then the failure instead of a clean end.
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	input.extend(webvtt_fragment(0, std::slice::from_ref(&doc), 1000));
+	input.extend(webvtt_fragment(1000, std::slice::from_ref(&doc), 0));
+	importer.decode(&input).unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	unended(importer.finish().map(drop));
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	assert!(reader.read_frame().await.unwrap().is_some());
+	assert!(reader.read_frame().await.is_err());
+
+	// One that ends where it starts.
 	let (mut importer, _catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
 		.unwrap();
-	unended(importer.finish().map(drop));
+	let result = importer.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 1000));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+		"{result:?}"
+	);
+
+	// A moof refused before the held sample's bytes arrived reports only its own cause.
+	let fragment = webvtt_fragment(0, std::slice::from_ref(&doc), 0);
+	let mut cursor = std::io::Cursor::new(fragment.as_slice());
+	let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
+	let mut unknown = moof.traf[0].clone();
+	unknown.tfhd.track_id = 99;
+	moof.traf.push(unknown);
+	let mut input = Vec::new();
+	moof.encode(&mut input).unwrap();
+	input.extend_from_slice(&fragment[cursor.position() as usize..]);
+	let (mut importer, _catalog) = import();
+	let result = importer.decode(&input);
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+		"{result:?}"
+	);
+	let _finished = importer.finish().unwrap();
 
 	let (mut importer, _catalog) = import();
 	importer

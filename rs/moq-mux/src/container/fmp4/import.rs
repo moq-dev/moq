@@ -769,7 +769,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				end_decode_time: None,
 				published_end: None,
 				discontinuity: false,
-				unended: None,
+				held: None,
 				ended: None,
 			},
 		);
