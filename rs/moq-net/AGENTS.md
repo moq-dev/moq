@@ -4,6 +4,7 @@ The wire layer: generic over transport and media-agnostic. Protocol state-machin
 
 - Nothing is local-only: every field and behavior survives the wire identically through a relay or in-process. Local-only knobs belong above `moq-net` (`moq-mux`, `hang`).
 - Local and remote paths behave identically (local close/cancel/error reaches readers the same as remote, never as a cleaner end). Closes never cascade across groups/tracks/broadcasts.
+- Transport versions must not change public API behavior (except where an older wire literally lacks a feature): an application working on one version (e.g. draft 18) must work identically when a peer or intermediate relay upgrades (e.g. to draft 23) or mixes versions across hops. Never gate an ID or timestamp mapping to one draft; on `moq-transport`, a `moq-net` timestamp always maps uniformly to Group/Object IDs across every supported draft (only `moq-lite` uses its own wire framing) and remaps back on receipt.
 - Never abandon a stream or producer without a terminal path (expiry, cancel, or session close), or stale streams hold connection credit and stall siblings.
 - A relay reports what it knows now and never blocks on peers (only exception: a track listing's synced mark waits for upstream while tracks still flow live).
 - New capabilities are additive `SETUP` extensions; receivers ignore unknown parameters. Respond to every feature a peer may use, but don't request new ones.
@@ -15,6 +16,7 @@ The wire layer: generic over transport and media-agnostic. Protocol state-machin
 # Testing
 
 - Never use tokio or wall clock: plain `#[test]` with explicit instants, or `#[kio::test]` for async.
+- Test public API behavior uniformly across supported transport versions (including through intermediate relays and mixed-version hops) rather than writing separate per-version API tests.
 - `just rs fuzz <target>` needs nightly; commit crash inputs to `fuzz/regressions/<target>/` (replayed in `just check`).
 - Mark Miri-incompatible tests `#[cfg_attr(miri, ignore = "<why>")]`; shrink heavy workloads under `cfg(miri)`.
 
