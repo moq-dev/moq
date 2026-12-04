@@ -25957,7 +25957,9 @@ mod test {
 			for millis in [0, 1_000, edge] {
 				append_at(&mut producer, millis);
 			}
-			let mut subscriber = producer.subscribe(replay().with_ranges([Range::groups(0..1)])).ordered();
+			let mut subscriber = producer
+				.subscribe(replay().with_ranges([Range::groups(0..1)]))
+				.ordered();
 			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms");
 			// The reader's own budget still judges only within its range.
 			let mut subscriber = producer.subscribe(within(Duration::ZERO, 0)).ordered();

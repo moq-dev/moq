@@ -1073,7 +1073,10 @@ test("a bounded range refuses its last group past max age", () => {
 		[2500, "gap 0..1 (old)"],
 		[1500, "group 0"],
 	] as const) {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
+		const producer = new TrackProducer("test").accept({
+			timescale: Timescale.MILLI,
+			maxAge: Duration.millis(1000),
+		});
 		for (const millis of [0, 1000, edge]) {
 			const group = hooks.appendNext(producer);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(millis)));

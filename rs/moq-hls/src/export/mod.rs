@@ -1952,7 +1952,10 @@ mod tests {
 		catalog.finish().unwrap();
 		settle().await;
 		let video0 = broadcaster.rendition(Kind::Video, "video0").unwrap();
-		assert!(video0.snapshot().segments.is_empty(), "the open group holds its segment");
+		assert!(
+			video0.snapshot().segments.is_empty(),
+			"the open group holds its segment"
+		);
 
 		let mut waiting = std::pin::pin!(broadcaster.video_init());
 		assert!(

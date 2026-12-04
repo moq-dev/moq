@@ -4163,7 +4163,15 @@ export class Subscriber {
 
 		const bound = info?.maxAge?.asMillis();
 		const named = this.#expiryBudget();
-		return { budget: named.clamped(bound), named, bound, presentation, end, scope, short: end !== undefined || !open };
+		return {
+			budget: named.clamped(bound),
+			named,
+			bound,
+			presentation,
+			end,
+			scope,
+			short: end !== undefined || !open,
+		};
 	}
 
 	// {@link #drift} as a fetch judges its group, against the whole track, bounded by the track's
