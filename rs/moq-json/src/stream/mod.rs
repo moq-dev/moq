@@ -263,7 +263,7 @@ mod test {
 
 	/// A record the encoder rejects must not have published a group first: a live consumer would
 	/// advance into it and wait there even though nothing was ever appended. It still ends the
-	/// track, since the log is missing the record either way.
+	/// track, since the log is missing the record either way, and so its waiting reader.
 	#[test]
 	fn a_rejected_record_does_not_open_a_group() {
 		// A map with non-string keys can't be represented as JSON, so serialization fails.
@@ -301,12 +301,20 @@ mod test {
 				.is_err(),
 			"the log is missing a record, so it must refuse later appends rather than stay writable"
 		);
-		drop(producer);
+		// The failure released the track, so a reader waiting for the first record ends while the
+		// producer is still held, rather than waiting until every clone drops.
 		let waiter = kio::Waiter::noop();
 		assert!(
 			matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Err(_))),
-			"dropping the failed log ends its reader with an error"
+			"the failed log ends its reader with an error"
 		);
+
+		// What the producer still answers reports the released track.
+		assert!(producer.demand().closed().now_or_never().is_some());
+		assert!(matches!(
+			producer.consume().poll_recv_group(&waiter),
+			Poll::Ready(Err(_))
+		));
 	}
 
 	/// A producer on a timed track whose log opened at ten seconds, so a record at [`rewound`]

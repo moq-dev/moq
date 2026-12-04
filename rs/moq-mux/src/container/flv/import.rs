@@ -838,8 +838,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	/// Finish every track, flushing the current group, and return the [`Finished`] import.
 	///
-	/// Every track ends even when one fails to, aborting with the cause, so a failed finish can't
-	/// be retried.
+	/// Every track ends even when one fails to, and a failed finish drops them all unfinished, so
+	/// it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
 		self.finish_in_place()?;
 		Ok(Finished { _import: self })

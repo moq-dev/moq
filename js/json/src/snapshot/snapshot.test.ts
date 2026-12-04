@@ -542,8 +542,9 @@ test("a refresh reuses the newest timestamp", async () => {
 });
 
 // Nobody awaits a refresh, so its failure stops publishing: later updates and the finish report it,
-// and the track stays, its open group given up, until the producer closes it.
-test("a failed refresh stops publishing until the producer closes", async () => {
+// and the track is released, so a reader waiting past the last value ends rather than waiting on a
+// producer that will never publish again.
+test("a failed refresh stops publishing and releases the track", async () => {
 	const track = new Track.Producer("test").accept({
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 1 },
@@ -564,10 +565,11 @@ test("a failed refresh stops publishing until the producer closes", async () => 
 	}
 	expect(() => producer.update({ n: 4 }, Time.Timestamp.fromMillis(40))).toThrow(failure);
 	expect(() => producer.finish()).toThrow(failure);
-	expect(track.closed.peek()).toBeUndefined();
-
-	producer.close();
 	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+
+	// Closing after the failure changes nothing, and later calls still report the cause.
+	producer.close();
+	expect(() => producer.update({ n: 5 }, Time.Timestamp.fromMillis(50))).toThrow(failure);
 	joiner.close();
 });
 

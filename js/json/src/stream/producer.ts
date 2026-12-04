@@ -26,6 +26,8 @@ export class Producer<T> {
 	#group?: Moq.Group.Producer;
 	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
 	#closed = false;
+	// The append failure that ended the log, which every later append and finish reports.
+	#failed?: Error;
 
 	/** Wrap a track to publish a record log into it. */
 	constructor(config: Producer.Config<T>) {
@@ -41,13 +43,14 @@ export class Producer<T> {
 	 * A record that cannot be written ends the track: a log missing a record is not the
 	 * lossless log this mode promises, so the failure is surfaced rather than papered over with a
 	 * second group. The track closes without finishing, so a consumer sees it end short instead of
-	 * a log that merely looks complete.
+	 * a log that merely looks complete, and every later append or finish throws the cause.
 	 *
 	 * `at` is when the value was captured, written as its frame timestamp. On a scale-less track it
 	 * is {@link Moq.Time.Timestamp.unscaled} at a group key instead: the first record opens the log's
 	 * group there, and every record carries that group's key.
 	 */
 	append(value: T, at: Moq.Time.Timestamp): void {
+		if (this.#failed) throw this.#failed;
 		// Encode first: the group opens with its first record, and the record stays uncommitted until
 		// the write lands.
 		let record: Pending;
@@ -57,7 +60,7 @@ export class Producer<T> {
 			if (err instanceof NetError.FrameTooLarge) throw err;
 			// A record that can't be encoded is as lost as one the group rejects: the log is missing it
 			// either way. Nothing was published, so this only has to end the track.
-			this.close();
+			this.#fail(err);
 			throw err;
 		}
 
@@ -70,11 +73,16 @@ export class Producer<T> {
 		} catch (err) {
 			// The group is live, so the record is a hole in the log and a second group would hand
 			// consumers that gap dressed up as a complete log.
-			this.close();
+			this.#fail(err);
 			throw err;
 		}
 
 		record.commit();
+	}
+
+	#fail(err: unknown): void {
+		this.#failed = err instanceof Error ? err : new Error(String(err));
+		this.close();
 	}
 
 	/**
@@ -89,8 +97,12 @@ export class Producer<T> {
 		this.#closed = true;
 	}
 
-	/** Finish the track, closing the group, and return it as {@link Finished}. */
+	/**
+	 * Finish the track, closing the group, and return it as {@link Finished}. A log a failed append
+	 * already ended can't finish, so this throws that append's cause.
+	 */
 	finish(): Finished {
+		if (this.#failed) throw this.#failed;
 		if (this.#closed) return this;
 		this.#group?.finish();
 		this.#group = undefined;

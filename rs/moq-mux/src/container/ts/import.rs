@@ -232,7 +232,7 @@ pub struct Import<E: catalog::Catalog = ()> {
 	described: bool,
 	/// Carried PIDs already warned about a TS-scrambled packet.
 	scrambled: HashSet<u16>,
-	/// Whether input is still accepted: [`finish`](Self::finish) or [`abort`](Self::abort) ends it.
+	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
 }
 
@@ -1211,7 +1211,7 @@ impl<E: catalog::Catalog> Import<E> {
 		let generation = self.placement.generation + 1;
 		let (mut units, mut unplaced) = (0, 0);
 		// Each route stays in its map until it has finished, so a failure on the way leaves it
-		// for `abort` to end with the cause.
+		// to drop unfinished with the import.
 		if let Some(section) = self.sections.get_mut(&pid.as_u16()) {
 			section.settle(&self.placement);
 			(units, unplaced) = section.release(&self.timebase, &self.pts, generation)?;
@@ -1791,8 +1791,7 @@ impl<E: catalog::Catalog> Import<E> {
 	/// Input held while a step was judged is read first, failing with
 	/// [`Restarted`](Error::Restarted) if it reaches one, since this import would drop the
 	/// broadcast after it. A step [`decode`](Self::decode) already reported ends the identity
-	/// there instead. A finish that fails aborts every track with the cause, so it can't be
-	/// retried.
+	/// there instead. A finish that fails drops every track unfinished, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
 		Ok(Finished { import: self })
@@ -4943,7 +4942,7 @@ pub(super) mod test {
 
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
-	async fn abort_summarizes_the_final_damage_burst() {
+	async fn a_drop_summarizes_the_final_damage_burst() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -4961,7 +4960,7 @@ pub(super) mod test {
 			if summary.len() == 1 && summary[0].contains("count=2") {
 				Ok(())
 			} else {
-				Err(format!("expected the aborted burst's two drops, got {summary:?}"))
+				Err(format!("expected the final burst's two drops, got {summary:?}"))
 			}
 		});
 	}
@@ -8484,10 +8483,10 @@ pub(super) mod test {
 		}
 	}
 
-	/// A finish that fails is final: every track aborts with the cause rather than staying open,
-	/// and later calls report it instead of finishing again or accepting input.
+	/// A finish that fails is final: every track drops unfinished rather than staying open, and
+	/// later calls report it instead of finishing again or accepting input.
 	#[tokio::test]
-	async fn a_failed_finish_aborts_every_track() {
+	async fn a_failed_finish_drops_every_track() {
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -8522,7 +8521,7 @@ pub(super) mod test {
 		let ended = kio::clock::timeout(Duration::from_millis(50), track.recv_group())
 			.await
 			.expect("the track ends");
-		assert!(ended.is_err(), "the track aborts rather than finishing");
+		assert!(ended.is_err(), "the track drops rather than finishing");
 
 		let retried = import.finish_in_place().unwrap_err();
 		assert!(
@@ -11891,7 +11890,10 @@ pub(super) mod test {
 			matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{err:#}"
 		);
-		assert!(import.sections.contains_key(&0x21), "the route is left for `abort`");
+		assert!(
+			import.sections.contains_key(&0x21),
+			"the route is left to drop with the import"
+		);
 	}
 
 	/// A PMT dropping a section PID past a lone PCR ends it as end of input would: the section

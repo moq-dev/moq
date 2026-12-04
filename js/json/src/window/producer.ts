@@ -57,6 +57,8 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// The refresh failure that stopped publishing, which every later edit and finish reports.
+	#failed?: Error;
 
 	/** Wrap a track to publish a window into it. */
 	constructor(config: Producer.Config) {
@@ -81,11 +83,13 @@ export class Producer<T> {
 			return;
 		}
 
-		// Nobody awaits a refresh, so a failed write has no caller to report to. Close the track rather
-		// than leave its newest group without the window, where a joiner would wait.
+		// Nobody awaits a refresh, so a failed write has no caller to report to. Keep the cause for
+		// later calls and close the track rather than leave its newest group without the window, where
+		// a joiner would wait.
 		try {
 			this.#write(this.#encoder.snapshot(), at);
-		} catch {
+		} catch (err) {
+			this.#failed = err instanceof Error ? err : new Error(String(err));
 			this.close();
 		}
 	}
@@ -147,6 +151,7 @@ export class Producer<T> {
 	}
 
 	#assertOpen(): void {
+		if (this.#failed) throw this.#failed;
 		if (this.#finished) throw new Error("track is closed");
 	}
 
@@ -189,8 +194,12 @@ export class Producer<T> {
 		group.finish();
 	}
 
-	/** Finish the track, closing any open group, and return it as {@link Finished}. */
+	/**
+	 * Finish the track, closing any open group, and return it as {@link Finished}. Throws the failure
+	 * that stopped a refresh instead, which already released the track.
+	 */
 	finish(): Finished<T> {
+		if (this.#failed) throw this.#failed;
 		this.#close(true);
 		return this;
 	}

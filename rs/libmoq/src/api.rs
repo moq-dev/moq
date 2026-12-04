@@ -3936,9 +3936,9 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 /// reports `MOQ_DEMAND_UNWANTED`: a track nobody wants ends cleanly, and a subscriber that joined
 /// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
 /// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
-/// per join so a handler failing every time cannot loop. A live [moq_publish_track_requests]
-/// handler on the track keeps it open like another handle, so cancel it with
-/// [moq_publish_requests_cancel] too. Returns zero, or a negative code if the handle is unknown.
+/// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
+/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
+/// negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {

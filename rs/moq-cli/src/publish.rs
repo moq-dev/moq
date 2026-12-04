@@ -794,7 +794,7 @@ async fn publish_audio(
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
-					// The capture's failure reaches the driver, which aborts its track before the reopen.
+					// The capture's failure reaches the driver, which drops its track before the reopen.
 					let _ = publish.await;
 					result
 				}

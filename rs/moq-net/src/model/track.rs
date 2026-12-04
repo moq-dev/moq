@@ -7691,12 +7691,18 @@ pub struct Requests {
 	// The fills this handle drains; its handler count gates queueing. A handler doesn't keep
 	// the track alive: the last producer dropping ends it, and the fills with it.
 	fills: kio::Shared<FillState>,
+	// The handler generation it serves, which a renewal retires (see `FillState::retire`).
+	generation: u64,
 }
 
 impl Requests {
 	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
 	/// fill may have installed provisional info, which is no publisher's to write under.
 	fn writer(&self) -> Result<Writer<'_>> {
+		// A handle a renewal retired writes nothing into the next producer's track.
+		if self.fills.read().generation() != self.generation {
+			return Err(Error::Dropped);
+		}
 		match self.state.read().minted() {
 			true => Ok(Writer(&self.state)),
 			false => Err(Error::Stream(StreamError::NotFound)),
@@ -7705,16 +7711,20 @@ impl Requests {
 
 	fn new(name: Arc<str>, state: kio::Producer<TrackState>) -> Self {
 		let fills = state.read().fills.clone();
-		let first = {
+		let (first, generation) = {
 			let mut fills = fills.lock();
 			let first = !fills.has_handlers();
-			fills.add_handler();
-			first
+			(first, fills.add_handler())
 		};
 		if first {
 			state.read().cache.wakes().wake_all();
 		}
-		Self { name, state, fills }
+		Self {
+			name,
+			state,
+			fills,
+			generation,
+		}
 	}
 
 	/// The track's name, unique within its broadcast.
@@ -7730,20 +7740,22 @@ impl Requests {
 	/// A relay fetches the run upstream; an origin serves the groups its cache evicted
 	/// from its own store, as `moq-archive` does. `None` once the track's last producer
 	/// dropped, finished or not, and its abort once aborted: a handler never keeps the track
-	/// open itself, so its loop ends with the track.
+	/// open itself, so its loop ends with the track. A track renewed for a reader still on it
+	/// ends this handler too: the next producer's own [`Producer::requests`] serves it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_requested_fill(&self, waiter: &kio::Waiter) -> Poll<Result<Option<FillGroups>>> {
-		fill::poll_requested(&self.state, &self.fills, waiter)
+		fill::poll_requested(&self.state, &self.fills, self.generation, waiter)
 	}
 
 	/// The next fill, which a test expects to name a single group.
 	#[cfg(test)]
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub(crate) fn poll_requested_fill_group(&self, waiter: &kio::Waiter) -> Poll<Result<GroupFill>> {
-		self.poll_requested_fill(waiter).map_ok(|fill| {
-			let fill = fill.expect("the track is live");
+		// The track's end reads as `Dropped` here, so a test's `while let Ok(..)` loop exits.
+		self.poll_requested_fill(waiter).map(|fill| {
+			let fill = fill?.ok_or(Error::Dropped)?;
 			assert_eq!(fill.end() - fill.start().group, 1, "a one-group fill");
-			fill.group(fill.start().group)
+			Ok(fill.group(fill.start().group))
 		})
 	}
 
@@ -7821,11 +7833,12 @@ impl Requests {
 impl Clone for Requests {
 	fn clone(&self) -> Self {
 		// Count each live handle (mirrors `broadcast::Requests`).
-		self.fills.lock().add_handler();
+		self.fills.lock().join_handler(self.generation);
 		Self {
 			name: self.name.clone(),
 			state: self.state.clone(),
 			fills: self.fills.clone(),
+			generation: self.generation,
 		}
 	}
 }
@@ -7842,11 +7855,16 @@ impl Drop for Requests {
 		// (then the fills lock, as everywhere): a reader waiting on one sees the skip, not the
 		// closed fill. A start a taken fill still answers stays with that fill.
 		let Ok(mut state) = TrackState::modify(&self.state) else {
-			self.fills.lock().remove_handler();
+			self.fills.lock().remove_handler(self.generation);
 			return;
 		};
 		let mut fills = self.fills.lock();
-		fills.remove_handler();
+		// A handle a renewal retired was counted out then, and skips nothing for the next
+		// producer, whose own handles may still create those starts.
+		if fills.generation() != self.generation {
+			return;
+		}
+		fills.remove_handler(self.generation);
 		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
 		if !skipped {
@@ -7939,6 +7957,9 @@ impl Alive {
 
 impl Drop for Alive {
 	fn drop(&mut self) {
+		// Every wake the teardown makes, its fills' and a renewal's included, waits until its
+		// locks drop: a reader polled inline from one reads this track or its broadcast.
+		let _hold = kio::hold();
 		// Withdrawn before the state closes, so the track leaves the listing before a
 		// later one can take its name. It finished if its producer declared its end.
 		let finished = self.state.read().outcome.end().is_some();
@@ -8021,10 +8042,10 @@ impl Drop for Alive {
 		let (resume, mut open) = state.tear_down(Error::Stream(StreamError::Old));
 		state.publication = Publication::Pending;
 		state.handoff = resume;
+		// The outgoing producer's handlers go with it: one still waiting would otherwise take a
+		// fill meant for the next producer, from a source that already stopped.
+		state.fills.lock().retire();
 		drop(state);
-		// Registering the renewal's handler and queueing it wake readers, who may be polled
-		// inline and read this track or its broadcast: hold the wakes until those locks drop.
-		let _hold = kio::hold();
 		// A track a handler served was never listed, so its renewal isn't either.
 		let request = Request::renew(self.name.clone(), self.state.clone(), home.clone());
 		let Err(request) = home.request(request) else {
@@ -8094,7 +8115,7 @@ impl Alive {
 	/// found: a second teardown would find the open groups already gone.
 	fn end_dropped(mut state: kio::Mut<'_, TrackState>, name: &str, resume: Option<Position>) {
 		state.release_fills();
-		tracing::warn!(track = %name, "track::Producer dropped without finish() or abort()");
+		tracing::warn!(track = %name, "track::Producer dropped without finish()");
 		state.outcome = Outcome::Dropped { resume };
 		state.close_cache();
 		state.close();
@@ -17169,7 +17190,7 @@ impl Request {
 	fn renew(name: Arc<str>, state: kio::Producer<TrackState>, home: broadcast::Home) -> Self {
 		let request = Self {
 			renewed: true,
-			..Self::with_state(name, state).homed(home).renewable()
+			..Self::with_state(name, state).homed(home)
 		};
 		request.alive.renewal.store(true, Ordering::Relaxed);
 		request
@@ -17396,6 +17417,9 @@ impl Request {
 	pub fn reject(self, err: Error) {
 		if let Ok(mut state) = self.state.write() {
 			state.reject(err, None);
+			// Closed here rather than by the last handle: a `Requests` taken from this request
+			// keeps none open, so its fill loop ends and the name frees.
+			state.close();
 		}
 	}
 
@@ -17404,6 +17428,8 @@ impl Request {
 	pub(crate) fn refuse(self, err: Error, retry: Duration) {
 		if let Ok(mut state) = self.state.write() {
 			state.reject(err, Some(retry));
+			// As in `reject`: a `Requests` taken from this request keeps the track open no longer.
+			state.close();
 		}
 	}
 

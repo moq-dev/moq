@@ -14,7 +14,7 @@ use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
 	ops,
 	sync::Arc,
-	task::{Poll, ready},
+	task::Poll,
 	time::Duration,
 };
 
@@ -26,8 +26,11 @@ use crate::{Error, Result, StreamError, group, util::SendCell};
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
 #[derive(Default)]
 pub(in crate::model) struct FillState {
-	// Live `Requests` handles: a fill queues only while one can take it.
+	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
+	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
+	// fill meant for the replacement's.
+	generation: u64,
 	// Set once the track's last producer left: a handler still held serves nothing more.
 	released: bool,
 	next: u64,
@@ -502,13 +505,41 @@ impl Join {
 }
 
 impl FillState {
-	pub(super) fn add_handler(&mut self) {
+	/// Count a handler in, returning the generation it serves.
+	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
+		self.generation
 	}
 
-	/// Count a handler out. The last one leaving drops what it never took, so every reader
-	/// waiting on those fills finds them gone; a fill already taken stays with its handler.
-	pub(super) fn remove_handler(&mut self) {
+	/// Count in a clone of a handler of `generation`, unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64) {
+		if generation == self.generation {
+			self.handlers += 1;
+		}
+	}
+
+	/// The generation of the handlers serving this track now.
+	pub(super) fn generation(&self) -> u64 {
+		self.generation
+	}
+
+	/// Retire every handler as a renewal hands the track to the next producer, as if the last
+	/// one left: what they never took ends, and the next producer's handles serve what follows.
+	pub(super) fn retire(&mut self) {
+		self.generation += 1;
+		self.handlers = 0;
+		for id in std::mem::take(&mut self.queue) {
+			self.end(id);
+		}
+	}
+
+	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
+	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
+	/// handler. One a renewal retired was already counted out.
+	pub(super) fn remove_handler(&mut self, generation: u64) {
+		if generation != self.generation {
+			return;
+		}
 		self.handlers -= 1;
 		if self.handlers > 0 {
 			return;
@@ -991,13 +1022,20 @@ fn uncover(fills: &kio::Shared<FillState>, id: u64, groups: ops::Range<u64>) {
 pub(super) fn poll_requested(
 	state: &kio::Producer<TrackState>,
 	fills: &kio::Shared<FillState>,
+	generation: u64,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Option<FillGroups>>> {
-	// Prefer serving a queued fill, even if the track has since aborted.
-	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| match fills.has_queued() {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
+	// Prefer serving a queued fill, even if the track has since aborted. A handler a renewal
+	// retired takes none: its producer is gone, and the next one's handles serve the track.
+	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| {
+		match fills.generation != generation || fills.has_queued() {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
 	}) {
+		if guard.generation != generation {
+			return Poll::Ready(Ok(None));
+		}
 		let id = guard.pop().expect("predicate guaranteed a fill");
 		let pending = guard.pending.get(&id).expect("popped fill is pending");
 		let (start, end, frame_end, floor, flight) = (
@@ -1028,12 +1066,19 @@ pub(super) fn poll_requested(
 		})));
 	}
 
-	// No fill queued: every end closes the channel, which the last producer leaving does too.
-	ready!(state.poll_closed(waiter));
-	Poll::Ready(match state.read().outcome.aborted() {
-		Some(err) => Err(err.clone()),
-		None => Ok(None),
-	})
+	// No fill queued: an abort ends the handler loop with its error, and the channel closing,
+	// as the last producer leaving does, ends it cleanly.
+	match state.poll_ref(waiter, |state| match state.outcome.aborted() {
+		Some(err) => Poll::Ready(err.clone()),
+		None => Poll::Pending,
+	}) {
+		Poll::Ready(Ok(err)) => Poll::Ready(Err(err)),
+		Poll::Ready(Err(closed)) => Poll::Ready(match closed.outcome.aborted() {
+			Some(err) => Err(err.clone()),
+			None => Ok(None),
+		}),
+		Poll::Pending => Poll::Pending,
+	}
 }
 
 /// A run of groups readers miss, for a [`Requests`](super::Requests) handler to serve.

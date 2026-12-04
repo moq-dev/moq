@@ -1053,7 +1053,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
-			// aborts with the cause, so none is left open.
+			// is given up, so none is left taking frames.
 			result = result.and(track.track.end());
 		}
 		match &result {

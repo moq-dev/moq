@@ -1002,8 +1002,10 @@ mod test {
 
 		*producer.modify(key()).unwrap() = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 
-		// The publisher learns the cause at its next edit. The consumer drains the snapshot
-		// that finished, then waits on the track until the publisher drops it.
+		// The publisher learns the cause at its next edit. The failure released the track, so the
+		// consumer drains the snapshot that finished and then ends, rather than waiting on a
+		// producer that will never publish again. The helper's broadcast is already gone, so the
+		// reader looks for another route.
 		assert!(matches!(
 			producer.modify(key()),
 			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
@@ -1012,15 +1014,20 @@ mod test {
 			subscriber.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(Some(_)))
 		));
-		assert!(subscriber.poll_next_group(&kio::Waiter::noop()).is_pending());
-		// The helper's broadcast is already gone, so the reader looks for another route.
-		drop(producer);
 		let end = subscriber.poll_next_group(&kio::Waiter::noop());
 		assert!(
 			matches!(end, Poll::Ready(Err(moq_net::Error::Unroutable))),
 			"{:?}",
 			end.map(|end| end.map(|group| group.map(|_| ())))
 		);
+
+		// What the producer still answers reports the released track.
+		assert!(producer.demand().closed().now_or_never().is_some());
+		let mut late = producer.consume();
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(_))
+		));
 	}
 
 	#[test]

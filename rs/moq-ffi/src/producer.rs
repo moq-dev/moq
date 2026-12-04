@@ -886,6 +886,9 @@ enum TrackPhase {
 	/// Finished, and kept by its family until the broadcast closes. It may still take groups
 	/// below its end.
 	Finished(moq_net::track::Producer),
+	/// Being handed to a typed writer, which holds the track meanwhile. A close moves it to
+	/// `Closed`, so a writer that fails to build cannot restore the track.
+	Adopting,
 	/// Closed, handed to a typed writer, or released with its broadcast.
 	#[default]
 	Closed,
@@ -895,7 +898,7 @@ impl TrackPhase {
 	fn raw(&mut self) -> Result<&mut moq_net::track::Producer, MoqError> {
 		match self {
 			Self::Open { raw, .. } | Self::Finished(raw) => Ok(raw),
-			Self::Closed => Err(MoqError::Closed),
+			Self::Adopting | Self::Closed => Err(MoqError::Closed),
 		}
 	}
 }
@@ -946,24 +949,42 @@ impl MoqTrackProducer {
 	) -> Result<Arc<T>, MoqError> {
 		// Taken for the whole construction, so a racing adopt finds the handle closed. `f` runs
 		// outside the lock: it may take the broadcast's, which a close holds while it takes this one.
-		let mut phase = std::mem::take(&mut *self.phase.lock().unwrap());
-		let raw = phase.raw()?.clone();
-		let family = match &phase {
-			TrackPhase::Open { family, .. } => Some(family),
-			TrackPhase::Finished(_) | TrackPhase::Closed => None,
+		let (raw, phase) = {
+			let mut guard = self.phase.lock().unwrap();
+			let raw = guard.raw()?.clone();
+			(raw, std::mem::replace(&mut *guard, TrackPhase::Adopting))
 		};
-		match (f(raw, family), phase) {
-			(Ok(writer), TrackPhase::Open { family, .. }) => family.adopt(Arc::new(writer)),
-			// A finished track has no family left to join, and ends at its declared end.
-			(Ok(writer), _) => Ok(Arc::new(writer)),
-			(Err(err), phase) => {
-				let family = match &phase {
-					TrackPhase::Open { family, .. } => Some(family.clone()),
-					TrackPhase::Finished(_) | TrackPhase::Closed => None,
-				};
-				*self.phase.lock().unwrap() = phase;
-				// Checked after the restore: a close during `f` found nothing to end, so the
-				// restored track ends here, and a close after the restore ends it there.
+		let family = match &phase {
+			TrackPhase::Open { family, .. } => Some(family.clone()),
+			TrackPhase::Finished(_) | TrackPhase::Adopting | TrackPhase::Closed => None,
+		};
+		let result = f(raw, family.as_ref());
+		let restore = {
+			let mut guard = self.phase.lock().unwrap();
+			match (&result, &*guard) {
+				(Err(_), TrackPhase::Adopting) => {
+					*guard = phase;
+					None
+				}
+				// Built, or closed meanwhile: either way this handle is done with the track.
+				(_, TrackPhase::Adopting) => {
+					*guard = TrackPhase::Closed;
+					Some(phase)
+				}
+				_ => Some(phase),
+			}
+		};
+		// Released outside the lock, which wakes the track's readers.
+		drop(restore);
+		match result {
+			Ok(writer) => match family {
+				Some(family) => family.adopt(Arc::new(writer)),
+				// A finished track has no family left to join, and ends at its declared end.
+				None => Ok(Arc::new(writer)),
+			},
+			Err(err) => {
+				// Checked after the restore: a close of the broadcast during `f` found nothing to
+				// end, so the restored track ends here, and a close after the restore ends it there.
 				if family.is_some_and(|family| family.is_closed()) {
 					Child::close(self);
 				}
@@ -1076,6 +1097,10 @@ impl MoqTrackProducer {
 				TrackPhase::Finished(raw)
 			}
 			finished @ TrackPhase::Finished(_) => finished,
+			TrackPhase::Adopting => {
+				*phase = TrackPhase::Adopting;
+				return Err(MoqError::Closed);
+			}
 			TrackPhase::Closed => return Err(MoqError::Closed),
 		};
 		Ok(())
@@ -1284,6 +1309,37 @@ mod metadata_tests {
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
 			std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+		));
+	}
+
+	/// A close while a typed writer is being built wins over the build failing: the handle stays
+	/// closed and the track ends, instead of being restored for the closed handle to write.
+	#[test]
+	fn a_close_during_a_failed_adoption_keeps_the_handle_closed() {
+		struct Writer;
+		impl Child for Writer {
+			fn close(&self) {}
+		}
+
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let track = broadcast.publish_track("data".into(), None).unwrap();
+		let mut reader = None;
+		let adopted = track.adopt(|raw, _| -> Result<Writer, MoqError> {
+			reader = Some(raw.subscribe(None));
+			// Another thread's close, which `adopt` lets run while it builds the writer.
+			track.close();
+			Err(MoqError::Closed)
+		});
+		assert!(adopted.is_err());
+
+		let frame = MoqFrame {
+			payload: b"late".to_vec(),
+			timestamp: crate::media::MoqTimestamp::unscaled(0),
+		};
+		assert!(matches!(track.write_frame(frame), Err(MoqError::Closed)));
+		assert!(matches!(
+			reader.unwrap().poll_recv_group(&kio::Waiter::noop()),
+			std::task::Poll::Ready(Err(moq_net::Error::Dropped))
 		));
 	}
 

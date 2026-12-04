@@ -1,11 +1,8 @@
 # Kotlin objects are AutoCloseable, and `close()` there releases the handle,
-# which ends the broadcast only once no `requests()` handle remains. The
-# generated forced end is `end()` so it doesn't collide with it.
+# which a suspended call such as `priorityChanged` keeps alive, and which ends a
+# broadcast only once no `requests()` handle remains. The generated forced end is
+# `end()` so it doesn't collide with it.
 [bindings.kotlin.rename]
 "MoqBroadcastProducer.close" = "end"
-
-# A track or datagram producer's exported `close()` releases its track, which is
-# exactly what Kotlin's AutoCloseable `close()` already does by releasing the
-# handle, so Kotlin keeps only that one.
-[bindings.kotlin]
-exclude = ["MoqTrackProducer.close", "MoqDatagramProducer.close"]
+"MoqTrackProducer.close" = "end"
+"MoqDatagramProducer.close" = "end"

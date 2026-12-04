@@ -24,10 +24,10 @@ use crate::refresh::Refresh;
 ///
 /// Cheaply clonable: clones share one underlying track and window, like other MoQ producers.
 ///
-/// [`finish`](Self::finish) a complete window. Dropping the last clone unfinished closes the track
-/// cleanly while nobody reads it, so an on-demand publisher drops it once its
-/// [`demand`](Self::demand) goes idle, and a reader still reading reads
-/// [`moq_net::Error::Dropped`].
+/// [`finish`](Self::finish) a complete window. Dropping the last clone unfinished closes the track,
+/// so an on-demand publisher may drop it once its [`demand`](Self::demand) goes idle. A reader
+/// still reading then reads [`moq_net::Error::Dropped`] from a track the publisher created, but a
+/// track a request served is renewed: the broadcast's handler is asked for it again.
 ///
 /// Records are numbered across the window's groups, so it has a single incarnation: a later
 /// producer of the same track name would number its records afresh. Don't drop and recreate one
@@ -54,7 +54,7 @@ impl<T> Producer<T> {
 			inner: Arc::new(Mutex::new(Inner {
 				refresh: Refresh::new(&track),
 				track: Track {
-					inner: track,
+					inner: crate::state::Raw::Held(track),
 					group: None,
 					largest: None,
 				},
@@ -68,7 +68,7 @@ impl<T> Producer<T> {
 
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.inner.lock().unwrap().track.inner.subscribe(None)
+		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
@@ -161,7 +161,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.inner.lock().unwrap().track.inner.subscribe(None)
+		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
 	/// The retained checkpoint suffix, oldest first; see [`Producer::window`].
@@ -240,7 +240,7 @@ impl<T> Inner<T> {
 		let Some(at) = *at else {
 			return refresh.park(waiter);
 		};
-		if !crate::starts_past(&track.inner, at) {
+		if !crate::starts_past(track.inner.held()?, at) {
 			return refresh.park(waiter);
 		}
 		let frame = encoder.snapshot()?;
@@ -281,13 +281,14 @@ impl<T> Inner<T> {
 
 	/// Stop publishing with `err`, which every later call reports. The first cause wins.
 	///
-	/// The open group is given up, so a reader still reading sees it end short. The track stays
-	/// until the producer drops.
+	/// The open group is given up, so a reader still reading sees it end short, and the track is
+	/// released, so a reader waiting for the next group ends too.
 	fn fail(&mut self, err: crate::Error) {
 		self.encoder.reset();
 		if let Some(group) = self.track.group.take() {
 			group.abort();
 		}
+		self.track.inner.release();
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -298,7 +299,7 @@ impl<T> Inner<T> {
 		// The same test `append_group` applies: a boundary declared ahead of the live edge still
 		// admits the groups below it. The largest counts every group, even an empty one, so the
 		// next group is the one after it.
-		let track = &self.track.inner;
+		let track = self.track.inner.held()?;
 		let next = track.largest().map_or(0, |largest| largest.group.saturating_add(1));
 		if track.is_closed()
 			|| track
@@ -331,7 +332,7 @@ impl<T: Serialize> Inner<T> {
 
 /// The track half of [`Inner`]: where an encoded frame goes and how groups are rolled.
 struct Track {
-	inner: moq_net::track::Producer,
+	inner: crate::state::Raw,
 
 	/// The group an op would be appended to, open after a header. Whatever clears it resets the
 	/// encoder too, or the encoder's next op would have no group to land in.
@@ -349,7 +350,7 @@ impl Track {
 	/// come after a header published its group, leaving an empty newest group behind, and the
 	/// dropped frame would reset the encoder, rolling a group for an edit that changed nothing.
 	fn rescale(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
-		Ok(self.inner.info().rescale(timestamp)?)
+		Ok(self.inner.held()?.info().rescale(timestamp)?)
 	}
 
 	/// Write one encoded frame at a timestamp already [rescaled](Self::rescale) to the track, rolling a
@@ -368,7 +369,7 @@ impl Track {
 	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_header(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
+		let group = self.inner.held()?.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -401,8 +402,9 @@ impl Track {
 		}
 		// Another handle may have declared the end already, which stands. This shared state
 		// keeps its own clone, whose appends the end refuses.
-		if self.inner.finished().is_none() {
-			drop(self.inner.clone().finish()?);
+		let track = self.inner.held()?;
+		if track.finished().is_none() {
+			drop(track.clone().finish()?);
 		}
 		Ok(())
 	}
@@ -523,5 +525,42 @@ mod tests {
 		// The first group finished; the one the failed write published was given up before the
 		// reader took it, so it is never handed out.
 		assert_eq!(read, 1);
+	}
+
+	/// A finish that fails releases the track, so a reader waiting past the last group ends while
+	/// clones of the producer are still held, and those clones report the cause.
+	#[test]
+	fn a_failed_finish_releases_the_track() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut reader = track.subscribe(None);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+
+		// Swap in a group whose track already dropped, which can't finish.
+		let other = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("other", moq_net::track::Info::default())
+			.unwrap();
+		let aborted = other
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
+			.unwrap();
+		drop(other);
+		let open = producer.inner.lock().unwrap().track.group.replace(aborted);
+		let _finished = open.expect("an open group").finish().unwrap();
+
+		assert!(producer.clone().finish().is_err());
+		assert!(matches!(ending(&mut reader), Poll::Ready(Err(_))));
+		assert!(
+			producer
+				.push(&json!({ "n": 2 }), moq_net::Timestamp::unscaled(2))
+				.is_err()
+		);
+		assert!(producer.demand().closed().now_or_never().is_some());
+		assert!(matches!(ending(&mut producer.consume()), Poll::Ready(Err(_))));
 	}
 }

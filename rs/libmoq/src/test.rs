@@ -2553,6 +2553,38 @@ fn freeing_datagrams_releases_them_past_their_demand_watcher() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// Freeing a watched datagram track ends it at once, before its demand watcher's task runs: the
+/// same name reopens without the watcher ever letting go of anything.
+#[test]
+fn freeing_watched_datagrams_frees_their_name_at_once() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"datagram-reopen");
+	let name = b"events";
+	let track = id(unsafe { moq_publish_datagrams(broadcast, name.as_ptr().cast(), name.len(), std::ptr::null()) });
+	let demand_cb = Callback::new();
+	let watcher = id(unsafe { moq_publish_datagrams_demand(track, Some(channel_callback), demand_cb.ptr) });
+	assert_eq!(demand_cb.recv(), moq_demand::MOQ_DEMAND_UNWANTED as i32);
+
+	// One lock hold, so the watcher's task cannot run between the free and the reopen.
+	let reopened = {
+		let mut state = State::lock();
+		state.publish.datagrams_free(Id::try_from(track).unwrap()).unwrap();
+		assert!(matches!(
+			state.publish.datagram_demand_priority(Id::try_from(watcher).unwrap()),
+			Err(Error::TrackNotFound)
+		));
+		state
+			.publish
+			.datagrams(Id::try_from(broadcast).unwrap(), "events", Default::default())
+	};
+	let reopened = reopened.expect("the freed track still held its name");
+	assert_eq!(demand_cb.recv_terminal(), 0);
+
+	assert_eq!(moq_publish_datagrams_free(u32::from(reopened)), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 /// A datagram-only reader reaches its own handler and aggregate priority demand.
 #[test]
 fn a_datagram_reader_is_demand_and_requests_its_track() {

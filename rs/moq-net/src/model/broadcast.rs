@@ -2884,6 +2884,86 @@ mod test {
 		assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 0);
 	}
 
+	/// A renewal retires the outgoing producer's fill handler: its loop ends rather than taking a
+	/// fill meant for the next producer, whose own handler serves it.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_renewal_retires_the_outgoing_fill_handler() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let _reader = reader.await.unwrap();
+		track.append_next().unwrap().finish().unwrap();
+		let old = track.requests();
+		let waiting = old.requested_fill();
+		drop(track);
+
+		assert!(matches!(waiting.await, Ok(None)), "the old loop ends");
+		let next = dynamic.assert_request().accept(crate::track::Info::timed());
+		next.append_next().unwrap().finish().unwrap();
+		next.append_next().unwrap().finish().unwrap();
+		let fills = next.requests();
+		let fetch = consumer.track("video").unwrap().fetch_group(9, None);
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
+		assert_eq!(fill.start().group, 9);
+		assert!(
+			matches!(old.requested_fill().await, Ok(None)),
+			"the old handler takes none"
+		);
+		drop((fill, fetch));
+	}
+
+	/// A fill handler taken from a request ends with the request's rejection, rather than keeping
+	/// its track open and its loop waiting.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_rejected_request_ends_its_fill_handler() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let request = dynamic.assert_request();
+		let fills = request.requests();
+		let waiting = fills.requested_fill();
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			waiting.await,
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
+		assert!(reader.await.is_err());
+	}
+
+	/// A track `create_track` made to answer a queued renewal is still a created track: dropped
+	/// while read, it ends its readers as dropped rather than asking the handler again, even once
+	/// another reader refilled the renewal budget.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_created_track_answering_a_renewal_is_not_renewed() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let mut reader = reader.await.unwrap();
+		drop(track);
+
+		let created = producer.create_track("video", crate::track::Info::timed()).unwrap();
+		created.append_next().unwrap().finish().unwrap();
+		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+		drop(created);
+		dynamic.assert_no_request();
+		for reader in [&mut reader, &mut joined] {
+			loop {
+				match reader.recv_group().await {
+					Ok(Some(_)) => continue,
+					result => break assert!(matches!(result, Err(Error::Dropped)), "{:?}", result.err()),
+				}
+			}
+		}
+	}
+
 	/// `create_track` wakes a renewed track's reader once the broadcast unlocks, so an inline
 	/// executor can look the broadcast up again from the wake.
 	#[kio::test]

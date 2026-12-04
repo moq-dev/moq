@@ -20,10 +20,10 @@ pub use super::Config;
 /// Cheaply clonable: clones share one underlying track and publishing state, so multiple owners
 /// (e.g. several producers feeding one log) append into a single ordered stream.
 ///
-/// [`finish`](Self::finish) a complete log. Dropping the last clone unfinished closes the track
-/// cleanly while nobody reads it, so an on-demand publisher drops it once its
-/// [`demand`](Self::demand) goes idle, and a reader still reading reads
-/// [`moq_net::Error::Dropped`].
+/// [`finish`](Self::finish) a complete log. Dropping the last clone unfinished closes the track,
+/// so an on-demand publisher may drop it once its [`demand`](Self::demand) goes idle. A reader
+/// still reading then reads [`moq_net::Error::Dropped`] from a track the publisher created, but a
+/// track a request served is renewed: the broadcast's handler is asked for it again.
 ///
 /// A log is one group, so it has a single incarnation: a later producer of the same track name
 /// could not continue it. Don't drop and recreate one a reader may still want under the same
@@ -44,9 +44,8 @@ impl<T> Clone for Producer<T> {
 
 impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
-	///
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.inner.lock().unwrap().track.inner.subscribe(None)
+		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
@@ -63,7 +62,7 @@ impl<T: Serialize> Producer<T> {
 		Self {
 			inner: Arc::new(Mutex::new(Inner {
 				track: Track {
-					inner: track,
+					inner: crate::state::Raw::Held(track),
 					group: None,
 				},
 				encoder: Encoder::new(config),
@@ -124,7 +123,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.inner.lock().unwrap().track.inner.subscribe(None)
+		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
@@ -161,7 +160,7 @@ impl<T: Serialize> Inner<T> {
 
 		// A timestamp that doesn't match the track, or that its scale can't hold, is refused before
 		// anything changes: found by `write`, it would be a hole that ends the whole log.
-		let at = track.inner.info().rescale(at)?;
+		let at = track.inner.held()?.info().rescale(at)?;
 
 		// Encode first, so a value that can't be serialized doesn't publish an empty group that
 		// subscribers would advance into and wait on. Opening the group afterwards is safe because
@@ -215,7 +214,7 @@ impl<T: Serialize> Inner<T> {
 
 /// The track half of [`Inner`]: the single group carrying the whole log.
 struct Track {
-	inner: moq_net::track::Producer,
+	inner: crate::state::Raw,
 
 	/// Opened on the first append and never rolled.
 	group: Option<moq_net::group::Producer>,
@@ -232,18 +231,24 @@ impl Track {
 		match self.group.as_mut() {
 			Some(group) => group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload.clone())),
 			None => {
-				self.group = Some(self.inner.append_group(Frame::new(timestamp, payload.clone()))?);
+				self.group = Some(
+					self.inner
+						.held()?
+						.append_group(Frame::new(timestamp, payload.clone()))?,
+				);
 				Ok(())
 			}
 		}
 	}
 
 	/// End the log short: its group is given up, so a reader still reading sees it end short
-	/// rather than a log that merely looks complete. The track stays until the last clone drops.
+	/// rather than a log that merely looks complete, and the track is released, so a reader
+	/// waiting for a first record that will never come ends too.
 	fn fail(&mut self) {
 		if let Some(group) = self.group.take() {
 			group.abort();
 		}
+		self.inner.release();
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {
@@ -255,7 +260,7 @@ impl Track {
 			None => Ok(()),
 		};
 		// This shared state keeps its own clone, whose appends the end refuses.
-		let track = self.inner.clone().finish().map(drop);
+		let track = self.inner.held().and_then(|track| track.clone().finish()).map(drop);
 
 		group?;
 		track?;

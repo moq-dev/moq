@@ -229,8 +229,8 @@ impl Republish {
 	///
 	/// Input still held after a [`Republished`], or while a step was judged, is read first,
 	/// republishing again at any step in it. Fails when the input ended before the identity
-	/// declared a track, so nothing was announced. A finish that fails aborts every track with
-	/// the cause.
+	/// declared a track, so nothing was announced. A finish that fails drops every track
+	/// unfinished.
 	pub fn finish(mut self) -> Result<Finished> {
 		loop {
 			let next = match self.decode(&[]) {

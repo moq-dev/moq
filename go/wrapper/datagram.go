@@ -61,8 +61,12 @@ func (p *DatagramProducer) PriorityChanged(ctx context.Context, last *int8) (*in
 func (p *DatagramProducer) Finish() error { return p.inner.Finish() }
 
 // Close releases the producer on the calling goroutine without finishing its track: readers
-// end with ErrDropped. The producer is unusable afterwards.
-func (p *DatagramProducer) Close() { p.inner.Destroy() }
+// end with ErrDropped, and a pending PriorityChanged returns. The producer is unusable afterwards.
+func (p *DatagramProducer) Close() {
+	// A pending PriorityChanged retains the native object past Destroy, so release the track first.
+	p.inner.Close()
+	p.inner.Destroy()
+}
 
 // DatagramConsumer reads live datagrams in arrival order from its own cursor.
 type DatagramConsumer struct{ inner *ffi.MoqDatagramConsumer }

@@ -169,7 +169,8 @@ export class Producer {
 			state.info.set(Object.freeze({ timescale, priority: priority(properties.priority ?? 0) }));
 			return this;
 		} catch (error) {
-			this.close();
+			// Waiting consumers learn why, as a refused request tells them.
+			this.#state.end(error instanceof Error ? error : new Error(String(error)));
 			throw error;
 		}
 	}

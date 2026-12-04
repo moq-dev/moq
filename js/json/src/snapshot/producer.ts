@@ -90,15 +90,12 @@ export class Producer<T> {
 		}
 	}
 
-	// Stop publishing with a failure nobody could return. The open group is given up; the track stays
-	// until {@link close} releases it, as a publisher's stop carries no error to readers.
+	// Stop publishing with a failure nobody could return, which every later update and finish
+	// reports. The open group is given up and the track released, so a reader waiting past the last
+	// value ends rather than waiting on a producer that will never publish again.
 	#fail(err: Error): void {
 		this.#failed = err;
-		this.#unwatch?.();
-		this.#unwatch = undefined;
-		this.#encoder.reset();
-		this.#group?.abort();
-		this.#group = undefined;
+		this.#close(false);
 	}
 
 	/**
@@ -219,10 +216,10 @@ export class Producer<T> {
 
 	/**
 	 * Finish the track, closing any open group, and return it as {@link Finished}. Throws the failure
-	 * that stopped a refresh instead, leaving the track for {@link close}.
+	 * that stopped a refresh instead, which already released the track.
 	 */
 	finish(): Finished {
-		if (this.#failed && !this.#closed) throw this.#failed;
+		if (this.#failed) throw this.#failed;
 		this.#close(true);
 		return this;
 	}

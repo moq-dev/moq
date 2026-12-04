@@ -419,8 +419,8 @@ impl VideoEncoder {
 
 	/// Drain and finish the encoder behind handle `id`.
 	///
-	/// A drain that fails ends the track with an error instead, since a clean finish promises
-	/// the subscriber everything the publisher produced.
+	/// A drain that fails drops the track unfinished instead, so subscribers see it end with
+	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
 		match block_on(self.producer.finish()) {

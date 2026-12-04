@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -308,6 +308,35 @@ test("a window refresh after an older edit waits for a later one", async () => {
 		[3, 30],
 		[1, 40],
 	]);
+});
+
+// Mirrors the snapshot producer: nobody awaits a refresh, so its failure stops publishing, releasing
+// the track so a reader waiting for the next group ends, and later edits and the finish report it.
+test("a failed window refresh releases the track and reports its cause", async () => {
+	const track = new Track.Producer("test").accept({
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(10));
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(20));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.push({ n: 2 }, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.pop(1, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	joiner.close();
 });
 
 test("a window refresh needs a ratio", async () => {

@@ -606,7 +606,8 @@ impl Programs {
 			.filter(|(_, program)| leaving(program))
 			.map(|(index, program)| (index, (program.import.stats(), program.import.errors().clone())))
 			.collect();
-		// A refusal leaves every program listed, so the caller's abort reaches them all.
+		// A refusal leaves every program listed, so dropping the importer after it ends them all
+		// unfinished.
 		for program in self.programs.iter_mut().filter(|program| leaving(program)) {
 			tracing::info!(
 				program = program.number,
@@ -937,8 +938,8 @@ impl Programs {
 	/// The finished tracks stay servable while the [`Finished`] programs are held, so hand them and
 	/// their [`broadcasts`](Finished::broadcasts) to a [`Linger`](crate::Linger) to keep them up for
 	/// late subscribers. Fails when the input ended before its PAT listed a program or any program
-	/// declared a track. A finish that fails aborts every program with the cause, so it can't be
-	/// retried.
+	/// declared a track. A finish that fails drops every program's tracks unfinished, so it can't
+	/// be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		if let Err(err) = self.end() {
 			self.fail(err.clone().into());

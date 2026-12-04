@@ -119,6 +119,24 @@ class SmokeTest {
     }
 
     @Test
+    fun `ending a datagram producer releases it under a suspended priority wait`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            broadcast.createDatagrams("events", null).use { producer ->
+                val reader = broadcast.consume().datagrams("events")
+                // Undispatched, so the wait is parked natively, holding the handle, before the end.
+                val wait =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { producer.priorityChanged(producer.priority()) }
+                    }
+                producer.end()
+                assertIs<MoqException.Cancelled>(wait.await().exceptionOrNull())
+                assertFailsWith<MoqException.Dropped> { reader.recv() }
+                assertFailsWith<MoqException.Closed> { producer.priority() }
+            }
+        }
+    }
+
+    @Test
     fun `destroyed object arguments are refused before native calls`() {
         val broadcast = BroadcastProducer()
         broadcast.destroy()

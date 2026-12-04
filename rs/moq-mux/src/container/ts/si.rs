@@ -707,9 +707,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		Ok(())
 	}
 
-	/// Remove every advertised entry from the catalog's `si` map, once (idempotent:
-	/// entries are marked unadvertised as they go, so the `Drop` after an `abort`
-	/// finds nothing left to do).
+	/// Remove every advertised entry from the catalog's `si` map.
 	fn unadvertise(&mut self) {
 		if !self.entries.values().any(|e| e.advertised) {
 			return;

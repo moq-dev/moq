@@ -33,9 +33,8 @@ struct State<E: CatalogExt> {
 	/// [`reserve`](Producer::reserve)).
 	gate: Gate,
 
-	/// Why the catalog tracks are closed, so [`Producer::modify`] refuses further edits with the
-	/// cause: [`Producer::finish`], [`Producer::abort`], or a failed drop-time publish.
-	closed: Option<crate::Error>,
+	/// The catalog tracks, shared by every clone so a failure ends them for all of them.
+	outputs: Outputs<E>,
 
 	/// The broadcast's shared clock, advertised as the catalog's `sync.clock`. Every importer on this
 	/// catalog reads it (the same timeline), so timestamps they synthesize when a caller has none
@@ -156,7 +155,10 @@ struct Hint<E: CatalogExt> {
 
 impl<E: CatalogExt> Msf<E> {
 	/// The MSF catalog to write for `catalog`, or `None` when it matches the last one written.
-	fn render(&mut self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<String>> {
+	///
+	/// Nothing is recorded until [`commit`](Self::commit): a publish that fails before the MSF
+	/// group finishes must leave a retry to write the same catalog again.
+	fn render(&self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<Rendered>> {
 		let mut msf = if self.hints.is_empty() {
 			to_msf(catalog, base)
 		} else {
@@ -171,11 +173,10 @@ impl<E: CatalogExt> Msf<E> {
 		let mut declared = HashMap::with_capacity(msf.tracks.len());
 		for track in &mut msf.tracks {
 			let key = (track.namespace.clone(), track.name.clone());
-			let first = self.declared.remove(&key).unwrap_or_else(|| Declared::of(track));
+			let first = self.declared.get(&key).cloned().unwrap_or_else(|| Declared::of(track));
 			first.apply(track);
 			declared.insert(key, first);
 		}
-		self.declared = declared;
 
 		// The MSF catalog is derived from our own types, so a serialize failure means an extension
 		// broke the shape; report it like any other JSON failure rather than panicking.
@@ -183,9 +184,21 @@ impl<E: CatalogExt> Msf<E> {
 		if self.last.as_ref() == Some(&json) {
 			return Ok(None);
 		}
-		self.last = Some(json.clone());
-		Ok(Some(json))
+		Ok(Some(Rendered { json, declared }))
 	}
+
+	/// Record a [rendered](Self::render) catalog as the one on the wire.
+	fn commit(&mut self, rendered: Rendered) {
+		self.last = Some(rendered.json);
+		self.declared = rendered.declared;
+	}
+}
+
+/// An MSF catalog [rendered](Msf::render) but not yet on the wire.
+struct Rendered {
+	json: String,
+	/// The declarations it makes, which become [`Msf::declared`] once it is written.
+	declared: HashMap<(Option<String>, String), Declared>,
 }
 
 /// Write `estimate` over the estimates of the `C` config under `name`.
@@ -200,6 +213,7 @@ fn apply_hint<E: CatalogExt, C: super::RenditionConfig<E>>(
 }
 
 /// The estimated fields an MSF track was first declared with.
+#[derive(Clone)]
 struct Declared {
 	bitrate: Option<u64>,
 	framerate: Option<f64>,
@@ -325,34 +339,90 @@ enum Gate {
 	Published,
 }
 
-/// The catalog tracks.
-struct Outputs<E: CatalogExt> {
+/// The catalog tracks and whether they still publish.
+enum Outputs<E: CatalogExt> {
+	/// Publishing.
+	Open(Tracks<E>),
+	/// Ended cleanly, the tracks kept so a late reader still finds the final catalog.
+	Finished(Tracks<E>),
+	/// A publish nobody could return the error for, or a finish, failed. The tracks are dropped so
+	/// their readers end instead of waiting on a stale catalog while importers keep their clones.
+	Failed(crate::Error),
+}
+
+impl<E: CatalogExt> Outputs<E> {
+	/// The tracks while they still take publishes, or why they don't.
+	fn open(&self) -> crate::Result<&Tracks<E>> {
+		match self {
+			Self::Open(tracks) => Ok(tracks),
+			Self::Finished(_) => Err(moq_net::Error::Closed.into()),
+			Self::Failed(err) => Err(err.clone()),
+		}
+	}
+
+	/// [`open`](Self::open), mutably.
+	fn open_mut(&mut self) -> crate::Result<&mut Tracks<E>> {
+		match self {
+			Self::Open(tracks) => Ok(tracks),
+			Self::Finished(_) => Err(moq_net::Error::Closed.into()),
+			Self::Failed(err) => Err(err.clone()),
+		}
+	}
+
+	/// The tracks, unless a failure dropped them.
+	fn tracks(&self) -> Option<&Tracks<E>> {
+		match self {
+			Self::Open(tracks) | Self::Finished(tracks) => Some(tracks),
+			Self::Failed(_) => None,
+		}
+	}
+
+	/// Why the tracks take no more publishes, or `None` while they do.
+	fn closed(&self) -> Option<crate::Error> {
+		self.open().err()
+	}
+
+	/// Mark open tracks finished.
+	fn finish(&mut self) {
+		// The placeholder is overwritten before anyone can see it.
+		*self = match std::mem::replace(self, Self::Failed(moq_net::Error::Closed.into())) {
+			Self::Open(tracks) => Self::Finished(tracks),
+			other => other,
+		};
+	}
+
+	/// Drop open tracks after `err`, ending them for every reader.
+	fn fail(&mut self, err: crate::Error) {
+		if let Self::Open(_) = self {
+			*self = Self::Failed(err);
+		}
+	}
+}
+
+/// The catalog tracks, held once in [`State`] rather than per clone.
+struct Tracks<E: CatalogExt> {
 	hang: moq_json::snapshot::Producer<Catalog<E>>,
 	hang_track: moq_net::track::Producer,
 	msf_track: moq_net::track::Producer,
-	/// Keeps the broadcast open while the catalog is, so a publisher may hand its own handle to a
-	/// media producer and drop it.
-	broadcast: moq_net::broadcast::Producer,
 	/// How many groups the hang and MSF tracks each took, for tests to count publishes by: group
 	/// starts are timestamps.
 	#[cfg(test)]
 	published: Arc<[std::sync::atomic::AtomicU64; 2]>,
 }
 
-impl<E: CatalogExt> Clone for Outputs<E> {
+#[cfg(test)]
+impl<E: CatalogExt> Clone for Tracks<E> {
 	fn clone(&self) -> Self {
 		Self {
 			hang: self.hang.clone(),
 			hang_track: self.hang_track.clone(),
 			msf_track: self.msf_track.clone(),
-			broadcast: self.broadcast.clone(),
-			#[cfg(test)]
 			published: self.published.clone(),
 		}
 	}
 }
 
-impl<E: CatalogExt> Outputs<E> {
+impl<E: CatalogExt> Tracks<E> {
 	/// `now`, or a unit past the last catalog on either track and past `floor` when it doesn't pass
 	/// them, so two changes landing in one unit of the tracks' timescale both publish.
 	fn next(&self, now: moq_net::Timestamp, floor: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
@@ -398,7 +468,7 @@ impl<E: CatalogExt> Outputs<E> {
 		};
 		// Rendered before either track is written, so a catalog MSF can't carry fails with the hang
 		// track still on the previous one.
-		let msf = msf.render(catalog, &self.msf_track.broadcast().path)?;
+		let rendered = msf.render(catalog, &self.msf_track.broadcast().path)?;
 		// One snapshot per group while deltas are disabled.
 		#[cfg(test)]
 		let before = self.hang_track.largest();
@@ -408,13 +478,14 @@ impl<E: CatalogExt> Outputs<E> {
 			self.published[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		}
 
-		let Some(msf) = msf else {
+		let Some(rendered) = rendered else {
 			return Ok(());
 		};
-		let group = self.msf_track.append_group(Frame::new(at, msf))?;
+		let group = self.msf_track.append_group(Frame::new(at, rendered.json.clone()))?;
 		#[cfg(test)]
 		self.published[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		group.finish()?;
+		msf.commit(rendered);
 
 		Ok(())
 	}
@@ -437,9 +508,13 @@ impl<E: CatalogExt> Outputs<E> {
 /// so deltas can be enabled later without changing the wire format used today.
 pub struct Producer<E: CatalogExt = ()> {
 	report: Option<crate::report::Session>,
-	outputs: Outputs<E>,
 
 	current: Arc<Mutex<State<E>>>,
+
+	/// Keeps the broadcast open while the catalog is, so a publisher may hand its own handle to a
+	/// media producer and drop it. Declared after `current`, so the last clone drops the catalog
+	/// tracks before closing the broadcast under them.
+	broadcast: moq_net::broadcast::Producer,
 
 	/// Every media track's join interval, declared once as `sync.interval`.
 	intervals: super::interval::Intervals,
@@ -462,7 +537,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 	fn clone(&self) -> Self {
 		Self {
 			report: self.report.clone(),
-			outputs: self.outputs.clone(),
+			broadcast: self.broadcast.clone(),
 			current: self.current.clone(),
 			intervals: self.intervals.clone(),
 			max_age: self.max_age,
@@ -617,20 +692,19 @@ impl<E: CatalogExt> Producer<E> {
 
 		Ok(Self {
 			report,
-			outputs: Outputs {
-				hang,
-				hang_track,
-				msf_track,
-				broadcast: broadcast.clone(),
-				#[cfg(test)]
-				published: Arc::default(),
-			},
+			broadcast: broadcast.clone(),
 			current: Arc::new(Mutex::new(State {
 				catalog,
 				owned: BTreeMap::new(),
 				ext_tracks: None,
 				gate: Gate::default(),
-				closed: None,
+				outputs: Outputs::Open(Tracks {
+					hang,
+					hang_track,
+					msf_track,
+					#[cfg(test)]
+					published: Arc::default(),
+				}),
 				clock,
 				anchored,
 				estimates: Throttle::default(),
@@ -703,8 +777,9 @@ impl<E: CatalogExt> Producer<E> {
 	/// single edit, which is this guard opened and committed for you. Fails once the catalog tracks
 	/// are closed, the one publication failure that happens in normal operation, so nothing is left
 	/// to check after the guard drops. Anything else that stops the drop from publishing (an extension
-	/// that won't serialize, a catalog too large for a frame) aborts the catalog tracks with that
-	/// error: consumers see it instead of a stale catalog, and the next `modify` returns it here.
+	/// that won't serialize, a catalog too large for a frame) drops the catalog tracks for every
+	/// clone: their readers end with [`Dropped`](moq_net::Error::Dropped) instead of waiting on a
+	/// stale catalog, and the next `modify` returns the error here.
 	/// Call [`Guard::commit`] to get the error back immediately instead.
 	///
 	/// The in-memory catalog is already mutated, so a panic while the guard is held still
@@ -739,20 +814,20 @@ impl<E: CatalogExt> Producer<E> {
 			Gate::Unreserved | Gate::Published => None,
 		};
 		// Nothing past a scale-less or exhausted track: `modify` refuses it with the reason.
-		self.outputs.next(now, floor).unwrap_or(now)
+		match state.outputs.tracks() {
+			Some(tracks) => tracks.next(now, floor).unwrap_or(now),
+			None => now,
+		}
 	}
 
 	/// The catalog for an edit no caller times, such as a rendition's config or a measured estimate,
 	/// published at [`next_timestamp`](Self::next_timestamp) under the lock.
 	pub(crate) fn edit(&mut self) -> crate::Result<Guard<'_, E>> {
 		let state = take(&self.current);
-		if let Some(err) = &state.closed {
-			return Err(err.clone());
-		}
+		state.outputs.open()?;
 
 		Ok(Guard {
 			state,
-			outputs: &mut self.outputs,
 			updated: false,
 			stamp: Stamp::Unstamped,
 		})
@@ -1010,9 +1085,13 @@ impl<E: CatalogExt> Producer<E> {
 		state.estimates.fold();
 		// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
 		let state = &mut *state;
-		if let Err(err) = self.outputs.emit(&state.catalog, &mut state.msf, &state.clock, at) {
-			tracing::error!(%err, "failed to publish the catalog, closing it");
-			state.closed = Some(err);
+		// A catalog closed before its initial publish has nothing left to publish to.
+		let Ok(tracks) = state.outputs.open_mut() else {
+			return;
+		};
+		if let Err(err) = tracks.emit(&state.catalog, &mut state.msf, &state.clock, at) {
+			tracing::error!(%err, "failed to publish the catalog, dropping its tracks");
+			state.outputs.fail(err);
 		}
 	}
 
@@ -1030,11 +1109,7 @@ impl<E: CatalogExt> Producer<E> {
 		loop {
 			*revision += 1;
 			// None when someone else published that name explicitly; try the next.
-			if let Some(track) = self
-				.outputs
-				.broadcast
-				.create_track(format!("{base}/{revision}"), info.clone())
-			{
+			if let Some(track) = self.broadcast.create_track(format!("{base}/{revision}"), info.clone()) {
 				return track;
 			}
 		}
@@ -1209,51 +1284,58 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// Create a consumer for this catalog, receiving updates as they're published.
+	///
+	/// Fails with [`Dropped`](moq_net::Error::Dropped) once a failed publish dropped the catalog
+	/// tracks, which is what their readers see too.
 	pub fn consume(&self) -> Result<Consumer<E>, moq_net::Error> {
-		Ok(Consumer::new(self.outputs.hang_track.consume()))
+		let state = take(&self.current);
+		let tracks = state.outputs.tracks().ok_or(moq_net::Error::Dropped)?;
+		Ok(Consumer::new(tracks.hang_track.consume()))
+	}
+
+	/// A handle on the catalog tracks, for tests to read them directly.
+	#[cfg(test)]
+	fn tracks(&self) -> Tracks<E> {
+		take(&self.current)
+			.outputs
+			.tracks()
+			.expect("the catalog tracks")
+			.clone()
 	}
 
 	/// The terminal outcome once the catalog tracks are closed.
 	pub(crate) fn closed(&self) -> Option<crate::Error> {
-		take(&self.current).closed.clone()
+		take(&self.current).outputs.closed()
 	}
 
 	/// Finish publishing to this catalog.
 	///
 	/// An estimate rise still held by the once-a-second limit is not published: media has ended.
 	///
-	/// A failure is final: both catalog tracks end (the other one aborted with that error), and every
-	/// later call reports it.
+	/// A failure is final: both catalog tracks are dropped, so their readers end, and every later
+	/// call reports it.
 	pub fn finish(&mut self) -> crate::Result<()> {
 		let _hold = kio::hold();
 		let mut state = take(&self.current);
-		if let Some(err) = &state.closed {
-			return Err(err.clone());
-		}
-		// The shared outputs keep their own clones, whose appends the end refuses.
-		let result = self
-			.outputs
-			.hang
-			.clone()
-			.finish()
-			.map_err(crate::Error::from)
-			.and_then(|_| {
-				let msf = self.outputs.msf_track.clone().finish();
-				msf.map(drop).map_err(crate::Error::from)
-			});
+		let tracks = state.outputs.open()?;
+		// Through clones: the tracks stay held for late readers.
+		let result = tracks.hang.clone().finish().map_err(crate::Error::from).and_then(|_| {
+			let msf = tracks.msf_track.clone().finish();
+			msf.map(drop).map_err(crate::Error::from)
+		});
 		match result {
 			Ok(()) => {
 				if let Some(report) = &self.report {
 					report.finish();
 				}
-				state.closed = Some(moq_net::Error::Closed.into());
+				state.outputs.finish();
 				Ok(())
 			}
 			Err(err) => {
 				if let Some(report) = &self.report {
 					report.close();
 				}
-				state.closed = Some(err.clone());
+				state.outputs.fail(err.clone());
 				Err(err)
 			}
 		}
@@ -1267,13 +1349,13 @@ impl<E: CatalogExt> Producer<E> {
 ///
 /// On drop, the hang and MSF catalog tracks are updated if the catalog was
 /// mutated. That publish cannot return an error, so a failure (an extension that won't serialize,
-/// a catalog too large for a frame) aborts the catalog tracks instead: consumers see the error and
-/// the next [`Producer::modify`] returns it. A stamp [refused](Producer::modify) on publishing is
+/// a catalog too large for a frame) drops the catalog tracks instead, for every clone: their readers
+/// end with [`Dropped`](moq_net::Error::Dropped) rather than wait on a stale catalog, and the next
+/// [`Producer::modify`] returns the error. A stamp [refused](Producer::modify) on publishing is
 /// the exception: the edit is undone, so it is logged and the tracks stay open. Call
 /// [`commit`](Self::commit) when the caller can act on the failure itself.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
-	outputs: &'a mut Outputs<E>,
 	updated: bool,
 	stamp: Stamp<E>,
 }
@@ -1317,7 +1399,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// Consumes the guard, so the subsequent drop publishes nothing. A no-op if the catalog was never
 	/// mutated, and still withheld while a [`Reserved`](super::Reserved) gates the initial snapshot.
 	/// Unlike a drop, a failure here leaves the tracks open: the caller has the error and decides
-	/// what to do with it.
+	/// what to do with it, such as undoing the offending edit and committing again.
 	pub fn commit(mut self) -> crate::Result<()> {
 		self.publish()
 	}
@@ -1347,7 +1429,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 				Stamp::Checked(timestamp)
 			}
 			Gate::Unreserved | Gate::Published => {
-				for track in [&self.outputs.hang_track, &self.outputs.msf_track] {
+				let tracks = self.state.outputs.open()?;
+				for track in [&tracks.hang_track, &tracks.msf_track] {
 					crate::start::after(track, timestamp)?;
 				}
 				Stamp::Checked(timestamp)
@@ -1361,7 +1444,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 		let start = |track: &moq_net::track::Producer, timestamp| -> crate::Result<u64> {
 			Ok(track.info().rescale(timestamp)?.value())
 		};
-		for track in [&self.outputs.hang_track, &self.outputs.msf_track] {
+		let tracks = self.state.outputs.open()?;
+		for track in [&tracks.hang_track, &tracks.msf_track] {
 			let at = start(track, timestamp)?;
 			if let Some(floor) = floor
 				&& at <= start(track, floor)?
@@ -1458,7 +1542,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 
 		// Folded only once it is on the wire, so a failed emit leaves the estimate held.
 		let state = &mut *self.state;
-		self.outputs.emit(&state.catalog, &mut state.msf, &state.clock, at)?;
+		let tracks = state.outputs.open_mut()?;
+		tracks.emit(&state.catalog, &mut state.msf, &state.clock, at)?;
 		self.state.estimates.fold();
 		Ok(())
 	}
@@ -1575,9 +1660,9 @@ impl<E: CatalogExt> Drop for Guard<'_, E> {
 				return;
 			}
 			if !std::thread::panicking() {
-				tracing::error!(%err, "failed to publish the catalog on guard drop, closing it");
+				tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
 			}
-			self.state.closed = Some(err);
+			self.state.outputs.fail(err);
 		}
 	}
 }
@@ -2036,7 +2121,7 @@ mod test {
 		assert_eq!(info.max_age, Some(std::time::Duration::from_secs(3)));
 		assert_eq!(info.timescale, Some(hang::container::TIMESCALE));
 		// The catalog tracks stay fresh as long, for a reader holding each update until its timestamp.
-		for track in [&catalog.outputs.hang_track, &catalog.outputs.msf_track] {
+		for track in [&catalog.tracks().hang_track, &catalog.tracks().msf_track] {
 			assert_eq!(track.info().max_age, Some(std::time::Duration::from_secs(3)));
 		}
 
@@ -2061,14 +2146,14 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
-		let track = catalog.outputs.hang_track.consume();
+		let track = catalog.tracks().hang_track.consume();
 		assert_eq!(
-			catalog.outputs.hang_track.info().compression,
+			catalog.tracks().hang_track.info().compression,
 			moq_net::track::Compression::Deflate,
 			"catalog.json is compressed"
 		);
 		assert_eq!(
-			catalog.outputs.msf_track.info().compression,
+			catalog.tracks().msf_track.info().compression,
 			moq_net::track::Compression::None,
 			"the MSF catalog is not"
 		);
@@ -2095,7 +2180,7 @@ mod test {
 	fn mutate_composes_independent_owners() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut plain = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut plain = Consumer::new(catalog.tracks().hang_track.consume());
 
 		catalog
 			.mutate(
@@ -2153,14 +2238,16 @@ mod test {
 		));
 	}
 
-	/// A failed edit closes the catalog, and dropping it then ends both of its tracks unfinished.
+	/// A publish nobody can return the error for drops both catalog tracks at once, while the
+	/// importers' clones still live, so readers end instead of waiting on a stale catalog.
 	#[test]
 	fn a_dropped_failed_edit_drops_every_catalog_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
-		let mut hang = catalog.outputs.hang.consume().ordered();
-		let mut msf = catalog.outputs.msf_track.subscribe(None).ordered();
+		let mut copy = catalog.clone();
+		let mut hang = catalog.tracks().hang.consume().ordered();
+		let mut msf = catalog.tracks().msf_track.subscribe(None).ordered();
 
 		// Something the hang track rejects, so the publish fails before the MSF track is reached.
 		catalog
@@ -2169,15 +2256,6 @@ mod test {
 			.set_section("big", "x".repeat(crate::jitter::MAX_BYTES + 1).into())
 			.unwrap();
 
-		assert!(matches!(
-			catalog.modify(catalog.next_timestamp()),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
-		));
-		assert!(matches!(
-			catalog.modify(catalog.next_timestamp()),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
-		));
-		drop(catalog);
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(
 			hang.poll_next_group(&waiter),
@@ -2187,6 +2265,48 @@ mod test {
 			matches!(msf.poll_next_group(&waiter), Poll::Ready(Err(moq_net::Error::Dropped))),
 			"a track the publish never reached must not outlive the others"
 		);
+		for handle in [&mut catalog, &mut copy] {
+			assert!(matches!(
+				handle.modify(handle.next_timestamp()),
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			));
+			assert!(matches!(handle.consume(), Err(moq_net::Error::Dropped)));
+		}
+		assert!(matches!(
+			copy.finish(),
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+		));
+	}
+
+	/// A commit the hang track refuses leaves MSF to publish on the retry, even when the MSF
+	/// catalog it rendered is the one the retry renders: the refused edit was Hang-only metadata.
+	#[test]
+	fn a_retried_commit_publishes_the_msf_catalog_the_failure_skipped() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+
+		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		guard
+			.video
+			.renditions
+			.insert("video0".to_string(), VideoConfig::new(hang::catalog::VideoCodec::VP8));
+		let mut binary = hang::catalog::BinaryConfig::new(hang::catalog::Mode::Snapshot);
+		binary.mime = Some("x".repeat(crate::jitter::MAX_BYTES + 1));
+		guard.binary.insert("blob", binary).unwrap();
+		assert!(matches!(
+			guard.commit(),
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+		));
+		assert_eq!(msf_sent(&catalog), None);
+
+		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		guard.binary.tracks.remove("blob");
+		guard.commit().unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+		assert_eq!(msf_sent(&catalog), Some(0));
+		let tracks = msf_wire(&catalog).tracks;
+		assert_eq!(tracks.len(), 1);
+		assert_eq!(tracks[0].name, "video0");
 	}
 
 	#[test]
@@ -2239,7 +2359,7 @@ mod test {
 			Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
 		));
 		assert!(
-			catalog.outputs.hang_track.largest().is_none(),
+			catalog.tracks().hang_track.largest().is_none(),
 			"the refused catalog reached the wire"
 		);
 	}
@@ -2263,14 +2383,14 @@ mod test {
 
 	/// The newest group start on the hang and MSF catalog tracks, in their timescale.
 	fn starts(catalog: &Producer) -> [Option<u64>; 2] {
-		let outputs = &catalog.outputs;
+		let outputs = catalog.tracks();
 		[&outputs.hang_track, &outputs.msf_track].map(|track| track.largest().map(|largest| largest.group))
 	}
 
 	/// `ms` in the catalog tracks' timescale.
 	fn start(catalog: &Producer, ms: u64) -> u64 {
 		let at = moq_net::Timestamp::from_millis(ms).unwrap();
-		catalog.outputs.hang_track.info().rescale(at).unwrap().value()
+		catalog.tracks().hang_track.info().rescale(at).unwrap().value()
 	}
 
 	fn ms(ms: u64) -> moq_net::Timestamp {
@@ -3340,7 +3460,7 @@ mod test {
 	fn reservation_gates_until_all_renditions_resolve() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut consumer: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let reserved = catalog.reserve();
@@ -3373,7 +3493,7 @@ mod test {
 	fn live_rendition_owns_its_name_without_gating_the_catalog() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut consumer: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let _unresolved = catalog.rendition::<VideoConfig>("video0").unwrap();
@@ -3397,7 +3517,7 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
-		let mut consumer: Consumer<Extra> = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer<Extra> = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 		let reserved = catalog.reserve();
 
@@ -3437,7 +3557,7 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
-		let mut consumer: Consumer<Extra> = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer<Extra> = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let reserved = catalog.reserve();
@@ -3476,7 +3596,7 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
-		let mut consumer: Consumer<Extra> = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer<Extra> = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let net = broadcast
@@ -3515,7 +3635,7 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let catalog = Producer::new(&mut broadcast, config).unwrap();
-		let mut consumer: Consumer<Extra> = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer<Extra> = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let net = broadcast
@@ -3553,7 +3673,7 @@ mod test {
 	fn reservation_gate_opens_when_unresolved_reservation_is_dropped() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut consumer: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		let reserved = catalog.reserve();
@@ -3581,7 +3701,7 @@ mod test {
 	fn staged_change_waits_for_a_held_reservation() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let mut consumer: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
 		let waiter = kio::Waiter::noop();
 
 		// A deferred importer grabs a reservation up front and holds it until it can resolve.
@@ -3923,14 +4043,14 @@ mod test {
 	/// How many catalogs have gone out on the wire.
 	/// How many hang catalogs went out before the newest, or `None` before the first.
 	fn sent<E: CatalogExt>(catalog: &Producer<E>) -> Option<u64> {
-		catalog.outputs.published[0]
+		catalog.tracks().published[0]
 			.load(std::sync::atomic::Ordering::Relaxed)
 			.checked_sub(1)
 	}
 
 	/// The catalog a viewer joining now receives.
 	fn wire(catalog: &Producer) -> Catalog<()> {
-		let mut consumer: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
 		match consumer.poll_next(&kio::Waiter::noop()) {
 			Poll::Ready(Ok(Some(catalog))) => catalog.value,
 			_ => panic!("a published catalog"),
@@ -4189,7 +4309,7 @@ mod test {
 	/// How many MSF catalogs have gone out on the wire.
 	/// How many MSF catalogs went out before the newest, or `None` before the first.
 	fn msf_sent<E: CatalogExt>(catalog: &Producer<E>) -> Option<u64> {
-		catalog.outputs.published[1]
+		catalog.tracks().published[1]
 			.load(std::sync::atomic::Ordering::Relaxed)
 			.checked_sub(1)
 	}

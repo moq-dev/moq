@@ -285,9 +285,10 @@ no handler, or once the producer serving that request is released too before
 another reader joins, the reader reads `Dropped` in process, or `Internal`
 across the wire. A media container producer is the exception: finish it, since
 releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window
-that published a record also ends cleanly when released while nobody reads it,
-but a reader still reading reads `Dropped` instead of being served by the next
-request, since a next producer would start its records over. Readers follow a
+is renewed like any other track, but a next producer would start its records
+over, so don't release and recreate one a reader may still want under the same
+name: keep its producer while idle, or publish a fresh one under a new name or
+broadcast. Readers follow a
 publisher's runs by announcement, not by that error: see [identity and
 recovery](/concept/identity).
 

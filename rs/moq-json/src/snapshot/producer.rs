@@ -56,7 +56,7 @@ impl<T> Clone for Producer<T> {
 impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		take(&self.inner).track.inner.subscribe(None)
+		take(&self.inner).track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
@@ -74,7 +74,7 @@ impl<T: Serialize> Producer<T> {
 			inner: Arc::new(Mutex::new(Inner {
 				refresh: Refresh::new(&track),
 				track: Track {
-					inner: track,
+					inner: crate::state::Raw::Held(track),
 					group: None,
 					largest: None,
 					deltas: config.deltas,
@@ -159,7 +159,8 @@ impl<T: Serialize> Producer<T> {
 	/// operation, and the guard holds the lock that [`finish`](Self::finish) needs, so nothing is
 	/// left to check after the guard drops. Anything else that stops the drop from publishing (a
 	/// value that won't serialize, or one too large for a frame) stops the producer with that error:
-	/// its open group is given up, and the next `modify` returns the error here. Call
+	/// its open group is given up and its track released, so readers end rather than wait past the
+	/// last value, and the next `modify` returns the error here. Call
 	/// [`Guard::commit`] to get the error back immediately instead. A panic while the guard is held
 	/// discards the in-flight edit rather than publishing a torn value.
 	pub fn modify(&mut self, at: moq_net::Timestamp) -> Result<Guard<'_, T>>
@@ -231,7 +232,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		take(&self.inner).track.inner.subscribe(None)
+		take(&self.inner).track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
@@ -246,7 +247,7 @@ impl<T> Finished<T> {
 /// [`DerefMut`] marks it dirty, and dropping a dirty guard publishes the edited value.
 ///
 /// Publishing on drop cannot return an error, so a failure stops the producer instead: its open
-/// group is given up and the next [`Producer::modify`] returns the error. Call [`commit`](Self::commit) when the
+/// group is given up, its track released, and the next [`Producer::modify`] returns the error. Call [`commit`](Self::commit) when the
 /// caller can act on the failure itself. A panic while the guard is held skips publication, so a
 /// torn edit is discarded instead of reaching the wire.
 pub struct Guard<'a, T: Serialize> {
@@ -336,7 +337,7 @@ impl<T> Inner<T> {
 		// The same test `append_group` applies: a boundary declared ahead of the live edge still
 		// admits the groups below it. The largest counts every group, even an empty one, so the
 		// next group is the one after it.
-		let track = &self.track.inner;
+		let track = self.track.inner.held()?;
 		let next = track.largest().map_or(0, |largest| largest.group.saturating_add(1));
 		if track.is_closed()
 			|| track
@@ -350,13 +351,14 @@ impl<T> Inner<T> {
 
 	/// Stop publishing with a failure nobody could return, which every later call reports.
 	///
-	/// The open group is given up; the track itself stays until the last handle drops it, as a
-	/// publisher's stop carries no error to readers.
+	/// The open group is given up and the track released, so a reader waiting past the last value
+	/// ends rather than waiting on a producer that will never publish again.
 	fn fail(&mut self, err: Error) {
 		self.encoder.reset();
 		if let Some(group) = self.track.group.take() {
 			group.abort();
 		}
+		self.track.inner.release();
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -417,7 +419,7 @@ impl<T: Serialize> Inner<T> {
 		let Some(at) = *at else {
 			return refresh.park(waiter);
 		};
-		if !crate::starts_past(&track.inner, at) {
+		if !crate::starts_past(track.inner.held()?, at) {
 			return refresh.park(waiter);
 		}
 		// A group was written, so a value was encoded and there is one to restate.
@@ -452,7 +454,7 @@ impl<T: Serialize> Inner<T> {
 
 /// The track half of [`Inner`]: where an encoded frame goes and how groups are rolled.
 struct Track {
-	inner: moq_net::track::Producer,
+	inner: crate::state::Raw,
 
 	/// The group a delta would be appended to, open only while deltas are enabled.
 	group: Option<moq_net::group::Producer>,
@@ -481,7 +483,7 @@ impl Track {
 	/// come after a snapshot published its group, leaving an empty newest group in place of the
 	/// last value, and the dropped frame would reset the encoder, rolling a group for nothing.
 	fn rescale(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
-		Ok(self.inner.info().rescale(timestamp)?)
+		Ok(self.inner.held()?.info().rescale(timestamp)?)
 	}
 
 	/// Write one encoded frame at a timestamp already [rescaled](Self::rescale) to the track, rolling a
@@ -508,7 +510,7 @@ impl Track {
 	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_snapshot(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
+		let group = self.inner.held()?.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -547,8 +549,9 @@ impl Track {
 		}
 		// Another handle may have declared the end already, which stands. This shared state
 		// keeps its own clone, whose appends the end refuses.
-		if self.inner.finished().is_none() {
-			drop(self.inner.clone().finish()?);
+		let track = self.inner.held()?;
+		if track.finished().is_none() {
+			drop(track.clone().finish()?);
 		}
 		Ok(())
 	}

@@ -5345,11 +5345,11 @@ fn make_short_section(table_id: u8, body: &[u8]) -> Vec<u8> {
 	s
 }
 
-/// Aborting the importer must remove the advertised SI entries from the catalog:
-/// a map naming aborted tracks would strand every later exporter on subscriptions
+/// Dropping the importer must remove the advertised SI entries from the catalog:
+/// a map naming dropped tracks would strand every later exporter on subscriptions
 /// that can never deliver.
 #[tokio::test(start_paused = true)]
-async fn abort_removes_si_catalog_entries() {
+async fn dropping_the_import_removes_si_catalog_entries() {
 	let sdt = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 4]);
 	// Twice: sync lock needs a second packet before the first routes at all.
 	let mut input = si_packet(0x0011, &sdt);
@@ -5364,7 +5364,7 @@ async fn abort_removes_si_catalog_entries() {
 	drop(rig.import);
 	assert!(
 		rig.catalog.snapshot().ext.mpegts.si.is_empty(),
-		"abort removed the advertised entries"
+		"the drop removed the advertised entries"
 	);
 }
 

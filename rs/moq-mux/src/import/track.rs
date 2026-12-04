@@ -463,7 +463,7 @@ impl Track {
 	/// Finish the importer, flushing any buffered data, and return the [`Finished`] track, which
 	/// keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
@@ -779,7 +779,7 @@ impl TrackStream {
 	/// Finish the importer, publishing the access unit still waiting for a following start code,
 	/// and return the [`Finished`] track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		let flushed = (|| stream!(&mut self.kind, split, import => publish!(self.gate, import, split.flush(None)?)))();
 		flushed?;
@@ -835,7 +835,7 @@ impl TrackStream {
 }
 
 /// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can
-/// still be aborted, but not written to.
+/// still be read, but not written to.
 ///
 /// Dropping it releases the track and its catalog rendition, as dropping the importer does.
 ///

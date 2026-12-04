@@ -426,27 +426,25 @@ impl Publish {
 			release();
 			return broadcast.driver.check();
 		}
-		let result = (|| {
-			// Retire caller-authored entries while the catalog track is still open.
-			{
-				let mut guard = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
-				for name in broadcast.video.keys() {
-					guard.video.renditions.remove(name);
-				}
-				for name in broadcast.audio.keys() {
-					guard.audio.renditions.remove(name);
-				}
-				guard.commit()?;
+		// Retire caller-authored entries while the catalog track is still open.
+		let retired = (|| {
+			let mut guard = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+			for name in broadcast.video.keys() {
+				guard.video.renditions.remove(name);
 			}
-			// Close the broadcast and release its children first, so they end even if finalizing
-			// the catalog fails.
-			broadcast.producer.close();
-			release();
-			broadcast.catalog.finish()?;
-			Ok(())
+			for name in broadcast.audio.keys() {
+				guard.audio.renditions.remove(name);
+			}
+			guard.commit()?;
+			Ok::<_, Error>(())
 		})();
+		// Whatever the retire step returned, close the broadcast before releasing its children,
+		// so they end as Unroutable rather than as a renewal to wait on.
+		broadcast.producer.close();
+		release();
+		let finished = retired.and_then(|()| Ok(broadcast.catalog.finish()?));
 		broadcast.driver.check()?;
-		result
+		finished
 	}
 
 	/// Read the broadcast clock, the epoch every track in the broadcast is stamped in.
@@ -1757,6 +1755,41 @@ mod children_tests {
 		assert!(matches!(state.publish.media_finish(media), Err(Error::MediaNotFound)));
 	}
 
+	/// A close whose catalog retire fails still closes the broadcast before releasing its
+	/// children, then reports the failure.
+	#[tokio::test(start_paused = true)]
+	async fn a_failed_catalog_retire_still_ends_children_unroutable() {
+		let mut state = State::new();
+		let broadcast = state
+			.publish
+			.create((moq_net::broadcast::Info::new().produce(), Default::default()))
+			.unwrap();
+		let consumer = state.publish.broadcast(broadcast).unwrap().producer.consume();
+		state
+			.publish
+			.video_config(
+				broadcast,
+				"cam",
+				hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+			)
+			.unwrap();
+		state.publish.track(broadcast, "raw", None).unwrap();
+		let mut reader = consumer.track("raw").unwrap().subscribe(None).await.unwrap();
+		// A refused commit keeps the edit in memory, so retiring "cam" republishes it and fails too.
+		let mut deep = serde_json::Value::Null;
+		for _ in 0..200 {
+			deep = serde_json::Value::Array(vec![deep]);
+		}
+		state.publish.catalog_section_set(broadcast, "deep", deep).unwrap_err();
+
+		state.publish_close(broadcast).unwrap().run().unwrap_err();
+		let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
+		assert!(matches!(
+			read.expect("the track carried on"),
+			Err(moq_net::Error::Unroutable)
+		));
+	}
+
 	/// Closing a broadcast ends its data tracks the way it ends media ones, and releases their
 	/// handles.
 	#[tokio::test(start_paused = true)]
@@ -1836,11 +1869,7 @@ mod children_tests {
 		));
 		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Dropped)));
 		let mut producers = NonZeroSlab::default();
-		let datagrams = Datagrams {
-			producer: datagrams,
-			children: children.clone(),
-			alive: kio::Producer::new(()),
-		};
+		let datagrams = Datagrams::new(datagrams, children.clone());
 		assert!(matches!(
 			children.insert(&mut producers, datagrams, Child::Datagrams),
 			Err(Error::BroadcastNotFound)
@@ -1914,7 +1943,36 @@ struct Datagrams {
 	producer: moq_net::datagram::Producer,
 	children: Children,
 	alive: kio::Producer<()>,
+	/// Each demand watcher's producer clone, emptied when this handle goes so no watcher keeps
+	/// the track open past it, however late its task runs.
+	watchers: Vec<std::sync::Weak<Watched>>,
 }
+
+impl Datagrams {
+	fn new(producer: moq_net::datagram::Producer, children: Children) -> Self {
+		Self {
+			producer,
+			children,
+			alive: kio::Producer::new(()),
+			watchers: Vec::new(),
+		}
+	}
+}
+
+impl Drop for Datagrams {
+	fn drop(&mut self) {
+		for watcher in self.watchers.drain(..) {
+			if let Some(watcher) = watcher.upgrade() {
+				// Dropped once the slot is unlocked, since ending the track wakes its watcher.
+				let producer = watcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+				drop(producer);
+			}
+		}
+	}
+}
+
+/// A demand watcher's producer clone, `None` once the track's handle went.
+type Watched = std::sync::Mutex<Option<moq_net::datagram::Producer>>;
 
 struct DatagramRequest {
 	request: moq_net::datagram::Request,
@@ -1935,7 +1993,7 @@ fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind
 
 struct DatagramDemand {
 	task: Task,
-	producer: moq_net::datagram::Producer,
+	producer: Arc<Watched>,
 }
 
 impl Publish {
@@ -1945,12 +2003,11 @@ impl Publish {
 			.producer(broadcast)?
 			.create_datagrams(name, info)
 			.ok_or(moq_net::Error::Duplicate)?;
-		let entry = Datagrams {
-			producer,
-			children: children.clone(),
-			alive: kio::Producer::new(()),
-		};
-		children.insert(&mut self.datagrams, entry, Child::Datagrams)
+		children.insert(
+			&mut self.datagrams,
+			Datagrams::new(producer, children.clone()),
+			Child::Datagrams,
+		)
 	}
 
 	pub fn datagrams_write(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
@@ -1977,12 +2034,12 @@ impl Publish {
 	pub fn datagrams_finish(&mut self, id: Id) -> Result<(), Error> {
 		let entry = self.datagrams.remove(id).ok_or(Error::TrackNotFound)?;
 		entry.children.forget(Child::Datagrams(id));
-		entry.producer.finish();
+		entry.producer.clone().finish();
 		Ok(())
 	}
 
-	/// Release a datagram track without finishing it: its readers end with `Dropped`, once its
-	/// demand watchers, which this ends, let go of theirs.
+	/// Release a datagram track without finishing it: its readers end with `Dropped`, and its
+	/// demand watchers end too.
 	pub fn datagrams_free(&mut self, id: Id) -> Result<(), Error> {
 		let entry = self.datagrams.remove(id).ok_or(Error::TrackNotFound)?;
 		entry.children.forget(Child::Datagrams(id));
@@ -2015,11 +2072,7 @@ impl Publish {
 			request.request.reject(moq_net::Error::Unroutable);
 			return Err(Error::BroadcastNotFound);
 		}
-		let entry = Datagrams {
-			producer: request.request.accept(info),
-			children: request.children.clone(),
-			alive: kio::Producer::new(()),
-		};
+		let entry = Datagrams::new(request.request.accept(info), request.children.clone());
 		request.children.insert(&mut self.datagrams, entry, Child::Datagrams)
 	}
 
@@ -2038,17 +2091,20 @@ impl Publish {
 	}
 
 	pub fn datagrams_demand(&mut self, track: Id, callback: OnStatus) -> Result<Id, Error> {
-		let entry = self.datagrams.get(track).ok_or(Error::TrackNotFound)?;
-		let mut producer = entry.producer.clone();
+		let entry = self.datagrams.get_mut(track).ok_or(Error::TrackNotFound)?;
+		let watched = Arc::new(Watched::new(Some(entry.producer.clone())));
+		let priority = entry.producer.priority();
+		entry.watchers.retain(|watcher| watcher.strong_count() > 0);
+		entry.watchers.push(Arc::downgrade(&watched));
 		let alive = entry.alive.consume();
 		let (task, mut close) = Task::new(callback);
 		let id = self.datagram_demand.insert(DatagramDemand {
 			task,
-			producer: producer.clone(),
+			producer: watched.clone(),
 		})?;
 		tokio::spawn(async move {
 			let res = crate::ffi::run(async move {
-				let mut priority = producer.priority();
+				let mut priority = priority;
 				loop {
 					callback.call(match priority {
 						Some(_) => moq_demand::MOQ_DEMAND_WANTED as i32,
@@ -2058,10 +2114,17 @@ impl Publish {
 					 biased;
 					 _ = &mut close => return Ok(()),
 					 _ = alive.closed() => return Ok(()),
-					 next = kio::wait(|waiter| loop {
-						 let next = std::task::ready!(producer.poll_priority_changed(waiter));
-						 if next != priority {
-							 return std::task::Poll::Ready(next);
+					 next = kio::wait(|waiter| {
+						 let mut watched = watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+						 // Emptied only as `alive` closes, which wakes this task to end.
+						 let Some(producer) = watched.as_mut() else {
+							 return std::task::Poll::Pending;
+						 };
+						 loop {
+							 let next = std::task::ready!(producer.poll_priority_changed(waiter));
+							 if next != priority {
+								 return std::task::Poll::Ready(next);
+							 }
 						 }
 					 }) => next,
 					};
@@ -2077,7 +2140,9 @@ impl Publish {
 	}
 
 	pub fn datagram_demand_priority(&self, id: Id) -> Result<Option<i8>, Error> {
-		Ok(self.datagram_demand.get(id).ok_or(Error::NotFound)?.producer.priority())
+		let entry = self.datagram_demand.get(id).ok_or(Error::NotFound)?;
+		let producer = entry.producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		Ok(producer.as_ref().ok_or(Error::TrackNotFound)?.priority())
 	}
 
 	pub fn datagram_demand_close(&mut self, id: Id) -> Result<(), Error> {

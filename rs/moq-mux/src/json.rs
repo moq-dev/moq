@@ -275,8 +275,8 @@ impl<T: Serialize> Stream<T> {
 
 	/// Create a subscriber for the underlying track.
 	///
-	/// Still hands one back once a failed write has ended the log: the subscriber surfaces the abort
-	/// on its first read.
+	/// Still hands one back once a failed write has released the log: the subscriber sees it end on
+	/// its first read.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		self.inner.consume()
 	}

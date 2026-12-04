@@ -1501,7 +1501,7 @@ where
 	/// Finish the track, flushing any buffered frames and closing any open group, and return
 	/// the [`Finished`] track.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
 		self.finish_in_place()?;
 		Ok(Finished { producer: self })

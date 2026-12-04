@@ -318,13 +318,15 @@ impl MoqJsonSnapshotConsumer {
 
 /// Publishes an ordered log of JSON records, one record per append.
 ///
-/// Released unfinished, it ends its track cleanly while nobody wants it. Once it appended a record,
-/// a reader that still does reads `Dropped` (a remote reader sees `Internal`), since another
-/// producer could not continue its log. Released before its first record, a reader that still wants
-/// it reads `Dropped`, unless this producer served a track request and a request handler is live:
-/// then the broadcast's next request for the track serves it, once per join so a handler failing
-/// every time cannot loop. Still open when its broadcast closes, it is released then, and a reader
-/// still reading reads `Unroutable`.
+/// Released unfinished, it ends its track cleanly while nobody wants it. A reader that still does
+/// reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track request
+/// and a request handler is live: then the broadcast's next request for the track serves it, once
+/// per join so a handler failing every time cannot loop. Still open when its broadcast closes, it
+/// is released then, and a reader still reading reads `Unroutable`.
+///
+/// A log has a single incarnation, since another producer could not continue it. Don't release and
+/// recreate one a reader may still want under the same name; keep it while idle, or publish a fresh
+/// log under a new name or broadcast.
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamProducer {
 	inner: std::sync::Mutex<Option<moq_mux::json::Stream<Value>>>,
@@ -446,13 +448,15 @@ impl MoqJsonStreamConsumer {
 /// A join that finds the open group's edits outweigh the track's `refresh.ratio` gets the window
 /// restated in a fresh group, by a task this producer runs until it is finished or dropped.
 ///
-/// Released unfinished, it ends its track cleanly while nobody wants it. Once it pushed a record, a
-/// reader that still does reads `Dropped` (a remote reader sees `Internal`), since another producer
-/// would number its records afresh. Released before its first record, a reader that still wants it
-/// reads `Dropped`, unless this producer served a track request and a request handler is live: then
-/// the broadcast's next request for the track serves it, once per join so a handler failing every
-/// time cannot loop. Still open when its broadcast closes, it is released then, and a reader still
-/// reading reads `Unroutable`.
+/// Released unfinished, it ends its track cleanly while nobody wants it. A reader that still does
+/// reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track request
+/// and a request handler is live: then the broadcast's next request for the track serves it, once
+/// per join so a handler failing every time cannot loop. Still open when its broadcast closes, it
+/// is released then, and a reader still reading reads `Unroutable`.
+///
+/// A window has a single incarnation, since another producer would number its records afresh.
+/// Don't release and recreate one a reader may still want under the same name; keep it while idle,
+/// or publish a fresh window under a new name or broadcast.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowProducer {
 	inner: Arc<std::sync::Mutex<Option<moq_json::window::Producer<Value>>>>,

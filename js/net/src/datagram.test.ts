@@ -233,6 +233,24 @@ test("closing one waiting datagram consumer releases its info wait while another
 	track.finish();
 });
 
+test("accepting a datagram request with invalid info ends its readers with the validation error", async () => {
+	const track = hooks.pendingDatagrams("invalid");
+	const request = hooks.datagramRequest(track, new Set());
+	const reader = track.consume();
+	const info = reader.info();
+	let refused: Error | null = null;
+	try {
+		request.accept({ priority: 128 });
+	} catch (error) {
+		refused = error as Error;
+	}
+	expect(refused).toBeInstanceOf(RangeError);
+	await expect(info).rejects.toBe(refused);
+	await expect(reader.recv()).rejects.toBe(refused);
+	expect(await track.closed).toBe(refused);
+	reader.close();
+});
+
 test("passive forwarding drains a finished track without adding demand", async () => {
 	const producer = new Datagram.Producer("audio", {});
 	const changes: (number | undefined)[] = [];
