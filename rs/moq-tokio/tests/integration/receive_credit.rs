@@ -1142,9 +1142,15 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 				let mut old = 0;
 				let mut resolved = 0;
 				while resolved < rounds {
-					let item = kio::clock::timeout(TIMEOUT, sub.next_item())
-						.await
-						.expect("group timed out")
+					let item = match kio::clock::timeout(TIMEOUT, sub.next_item()).await {
+						Ok(item) => item,
+						Err(_) => {
+							// Name what never resolved: a group neither handed out nor reported given up.
+							let mut keys: Vec<_> = sent.lock().unwrap().keys().copied().collect();
+							keys.sort();
+							panic!("track {} timed out with groups {keys:?} unresolved", sub.name());
+						}
+					}
 						.expect("group")
 						.expect("track ended");
 					match item {
