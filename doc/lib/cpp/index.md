@@ -248,7 +248,7 @@ To end a track nobody wants, release its producer once `wanted_changed()` return
 
 ## Relaying
 
-An origin that relays between sessions, such as one a server takes as both `publish` and `consume`, needs `proxy`: `moq::OriginProducer::init(moq::OriginConfig{.proxy = true})`. On moq-lite-07 an origin otherwise sends a peer only the broadcasts published on it, not those it learned from its other sessions; older versions forward both either way.
+An origin that relays between sessions, such as one a server takes as both `publish` and `consume`, needs `proxy` set on the `moq::OriginConfig` passed to `moq::OriginProducer::init`. On moq-lite-07 an origin otherwise sends a peer only the broadcasts published on it, not those it learned from its other sessions; older versions forward both either way.
 
 ## Authorization
 

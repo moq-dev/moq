@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn consume_closed_fires_when_the_broadcast_ends() {
-	let origin = id(origin_create());
+	let origin = id(moq_origin_create());
 	let path = b"closed-watch";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -28,7 +28,7 @@ fn consume_closed_fires_when_the_broadcast_ends() {
 
 #[test]
 fn track_largest_and_group_ready() {
-	let origin = id(origin_create());
+	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"largest");
 	let track = publish_named_track(broadcast, b"data");
 
@@ -119,7 +119,7 @@ impl ReadyWait {
 /// group itself ends.
 #[test]
 fn group_ready_across_a_broadcast_close() {
-	let origin = id(origin_create());
+	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"ready-close");
 	let open = publish_named_track(broadcast, b"open");
 	let declared = publish_named_track(broadcast, b"declared");
@@ -157,7 +157,7 @@ fn group_ready_across_a_broadcast_close() {
 
 #[test]
 fn timebase_handles_are_owned_by_their_broadcast() {
-	let origin = id(origin_create());
+	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"timebase");
 	let timebase = id(moq_publish_timebase(broadcast));
 	assert_eq!(moq_publish_timebase_free(timebase), 0);
@@ -208,10 +208,10 @@ fn client_once_and_server_quic_options_parse() {
 
 #[test]
 fn session_tokens_and_grants() {
-	let served = id(origin_create());
+	let served = id(moq_origin_create());
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
-	let received = id(origin_create());
+	let received = id(moq_origin_create());
 	let client_cb = States::new();
 	let client = dial_pinned(&format!("https://{addr}/"), &fingerprint, 0, received, client_cb.ptr);
 

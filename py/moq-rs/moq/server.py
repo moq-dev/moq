@@ -108,7 +108,7 @@ class Server:
 
     With no origin provided, each accepted session gets its own isolated origin, so
     sessions don't see each other's broadcasts. Pass an origin to serve broadcasts to
-    every session, or to share what sessions publish::
+    every session::
 
         origin = OriginProducer()
         async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:

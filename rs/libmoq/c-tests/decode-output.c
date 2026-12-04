@@ -247,7 +247,7 @@ int main(void) {
     pthread_mutex_init(&c.mu, NULL);
     pthread_cond_init(&c.cv, NULL);
 
-    int32_t origin = moq_origin_create(NULL);
+    int32_t origin = moq_origin_create();
     if (origin <= 0) fail("error: moq_origin_create failed: %d\n", origin);
 
     const char *path = "c-decoder-output-test";

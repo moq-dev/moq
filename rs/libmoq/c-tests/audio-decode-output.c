@@ -101,7 +101,7 @@ int main(void) {
     CHECK(moq_decode_audio(INT32_MAX, 0, &invalid, on_read, &c) == -15);
     CHECK(moq_decode_audio(INT32_MAX, 0, NULL, on_read, &c) == -6);
 
-    int32_t origin = moq_origin_create(NULL);
+    int32_t origin = moq_origin_create();
     CHECK(origin > 0);
     const char *path = "audio-decode-output";
     int32_t route = moq_origin_route((uint32_t)origin, path, strlen(path), NULL);

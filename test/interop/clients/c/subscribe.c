@@ -623,7 +623,7 @@ int main(int argc, char **argv) {
     c.audio_out = audio_out;
     c.audio_ms = (uint64_t)audio_ms;
 
-    c.origin = moq_origin_create(NULL);
+    c.origin = moq_origin_create();
     if (c.origin <= 0) {
         fprintf(stderr, "error: moq_origin_create failed: %d\n", c.origin);
         return 1;

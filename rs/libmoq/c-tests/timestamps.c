@@ -76,7 +76,7 @@ static bool same(const moq_timestamp *got, moq_timestamp want) {
 
 int main(void) {
     Context c = {.mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
-    int32_t origin = moq_origin_create(NULL);
+    int32_t origin = moq_origin_create();
     CHECK(origin > 0);
     const char *path = "timestamps";
     int32_t route = moq_origin_route((uint32_t)origin, path, strlen(path), NULL);
