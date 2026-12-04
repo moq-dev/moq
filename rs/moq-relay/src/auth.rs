@@ -312,9 +312,12 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
-			exclude_hidden: hidden(&grant.exclude_hidden)?,
+			exclude_hidden: (grant.publish.exclude_hidden.iter())
+				.map(|prefix| Path::new(prefix.as_str()))
+				.collect::<Result<_, _>>()
+				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
-			publish: grant.publish.clone(),
+			publish: grant.publish.access(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -336,22 +339,6 @@ impl Granted {
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
-}
-
-/// A grant's `exclude_hidden` prefixes as a set, sorted and without duplicates, so two grants
-/// naming the same ones compare equal. A wildcard names no prefix, and is refused rather than
-/// excluding nothing.
-fn hidden(prefixes: &[String]) -> Result<Vec<Path>, Error> {
-	let mut hidden = prefixes
-		.iter()
-		.map(|prefix| match prefix.contains('*') {
-			true => Err(Error::Forbidden(format!("exclude_hidden {prefix:?} is not a prefix"))),
-			false => Path::new(prefix).map_err(|err| Error::Forbidden(err.to_string())),
-		})
-		.collect::<Result<Vec<_>, _>>()?;
-	hidden.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-	hidden.dedup();
-	Ok(hidden)
 }
 
 /// What admitted a session and keeps it admitted: the grant's lease and the
@@ -1882,23 +1869,6 @@ mod tests {
 		let mut grant = all();
 		grant.root = Some("room/".into());
 		assert!(matches!(Granted::new("/room", &grant), Err(Error::Forbidden(_))));
-	}
-
-	/// A grant's hidden exclusions are a set, so their order and repeats never tell two
-	/// grants apart, and a wildcard among them is refused rather than excluding nothing.
-	#[test]
-	fn hidden_exclusions_are_a_set_of_prefixes() {
-		let granted = |hidden: &[&str]| {
-			let mut grant = Grant::new(prefixes(&[""]), prefixes(&[""]));
-			grant.exclude_hidden = hidden.iter().map(|prefix| prefix.to_string()).collect();
-			Granted::new("/room", &grant)
-		};
-		let one = granted(&["b", "a"]).unwrap();
-		let other = granted(&["a", "b", "a"]).unwrap();
-		assert_eq!(one.exclude_hidden, [Path::from_static("a"), Path::from_static("b")]);
-		assert!(one.covered_by(&other) && other.covered_by(&one));
-		assert!(!one.covered_by(&granted(&["a"]).unwrap()));
-		assert!(matches!(granted(&["a/*"]), Err(Error::Forbidden(_))));
 	}
 
 	#[test]

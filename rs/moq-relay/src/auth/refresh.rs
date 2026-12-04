@@ -1275,7 +1275,7 @@ mod tests {
 					admission.grant(lease::Consumer::fixed(other));
 				} else if refusal == 2 {
 					let mut other = grant("b", 30);
-					other.subscribe = other.publish.clone();
+					other.subscribe = other.publish.access();
 					other.publish = Default::default();
 					admission.grant(lease::Consumer::fixed(other));
 				} else {

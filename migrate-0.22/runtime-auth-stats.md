@@ -720,8 +720,10 @@ session with "handshake timeout".
 - "Auth roles are patterns": describes an intermediate `main` state, overturned by [#9251](https://github.com/moq-dev/moq/pull/9251), [#9800](https://github.com/moq-dev/moq/pull/9800), and [#8933](https://github.com/moq-dev/moq/pull/8933): roles are prefixes inside `Access`, and `Access`, `Rate`, and `InvalidRate` exist. `Key::decode` never shipped. Replace with:
   > ### Auth roles are prefixes, with an optional bitrate cap
   >
-  > `Claims` and `Grant` hold `publish` and `subscribe` as `Access { path: Prefixes, rate:
-  > Option<Rate> }`; `Scope` and `Permissions` hold `Prefixes`. Read a role's paths through
+  > `Claims` hold `publish` and `subscribe`, and `Grant` its `subscribe`, as `Access { path:
+  > Prefixes, rate: Option<Rate> }`; `Grant::publish` is a `Publish` holding the same `path`
+  > and `rate` plus `exclude_hidden: Prefixes`, beneath which the session publishes no hidden
+  > path. `Scope` and `Permissions` hold `Prefixes`. Read a role's paths through
   > `.path`, as in `claims.publish.path.matches(path)`; `Permissions` reads directly, as in
   > `permissions.publish.matches(path)`. `Claims::with_publish` and `with_subscribe` take
   > `Prefix` items, and `Grant::new` and `Permissions::new` take `impl Into<Prefixes>`.
@@ -737,7 +739,8 @@ session with "handshake timeout".
   > is refused; mint it again with prefixes. Legacy `put`/`get` tokens keep their meaning.
   >
   > A role may carry a cap in bits per second, written `{"path": ["alice"], "rate": 8000000}`:
-  > build it with `Access::new(prefixes).with_rate(Rate::from_bps(bps)?)` or
+  > build it with `Access::new(prefixes).with_rate(Rate::from_bps(bps)?)` (a grant's publish role
+  > with `Publish::new(prefixes).with_rate(...)`) or
   > `Claims::with_publish_rate`/`with_subscribe_rate`. moq-auth 0.2.4 refuses a capped role, so
   > upgrade verifiers before minting one.
   >
@@ -778,7 +781,9 @@ plain peer, even for an upstream). Keep `"peer": true` beside any `link` until n
 runs; a grant naming a link with `peer` false is refused with `Error::InvalidGrant`.
 
 A grant is read only from a JSON object, and a field outside `publish`, `subscribe`, `root`,
-`mounts`, `exclude_hidden`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
+`mounts`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
+Hidden exclusions nest under the publish role, `{"path": [...], "exclude_hidden": [...]}`,
+written only when set, so a grant without them keeps the list a 0.2.x relay reads.
 An auth server sends a field newer than the relay only when `Request::relay` (absent before
 0.22) names a relay that reads it. A reply the relay cannot read or accept is a final
 refusal, not an outage to retry.
@@ -829,8 +834,9 @@ None.
   > `foo/**` or `**`, so answer a relay with `GrantSchema.parse` output rather than a raw object.
   >
   > A `Claims` or `Grant` role is an `Access`: a prefix list, or `{ path, rate }` with a cap in
-  > bits per second, which moq-auth 0.2.x refuses. `Claims.authorize` returns `Prefixes` in each
-  > role.
+  > bits per second, which moq-auth 0.2.x refuses. A `Grant`'s `publish` is a `Publish`, whose
+  > object form may also name `exclude_hidden` prefixes beneath which the session publishes no
+  > hidden path. `Claims.authorize` returns `Prefixes` in each role.
   >
   > The package re-exports `InvalidPrefix`, `Prefix`, and `Prefixes` from `@moq/net/prefix`
   > instead of `@moq/pattern`'s `InvalidPattern`, `Pattern`, `Patterns`, `Segment`,
