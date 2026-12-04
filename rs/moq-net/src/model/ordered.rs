@@ -45,6 +45,17 @@ impl<K, V, S: Default> Default for Ordered<K, V, S> {
 	}
 }
 
+impl<K, V, S: Default> Ordered<K, V, S> {
+	/// An empty map with room for `capacity` entries.
+	pub fn with_capacity(capacity: usize) -> Self {
+		Self {
+			map: HashMap::with_capacity_and_hasher(capacity, S::default()),
+			nodes: Vec::with_capacity(capacity),
+			..Self::default()
+		}
+	}
+}
+
 impl<K: Clone + Eq + Hash, V, S: BuildHasher> Ordered<K, V, S> {
 	pub fn len(&self) -> usize {
 		self.map.len()

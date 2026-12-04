@@ -165,7 +165,10 @@ impl ListingState {
 
 	/// Start a reader with every listed track queued, ending `owner`'s older one.
 	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, u64) {
-		let mut queue = Queue::default();
+		let mut queue = Queue {
+			pending: Ordered::with_capacity(self.live.len()),
+			..Default::default()
+		};
 		for (key, entry) in self.live.iter() {
 			queue.pending.insert(key.clone(), Pending::Add(entry.info.clone()));
 		}
