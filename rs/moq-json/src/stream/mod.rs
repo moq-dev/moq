@@ -401,6 +401,27 @@ mod test {
 		);
 	}
 
+	/// A reader inside the log's group when the log aborts gets the abort's error, not the cancel
+	/// of the group the abort gave up below its cutoff.
+	#[test]
+	fn a_reader_in_the_group_gets_the_abort_error() {
+		let (mut producer, track) = producer(Config::default());
+		producer.append(&json!({ "n": 0 }), key()).unwrap();
+		let mut consumer = consume(track);
+		let waiter = kio::Waiter::noop();
+		assert!(matches!(
+			consumer.poll_next(&waiter),
+			Poll::Ready(Ok(Some(value))) if value.value == json!({ "n": 0 })
+		));
+		assert!(consumer.poll_next(&waiter).is_pending());
+
+		producer.abort(moq_net::Error::App(7)).unwrap();
+		assert!(matches!(
+			consumer.poll_next(&waiter),
+			Poll::Ready(Err(crate::Error::Net(moq_net::Error::App(7))))
+		));
+	}
+
 	/// The track ends with the group, so nothing opens a second one and splits the log.
 	#[test]
 	fn a_failed_write_ends_the_track() {

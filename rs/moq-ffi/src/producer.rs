@@ -1036,11 +1036,13 @@ impl MoqTrackProducer {
 	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
-		match std::mem::take(&mut *phase) {
-			TrackPhase::Open { raw, .. } => raw.abort(moq_net::Error::App(error_code))?,
+		match &*phase {
+			// Through a clone, so a refused cutoff (one past a declared end) keeps the handle.
+			TrackPhase::Open { raw, .. } => raw.clone().abort(moq_net::Error::App(error_code))?,
 			TrackPhase::Finished(_) => {}
 			TrackPhase::Closed => return Err(MoqError::Closed),
 		}
+		*phase = TrackPhase::Closed;
 		Ok(())
 	}
 

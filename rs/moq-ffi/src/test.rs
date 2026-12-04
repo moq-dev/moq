@@ -3066,6 +3066,20 @@ async fn abort_after_finish_keeps_the_track_handle() {
 	assert!(consumer.read_frame().await.unwrap().is_none());
 }
 
+/// An abort past a declared end is refused and keeps the handle, which still writes below that end.
+#[tokio::test]
+async fn a_refused_abort_keeps_the_track_handle() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("bounded".into(), Some(timed_info())).unwrap();
+	track.finish_at(2).unwrap();
+	assert!(track.abort(409).is_err());
+	track
+		.append_group(frame(us(0), b"below the end"))
+		.unwrap()
+		.finish()
+		.unwrap();
+}
+
 /// A finished group was produced: aborting it only releases the handle, so its readers still
 /// read it whole.
 #[tokio::test]

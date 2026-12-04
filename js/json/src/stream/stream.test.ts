@@ -269,19 +269,24 @@ test("finishing returns a log that appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
-	const track = new Track.Producer("test");
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
-	const producer = new Producer<Rec>({ track });
-	producer.append({ n: 0 }, key());
-	expect((await consumer.next())?.value).toEqual({ n: 0 });
+// An accepted track keeps its history past the abort's cutoff, so its reader sits in the log's group
+// when the producer gives the group up.
+for (const accepted of [false, true]) {
+	test(`aborting a producer hands readers the cause, and a later finish changes nothing (accepted ${accepted})`, async () => {
+		const unaccepted = new Track.Producer("test");
+		const track = accepted ? unaccepted.accept({}) : unaccepted;
+		const consumer = new Consumer<Rec>({ track: track.subscribe() });
+		const producer = new Producer<Rec>({ track });
+		producer.append({ n: 0 }, key());
+		expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
-	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
-});
+		const failure = new Error("source failed");
+		producer.abort(failure);
+		producer.abort(new Error("ignored"));
+		producer.finish();
+		await expect(consumer.next()).rejects.toBe(failure);
+	});
+}
 
 test("closing a consumer ends a pending read", async () => {
 	const track = new Track.Producer("test");

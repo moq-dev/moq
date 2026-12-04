@@ -5752,17 +5752,18 @@ impl kio::Task for FrontServe {
 					let retry = asked.query.retry();
 					// An aborted copy with history still splices, so its readers drain that
 					// history before the outcome, as local readers do. One that delivered
-					// nothing is a refusal, which leaves a draining incumbent serving. Unless
-					// it was cut off and nothing else serves: that is its publisher's word, so it
-					// splices and ends at its cutoff, as any copy reaching one does.
-					let draining = io
-						.copy
-						.as_ref()
-						.is_some_and(|(_, copy, _)| copy.poll_complete(&kio::Waiter::noop()).is_pending());
+					// nothing is a refusal, which leaves an incumbent that has not failed (still
+					// draining, or ended cleanly) as the track's. Unless it was cut off and
+					// nothing else serves: that is its publisher's word, so it splices and ends
+					// at its cutoff, as any copy reaching one does.
+					let incumbent = io.copy.as_ref().is_some_and(|(_, copy, _)| {
+						!matches!(copy.poll_complete(&kio::Waiter::noop()), Poll::Ready(Err(_)))
+					});
 					let result = match result {
 						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
 							Poll::Ready(Err(err))
-								if asked.copy.latest_key().is_none() && (draining || asked.copy.cutoff().is_none()) =>
+								if asked.copy.latest_key().is_none()
+									&& (incumbent || asked.copy.cutoff().is_none()) =>
 							{
 								Err(err)
 							}
@@ -17750,7 +17751,8 @@ mod tests {
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
-		for cut in [false, true] {
+		// Halted, cut off, or cut off after the incumbent already ended cleanly.
+		for (cut, ended_first) in [(false, false), (true, false), (true, true)] {
 			let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
 
 			let newcomer = producer
@@ -17762,6 +17764,19 @@ mod tests {
 				.await
 				.expect("the front asked the newcomer")
 				.expect("request");
+			let mut group = old.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			let mut old = Some(old);
+			let mut _ended = None;
+			if ended_first {
+				_ended = Some(old.take().unwrap().finish().unwrap());
+				for _ in 0..10 {
+					kio::clock::sim::yield_now().await;
+				}
+			}
 			let accepted = request.accept(crate::track::Info::timed());
 			match cut {
 				true => accepted.abort(Error::App(7)),
@@ -17772,11 +17787,6 @@ mod tests {
 				kio::clock::sim::yield_now().await;
 			}
 
-			let mut group = old.append_next().unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-				.unwrap();
-			group.finish().unwrap();
 			let mut group = next_group(&mut subscription)
 				.await
 				.expect("the incumbent keeps serving")
@@ -17784,8 +17794,13 @@ mod tests {
 			assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
 
 			// The incumbent's clean end is the track's, not the newcomer's error.
-			let _old = old.finish().unwrap();
-			assert!(matches!(next_group(&mut subscription).await, Ok(None)), "cut={cut}");
+			if let Some(old) = old {
+				_ended = Some(old.finish().unwrap());
+			}
+			assert!(
+				matches!(next_group(&mut subscription).await, Ok(None)),
+				"cut={cut} ended_first={ended_first}"
+			);
 		}
 	}
 

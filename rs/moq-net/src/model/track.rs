@@ -6912,7 +6912,9 @@ impl Producer {
 	///
 	/// Validated as [`Self::finish_at`] is, which it cannot follow nor be followed by: a group or
 	/// frame at or past `at` is refused with `err`. A repeated or refined cutoff must carry the
-	/// same error code.
+	/// same error code. Write every group below `at` first: a local cutoff owes nothing past what
+	/// the track holds, so it ends a reader holding every group below it, even one ahead of the
+	/// live edge.
 	pub fn abort_at(&mut self, at: Position, err: Error) -> Result<()> {
 		self.bound_at(at, Some(err))
 	}
@@ -8474,9 +8476,10 @@ impl EdgesBench {
 	}
 }
 
-/// Aborts a track without keeping it open, from [`Producer::abort_handle`].
+/// Tears a track down without keeping it open, from [`Producer::abort_handle`].
 ///
-/// Holding one neither keeps the track alive nor counts as its producer, so a track whose
+/// Unlike [`Producer::abort`], which cuts off and keeps the history, this ends the track at once:
+/// open groups fail with the error, and so do its readers. Holding one neither keeps the track alive nor counts as its producer, so a track whose
 /// producers all dropped closes as usual and the handle then does nothing.
 #[derive(Clone)]
 pub struct AbortHandle(std::sync::Weak<Alive>);
@@ -8487,12 +8490,13 @@ impl AbortHandle {
 		self.0.upgrade().is_none_or(|alive| alive.state.is_closed())
 	}
 
-	/// Abort the track with `err`, as [`Producer::abort`] does, unless it already closed.
+	/// Tear the track down with `err`, failing its open groups and readers, unless it already
+	/// closed.
 	pub fn abort(&self, err: Error) {
 		let Some(alive) = self.0.upgrade() else {
 			return;
 		};
-		// Unlisted first, as `Producer::abort` does, so the name is free only once it left.
+		// Unlisted first, so the name is free only once it left.
 		alive.unlist(false);
 		let Ok(state) = alive.state.write() else {
 			return;

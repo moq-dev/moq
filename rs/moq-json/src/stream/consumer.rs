@@ -85,7 +85,16 @@ impl<T: DeserializeOwned> Consumer<T> {
 				}
 			};
 
-			match group.poll_read_frame(waiter)? {
+			let read = match group.poll_read_frame(waiter) {
+				// A group the log's abort gave up below its cutoff fails as the track did.
+				Poll::Ready(Err(err)) => match self.track.poll_finished(&kio::Waiter::noop()) {
+					Poll::Ready(Err(track)) => return Poll::Ready(Err(track.into())),
+					_ => return Poll::Ready(Err(err.into())),
+				},
+				Poll::Ready(Ok(read)) => Poll::Ready(read),
+				Poll::Pending => Poll::Pending,
+			};
+			match read {
 				Poll::Ready(Some(frame)) => {
 					return Poll::Ready(Ok(Some(crate::Timed {
 						value: self.decoder.decode(&frame.payload)?,

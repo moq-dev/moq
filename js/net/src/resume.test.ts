@@ -3723,6 +3723,41 @@ test("a reader joining before the replacement delivers keeps the incumbent when 
 	close();
 });
 
+// A replacement cut off before it delivers is a refusal, as a read meeting it judges: `finished()`
+// keeps the incumbent's end rather than the replacement's cutoff. Mirrors the Rust
+// `a_replacement_aborted_without_history_keeps_the_incumbent`.
+test("finished keeps the incumbent when a replacement is cut off before it delivers", async () => {
+	const { a, b, swap, active, close } = await setup();
+	const ta = copy(a);
+	const tb = copy(b);
+	const first = active.track("seq").subscribe();
+	try {
+		ta.write(0n);
+		expect(drain(first)).toEqual([0n]);
+		await swap();
+		await settle();
+		let outcome: string | undefined;
+		const finished = first.finished().then(
+			(end) => {
+				outcome = `end ${end.group}`;
+			},
+			(err) => {
+				outcome = String(err);
+			},
+		);
+		tb.producer.abort(new StreamError(StreamCode.app(7)));
+		await settle();
+		expect(outcome).toBeUndefined();
+		ta.write(1n);
+		ta.producer.finish();
+		await finished;
+		expect(outcome).toBe("end 2");
+	} finally {
+		first.close();
+		close();
+	}
+});
+
 // The incumbent is the source that last delivered, however many replacements answered since.
 test("a reader joining after two undelivered replacements keeps the incumbent when both abort", async () => {
 	const { origin, a, b, swap, active, close } = await setup();

@@ -3467,8 +3467,9 @@ export class Producer {
 	 * to another route for what lies past `at`, and the track is not listed as finished.
 	 *
 	 * Validated as {@link finishAt} is, which it cannot follow nor be followed by: a group or
-	 * frame at or past `at` is refused with `error`. Groups still open below it may finish, and
-	 * the track closes with `error` once they did and `close()` is called.
+	 * frame at or past `at` is refused with `error`. Groups still open below it may finish; then
+	 * call `close()`, which keeps the cutoff. Write every group below `at` first: a local cutoff
+	 * ends a reader that already holds every group below it, even one ahead of the live edge.
 	 */
 	abortAt(at: Position, error: Error): void {
 		this.#declareLocal(at, error);
@@ -3716,8 +3717,9 @@ export class Producer {
 	 *
 	 * The track keeps its history: readers and fetches still get every group written. A reader
 	 * reaching the cutoff gets `error` instead of the end of stream, and a relay reading the track
-	 * fails over to another route for what lies past it. Not terminal: a group still open below
-	 * the cutoff may finish, and the track closes with `error` once none is left open. Declares
+	 * fails over to another route for what lies past it. Not terminal, as {@link finish} is not:
+	 * a group still open below the cutoff may finish, then call `close()`, which keeps the
+	 * cutoff and frees the name. Declares
 	 * nothing once an end or a cutoff is declared or the track closed, so a cleanup path can abort
 	 * whatever the track's state. A track not yet accepted has nothing to keep, so it closes with
 	 * `error` at once, as a rejected request does.

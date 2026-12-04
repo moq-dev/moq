@@ -244,9 +244,8 @@ impl Track {
 	/// cache and the consumer still reads a clean end, which is exactly what a completed log looks
 	/// like, so a truncated log would be indistinguishable from a whole one.
 	fn abort(&mut self, err: moq_net::Error) {
-		// The group is held through the track's abort, which ends it with the same error: dropping
-		// our handle first would hand a reader sitting in the group a retryable cancel instead of
-		// the failure that ended the log.
+		// The cutoff falls past the log's group, which this then gives up: a reader sitting in it
+		// takes the track's error once the cutoff settles, rather than the group's cancel.
 		let group = self.group.take();
 
 		// Abort through a clone, since aborting consumes a handle and the state is shared. Keeping

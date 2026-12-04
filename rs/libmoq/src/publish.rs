@@ -1346,10 +1346,12 @@ impl Publish {
 	/// Abort a raw track with an application error code.
 	pub fn track_abort(&mut self, track: Id, error_code: u16) -> Result<(), Error> {
 		let id = track;
-		let raw = self.tracks.remove(id).ok_or(Error::TrackNotFound)?;
-		raw.children.forget(Child::Track(id));
-		let err = moq_net::Error::App(error_code);
-		raw.inner.abort(err)?;
+		let raw = self.tracks.get(id).ok_or(Error::TrackNotFound)?;
+		// Through a clone, so a refused cutoff (one past a declared end) keeps the track.
+		raw.inner.clone().abort(moq_net::Error::App(error_code))?;
+		if let Some(raw) = self.tracks.remove(id) {
+			raw.children.forget(Child::Track(id));
+		}
 		Ok(())
 	}
 

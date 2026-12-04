@@ -2986,6 +2986,8 @@ class Reader implements ResumeSource {
 			// is not the read's.
 			const cut = serving && hooks.settledCutoff(serving.sub);
 			if (serving && cut) {
+				// A replacement cut off before it delivered is a refusal, as in `#end`.
+				if (this.#revert(serving, cut.error)) continue;
 				const verdict = this.#cutoffVerdict(serving, cut);
 				if (verdict) throw verdict.error;
 			}
