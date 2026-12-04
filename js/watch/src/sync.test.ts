@@ -597,6 +597,29 @@ describe("tracks", () => {
 		sync.close();
 	});
 
+	it("never hands the reference to an anchor earlier than it, as one recorded during startup", async () => {
+		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(1000) });
+		const spans = { video: new Signal<Span | null>(null), audio: new Signal<Span | null>(null) };
+		const video = sync.track({ target: target(), startup: spans.video, video: true });
+		const audio = sync.track({ target: target(), startup: spans.audio });
+		await flush();
+		// Video's first frame opens the reference; audio's, 200ms earlier, lands while startup holds it still.
+		video.received(Duration.millis(1000), at(5000));
+		audio.received(Duration.millis(1200), at(5000));
+		expect(sync.out.reference.peek()).toBe(4000);
+		spans.video.set({ start: Duration.millis(1000), end: Duration.millis(2000), complete: true });
+		spans.audio.set({ start: Duration.millis(1200), end: Duration.millis(2200), complete: true });
+		await flush();
+		// Startup anchors at the opening, moving both anchors by the same offset: audio's stays 200ms earlier.
+		const opening = sync.out.reference.peek();
+		expect(opening).toBe(3900);
+		// Video's path slows 500ms for a whole window: its anchor moves later and hands the reference on.
+		for (let arrival = 5040; arrival <= 7200; arrival += 40)
+			video.received(Duration.millis(arrival - 4500), at(arrival));
+		expect(sync.out.reference.peek()).toBe(opening);
+		sync.close();
+	});
+
 	it("releases the reference of the earliest track when it leaves", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
@@ -2283,6 +2306,33 @@ describe("group", () => {
 		expect(apart(b.sync)).toBe(false);
 
 		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("lets settled audio members place while a replacement video tile still settles", async () => {
+		const group = new Timeline();
+		const a = member(group, 1000);
+		const b = member(group, 1000, 20, "audio");
+		const d = member(group, 1000, 20, "audio");
+		await flush();
+		// A's video places the playhead; the audio-only tiles, 300ms and 100ms faster, follow it.
+		steady(a.video, 4300, 5000, 2100);
+		steady(b.video, 4000, 5000, 2100);
+		steady(d.video, 4200, 5000, 2100);
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		// A replacement camera joins on a backlog that hasn't settled, then A's publisher finishes.
+		const c = member(group, 1000);
+		await flush();
+		for (let i = 0; i < 5; i++) c.video.received(Duration.millis(2200 + 40 * i), at(7200));
+		await flush();
+		a.video.finish();
+		await flush();
+		// The settled audio places meanwhile: B stays in step behind D rather than play on its own clock.
+		expect(joined(b.sync)).toBe(true);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(220));
+		expect(d.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const s of [a.sync, b.sync, c.sync, d.sync, group]) s.close();
 	});
 
 	it("plays a member whose catalog carries no clock apart, at its own delay, before its first frame", async () => {

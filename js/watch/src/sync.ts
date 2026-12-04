@@ -416,11 +416,12 @@ export class Clock {
 	}
 
 	// The owner's anchor moved later: the earliest anchor now holds the reference, never earlier than
-	// `current`, since every other track's arrivals already folded into it.
+	// `current`. Every other track's playing arrivals already folded into it, but one recorded during
+	// startup, while the reference held still, may sit earlier.
 	handoff(current: number): void {
 		const earliest = this.earliest();
 		if (earliest?.anchor === undefined) return;
-		this.#take(earliest, earliest.anchor, current);
+		this.#take(earliest, Math.max(earliest.anchor, current), current);
 	}
 
 	// Pass the reference to `owner`'s anchor. A later anchor whose own arrivals haven't settled may

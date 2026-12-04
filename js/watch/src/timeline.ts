@@ -324,8 +324,14 @@ export class Timeline {
 		// member has settled arrivals, as when a wall starts. Any member with settled arrivals counts, so
 		// one tile's backlog drags neither a wall already playing nor, on a tab's return, a tile whose
 		// audio played on. Read before any promotion, so the order of the members changes nothing.
-		const top = members.some((m) => m.able && m.holds === "video") ? "video" : "audio";
 		const anchored = members.some((m) => m.able && m.settled);
+		// Video places only through a member that does or may now: a replacement tile still settling
+		// leaves audio to place meanwhile.
+		const top = members.some(
+			(m) => m.able && m.holds === "video" && (m.member.standing.kind === "placed" || m.settled || !anchored),
+		)
+			? "video"
+			: "audio";
 		for (const m of members) {
 			if (m.member.standing.kind !== "new" || !m.able || m.holds !== top) continue;
 			if (m.zero === undefined || m.fresh === undefined || m.holds === undefined) continue;

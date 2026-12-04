@@ -515,9 +515,13 @@ export class Decoder {
 		}, BUFFERING);
 	}
 
+	// Only the rendition on screen ends video's timeline: a pending one finishing before its first
+	// picture leaves the active one playing on the shared track.
 	#runEnded(effect: Effect): void {
 		const active = effect.get(this.#active);
-		effect.set(this.#out.ended, active !== undefined && effect.get(active.finish) === "played", false);
+		const played = active !== undefined && effect.get(active.finish) === "played";
+		effect.set(this.#out.ended, played, false);
+		if (played) this.#clock.finish();
 	}
 
 	// Count each stall, and how long it lasted, against the rendition on screen. Each active rendition
@@ -1016,7 +1020,6 @@ class Rendition {
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
 		if (effect.abort.aborted) return;
 		this.finish.set("played");
-		this.clock.finish();
 	}
 
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture
