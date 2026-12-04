@@ -180,20 +180,26 @@ impl Track {
 	/// Drop the held sample, whose end a rejoin lost.
 	pub fn rejoin(&mut self) {
 		self.held = None;
+		self.ended = None;
 	}
 
-	/// End the track, failing it if a sample is still held: nothing follows to end it.
+	/// End the track, failing it if a cue never published: one is still held with nothing to end
+	/// it, or a refused moof ended it before it could flush.
 	///
 	/// One only planned never arrived, so the input's own refusal or truncation reports it.
 	pub fn finish(&mut self) -> crate::Result<()> {
+		let unpublished = self.ended.take().is_some();
 		match self.held.take() {
-			Some(Held::Arrived { .. }) => {
-				let err: crate::Error = Error::UnendedTextSample.into();
-				self.producer.end_with(Some(err.reason()))?;
-				Err(err)
-			}
+			Some(Held::Arrived { .. }) => self.fail(),
+			_ if unpublished => self.fail(),
 			_ => self.producer.end(),
 		}
+	}
+
+	fn fail(&mut self) -> crate::Result<()> {
+		let err: crate::Error = Error::UnendedTextSample.into();
+		self.producer.end_with(Some(err.reason()))?;
+		Err(err)
 	}
 
 	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {

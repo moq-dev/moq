@@ -4059,6 +4059,28 @@ async fn unended_text_samples_are_refused() {
 	);
 	let _finished = importer.finish().unwrap();
 
+	// A moof that ends the held cue but refuses a later track never publishes it, so finishing
+	// fails the track rather than ending it cleanly without the cue.
+	let fragment = webvtt_fragment(1000, std::slice::from_ref(&doc), 1000);
+	let mut cursor = std::io::Cursor::new(fragment.as_slice());
+	let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
+	let mut unknown = moof.traf[0].clone();
+	unknown.tfhd.track_id = 99;
+	moof.traf.push(unknown);
+	let mut input = Vec::new();
+	moof.encode(&mut input).unwrap();
+	input.extend_from_slice(&fragment[cursor.position() as usize..]);
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	let result = importer.decode(&input);
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+		"{result:?}"
+	);
+	unended(importer.finish().map(drop));
+
 	let (mut importer, _catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
