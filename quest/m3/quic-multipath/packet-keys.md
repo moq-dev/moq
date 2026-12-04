@@ -3,37 +3,52 @@
 ## Goal
 
 kuic's crate-private `PacketKey` seals and opens with a path ID, dispatching
-path 0 to rustls's single-path methods and other paths to the per-path
-ones, and its rustls configs report whether every TLS 1.3 suite can seal
-per path. Every connection still passes path 0, so nothing on the wire
-changes.
+path 0 to rustls's single-path `encrypt_in_place` and `decrypt_in_place` and
+other paths to the standard `quic::PacketKey::encrypt_in_place_for_path` and
+`decrypt_in_place_for_path`, and its rustls configs report whether every
+TLS 1.3 suite can seal per path. Every connection still passes path 0, so
+nothing on the wire changes.
 
 ## Plan
 
 Split out of [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
-(see [the epic](/quest/m3/quic-multipath/README.md)). Lift from its head
-`540565525`:
+(see [the epic](/quest/m3/quic-multipath/README.md)).
+
+✅ The per-path nonce comes from rustls's standard trait, not from a
+moq-crypto wrapper (decided 2026-12-03, maintainer; rejected: PR 9897's
+`moq_crypto::multipath::PacketKey` and public `per_path`). rustls 0.23's
+`quic::PacketKey` defines both per-path methods with a default that
+refuses, and rustls's ring provider implements them. rind-rustls gains
+them in [kixel-ai/rind#1278](https://github.com/kixel-ai/rind/pull/1278);
+until that release, the default provider reports no multipath, which is
+harmless while every connection uses path 0.
+
+Lift from PR 9897's head `540565525`, calling the standard methods where it
+called moq-crypto's wrapper:
 
 - `crypto.rs`: `PacketKey::{encrypt, decrypt}` taking a `path::Id`, and
   `multipath()` on the client and server config traits.
 - `crypto/rustls.rs`: the `OnceLock<bool>` probe on `QuicClientConfig` and
   `QuicServerConfig`, so building a handshake never pays for it (PR 9897
-  measured 12% on the handshake before that), and the path-0 dispatch.
+  measured 12% on the handshake before that), and the path-0 dispatch. The
+  probe asks whether every TLS 1.3 suite's packet key can seal per path.
 - `fuzz/plaintext.rs`, `PartialEncode::finish` taking the path, and call
-  sites passing path 0, with `tests/util.rs` wrapping its test providers in
-  `per_path`.
+  sites passing path 0.
 
 `PartialDecode::duplicate` stays with the protocol.
 
-Add unit tests: `multipath()` is true for moq-crypto's provider and false
-for bare rind-rustls; a key seals and opens on path 3 and refuses a packet
-sealed for another path. Count `endpoint_tls/*` and the counted rows
-against the merge-base: at most 1% over.
+Add unit tests: `multipath()` is false for today's default provider and
+true for one whose keys implement the per-path methods (a test-only
+provider or rustls's ring provider as a dev-dependency); a key seals and
+opens on path 3, matches rustls's own per-path output, and refuses a packet
+sealed for another path; path 0 seals the same bytes as today. Count
+`endpoint_tls/*` and the counted rows against the merge-base: at most 1%
+over.
 
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
-## Required
+## Related
 
-- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys this dispatches to
+- [Per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md) - turns this probe true for moq's default provider
