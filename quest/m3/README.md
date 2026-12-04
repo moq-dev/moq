@@ -42,6 +42,12 @@ Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit)
 [time-placement-predecessor](/quest/m3/time-placement-predecessor.md) moved up
 from `m4` for `moq-transcode` rungs.
 
+Amended 2026-12-04 (maintainer, on
+[moq-dev/moq#10607](https://github.com/moq-dev/moq/pull/10607)):
+`hls-group-end-timing` moved here from `m2`, no longer gating the 0.22 cut; it
+lands in `0.22.0` if in time, else `0.22.x`. That PR finishes it, deleting the
+quest.
+
 Decided 2026-11-05 (maintainer, milestone re-cut): the old m2 ("later work")
 split in half by priority into m3 and m4. A quest joined m3 when a named
 consumer or user-facing need waits on it, when it is release execution or a

@@ -14,6 +14,11 @@ main into release.
 
 ## Plan
 
+Decided 2026-12-04 (maintainer, on
+[moq-dev/moq#10607](https://github.com/moq-dev/moq/pull/10607)): ✅
+`hls-group-end-timing` no longer gates the 0.22 cut and moves to m3; it lands in
+`0.22.0` if in time, else `0.22.x`. That PR finishes it.
+
 Decided 2026-12-04 (maintainer, `/quest-plan` on track abort semantics and track reuse): ✅ added [drop-track-abort](/quest/m2/drop-track-abort.md) to `m2`, with the archive `.end` cleanup folded into [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492), before `0.22.0` freezes the public API and `moq-archive`'s unpublished `.end` schema, adopting Pole A (ephemeral `Drop` / JS `close()`, strictly `Drop`-only in Rust with `AbortHandle`/`abandon` deleted, covering both stream and datagram producers while keeping error codes on `Request::reject(err)` and `Session::abort(err)`, and writing `moq-archive` `.end` only for clean `End::Finish(At)`), scoping drop-renewal uniformly to `broadcast::Requests` tracks only (never homing upfront `create_track`/`reserve_track`, adding no `accept_renewable()` flag, deleting `moq-json`'s `Drop`/`abandon()` workarounds, keeping unfinished track names reusable without tombstones, and leaving `drop_groups(0..start)` to applications recreating tracks mid-timeline; `moq.pro` follow-up in [moq-dev/moq.pro#5214](https://github.com/moq-dev/moq.pro/issues/5214)), with post-cut non-live retention in [non-live-track-retention](/quest/m3/non-live-track-retention.md) (`m3`, closing [#10609](https://github.com/moq-dev/moq/issues/10609)) (rejected: deferring `abort(err)` removal to `0.23`; Pole B making `abort(err)` + `abort_at` terminal with `SUBSCRIBE_END(Group, Error Code)`; keeping `datagram::Producer::abort(err)`; keeping Rust `close()`/`CloseHandle`/`abandon()`; adding `accept_renewable()` or `evict_idle()`; disabling drop-renewal only for untimed tracks; adding closed-name tombstones or automatic `DROP(0..start)` in `moq-net`; writing an incomplete or `{"abort": code}` marker in `.end`).
 
 Decided 2026-12-03 (maintainer, 0.22 API review https://github.com/moq-dev/moq/pull/10380): ✅ settled the review's 13 decisions; 1 and 2 fold into [moq-dev/moq#10495](https://github.com/moq-dev/moq/pull/10495) and [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492), and the rest join `m2`, gating the `0.22.0` cut: [grant-exclude-hidden-nest](https://github.com/moq-dev/moq/pull/10554) (3), [stats-report-shape](https://github.com/moq-dev/moq/pull/10556) (4, 5, 10, 11), [go-stable-identity-ctor](https://github.com/moq-dev/moq/blob/19ff81ea2909fb8b682fb3e2f58d930418cd3676/quest/m2/go-stable-identity-ctor.md) (6), [decoder-backend-auto](https://github.com/moq-dev/moq/blob/19ff81ea29/quest/m2/decoder-backend-auto.md) (7), transcript-words-range (8, choosing `words: {start, end}` over the recommended `startWord`/`endWord`), and transport-api-trim (9, 12, 13).
@@ -63,7 +68,8 @@ ops bucket). The [questline](/quest/README.md) states the rule.
 
 Here, `hls-group-end-timing` moved: it
 rechecks HLS timing after lite-07 is finalized and changes no API (superseded
-2026-11-28: pulled back into m2, above). The
+2026-11-28: pulled back into m2, above; superseded again 2026-12-04: moved to
+m3, below). The
 typed superseded group end (additive) stays only while its PR claims it.
 
 Decided 2026-11-27 (maintainer, `/quest-plan`):
