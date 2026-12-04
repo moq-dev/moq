@@ -346,8 +346,8 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 			const settle = async () => {
 				for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
 			};
-			type Linked = HTMLElement & { sync: { in: { sync: { peek(): unknown } } } };
-			type Group = HTMLElement & { sync: unknown };
+			type Linked = HTMLElement & { sync: { in: { timeline: { peek(): unknown } } } };
+			type Group = HTMLElement & { timeline: unknown };
 			// Direct children.
 			document.body.insertAdjacentHTML("beforeend", "<moq-sync id='direct'><moq-watch></moq-watch></moq-sync>");
 			const direct = document.getElementById("direct") as Group;
@@ -386,18 +386,19 @@ test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's sh
 			) as Linked;
 			const lateGroup = tiled.shadowRoot?.querySelector("moq-sync") as Group | null;
 			const lateTile = (tiled.firstElementChild as HTMLElement).shadowRoot?.querySelector("moq-watch") as Linked;
-			const lateShadowed = lateGroup !== null && lateTile.sync.in.sync.peek() === lateGroup.sync;
-			const lateLinked = late !== null && (wall.firstElementChild as Linked).sync.in.sync.peek() === late.sync;
+			const lateShadowed = lateGroup !== null && lateTile.sync.in.timeline.peek() === lateGroup.timeline;
+			const lateLinked =
+				late !== null && (wall.firstElementChild as Linked).sync.in.timeline.peek() === late.timeline;
 			// The wall swaps its template for a bare slot, its children staying connected: they play alone.
 			for (const host of [wall, tiled]) if (host.shadowRoot) host.shadowRoot.innerHTML = "<slot></slot>";
 			await settle();
 			return {
-				direct: (direct.firstElementChild as Linked).sync.in.sync.peek() === direct.sync,
-				shadowed: tile.sync.in.sync.peek() === shadowed.sync,
+				direct: (direct.firstElementChild as Linked).sync.in.timeline.peek() === direct.timeline,
+				shadowed: tile.sync.in.timeline.peek() === shadowed.timeline,
 				late: lateLinked,
 				lateShadowed,
 				left: [wall.firstElementChild as Linked, lateTile].every(
-					(watch) => watch.sync.in.sync.peek() === undefined,
+					(watch) => watch.sync.in.timeline.peek() === undefined,
 				),
 				display: getComputedStyle(direct).display,
 			};

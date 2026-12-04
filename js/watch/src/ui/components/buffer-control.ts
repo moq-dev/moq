@@ -131,7 +131,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 
 	// While a group's delay applies, the control shows the delay but doesn't set it.
 	parent.run((effect) => {
-		const disabled = effect.get(watch.sync.grouped);
+		const disabled = effect.get(watch.sync.out.timeline).kind === "joined";
 		viz.setAttribute("aria-disabled", disabled.toString());
 		viz.tabIndex = disabled ? -1 : 0;
 		help.style.display = disabled || hasInteracted ? "none" : "";
@@ -144,7 +144,8 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 
 	parent.run((effect) => {
 		const delay = effect.get(watch.sync.out.delay).asMillis();
-		const pct = (delay / max) * 100;
+		// A timeline's delay can sit past the track's end: the line stops there, the label keeps it exact.
+		const pct = Math.min(100, (delay / max) * 100);
 		targetLine.style.left = `${pct}%`;
 		targetLabel.textContent = `${Math.round(delay)}ms`;
 		viz.setAttribute("aria-valuenow", delay.toString());
@@ -167,7 +168,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	};
 
 	parent.event(viz, "mousedown", (e) => {
-		if (watch.sync.grouped.peek()) return;
+		if (watch.sync.out.timeline.peek().kind === "joined") return;
 		dragging = true;
 		viz.classList.add("buffer-visualization--dragging");
 		interact();
@@ -175,7 +176,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(document, "mousemove", (e) => {
-		if (dragging && !watch.sync.grouped.peek()) updateFromX(e.clientX);
+		if (dragging && watch.sync.out.timeline.peek().kind !== "joined") updateFromX(e.clientX);
 	});
 
 	parent.event(document, "mouseup", () => {
@@ -185,7 +186,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(viz, "keydown", (e) => {
-		if (watch.sync.grouped.peek()) return;
+		if (watch.sync.out.timeline.peek().kind === "joined") return;
 		let delta = 0;
 		if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 			delta = RANGE_STEP;

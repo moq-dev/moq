@@ -35,10 +35,10 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 	globalThis.requestAnimationFrame = () => 0;
 	globalThis.cancelAnimationFrame = () => {};
 
-	const grouped = new Signal(true);
+	const timeline = new Signal<{ kind: string }>({ kind: "joined" });
 	const delay = new Signal<unknown>("auto");
 	const watch = {
-		sync: { grouped, out: { delay: new Signal(Duration.millis(300)) } },
+		sync: { out: { timeline, delay: new Signal(Duration.millis(300)) } },
 		get delay() {
 			return delay.peek();
 		},
@@ -58,11 +58,11 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 
 		// Once the group's delay no longer applies, as out of step, the member plays alone at its own
 		// delay, which the control sets again.
-		grouped.set(false);
+		timeline.set({ kind: "none" });
 		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
-		grouped.set(true);
+		timeline.set({ kind: "joined" });
 		delay.set("auto");
 		await yieldNow();
 		// The group's delay applies again: the control sets nothing.
@@ -70,7 +70,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 		expect(delay.peek()).toBe("auto");
 
 		// Likewise once it lets go again, as when the group closes.
-		grouped.set(false);
+		timeline.set({ kind: "none" });
 		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
@@ -79,10 +79,10 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 		const mouse = (type: string, clientX: number) => listeners.get(type)?.({ clientX });
 		mouse("mousedown", 148);
 		expect(delay.peek()).toEqual(Duration.millis(1000));
-		grouped.set(true);
+		timeline.set({ kind: "joined" });
 		await yieldNow();
 		mouse("mousemove", 248);
-		grouped.set(false);
+		timeline.set({ kind: "none" });
 		await yieldNow();
 		mouse("mousemove", 248);
 		expect(delay.peek()).toEqual(Duration.millis(1000));

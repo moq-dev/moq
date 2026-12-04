@@ -5,6 +5,7 @@ import * as Moq from "@moq/net";
 import { Derived } from "@moq/signals";
 import { Broadcast } from "../../../../../js/watch/src/broadcast";
 import { Sync } from "../../../../../js/watch/src/sync";
+import { Timeline } from "../../../../../js/watch/src/timeline";
 import { Decoder } from "../../../../../js/watch/src/video/decoder";
 import { Source } from "../../../../../js/watch/src/video/source";
 
@@ -52,7 +53,7 @@ const INTERVAL = Duration.millis(100);
 
 window.runWall = async (packets, grouped) => {
 	const origin = new Moq.Origin.Producer();
-	const group = new Sync();
+	const group = new Timeline();
 	const config = Catalog.VideoConfigSchema.parse({
 		codec: "avc1.64001f",
 		container: { kind: "legacy" },
@@ -74,18 +75,20 @@ window.runWall = async (packets, grouped) => {
 		const source = new Source({ broadcast });
 		// As `Player` does: the member's clock is whatever the broadcast's catalog says.
 		const sync = new Sync({
-			sync: grouped ? group : undefined,
+			timeline: grouped ? group : undefined,
 			clock: new Derived([broadcast.out.catalog], (catalog) =>
 				catalog === undefined ? undefined : (catalog.sync?.clock ?? null),
 			),
-			video: true,
 		});
 		const decoder = new Decoder({ source, sync });
-		for (const error of [source.out.error, decoder.out.error, sync.out.error]) {
+		for (const error of [source.out.error, decoder.out.error]) {
 			error.subscribe((error) => {
 				if (error) failures.push(error);
 			});
 		}
+		sync.out.timeline.subscribe((state) => {
+			if (state.kind === "apart" && state.error) failures.push(state.error);
+		});
 		// PTS zero on the shared timeline, in milliseconds.
 		return { name, pts, zero: (clock.wall * 1000) / clock.timescale, track, broadcast, source, sync, decoder };
 	});
@@ -152,7 +155,7 @@ window.runWall = async (packets, grouped) => {
 		return {
 			skews,
 			advanced: [last[0] - first[0], last[1] - first[1]],
-			outOfSync: [members[0].sync.out.outOfSync.peek(), members[1].sync.out.outOfSync.peek()],
+			outOfSync: members.map(({ sync }) => sync.out.timeline.peek().kind === "apart") as [boolean, boolean],
 			delays: [members[0].sync.out.delay.peek().asMillis(), members[1].sync.out.delay.peek().asMillis()],
 			frames: [
 				members[0].decoder.out.stats.peek()?.frames ?? 0,

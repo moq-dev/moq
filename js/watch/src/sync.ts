@@ -2,6 +2,7 @@ import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Container } from "@moq/hang";
 import type * as Catalog from "@moq/hang/catalog";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { state, Timeline, type TimelineState, type Verdict } from "./timeline.ts";
 
 /**
  * How far playback trails the live edge.
@@ -70,41 +71,20 @@ export type SyncInput = {
 	stretch: Getter<Duration>;
 
 	/**
-	 * A shared {@link Sync} to play in step with, or none to play alone (the default).
+	 * A {@link Timeline} to play in step with other players on, or none to play alone (the default).
 	 *
-	 * Every sync linked to one shared sync is a member of its group: they present the same capture
-	 * instant together, placed on one timeline through each one's {@link SyncInput.clock}. The shared
-	 * sync's `delay` and {@link SyncInput.cap} apply instead of the member's: an `"auto"` group holds
-	 * each member's own measured target, a fixed group delay replaces it. A member with no clock, or
-	 * that can't stay in step within the cap, plays alone on this sync and reads
-	 * {@link SyncOutput.outOfSync}. A member set to `"instant"` or a nonzero lookahead is refused with
-	 * {@link SyncOutput.error}, since a shared timeline can honor neither, and so is every member of a
-	 * shared sync that plays tracks of its own or is a member itself, as another player's `sync`, or
-	 * comes from another copy of this package.
+	 * Its delay replaces this sync's own while it takes it; where this stands reads in
+	 * {@link SyncOutput.timeline}. A delay of `"instant"` or a nonzero lookahead is refused, since a
+	 * shared playhead can honor neither.
 	 */
-	sync: Getter<Sync | undefined>;
+	timeline: Getter<Timeline | undefined>;
 
 	/**
-	 * The broadcast's catalog `sync.clock`, which places this member on its group's timeline: `null`
-	 * once a catalog without one arrived, so the member plays apart from its first subscription
-	 * rather than after its first frame; undefined while no catalog is known.
+	 * The broadcast's catalog `sync.clock`, which places this player on its timeline: `null` once a
+	 * catalog without one arrived, so it plays apart from its first subscription rather than after
+	 * its first frame; undefined while no catalog is known.
 	 */
 	clock: Getter<Catalog.Clock | null | undefined>;
-
-	/**
-	 * As a group: the most a member may trail its own fastest arrival to stay in step (default: 10 s).
-	 * Members that can't fit within it play alone rather than slow the others down. Ignored on a member,
-	 * which follows its group's.
-	 */
-	cap: Getter<Duration>;
-
-	/**
-	 * As a member: whether it shows video (default: true). Members showing video place the group's
-	 * playhead; one playing only audio follows it, or plays alone when it can't, and places it only
-	 * where no member shows video; one receiving nothing, as captions alone, always follows it.
-	 * `Player` passes what its tile shows; a member built without one passes it too.
-	 */
-	video: Getter<boolean>;
 };
 
 /** Constructor options for {@link Sync}. */
@@ -160,14 +140,11 @@ export type SyncOutput = {
 	budget: Getter<Duration>;
 
 	/**
-	 * Whether this is linked to a shared {@link SyncInput.sync} yet plays alone: it has no `clock`, the group
-	 * refused it, or the group's timeline sits outside the delay it can hold within the cap. It
-	 * rejoins on its own once it fits again. False when not grouped.
+	 * Where this stands with its {@link SyncInput.timeline}: `joined` while the timeline's delay
+	 * applies, `apart` while it plays alone at its own, and why when refused. Written by the timeline
+	 * alone; a member that falls apart rejoins on its own once it fits again.
 	 */
-	outOfSync: Getter<boolean>;
-
-	/** Why the group refused this member, as for an `"instant"` delay or a nonzero lookahead. */
-	error: Getter<Error | undefined>;
+	timeline: Getter<TimelineState>;
 };
 
 /**
@@ -182,6 +159,8 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
 	target: Getter<Duration | undefined>;
+	/** Whether its frames are pictures, whose anchor places a timeline's playhead before audio's. */
+	video?: boolean;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
 	startup?: Getter<Span | null | undefined>;
 };
@@ -199,14 +178,20 @@ export type Part = {
 	window?: Window;
 	// The anchor when it last dropped far enough to restart the wait for its timeline to settle.
 	mark?: number;
-	// The clock's settle evidence for this track's own arrivals alone, by the same rule: what a handoff
-	// of the reference to it reads.
+	// Whether its arrivals settled: see `Evidence`. The owner's is the clock's.
 	evidence?: Evidence;
+	// The publisher finished it and its last frame played: its anchor still paces the others, but it
+	// no longer counts as a live track holding the anchor.
+	finished?: boolean;
 };
 
 /**
- * Settle evidence: the arrival its wait began at (the timeline's first, or the anchor's last drop of
- * more than half the need), the last instant counted, how many were counted, and the latest arrival.
+ * Settle evidence for one track's arrivals: the arrival its wait began at (its timeline's first, or its
+ * anchor's last drop in total of more than half the need, as a join's backlog makes it drop while it
+ * drains toward the live edge, however slowly), the last instant counted, how many were counted, and
+ * the latest arrival. Evidence the anchor stopped moving, not time elapsed: a link that stalls after
+ * its first frame has too few instants to show it, and a source sending sparse bursts, as GOP-sized
+ * fragments, settles once enough of them agree.
  * @internal
  */
 type Evidence = { since: number; counted: number; instants: number; latest: number };
@@ -233,6 +218,8 @@ const millis = (at: Instant): number => at.since(Instant.ZERO).asMillis();
 /** The state a {@link Sync} and its track handles share. @internal */
 export class Clock {
 	readonly in: Readonlys<SyncInput>;
+	// The timeline's call on this clock, written by the timeline alone and read by pacing directly.
+	readonly verdict = new Signal<Verdict>({ kind: "none" });
 	readonly out = {
 		instant: new Signal<boolean>(false),
 		reference: new Signal<number | undefined>(undefined),
@@ -241,8 +228,7 @@ export class Clock {
 		buffered: new Signal<boolean>(false),
 		maxDelay: new Signal<Duration>(Duration.ZERO),
 		budget: new Signal<Duration>(Duration.ZERO),
-		outOfSync: new Signal<boolean>(false),
-		error: new Signal<Error | undefined>(undefined),
+		timeline: new Derived([this.verdict], state),
 	};
 
 	readonly parts = new Signal<Part[]>([]);
@@ -254,35 +240,25 @@ export class Clock {
 	// even when the next frame restores the same reference value.
 	readonly epoch = new Signal(0);
 
-	// Bumped with every new timeline, and when a departing track hands the reference to a later anchor,
-	// whose arrivals may still be a backlog: a group judges its member's place over again from then.
-	readonly timeline = new Signal(0);
+	// Bumped with every new timeline, and when the reference passes to a later anchor whose arrivals
+	// may still be a backlog: a timeline judges its member's place over again from then.
+	readonly era = new Signal(0);
 
 	// The furthest playhead a skip has jumped to on this timeline. A frame below it was passed over.
 	floor: number | undefined;
-
-	// In step with a group: the group's playhead, as a reference with no delay behind it. Pacing reads
-	// it instead of the reference and delay, so a reference that moves leaves the playhead alone.
-	// Written only by the group's verdict on this member.
-	readonly lock = new Signal<number | undefined>(undefined);
 
 	// The delay this would hold with no group playhead to follow: the group's fixed delay while one
 	// applies, else its own resolved delay. What it holds before the group places it, and what a
 	// lasting step in its path delay is measured against.
 	readonly need = new Signal<Duration>(Duration.ZERO);
 
-	// Whether the current timeline's arrivals have settled: arrivals at `SETTLE` instants `SPREAD`
-	// apart, spanning a whole `FOLLOW` window passed with no track's anchor dropping in total by more than
-	// half the need, as a join's backlog makes it drop while it drains toward the live edge, however
-	// slowly. Evidence the reference stopped moving, not time elapsed: a link that stalls after its
-	// first frame has too few instants to show it, and a source sending sparse bursts, as GOP-sized
-	// fragments, settles once enough of them agree. Cleared with the reference.
+	// Whether the arrivals of the track holding the reference settled: its `Evidence`, so a handoff of
+	// the reference reads its new owner's. Cleared with the reference.
 	readonly settled = new Signal(false);
-	// The arrival at which the current timeline began or its anchors last dropped that much, the
-	// last instant counted, and how many instants were counted since that drop.
-	#drop: number | undefined;
-	#last: number | undefined;
-	#instants = 0;
+
+	// The strongest kind of live track holding an anchor, which decides whether this places a
+	// timeline's playhead: none while nothing live arrives, as a hidden or finished tile.
+	readonly holds = new Signal<"video" | "audio" | undefined>(undefined);
 
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
@@ -296,11 +272,28 @@ export class Clock {
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
 			stretch: getter(props?.stretch ?? STRETCH),
-			sync: getter(props?.sync),
+			timeline: getter(props?.timeline),
 			clock: getter(props?.clock),
-			cap: getter(props?.cap ?? DELAY_MAX),
-			video: getter(props?.video ?? true),
 		};
+	}
+
+	// In step with a timeline, its playhead, as a reference with no delay behind it. Pacing reads it
+	// instead of the reference and delay, so a reference that moves leaves the playhead alone.
+	lock(): number | undefined {
+		const verdict = this.verdict.peek();
+		return verdict.kind === "joined" ? verdict.lock : undefined;
+	}
+
+	// Derive `settled` from the owner's evidence, and `holds` from the tracks holding an anchor.
+	settle(): void {
+		this.settled.set(steady(this.owner?.evidence));
+		let holds: "video" | "audio" | undefined;
+		for (const part of this.parts.peek()) {
+			if (part.anchor === undefined || part.finished) continue;
+			if (part.props.video) holds = "video";
+			else holds ??= "audio";
+		}
+		this.holds.set(holds);
 	}
 
 	// Fold an arrival into a reference: keep it while the frame sits at most the lookahead ahead, and
@@ -339,19 +332,22 @@ export class Clock {
 	}
 
 	received(part: Part, timestamp: Duration, arrival: Instant): boolean {
+		const late = this.#receive(part, timestamp, arrival);
+		this.settle();
+		return late;
+	}
+
+	#receive(part: Part, timestamp: Duration, arrival: Instant): boolean {
+		part.finished = undefined;
 		this.out.timestamp.update((current) => (current === undefined || timestamp.gt(current) ? timestamp : current));
 		const ref = millis(arrival) - timestamp.asMillis();
 		const current = this.out.reference.peek();
 		const before = part.anchor;
 		part.anchor = this.fold(part.anchor, ref);
 		// A track's first arrival, or its anchor dropping in total more than half the need, restarts the
-		// wait for the arrivals to settle; enough instants spread over a whole window without either
+		// wait for its arrivals to settle; enough instants spread over a whole window without either
 		// settles them.
 		const at = millis(arrival);
-		if (this.#last === undefined || at - this.#last >= SPREAD) {
-			this.#last = at;
-			this.#instants++;
-		}
 		const evidence = before === undefined ? undefined : part.evidence;
 		if (evidence) {
 			if (at - evidence.counted >= SPREAD) {
@@ -364,11 +360,6 @@ export class Clock {
 		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
 			part.evidence = { since: at, counted: at, instants: 1, latest: at };
-			this.#drop = at;
-			this.#last = at;
-			this.#instants = 1;
-		} else if (this.#drop !== undefined && at - this.#drop >= FOLLOW && this.#instants >= SETTLE) {
-			this.settled.set(true);
 		}
 		// Startup holds the opening still, so only a playing clock follows a step.
 		const followed = this.playing.peek() && this.follow(part, millis(arrival), ref);
@@ -399,9 +390,9 @@ export class Clock {
 		this.out.reference.set(reference);
 		this.owner = part;
 
-		// In step with a group, the playhead is the group's: an earlier reference leaves it alone, so
-		// nothing skips.
-		if (this.lock.peek() !== undefined) return late;
+		// In step with a timeline, the playhead is the timeline's: an earlier reference leaves it alone,
+		// so nothing skips.
+		if (this.lock() !== undefined) return late;
 
 		// The playhead now sits at `timestamp - cap`, plus however long this frame waited between
 		// ingress and here. "instant" has no cap, so every newer frame would pass over whatever is
@@ -429,61 +420,67 @@ export class Clock {
 	handoff(current: number): void {
 		const earliest = this.earliest();
 		if (earliest?.anchor === undefined) return;
-		this.owner = earliest;
-		if (earliest.anchor > current) this.out.reference.set(earliest.anchor);
+		this.#take(earliest, earliest.anchor, current);
 	}
 
-	// The playhead as a reference with no delay behind it: the group's while in step with one, else
+	// Pass the reference to `owner`'s anchor. A later anchor whose own arrivals haven't settled may
+	// still be a backlog, as when a tile's audio restarts just after its picture returns, or a link
+	// stalls through it: a new era has a timeline judge its place over again. One whose arrivals
+	// settled, as a tile's video when its audio is muted, already showed where it plays.
+	#take(owner: Part, anchor: number, current: number | undefined): void {
+		this.owner = owner;
+		this.out.reference.set(anchor);
+		if (current !== undefined && anchor > current && !steady(owner.evidence)) {
+			this.era.update((era) => era + 1);
+		}
+	}
+
+	// The playhead as a reference with no delay behind it: the timeline's while in step with one, else
 	// `reference` plus the delay. A frame at `timestamp` is due at `base + timestamp`.
 	base(reference: number): number {
-		return this.lock.peek() ?? reference + this.out.delay.peek().asMillis();
+		return this.lock() ?? reference + this.out.delay.peek().asMillis();
 	}
 
 	// End one track's timeline: its parked frames drop and it releases its part of the reference.
 	end(part: Part): void {
+		this.#end(part);
+		this.settle();
+	}
+
+	#end(part: Part): void {
 		part.epoch.update((epoch) => epoch + 1);
 		part.anchor = undefined;
 		part.floor = undefined;
 		part.window = undefined;
+		part.evidence = undefined;
+		part.finished = undefined;
 		if (this.owner !== part) return;
 
 		// The earliest remaining track holds the reference, else the next frame anchors a new one.
 		const earliest = this.earliest();
-		this.owner = earliest;
 		if (earliest?.anchor === undefined) {
 			this.unanchor();
 			return;
 		}
 		const current = this.out.reference.peek();
 		const reference = earliest.anchor;
-		this.out.reference.set(reference);
-		// A later anchor is the survivor's own. Until its own arrivals settle, by the clock's rule, it may
-		// still be a backlog, as when a tile's audio restarts just after its picture returns, or a link
-		// stalls through it: they settle again before it places anything. One whose arrivals settled,
-		// as a tile's video when its audio is muted, already showed where it plays.
-		const evidence = earliest.evidence;
-		if (current !== undefined && reference > current && evidence && !steady(evidence)) {
-			this.restart(evidence.latest);
-		}
+		this.#take(earliest, reference, current);
 
 		// The floor marked frames a skip on the departed track's reference passed over. Moving back
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
 		// passed over; moving forward is a skip.
 		this.floor = earliest.floor;
-		if (this.lock.peek() !== undefined) return;
+		if (this.lock() !== undefined) return;
 		if (current !== undefined && reference < current && this.in.delay.peek() !== "instant") {
 			this.floor = wall() - reference - this.out.delay.peek().asMillis();
 		}
 	}
 
-	// Start the wait for this timeline's arrivals to settle over, from `at`, and have a group judge the
-	// member's place again.
-	restart(at: number): void {
-		this.settled.set(false);
-		this.#drop = at;
-		this.#last = at;
-		this.#instants = 1;
-		this.timeline.update((timeline) => timeline + 1);
+	// The publisher finished `part` and its last frame played: it stops counting as live.
+	finish(part: Part): void {
+		if (part.anchor === undefined) return;
+		part.finished = true;
+		this.settle();
 	}
 
 	// Clear the reference so the next frame anchors a new timeline. Every parked frame belongs to
@@ -491,21 +488,20 @@ export class Clock {
 	unanchor(): void {
 		for (const part of this.parts.peek()) part.window = undefined;
 		this.epoch.update((epoch) => epoch + 1);
-		this.timeline.update((timeline) => timeline + 1);
+		this.era.update((era) => era + 1);
 		this.floor = undefined;
 		this.owner = undefined;
 		this.phase.set(this.out.buffered.peek() ? "starting" : "idle");
-		this.settled.set(false);
-		this.#drop = undefined;
-		this.#last = undefined;
-		this.#instants = 0;
 		this.out.reference.set(undefined);
+		this.settle();
 	}
 
 	reset(): void {
 		for (const part of this.parts.peek()) {
 			part.anchor = undefined;
 			part.floor = undefined;
+			part.evidence = undefined;
+			part.finished = undefined;
 		}
 		this.unanchor();
 	}
@@ -525,17 +521,17 @@ export class Clock {
 		return position === undefined ? undefined : Duration.millis(Math.max(0, position));
 	}
 
-	// What a step of `position()` follows: the group's playhead while in step with one, which a move
+	// What a step of `position()` follows: the timeline's playhead while in step with one, which a move
 	// of the reference leaves alone, else the reference.
 	anchor(): number | undefined {
-		return this.lock.peek() ?? this.out.reference.peek();
+		return this.lock() ?? this.out.reference.peek();
 	}
 
 	// The media time due now in milliseconds, negative before media zero's turn.
 	position(): number | undefined {
 		if (!this.playing.peek()) return undefined;
-		// In step with a group, its playhead places this member's media time, received anything or not.
-		const lock = this.lock.peek();
+		// In step with a timeline, its playhead places this member's media time, received anything or not.
+		const lock = this.lock();
 		if (lock !== undefined) return wall() - lock;
 		const reference = this.out.reference.peek();
 		if (reference === undefined) return undefined;
@@ -587,15 +583,15 @@ export class Clock {
 				resolve();
 			};
 			if (ms !== undefined) void sleep(Duration.millis(ms), { signal: timer.signal }).then(wake, () => {});
-			// In step with a group, the frame is due at the lock alone: the delay and reference that move
-			// with every move of the group's playhead don't change when it is, so they don't wake it. A
-			// reference cleared is a new timeline, which the epoch wakes it for.
+			// In step with a timeline, the frame is due at the lock alone: the delay and reference that move
+			// with every move of its playhead don't change when it is, so they don't wake it. A reference
+			// cleared is a new timeline, which the epoch wakes it for.
 			const paced =
-				this.lock.peek() === undefined ? [this.out.delay.changed(wake), this.out.reference.changed(wake)] : [];
+				this.lock() === undefined ? [this.out.delay.changed(wake), this.out.reference.changed(wake)] : [];
 			const disposes = [
 				...paced,
 				this.in.delay.changed(wake),
-				this.lock.changed(wake),
+				this.verdict.changed(wake),
 				this.epoch.changed(wake),
 				this.closed.changed(wake),
 				this.phase.changed(wake),
@@ -656,96 +652,19 @@ export class Track {
 		this.#clock.end(this.#part);
 	}
 
+	/**
+	 * The publisher finished this track and its last frame played. Its anchor still paces the other
+	 * tracks, but it no longer places a timeline's playhead, so a finished tile follows the others.
+	 */
+	finish(): void {
+		this.#clock.finish(this.#part);
+	}
+
 	/** Release this track's hold on the clock. */
 	close(): void {
 		this.#clock.end(this.#part);
 		this.#clock.parts.update((parts) => parts.filter((part) => part !== this.#part));
 	}
-}
-
-/**
- * The group's call on one member: `waiting` before the group has a playhead or the member a clock,
- * `joined` to play at the group's playhead, given as `lock` in the member's own reference domain,
- * `alone` when that is out of its reach, `apart` when it has no place on the timeline at all
- * (playing media without a clock, or refused), which owes nothing to come back.
- */
-type Verdict = { kind: "waiting" } | { kind: "joined"; lock: number } | { kind: "alone" } | { kind: "apart" };
-
-/**
- * Where a member stands with its group, decided by the group's pass alone. `placed` places the
- * playhead from its arrivals on the clock and timeline (`zero`, `epoch`) it was placed on, until
- * that timeline ends, it stops showing video, or its clock changes. Anything else is `new`: it
- * follows the playhead without moving it until its arrivals settle, so the backlog a tile joins,
- * returns or restarts on drags no one. `judged` is the timeline on which its arrivals were found
- * in step or not, after which they no longer read as a backlog.
- */
-type Standing = { kind: "new"; judged?: number } | { kind: "placed"; zero: number; epoch: number; place: number };
-
-/**
- * A member of a group. The group reads the member's own sync first hand, every input in the one
- * pass that places the playhead, so no value it reads lags another it pairs it with. Its standing
- * is the group's, written only by that pass, and its verdict, which the member applies.
- */
-type Member = {
-	sync: Sync;
-	verdict: Signal<Verdict>;
-	standing: Standing;
-	// Whether it held the playhead the last pass placed: only such a member counts as already in step
-	// on a tie, not one that merely followed it, as a hidden tile does.
-	holding: boolean;
-	// The PTS zero its current timeline is read on, kept while its catalog is gone for now.
-	zero?: number;
-};
-
-/**
- * The group's playhead offset: the latest each member wants to trail is `place + cap`, the
- * earliest `place + target`. Picks the offset inside the most members' spans, so one member whose
- * clock is far off is the one left out rather than everyone else. On a tie, the spans holding the
- * most members already in step win, so one coming back can't push out those it would have to fit
- * with; then those holding the member that linked first: which of two clocks is wrong can't be
- * told, but the page can put the one it trusts first. Between the same holders, the earlier offset
- * wins, which costs the least delay.
- */
-function playhead(spans: Reach[]): { at: number; holds: Set<number> } | undefined {
-	let best: { at: number; holds: Set<number>; rank: number[] } | undefined;
-	for (const [by, { lo: at }] of spans.entries()) {
-		const holds = holders(spans, at, by);
-		let joined = 0;
-		let first = spans.length;
-		for (const index of holds) {
-			if (spans[index].joined) joined++;
-			first = Math.min(first, index);
-		}
-		// Higher ranks first, entry by entry: most holders, most in step, first linked, earliest.
-		const rank = [holds.size, joined, -first, -at];
-		const previous = best?.rank;
-		const i = previous ? rank.findIndex((value, j) => value !== previous[j]) : -1;
-		if (!previous || (i >= 0 && rank[i] > previous[i])) best = { at, holds, rank };
-	}
-	return best && { at: best.at, holds: best.holds };
-}
-
-/**
- * One placing member's span on the group's timeline: the earliest playhead it can hold, `lo`, the
- * latest within the cap, `hi`, and the latest with a tenth of its slack to spare, `tight`.
- * `returning` when it was out of step at the last call.
- */
-type Reach = { lo: number; hi: number; tight: number; joined: boolean; returning: boolean };
-
-// The spans that hold a playhead at `at`, the earliest of span `by`. One coming back counts only
-// where it keeps a tenth of its slack under the cap; and where it would move the others, as at its
-// own earliest playhead, only where every holder keeps that much: otherwise a slow member hovering
-// at the cap would drag the others' delay to the cap and let go of it with every small change.
-// Reads no verdict but the last, so a pass that places the playhead from it settles at once.
-function holders(spans: Reach[], at: number, by: number): Set<number> {
-	const holds = new Set<number>();
-	for (const [index, span] of spans.entries()) {
-		if (span.lo <= at && at <= (span.returning ? span.tight : span.hi)) holds.add(index);
-	}
-	if (spans[by].returning && ![...holds].every((index) => at <= spans[index].tight)) {
-		for (const index of holds) if (spans[index].returning) holds.delete(index);
-	}
-	return holds;
 }
 
 // The steps a group member's `budget` moves in: 100 ms, then each half again, so a swing of seconds
@@ -771,23 +690,8 @@ export class Sync {
 	/** Whether buffered startup has released the media consumers. @internal */
 	readonly playing: Getter<boolean>;
 
-	// The largest registered playout target, at most DELAY_MAX: the "auto" delay alone, and what this
-	// asks of a group.
+	// The largest registered playout target, at most DELAY_MAX: the "auto" delay.
 	#target = new Signal<Duration>(Duration.ZERO);
-	// As a member: why the group refuses it, which `out.error` reports.
-	#reason: string | undefined;
-	// As a group: its members, in the order they joined.
-	#members = new Signal<Member[]>([]);
-
-	/**
-	 * Whether a group's delay applies: linked to an open shared sync that takes it, and not out of
-	 * step, which includes before its first frame. The latency controls show the delay then but don't
-	 * set it; refused, out of step, or once the group closes, the member plays alone at its own, which
-	 * they set again.
-	 * @internal
-	 */
-	readonly grouped: Getter<boolean>;
-	#grouped = new Signal(false);
 
 	// Created after the clock, which refuses a renamed input before anything needs closing.
 	#signals: Effect;
@@ -798,32 +702,39 @@ export class Sync {
 		this.in = this.#clock.in;
 		this.out = this.#clock.out;
 		this.playing = this.#clock.playing;
-		this.grouped = this.#grouped;
 
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runTarget.bind(this));
-		this.#signals.run(this.#runRefusal.bind(this));
-		this.#signals.run(this.#runMember.bind(this));
-		this.#signals.run(this.#runPlayhead.bind(this));
+		this.#signals.run(this.#runLink.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
 		this.#signals.run(this.#runMaxDelay.bind(this));
 		this.#signals.run(this.#runBudget.bind(this));
 		this.#signals.run(this.#runStartup.bind(this));
-		this.#signals.run(this.#runGrouped.bind(this));
 	}
 
-	#runGrouped(effect: Effect): void {
-		this.#grouped.set(this.#applies(effect) !== undefined);
+	// Link to the timeline, if any, which then writes this clock's verdict. One from another copy of
+	// this package shares none of this copy's state, so it can't take this member, which plays apart.
+	#runLink(effect: Effect): void {
+		const timeline = effect.get(this.in.timeline);
+		if (!timeline) return;
+		const verdict = this.#clock.verdict;
+		if (!Timeline.is(timeline)) {
+			const error = new Error("Watch.Sync: a timeline from another copy of @moq/watch can't take this member");
+			verdict.set({ kind: "apart", error });
+			effect.cleanup(() => verdict.set({ kind: "none" }));
+			return;
+		}
+		effect.cleanup(timeline.join(this.#clock));
 	}
 
-	// The group whose delay applies, if one does: linked, open, taking this member, and not out of
-	// step with it. Read straight from the signals the group's verdict writes together with the lock,
-	// so the delay never pairs a lock's absence with a stale reading of whether the group applies.
-	#applies(effect: Effect): Sync | undefined {
-		const group = effect.get(this.in.sync);
-		if (!group || !(#clock in group) || effect.get(group.#clock.closed)) return undefined;
-		if (effect.get(this.out.error) || effect.get(this.out.outOfSync)) return undefined;
-		return group;
+	// The timeline whose delay applies, if one does: linked and taking this member, in step or waiting
+	// to be. Read from the verdict pacing reads, so the delay never pairs a lock's absence with a stale
+	// reading of whether the timeline applies.
+	#applies(effect: Effect): Timeline | undefined {
+		const verdict = effect.get(this.#clock.verdict);
+		if (verdict.kind !== "waiting" && verdict.kind !== "joined") return undefined;
+		const timeline = effect.get(this.in.timeline);
+		return timeline && Timeline.is(timeline) ? timeline : undefined;
 	}
 
 	/**
@@ -875,6 +786,7 @@ export class Sync {
 			if (part.anchor !== undefined) part.anchor += anchored - reference;
 		}
 		clock.out.reference.set(anchored);
+		clock.settle();
 		clock.phase.set("playing");
 	}
 
@@ -893,14 +805,14 @@ export class Sync {
 		out.maxDelay.set(delay.add(lookahead));
 	}
 
-	// The step `budget` sits at while in step with a group, kept between runs for its hysteresis.
+	// The step `budget` sits at while in step with a timeline, kept between runs for its hysteresis.
 	#step: number | undefined;
 
-	// Derive `budget` from `maxDelay`: exact alone, in coarse steps while a group's playhead holds it.
+	// Derive `budget` from `maxDelay`: exact alone, in coarse steps while a timeline's playhead holds it.
 	#runBudget(effect: Effect): void {
 		const out = this.#clock.out;
 		const max = effect.get(out.maxDelay);
-		if (effect.get(this.#clock.lock) === undefined) {
+		if (effect.get(this.#clock.verdict).kind !== "joined") {
 			this.#step = undefined;
 			out.budget.set(max);
 			return;
@@ -926,21 +838,22 @@ export class Sync {
 	}
 
 	// The need and the delay behind the reference. A fixed delay is taken literally and "auto" holds
-	// the deepest track's target, so every track plays from one clock. While a group's delay applies,
-	// as before its first frame, its mode replaces the member's own, so the member joins the live edge
-	// as far behind as it will play. In step with the group, the delay is whatever puts the reference
-	// at its playhead.
+	// the deepest track's target, so every track plays from one clock. While a timeline's delay
+	// applies, as before its first frame, its mode replaces the member's own, so the member joins the
+	// live edge as far behind as it will play. In step with it, the delay is whatever puts the
+	// reference at its playhead.
 	#runDelay(effect: Effect): void {
 		const clock = this.#clock;
 		let mode = effect.get(this.in.delay);
-		const group = this.#applies(effect);
-		if (group) mode = effect.get(group.in.delay);
+		const timeline = this.#applies(effect);
+		if (timeline) mode = effect.get(timeline.in.delay);
 		let need = Duration.ZERO;
 		if (Duration.is(mode)) need = mode;
 		else if (mode === "auto") need = effect.get(this.#target);
 		clock.need.set(need);
 
-		const lock = effect.get(clock.lock);
+		const verdict = effect.get(clock.verdict);
+		const lock = verdict.kind === "joined" ? verdict.lock : undefined;
 		const reference = lock === undefined ? undefined : effect.get(clock.out.reference);
 		// A reference read on another clock says nothing about this one.
 		const catalog = effect.get(this.in.clock);
@@ -949,299 +862,23 @@ export class Sync {
 		if (zero !== undefined) this.#zero = zero;
 		if (lock === undefined) this.#read = undefined;
 		else if (reference !== undefined) this.#read = reference;
+		// A reading kept from before the tile was hidden says nothing of a playhead that moved past the
+		// cap since, as to a camera far behind: it joins cold, at its need, until fresh frames arrive.
+		const cap = timeline ? effect.get(timeline.in.cap).asMillis() : undefined;
+		if (lock !== undefined && this.#read !== undefined && cap !== undefined && lock - this.#read > cap) {
+			this.#read = undefined;
+		}
 		const held = lock === undefined || this.#read === undefined ? undefined : Math.max(0, lock - this.#read);
 		clock.out.delay.set(held === undefined ? need : Duration.millis(held));
 	}
 
-	// In step with a group, the reference its last arrivals held: kept while its timeline restarts, as
+	// In step with a timeline, the reference its last arrivals held: kept while its own restarts, as
 	// a hidden tile's does, so its delay keeps following the lock and a new subscription joins the
 	// live edge as far behind as it will play, rather than at its own target, which would hold its
 	// first picture until the playhead came.
 	#read: number | undefined;
 	// The PTS zero of the clock `#read` was read on.
 	#zero: number | undefined;
-
-	// Why the group refuses this member, if it does. Kept while the reason holds, so a change
-	// elsewhere in the group doesn't report it again.
-	#runRefusal(effect: Effect): void {
-		const group = effect.get(this.in.sync);
-		let reason: string | undefined;
-		// Another copy of this package, as a second bundle's, shares none of this copy's state.
-		if (group && !(#clock in group))
-			reason = "Watch.Sync: a group from another copy of @moq/watch can't take this member";
-		else if (group && !effect.get(group.#clock.closed)) reason = this.#refused(effect, group);
-		if (reason === this.#reason) return;
-		this.#reason = reason;
-		this.#clock.out.error.set(reason === undefined ? undefined : new Error(reason));
-	}
-
-	// Join the group, if any: offer this member's place on the group's timeline, and play where the
-	// group's verdict puts it.
-	#runMember(effect: Effect): void {
-		const out = this.#clock.out;
-		const group = effect.get(this.in.sync);
-		// A closed shared sync places no playhead: its members play alone, as if unlinked.
-		if (!group) return;
-		// Another copy's group refuses this member, which then plays alone, flagged like any refusal.
-		if (!(#clock in group)) {
-			effect.set(out.outOfSync, true, false);
-			return;
-		}
-		if (effect.get(group.#clock.closed)) return;
-
-		// Registered once per group, so it keeps its place in line and any margin it owes while its
-		// clock or refusal changes.
-		const member: Member = {
-			sync: this,
-			verdict: new Signal<Verdict>({ kind: "waiting" }),
-			standing: { kind: "new" },
-			holding: false,
-		};
-		group.#members.update((members) => [...members, member]);
-		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
-
-		effect.run((nested) => {
-			const verdict = nested.get(member.verdict);
-			nested.set(out.outOfSync, verdict.kind === "alone" || verdict.kind === "apart", false);
-			if (verdict.kind === "joined") nested.set(this.#clock.lock, verdict.lock, undefined);
-		});
-	}
-
-	// Why `group` won't take this member, read through `effect`: by the member to report it, and by
-	// the group in the pass that places the playhead.
-	#refused(effect: Effect, group: Sync): string | undefined {
-		return this.#refusal(
-			group,
-			{ delay: effect.get(this.in.delay), lookahead: effect.get(this.in.lookahead) },
-			{
-				delay: effect.get(group.in.delay),
-				lookahead: effect.get(group.in.lookahead),
-				cap: effect.get(group.in.cap),
-				member: effect.get(group.in.sync) !== undefined,
-				tracks: effect.get(group.#clock.parts).length > 0,
-			},
-		);
-	}
-
-	// Why `group` won't take this member, if it won't.
-	#refusal(
-		group: Sync,
-		own: { delay: Delay; lookahead: Duration },
-		shared: { delay: Delay; lookahead: Duration; cap: Duration; member: boolean; tracks: boolean },
-	): string | undefined {
-		if (group === this) return "Watch.Sync: a sync can't be its own group";
-		// A group only places a playhead: one playing its own tracks, as another player's own sync,
-		// would leave them off it, and one linked to a group of its own would follow that instead.
-		if (shared.tracks) return "Watch.Sync: a group can't be a sync that plays its own tracks";
-		if (shared.member) return "Watch.Sync: a group can't be a member of another group";
-		if (own.delay === "instant") return 'Watch.Sync: a grouped member can\'t use delay "instant"';
-		if (!own.lookahead.isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
-		if (shared.delay === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';
-		if (!shared.lookahead.isZero()) return "Watch.Sync: a group can't hold a lookahead";
-		if (Duration.is(shared.delay) && shared.delay.gt(shared.cap)) {
-			return "Watch.Sync: a group's delay can't exceed its cap";
-		}
-		return undefined;
-	}
-
-	// As a group: read `member` first hand and move its standing on, all but its promotion, which
-	// depends on the others. PTS zero on the group's timeline: only differences between members
-	// matter, so the viewer's own wall clock never enters, and a step in it moves nothing. A catalog
-	// known to carry no clock, or a refusal, puts the member apart; so does media playing with no
-	// clock known, unless it was placed on one whose catalog is only gone for now. A placed member
-	// whose timeline ends (even when its next frame lands in the same turn) or whose reference passes to
-	// a later anchor,
-	// that stops showing video, or whose clock changes starts over. `fresh` is where its own arrivals
-	// put it now.
-	#seat(effect: Effect, member: Member) {
-		const sync = member.sync;
-		const refused = sync.#refused(effect, this) !== undefined;
-		const clock = effect.get(sync.in.clock);
-		const reference = effect.get(sync.#clock.out.reference);
-		const settled = effect.get(sync.#clock.settled);
-		// Its timeline as the group judges it: a new one, or its reference handed to a later anchor.
-		const epoch = effect.get(sync.#clock.timeline);
-		const video = effect.get(sync.in.video);
-		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
-
-		let standing = member.standing;
-		if (standing.kind === "placed") {
-			const moved = zero !== undefined && zero !== standing.zero;
-			if (refused || clock === null || moved || !video || epoch !== standing.epoch) standing = { kind: "new" };
-		}
-		// Its catalog gone for now while its timeline plays on, as before its tracks end: still on the
-		// clock it was read on, placed or not.
-		// A catalog that says it carries no clock drops the one it was read on.
-		if (zero !== undefined) member.zero = zero;
-		else if (clock === null) member.zero = undefined;
-		else if (clock === undefined && !refused && reference !== undefined) zero = member.zero;
-		if (reference === undefined && clock === undefined) member.zero = undefined;
-		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
-		if (standing.kind === "placed" && fresh !== undefined && zero !== undefined) {
-			standing = { kind: "placed", zero, epoch, place: fresh };
-		}
-		member.standing = standing;
-
-		let own = Duration.ZERO;
-		for (const { props } of effect.get(sync.#clock.parts)) own = own.max(effect.get(props.target) ?? Duration.ZERO);
-		return {
-			apart: refused || clock === null || (zero === undefined && reference !== undefined),
-			zero,
-			fresh,
-			epoch,
-			settled,
-			video,
-			own: own.min(DELAY_MAX),
-		};
-	}
-
-	// As a group: place the playhead where the most members can play in step, and in the same pass
-	// tell every member whether it does, from the very places and targets the playhead came from.
-	#runPlayhead(effect: Effect): void {
-		// An "instant" group refuses every member, which this pass then marks apart.
-		const cap = effect.get(this.in.cap).asMillis();
-		// The delay a member needs held behind its earliest arrival: its own measured target in "auto",
-		// or the group's fixed delay, which replaces it as it would for a sync playing alone.
-		const mode = effect.get(this.in.delay);
-		const members = effect.get(this.#members).map((member) => {
-			const seat = this.#seat(effect, member);
-			const target = (Duration.is(mode) ? mode : seat.own).asMillis();
-			// Out of step at the last call, a member comes back only with a tenth of its slack under
-			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
-			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
-			// the verdict is this pass's output.
-			const last = member.verdict.peek().kind;
-			const tight = Math.min(cap, cap - (cap - target) / 10);
-			const returning = last === "alone";
-			// Only a member with a clock and arrivals that can hold some delay within its reach can place
-			// the playhead: one whose own target is past it plays alone, and leaves it to the others.
-			const able =
-				!seat.apart &&
-				seat.zero !== undefined &&
-				seat.fresh !== undefined &&
-				target <= (returning ? tight : cap);
-			return {
-				member,
-				...seat,
-				target,
-				tight,
-				returning,
-				able,
-				joined: last === "joined" && member.holding,
-			};
-		});
-
-		// A new member showing video places from its arrivals once they settle, or at once while no
-		// member has settled arrivals, as when a wall starts. Any member with settled arrivals counts,
-		// audio included, so a video tile's backlog drags neither a tile playing audio alone nor, on a
-		// tab's return, the one whose audio played on. Read before any promotion, so the order of the
-		// members changes nothing.
-		const anchored = members.some((m) => m.able && m.settled);
-		for (const m of members) {
-			if (
-				m.member.standing.kind !== "new" ||
-				!m.able ||
-				!m.video ||
-				m.zero === undefined ||
-				m.fresh === undefined
-			)
-				continue;
-			if (m.settled || !anchored)
-				m.member.standing = { kind: "placed", zero: m.zero, epoch: m.epoch, place: m.fresh };
-		}
-
-		// A new member that fits places from then on, which may move the playhead: place it again until
-		// no standing moves. Standings only move from new to placed here, so this ends within a round
-		// per member.
-		for (let round = 0; ; round++) {
-			const { at, held, placers } = this.#place(members, cap);
-			let moved = false;
-			const verdicts = members.map(
-				({ member, apart, zero, fresh, epoch, settled, target, tight, returning, video, able }) => {
-					const reach = returning ? tight : cap;
-					const standing = member.standing;
-					if (apart) return { kind: "apart" } as Verdict;
-					// No clock yet, as before its catalog arrives: nowhere to place it, nothing to flag.
-					if (zero === undefined) return { kind: "waiting" } as Verdict;
-					// Its own target is past its reach: nowhere within the cap, whatever the others do, frames
-					// received or not.
-					if (target > reach) return { kind: "alone" } as Verdict;
-					if (at === undefined) return { kind: "waiting" } as Verdict;
-					// A member placing the playhead is in step exactly when it holds it. Any other is judged on
-					// its own arrivals, and one that has received nothing, as a hidden tile or captions alone,
-					// follows it. Arrivals that may still be a backlog (a new member's not yet judged on this
-					// timeline, unsettled, and later than the playhead allows; a backlog only ever reads later)
-					// don't flag it: it follows the playhead, its backlog presenting late as it lands, until
-					// they settle. The lock is the playhead in its own reference domain, from the very zero its
-					// place was read with.
-					const fits = placers.has(member)
-						? held.has(member)
-						: fresh === undefined || (fresh + target <= at && at <= fresh + reach);
-					const backlog =
-						!settled &&
-						fresh !== undefined &&
-						fresh + target > at &&
-						standing.kind === "new" &&
-						standing.judged !== epoch;
-					// A new member judged on its arrivals is past its backlog on this timeline, so the call
-					// doesn't depend on when the pass runs. One showing video that fits places from then on:
-					// its arrivals sit at or under the playhead, so they move no one.
-					if (standing.kind === "new" && fresh !== undefined && !(backlog && !fits)) {
-						if (fits && video && able) {
-							member.standing = { kind: "placed", zero, epoch, place: fresh };
-							moved = true;
-						} else member.standing = { kind: "new", judged: epoch };
-					}
-					return (fits || backlog ? { kind: "joined", lock: at + zero } : { kind: "alone" }) as Verdict;
-				},
-			);
-			if (moved && round < members.length) continue;
-			for (const [index, m] of members.entries()) {
-				m.member.holding = held.has(m.member);
-				m.member.verdict.set(verdicts[index]);
-			}
-			return;
-		}
-	}
-
-	// As a group: where the playhead goes, from `members` as this pass read them, and who holds it.
-	// Placed members showing video place it; the rest only follow it. Where none does, members without
-	// video place it from their arrivals, as an audio-only wall does.
-	#place(
-		members: {
-			member: Member;
-			able: boolean;
-			video: boolean;
-			fresh?: number;
-			target: number;
-			tight: number;
-			joined: boolean;
-			returning: boolean;
-		}[],
-		cap: number,
-	): { at?: number; held: Set<Member>; placers: Set<Member> } {
-		const shown = members.flatMap((m) => {
-			const standing = m.member.standing;
-			return m.able && standing.kind === "placed" && m.video ? [{ ...m, place: standing.place }] : [];
-		});
-		const placing = shown.length
-			? shown
-			: members.flatMap((m) => (m.able && !m.video && m.fresh !== undefined ? [{ ...m, place: m.fresh }] : []));
-		const chosen = playhead(
-			placing.map((m) => ({
-				lo: m.place + m.target,
-				hi: m.place + cap,
-				tight: m.place + m.tight,
-				joined: m.joined,
-				returning: m.returning,
-			})),
-		);
-		return {
-			at: chosen?.at,
-			held: new Set(placing.flatMap((m, index) => (chosen?.holds.has(index) ? [m.member] : []))),
-			placers: new Set(placing.map((m) => m.member)),
-		};
-	}
 
 	/**
 	 * Re-anchor playback to the next frame received. Call this at an utterance boundary

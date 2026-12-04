@@ -121,7 +121,7 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
 		delay: unknown;
 		cap: { asMillis(): number };
-		sync: { close(): void };
+		timeline: { close(): void };
 	};
 	expect(MoqSync).toBeDefined();
 	const group = new MoqSync();
@@ -135,7 +135,10 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 	group.attributeChangedCallback("cap", null, "2s");
 	expect(group.cap.asMillis()).toBe(2000);
 	expect(() => group.attributeChangedCallback("cap", null, "soon")).toThrow('cap="soon"');
-	group.sync.close();
+	// Above zero and no longer than a lone player's longest delay.
+	for (const out of ["0ms", "30s"]) expect(() => group.attributeChangedCallback("cap", null, out)).toThrow("at most");
+	expect(group.cap.asMillis()).toBe(2000);
+	group.timeline.close();
 });
 
 test("<moq-sync> reflects its delay and cap to its attributes, however they are set, so markup never goes stale", async () => {
@@ -202,7 +205,7 @@ test("<moq-sync> lays out as its children by default, which any page CSS overrid
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
 		style: { display?: string };
 		shadowRoot: { children: { tag?: string }[]; adoptedStyleSheets: Sheet[] };
-		sync: { close(): void };
+		timeline: { close(): void };
 	};
 	// Its children render through a slot, under a `:host` default that any rule the page sets on
 	// `<moq-sync>` beats, in any cascade layer, so nothing is written to the page's own styles.
@@ -218,7 +221,7 @@ test("<moq-sync> lays out as its children by default, which any page CSS overrid
 	// One sheet per document, shared by every `<moq-sync>` in it.
 	expect(grid.shadowRoot.adoptedStyleSheets[0]).toBe(plain.shadowRoot.adoptedStyleSheets[0]);
 
-	for (const group of [grid, plain]) group.sync.close();
+	for (const group of [grid, plain]) group.timeline.close();
 });
 
 test("a delay refused inside <moq-sync> plays alone, reported, until the element leaves it", async () => {
@@ -226,14 +229,14 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 	const reported: unknown[] = [];
 	const report = globalThis.reportError;
 	globalThis.reportError = (error: unknown) => reported.push(error);
-	const MoqSync = registry.get("moq-sync") as unknown as new () => { sync: { close(): void } };
+	const MoqSync = registry.get("moq-sync") as unknown as new () => { timeline: { close(): void } };
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
 		assignedSlot?: unknown;
 		connection: { enabled: { peek(): boolean } };
 		sync: {
-			in: { sync: { peek(): unknown } };
-			out: { error: { peek(): Error | undefined }; outOfSync: { peek(): boolean } };
+			in: { timeline: { peek(): unknown } };
+			out: { timeline: { peek(): { kind: string; error?: Error } } };
 		};
 		delay: unknown;
 		getAttribute(name: string): string | null;
@@ -253,11 +256,11 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		await yieldNow();
 		expect(watch.delay).toBe("instant");
 		expect(watch.connection.enabled.peek()).toBe(true);
-		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
-		expect(watch.sync.out.outOfSync.peek()).toBe(true);
+		expect(watch.sync.out.timeline.peek().error?.message).toContain('"instant"');
+		expect(watch.sync.out.timeline.peek().kind).toBe("apart");
 		// The page styles the attribute, so that is what must say so.
 		expect(watch.getAttribute("out-of-sync")).toBe("");
-		expect(reported).toEqual([watch.sync.out.error.peek()]);
+		expect(reported).toEqual([watch.sync.out.timeline.peek().error]);
 
 		// Rendered in a component's shadow root, inside the group: it still finds it.
 		const outside = { parentElement: null, getRootNode: () => document };
@@ -267,7 +270,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		(watch as unknown as { root: unknown }).root = { host };
 		watch.connectedCallback();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
 		(watch as unknown as { root: unknown }).root = undefined;
 
 		// Slotted into a component whose shadow root holds the group: it finds it through its slot,
@@ -277,7 +280,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		watch.assignedSlot = { parentElement: group, getRootNode: () => ({ host: outside }) };
 		watch.connectedCallback();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
 		watch.assignedSlot = undefined;
 
 		// Moved out of the group, nothing refuses it.
@@ -285,27 +288,27 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		watch.parentElement = null;
 		watch.connectedCallback();
 		await yieldNow();
-		expect(watch.sync.out.error.peek()).toBeUndefined();
-		expect(watch.sync.out.outOfSync.peek()).toBe(false);
+		expect(watch.sync.out.timeline.peek().error).toBeUndefined();
+		expect(watch.sync.out.timeline.peek().kind).toBe("none");
 		expect(watch.getAttribute("out-of-sync")).toBeNull();
 	} finally {
 		globalThis.reportError = report;
 		watch.disconnectedCallback();
 		watch.signals.close();
-		group.sync.close();
+		group.timeline.close();
 	}
 });
 
 test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders after it connected", async () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
-		sync: { close(): void };
+		timeline: { close(): void };
 		listeners: Map<string, (event: unknown) => void>;
 	};
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
 		assignedSlot?: unknown;
-		sync: { in: { sync: { peek(): unknown } } };
+		sync: { in: { timeline: { peek(): unknown } } };
 		connectedCallback(): void;
 		disconnectedCallback(): void;
 		signals: { close(): void };
@@ -317,30 +320,30 @@ test("a <moq-watch> joins its <moq-sync> when the slot it is assigned to renders
 		watch.parentElement = { parentElement: null, getRootNode: () => document };
 		watch.connectedCallback();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBeUndefined();
+		expect(watch.sync.in.timeline.peek()).toBeUndefined();
 
 		// The component renders `<moq-sync><slot>`: the slot's assignment changes, and the group hears it.
 		watch.assignedSlot = { parentElement: group, getRootNode: () => document };
 		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [watch] } });
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
 	} finally {
 		watch.disconnectedCallback();
 		watch.signals.close();
-		group.sync.close();
+		group.timeline.close();
 	}
 });
 
 test("a <moq-watch> in a slotted component's shadow root joins late, and leaves when its <moq-sync> goes", async () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
-		sync: { close(): void };
+		timeline: { close(): void };
 		listeners: Map<string, (event: unknown) => void>;
 		disconnectedCallback(): void;
 	};
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
-		sync: { in: { sync: { peek(): unknown } } };
+		sync: { in: { timeline: { peek(): unknown } } };
 		connectedCallback(): void;
 		disconnectedCallback(): void;
 		signals: { close(): void };
@@ -358,35 +361,35 @@ test("a <moq-watch> in a slotted component's shadow root joins late, and leaves 
 		(watch as unknown as { getRootNode(): unknown }).getRootNode = () => shadow;
 		watch.connectedCallback();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBeUndefined();
+		expect(watch.sync.in.timeline.peek()).toBeUndefined();
 
 		// The wall renders `<moq-sync><slot>` later: the slot it hears about holds only `<x-tile>`.
 		tile.assignedSlot = { parentElement: group, getRootNode: () => document };
 		group.listeners.get("slotchange")?.({ target: { assignedElements: () => [tile] } });
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
 
 		// The wall drops its `<moq-sync>` for a bare slot, the player staying connected: it plays alone.
 		tile.assignedSlot = undefined;
 		group.disconnectedCallback();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBeUndefined();
+		expect(watch.sync.in.timeline.peek()).toBeUndefined();
 	} finally {
 		watch.disconnectedCallback();
 		watch.signals.close();
-		group.sync.close();
+		group.timeline.close();
 	}
 });
 
 test("a <moq-watch> under a detached <a href> isn't mistaken for one in a shadow root", async () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
-		sync: { close(): void };
+		timeline: { close(): void };
 		disconnectedCallback(): void;
 	};
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
-		sync: { in: { sync: { peek(): unknown } } };
+		sync: { in: { timeline: { peek(): unknown } } };
 		connectedCallback(): void;
 		disconnectedCallback(): void;
 		signals: { close(): void };
@@ -405,24 +408,24 @@ test("a <moq-watch> under a detached <a href> isn't mistaken for one in a shadow
 		watch.parentElement = link;
 		expect(() => group.disconnectedCallback()).not.toThrow();
 		await yieldNow();
-		expect(watch.sync.in.sync.peek()).toBeUndefined();
+		expect(watch.sync.in.timeline.peek()).toBeUndefined();
 	} finally {
 		watch.disconnectedCallback();
 		watch.signals.close();
-		group.sync.close();
+		group.timeline.close();
 	}
 });
 
 test("a <moq-sync> closed and then connected again holds its players in a fresh group", async () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
-		sync: { close(): void; out: { delay: { peek(): unknown } } };
+		timeline: { close(): void };
 		connectedCallback(): void;
 		close(): void;
 	};
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: unknown;
-		sync: { in: { sync: { peek(): unknown } } };
+		sync: { in: { timeline: { peek(): unknown } } };
 		connectedCallback(): void;
 		disconnectedCallback(): void;
 		signals: { close(): void };
@@ -434,15 +437,15 @@ test("a <moq-sync> closed and then connected again holds its players in a fresh 
 		watch.parentElement = group;
 		watch.connectedCallback();
 		await yieldNow();
-		const first = group.sync;
-		expect(watch.sync.in.sync.peek()).toBe(first);
+		const first = group.timeline;
+		expect(watch.sync.in.timeline.peek()).toBe(first);
 
 		// A framework's cleanup closes it, then mounts the same node again.
 		group.close();
 		group.connectedCallback();
 		await yieldNow();
-		expect(group.sync).not.toBe(first);
-		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		expect(group.timeline).not.toBe(first);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
 	} finally {
 		watch.disconnectedCallback();
 		watch.signals.close();

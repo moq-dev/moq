@@ -19,22 +19,22 @@ test("Player refuses the renamed reload, announced, and buffer inputs", () => {
 	expect(() => new Player({ buffer: 1000 } as never)).toThrow("`buffer` was renamed to `lookahead`");
 });
 
-test("Player links to a shared sync through its catalog clock, and plays alone without one", async () => {
-	const { Sync } = await import("./sync.ts");
-	const group = new Sync();
+test("Player links to a timeline through its catalog clock, and plays apart without one", async () => {
+	const { Timeline } = await import("./timeline.ts");
+	const group = new Timeline();
 	const clock = { wall: Catalog.u53(1_000_000), timescale: 1_000_000 };
-	const timed = new Player({ catalogFormat: "manual", catalog: { sync: { clock } }, sync: group });
-	const untimed = new Player({ catalogFormat: "manual", catalog: {}, sync: group });
+	const timed = new Player({ catalogFormat: "manual", catalog: { sync: { clock } }, timeline: group });
+	const untimed = new Player({ catalogFormat: "manual", catalog: {}, timeline: group });
 	const alone = new Player({ catalogFormat: "manual", catalog: { sync: { clock } } });
 	try {
 		await flush();
 		expect(timed.sync.in.clock.peek()).toEqual(clock);
-		expect(timed.sync.out.outOfSync.peek()).toBe(false);
+		expect(timed.sync.out.timeline.peek()).toEqual({ kind: "joined" });
 		// A catalog without a clock plays apart at once, before it subscribes at the group's delay.
 		expect(untimed.sync.in.clock.peek()).toBeNull();
-		expect(untimed.sync.out.outOfSync.peek()).toBe(true);
-		expect(alone.sync.in.sync.peek()).toBeUndefined();
-		expect(alone.sync.out.outOfSync.peek()).toBe(false);
+		expect(untimed.sync.out.timeline.peek()).toEqual({ kind: "apart" });
+		expect(alone.sync.in.timeline.peek()).toBeUndefined();
+		expect(alone.sync.out.timeline.peek()).toEqual({ kind: "none" });
 	} finally {
 		for (const player of [timed, untimed, alone]) player.close();
 		group.close();
@@ -240,121 +240,5 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		viewers.close();
 		if (context) Object.defineProperty(globalThis, "AudioContext", context);
 		else delete (globalThis as { AudioContext?: unknown }).AudioContext;
-	}
-});
-
-// The decoder latching a failure is covered in video/decoder.test.ts; the player reads `failed`.
-test("Player keeps placing its group's playhead through an outgoing rendition's error", async () => {
-	using _decoders = stubSupport({ video: () => true, audio: () => true });
-	const catalog = {
-		video: {
-			renditions: {
-				"360p": Catalog.VideoConfigSchema.parse({
-					codec: "avc1.640028",
-					container: { kind: "legacy" },
-					codedWidth: 640,
-					codedHeight: 360,
-				}),
-			},
-		},
-	};
-	const player = new Player({
-		name: Path.from("live"),
-		catalogFormat: "manual",
-		catalog,
-		video: { visible: "always" },
-	});
-	try {
-		// Waits on the config itself, not on any clock: the test runner's timeout bounds it.
-		const config = player.video.source.out.config;
-		while (config.peek() === undefined) await config.changed();
-		expect(player.video.source.out.config.peek()).toBeDefined();
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-
-		// An outgoing rendition's error, which the selected one playing clears: video still shows.
-		(player.video.out.error as Signal<Error | undefined>).set(new DOMException("invalid", "EncodingError"));
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-	} finally {
-		player.close();
-	}
-});
-
-test("Player keeps placing its group's playhead while its catalog is gone, and lets go when it has no video", async () => {
-	using _decoders = stubSupport({ video: () => true, audio: () => true });
-	const video = Catalog.VideoConfigSchema.parse({
-		codec: "avc1.640028",
-		container: { kind: "legacy" },
-		codedWidth: 640,
-		codedHeight: 360,
-	});
-	const catalog = new Signal<Catalog.Root | undefined>({ video: { renditions: { "360p": video } } } as Catalog.Root);
-	const player = new Player({
-		name: Path.from("live"),
-		catalogFormat: "manual",
-		catalog,
-		video: { visible: "always" },
-	});
-	try {
-		const config = player.video.source.out.config;
-		while (config.peek() === undefined) await config.changed();
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-
-		// A publisher restart withdraws the catalog until the new one arrives: the tile still shows
-		// video, so the member keeps its place on the group's timeline.
-		catalog.set(undefined);
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-
-		// A catalog without video: nothing to show, so it only follows the playhead.
-		catalog.set({} as Catalog.Root);
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(false);
-	} finally {
-		player.close();
-	}
-});
-
-test("Player keeps placing its group's playhead while a returning catalog's video is still being probed", async () => {
-	let release: (supported: boolean) => void = () => {};
-	let held = false;
-	using _decoders = stubSupport({
-		video: () => (held ? new Promise<boolean>((resolve) => (release = resolve)) : true),
-		audio: () => true,
-	});
-	const rendition = (codec: string) =>
-		Catalog.VideoConfigSchema.parse({ codec, container: { kind: "legacy" }, codedWidth: 640, codedHeight: 360 });
-	const catalog = new Signal<Catalog.Root | undefined>({
-		video: { renditions: { a: rendition("avc1.640028") } },
-	} as Catalog.Root);
-	const player = new Player({
-		name: Path.from("live"),
-		catalogFormat: "manual",
-		catalog,
-		video: { visible: "always" },
-	});
-	try {
-		const config = player.video.source.out.config;
-		while (config.peek() === undefined) await config.changed();
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-
-		// The publisher restarts: its catalog goes, then returns with a rendition still to be probed.
-		held = true;
-		catalog.set(undefined);
-		await flush();
-		catalog.set({ video: { renditions: { b: rendition("avc1.64002a") } } } as Catalog.Root);
-		await flush();
-		expect(player.video.source.pending.peek()).toBe(true);
-		expect(player.sync.in.video.peek()).toBe(true);
-
-		release(true);
-		while (config.peek() === undefined) await config.changed();
-		await flush();
-		expect(player.sync.in.video.peek()).toBe(true);
-	} finally {
-		player.close();
 	}
 });

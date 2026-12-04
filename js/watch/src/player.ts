@@ -5,8 +5,9 @@ import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import * as Audio from "./audio/index.ts";
 import { Broadcast, type CatalogFormat } from "./broadcast.ts";
-import { type Delay, STRETCH, Sync, type SyncInput } from "./sync.ts";
+import { type Delay, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
+import type { Timeline } from "./timeline.ts";
 import * as Video from "./video/index.ts";
 import { holdViewer } from "./viewer.ts";
 
@@ -33,11 +34,10 @@ export type PlayerInput = {
 	/** How far audio may trail the clock before it skips onto it; zero turns the time stretch off. */
 	stretch: Getter<Duration>;
 	/**
-	 * A shared {@link Sync} to play in step with other players on, aligned through each broadcast's
-	 * catalog `sync.clock`, or none to play alone. `player.sync` stays this player's own clock, which
-	 * links to it. See {@link SyncInput.sync}.
+	 * A {@link Timeline} to play in step with other players on, aligned through each broadcast's
+	 * catalog `sync.clock`, or none to play alone. `player.sync.out.timeline` reads where it stands.
 	 */
-	sync: Getter<Sync | undefined>;
+	timeline: Getter<Timeline | undefined>;
 	/** Video rendition and canvas output. */
 	video: {
 		/** Desired video rendition or quality limits. */
@@ -107,7 +107,7 @@ export class Player {
 	};
 	/** Broadcast subscription and effective catalog. */
 	readonly broadcast: Broadcast;
-	/** This player's own audio, video, and caption clock, which links to the shared `sync` input when set. */
+	/** This player's audio, video, and caption clock, which links to the `timeline` input when set. */
 	readonly sync: Sync;
 	/** Selected caption rendition. */
 	readonly text: Text.Source;
@@ -127,8 +127,6 @@ export class Player {
 	#audioEnabled = new Signal(false);
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
-	// Whether this tile shows video, which the group's playhead is placed from. Written once the decoder exists.
-	#shows = new Signal(true);
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
@@ -147,7 +145,7 @@ export class Player {
 			delay: getter(props.delay ?? "auto"),
 			lookahead: getter(props.lookahead ?? Duration.ZERO),
 			stretch: getter(props.stretch ?? STRETCH),
-			sync: getter(props.sync),
+			timeline: getter(props.timeline),
 			video: {
 				target: getter<Video.Target | undefined>(props.video?.target),
 				canvas: getter(props.video?.canvas),
@@ -195,14 +193,13 @@ export class Player {
 			delay: this.in.delay,
 			lookahead: this.in.lookahead,
 			stretch: this.in.stretch,
-			sync: this.in.sync,
-			// Every rendition shares the root catalog's timeline, includes too.
-			// `null` once a catalog without a clock arrived, so a group knows at once this member plays apart.
+			timeline: this.in.timeline,
+			// Every rendition shares the root catalog's clock, includes too. `null` once a catalog without
+			// one arrived, so a timeline knows at once this member plays apart.
 			clock: this.#signals.computed((effect) => {
 				const catalog = effect.get(this.broadcast.out.catalog);
 				return catalog === undefined ? undefined : (catalog.sync?.clock ?? null);
 			}),
-			video: this.#shows,
 		});
 		this.#signals.cleanup(() => this.sync.close());
 
@@ -285,21 +282,6 @@ export class Player {
 				effect.get(audioSource.out.config) !== undefined &&
 				!effect.get(this.audio.out.ended);
 			this.#tail.set(video || audio);
-		});
-
-		// Only a member showing video places a group's playhead; audio or captions alone follow it. A
-		// failed decoder shows nothing until another source is selected, so it lets go too. A catalog
-		// gone, as while its publisher restarts, or one whose video is still being probed says nothing
-		// about video yet: the tile still shows it.
-		this.#signals.run((effect) => {
-			const catalog = effect.get(this.broadcast.out.catalog);
-			const known = catalog !== undefined && !effect.get(videoSource.pending);
-			const video =
-				effect.get(this.#videoEnabled) &&
-				(!known || effect.get(videoSource.out.config) !== undefined) &&
-				!effect.get(this.video.out.ended) &&
-				!effect.get(this.video.failed);
-			this.#shows.set(video);
 		});
 
 		this.#signals.run((effect) => {

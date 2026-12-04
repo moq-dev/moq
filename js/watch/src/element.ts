@@ -16,8 +16,9 @@ import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast
 import { formatDuration, parseDuration } from "./duration.ts";
 import { checkName, Echo } from "./echo.ts";
 import { Player } from "./player.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "./sync.ts";
+import { DELAY_MAX, type Delay, STRETCH, type Sync } from "./sync.ts";
 import type * as Text from "./text/index.ts";
+import { Timeline, type TimelineDelay } from "./timeline.ts";
 import type * as Video from "./video/index.ts";
 
 function invalidAttribute(name: string, value: unknown, expected: string, element = "moq-watch"): Error {
@@ -276,8 +277,8 @@ export default class MoqWatch extends HTMLElement {
 	#captionsOverlay = new Signal<HTMLElement | undefined>(undefined);
 	#captionsOverlayEl?: HTMLDivElement;
 
-	// The enclosing `<moq-sync>`'s clock, while connected inside one.
-	#shared = new Signal<Sync | undefined>(undefined);
+	// The enclosing `<moq-sync>`'s timeline, while connected inside one.
+	#timeline = new Signal<Timeline | undefined>(undefined);
 
 	// Whether the element is connected to a document.
 	#connected = false;
@@ -311,7 +312,7 @@ export default class MoqWatch extends HTMLElement {
 			follow: this.#follow,
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
-			sync: this.#shared,
+			timeline: this.#timeline,
 			...this.controls,
 			video: {
 				...this.controls.video,
@@ -371,12 +372,12 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
 		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
 
-		// Styleable state, not a setting: never observed, so it needs no reflection guard.
-		this.signals.run((effect) => this.toggleAttribute("out-of-sync", effect.get(this.sync.out.outOfSync)));
-		// A `<moq-sync>` refused this element's own delay or lookahead: it plays alone, and says why.
+		// Styleable state, not a setting: never observed, so it needs no reflection guard. A `<moq-sync>`
+		// that refused this element's own delay or lookahead says why.
 		this.signals.run((effect) => {
-			const error = effect.get(this.sync.out.error);
-			if (error) reportError(error);
+			const timeline = effect.get(this.sync.out.timeline);
+			this.toggleAttribute("out-of-sync", timeline.kind === "apart");
+			if (timeline.kind === "apart" && timeline.error) reportError(timeline.error);
 		});
 	}
 
@@ -444,8 +445,7 @@ export default class MoqWatch extends HTMLElement {
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		connectedWatches.add(this);
-		const group = enclosingSync(this);
-		this.#shared.set(group?.sync);
+		this.#timeline.set(enclosingSync(this)?.timeline);
 		this.#update();
 		this.style.display = "block";
 		this.style.position = "relative";
@@ -470,7 +470,7 @@ export default class MoqWatch extends HTMLElement {
 	 * @internal
 	 */
 	relink(): void {
-		if (this.#connected) this.#shared.set(enclosingSync(this)?.sync);
+		if (this.#connected) this.#timeline.set(enclosingSync(this)?.timeline);
 	}
 
 	/** Called by the browser when the element leaves its document. */
@@ -479,7 +479,7 @@ export default class MoqWatch extends HTMLElement {
 		this.#unmount = undefined;
 		this.#connected = false;
 		connectedWatches.delete(this);
-		this.#shared.set(undefined);
+		this.#timeline.set(undefined);
 		this.#update();
 	}
 
@@ -808,7 +808,7 @@ export default class MoqWatch extends HTMLElement {
 const SYNC_OBSERVED = ["delay", "cap"] as const;
 
 // Parse a `<moq-sync>` delay: as `<moq-watch>`'s, except "instant", which a shared timeline can't honor.
-function parseGroupDelay(value: string | null): Exclude<Delay, "instant"> {
+function parseGroupDelay(value: string | null): TimelineDelay {
 	if (value === null) return "auto";
 	const trimmed = value.trim();
 	if (trimmed === "auto") return trimmed;
@@ -817,12 +817,20 @@ function parseGroupDelay(value: string | null): Exclude<Delay, "instant"> {
 	throw invalidAttribute("delay", value, '"auto" or a duration like "300ms"', "moq-sync");
 }
 
-// Parse the `cap` attribute: a duration, or the default when absent.
+// Parse the `cap` attribute: a duration above zero and at most 10 s, or the default when absent.
 function parseCap(value: string | null): Duration {
 	if (value === null) return DELAY_MAX;
 	const parsed = parseDuration(value);
-	if (parsed !== undefined) return parsed;
-	throw invalidAttribute("cap", value, 'a duration like "10s"', "moq-sync");
+	if (parsed !== undefined) return checkCap(parsed, value);
+	throw invalidAttribute("cap", value, CAP_EXPECTED, "moq-sync");
+}
+
+const CAP_EXPECTED = `a duration above zero and at most ${formatDuration(DELAY_MAX)}, like "5s"`;
+
+// A cap past the longest delay a lone player holds would have members hold more than one could.
+function checkCap(cap: Duration, value: unknown): Duration {
+	if (cap.isZero() || cap.gt(DELAY_MAX)) throw invalidAttribute("cap", value, CAP_EXPECTED, "moq-sync");
+	return cap;
 }
 
 // The `<moq-sync>` holding `element` in the flat tree, as rendered: through the slot a component
@@ -868,21 +876,24 @@ export class MoqSync extends HTMLElement {
 
 	/** The group's settings, which its members' own `delay` gives way to. */
 	readonly controls = {
-		delay: new Signal<Exclude<Delay, "instant">>("auto"),
+		delay: new Signal<TimelineDelay>("auto"),
 		cap: new Signal<Duration>(DELAY_MAX),
 	};
 
-	#sync = this.#open();
-	// Whether `close()` ended `#sync`, which a later connect then replaces.
+	#timeline = this.#open();
+	// Whether `close()` ended `#timeline`, which a later connect then replaces.
 	#closed = false;
 
-	/** The shared clock every enclosed `<moq-watch>` joins: a fresh one once connected again after `close()`. */
-	get sync(): Sync {
-		return this.#sync;
+	/**
+	 * The timeline every enclosed `<moq-watch>` joins: a fresh one once connected again after
+	 * `close()`, so a script holding one re-reads it then.
+	 */
+	get timeline(): Timeline {
+		return this.#timeline;
 	}
 
-	#open(): Sync {
-		return new Sync({ delay: this.controls.delay, cap: this.controls.cap });
+	#open(): Timeline {
+		return new Timeline({ delay: this.controls.delay, cap: this.controls.cap });
 	}
 
 	// Reflects the controls back to their attributes, whoever writes them, from the first connect on.
@@ -915,7 +926,7 @@ export class MoqSync extends HTMLElement {
 		// Mounted again after `close()`, as a framework's cleanup and remount: a closed clock syncs no one.
 		if (this.#closed) {
 			this.#closed = false;
-			this.#sync = this.#open();
+			this.#timeline = this.#open();
 		}
 		// A `<moq-sync>` rendered around players already connected, as a component's new template, and
 		// the players of a group opened again.
@@ -942,7 +953,7 @@ export class MoqSync extends HTMLElement {
 	close(): void {
 		this.#signals?.close();
 		this.#signals = undefined;
-		this.#sync.close();
+		this.#timeline.close();
 		this.#closed = true;
 	}
 
@@ -965,11 +976,11 @@ export class MoqSync extends HTMLElement {
 	}
 
 	/** How far the group trails its members' live edge: `"auto"` holds each member's own measured target. */
-	get delay(): Exclude<Delay, "instant"> {
+	get delay(): TimelineDelay {
 		return this.controls.delay.peek();
 	}
 
-	set delay(value: Exclude<Delay, "instant">) {
+	set delay(value: TimelineDelay) {
 		if (!Duration.is(value) && typeof value !== "string")
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
 		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
@@ -977,14 +988,14 @@ export class MoqSync extends HTMLElement {
 		this.#accept("delay", true);
 	}
 
-	/** The most a member may trail its own earliest arrival to stay in step (default: 10 s). */
+	/** The most a member may trail its own earliest arrival to stay in step (default and most: 10 s). */
 	get cap(): Duration {
 		return this.controls.cap.peek();
 	}
 
 	set cap(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
-		this.controls.cap.set(value);
+		this.controls.cap.set(checkCap(value, formatDuration(value)));
 		this.#accept("cap", true);
 	}
 

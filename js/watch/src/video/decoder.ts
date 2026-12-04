@@ -164,12 +164,6 @@ export class Decoder {
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
-	/**
-	 * Whether a fatal failure is latched on the selected source, which shows nothing until another is
-	 * selected. Unlike `out.error`, never an outgoing rendition's.
-	 * @internal
-	 */
-	readonly failed: Getter<boolean> = new Derived([this.#selection], (selection) => selection.kind === "failed");
 	// The active track's arrival estimate from its container consumer.
 	#spread = new Signal<Duration | undefined>(undefined);
 	// The path of the media the last rendition read, and its identity. Every handle to one identity
@@ -228,7 +222,7 @@ export class Decoder {
 			const complete = finish !== undefined || effect.get(active.complete);
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
-		this.#clock = this.sync.track({ target, startup });
+		this.#clock = this.sync.track({ target, startup, video: true });
 		this.#signals.cleanup(() => this.#clock.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -1020,7 +1014,9 @@ class Rendition {
 		if (decoder.state === "configured") await decoder.flush();
 		const last = this.#submitted;
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
-		if (!effect.abort.aborted) this.finish.set("played");
+		if (effect.abort.aborted) return;
+		this.finish.set("played");
+		this.clock.finish();
 	}
 
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture

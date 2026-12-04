@@ -1082,7 +1082,9 @@ export class Decoder {
 		const end = written();
 		this.#declare(end ?? 0);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
-		if (!effect.abort.aborted) this.#finish.set("played");
+		if (effect.abort.aborted) return;
+		this.#finish.set("played");
+		this.#track.finish();
 	}
 
 	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.
