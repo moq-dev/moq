@@ -796,7 +796,7 @@ fn a_rejection_reaches_the_peer() {
 		.block_on(async move {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
-			within(&handle, "the rejection to be delivered", request.reject(404))
+			within(&handle, "the rejection to be delivered", request.reject(http::StatusCode::NOT_FOUND))
 				.await
 				.expect("reject");
 		})
@@ -821,8 +821,8 @@ fn a_rejection_refuses_non_error_statuses() {
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
 	let addr = endpoint.local_addr();
-	// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-	for status in [100, 200, 204, 302, 600, 99] {
+	// 600 is a valid HTTP status, but no error.
+	for status in [100, 200, 204, 302, 600] {
 		let client = tokio_client_err(format!("https://{addr}/nope"));
 		worker
 			.block_on(async {
@@ -830,7 +830,9 @@ fn a_rejection_refuses_non_error_statuses() {
 				let watch = conn.clone();
 				let request = quic::web::Request::accept(conn).await.unwrap();
 				assert!(matches!(
-					request.reject(status).now_or_never(),
+					request
+						.reject(http::StatusCode::from_u16(status).unwrap())
+						.now_or_never(),
 					Some(Err(quic::web::Error::Handshake(quic::web::HandshakeError::Status(_))))
 				));
 				watch.closed().await;

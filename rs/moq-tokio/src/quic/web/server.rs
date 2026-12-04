@@ -1,5 +1,11 @@
 use crate::quic::web::{ConnectRequest, ConnectResponse, Connecting, Error, HandshakeError, Session, Settings};
 
+/// How long [`Request::reject`] waits for the peer to acknowledge its response.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `H3_NO_ERROR`, for closing a connection that did what it came to do.
+const H3_NO_ERROR: u32 = 0x0100;
+
 /// A mostly complete WebTransport handshake, just awaiting the server's decision on whether to
 /// accept or reject the session based on the URL.
 pub struct Request {
@@ -42,13 +48,21 @@ impl Request {
 		Ok(Session::new(self.conn, self.settings, connect))
 	}
 
-	/// Reject the session with a 4xx or 5xx HTTP status code.
-	pub async fn reject(self, status: u16) -> Result<(), Error> {
-		let code = http::StatusCode::from_u16(status)
-			.ok()
-			.filter(|code| code.is_client_error() || code.is_server_error())
-			.ok_or(HandshakeError::Status(status))?;
-		self.connect.reject(code).await?;
+	/// Reject the session with a 4xx or 5xx response, which may carry headers such as
+	/// `Retry-After`.
+	///
+	/// Returns once the peer has the response, or after a grace period if it never
+	/// acknowledges it, and closes the connection. The HTTP/3 control streams stay open until
+	/// then: RFC 9114 makes closing one a connection error, which would hide the status.
+	pub async fn reject(self, response: impl Into<ConnectResponse>) -> Result<(), Error> {
+		let response = response.into();
+		if !response.status.is_client_error() && !response.status.is_server_error() {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		let finished = self.connect.reject(response).await?;
+		// Either way the connection closes next; a peer that never acknowledges idles out.
+		let _ = kio::clock::timeout(CLOSE_GRACE, finished).await;
+		self.conn.close(H3_NO_ERROR.into(), "");
 		Ok(())
 	}
 

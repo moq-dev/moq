@@ -1105,16 +1105,10 @@ pub struct Options {
 	/// dialed links only on [`Cluster::close`].
 	pub shutdown: Option<crate::shutdown::Observer>,
 
-	/// How peers are reached in place of the network, for tests on `kio::clock::sim`:
-	/// every peer dial becomes a [`Dial`](moq_tokio::sim::Dial) the test routes.
-	/// `None` dials over sockets.
+	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
+	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
 	#[cfg(feature = "test-support")]
-	pub network: Option<moq_tokio::sim::Network>,
-
-	/// The simulated host peer dials bind on, for tests over QUIC on `kio::clock::sim`;
-	/// see [`moq_tokio::client::Config::sim`]. `None` binds UDP sockets.
-	#[cfg(feature = "test-support")]
-	pub sim: Option<moq_tokio::quic::driver::sim::Host>,
+	pub sim: Option<moq_tokio::client::Sim>,
 }
 
 impl Options {
@@ -1570,12 +1564,9 @@ pub(crate) struct Shared {
 	/// clone and every future holding one would copy it, on the stack in debug builds.
 	connect: Option<Arc<moq_tokio::connect::Config>>,
 	quic: Option<Arc<moq_tokio::quic::Config>>,
-	/// Where peer dials go in place of the network; see [`Options::network`].
+	/// What peer dials go from in place of real sockets; see [`Options::sim`].
 	#[cfg(feature = "test-support")]
-	network: Option<moq_tokio::sim::Network>,
-	/// The simulated host peer dials bind on; see [`Options::sim`].
-	#[cfg(feature = "test-support")]
-	sim: Option<moq_tokio::quic::driver::sim::Host>,
+	sim: Option<moq_tokio::client::Sim>,
 	/// The client static and API peers share when the template binds a fixed
 	/// `[connect]` port, so that port stays the cluster's egress port. Otherwise
 	/// `None`, and every session builds its own client on an ephemeral port. Built
@@ -1697,8 +1688,6 @@ impl Cluster {
 			stats_hold,
 			shutdown,
 			#[cfg(feature = "test-support")]
-			network,
-			#[cfg(feature = "test-support")]
 			sim,
 		} = options;
 		let deprecated = config.deprecated();
@@ -1759,8 +1748,6 @@ impl Cluster {
 				config,
 				connect: None,
 				quic: None,
-				#[cfg(feature = "test-support")]
-				network,
 				#[cfg(feature = "test-support")]
 				sim,
 				dial: None,
@@ -2782,7 +2769,6 @@ impl Cluster {
 		#[cfg(feature = "test-support")]
 		{
 			config.sim = self.shared.sim.clone();
-			config.network = self.shared.network.clone();
 		}
 		Ok(config.init()?)
 	}

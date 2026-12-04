@@ -71,7 +71,7 @@ impl Dial {
 				connect.tls.fingerprint = fingerprints.clone();
 				let mut config = moq_tokio::client::Config::default();
 				config.connect = connect;
-				config.sim = Some(network.host(host));
+				config.sim = Some(moq_tokio::client::Sim::Host(network.host(host)));
 				config.init().expect("init client").with_reconnect(false)
 			}
 		}

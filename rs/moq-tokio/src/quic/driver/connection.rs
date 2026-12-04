@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot, send,
 	udp_transmit,
 };
 pub use kuic::connection::{Error, Stats};
@@ -489,16 +489,14 @@ impl Connection {
 	///
 	/// # Panics
 	/// - when `options.group` belongs to another connection
-	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
+	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		let options = options.to_quic(&self.0.0);
 		let conn = &mut *self.0.state.lock();
-		if let Some(x) = conn.error() {
-			return Err(send::Error::Connection(x));
-		}
 		match conn.inner.datagrams().send(data, options) {
 			Ok(()) => Ok(()),
-			Err(kuic::datagram::Error::TooLarge) => Err(send::Error::TooLarge),
-			Err(_) => Err(send::Error::Unsupported),
+			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
+			Err(kuic::datagram::Error::Unsupported) => Err(datagram::Error::Unsupported),
+			Err(kuic::datagram::Error::ConnectionLost) => Err(datagram::Error::Connection(conn.lost())),
 		}
 	}
 

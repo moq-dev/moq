@@ -466,19 +466,13 @@ impl std::fmt::Debug for Group {
 	}
 }
 
-/// Errors from sending on a stream or as a datagram.
+/// Errors from sending on a stream.
 #[derive(Debug, thiserror::Error, Clone)]
 #[non_exhaustive]
 pub enum Error {
 	/// The peer is no longer accepting data on this stream, with its application error code.
 	#[error("sending stopped by peer: error {0}")]
 	Stopped(VarInt),
-	/// The datagram is larger than the connection can send.
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer.
-	#[error("datagrams unsupported")]
-	Unsupported,
 	/// The connection was lost.
 	#[error("connection lost: {0}")]
 	Connection(#[from] ConnectionError),
@@ -488,8 +482,6 @@ impl From<Error> for std::io::Error {
 	fn from(x: Error) -> Self {
 		let kind = match x {
 			Error::Stopped(_) => std::io::ErrorKind::ConnectionReset,
-			Error::TooLarge => std::io::ErrorKind::InvalidInput,
-			Error::Unsupported => std::io::ErrorKind::Unsupported,
 			Error::Connection(_) => std::io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, x)
@@ -502,7 +494,6 @@ impl From<Error> for ConnectionError {
 		match err {
 			Error::Stopped(code) => Self::Stop(code.into_inner()),
 			Error::Connection(err) => err,
-			err => Self::Quic(err.to_string()),
 		}
 	}
 }

@@ -66,10 +66,10 @@ impl Connecting {
 		})
 	}
 
-	pub async fn reject(self, status: http::StatusCode) -> Result<(), super::Error> {
-		let connect = self.respond(status).await?;
-		connect.send.finish();
-		Ok(())
+	/// Send an error response, returning its finished stream to wait on its delivery.
+	pub async fn reject(self, response: ConnectResponse) -> Result<crate::quic::driver::send::Finished, super::Error> {
+		let connect = self.respond(response).await?;
+		Ok(connect.send.finish())
 	}
 }
 
