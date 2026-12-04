@@ -1064,7 +1064,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 			false => {
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				let key = crate::start::key(&track, Timestamp::from_millis(stamps[0]).unwrap()).unwrap();
-				requests.drop_groups(from..key);
+				requests.drop_groups(from..key).unwrap();
 				Lazy::creating(&track, &requests)
 			}
 		};
@@ -4175,54 +4175,56 @@ async fn export_rejects_si_pid_on_the_pmt() {
 /// An SI PID that equals an elementary-stream PID would interleave tables with media.
 #[tokio::test(start_paused = true)]
 async fn export_rejects_si_pid_on_an_elementary_stream() {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let mut catalog = crate::catalog::Producer::new(
-		&mut broadcast,
-		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
-	)
-	.unwrap();
-
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
+	for pid in [1, 0x0f, 0x101] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let mut catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 		)
 		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		cfg.container = Container::Legacy;
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
-		guard.audio.renditions.insert(name.clone(), cfg);
-		guard.ext.mpegts.tracks.insert(name, tscat::Track::new(0x101));
-		guard.ext.mpegts.si.entry(0x101).or_default().insert(
-			0x42,
-			tscat::SiEntry {
-				track: "si".to_string(),
-				interval: Some(Duration::from_secs(2)),
-				..Default::default()
-			},
+
+		let track = broadcast
+			.create_track(
+				broadcast.unique_name(".aac"),
+				hang::container::track_info(hang::catalog::PRIORITY.audio),
+			)
+			.unwrap();
+		let name = track.name().to_string();
+		{
+			let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+			cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
+			cfg.container = Container::Legacy;
+			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			guard.audio.renditions.insert(name.clone(), cfg);
+			guard.ext.mpegts.tracks.insert(name, tscat::Track::new(pid));
+			guard.ext.mpegts.si.entry(pid).or_default().insert(
+				0x42,
+				tscat::SiEntry {
+					track: "si".to_string(),
+					interval: Some(Duration::from_secs(2)),
+					..Default::default()
+				},
+			);
+		}
+		let _producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+
+		let mut exporter = open_ts(
+			crate::source::announced(&consumer).await,
+			crate::catalog::CatalogFormat::Hang,
+			RECORDING_MAX_AGE,
+		)
+		.await
+		.unwrap();
+		let err = exporter
+			.next()
+			.await
+			.expect_err("an SI PID on an elementary stream must fail the export");
+		assert!(
+			err.to_string().contains("mpegts.si PID"),
+			"expected a PID collision, got {err}"
 		);
 	}
-	let _producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-
-	let mut exporter = open_ts(
-		crate::source::announced(&consumer).await,
-		crate::catalog::CatalogFormat::Hang,
-		RECORDING_MAX_AGE,
-	)
-	.await
-	.unwrap();
-	let err = exporter
-		.next()
-		.await
-		.expect_err("an SI PID on an elementary stream must fail the export");
-	assert!(
-		err.to_string().contains("mpegts.si PID"),
-		"expected a PID collision, got {err}"
-	);
 }
 
 /// A `mpegts`-extension exporter over an announced broadcast.
@@ -6916,7 +6918,7 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 	idr.extend(std::iter::repeat_n(0xAB, 64));
 	producer
 		.write(Frame {
-			timestamp: Timestamp::ZERO,
+			timestamp: Timestamp::from_millis(13).unwrap(),
 			decode: None,
 			duration: None,
 			payload: length_prefixed(&[&idr]),
@@ -6935,16 +6937,16 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 	.unwrap();
 	// v1 goes out with the media frame's slices, once the export's PCR interval is out.
 	let contains = |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
-	loop {
+	let last_slot = loop {
 		let frame = kio::clock::timeout(DRAIN, exporter.next())
 			.await
 			.expect("v1 goes out (control)")
 			.unwrap()
 			.expect("v1 goes out (control)");
 		if contains(&frame.payload, &sdt_v1) {
-			break;
+			break frame.timestamp;
 		}
-	}
+	};
 
 	// The revision lands after the last media frame; only the trailing flush can
 	// carry it. Closing the catalog lets the exporter reach end of stream.
@@ -6957,6 +6959,7 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 		.unwrap()
 		.expect("the trailing SI frame");
 	assert_packet_aligned(&tail.payload);
+	assert_eq!(tail.timestamp, last_slot);
 	assert!(
 		contains(&tail.payload, &sdt_v2),
 		"the trailing flush carries the revision"
@@ -7066,6 +7069,19 @@ impl SiCadenceRig {
 	async fn media(&mut self, millis: u64, pid: u16) -> usize {
 		count_pid(&self.media_frames(millis).await, pid)
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_media_pid_skips_si() {
+	let mut rig = si_cadence_rig((0x1001, 0x42), Duration::from_secs(2), timed()).await;
+	write_si(
+		&mut rig.si_track,
+		Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8])),
+	);
+	rig.media_frames(0).await;
+	let frames = rig.media_frames(1000).await;
+	assert!(count_pid(&frames, 0x1001) > 0);
+	assert!(count_pid(&frames, 0x1002) > 0);
 }
 
 /// #2934: a revised SI snapshot goes out on the revision floor instead of waiting
@@ -7214,6 +7230,63 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 		rig.catalog.finish().unwrap();
 		assert_eq!(count_pid(&drain_frames(&mut rig.exporter).await, 0x0014), 0);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_clock_revision_uses_media_time_at_the_last_output_slot() {
+	// Audio decodes after the final picture's DTS but presents before its PTS.
+	let stamp = Timestamp::from_millis(61_120).unwrap();
+	let last_slot = final_clock_slot(1090, stamp).await;
+	assert!(last_slot < stamp, "last slot {last_slot:?}, final PTS {stamp:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_clock_revision_is_due_when_audio_outlasts_video() {
+	// The clock update falls between the final picture at 1120 ms and audio at 1300 ms.
+	final_clock_slot(1300, Timestamp::from_millis(61_250).unwrap()).await;
+}
+
+async fn final_clock_slot(audio_ms: u64, stamp: Timestamp) -> Timestamp {
+	let mut rig = si_cadence_rig((0x14, 0x70), Duration::ZERO, timed()).await;
+	rig.catalog
+		.modify(rig.catalog.next_timestamp())
+		.unwrap()
+		.video
+		.renditions
+		.values_mut()
+		.next()
+		.unwrap()
+		.reorder = Some(2);
+	let mut audio = aac_rendition(&mut rig._broadcast, &mut rig.catalog, "audio");
+	write_aac(&mut audio, audio_ms);
+	let _audio = audio.finish().unwrap();
+	for (index, millis) in [1000, 1160, 1080, 1040, 1120].into_iter().enumerate() {
+		let keyframe = index == 0;
+		rig.producer
+			.write(Frame {
+				timestamp: Timestamp::from_millis(60_000 + millis).unwrap(),
+				decode: None,
+				duration: None,
+				keyframe,
+				payload: length_prefixed(&[&[if keyframe { 0x65 } else { 0x41 }, 0xab, 0xcd]]),
+			})
+			.unwrap();
+	}
+	let _finished = rig.producer.finish().unwrap();
+	let frames = drain_frames(&mut rig.exporter).await;
+	let last_slot = frames.last().unwrap().timestamp;
+	rig.si_track
+		.write_frame(moq_net::frame::Frame::new(
+			stamp,
+			Bytes::from(make_short_section(0x70, &[0xc0, 1, 0x12, 0x34, 0x56])),
+		))
+		.unwrap();
+	let _si = rig.si_track.finish().unwrap();
+	rig.catalog.finish().unwrap();
+	let tail = drain_frames(&mut rig.exporter).await;
+	assert_eq!(count_pid(&tail, 0x14), 1);
+	assert_eq!(tail[0].timestamp, last_slot);
+	last_slot
 }
 
 /// A whole burst arrives without polling between writes. The contract: every clock revision
@@ -13427,4 +13500,136 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 	import.decode(&data[at * 188..]).unwrap();
 	let _finished = import.finish().unwrap();
 	export.unwrap().await.unwrap()
+}
+
+/// Unpadded MP2, packed as many frames a PES as its 3,584-byte B leaves room for, keeps within B
+/// (ISO 13818-1 2.4.2.6) as a receiver times each packet: between the PCRs around it. The
+/// schedule times a slot's packets only to the slot, so a PES filling B whole would go out before
+/// the last frames of the PES ahead of it leave.
+#[tokio::test(start_paused = true)]
+async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
+	// 96 kb/s stereo at 48 kHz: 1,152 samples, 24 ms and 288 bytes a frame.
+	const FRAME: u64 = 24_000;
+	const LEN: usize = 288;
+	const B: i128 = 3_584;
+	const WRAP: i128 = (1 << 33) * 300;
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track(
+			broadcast.unique_name(".mp2"),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	let mut config = AudioConfig::new(AudioCodec::Mp2, 48_000, 2);
+	config.container = Container::Legacy;
+	catalog
+		.modify(catalog.next_timestamp())
+		.unwrap()
+		.audio
+		.renditions
+		.insert(track.name().to_string(), config);
+	let mut producer = Producer::new(track, HangWire::legacy(Kind::Audio));
+	let mut payload = vec![0; LEN];
+	payload[..4].copy_from_slice(&[0xff, 0xfd, 0x64, 0x00]);
+	for i in 0..250u64 {
+		if i > 0 && i.is_multiple_of(25) {
+			producer.cut(None).unwrap();
+		}
+		producer
+			.write(Frame {
+				timestamp: Timestamp::from_micros(i * FRAME).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(payload.clone()),
+				keyframe: i.is_multiple_of(25),
+			})
+			.unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	let ts = drain(consumer).await;
+
+	// Each PCR (27 MHz, unwrapped) by packet index, and each packet on the audio PID with the
+	// PES bytes it carries.
+	let mut pcrs: Vec<(usize, i128)> = Vec::new();
+	let mut audio: Vec<(usize, i128)> = Vec::new();
+	// Each PES's PTS (27 MHz, its 33 bits as carried), header bytes and first packet.
+	let mut starts: Vec<(i128, i128, usize)> = Vec::new();
+	let mut audio_pid = None;
+	for (index, packet) in ts.chunks(188).enumerate() {
+		let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
+		let mut offset = 4;
+		if packet[3] & 0x20 != 0 {
+			if packet[4] >= 7 && packet[5] & 0x10 != 0 {
+				let b = &packet[6..12];
+				let base = (i128::from(b[0]) << 25)
+					| (i128::from(b[1]) << 17)
+					| (i128::from(b[2]) << 9)
+					| (i128::from(b[3]) << 1)
+					| (i128::from(b[4]) >> 7);
+				let mut ticks = base * 300 + ((i128::from(b[4] & 1) << 8) | i128::from(b[5]));
+				if let Some(&(_, last)) = pcrs.last() {
+					ticks += (last - ticks + WRAP / 2).div_euclid(WRAP) * WRAP;
+				}
+				pcrs.push((index, ticks));
+			}
+			offset += 1 + usize::from(packet[4]);
+		}
+		if packet[3] & 0x10 == 0 || offset >= 188 {
+			continue;
+		}
+		let body = &packet[offset..];
+		if packet[1] & 0x40 != 0 && body.starts_with(&[0, 0, 1, 0xc0]) {
+			let q = &body[9..14];
+			let pts = (i128::from((q[0] >> 1) & 7) << 30)
+				| (i128::from(q[1]) << 22)
+				| (i128::from(q[2] >> 1) << 15)
+				| (i128::from(q[3]) << 7)
+				| (i128::from(q[4]) >> 1);
+			starts.push((pts * 300, 9 + i128::from(body[8]), audio.len()));
+			audio_pid = Some(pid);
+		}
+		if audio_pid == Some(pid) {
+			audio.push((index, body.len() as i128));
+		}
+	}
+	assert!(pcrs.len() > 10, "too few PCRs: {}", pcrs.len());
+	// A packet arrives where the PCRs around it put it, at the edge segment's slope past them.
+	let at = |index: usize| -> i128 {
+		let k = pcrs.partition_point(|&(i, _)| i <= index).clamp(1, pcrs.len() - 1);
+		let ((i0, t0), (i1, t1)) = (pcrs[k - 1], pcrs[k]);
+		t0 + (t1 - t0) * (index as i128 - i0 as i128) / (i1 as i128 - i0 as i128)
+	};
+
+	// Bytes enter B as each packet arrives; each frame leaves at its decode time, the PES header
+	// with the first.
+	let mut removals: Vec<(i128, i128)> = Vec::new();
+	for (n, &(pts, header, first)) in starts.iter().enumerate() {
+		let end = starts.get(n + 1).map_or(audio.len(), |next| next.2);
+		let bytes: i128 = audio[first..end].iter().map(|&(_, bytes)| bytes).sum();
+		let frames = (bytes - header) / LEN as i128;
+		assert_eq!(frames * LEN as i128 + header, bytes, "PES {n} carries whole frames");
+		let time = at(audio[first].0);
+		let pts = pts + (time - pts + WRAP / 2).div_euclid(WRAP) * WRAP;
+		for k in 0..frames {
+			let size = LEN as i128 + if k == 0 { header } else { 0 };
+			removals.push((pts + k * i128::from(FRAME) * 27, size));
+		}
+	}
+	removals.sort();
+	assert!(removals.len() >= 200, "too few frames decoded: {}", removals.len());
+
+	let (mut arrived, mut removed, mut next, mut peak) = (0, 0, 0, 0);
+	for &(index, bytes) in &audio {
+		let time = at(index);
+		while next < removals.len() && removals[next].0 <= time {
+			removed += removals[next].1;
+			next += 1;
+		}
+		arrived += bytes;
+		peak = peak.max(arrived - removed);
+	}
+	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
 }

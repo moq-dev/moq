@@ -26,8 +26,11 @@ when `requests()` publishes it.
 Moved to m4 2026-11-12 (maintainer, /quest-audit): the downstream host it was ranked for is parked.
 
 Ending an on-demand track comes with it: in Rust, dropping the last producer
-of a track nobody wants ends it cleanly, and one a reader joined in the race
-goes back to the broadcast's handler as a fresh request
-([moq-dev/moq#9550](https://github.com/moq-dev/moq/pull/9550)). JS
+of a track nobody wants ends it cleanly, and a track accepted from
+`broadcast.requests()` that a reader joined in the race goes back to the
+broadcast's handler as a fresh request ([moq-dev/moq#9550](https://github.com/moq-dev/moq/pull/9550)),
+uniformly for timed and untimed tracks. Upfront `createTrack` tracks never
+renew on close, and there is no `abandon()` or `acceptRenewable()` flag
+(decided 2026-12-04 in [drop-track-abort](/quest/m2/drop-track-abort.md)). JS
 `Producer.close()` still aborts an unfinished track with `Cancel`; give it the
 Rust drop's behavior once a JS handler can serve the re-request.

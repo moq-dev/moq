@@ -12,6 +12,17 @@ async function settle(times = 5): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
 
+test("a closed effect never calls new subscribers", async () => {
+	const effect = new Effect();
+	const signal = new Signal(1);
+	let calls = 0;
+	effect.close();
+	effect.subscribe(signal, () => calls++);
+	signal.set(2);
+	await settle();
+	expect(calls).toBe(0);
+});
+
 describe("Signal", () => {
 	test("peek returns the current value synchronously after set", () => {
 		const count = new Signal(0);
@@ -1726,6 +1737,24 @@ describe("spawn retention", () => {
 });
 
 describe("Signal.race", () => {
+	test.each(["subscribe", "changed", "watch"] as const)(
+		"skips a %s listener disposed during settlement",
+		async (method) => {
+			const source = new Signal(0);
+			const pending = Signal.race(source);
+			pending.subscribe(() => dispose());
+			const seen: (number | undefined)[] = [];
+			const dispose = pending[method]((value) => seen.push(value));
+			await flush();
+			const initial = method === "watch" ? [undefined] : [];
+			expect(seen).toEqual(initial);
+
+			source.set(1);
+			expect(await pending).toBe(1);
+			expect(seen).toEqual(initial);
+		},
+	);
+
 	test("starts lazily, shares listeners, and restarts after the last subscriber leaves", async () => {
 		const first = counted<number>();
 		const second = counted<string>();

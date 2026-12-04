@@ -273,7 +273,7 @@ const LITE_VERSIONS: &[lite::Version] = &[
 const IETF_VERSIONS: &[ietf::Version] = &[ietf::Version::Draft18, ietf::Version::Draft20, ietf::Version::Draft22];
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 33;
+const LITE_KINDS: u8 = 32;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
@@ -428,26 +428,25 @@ pub fn lite_wire(data: &[u8]) -> bool {
 		10 => roundtrip::<lite::SubscribeUpdate, _>(rest, &mut Vec::new(), version),
 		11 => roundtrip::<lite::SubscribeDrop, _>(rest, &mut Vec::new(), version),
 		12 => roundtrip::<lite::SubscribeResponse, _>(rest, &mut Vec::new(), version),
-		13 => roundtrip::<lite::Fetch<'_>, _>(rest, &mut Vec::new(), version),
-		14 => roundtrip::<lite::Group, _>(rest, &mut Vec::new(), version),
-		15 => roundtrip::<lite::Goaway<'_>, _>(rest, &mut Vec::new(), version),
-		16 => roundtrip::<lite::Track<'_>, _>(rest, &mut Vec::new(), version),
-		17 => roundtrip::<lite::TrackInfo, _>(rest, &mut Vec::new(), version),
-		18 => roundtrip::<lite::Probe, _>(rest, &mut Vec::new(), version),
-		19 => datagram(rest, version),
-		20 => roundtrip::<lite::Parameters, _>(rest, &mut Vec::new(), version),
-		21 => roundtrip::<lite::ietf::TrackProperties, _>(rest, &mut Vec::new(), version),
-		22 => roundtrip::<lite::Tracks, _>(rest, &mut Vec::new(), version),
-		23 => roundtrip::<lite::TracksEvent<'_>, _>(rest, &mut Vec::new(), version),
-		24 => roundtrip::<lite::Auth, _>(rest, &mut Vec::new(), version),
-		25 => roundtrip::<lite::AuthOk, _>(rest, &mut Vec::new(), version),
-		26 => roundtrip::<lite::AuthError, _>(rest, &mut Vec::new(), version),
-		27 => roundtrip::<lite::AuthReply, _>(rest, &mut Vec::new(), version),
-		28 => roundtrip::<crate::setup::Client, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		29 => roundtrip::<crate::setup::Server, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		30 => roundtrip::<lite::Datagrams<'_>, _>(rest, &mut Vec::new(), version),
-		31 => roundtrip::<lite::DatagramsUpdate, _>(rest, &mut Vec::new(), version),
-		32 => roundtrip::<lite::DatagramsInfo, _>(rest, &mut Vec::new(), version),
+		13 => roundtrip::<lite::Group, _>(rest, &mut Vec::new(), version),
+		14 => roundtrip::<lite::Goaway<'_>, _>(rest, &mut Vec::new(), version),
+		15 => roundtrip::<lite::Track<'_>, _>(rest, &mut Vec::new(), version),
+		16 => roundtrip::<lite::TrackInfo, _>(rest, &mut Vec::new(), version),
+		17 => roundtrip::<lite::Probe, _>(rest, &mut Vec::new(), version),
+		18 => datagram(rest, version),
+		19 => roundtrip::<lite::Parameters, _>(rest, &mut Vec::new(), version),
+		20 => roundtrip::<lite::ietf::TrackProperties, _>(rest, &mut Vec::new(), version),
+		21 => roundtrip::<lite::Tracks, _>(rest, &mut Vec::new(), version),
+		22 => roundtrip::<lite::TracksEvent<'_>, _>(rest, &mut Vec::new(), version),
+		23 => roundtrip::<lite::Auth, _>(rest, &mut Vec::new(), version),
+		24 => roundtrip::<lite::AuthOk, _>(rest, &mut Vec::new(), version),
+		25 => roundtrip::<lite::AuthError, _>(rest, &mut Vec::new(), version),
+		26 => roundtrip::<lite::AuthReply, _>(rest, &mut Vec::new(), version),
+		27 => roundtrip::<crate::setup::Client, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
+		28 => roundtrip::<crate::setup::Server, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
+		29 => roundtrip::<lite::Datagrams<'_>, _>(rest, &mut Vec::new(), version),
+		30 => roundtrip::<lite::DatagramsUpdate, _>(rest, &mut Vec::new(), version),
+		31 => roundtrip::<lite::DatagramsInfo, _>(rest, &mut Vec::new(), version),
 		_ => unreachable!("kind is taken modulo LITE_KINDS"),
 	}
 }
@@ -1836,9 +1835,9 @@ pub struct Seed {
 /// fills its size byte with the body pattern, so none decodes whole), and a DATAGRAMS
 /// request, whose seven fields outgrow the sweep's longest body.
 const TYPED_LITE_SEEDS: &[(u8, &[u8])] = &[
-	(23, &[4, 0]),
-	(30, &[7, 0, 0, 0, 0, 0, 0, 0]),
-	(27, &[0, 3, 0, 0, 0]),
+	(22, &[4, 0]),
+	(29, &[7, 0, 0, 0, 0, 0, 0, 0]),
+	(26, &[0, 3, 0, 0, 0]),
 	// ROUTE, ROUTE_END, DEAD, DRAIN, ANNOUNCE_FLOOR, ANNOUNCE_REQUEST, ANNOUNCE_OK.
 	(5, &[7, 7, 1, 7, 0, 0, 0, 0x80, 1]),
 	(5, &[8, 1, 0]),
@@ -1960,7 +1959,7 @@ pub fn seeds() -> Vec<Seed> {
 		let (Ok(client), Ok(server)) = (client.encode_bytes(outer), server.encode_bytes(outer)) else {
 			continue;
 		};
-		for (kind, message) in [(28, client), (29, server)] {
+		for (kind, message) in [(27, client), (28, server)] {
 			let mut data = vec![index as u8, kind];
 			data.extend(message);
 			seeds.push(Seed {

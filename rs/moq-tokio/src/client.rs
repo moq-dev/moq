@@ -26,10 +26,22 @@ pub struct Config {
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
 
-	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
-	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
+	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
+	/// `None` dials over sockets.
 	#[cfg(feature = "test-support")]
-	pub sim: Option<crate::quic::driver::sim::Host>,
+	pub sim: Option<Sim>,
+}
+
+/// What a [`Client`] dials from in place of real sockets, for tests on `kio::clock::sim`.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub enum Sim {
+	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
+	/// a UDP socket; see [`crate::quic::driver::sim`]. Only QUIC dials reach the network.
+	Host(crate::quic::driver::sim::Host),
+	/// Where every dial goes instead of the network, whatever a URL's scheme. The client opens
+	/// no sockets, so nothing it builds runs off the simulator's thread; see [`crate::sim`].
+	Network(crate::sim::Network),
 }
 
 impl Config {
@@ -83,7 +95,7 @@ pub struct Client {
 	/// Replaces the QUIC transport a probe reaches in tests.
 	#[cfg(test)]
 	pub(crate) prober: Option<std::sync::Arc<Prober>>,
-	/// Where every dial goes instead of the network, set by [`Self::with_network`].
+	/// Where every dial goes instead of the network; see [`Sim::Network`].
 	#[cfg(feature = "test-support")]
 	network: Option<crate::sim::Network>,
 }
@@ -132,16 +144,20 @@ impl Client {
 		let qmux = crate::qmux_config(&quic.resolve());
 		// A provider that can't run QUIC still dials the stream transports.
 		let quic = match kuic::crypto::runs_quic(tls.crypto_provider()) {
+			// Every dial goes through the network, so a bound socket would only run its
+			// driver on a real runtime beside the simulator.
+			#[cfg(feature = "test-support")]
+			_ if matches!(sim, Some(Sim::Network(_))) => None,
 			#[cfg(not(feature = "test-support"))]
 			true => Some(crate::quic::Client::new(&config, &quic)?),
 			#[cfg(feature = "test-support")]
-			true => Some(match sim {
-				Some(host) => crate::quic::Client::simulated(&config, &quic, host)?,
-				None => crate::quic::Client::new(&config, &quic)?,
+			true => Some(match sim.clone() {
+				Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
+				_ => crate::quic::Client::new(&config, &quic)?,
 			}),
 			// A simulated host reaches its network only over QUIC.
 			#[cfg(feature = "test-support")]
-			false if sim.is_some() => return Err(missing_quic_suite()),
+			false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
 			false => None,
 		};
 
@@ -159,7 +175,7 @@ impl Client {
 		policy.pinned = !config.tls.fingerprint.is_empty();
 
 		let mut moq = moq_net::Client::new().with_versions(versions.clone());
-		#[cfg(feature = "relay")]
+		#[cfg(feature = "_relay")]
 		{
 			moq = moq.with_ietf(config.ietf);
 		}
@@ -192,7 +208,10 @@ impl Client {
 			#[cfg(test)]
 			prober: None,
 			#[cfg(feature = "test-support")]
-			network: None,
+			network: match sim {
+				Some(Sim::Network(network)) => Some(network),
+				_ => None,
+			},
 		})
 	}
 
@@ -245,13 +264,6 @@ impl Client {
 	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self.moq = self.moq.with_peer_node(node);
-		self
-	}
-
-	/// Dial through `network` instead of opening sockets, whatever a URL's scheme.
-	#[cfg(feature = "test-support")]
-	pub fn with_network(mut self, network: crate::sim::Network) -> Self {
-		self.network = Some(network);
 		self
 	}
 

@@ -28,6 +28,7 @@ use std::{
 	time::Duration,
 };
 
+use bytes::Buf;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
 use kuic::stream::Dir;
 
@@ -37,7 +38,7 @@ use kuic::stream::Dir;
 )]
 mod common;
 
-use common::{Pair, Setup, Sink, ThreadCpu, WriteNow, payload};
+use common::{Pair, Setup, Sink, StreamsNow, ThreadCpu, WriteNow, payload};
 
 /// Stream data per packet, so a stream of `n` packets spans about `n` datagrams.
 const PACKET: usize = 1100;
@@ -152,27 +153,25 @@ fn burst(pair: &mut Pair, mode: Mode, streams: usize, packets: usize) -> isize {
 			pair.drive_until(|pair| {
 				pair.clients
 					.iter_mut()
-					.all(|client| client.conn().streams().send_streams() == 0)
+					.all(|client| kuic::fuzz::send_streams(client.conn()) == 0)
 			});
 			let start = cpu_time::ThreadTime::now();
 			for conn in pair.server.conns.values_mut() {
-				while let Some(id) = conn.streams().accept(Dir::Uni) {
+				while let Some(id) = conn.streams().accept_now(Dir::Uni) {
 					let mut stream = conn.recv_stream(id);
 					if mode == Mode::Cancel {
 						stream.stop(0u32.into()).unwrap();
 						continue;
 					}
-					let mut chunks = stream.read().unwrap();
-					loop {
-						match chunks.poll_next(&kio::Waiter::noop(), usize::MAX) {
-							Poll::Ready(Ok(Some(chunk))) => pair.server.received.bytes += chunk.bytes.len() as u64,
-							Poll::Ready(Ok(None)) => break,
-							Poll::Ready(Err(err)) => panic!("read failed: {err}"),
-							Poll::Pending => panic!("read blocked"),
-						}
-					}
+					let Poll::Ready(Ok(mut lease)) = stream.poll_lease(&kio::Waiter::noop(), 1) else {
+						panic!("expected finished stream");
+					};
+					assert!(lease.is_fin());
+					let len = lease.remaining();
+					pair.server.received.bytes += len as u64;
+					lease.advance(len);
+					stream.release(lease);
 					pair.server.received.finished += 1;
-					chunks.finalize();
 				}
 			}
 			pair.server.busy += start.elapsed();
@@ -205,7 +204,7 @@ fn open(pair: &mut Pair, streams: usize, packets: usize) {
 		.map(|client| {
 			let conn = client.conn();
 			(0..streams)
-				.map(|_| conn.streams().open(Dir::Uni, Default::default()).expect("stream limit"))
+				.map(|_| conn.streams().open_now(Dir::Uni, Default::default()))
 				.collect()
 		})
 		.collect();
@@ -243,7 +242,7 @@ fn settle(pair: &mut Pair) {
 	pair.settle();
 	for conn in pair.server.conns.values_mut() {
 		assert_eq!(
-			conn.streams().remote_open_streams(Dir::Uni),
+			kuic::fuzz::remote_open_streams(conn, Dir::Uni),
 			0,
 			"a burst stream outlived it"
 		);

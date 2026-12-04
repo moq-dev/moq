@@ -70,7 +70,7 @@ impl crate::listen::Config {
 		let mut server = moq_net::Server::new()
 			.with_timeout(self.resolved_timeout()?)
 			.with_versions(self.versions());
-		#[cfg(feature = "relay")]
+		#[cfg(feature = "_relay")]
 		{
 			server = server.with_ietf(self.ietf);
 		}

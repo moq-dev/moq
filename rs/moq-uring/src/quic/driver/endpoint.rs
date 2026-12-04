@@ -9,7 +9,7 @@
 //! shared with the rest of the endpoint implementation.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::task::Poll;
@@ -53,7 +53,9 @@ pub(crate) struct Inner {
 	conns: RefCell<FxHashMap<ConnectionHandle, connection::Shared>>,
 	/// Every live connection by the peer it was launched toward, so a send
 	/// that finds no route only visits the connections dialing that peer.
-	peers: RefCell<BTreeSet<(SocketAddr, ConnectionHandle)>>,
+	///
+	/// Ordered rather than hashed: a server's peers pick their addresses.
+	peers: RefCell<BTreeMap<SocketAddr, BTreeSet<ConnectionHandle>>>,
 	/// Incoming handshakes in flight. Together with the accept queue this is
 	/// bounded by [`Config::backlog`].
 	pending: Cell<usize>,
@@ -122,7 +124,7 @@ impl Endpoint {
 			endpoint: RefCell::new(endpoint),
 			accepting: RefCell::new(accepting),
 			conns: RefCell::new(FxHashMap::default()),
-			peers: RefCell::new(BTreeSet::new()),
+			peers: RefCell::new(BTreeMap::new()),
 			pending: Cell::new(0),
 			backlog: config.backlog,
 			handshake: config.handshake,
@@ -475,7 +477,7 @@ impl Inner {
 		let peer = conn.remote_address();
 		let (shared, driver) = connection::launch(&self.owner, self.socket.clone(), Rc::downgrade(self), key, conn);
 		self.conns.borrow_mut().insert(key, shared.clone());
-		self.peers.borrow_mut().insert((peer, key));
+		self.peers.borrow_mut().entry(peer).or_default().insert(key);
 
 		let inner = self.clone();
 		self.owner.spawn(async move {
@@ -498,7 +500,14 @@ impl Inner {
 	/// A connection's driver ended; forget it.
 	fn release(&self, key: ConnectionHandle, peer: SocketAddr) {
 		self.conns.borrow_mut().remove(&key);
-		self.peers.borrow_mut().remove(&(peer, key));
+		let mut peers = self.peers.borrow_mut();
+		if let Some(keys) = peers.get_mut(&peer) {
+			keys.remove(&key);
+			if keys.is_empty() {
+				peers.remove(&peer);
+			}
+		}
+		drop(peers);
 		// The demux task may be waiting on us to exit.
 		self.task_waiters.borrow_mut().wake();
 	}
@@ -511,8 +520,10 @@ impl Inner {
 			let all = self.conns.borrow();
 			self.peers
 				.borrow()
-				.range((addr, ConnectionHandle(0))..=(addr, ConnectionHandle(usize::MAX)))
-				.filter_map(|(_, key)| all.get(key))
+				.get(&addr)
+				.into_iter()
+				.flatten()
+				.filter_map(|key| all.get(key))
 				.cloned()
 				.collect()
 		};
@@ -539,14 +550,22 @@ impl Inner {
 /// Almost always exactly one: a GRO coalesce is a single source, and ids
 /// rarely change mid-burst. So the first is held inline, and only a receive
 /// that mixes connections allocates.
-#[derive(Default)]
-struct Fed {
-	first: Option<ConnectionHandle>,
-	rest: Vec<ConnectionHandle>,
+struct Fed<K> {
+	first: Option<K>,
+	rest: Vec<K>,
 }
 
-impl Fed {
-	fn push(&mut self, key: ConnectionHandle) {
+impl<K> Default for Fed<K> {
+	fn default() -> Self {
+		Self {
+			first: None,
+			rest: Vec::new(),
+		}
+	}
+}
+
+impl<K: Copy + Eq> Fed<K> {
+	fn push(&mut self, key: K) {
 		match self.first {
 			None => self.first = Some(key),
 			Some(first) if first == key => {}
@@ -556,9 +575,9 @@ impl Fed {
 	}
 }
 
-impl IntoIterator for Fed {
-	type Item = ConnectionHandle;
-	type IntoIter = std::iter::Chain<std::option::IntoIter<ConnectionHandle>, std::vec::IntoIter<ConnectionHandle>>;
+impl<K> IntoIterator for Fed<K> {
+	type Item = K;
+	type IntoIter = std::iter::Chain<std::option::IntoIter<K>, std::vec::IntoIter<K>>;
 
 	fn into_iter(self) -> Self::IntoIter {
 		self.first.into_iter().chain(self.rest)
@@ -572,9 +591,9 @@ mod tests {
 	fn fed(keys: &[usize]) -> Vec<usize> {
 		let mut fed = Fed::default();
 		for &key in keys {
-			fed.push(ConnectionHandle(key));
+			fed.push(key);
 		}
-		fed.into_iter().map(|key| key.0).collect()
+		fed.into_iter().collect()
 	}
 
 	#[test]
@@ -588,7 +607,7 @@ mod tests {
 	fn fed_one_connection_allocates_nothing() {
 		let mut fed = Fed::default();
 		for _ in 0..4 {
-			fed.push(ConnectionHandle(7));
+			fed.push(7usize);
 		}
 		assert_eq!(fed.rest.capacity(), 0);
 	}

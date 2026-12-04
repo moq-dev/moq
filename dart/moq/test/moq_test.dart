@@ -988,7 +988,7 @@ void main() {
     expect(camera.isMinted(), isFalse);
     final second = origin.route(
       path: 'identity',
-      options: RouteOptions(identity: camera, epoch: 1),
+      options: RouteOptions(identity: StableIdentity(id: camera, epoch: 1)),
     );
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
@@ -1063,10 +1063,9 @@ void main() {
     final pending = origin.consume().request(path: 'live/cam');
     final request = (await dynamic.requested().timeout(timeout))!;
     expect(request.path(), 'live/cam');
-    // A hidden job route answers nobody until it announces, under the identity its
-    // claim lends.
+    // A hidden job route answers nobody until it announces, under its own identity.
     final served = request.route(options: RouteOptions(hidden: true));
-    expect(served.identity(), dynamic.identity());
+    expect(served.identity(), isNot(dynamic.identity()));
     served.announce();
     await pending.timeout(timeout);
     // Closing the job's broadcast ends its route.
@@ -1331,7 +1330,10 @@ void main() {
       broadcast: consumer,
       id: 'camera',
       catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(),
+      output: moq_video.DecoderOutput(
+        delay: Delay(max: null),
+        backend: moq_video.SoftwareDecoder(),
+      ),
     ).timeout(timeout);
 
     // Keep the encoder fed so the decoder sees frames after it joined.

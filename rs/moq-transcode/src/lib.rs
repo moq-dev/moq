@@ -1675,13 +1675,13 @@ mod tests {
 		assert_eq!(replacement.coded_width, Some(160));
 		assert_eq!(replacement.coded_height, Some(120));
 
-		// The retired name aborts rather than finishing: its source did not finish.
+		// The retired name gives up its track rather than finishing: its source did not finish.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung gives up its track, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -1776,13 +1776,13 @@ mod tests {
 		);
 
 		// The retired rung ends its track, so a subscriber reselects rather than
-		// stalling. It aborts, since its source did not finish.
+		// stalling. It gives the track up as NotFound, since its source did not finish.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung gives up its track, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -2811,8 +2811,8 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung gives up its track, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 		subscribe(&consumer, "video/120p.2").await;

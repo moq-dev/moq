@@ -456,6 +456,7 @@ fn h264_init() -> Vec<u8> {
 fn origin_config_set_cache_capacity() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig {
 		cache_capacity_bytes: Some(4096),
+		..Default::default()
 	});
 	assert_eq!(origin.inner().config().pool.capacity(), Some(4096));
 	assert_eq!(
@@ -483,7 +484,7 @@ async fn route_options_reach_the_announced_route() {
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&announced).await.route;
 	assert_eq!(info.cost, 9);
-	assert_eq!(Some(info.identity), route.identity());
+	assert_eq!(info.identity, route.identity());
 
 	// Re-pricing changes the route in place: the listing never reports it, but a fresh
 	// listing reads the new price under the same identity.
@@ -491,7 +492,7 @@ async fn route_options_reach_the_announced_route() {
 	let repriced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&repriced).await.route;
 	assert_eq!(info.cost, 4);
-	assert_eq!(Some(info.identity), route.identity());
+	assert_eq!(info.identity, route.identity());
 
 	route.broadcast().close().unwrap();
 }
@@ -507,16 +508,33 @@ async fn route_options_name_an_identity_or_refuse() {
 		.route(
 			"identity-route".into(),
 			MoqRouteOptions {
-				identity: Some(MoqIdentity::parse("cam".into()).unwrap()),
-				epoch: 3,
+				identity: Some(MoqStableIdentity {
+					id: MoqIdentity::parse("cam".into()).unwrap(),
+					epoch: 3,
+				}),
 				..Default::default()
 			},
 		)
 		.unwrap();
-	let served = route.identity().unwrap();
+	let served = route.identity();
 	assert_eq!(served.text(), "cam");
 	assert!(!served.is_minted());
 	assert_eq!(next_announced(&announced).await.route.identity, served);
+
+	// Even a cheaper route for the same stream cannot displace a newer epoch.
+	route.set_cost(7).unwrap();
+	let older = origin
+		.route(
+			"identity-route".into(),
+			MoqRouteOptions {
+				identity: Some(MoqStableIdentity { id: served, epoch: 2 }),
+				..Default::default()
+			},
+		)
+		.unwrap();
+	let fresh = consumer.announced(MoqAnnounceConfig::default()).unwrap();
+	assert_eq!(next_announced(&fresh).await.route.cost, 7);
+	older.cancel();
 
 	// An identity is never empty, and text never names a minted one.
 	assert!(matches!(
@@ -536,7 +554,7 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 	let following = consumer.follow("identity-route".into(), None).unwrap();
 	let first = origin.route("identity-route".into(), Default::default()).unwrap();
 	let announce = next_announced(&announced).await;
-	assert_eq!(Some(announce.route.identity), first.identity());
+	assert_eq!(announce.route.identity, first.identity());
 	following.available().await.unwrap().unwrap();
 
 	// A new run of the same publisher is a new route with its own identity: followers
@@ -554,7 +572,7 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(announce.route.identity, first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 
@@ -1480,7 +1498,20 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		audio_init(MoqAudioFormat::opus(), opus_head()),
 	)
 	.unwrap();
-	let track = subscribe(&broadcast, "mic").await;
+	// No lateness limit: the default skips a finished newest group once the FFI runtime's real
+	// clock passes its 100 ms span, which a reader slowed by load can reach before it reads.
+	let track = broadcast
+		.consume()
+		.unwrap()
+		.subscribe_track(
+			"mic".into(),
+			Some(MoqSubscription {
+				delay: MoqDelay { min: None, max: None },
+				ranges: None,
+			}),
+		)
+		.await
+		.unwrap();
 
 	// TOC config 1, code 0: one 20 ms SILK frame.
 	let packet = vec![1 << 3, 0, 0];
@@ -2407,7 +2438,7 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			backend: crate::video::MoqVideoEncoderBackend::Software,
+			backend: Some(crate::video::MoqVideoEncoderBackend::Software),
 		},
 		track,
 		bandwidth: None,
@@ -4590,7 +4621,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 			}
 		}
 	}
-	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
+	assert_eq!(wait_live(&announced, true).await.route.identity, route.identity());
 
 	route.withdraw().unwrap();
 	wait_live(&announced, false).await;
@@ -4603,7 +4634,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 
 	// Announcing again brings the same stream back.
 	route.announce().unwrap();
-	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
+	assert_eq!(wait_live(&announced, true).await.route.identity, route.identity());
 	kio::clock::timeout(TIMEOUT, consumer.request("live".into(), None))
 		.await
 		.expect("timed out requesting the reannounced broadcast")
@@ -4871,7 +4902,7 @@ async fn video_raw_publish_consume() {
 				join: None,
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5000,7 +5031,7 @@ async fn video_decode_frame_ownership() {
 				bitrate: None,
 				join: None,
 				// Software so the encode is deterministic everywhere.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5154,7 +5185,7 @@ async fn video_decode_start() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5280,7 +5311,7 @@ async fn video_raw_publish_from_many_threads() {
 				// encoder opened at, which openh264 requires.
 				bitrate: Some(1_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: None,
 			bandwidth: None,
@@ -5363,7 +5394,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
-		backend: MoqVideoEncoderBackend::Software,
+		backend: Some(MoqVideoEncoderBackend::Software),
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -5931,12 +5962,14 @@ async fn dynamic_broadcast_request() {
 	let job = request.route(hidden()).unwrap();
 	let served = job.broadcast();
 	let track = served.publish_track("status".into(), Some(timed_info())).unwrap();
-	// Only announce answers the requester, under the claim's identity and after admission.
-	let identity = job.identity().unwrap();
+	// Only announce answers the requester, under the job's own identity and after admission.
+	let identity = job.identity();
+	let routing = dynamic.identity();
+	assert_ne!(identity, routing, "the job took the claim's identity");
 	job.announce().unwrap();
 	// A re-price keeps the identity the answer was announced under.
 	job.set_cost(7).unwrap();
-	assert_eq!(job.identity(), Some(identity.clone()));
+	assert_eq!(job.identity(), identity);
 	assert!(matches!(request.path(), Err(MoqError::AlreadyResponded)));
 
 	let broadcast = kio::clock::timeout(TIMEOUT, requesting)
@@ -5962,12 +5995,12 @@ async fn dynamic_broadcast_request() {
 	assert_eq!(frame.payload, payload);
 	assert_eq!(micros(frame.timestamp), 20_000);
 
-	// The job carried the claim's identity, and its end moves the claim on.
-	assert_eq!(dynamic.identity(), identity);
+	// The job's end leaves the claim's identity as it is.
 	track.finish().unwrap();
 	served.close().unwrap();
 	job.cancel();
-	assert_ne!(dynamic.identity(), identity);
+	assert_eq!(job.identity(), identity);
+	assert_eq!(dynamic.identity(), routing);
 }
 
 /// A prefix serves requests beneath it; cancelling the handle
@@ -7025,7 +7058,10 @@ async fn follow_hands_out_the_identity_again_after_an_end() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let followed = origin.consume().follow("live".into(), None).unwrap();
 	let options = MoqRouteOptions {
-		identity: Some(MoqIdentity::wrap(moq_net::Identity::random())),
+		identity: Some(MoqStableIdentity {
+			id: MoqIdentity::wrap(moq_net::Identity::random()),
+			epoch: 0,
+		}),
 		..Default::default()
 	};
 	let first_route = origin.route("live".into(), options.clone()).unwrap();
@@ -7076,7 +7112,10 @@ async fn an_identity_pins_request_and_follow() {
 		.route(
 			"live".into(),
 			MoqRouteOptions {
-				identity: Some(identity.clone()),
+				identity: Some(MoqStableIdentity {
+					id: identity.clone(),
+					epoch: 0,
+				}),
 				..Default::default()
 			},
 		)
@@ -7248,6 +7287,100 @@ async fn follow_waits_for_another_identity_after_a_dropped_takeover() {
 	next.close().unwrap();
 }
 
+/// A server relaying through one `proxy` origin forwards one client's broadcast to another
+/// over moq-lite-07, which forwards only an origin's own broadcasts without it.
+#[tokio::test]
+async fn a_proxy_origin_relays_between_sessions() {
+	const LITE_07: &str = "moq-lite-07-wip";
+	let relay = MoqOriginProducer::new(MoqOriginConfig {
+		proxy: true,
+		..Default::default()
+	});
+	let server = MoqServer::new(MoqServerConfig {
+		versions: vec![LITE_07.into()],
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		publish: Some(relay.clone()),
+		consume: Some(relay.clone()),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = kio::clock::timeout(TIMEOUT, server.listen())
+		.await
+		.expect("listen timed out")
+		.expect("listen failed");
+	let url = format!("https://{addr}");
+
+	let accept_server = server.clone();
+	let accept = tokio::spawn(async move {
+		let mut sessions = Vec::new();
+		for _ in 0..2 {
+			let request = accept_server
+				.accept()
+				.await
+				.expect("accept errored")
+				.expect("accept returned None");
+			sessions.push(request.accept(None, None).await.expect("handshake failed"));
+		}
+		sessions
+	});
+
+	let connect = |publish: Option<Arc<MoqOriginProducer>>, consume: Option<Arc<MoqOriginProducer>>| {
+		MoqClient::new(MoqClientConfig {
+			versions: vec![LITE_07.into()],
+			tls: insecure_tls(),
+			bind: Some("127.0.0.1:0".into()),
+			publish,
+			consume,
+			..Default::default()
+		})
+		.unwrap()
+	};
+	let source = MoqOriginProducer::new(MoqOriginConfig::default());
+	let publisher = kio::clock::timeout(TIMEOUT, connect(Some(source.clone()), None).connect(url.clone()))
+		.await
+		.expect("publisher connect timed out")
+		.expect("publisher connect failed");
+	let sink = MoqOriginProducer::new(MoqOriginConfig::default());
+	let viewer = kio::clock::timeout(TIMEOUT, connect(None, Some(sink.clone())).connect(url))
+		.await
+		.expect("viewer connect timed out")
+		.expect("viewer connect failed");
+	let sessions = kio::clock::timeout(TIMEOUT, accept)
+		.await
+		.expect("server accept timed out")
+		.expect("server accept task panicked");
+
+	let broadcast = create_announced(&source, "relayed");
+	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
+
+	let following = sink.consume().follow("relayed".into(), None).unwrap();
+	let relayed = kio::clock::timeout(TIMEOUT, following.available())
+		.await
+		.expect("the relay never forwarded the broadcast")
+		.unwrap()
+		.unwrap();
+	let consumer = relayed.subscribe_track("events".into(), None).await.unwrap();
+	track.append_group(group_frame(b"relayed")).unwrap().finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
+		.await
+		.expect("relayed frame timed out")
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.payload, b"relayed");
+
+	following.cancel();
+	broadcast.close().unwrap();
+	for session in [&publisher, &viewer] {
+		session.shutdown();
+		session.closed().await.unwrap();
+	}
+	for session in sessions {
+		session.cancel(0);
+	}
+	server.cancel();
+}
+
 #[tokio::test]
 async fn server_client_roundtrip_auto_origin() {
 	// Same shape as `server_client_roundtrip` but the client config omits
@@ -7381,7 +7514,15 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 		.resolve();
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
-	assert_eq!(quic.idle_timeout, unset.idle_timeout);
+	// Passed back, the defaults leave each transport at its own idle timeout, which
+	// `moq_idle_timeout_defaults` reports.
+	assert_eq!(
+		(defaults.quic.idle_timeout, defaults.quic.idle_timeout_unlimited),
+		(None, false)
+	);
+	let idle = crate::session::moq_idle_timeout_defaults();
+	assert_eq!(quic.idle_timeout, Some(idle.quic));
+	assert_eq!(idle.qmux, Duration::from_secs(30));
 	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
@@ -8679,7 +8820,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -8740,7 +8881,7 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoEncoderBackend::Software),
 		},
 	)
 }
@@ -10850,7 +10991,7 @@ async fn audio_subscribe_configuration_boundary() {
 
 #[tokio::test]
 async fn video_subscribe_configuration_boundary() {
-	use crate::video::{MoqVideoConsumer, MoqVideoDecoderOutput};
+	use crate::video::{MoqVideoConsumer, MoqVideoDecoderBackend, MoqVideoDecoderOutput};
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let _track = broadcast.publish_track("video".into(), None).unwrap();
 	let consumer = broadcast.consume().unwrap();
@@ -10888,6 +11029,20 @@ async fn video_subscribe_configuration_boundary() {
 		.await;
 		if supported {
 			result.unwrap().cancel();
+			// The named choice must reach the decoder even when automatic selection would work.
+			let named = MoqVideoConsumer::subscribe(
+				&consumer,
+				"video".into(),
+				config.clone(),
+				MoqVideoDecoderOutput {
+					backend: Some(MoqVideoDecoderBackend::Named {
+						name: "unknown-decoder".into(),
+					}),
+					..Default::default()
+				},
+			)
+			.await;
+			assert!(matches!(named, Err(MoqError::Video { .. })), "{codec}");
 			let missing =
 				MoqVideoConsumer::subscribe(&consumer, "missing".into(), config, MoqVideoDecoderOutput::default())
 					.await;

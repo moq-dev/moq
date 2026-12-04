@@ -229,7 +229,7 @@ Every stream starts with a varint `STREAM_TYPE` ({{stream_type}}).
 Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` messages.
 Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
 
-- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track finishing with zero groups is answered by `SUBSCRIBE_END(Group=0)` alone.
+- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track whose final boundary is Group 0 is answered by `SUBSCRIBE_END(Group=0)` alone; one that ends past starts it dropped or skipped without writing a Group still answers `SUBSCRIBE_START` and names them.
 - Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code rather than hang.
 - Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - Neither `SUBSCRIBE_START` nor `SUBSCRIBE_END` closes the stream while the subscriber's send half is open: publishers never FIN first, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track's history.
@@ -403,7 +403,7 @@ Requests naming no `Node` resolve against claims covering the requested path:
 3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries its `Identity` at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > claims shown at exactly the requested path from a non-routing session (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`) of `requested_path_utf8 || Identity` > most recently received. (When choosing which claim to advertise for a prefix, `requested_path` is the prefix itself.)
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active (optionally under the claim's Identity, rotating the claim's Identity if that concrete announcement later ends).
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's Identity at a path its producer now serves under a concrete announcement of another Identity is refused with `UNROUTABLE`, and its requester resolves the path anew.
 
 
 # Delivery
@@ -814,13 +814,13 @@ A Time `End` includes the Group containing it; a Position `End` is exclusive, st
 - `0x0` **None**: no fields. As `Start`, oldest held Group; as `End`, unbounded (live edge).
 - `0x1` **Time**: `Timestamp (i)`. Names the Group whose span holds `Timestamp` (if in a gap past a finished Group's `End`, `Start` lands at the next Group and `End` stops at the finished Group).
 - `0x2` **Position**: `Timestamp (i), Frame (i)`. Names only the Group starting exactly at `Timestamp`, never an earlier Group whose span holds it. As `Start`, delivery starts at frame `Frame` of that Group (`0` = its beginning); as `End`, it stops before `(Timestamp, Frame)`, so `Frame = 0` excludes that Group and every later one.
-- `0x3` **Live** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Min Age opt(i), Max Age opt(i)`. Joins at the Group containing `live_edge - Min Age` (in ms, or arrival age if scale-less; `0` = no lag limit -> from oldest; `1` = 0 ms -> latest Group), never starting at a Group expired by `Max Age` (ms, `0` = unlimited, `1` = latest only).
+- `0x3` **Live** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Min Age opt(i), Max Age opt(i)`. Joins at the Group containing `live_edge - Min Age` (in ms, or arrival age if scale-less; `0` = no lag limit -> from oldest; `1` = 0 ms -> latest Group). `Max Age` (ms, `0` = unlimited, `1` = latest only) expires Groups during delivery ({{expiration}}) and never moves the join's start: Groups from there it already expired are named in `SUBSCRIBE_OLD`, so a wider `Max Age` reaches them again.
 - `0x4` **Joined** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Timestamp (i), Frame (i), Max Age opt(i)`. Pre-placed live join starting at `(Timestamp, Frame)` (`Frame = 0` = whole Group) with staleness budget `Max Age`, used when resuming a live join on a new subscription.
 
 #### Anchor Resolution & Relay Caching Rules
 A Range resolves once (updates keeping it live never re-resolve it).
 - **History (`None`, `Time`, `Position`)**: `Start` is an absolute floor (never delivers older Groups; never expires for staleness; a floor past latest waits). A relay resolves a `Time` Start locally only when provably matching origin (at the highest held Group `<= time` once all intervening starts are accounted for, or at that Group's `End` once it is whole and `time >= End`, so the Range starts at the next Group; or from a previously answered Range Start for that time, excluding `Max Age`-limited Joined answers); otherwise it asks upstream. A relay never resolves a `None` Start from what it holds: it starts it where its upstream answered the relay's own `None` Start.
-- **Live**: a relay places a `Live` Start only from an upstream Range Start answered *after* the downstream Range was added with matching `Min Age`, `End`, and upstream `Max Age >= downstream Max Age` (or locally as a `Time` Start once the Track ended and all Groups below end settled, or when upstream lacks `Live` Anchors).
+- **Live**: a relay places a `Live` Start only from an upstream Range Start answered *after* the downstream Range was added with matching `Min Age`, `End`, and upstream `Max Age >= downstream Max Age`, since a relay starts a join no lower than the Groups its own copy's `Max Age` expired (or locally as a `Time` Start once the Track ended and all Groups below end settled, or when upstream lacks `Live` Anchors).
 - **Position `End`**: reaching a Position `End` closes the Group Stream with `FIN` and no `GROUP_END`, since it delivered a slice (a Group that finishes at or before `Frame` ends with `GROUP_END` + `FIN` as usual).
 
 ### SUBSCRIBE_UPDATE {#subscribe-update}
@@ -876,10 +876,10 @@ SUBSCRIBE_END Message {
   Type (i) = 0x1,
   Message Length (i),
   Group (i),              ; exclusive end of Track (0 = ended with no Groups)
-  Error Code opt(i),      ; 0 = clean, else stream error code + 1
 }
 ~~~
-Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable, and the subscriber surfaces `Error Code` upon reaching `Group`.
+Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable.
+No Group exists at or past `Group`, so a subscriber ignores the part of any `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past it, whichever arrives first, and never treats one as a protocol violation.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~
@@ -934,8 +934,8 @@ SUBSCRIBE_OLD Message {
 }
 ~~~
 
-Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask.
-A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest it saw while holding it, so a widening before it is sent never claims a budget that could not have judged the Group.
+Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask when the publisher gives up the Group.
+A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest its live joins asked as each held Group was given up, so a widening before it is sent never claims a budget that could not have judged the Group.
 With no finite `Max Age` to name, such as an expiry under `Publisher Max Age`, or a subscription asking only unlimited live joins and history Ranges, the publisher sends `SUBSCRIBE_DROP` instead.
 
 A relay settles a downstream reader with an upstream `SUBSCRIBE_OLD` only if the reader's `Max Age <=` the message's `Max Age` and its Ranges cover every Group above the named start; a wider reader asks for the Groups on a request of its own.
@@ -1127,6 +1127,7 @@ This document has no IANA actions.
 - Added `.`-prefixed hidden path filtering and `ANNOUNCE_REQUEST.Hidden`.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
 - Added `Identity` (non-empty UTF-8, at most 256 bytes), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
+- Concrete announcements answering a claim carry an `Identity` of their own by default, leaving the claim's unchanged; a request pinned to the claim's `Identity` at a path its producer now serves under a concrete announcement of another `Identity` is refused with `UNROUTABLE`.
 
 ### Tracks, Subscriptions, and Delivery {#changelog-07-delivery}
 {:numbered="false"}
@@ -1134,7 +1135,7 @@ This document has no IANA actions.
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
-- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, and half-open `SUBSCRIBE_DROP` spans; Subscribe Streams remain open until subscriber FIN.
 - A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
 - Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.
@@ -1143,8 +1144,11 @@ This document has no IANA actions.
 - A frame's timestamp is transport time, presentation or decode order as its payload format chooses, rather than always a presentation time, and never decreases within a Group.
 - Removed the relay rule for raising decreasing frame timestamps from older versions.
 - Expiration adds arrival age (sole metric for scale-less tracks) and resets expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
+- A live join's `Max Age` expires Groups during delivery rather than moving its start past them.
 - Replaced `SUBSCRIBE_DROP.Error Code` with three messages: `SUBSCRIBE_DROP` (`0x2`), scoped to its subscription and never cached as a Group's absence; `SUBSCRIBE_SKIP` (`0x3`), for starts the publisher declared it will never produce, permanent, cached by relays, and superseding unfinished copies; and `SUBSCRIBE_OLD` (`0x5`), carrying the finite `Max Age` in milliseconds the Groups were judged stale under. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
+- Named Groups given up without a staleness verdict under the narrowest finite `Max Age` asked when they were given up.
 - Added stream error code `SKIP` (`0x3A`) for a Group Stream reset because its Group was retracted.
+- A subscriber ignores the part of a `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past `SUBSCRIBE_END.Group`, in either arrival order; a Track that ends past starts it dropped or skipped without writing a Group still answers `SUBSCRIBE_START`.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
 - A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group, and a reset that may cut a `GROUP_END` names its inner starts again in `SUBSCRIBE_SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only when stopped with `EVICTED` before its `GROUP` message was acknowledged.
 - A reset of the Announce Stream closes the session unless the transport cannot tell the reset from the session closing.

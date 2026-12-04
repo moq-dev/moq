@@ -566,15 +566,11 @@ test("SubscribeEnd round-trips on draft-05", async () => {
 	expect(got.end.group).toBe(7n);
 });
 
-test("SubscribeEnd carries its error on draft-07", async () => {
-	// Type, length, exclusive final group, then the error code + 1, 0 for a clean end.
-	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 2, 7, 0]));
-	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) })).toEqual(new Uint8Array([1, 2, 7, 72]));
-	const got = await responseRoundtrip(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) });
+test("SubscribeEnd carries only its group on draft-07", async () => {
+	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 1, 7]));
+	const got = await responseRoundtrip(Version.DRAFT_07, { end: new SubscribeEnd(7n) });
 	if (!("end" in got)) throw new Error("expected end");
-	expect([got.end.group, got.end.error]).toEqual([7n, 71]);
-	// An older version has nowhere to carry it.
-	await expect(encode(Version.DRAFT_06, { end: new SubscribeEnd(7n, 71) })).rejects.toThrow();
+	expect(got.end.group).toBe(7n);
 });
 
 // Lite-07 names a drop, a skip, and a stale verdict each under a type of its own, with no error

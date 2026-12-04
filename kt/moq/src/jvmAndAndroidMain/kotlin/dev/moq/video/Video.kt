@@ -22,9 +22,28 @@ typealias EncoderInput = uniffi.moq.MoqVideoEncoderInput
 typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
 /**
- * What a [Consumer] delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+ * Selects the decoder and configures what a [Consumer] delivers. On Raspberry Pi 4, automatic
+ * selection may pick the higher-latency V4L2 decoder. Set `backend` to [softwareDecoder] to use
+ * OpenH264 for H.264.
  */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
+
+/**
+ * A specific decoder backend: [hardwareDecoder], [softwareDecoder], or [namedDecoder]. A null
+ * `backend` prefers a platform hardware decoder, falling back to software.
+ */
+typealias DecoderBackend = uniffi.moq.MoqVideoDecoderBackend
+
+/** Hardware only; fails if none is available. */
+val hardwareDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Hardware
+
+/** Software only, such as OpenH264 for H.264. */
+val softwareDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Software
+
+/**
+ * A specific decoder these bindings compile, such as `"videotoolbox"`, `"v4l2"`, or `"openh264"`.
+ */
+fun namedDecoder(name: String): DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Named(name)
 
 /** One raw picture with its presentation timestamp. */
 typealias Frame = uniffi.moq.MoqVideoFrame
@@ -38,15 +57,15 @@ typealias Codec = uniffi.moq.MoqVideoCodec
 /** A CPU pixel layout (I420 or RGBA). */
 typealias PixelFormat = uniffi.moq.MoqVideoPixelFormat
 
-/** The encoder backend: [autoEncoder], [hardwareEncoder], [softwareEncoder], or [namedEncoder]. */
+/**
+ * A specific encoder backend: [hardwareEncoder], [softwareEncoder], or [namedEncoder]. A null
+ * `backend` prefers a platform hardware encoder, falling back to software.
+ */
 typealias EncoderBackend = uniffi.moq.MoqVideoEncoderBackend
 
 // Kotlin 2.0.21 cannot reach a sealed class's subtypes through its typealias
 // (`EncoderBackend.Software` does not resolve), so these constructors keep callers
 // out of `uniffi.moq` for one argument.
-
-/** Prefer a platform hardware encoder, falling back to software. */
-val autoEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Auto
 
 /**
  * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred

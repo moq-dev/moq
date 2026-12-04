@@ -40,6 +40,7 @@ int32_t moq_error_retry(void);
 // Session
 int32_t moq_session_connect(const char *url, uintptr_t url_len, const moq_client_config *config, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
 moq_client_config moq_client_defaults(void);
+moq_idle_timeouts moq_idle_timeout_defaults(void);
 int32_t moq_session_close(uint32_t session);
 int32_t moq_session_allocator(uint32_t session);
 int32_t moq_allocator_reserve(uint32_t allocator, uint32_t track, uint64_t max_bps);
@@ -79,6 +80,8 @@ int32_t moq_session_request_free(uint32_t request);
 
 // Origin
 int32_t moq_origin_create(void);
+int32_t moq_origin_create_with(const moq_origin_config *config);
+// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does.
 int32_t moq_origin_close(uint32_t origin);
 int32_t moq_origin_request(uint32_t origin, const char *path, uintptr_t path_len, uint32_t identity, moq_status_callback on_broadcast, void *user_data);
 int32_t moq_origin_request_cancel(uint32_t task);

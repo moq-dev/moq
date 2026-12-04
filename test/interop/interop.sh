@@ -91,6 +91,8 @@ PROFILE="${INTEROP_PROFILE:-debug}"
 # prebuilt (mirrors test/smoke's RELAY_BIN/CLI_BIN escape hatch).
 RELAY="${RELAY_BIN:-}"
 MOQ="${CLI_BIN:-}"
+# `--linger 0s` when the CLI takes it; see `build_cargo`.
+CLI_LINGER=()
 
 require_value() {
     # require_value <flag> "$@": the flag plus the rest of the argv. Ensures a
@@ -450,7 +452,7 @@ run_native_media() {
     audio=$(cd "$CLIENTS/js" && bun src/native.ts audio) || return 1
     rust_connect "$MEDIA_URL"
     ffmpeg_fmp4 "$audio" "$codecs" "$video" "$offset" |
-        RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --broadcast "$broadcast" import --max-age 5s fmp4
+        RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
 }
 
 # shellcheck disable=SC2329  # invoked indirectly via media_runs
@@ -541,6 +543,12 @@ plan_pass() {
         fi
     done
     [[ "$VERSION" == auto ]] || return 0
+    record "not run" case=lite07 publisher=rust subscriber=rust version=moq-lite-07-wip
+    for runtime in js-native-node js-native-bun; do
+        needs "$runtime" || continue
+        record "not run" case=lite07 publisher=rust subscriber="$runtime" version=moq-lite-07-wip
+        record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07-wip
+    done
     record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07-wip
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
@@ -636,7 +644,7 @@ build_cargo() {
     else
         packages+=(moq-relay moq-cli)
         if [[ "$MEDIA" -eq 0 ]]; then
-            clients=(interop-tail interop-catalog interop-audio interop-hls interop-control interop-goaway interop-goaway-client interop-finish)
+            clients=(interop-tail interop-catalog interop-audio interop-hls interop-control interop-goaway interop-goaway-client interop-finish interop-lite07)
             packages+=(moq-interop)
         fi
         [[ -n "$RELAY" ]] || RELAY="$TARGET_BASE/$PROFILE/moq-relay"
@@ -660,6 +668,14 @@ build_cargo() {
     harness_stage bin/moq "$MOQ"
     RELAY="$HARNESS_RUN/bin/moq-relay"
     MOQ="$HARNESS_RUN/bin/moq"
+    # A CLI publisher ends on stdin EOF, after its subscribers are done, so it closes at once
+    # rather than serving its finished broadcast for the default 30 s linger.
+    CLI_LINGER=(--linger 0s)
+    # TEMPORARY migration, delete this probe (keeping the flag) once the released CLI takes
+    # `import --linger`: before it, an import lingers for its max-age (1-5 s here) and refuses it.
+    if [[ "$IN_TREE" -eq 0 && "$("$MOQ" import --help 2>&1 || true)" != *--linger* ]]; then
+        CLI_LINGER=()
+    fi
     if [[ -n "${INTEROP_SUB_MOQ:-}" ]]; then
         harness_stage bin/moq-sub "$INTEROP_SUB_MOQ"
         INTEROP_SUB_MOQ="$HARNESS_RUN/bin/moq-sub"
@@ -1138,9 +1154,8 @@ run_publisher() {
     client_flags "$lang"
     case "$lang" in
         rust)
-            # A finished import stays up for its linger (a released CLI: its max-age);
-            # `stop_publisher` allows 10 s to close. The wire-compat FETCH lanes keep the
-            # video-only Annex-B input.
+            # `stop_publisher` allows 10 s to close, so a finished import closes at once
+            # (CLI_LINGER). The wire-compat FETCH lanes keep the video-only Annex-B input.
             local connect
             rust_connect "$url"
             if [[ "$AUDIO" -eq 1 ]]; then
@@ -1149,11 +1164,11 @@ run_publisher() {
                 # max-age the oldest group a joining reader is served goes stale as soon as the
                 # next group lands, cutting it mid-read and failing the gap check.
                 ffmpeg_fmp4 "$(tone_source "$tone")" "$(publisher_codecs rust)" | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 5s fmp4
+                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
             else
                 # INTEROP_PUB_ANNEXB names the Annex-B source for a released CLI, which calls it `avc3`.
                 ffmpeg_h264 | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 1s "${INTEROP_PUB_ANNEXB:-h264}"
+                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}"
             fi
             ;;
         python)
@@ -1199,7 +1214,7 @@ start_publisher() {
 # Stop a publisher the way a real one ends, so it closes its session and the idle-out check
 # below counts only real stalls. A stdin-fed client finishes once ffmpeg exits and its input
 # ends; the browser driver and the native JS client close on SIGTERM. Whatever is still
-# running after the wait is killed, and its connection then fails the round as an idle-out.
+# running after the wait is killed and fails an in-tree run.
 stop_publisher() {
     local pid="$1" lang="$2" deadline=$((SECONDS + 10))
     case "$lang" in
@@ -1212,7 +1227,14 @@ stop_publisher() {
         sleep 0.1
     done
     if ! harness_exited "$pid"; then
-        echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
+        if [[ "$IN_TREE" -eq 1 ]]; then
+            echo "  FAIL  publisher '$lang' was still running 10 s after it was stopped; killing it"
+            record fail case="publisher stop" publisher="$lang" detail="still running 10 s after it was stopped"
+            overall=1
+        else
+            # A released publisher may not close cleanly; see IN_TREE.
+            echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
+        fi
     fi
     harness_reap "$pid"
 }
@@ -2627,6 +2649,101 @@ run_hls_grid() {
     rm "$fifo"
 }
 
+# shellcheck disable=SC2329  # invoked indirectly via harness_spawn
+run_lite07_client() {
+    local lang="$1"
+    shift
+    case "$lang" in
+        rust) timeout -k 3 $((TIMEOUT * 2)) "$EXAMPLES/interop-lite07" "$@" ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) node --import tsx lite07.ts "$@") ;;
+        js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) bun lite07.ts "$@") ;;
+        *)
+            echo "unknown lite07 client: $lang" >&2
+            return 1
+            ;;
+    esac
+}
+
+# shellcheck disable=SC2329  # invoked indirectly via harness_spawn
+run_lite07_publisher() {
+    local fifo="$1"
+    shift
+    run_lite07_client "$@" <"$fifo" 9>&- 8>&-
+}
+
+# shellcheck disable=SC2329  # invoked indirectly via harness_spawn
+run_lite07_subscriber() {
+    local fifo="$1"
+    shift
+    run_lite07_client "$@" >"$fifo" 8>&- 9>&-
+}
+
+# moq-lite-07's delivery features through the relay on one subscriber session: the TRACKS listing,
+# time and multi-range anchors, a group fetch, a retracted group's skip, latest and lagged live
+# joins, a SUBSCRIBE_UPDATE, a refresh, and the declared end, every frame checked by its timestamp.
+# The subscriber's `live`, `tracks`, and `end` lines step the publisher, so nothing races a timer.
+# See clients/rust/lite07.rs.
+run_lite07_pair() {
+    local pub="$1" sub="$2" pid subscriber_pid started=$SECONDS from line step why=""
+    local name="lite07-$1-$2" broadcast="lite07-$1-$2-$$-$RANDOM"
+    local commands="$LOGS/lite07-commands" steps="$LOGS/lite07-steps"
+    local wire=moq-lite-07-wip want='lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted'
+    local cell=(case=lite07 publisher="$pub" subscriber="$sub" version="$wire" log="$LOGS/$name-sub.log")
+    if is_broken "$pub" || is_broken "$sub"; then
+        echo "  FAIL  lite07 $pub -> $sub (client unavailable)"
+        record fail "${cell[@]}" detail="client unavailable"
+        overall=1
+        return
+    fi
+    mkfifo "$commands" "$steps"
+    # Open both ends so neither child startup nor a failed client can block the harness.
+    exec 9<>"$commands" 8<>"$steps"
+    from=$(relay_next_line)
+    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_lite07_publisher "$commands" "$pub" publish "$(token_url --publish "$broadcast")" "$broadcast"
+    pid="$HARNESS_PID"
+    harness_spawn "$name-sub" "$LOGS/$name-sub.log" run_lite07_subscriber "$steps" "$sub" subscribe "$(token_url --subscribe "$broadcast")" "$broadcast"
+    subscriber_pid="$HARNESS_PID"
+    for step in live tracks end; do
+        if ! read -r -t "$TIMEOUT" line <&8 || [[ "$line" != "$step" ]]; then
+            why="subscriber did not reach $step"
+            break
+        fi
+        printf '%s\n' "$line" >&9
+    done
+    local status=0
+    harness_wait "$subscriber_pid" || status=$?
+    if [[ -z "$why" ]] && ! grep -qx "$want" "$LOGS/$name-sub.log"; then
+        why="subscriber did not finish cleanly"
+    elif [[ -z "$why" && "$sub" == rust && "$status" -ne 0 ]]; then
+        # Like run_native, a native JS verdict survives the NAPI addon's exit crash; Rust has none.
+        why="subscriber exited $status after its clean read"
+    fi
+    if [[ -z "$why" ]]; then
+        printf 'clean end\n' >&9
+        harness_wait "$pid" || true
+        if ! check_versions "lite07 $pub -> $sub" "$from" "$wire"; then
+            why="a relay connection negotiated another version"
+        elif ! grep -qx 'lite07 acknowledged' "$LOGS/$name-pub.log"; then
+            why="publisher did not acknowledge"
+        fi
+    else
+        harness_reap "$pid"
+    fi
+    if [[ -z "$why" ]]; then
+        echo "  PASS  lite07 $pub -> $sub (${want#lite07 clean })"
+        record pass "${cell[@]}" seconds=$((SECONDS - started))
+    else
+        # The last step the subscriber passed names where it stopped.
+        step=$(grep -o 'lite07 step=[a-z]* ok' "$LOGS/$name-sub.log" | tail -n 1 || true)
+        echo "  FAIL  lite07 $pub -> $sub ($why${step:+; last passed: ${step#lite07 }})"
+        record fail "${cell[@]}" seconds=$((SECONDS - started)) detail="$why"
+        overall=1
+        cat "$LOGS/$name-pub.log" "$LOGS/$name-sub.log"
+    fi
+    exec 9>&- 8>&-
+    rm "$commands" "$steps"
+}
+
 # This checkout's CLI FETCH and finite track tails in this pass, then the lite drop lanes.
 run_tails() {
     local runtime version transport
@@ -2672,6 +2789,13 @@ run_tails() {
     done
     # The compress, metadata, compressed catalog, and drop lanes pin their own versions.
     [[ "$VERSION" == auto ]] || return 0
+    echo "=== moq-lite-07 delivery ==="
+    run_lite07_pair rust rust
+    for runtime in js-native-node js-native-bun; do
+        needs "$runtime" || continue
+        run_lite07_pair rust "$runtime"
+        run_lite07_pair "$runtime" rust
+    done
     run_tail_pair rust rust meta moq-lite-07-wip
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
@@ -2734,6 +2858,19 @@ else
             fi
         fi
     done
+fi
+
+# A track producer dropped unfinished means some client or the relay lost a track's end; the
+# round that did it may still have passed. Released binaries are not held to it.
+if [[ "$IN_TREE" -eq 1 ]]; then
+    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
+    if [[ -n "$unfinished" ]]; then
+        while IFS= read -r log; do
+            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
+            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
+        done <<<"$unfinished"
+        overall=1
+    fi
 fi
 
 if [[ "$overall" -eq 0 ]]; then

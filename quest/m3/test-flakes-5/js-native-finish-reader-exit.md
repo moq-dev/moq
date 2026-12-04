@@ -49,8 +49,17 @@ to the harness first: for a js-native-node finish reader, run `eu-stack -p` on t
 before the deadline signal and append it to the reader's log, so the next `exited 124` already
 carries the stack (found re-reviewing [moq-dev/moq#9812](https://github.com/moq-dev/moq/pull/9812)).
 
+Recurred 2026-12-04 on [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492)'s branch
+at `096a781780` ([moq-dev/moq#10562](https://github.com/moq-dev/moq/issues/10562)): `finish go ->
+js-native-node (exited 124)`, with `session closed` printed after `finish clean`, so the close
+completed and the hang is in native exit teardown. Three serial reruns passed. Decided 2026-12-04
+(maintainer, `/quest-import`): ✅ unparked. Add the `eu-stack` diagnostic above, then take the
+stack upstream to [moq-dev/web-transport](https://github.com/moq-dev/web-transport) or Node
+(rejected: a `process.exit` watchdog after the marker, which hides the teardown hang instead of
+fixing it).
+
 Public API: none. Wire: none.
 
-## Parked
+## Closes
 
-- until the hang recurs - 1,146 exits did not reproduce it, so resume once an interop log shows `finish <publisher> -> js-native-node (exited 124)` after `finish clean`, reading whether `session closed` follows the marker
+- [#10562](https://github.com/moq-dev/moq/issues/10562)

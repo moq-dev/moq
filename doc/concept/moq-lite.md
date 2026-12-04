@@ -95,10 +95,8 @@ and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A track can also
-finish with an error, such as a replayed recording whose source failed: readers
-get its groups, then the error. Only moq-lite-07 carries that error across a
-hop; older versions reset instead. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. A track that fails
+aborts instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.
@@ -114,14 +112,14 @@ as before.
 
 - **One stream, one identity.** Every broadcast mints a random identity and
   keeps it across reconnects. Replicas of the same content announce that same
-  identity. A prefix claim is its own stream: its worker answers each requested
-  path by announcing that exact path under the claim's identity, so on
-  moq-lite 07 a viewer resolved through the claim keeps playing (a claim that
-  names a stable identity gives each output a fresh one instead). When that
-  output ends, the claim takes a fresh identity, so a restarted output is a
-  new stream every hop sees, and a viewer returning within a relay's cache
-  window never gets the old output's groups. A different worker has its own
-  identity, so it never inherits those viewers.
+  identity. A prefix claim is its own stream, and keeps its identity: its worker
+  answers each requested path by announcing that exact path under an identity
+  of the output's own, so a viewer resolved through the claim restarts onto the
+  output once its announcement arrives. When that output ends, only its path
+  ends: a restarted output is a new stream every hop sees, and a viewer
+  returning within a relay's cache window never gets the old output's groups,
+  while the claim and its other outputs carry on untouched. A different worker
+  has its own identity, so it never inherits those viewers.
 - **Most specific, then highest epoch, then rank.** The most specific prefix
   wins. Within one identity only its highest epoch is eligible, ahead of cost.
   Among identities the order is link priority, cost, a broadcast published
@@ -269,7 +267,10 @@ group whatever the budget, so a subscription there reads older groups only from 
 starting group it names. A live join over moq-lite 06 still gets the backlog its
 budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
-history.
+history. Our endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED`
+and never send one: a group missed over those versions is asked whole on a
+subscription of its own, which a previous-release relay answers only from its
+cache, and part of a group arrives only on the live feed.
 
 Native Rust subscriptions, track queries, and announcement interest on
 QUIC, WebTransport, or qmux fail locally when the peer has granted no stream
@@ -323,11 +324,12 @@ copy's feed starts.
 Over older moq-lite and moq-transport, a relay places the join from the groups
 it holds instead.
 
-A join never starts at a group its max expired, so a max below its lag starts
-past the oldest groups the lag reaches, and a relay copy reuses an answer only
-for readers no wider than the max it was asked under. A group several ranges cover takes the largest max, and none if
-a history range covers it. Over moq-lite 07 an update changes a join's max in
-place, keeping where it started. Older moq-lite and moq-transport carry one
+Over moq-lite 07 a join's max never moves where it starts: the groups the lag
+reaches that the max already expired are reported stale, so an update widening
+the max in place, which keeps where the join started, still gets every group
+inside the wider max. A relay copy reuses an answer only for readers no wider
+than the max it was asked under. A group several ranges cover takes the largest
+max, and none if a history range covers it. Older moq-lite and moq-transport carry one
 subscriber max age instead, so a subscription sends its widest, or none while it
 asks for history.
 
@@ -344,7 +346,8 @@ every moq-lite version, and from moq-lite 05 also reports that group as dropped.
 Its reader ends with that error after the frames that arrived, and no later
 stream carries the rest, even for a reader of history. A reader that still
 wants the group fetches it, which returns it whole on a stream the subscriber
-opens, outside the cap.
+opens, outside the cap. Over moq-lite 05 and 06 that fetch is a subscription of its
+own, whose group stream the publisher opens under the same cap.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another

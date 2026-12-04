@@ -90,6 +90,11 @@ impl MoqContainer {
 				tracing::warn!(kind = unknown.kind(), "ignoring unknown container");
 				None
 			}
+			// Not `{other:?}`: an unknown container keeps every JSON field, so it can be megabytes.
+			_ => {
+				tracing::warn!("ignoring unsupported container");
+				None
+			}
 		}
 	}
 }
@@ -1424,7 +1429,9 @@ impl MoqMediaContainerProducer {
 	/// Finish every track this container publishes.
 	///
 	/// The broadcast keeps the finished tracks until it ends, so its finish still holds them. A
-	/// failed finish ends the tracks with its error instead.
+	/// failed finish ends the tracks with its error instead. A track that failed on its own (a
+	/// text cue the input never ended) also returns an error naming it, while the rest stay
+	/// finished.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
@@ -1433,7 +1440,13 @@ impl MoqMediaContainerProducer {
 			let finished = container.import.finish().map_err(|err| MoqError::Codec {
 				reason: format!("finish failed: {err}"),
 			})?;
+			let failed = finished.failed().join(", ");
 			self.children.keep(finished);
+			if !failed.is_empty() {
+				return Err(MoqError::Codec {
+					reason: format!("tracks failed: {failed}"),
+				});
+			}
 			Ok(())
 		})();
 		self.driver.check()?;

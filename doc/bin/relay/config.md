@@ -146,7 +146,8 @@ floored as below): 3/10 of it, so
 shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
 timeout counts as no less than three) and 300ms on QMux. Changing
 `idle_timeout` then needs no matching change here. If both ends turn the idle
-timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing, so
+timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing
+unless either end sets `ping_interval`, so
 behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
 proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
 sooner than the idle timeout, or to learn sooner that a peer went quiet. A
@@ -366,7 +367,7 @@ replacement is up and it carries no subscription or fetch.
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
-duration = "30s"                     # Reclaim groups idle this long, and cap every track's max age at it.
+duration = "30s"                     # Set the cache idle window and cap every track's max age.
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
@@ -379,11 +380,14 @@ cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
-(30s by default) bounds memory by age, and sweeps on a timer, so a publisher
-that stalls but stays connected still has its idle groups reclaimed. Set
-explicitly, it also caps how long a superseded group stays fresh, whatever max
-age the publisher declared; unset, each track keeps its own max age. The latest
-group of every track is kept past `capacity`: whole once it finished, so a new
+(30s by default) sets the cache idle window. The cache rounds whole milliseconds
+up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
+stay cached for up to twice that window after its last read or write (60s by
+default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+Idle expiry spares the latest group of a live track and groups reserved for
+waiting readers within the byte budget. Setting `duration` also caps how long
+a superseded group stays fresh. When it is unset, each track keeps its own max
+age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. When the latest groups
 alone exceed the target, every older group goes but no viewer is ended for them,

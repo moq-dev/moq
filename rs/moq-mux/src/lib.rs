@@ -58,6 +58,7 @@ pub mod json;
 mod linger;
 mod pace;
 pub mod rate;
+pub mod report;
 pub mod select;
 mod source;
 mod start;

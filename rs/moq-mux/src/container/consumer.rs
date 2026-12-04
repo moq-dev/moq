@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, ready};
 
 use kio::clock::Instant;
@@ -163,6 +163,8 @@ pub struct Consumer<F: Container> {
 
 	// How far we may drift from the live edge before skipping a group.
 	max_delay: std::time::Duration,
+	// Group keys carry no timing, and the object reader has only placeholder timestamps.
+	opaque_groups: bool,
 
 	// The furthest presentation point delivered so far: max(timestamp + duration), endpoints
 	// included. `None` until the first item, so a loss before it is no gap.
@@ -605,6 +607,7 @@ impl<F: Container> Consumer<F> {
 			warmup: std::time::Duration::ZERO,
 			warmed: None,
 			max_delay,
+			opaque_groups: false,
 			edge: None,
 			start: None,
 			floor: None,
@@ -620,6 +623,11 @@ impl<F: Container> Consumer<F> {
 			joined: None,
 			backlog: None,
 		}
+	}
+
+	pub(crate) fn with_opaque_groups(mut self, opaque: bool) -> Self {
+		self.opaque_groups = opaque;
+		self
 	}
 
 	/// Continue groups an earlier reader of this track read up to `reached`: the first group
@@ -702,6 +710,57 @@ impl<F: Container> Consumer<F> {
 				None => return Poll::Ready(Ok(None)),
 			};
 			return Poll::Ready(Ok(Some(read)));
+		}
+	}
+
+	/// Whether the track ended and only its end was left to read, judged from the groups held now without waiting; it consumes the reader.
+	pub fn drained(mut self) -> bool {
+		self.look_for_end()
+	}
+
+	fn look_for_end(&mut self) -> bool {
+		/// Records a wake of the poll that called it.
+		struct Woken(AtomicBool);
+
+		impl std::task::Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::Release);
+			}
+		}
+
+		let woken = Arc::new(Woken(AtomicBool::new(false)));
+		let waiter = kio::Waiter::new(woken.clone().into());
+		// The first poll moves the groups the subscription queued into `pending`, so the snapshot is
+		// taken once it returns. Each held group can still yield one item per wire frame left unread
+		// and per marker already decoded, plus a wake and its group end or cut; a wake and the
+		// track's end follow them. A group arriving after the snapshot is past the last held one.
+		let mut snapshot = None::<(usize, Option<u64>)>;
+		let mut marked = false;
+		loop {
+			let polled = self.poll_item(&waiter);
+			let (budget, last) = snapshot.get_or_insert_with(|| {
+				let held = self.pending.iter().map(|group| {
+					let unread = group.group.frame_count().saturating_sub(group.group.index() as usize);
+					unread + group.markers.len() + 2
+				});
+				(held.sum::<usize>() + 2, self.pending.back().map(|group| group.start))
+			});
+			if last.is_none_or(|last| self.current > last) && !self.pending.is_empty() {
+				return false;
+			}
+			match budget.checked_sub(1) {
+				Some(left) => *budget = left,
+				None => return false,
+			}
+			match polled {
+				Poll::Ready(Ok(None)) => return true,
+				Poll::Ready(Ok(Some(Item::FrameEnd(_) | Item::GroupEnd | Item::Cut { .. }))) => {}
+				// The final stop marker, which a track's end follows.
+				Poll::Ready(Ok(Some(Item::End { .. }))) if !std::mem::replace(&mut marked, true) => {}
+				Poll::Ready(_) => return false,
+				Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
+				Poll::Pending => return false,
+			}
 		}
 	}
 
@@ -830,7 +889,7 @@ impl<F: Container> Consumer<F> {
 			// for good. The start moves past each group whose first frame trails the newest content
 			// by more than the budget, as `@moq/hang`'s consumer measures, unless that group covers
 			// the live edge less the reach (see `Playout`), which the start promises.
-			if self.edge.is_none() && self.start_skip(waiter)? {
+			if !self.opaque_groups && self.edge.is_none() && self.start_skip(waiter)? {
 				continue;
 			}
 
@@ -844,7 +903,11 @@ impl<F: Container> Consumer<F> {
 				&& group.start <= self.current
 			{
 				// Before the first item nothing was read to lose, so there is nothing to wait for.
-				let bound = self.edge.and(self.presented_end).map(|end| end + self.cadence.slack);
+				let bound = if self.opaque_groups {
+					None
+				} else {
+					self.edge.and(self.presented_end).map(|end| end + self.cadence.slack)
+				};
 				match group.poll_continues(waiter, &self.format, bound, self.cadence.depth) {
 					Poll::Ready(Some(true)) => self.unproven = false,
 					Poll::Ready(Some(false)) => self.lose(),
@@ -1006,7 +1069,8 @@ impl<F: Container> Consumer<F> {
 			self.discard(|group| group.start > current && group.reapable(waiter))?;
 
 			// The current group's furthest presentation point (timestamp + duration).
-			let current_end = if let Some(current) = self.pending.front_mut()
+			let current_end = if !self.opaque_groups
+				&& let Some(current) = self.pending.front_mut()
 				&& current.start <= self.current
 			{
 				let polled = current.poll_min_timestamp(waiter, &self.format, true);
@@ -1024,11 +1088,6 @@ impl<F: Container> Consumer<F> {
 				None
 			};
 
-			// The first newer group with data (our skip target) and where it starts, and the newest
-			// content past the cursor.
-			let next_group = self.poll_next_group(waiter);
-			let max_timestamp = self.poll_newest(waiter);
-
 			// The current group is blocking. Everything it could still present ends
 			// where the next group begins, so skip once that reach falls a full budget
 			// behind the newest content, the same measure as a missing group. Its own
@@ -1042,24 +1101,30 @@ impl<F: Container> Consumer<F> {
 				true => self.max_delay.saturating_add(self.warmup),
 				false => self.max_delay,
 			};
-			let should_skip = next_group.is_some_and(|(_, next_start)| {
-				max_timestamp.saturating_sub(next_start) >= budget || current_end.is_some_and(|end| end >= next_start)
-			});
-			let target = match should_skip {
-				true => next_group.map(|(i, start)| (i, Some(start))),
+			let target = if self.opaque_groups {
+				None
+			} else {
+				let next_group = self.poll_next_group(waiter);
+				let max_timestamp = self.poll_newest(waiter);
+				next_group.filter(|&(_, start)| {
+					max_timestamp.saturating_sub(start) >= budget || current_end.is_some_and(|end| end >= start)
+				})
+			};
+			let target = match target {
+				Some((i, start)) => Some((i, Some(start))),
 				// Looking at the later groups can fill the max buffer while the cursor's group holds its
 				// first frame, which it then judges by what it holds and reads, as any group holding a
 				// frame does rather than be skipped. One still holding nothing is skipped below.
-				false if held && self.memory.full() && self.pending.front().is_some_and(GroupBuffer::ready) => continue,
+				None if held && self.memory.full() && self.pending.front().is_some_and(GroupBuffer::ready) => continue,
 				// Once the later groups fill the max buffer, no more of them can be held while it waits,
 				// so move on to the next group even with nothing of it read yet: it reads as the
 				// cursor's group, and each such skip refunds what the group left behind held.
-				false if self.memory.full() => self
+				None if self.memory.full() => self
 					.pending
 					.iter()
 					.position(|group| group.start > self.current)
 					.map(|i| (i, self.pending[i].min_timestamp.and_then(time))),
-				false => None,
+				None => None,
 			};
 
 			if let Some((new_idx, next_start)) = target {
@@ -1176,7 +1241,8 @@ impl<F: Container> Consumer<F> {
 		current_end: Option<std::time::Duration>,
 	) -> Result<(), F::Error> {
 		// Without a start read yet, nothing proves the timeline continues.
-		let hole = next_start.is_none_or(|start| !pts_contiguous(current_end.or(self.presented_end), start));
+		let hole = self.opaque_groups
+			|| next_start.is_none_or(|start| !pts_contiguous(current_end.or(self.presented_end), start));
 		let had_marker = self.pending.iter().take(new_idx).any(GroupBuffer::marker);
 		// Buffered frames are thrown away, and `current_end` counts them, so contiguity alone would hide them.
 		let discarded = self
@@ -2117,7 +2183,7 @@ mod tests {
 		let key = crate::start::key(track, timestamp).unwrap();
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		if from < key {
-			requests.drop_groups(from..key);
+			requests.drop_groups(from..key).unwrap();
 		}
 	}
 
@@ -4474,6 +4540,112 @@ mod tests {
 		let frames = read_all(&mut consumer).await.unwrap();
 		let micros: Vec<u128> = frames.iter().map(|f| f.timestamp.as_micros().unwrap()).collect();
 		assert_eq!(micros, vec![0, 100_000], "markers skipped, next group reached");
+	}
+
+	/// A data track's marker before any frame has no end to report, so it reads as a group end alone.
+	/// A publisher streaming those, a new group landing as each one is read, never keeps a stopped
+	/// reader's last look going, as it would a loop of reads that skips them.
+	#[kio::test]
+	async fn drained_ignores_the_groups_arriving_while_it_looks() {
+		/// A data format whose every marker read is followed by the publisher's next one.
+		struct Streaming {
+			track: moq_net::track::Producer,
+			made: std::rc::Rc<std::cell::Cell<u32>>,
+		}
+
+		impl ContainerTrait for Streaming {
+			type Error = crate::Error;
+
+			fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
+				Wire::legacy(crate::container::Kind::Data).write(group, frames)
+			}
+
+			fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
+				// Bounded so a regression fails the test rather than hanging it.
+				if self.made.get() < 10_000 {
+					self.made.set(self.made.get() + 1);
+					let mut group = Lazy::new(&self.track);
+					group
+						.write_frame(ts(u64::from(self.made.get()) * 1_000), Bytes::new())
+						.unwrap();
+					group.finish().unwrap();
+				}
+				Wire::legacy(crate::container::Kind::Data).decode(frame)
+			}
+		}
+
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let subscription =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let made = std::rc::Rc::new(std::cell::Cell::new(0));
+		let format = Streaming {
+			track: track.clone(),
+			made: made.clone(),
+		};
+		let mut first = Lazy::new(&track);
+		first.write_frame(ts(0), Bytes::new()).unwrap();
+		first.finish().unwrap();
+		let consumer = Consumer::new(subscription, format);
+
+		assert!(!consumer.drained(), "the track has not ended");
+		assert!(
+			made.get() < 100,
+			"the check followed the publisher through {} groups",
+			made.get()
+		);
+	}
+
+	/// A track that finished is drained once only its stop marker and end are left, though the groups
+	/// were still queued in the subscription when the check began.
+	#[kio::test]
+	async fn drained_is_the_end_already_reached() {
+		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let all = || moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+		let live = Consumer::new(track.subscribe(all()), Wire::legacy(crate::container::Kind::Audio));
+		assert!(!live.drained(), "the track is live");
+
+		let queued = Consumer::new(track.subscribe(all()), Wire::legacy(crate::container::Kind::Audio));
+		write_marker_group(&mut track, ts(1_000));
+		let track = track.finish().unwrap();
+		assert!(queued.drained(), "only the stop marker and the end are left");
+
+		let mut read = Consumer::new(track.subscribe(all()), Wire::legacy(crate::container::Kind::Audio));
+		while read.read().await.unwrap().is_some() {}
+		assert!(read.drained(), "the end was read");
+
+		let mut frames = track_producer("frames", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let unread = Consumer::new(frames.subscribe(all()), Wire::legacy(crate::container::Kind::Audio));
+		write_group(&mut frames, &[ts(0)]);
+		let _frames = frames.finish().unwrap();
+		assert!(!unread.drained(), "a frame is left to read");
+	}
+
+	/// A group holds as many duration markers as its publisher wrote, so the check reads all those
+	/// already held rather than a fixed number per group.
+	#[kio::test]
+	async fn drained_reads_every_held_duration_marker() {
+		let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let subscription =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Video));
+		let mut group = Lazy::new(&track);
+		let frame = |timestamp: u64, payload| Frame {
+			timestamp: ts(timestamp),
+			decode: None,
+			payload,
+			keyframe: timestamp == 0,
+			duration: None,
+		};
+		let mut frames = vec![frame(0, Bytes::from_static(&[1]))];
+		frames.extend((1..=6).map(|i| frame(i * 33_000, Bytes::new())));
+		Wire::legacy(crate::container::Kind::Video)
+			.write(&mut group.writer(), &frames)
+			.unwrap();
+		group.finish().unwrap();
+		let _track = track.finish().unwrap();
+
+		assert!(reader.read_frame().await.unwrap().is_some());
+		assert!(reader.drained(), "only duration markers and the end are left");
 	}
 
 	/// LOC video consumers skip an empty payload: it is the duration marker, not media.
@@ -7297,7 +7469,7 @@ mod tests {
 		let mut marker = Lazy::creating(&track, &requests);
 		marker.write_frame(ts(20_000), Bytes::new()).unwrap();
 		marker.finish().unwrap();
-		requests.drop_groups(10_001..20_000);
+		requests.drop_groups(10_001..20_000).unwrap();
 
 		// The reader gets to the track only after the hole before the marker has expired.
 		tokio::time::advance(2 * max_delay).await;
@@ -7331,8 +7503,8 @@ mod tests {
 		marker(&mut track, 5);
 		tokio::time::advance(Duration::from_millis(900)).await;
 		marker(&mut track, 3);
-		requests.drop_groups(1..30_000);
-		requests.drop_groups(30_001..50_000);
+		requests.drop_groups(1..30_000).unwrap();
+		requests.drop_groups(30_001..50_000).unwrap();
 		tokio::time::advance(Duration::from_millis(100)).await;
 
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_millis(500));

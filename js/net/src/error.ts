@@ -107,6 +107,8 @@ export const StreamCode = Object.freeze({
 	Evicted: 0x35 as StreamCode,
 	/** A frame declared a payload larger than the receiver accepts. */
 	FrameTooLarge: 0x38 as StreamCode,
+	/** A frame ended at a different size than declared. */
+	WrongSize: 0x37 as StreamCode,
 	/** The broadcast is neither announced nor served, so there is no route to it. */
 	Unroutable: 0x36 as StreamCode,
 	/** The grant does not cover this request, or no longer does. The session stays up. */

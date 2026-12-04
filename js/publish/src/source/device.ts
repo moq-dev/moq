@@ -15,7 +15,8 @@ export interface DeviceProps extends Inputs<DeviceInput> {
 
 /** Signals the device list derives. */
 export type DeviceOutput = {
-	// The devices that are available, or undefined without permission to enumerate them.
+	// The enumerated devices, or undefined when their identities are unavailable.
+	// An empty inventory can be reported before capture permission is granted.
 	available: Getter<MediaDeviceInfo[] | undefined>;
 	// The device the platform names as its default, or undefined when it names none.
 	// Informational only: it never pins a capture.
@@ -24,7 +25,7 @@ export type DeviceOutput = {
 	requested: Getter<string | undefined>;
 	// The device backing the live capture, as reported by the owner via capture().
 	active: Getter<string | undefined>;
-	// Whether we have permission to enumerate devices.
+	// Whether capture permission has been established.
 	permission: Getter<boolean>;
 };
 
@@ -129,11 +130,10 @@ export class Device<Kind extends "audio" | "video"> {
 			return;
 		}
 
-		// Assume we have permission now.
-		this.#out.permission.set(true);
-
-		// No devices found, but we have permission I think?
-		if (!devices.length) {
+		// Only exposed device IDs are evidence of permission.
+		if (devices.length > 0) {
+			this.#out.permission.set(true);
+		} else {
 			console.warn(`no ${this.kind} devices found`);
 		}
 

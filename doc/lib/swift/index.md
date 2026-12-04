@@ -80,7 +80,7 @@ try audio.writeFrame(packet, timestamp: Timestamp(value: 20, scale: 1_000))
 let video = try await Video.Producer(
     catalog: Media.CatalogProducer(broadcast: broadcast),
     input: Video.EncoderInput(format: .rgba(), width: 1280, height: 720, framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
-    output: Video.EncoderOutput(codec: Video.Codec.h264(), backend: .auto),
+    output: Video.EncoderOutput(codec: Video.Codec.h264()),
     track: "camera"
 )
 try await video.write(Video.Frame(timestamp: pts, data: rgba))
@@ -117,6 +117,7 @@ shows which module holds each.
 - **Subscription defaults.** `Subscription.default` holds moq-net's defaults, whose zero `delay` starts at the newest group and skips a superseded one at once; passing no subscription means the same. Copy it to change a field; building a `Subscription(...)` must name its `Delay(min:max:)`, where a `nil` `max` sets no subscriber limit and a `nil` `min` leaves the target latency unstated. Decoders take the same `Delay`.
 - **Track demand.** Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected. A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while a producer's `demand()` reports a subscriber is an opt-in that saves the encode but leaves nothing from before the first one. To end a track nobody wants, release its producer once `wantedChanged()` returns false by dropping every reference to it, which frees it at once; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one.
 - **Group refresh.** `try await demand().refresh()` returns once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo(refresh: TrackRefresh(ratio:interval:))`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. The ratio asks on a join once the newest group has grown past that many times its first frame; the interval has a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `try await consumer.refresh()`, which returns once the request is sent (forwarded upstream, or read by a local publisher); cancelling the task first withdraws it.
+- **Relaying.** An origin that relays between sessions, such as one a server takes as both `publish` and `consume`, needs `proxy`: `OriginProducer(proxy: true)`. On moq-lite-07 an origin otherwise sends a peer only the broadcasts published on it, not those it learned from its other sessions; older versions forward both either way.
 
 ## Runtime
 

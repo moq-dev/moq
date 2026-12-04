@@ -1105,16 +1105,10 @@ pub struct Options {
 	/// dialed links only on [`Cluster::close`].
 	pub shutdown: Option<crate::shutdown::Observer>,
 
-	/// How peers are reached in place of the network, for tests on `kio::clock::sim`:
-	/// every peer dial becomes a [`Dial`](moq_tokio::sim::Dial) the test routes.
-	/// `None` dials over sockets.
+	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
+	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
 	#[cfg(feature = "test-support")]
-	pub network: Option<moq_tokio::sim::Network>,
-
-	/// The simulated host peer dials bind on, for tests over QUIC on `kio::clock::sim`;
-	/// see [`moq_tokio::client::Config::sim`]. `None` binds UDP sockets.
-	#[cfg(feature = "test-support")]
-	pub sim: Option<moq_tokio::quic::driver::sim::Host>,
+	pub sim: Option<moq_tokio::client::Sim>,
 }
 
 impl Options {
@@ -1563,12 +1557,9 @@ pub(crate) struct Shared {
 	/// clone and every future holding one would copy it, on the stack in debug builds.
 	connect: Option<Arc<moq_tokio::connect::Config>>,
 	quic: Option<Arc<moq_tokio::quic::Config>>,
-	/// Where peer dials go in place of the network; see [`Options::network`].
+	/// What peer dials go from in place of real sockets; see [`Options::sim`].
 	#[cfg(feature = "test-support")]
-	network: Option<moq_tokio::sim::Network>,
-	/// The simulated host peer dials bind on; see [`Options::sim`].
-	#[cfg(feature = "test-support")]
-	sim: Option<moq_tokio::quic::driver::sim::Host>,
+	sim: Option<moq_tokio::client::Sim>,
 	/// The client static and API peers share when the template binds a fixed
 	/// `[connect]` port, so that port stays the cluster's egress port. Otherwise
 	/// `None`, and every session builds its own client on an ephemeral port. Built
@@ -1690,8 +1681,6 @@ impl Cluster {
 			stats_hold,
 			shutdown,
 			#[cfg(feature = "test-support")]
-			network,
-			#[cfg(feature = "test-support")]
 			sim,
 		} = options;
 		let deprecated = config.deprecated();
@@ -1752,8 +1741,6 @@ impl Cluster {
 				config,
 				connect: None,
 				quic: None,
-				#[cfg(feature = "test-support")]
-				network,
 				#[cfg(feature = "test-support")]
 				sim,
 				dial: None,
@@ -1944,11 +1931,15 @@ impl Cluster {
 	/// Returns an [`origin::Producer`] scoped to this session's publish permissions,
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
-	/// Nothing is published beneath the grant's mounts.
+	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
+	/// hidden exclusions.
 	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
 		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
 			origin = origin.exclude(&stats.prefix).ok()?;
+		}
+		for prefix in &token.exclude_hidden {
+			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
 		}
 		origin.scope(&token.root, &token.publish.path).ok()
 	}
@@ -2772,13 +2763,7 @@ impl Cluster {
 		{
 			config.sim = self.shared.sim.clone();
 		}
-		let client = config.init()?;
-		#[cfg(feature = "test-support")]
-		let client = match &self.shared.network {
-			Some(network) => client.with_network(network.clone()),
-			None => client,
-		};
-		Ok(client)
+		Ok(config.init()?)
 	}
 
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
@@ -3145,6 +3130,24 @@ mod tests {
 		let token = auth::Granted::new("/pid", &grant).unwrap();
 		assert!(cluster.subscriber(&token).is_none());
 		assert!(cluster.publisher(&token).is_none());
+	}
+
+	/// A grant's hidden exclusion, named from the session's root, keeps the publisher off
+	/// the hidden paths beneath it, while its plain paths, and hidden ones elsewhere, publish.
+	#[tokio::test]
+	async fn session_handles_apply_grant_hidden_exclusions() {
+		let cluster = new_cluster(Config::default()).expect("cluster");
+		let everything = || moq_net::Prefixes::all();
+		let mut grant = moq_auth::Grant::new(everything(), everything());
+		grant.publish.exclude_hidden = "robot/d".parse::<moq_net::Prefix>().unwrap().into();
+		let token = auth::Granted::new("/pid", &grant).unwrap();
+		let publisher = cluster.publisher(&token).expect("publish grant");
+		let options = moq_net::origin::RouteOptions::hidden;
+		assert!(publisher.route("robot/d/cam/.server", options()).is_err());
+		let _cam = publisher.route("robot/d/cam", options()).expect("a plain path beneath");
+		let _role = publisher
+			.route("robot/.server/d", options())
+			.expect("a hidden path elsewhere");
 	}
 
 	/// A grant whose mounts chain, or whose mount point is a wildcard, admits

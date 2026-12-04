@@ -6,6 +6,7 @@ import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
+import { ZodMiniInt } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
 import { ZodMiniOptional } from "zod/mini";
@@ -19,6 +20,8 @@ export type Catalog = infer<typeof CatalogSchema>;
 
 export const CatalogSchema: ZodMiniObject<{
 	ext: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, unknown>, Record<string, unknown>>>>;
+	generatedAt: ZodMiniOptional<ZodMiniInt>;
+	isComplete: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	tracks: ZodMiniArray<ZodMiniObject<{
 		altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
 		bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
@@ -34,6 +37,12 @@ export const CatalogSchema: ZodMiniObject<{
 		lang: ZodMiniOptional<ZodMiniString<string>>;
 		maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 		maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
+		mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 		name: ZodMiniString<string>;
 		namespace: ZodMiniOptional<ZodMiniString<string>>;
 		packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
@@ -43,6 +52,7 @@ export const CatalogSchema: ZodMiniObject<{
 			legacy: "legacy";
 			loc: "loc";
 			mediatimeline: "mediatimeline";
+			mpeg2ts: "mpeg2ts";
 			raw: "raw";
 		}>, ZodMiniString<string>]>;
 		renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;
@@ -59,6 +69,8 @@ export const CatalogSchema: ZodMiniObject<{
 	}, $strip>>;
 }, $strip>;
 
+export const DEFAULT_NAME: "catalog";
+
 export type Packaging = infer<typeof PackagingSchema>;
 
 export const PackagingSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
@@ -68,6 +80,7 @@ export const PackagingSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
 	legacy: "legacy";
 	loc: "loc";
 	mediatimeline: "mediatimeline";
+	mpeg2ts: "mpeg2ts";
 	raw: "raw";
 }>, ZodMiniString<string>]>;
 
@@ -99,6 +112,12 @@ export const TrackSchema: ZodMiniObject<{
 	lang: ZodMiniOptional<ZodMiniString<string>>;
 	maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 	maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
+	mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	name: ZodMiniString<string>;
 	namespace: ZodMiniOptional<ZodMiniString<string>>;
 	packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
@@ -108,6 +127,7 @@ export const TrackSchema: ZodMiniObject<{
 		legacy: "legacy";
 		loc: "loc";
 		mediatimeline: "mediatimeline";
+		mpeg2ts: "mpeg2ts";
 		raw: "raw";
 	}>, ZodMiniString<string>]>;
 	renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;

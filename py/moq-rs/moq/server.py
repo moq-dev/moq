@@ -108,7 +108,7 @@ class Server:
 
     With no origin provided, each accepted session gets its own isolated origin, so
     sessions don't see each other's broadcasts. Pass an origin to serve broadcasts to
-    every session, or to share what sessions publish::
+    every session::
 
         origin = OriginProducer()
         async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
@@ -124,13 +124,12 @@ class Server:
                     continue
                 session = await request.accept()  # hold to keep the connection alive
 
-    Exiting the context manager stops accepting new sessions and releases the
-    listening socket before it returns, so the address can be bound again
-    immediately. In-flight sessions stay alive until their handles are dropped
-    or `Session.cancel()` is called.
+    Exiting the context manager stops accepting new sessions, closes every
+    connection, and releases the listening socket so the address can be bound
+    again immediately.
 
-    Pass the same origin as ``publish`` and ``consume`` to relay what one session
-    publishes to every other.
+    Pass the same ``OriginProducer(proxy=True)`` as ``publish`` and ``consume`` to
+    relay what one session publishes to every other.
 
     ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
     """
@@ -215,7 +214,9 @@ class Server:
         """Accept every session in a loop, holding each one alive until it closes.
 
         Each session is handled by its own task that awaits `session.closed()`,
-        so memory does not grow with the number of past connections.
+        so memory does not grow with the number of past connections. Session
+        errors do not stop the accept loop. On exit, `serve()` cancels and
+        awaits any remaining session tasks.
 
         To inspect or reject requests, iterate the server directly instead:
 
@@ -225,20 +226,24 @@ class Server:
                     continue
                 session = await request.accept()
         """
-        session_tasks: set[asyncio.Task] = set()
+        session_tasks: set[asyncio.Task[None]] = set()
 
         async def serve_session(request: Request) -> None:
             session = await request.accept()
             await session.closed()
 
+        def session_done(task: asyncio.Task[None]) -> None:
+            session_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+
         try:
             async for request in self:
                 task = asyncio.create_task(serve_session(request))
                 session_tasks.add(task)
-                task.add_done_callback(session_tasks.discard)
+                task.add_done_callback(session_done)
         finally:
-            # Cancel any session tasks still pending a handshake, but let
-            # established sessions wind down on their own.
-            for task in list(session_tasks):
-                if not task.done():
-                    task.cancel()
+            for task in session_tasks:
+                task.cancel()
+            if session_tasks:
+                await asyncio.gather(*session_tasks, return_exceptions=True)

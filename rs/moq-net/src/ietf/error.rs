@@ -293,7 +293,9 @@ pub(crate) mod request {
 	/// A refusal asking again may pass invites the backoff a refused token starts from. 0 asks the
 	/// peer never to retry a verdict, which would repeat. The code must leave the request open
 	/// too: a failed session can carry a verdict (UNAUTHORIZED, NOT_SUPPORTED), and UNINTERESTED
-	/// tells an offer to stop. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
+	/// is a verdict on an offer. Our own publisher still offers a namespace refused with 0
+	/// again on a slow backoff, since 0 is also all a relay can say while another session holds
+	/// the name. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
 	pub(crate) fn retry_interval(err: &Error, code: u64) -> u64 {
 		match code == EXCESSIVE_LOAD || err.retryable() && matches!(code, INTERNAL_ERROR | DOES_NOT_EXIST | GOING_AWAY)
 		{

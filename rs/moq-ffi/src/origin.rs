@@ -15,6 +15,11 @@ pub struct MoqOriginConfig {
 	/// Maximum cached group bytes across broadcasts under this origin. Null is unbounded.
 	#[uniffi(default = None)]
 	pub cache_capacity_bytes: Option<u64>,
+	/// Forward broadcasts between sessions, as a relay does: a moq-lite-07 peer also sees
+	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
+	/// sees only broadcasts published on this origin. Older versions forward both either way.
+	#[uniffi(default = false)]
+	pub proxy: bool,
 }
 
 /// Scope for an announcement stream.
@@ -53,10 +58,15 @@ pub struct MoqRouteOptions {
 	/// splices unrelated groups into their tracks. Naming an identity grants nothing:
 	/// publishing still needs the path's grant.
 	#[uniffi(default = None)]
-	pub identity: Option<Arc<MoqIdentity>>,
-	/// Which run of a stable `identity` this is: only its highest epoch is eligible, cheaper
-	/// or not. Ignored without one.
-	#[uniffi(default = 0)]
+	pub identity: Option<MoqStableIdentity>,
+}
+
+/// A continuous stream and the publisher run serving it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqStableIdentity {
+	/// The stream whose group starts continue across runs.
+	pub id: Arc<MoqIdentity>,
+	/// Only the highest epoch of this stream is eligible.
 	pub epoch: u64,
 }
 
@@ -70,7 +80,7 @@ impl TryFrom<MoqRouteOptions> for moq_net::origin::RouteOptions {
 		}
 		.with_cost(options.cost);
 		if let Some(identity) = options.identity {
-			out = out.with_identity(identity.0.clone(), options.epoch);
+			out = out.with_identity(identity.id.0.clone(), identity.epoch);
 		}
 		Ok(out)
 	}
@@ -146,8 +156,8 @@ pub struct MoqRoute {
 	reads: Polled<moq_net::origin::Route>,
 	/// The route's broadcast, wrapped once so every caller shares its catalog.
 	broadcast: Arc<MoqBroadcastProducer>,
-	/// The identity last read, reported once the route is cancelled.
-	identity: std::sync::Mutex<Option<moq_net::Identity>>,
+	/// The stream the route serves, fixed at creation.
+	identity: Arc<MoqIdentity>,
 	driver: Background,
 }
 
@@ -160,8 +170,8 @@ pub struct MoqRoute {
 pub struct MoqClaim {
 	/// The claim itself, released on cancel.
 	reads: Polled<moq_net::origin::Claim>,
-	/// The identity last read, reported once the claim is cancelled.
-	identity: std::sync::Mutex<moq_net::Identity>,
+	/// The stream the claim serves, fixed at creation.
+	identity: Arc<MoqIdentity>,
 	driver: Background,
 }
 
@@ -249,6 +259,7 @@ impl MoqOriginProducer {
 
 	fn from_config(config: MoqOriginConfig) -> Self {
 		let mut origin = moq_net::origin::Config::default();
+		origin.proxy = config.proxy;
 		if let Some(capacity) = config.cache_capacity_bytes {
 			let cache = moq_net::cache::Config::default()
 				.with_capacity(capacity)
@@ -432,11 +443,8 @@ impl MoqRoute {
 		if visible {
 			route.announce()?;
 		}
-		// Reading a hidden job's identity binds it, so one is cached only once it announces or
-		// is read.
-		let identity = route.is_announced().then(|| route.identity().clone());
 		Ok(Self {
-			identity: std::sync::Mutex::new(identity),
+			identity: MoqIdentity::wrap(route.identity()),
 			reads: Polled::new(route).supervised(driver.clone()),
 			broadcast: Arc::new(broadcast),
 			driver,
@@ -460,34 +468,22 @@ impl MoqRoute {
 		self.broadcast.clone()
 	}
 
-	/// The stream this route serves now, or once cancelled, the last one it reported or
-	/// announced under (`None` for a hidden route that did neither).
-	///
-	/// Named options keep one identity. A job's route takes its claim's current one when it
-	/// first announces or when this first reads it. Read first, the job announces under it,
-	/// and [`MoqRoute::announce`] fails with `Unroutable` once the claim has moved past it, so
-	/// a signer built from it stays valid.
-	pub fn identity(&self) -> Option<Arc<MoqIdentity>> {
-		let mut last = self.identity.lock().unwrap();
-		if let Some(current) = self.reads.peek(|route| route.identity().clone()) {
-			*last = Some(current);
-		}
-		last.clone().map(MoqIdentity::wrap)
+	/// The stream this route serves, minted at creation unless the options named one, and
+	/// kept once cancelled.
+	pub fn identity(&self) -> Arc<MoqIdentity> {
+		self.identity.clone()
 	}
 
 	/// Make the route visible, or keep it so.
 	///
-	/// A route created by [`MoqBroadcastRequest::route`] also answers the requesters waiting
-	/// on its path. Errors with `Closed` once its broadcast closed, and with a protocol
+	/// A route created by [`MoqBroadcastRequest::route`] also releases the requesters waiting
+	/// on its path through the claim, which resolve it afresh under the route's own identity.
+	/// Errors with `Closed` once its broadcast closed, and with a protocol
 	/// `Unroutable` when a request's route can never announce because the request was
-	/// released or its claim retracted meanwhile.
+	/// released or its claim retracted meanwhile, or would cost more than its visible claim
+	/// at the claim's own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
-		let identity = self.with(|route| {
-			route.announce()?;
-			Ok(route.identity().clone())
-		})?;
-		*self.identity.lock().unwrap() = Some(identity);
-		Ok(())
+		self.with(|route| route.announce())
 	}
 
 	/// Hide the route from everyone, keeping its broadcast and identity: `announce` brings the
@@ -501,7 +497,8 @@ impl MoqRoute {
 
 	/// Re-price the route in place: lower wins among routes covering the same prefix. A
 	/// hidden route keeps the price for when it next announces. Errors with `Closed` once its
-	/// broadcast closed.
+	/// broadcast closed, and with `Unroutable` when a job's route would cost more than its
+	/// visible claim at the claim's own prefix.
 	pub fn set_cost(&self, cost: u64) -> Result<(), MoqError> {
 		self.with(|route| route.set_cost(cost))
 	}
@@ -532,7 +529,7 @@ impl MoqRoute {
 impl MoqClaim {
 	fn new(claim: moq_net::origin::Claim, driver: Background) -> Self {
 		Self {
-			identity: std::sync::Mutex::new(claim.identity().clone()),
+			identity: MoqIdentity::wrap(claim.identity()),
 			reads: Polled::new(claim).supervised(driver.clone()),
 			driver,
 		}
@@ -550,27 +547,16 @@ impl MoqClaim {
 
 #[uniffi::export]
 impl MoqClaim {
-	/// The stream this claim serves now, or once cancelled, the last one it reported or
-	/// announced under.
-	///
-	/// Named options keep one identity. Unnamed, the claim moves to a fresh one each time a
-	/// job holding its current one ends.
+	/// The stream this claim serves, minted at creation unless the options named one, and
+	/// kept whatever its jobs do.
 	pub fn identity(&self) -> Arc<MoqIdentity> {
-		let mut last = self.identity.lock().unwrap();
-		if let Some(current) = self.reads.peek(|claim| claim.identity().clone()) {
-			*last = current;
-		}
-		MoqIdentity::wrap(last.clone())
+		self.identity.clone()
 	}
 
-	/// Make the claim visible, or keep it so.
+	/// Make the claim visible, or keep it so. Errors with `Unroutable`, staying hidden, when
+	/// it would cost less than a visible job's route at its own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
-		let identity = self.with(|claim| {
-			claim.announce()?;
-			Ok(claim.identity().clone())
-		})?;
-		*self.identity.lock().unwrap() = identity;
-		Ok(())
+		self.with(|claim| claim.announce())
 	}
 
 	/// Hide the claim from everyone, keeping its identity: `announce` brings it back.
@@ -583,7 +569,8 @@ impl MoqClaim {
 	}
 
 	/// Re-price the claim in place: lower wins among routes covering the same prefix. A
-	/// hidden claim keeps the price for when it next announces.
+	/// hidden claim keeps the price for when it next announces. Errors with `Unroutable` when
+	/// the claim would cost less than a visible job's route at its own prefix.
 	pub fn set_cost(&self, cost: u64) -> Result<(), MoqError> {
 		self.with(|claim| claim.set_cost(cost))
 	}
@@ -640,14 +627,14 @@ impl MoqBroadcastRequest {
 
 	/// Answer with the path's own exact route, owning a new broadcast.
 	///
-	/// Unless `options` names an identity, the route takes the one its claim lends when it
-	/// first announces or [`MoqRoute::identity`] first reads it, so readers that resolved
-	/// the path through the claim continue on it; its end then moves the claim to a fresh
-	/// identity, so a job that restarts is a new stream. A claim that names its identity lends none, and the
-	/// route mints its own. Created visible, it announces now and answers the waiting
-	/// requesters; created hidden, they wait until [`MoqRoute::announce`], so the job can
-	/// fill its catalog first, and cancelling the route before then refuses them. Ending the
-	/// route withdraws only this path.
+	/// The route mints its own identity unless `options` names one, so a job that restarts
+	/// is a new stream and the claim keeps its identity. A reader that resolved the path
+	/// through the claim meets the job's identity as a new stream. Created visible, it
+	/// announces now and releases the waiting requesters, which resolve the job; created
+	/// hidden, they wait until [`MoqRoute::announce`], so the job can fill its catalog
+	/// first, and cancelling the route before then refuses them. Ending the route withdraws
+	/// only this path. At the claim's own prefix the job may cost no more than the claim:
+	/// a pricier one errors with `Unroutable` and refuses the requesters.
 	pub fn route(&self, options: MoqRouteOptions) -> Result<Arc<MoqRoute>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let (options, visible) = MoqRoute::options(options)?;
@@ -662,8 +649,7 @@ impl MoqBroadcastRequest {
 	/// Serve a held broadcast under the claim's identity without announcing an exact route.
 	///
 	/// Every answer at this path must continue the same group starts and bytes. Start a new
-	/// claim for different content, or route a job, whose end moves the claim to another
-	/// identity.
+	/// claim for different content, or route a job, a stream of its own.
 	pub fn serve(&self, broadcast: &Arc<MoqBroadcastConsumer>) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;

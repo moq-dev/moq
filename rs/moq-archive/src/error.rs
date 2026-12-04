@@ -10,8 +10,8 @@ pub enum Error {
 	#[error("not found: {0}")]
 	NotFound(String),
 
-	/// The archive format version found is not [`VERSION`](crate::VERSION), the only one supported.
-	#[error("archive format version {0} is not supported, only version {supported}", supported = crate::VERSION)]
+	/// The version of a stored object or track's `.info` is unsupported.
+	#[error("unsupported archive version {0}")]
 	Version(u64),
 
 	/// A sequence, frame index, or timestamp is outside 0 through 2^53 - 1.

@@ -241,7 +241,10 @@ class SmokeTest {
     fun `client defaults and versions come from the library`() {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
-        assertNotNull(defaults.quic.idleTimeout)
+        // Unset, so each transport keeps its own idle timeout, which the library reports apart.
+        assertNull(defaults.quic.idleTimeout)
+        val idle = idleTimeoutDefaults()
+        assertTrue(idle.qmux > idle.quic)
         assertNotNull(defaults.timeout)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
@@ -1200,17 +1203,21 @@ class SmokeTest {
                 assertNotNull(following.available()).close()
 
                 val camera = Identity.parse("camera")
-                origin.route("identity", RouteOptions(identity = camera, epoch = 1uL)).use { second
-                    ->
-                    assertNotNull(following.available()).close()
+                origin
+                    .route(
+                        "identity",
+                        RouteOptions(identity = StableIdentity(id = camera, epoch = 1uL)),
+                    )
+                    .use { second ->
+                        assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent,
-                    // and the absence retracts the identity it listed.
-                    first.withdraw()
-                    second.withdraw()
-                    val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(first.identity(), absent.announce.route.identity)
-                }
+                        // The takeover was not listed, so the next event is the path going absent,
+                        // and the absence retracts the identity it listed.
+                        first.withdraw()
+                        second.withdraw()
+                        val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                        assertEquals(first.identity(), absent.announce.route.identity)
+                    }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
             }
@@ -1261,7 +1268,7 @@ class SmokeTest {
                 val request = assertNotNull(dynamic.requested())
                 assertEquals("live/cam", request.path())
                 request.route(RouteOptions(hidden = true)).use { job ->
-                    assertEquals(dynamic.identity(), job.identity())
+                    assertNotEquals(dynamic.identity(), job.identity())
                     job.broadcast().use { fill ->
                         // Only announcing answers the requester.
                         job.announce()
@@ -1635,7 +1642,15 @@ class SmokeTest {
                     val rendition = catalog.video["camera"]!!
 
                     val decoder =
-                        VideoConsumer.subscribe(consumer, "camera", rendition, VideoDecoderOutput())
+                        VideoConsumer.subscribe(
+                            consumer,
+                            "camera",
+                            rendition,
+                            VideoDecoderOutput(
+                                delay = Delay(min = null, max = null),
+                                backend = dev.moq.video.softwareDecoder,
+                            ),
+                        )
 
                     // Keep the encoder fed so the decoder sees frames after it joined.
                     for (i in 10 until 40) {

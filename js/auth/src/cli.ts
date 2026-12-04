@@ -20,7 +20,7 @@ import { Claims, prefixes, type Scope, ScopeSchema } from "./claims.ts";
 import { Key } from "./key.ts";
 import * as Path from "./path.ts";
 import { VERSION } from "./version.ts";
-import { encodeClaims, encodeGrants } from "./wire.ts";
+import { encodeClaims, encodeGrants, UnixSecondsSchema } from "./wire.ts";
 
 const program = new Command();
 
@@ -127,7 +127,7 @@ program
 				...(options.publish && { publish: options.publish }),
 				...(options.subscribe && { subscribe: options.subscribe }),
 				...(expires !== undefined && { expires }),
-				...(options.issued && { issued: options.issued }),
+				...(options.issued !== undefined && { issued: options.issued }),
 				...(options.id !== undefined && { id: options.id }),
 			});
 			console.log(token);
@@ -221,8 +221,8 @@ function write(output: Output, contents: string) {
 }
 
 function parseUnixTimestamp(value: string): number {
-	const timestamp = Number.parseInt(value, 10);
-	if (Number.isNaN(timestamp)) {
+	const timestamp = Number(value);
+	if (!/^\d+$/.test(value) || !UnixSecondsSchema.safeParse(timestamp).success) {
 		throw new Error("Expected unix timestamp");
 	}
 	return timestamp;

@@ -12,12 +12,13 @@ use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
+use web_transport_proto::{Frame, StreamUni, VarInt};
 
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, Connected, Error, Settings, recv::Stream as RecvStream, send::Stream as SendStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	send::Stream as SendStream,
 };
 
 /// An established WebTransport session, acting like a full QUIC connection. See
@@ -340,15 +341,6 @@ impl Session {
 		self.conn
 			.max_datagram_size()
 			.unwrap_or(0)
-			.saturating_sub(self.datagram_header_len())
-	}
-
-	/// Returns the available buffer space for sending datagrams.
-	///
-	/// This value is adjusted to account for the WebTransport session header.
-	pub fn datagram_send_buffer_space(&self) -> usize {
-		self.conn
-			.datagram_send_buffer_space()
 			.saturating_sub(self.datagram_header_len())
 	}
 
@@ -1229,9 +1221,13 @@ mod tests {
 	async fn connect_credentials_stay_out_of_traces() {
 		let (client, server, _endpoints) = pair().await;
 		let url: url::Url = "https://localhost/room?jwt=url-credential".parse().unwrap();
-		let request = ConnectRequest::new(url)
-			.with_header(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap())
-			.with_header(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
+		let mut request = ConnectRequest::new(url);
+		request
+			.headers
+			.append(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap());
+		request
+			.headers
+			.append(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
 		let accept = async {
 			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
 			assert_eq!(request.headers[http::header::COOKIE], "session=cookie-credential");
@@ -1312,19 +1308,43 @@ mod tests {
 	#[tokio::test]
 	async fn a_rejection_refuses_non_error_statuses() {
 		use futures::FutureExt;
-		// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-		for status in [100, 200, 204, 302, 600, 99] {
+		// 600 is a valid HTTP status, but no error.
+		for status in [100, 200, 204, 302, 600] {
 			let (client, server, _endpoints) = pair().await;
 			let (client, ()) = tokio::join!(
 				Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
 				async {
 					let request = crate::quic::web::Request::accept(server).await.unwrap();
-					assert!(matches!(request.reject(status).now_or_never(),
+					let code = http::StatusCode::from_u16(status).unwrap();
+					assert!(matches!(request.reject(code).now_or_never(),
 						Some(Err(crate::quic::web::Error::Handshake(crate::quic::web::HandshakeError::Status(actual)))) if actual == status));
 				},
 			);
 			assert!(client.is_err());
 		}
+	}
+
+	/// A rejection carries its headers, so a server can tell the client when to retry.
+	#[tokio::test]
+	async fn a_rejection_carries_its_headers() {
+		let (client, server, _endpoints) = pair().await;
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			let mut response = ConnectResponse::new(http::StatusCode::SERVICE_UNAVAILABLE);
+			response.headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
+			request.reject(response).await.unwrap();
+		};
+		// The client's own handshake stops at the status, so read the raw response.
+		let connect = async {
+			let _settings = Settings::connect(&client).await.unwrap();
+			let (mut send, mut recv) = client.open_bi(Default::default()).await.unwrap();
+			let url = url::Url::parse("https://localhost/").unwrap();
+			ConnectRequest::new(url).to_proto().write(&mut send).await.unwrap();
+			web_transport_proto::ConnectResponse::read(&mut recv).await.unwrap()
+		};
+		let ((), response) = tokio::join!(reject, connect);
+		assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
 	}
 
 	/// An empty FIN needs no read; payload remains readable before the close watch ends.

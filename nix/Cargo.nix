@@ -450,16 +450,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-vaapi" = rec {
-      packageId = "moq-vaapi";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-vaapi";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-video" = rec {
       packageId = "moq-video";
       build = internal.buildRustCrateWithFeatures {
@@ -5022,10 +5012,10 @@ rec {
       };
       "clap" = rec {
         crateName = "clap";
-        version = "4.6.9";
+        version = "4.6.10";
         edition = "2024";
         crateBin = [ ];
-        sha256 = "0z1k2mq1fdh3vj2c0fafs8ql8i5644dwl32pinv2q6dycl5mqk44";
+        sha256 = "1cq4kgcrk7rxk74fknr0ys7llhhr5xsn2lz1gsashg41cslnq1jh";
         dependencies = [
           {
             name = "clap_builder";
@@ -5094,9 +5084,9 @@ rec {
       };
       "clap_builder" = rec {
         crateName = "clap_builder";
-        version = "4.6.7";
+        version = "4.6.10";
         edition = "2024";
-        sha256 = "0kbhai5rv1vj9r4np52g2b9fmhvy3y82digs9v40c57bgbxrf1zc";
+        sha256 = "141m6d4mgr6rn7bkiv146b6ffqs4vy4a77z0hk6b7vzldv4rgvd0";
         dependencies = [
           {
             name = "anstream";
@@ -10821,7 +10811,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -10961,7 +10951,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -12315,9 +12305,9 @@ rec {
       };
       "h2" = rec {
         crateName = "h2";
-        version = "0.4.20";
+        version = "0.4.21";
         edition = "2021";
-        sha256 = "0661bxispf05ik0idbjlyabwyqpngh9c2r6avaqkzann68104abx";
+        sha256 = "1a346ax19kz5x155yi9l940wdlvwf7jwnpp0lvk3y29494n34d5n";
         authors = [
           "Carl Lerche <me@carllerche.com>"
           "Sean McArthur <sean@seanmonstar.com>"
@@ -12912,9 +12902,9 @@ rec {
       };
       "http" = rec {
         crateName = "http";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
-        sha256 = "1q4wpz5hb4cf37g3jrdyffrpa6ngidmd9wrfph92fddzprl3b3ci";
+        sha256 = "01bwhmdilbfw6wznrrsikz44yfig4nncicx5za11fbc0hb8c4zd0";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
           "Carl Lerche <me@carllerche.com>"
@@ -16148,16 +16138,37 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2024";
-        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        sha256 = "04chjz5p18blbkifhjwxqgyy7yl2wnpns98x5x055w2a1csj2pgv";
         libName = "kodecs_h264";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-h265" = rec {
+        crateName = "kodecs-h265";
+        version = "0.2.2";
+        edition = "2024";
+        sha256 = "0dpp4ns1jwr4v6jhdz3ryf8yr1gqg9439z5y8naxpqnjmgb9dj83";
+        libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
           "Discord"
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
@@ -16281,6 +16292,49 @@ rec {
           {
             name = "libc";
             packageId = "libc";
+          }
+        ];
+
+      };
+      "kodecs-vaapi" = rec {
+        crateName = "kodecs-vaapi";
+        version = "0.3.0";
+        edition = "2021";
+        sha256 = "0wx941va3nazcvfdliashpzf1v3dmzn5vdcmbbvl97mrnp4n7g21";
+        libName = "kodecs_vaapi";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
           }
         ];
 
@@ -17046,6 +17100,7 @@ rec {
             usesDefaultFeatures = false;
             features = [
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }
@@ -18741,7 +18796,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tracing";
@@ -19118,7 +19173,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tower-http";
@@ -19379,11 +19434,6 @@ rec {
             packageId = "thiserror 2.0.21";
           }
           {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v7" ];
-          }
-          {
             name = "zeroize";
             packageId = "zeroize";
             features = [ "derive" ];
@@ -19506,6 +19556,7 @@ rec {
             features = [
               "mediacodec"
               "nvidia"
+              "v4l2"
               "vaapi"
             ];
           }
@@ -19749,6 +19800,10 @@ rec {
             packageId = "bytes";
           }
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
             name = "hang";
             packageId = "hang";
           }
@@ -19842,10 +19897,6 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
           }
           {
             name = "moq-archive";
@@ -20223,6 +20274,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "memchr";
             packageId = "memchr";
           }
@@ -20337,6 +20392,11 @@ rec {
             packageId = "libc";
             target =
               { target, features }: (("linux" == target."os" or null) && ("gnu" == target."env" or null));
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
           }
           {
             name = "moq-mux";
@@ -20565,7 +20625,7 @@ rec {
             packageId = "moq-net";
             usesDefaultFeatures = false;
             features = [
-              "relay"
+              "_relay"
               "test-support"
             ];
           }
@@ -20606,10 +20666,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "async"
           "default"
           "fuzz"
-          "relay"
           "test-support"
         ];
       };
@@ -20712,8 +20772,8 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [
+              "_relay"
               "fuzz"
-              "relay"
               "test-support"
             ];
           }
@@ -20865,8 +20925,8 @@ rec {
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
             features = [
+              "_relay"
               "env-filter"
-              "relay"
               "toml"
               "watch"
             ];
@@ -20976,7 +21036,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tower-service";
@@ -20998,22 +21058,6 @@ rec {
               "completions"
               "config"
             ];
-          }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
-            target =
-              { target, features }:
-              (
-                ("linux" == target."os" or null)
-                && (
-                  ("x86_64" == target."arch" or null)
-                  || ("aarch64" == target."arch" or null)
-                  || ("riscv64" == target."arch" or null)
-                  || ("loongarch64" == target."arch" or null)
-                  || ("powerpc64" == target."arch" or null)
-                )
-              );
           }
         ];
         devDependencies = [
@@ -21055,8 +21099,8 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [
+              "_relay"
               "fuzz"
-              "relay"
               "test-support"
             ];
           }
@@ -21128,10 +21172,6 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
-          }
-          {
-            name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
           }
           {
             name = "workspace-hack";
@@ -21458,7 +21498,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         devDependencies = [
@@ -21865,7 +21905,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             optional = true;
           }
           {
@@ -22003,7 +22043,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tracing-test";
@@ -22015,6 +22055,7 @@ rec {
           }
         ];
         features = {
+          "_relay" = [ "moq-net/_relay" ];
           "default" = [
             "env-filter"
             "toml"
@@ -22025,7 +22066,6 @@ rec {
             "dep:tikv-jemallocator"
             "dep:tikv-jemalloc-ctl"
           ];
-          "relay" = [ "moq-net/relay" ];
           "test-support" = [
             "kio/sim"
             "kuic/sim"
@@ -22035,10 +22075,10 @@ rec {
           "watch" = [ "dep:notify" ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "default"
           "env-filter"
           "jemalloc"
-          "relay"
           "test-support"
           "toml"
           "watch"
@@ -22489,54 +22529,6 @@ rec {
         ];
 
       };
-      "moq-vaapi" = rec {
-        crateName = "moq-vaapi";
-        version = "0.2.1";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-vaapi;
-        };
-        libName = "moq_vaapi";
-        authors = [
-          "The ChromiumOS Authors"
-          "Discord"
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "kodecs-h264";
-            packageId = "kodecs-h264";
-          }
-          {
-            name = "libloading";
-            packageId = "libloading 0.9.1";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-video" = rec {
         crateName = "moq-video";
         version = "0.1.10";
@@ -22622,6 +22614,10 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-h265";
+            packageId = "kodecs-h265";
+          }
+          {
             name = "kodecs-nvenc";
             packageId = "kodecs-nvenc";
             optional = true;
@@ -22630,6 +22626,12 @@ rec {
           {
             name = "kodecs-v4l";
             packageId = "kodecs-v4l";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
+            name = "kodecs-vaapi";
+            packageId = "kodecs-vaapi";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
           }
@@ -22663,12 +22665,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-vaapi";
-            packageId = "moq-vaapi";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "ndk";
@@ -22920,7 +22916,7 @@ rec {
             "objc2-core-video/objc2-metal"
           ];
           "v4l2" = [ "dep:kodecs-v4l" ];
-          "vaapi" = [ "dep:moq-vaapi" ];
+          "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
         };
         resolvedDefaultFeatures = [
@@ -38161,9 +38157,9 @@ rec {
       };
       "pin-project-lite" = rec {
         crateName = "pin-project-lite";
-        version = "0.2.17";
+        version = "0.2.19";
         edition = "2018";
-        sha256 = "1kfmwvs271si96zay4mm8887v5khw0c27jc9srw1a75ykvgj54x8";
+        sha256 = "1zhg936sbx39c5mxhs1y9b2xdg3wd2bfxmzzyb9and0v0bawh87i";
         libName = "pin_project_lite";
 
       };
@@ -40982,7 +40978,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -41107,7 +41103,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -48021,7 +48017,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             usesDefaultFeatures = false;
             features = [
               "parse"
@@ -48061,7 +48057,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             usesDefaultFeatures = false;
             features = [
               "parse"
@@ -49618,11 +49614,11 @@ rec {
           "std"
         ];
       };
-      "toml 1.2.2+spec-1.1.0" = rec {
+      "toml 1.2.3+spec-1.1.0" = rec {
         crateName = "toml";
-        version = "1.2.2+spec-1.1.0";
+        version = "1.2.3+spec-1.1.0";
         edition = "2024";
-        sha256 = "0fyakff20ykdhx9d9d3ba3n2ix221fpa3hf5yq9xk426jqdwn9jl";
+        sha256 = "0wyhhdmlk1ynnja8azr2pd92x7pvyglpdzl9xr1zmhc5jipg5c96";
         dependencies = [
           {
             name = "indexmap";
@@ -51215,7 +51211,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -59977,7 +59973,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "toml_datetime";
@@ -61467,7 +61463,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "toml_datetime";
@@ -63043,9 +63039,9 @@ rec {
       };
       "zerocopy" = rec {
         crateName = "zerocopy";
-        version = "0.8.65";
+        version = "0.8.66";
         edition = "2021";
-        sha256 = "1xdg4mymvj1fkszc4ks2fx6926qfiz1g7vbb7bjnzkbrz1sqmg1j";
+        sha256 = "0apldxqs5yj8qq99ldlsb8cbfjix9f2n1bq8qb38rz0lxrmaia6b";
         dependencies = [
           {
             name = "zerocopy-derive";
@@ -63084,9 +63080,9 @@ rec {
       };
       "zerocopy-derive" = rec {
         crateName = "zerocopy-derive";
-        version = "0.8.65";
+        version = "0.8.66";
         edition = "2021";
-        sha256 = "0sw1kyr3niwfdwl3gzmqyz1irbd8ibqry0lmrxh1ys519rjd5gxq";
+        sha256 = "152zqmh8f9dw9r8aifajs9q24i3pz4108ybj8p5wzcyfjqxwm6zq";
         procMacro = true;
         libName = "zerocopy_derive";
         dependencies = [

@@ -2,12 +2,15 @@
 //! demand.
 
 use kio::clock::Wall;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared, WeakShared};
 use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
@@ -473,7 +476,17 @@ pub struct Rendition {
 	building: Building,
 	/// The background init build; ends when the rendition drops.
 	build: Mutex<Option<Owner>>,
+	/// Each segment being fetched, by its run and row, so concurrent requests for one segment
+	/// share one group fetch and one transmux. Weak, so the fetch ends once nobody waits on it.
+	fetching: Mutex<HashMap<FetchKey, WeakShared<Fetched>>>,
 }
+
+/// A segment fetch any number of requests await, driven by whichever polls it.
+type Fetched = BoxFuture<'static, Result<Option<Bytes>>>;
+
+/// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
+/// and numbers for other groups, whose requests must never join this fetch.
+type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 
 #[derive(Default)]
 struct Watcher {
@@ -739,6 +752,7 @@ impl Rendition {
 			run: kio::Producer::default(),
 			building: Building::default(),
 			build: Mutex::new(None),
+			fetching: Mutex::default(),
 		})
 	}
 
@@ -783,6 +797,7 @@ impl Rendition {
 			run: kio::Producer::default(),
 			building: Building::default(),
 			build: Mutex::new(None),
+			fetching: Mutex::default(),
 		})
 	}
 
@@ -1584,20 +1599,72 @@ impl Rendition {
 	/// Only the current run's URLs are served: `None` when `id` names another
 	/// [generation](super::Broadcaster::set_generation), since a restart reuses segment numbers
 	/// and another run's URL would name different bytes.
-	pub async fn segment(&self, id: &segments::Id) -> Result<Option<Bytes>> {
+	///
+	/// Concurrent requests for one segment, under either of its names, share one group fetch and
+	/// one transmux.
+	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
 			.lineage()
 			.into_iter()
-			.find(|rendition| rendition.live.holds(&id.tag, id.at));
-		let owner = owner.as_deref().unwrap_or(self);
-		let Some(mut fetch) = owner.fetch_own(id)? else {
+			.find(|rendition| rendition.live.holds(&id.tag, id.at))
+			.unwrap_or_else(|| self.clone());
+		let Some(fetch) = owner.fetch_own(id)? else {
 			return Ok(None);
 		};
-		let segment = kio::wait(|waiter| fetch.poll(owner, waiter)).await?;
+		// Each request authorized and matched the run above, and matches it again below.
+		let segment = owner.coalesce(id, fetch).await?;
 		// A generation change while fetching may have swapped the rows under the lookup.
 		Ok(segment.filter(|_| owner.generation().as_deref() == id.generation.as_deref()))
+	}
+
+	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later
+	/// request for the row until the last one waiting on it drops.
+	fn coalesce(self: &Arc<Self>, id: &segments::Id, fetch: Fetch) -> Shared<Fetched> {
+		let row = fetch.row();
+		let key = (
+			id.generation.as_deref().map(Arc::from),
+			Arc::from(id.tag.as_str()),
+			row.segment,
+			row.groups.first(),
+		);
+		let mut fetching = self.fetching.lock().expect("fetching lock poisoned");
+		if let Some(shared) = fetching.get(&key).and_then(WeakShared::upgrade) {
+			return shared;
+		}
+		// Forget the fetches nobody awaits any more, so the map holds only those under way.
+		fetching.retain(|_, fetch| fetch.upgrade().is_some());
+		let rendition = self.clone();
+		let mut fetch = fetch;
+		let shared = async move { kio::wait(|waiter| fetch.poll(&rendition, waiter)).await }
+			.boxed()
+			.shared();
+		if let Some(weak) = shared.downgrade() {
+			fetching.insert(key, weak);
+		}
+		shared
+	}
+
+	/// Ready once the window lists the segment `id` names, or never will: it lists a later
+	/// segment of that track, stops listing, or `id` names another generation. A server that just
+	/// started following a broadcast indexes its renditions one by one, so a URL another server
+	/// listed may name a segment this one has yet to index. Bounding the wait is the caller's
+	/// policy.
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
+	pub(crate) fn poll_indexed(&self, waiter: &kio::Waiter, id: &segments::Id) -> Poll<()> {
+		if self.generation().as_deref() != id.generation.as_deref() {
+			return Poll::Ready(());
+		}
+		// A predecessor's segment this playlist lists is indexed, as `segment` finds it, and one
+		// still listing may index it yet.
+		for rendition in self.lineage() {
+			if rendition.live.poll_holds(waiter, &id.tag, id.at).is_ready() {
+				return Poll::Ready(());
+			}
+		}
+		self.live.poll_indexed(waiter, &id.tag, id.at)
 	}
 
 	/// The fetch of the segment `id` names among this identity's own rows; see
@@ -2093,6 +2160,15 @@ impl Rendition {
 		kio::wait(|waiter| fetch.poll(self, waiter)).await
 	}
 
+	/// Start fetching the segment `id` names without awaiting it, as a request still under way
+	/// does, or `None` when nothing would be fetched.
+	pub(crate) fn start_segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Shared<Fetched>>> {
+		let Some(fetch) = self.fetch_own(id)? else {
+			return Ok(None);
+		};
+		Ok(Some(self.coalesce(id, fetch)))
+	}
+
 	/// Fetch the listed segment numbered `segment`.
 	pub(crate) async fn listed_segment(&self, segment: u64) -> Result<Option<Bytes>> {
 		self.numbered(&self.tag.clone(), segment).await
@@ -2289,9 +2365,9 @@ impl Follow {
 	/// its segment to its successor. The fragment's bytes take its end from the group itself when
 	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
 	///
-	/// So does a segment holding an in-band resize: the catalog update declaring it may still
-	/// follow, and a retire hands over only groups no listed segment holds (see
-	/// [`Rendition::handover`]).
+	/// A segment holding an in-band resize is not completed early: the catalog update declaring
+	/// it may still follow, and a retire hands over only groups no listed segment holds (see
+	/// [`Rendition::handover`]). Its content still stops at the declared end.
 	fn poll_end(&mut self, waiter: &kio::Waiter) -> Poll<Vec<grid::Slot>> {
 		let Some((group, scale)) = &mut self.ending else {
 			return Poll::Ready(Vec::new());
@@ -2307,7 +2383,11 @@ impl Follow {
 			.is_some_and(|(resized, first)| resized >= first);
 		let slots = match (end, resizing) {
 			(Some(end), false) => self.grid.end(end),
-			_ => Vec::new(),
+			(Some(end), true) => {
+				self.grid.declare(end);
+				Vec::new()
+			}
+			(None, _) => Vec::new(),
 		};
 		Poll::Ready(slots)
 	}
@@ -3523,7 +3603,7 @@ mod tests {
 	async fn a_dropped_gap_is_a_missing_row() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("video", None).expect("a new track");
-		track.requests().drop_groups(0..1);
+		track.requests().drop_groups(0..1).unwrap();
 		let source = GroupTrack {
 			broadcast: broadcast.consume(),
 			track: track.consume(),
@@ -3534,6 +3614,52 @@ mod tests {
 			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
 				.await;
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
+	}
+
+	// On a live timeline, a segment's span refuses a cached group that declared its end once it
+	// is past the track's max age, as a `fetch_group` of it does, rather than serving media no
+	// live reader may get.
+	#[tokio::test(start_paused = true)]
+	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let info = moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(Duration::from_secs(1));
+		let track = broadcast.create_track("video", info).expect("a new track");
+		let at = |ms: u64| Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), Bytes::from_static(b"x"));
+		track.append_group(at(0)).unwrap().finish_at(1_000).unwrap();
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		track.append_group(at(5_000)).unwrap().finish_at(6_000).unwrap();
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: true,
+		};
+		let mut fetch = source.lookup(0);
+		let fetched =
+			std::future::poll_fn(|cx| fetch.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		let mut span = source.span(0, 0);
+		let spanned =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(
+			matches!(fetched, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			fetched.map(|got| got.map(|_| ()))
+		);
+		assert!(
+			matches!(spanned, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			spanned.map(|got| got.map(|_| ()))
+		);
+		// The fresh group is still served either way.
+		let mut fresh = source.span(5_000, 5_000);
+		let fresh = std::future::poll_fn(|cx| {
+			fresh.poll_group(&kio::Waiter::new(cx.waker().clone()), 5_000, &source.broadcast)
+		})
+		.await;
+		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
 	}
 
 	#[test]

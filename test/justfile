@@ -17,6 +17,7 @@ set working-directory := '.'
 qmux_examples := absolute_path(env("CARGO_TARGET_DIR", source_directory() / ".." / "target")) / "debug" / "examples"
 
 harness_browser_tests := '''
+    ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
     ./encoded-preview.browser.ts
@@ -26,6 +27,7 @@ harness_browser_tests := '''
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
     ./source-selection.browser.ts
+    ./transcript.browser.ts
     ./ui-dom.browser.ts
     ./tone.test.ts
     ./src/contract.test.ts
@@ -76,7 +78,6 @@ interop *args:
         ietf_datagram_interop \
         ietf_track_status_interop \
         ietf_range_updates_interop \
-        padding_interop \
         tracks_interop \
         meta_interop \
         varint_interop \
@@ -271,7 +272,7 @@ drain *args:
 
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. See steady/README.md.
+# warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
 
 # Memory growth on one steady broadcast.
 steady *args:

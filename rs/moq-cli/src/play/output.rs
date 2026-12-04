@@ -52,6 +52,9 @@ pub(super) trait Sink: Send + Sync + 'static {
 	/// How long the device takes to sound what it reads, once it has reported it.
 	fn output_latency(&self) -> Option<Duration>;
 
+	/// What the sink has played so far.
+	fn stats(&self) -> moq_audio::playback::Stats;
+
 	/// Play every queued sample before releasing the sink.
 	fn finish(self) -> impl Future<Output = ()> + Send;
 
@@ -93,6 +96,10 @@ impl Sink for moq_audio::playback::Sink {
 
 	fn output_latency(&self) -> Option<Duration> {
 		moq_audio::playback::Sink::output_latency(self)
+	}
+
+	fn stats(&self) -> moq_audio::playback::Stats {
+		moq_audio::playback::Sink::stats(self)
 	}
 
 	fn silence(&mut self) {
