@@ -2365,9 +2365,9 @@ impl Follow {
 	/// its segment to its successor. The fragment's bytes take its end from the group itself when
 	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
 	///
-	/// So does a segment holding an in-band resize: the catalog update declaring it may still
-	/// follow, and a retire hands over only groups no listed segment holds (see
-	/// [`Rendition::handover`]).
+	/// A segment holding an in-band resize is not completed early: the catalog update declaring
+	/// it may still follow, and a retire hands over only groups no listed segment holds (see
+	/// [`Rendition::handover`]). Its content still stops at the declared end.
 	fn poll_end(&mut self, waiter: &kio::Waiter) -> Poll<Vec<grid::Slot>> {
 		let Some((group, scale)) = &mut self.ending else {
 			return Poll::Ready(Vec::new());
@@ -2383,7 +2383,11 @@ impl Follow {
 			.is_some_and(|(resized, first)| resized >= first);
 		let slots = match (end, resizing) {
 			(Some(end), false) => self.grid.end(end),
-			_ => Vec::new(),
+			(Some(end), true) => {
+				self.grid.declare(end);
+				Vec::new()
+			}
+			(None, _) => Vec::new(),
 		};
 		Poll::Ready(slots)
 	}
@@ -3610,6 +3614,51 @@ mod tests {
 			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
 				.await;
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
+	}
+
+	// On a live timeline, a segment's span refuses a cached group past the track's max age, as a
+	// `fetch_group` of it does, rather than serving media no live reader may get.
+	#[tokio::test(start_paused = true)]
+	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let info = moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(Duration::from_secs(1));
+		let track = broadcast.create_track("video", info).expect("a new track");
+		let at = |ms: u64| Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), Bytes::from_static(b"x"));
+		track.append_group(at(0)).unwrap().finish_at(1_000).unwrap();
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		track.append_group(at(5_000)).unwrap().finish_at(6_000).unwrap();
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: true,
+		};
+		let mut fetch = source.lookup(0);
+		let fetched =
+			std::future::poll_fn(|cx| fetch.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		let mut span = source.span(0, 0);
+		let spanned =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(
+			matches!(fetched, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			fetched.map(|got| got.map(|_| ()))
+		);
+		assert!(
+			matches!(spanned, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			spanned.map(|got| got.map(|_| ()))
+		);
+		// The fresh group is still served either way.
+		let mut fresh = source.span(5_000, 5_000);
+		let fresh = std::future::poll_fn(|cx| {
+			fresh.poll_group(&kio::Waiter::new(cx.waker().clone()), 5_000, &source.broadcast)
+		})
+		.await;
+		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
 	}
 
 	#[test]
