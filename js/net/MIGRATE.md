@@ -103,7 +103,7 @@ route.withdraw(); // announce() again continues the same instance
 
 Drop the separate `announce()` call when nothing needs filling first: `origin.route(path)` is already visible.
 A prefix route replaces `requests(prefix)`: iterate `route.requested()` as before, and answer each request with `serve(broadcast)`, `reject(err)`, or `request.route(options?)`, which replaces `prepare()` and `Prepared.publish()`.
-A job's route carries its own identity and is visible at once unless created hidden; announcing it releases the waiting requesters, which resolve the job (a hidden one on `announce()`), and closing it or its broadcast before then refuses them as `Unroutable`. A remote `request(path)` that resolved through the claim is reset once the job announces, so remote readers should `follow(path)`.
+A job's route is visible at once and answers the waiting requesters unless created hidden; a hidden one answers them on `announce()`, and closing it or its broadcast before then refuses them as `Unroutable`.
 
 ```ts
 // Before

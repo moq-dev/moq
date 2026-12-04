@@ -126,7 +126,7 @@ An `origin::Route` is created with `RouteOptions` and owns its broadcast. Droppi
 | `request.prepare()?` … `prepared.publish()?` | `request.route(RouteOptions::hidden())?` … `job.announce()?` |
 
 A route mints its instance when it is created and keeps it for its lifetime, across `withdraw()` and `announce()`: re-announcing continues the same stream, and a new run is a new route.
-A job's route from `request.route(options)` serves a fresh instance unless `options` names one; created visible, it announces at once and releases the waiting requesters, which resolve the job. A remote `request(path)` that resolved through the claim is reset once the job announces, so remote readers should `follow(path)`.
+A job's route from `request.route(options)` serves a fresh instance unless `options` names one; created visible, it announces and answers the waiting requesters at once.
 `requested()` on an exact route returns `None` at once, and `broadcast()` on a prefix route panics.
 A prefix route takes a cost, a credential and hidden visibility like an exact one.
 
