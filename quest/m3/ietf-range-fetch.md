@@ -71,13 +71,20 @@ one-group refusal.
   `moq-transport` upstream), and `fill_range`/`RunFill` (draft 20+
   `SUBSCRIBE`/`REQUEST_UPDATE` fills).
 - Mixed-draft `moq-transport` upstream translation: because
-  [ietf-timestamp-ids-all-drafts](/quest/m3/ietf-timestamp-ids-all-drafts.md)
-  lands first, every supported `moq-transport` draft (18, 20, 22, and 23) uses
-  identical `moq-timestamp-03` Group IDs and Object IDs on timed tracks (and
-  identical dense ordinals on untimed tracks), so no cross-draft Object ID
+  [ietf-timestamp-ids-all-drafts](/quest/m2/ietf-timestamp-ids-all-drafts.md)
+  lands first in `m2`, every supported `moq-transport` draft (18, 20, 22, and
+  23) uses identical `moq-timestamp-03` Group IDs and Object IDs on timed tracks
+  (and identical dense ordinals on untimed tracks), so no cross-draft Object ID
   translation is needed. On a draft-20/22/23 upstream, forward
-  `FetchType::Filtered` (`Relative(1)`, `Absolute`, `Unfiltered`) directly. A
-  draft-18 upstream cannot encode `FetchType::Filtered`, so only ranges with a
+  `FetchType::Filtered` (`Relative(1)`, `Absolute`, `Unfiltered`) directly;
+  when forwarding an implicit-`Largest` filter (`Relative(1)`,
+  `Absolute { end: None }`, `Unfiltered`) to a draft-20/22 upstream (which can
+  answer with a live-capped prefix and clean FIN, indistinguishable from a
+  finished group on drafts 20/22), pass the proxied response straight through
+  to the downstream requester without caching or finishing its final group `G`
+  as complete in the relay's cache (only finishing `G` in cache when upstream
+  proves the group end, such as draft-23 `EndOfGroup`/`EndOfTrack`). A draft-18
+  upstream cannot encode `FetchType::Filtered`, so only ranges with a
   wire-equivalent draft-18 `Standalone` request translate cleanly: explicit
   bounded ranges (`Absolute` with an explicit end, or `lite-07` bounded group
   ranges, converting inclusive object ends to draft-18 exclusive `object + 1`
@@ -92,11 +99,16 @@ one-group refusal.
   `FetchObject::EndOfRange`, which it now refuses. An answer built from the
   cache follows [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s
   live-group rule: implicit-`Largest` filters cap at `Largest Object` on origin
-  and `lite` upstreams, explicit whole-group or past-edge ranges stop before an
-  open live final group or refuse it rather than capping it in place, a
-  `moq-transport` upstream proxies the `FETCH` upstream before resolving the
-  local edge instead of guessing a live edge from cache, and a start past
-  `Largest Object` stays `INVALID_RANGE`. Groups go
+  and `lite` upstreams; explicit whole-group or past-edge ranges never cap an
+  open live final group in place (on drafts 18/20/22 stop before it via
+  `FETCH_OK.end_location` or refuse it; on draft 23, which has no
+  `End Location` so closing cleanly without `LARGEST_OBJECT` makes a reader
+  mark the omitted live group nonexistent, emit an explicit unavailable-range
+  `EndOfRange` for the open live final group or refuse the request with
+  `NOT_SUPPORTED` if the reply cannot express it); a `moq-transport` upstream
+  proxies the `FETCH` upstream before resolving the local edge instead of
+  guessing a live edge from cache; and a start past `Largest Object` stays
+  `INVALID_RANGE`. Groups go
   out in order on the one fetch stream, the next group fetched only when the
   stream has room, stopping when the requester cancels; a moq-transport
   downstream marks proven holes with End of Non-Existent Range (`0x8C`).
@@ -122,13 +134,18 @@ stale for a narrow subscriber while still holding G gets G or a refusal for
 a wider `FETCH` covering G, never a hole; a relay with a draft-20/22/23
 `moq-transport` upstream proxies a downstream draft-20/22/23 `Relative(1)`
 `FETCH` upstream before local edge resolution both when the live group is open
-and when the relay's newest cached group `G` is finished while upstream has
-already published objects in `G+1` (returning `G+1`, never stale `G`); on a
-mixed-draft path with a draft-18 upstream and a draft-22 downstream, an
-explicit bounded `Absolute` range translates to draft-18 `Standalone` and
-succeeds while a live `Relative(1)` refuses cleanly with `NOT_SUPPORTED`; and a
-chain of two moq-net relays over moq-transport replays a multi-group run. Run
-the interop suite with `--all`.
+(passing a draft-20/22 live-capped prefix through without caching or finishing
+`G` as complete in the relay's cache so later readers do not see a truncated
+`G`) and when the relay's newest cached group `G` is finished while upstream
+has already published objects in `G+1` (returning `G+1`, never stale `G`); on
+draft 23, a cache-built explicit range ending in an open live group either
+emits an unavailable-range `EndOfRange` for that group or refuses the request
+so the reader never records the live group as nonexistent; on a mixed-draft
+path with a draft-18 upstream and a draft-22 downstream, an explicit bounded
+`Absolute` range translates to draft-18 `Standalone` and succeeds while a live
+`Relative(1)` refuses cleanly with `NOT_SUPPORTED`; and a chain of two moq-net
+relays over moq-transport replays a multi-group run. Run the interop suite with
+`--all`.
 
 Public API: none. Wire: none (existing messages only).
 
@@ -139,9 +156,9 @@ Public API: none. Wire: none (existing messages only).
 
 ## Required
 
-- [Use moq-timestamp Object IDs across all moq-transport drafts](/quest/m3/ietf-timestamp-ids-all-drafts.md) - removes the legacy `0x08` / dense-ordinal shim first so drafts 18, 20, 22, and 23 share one Object ID space during mixed-draft proxying
+- [Use moq-timestamp Object IDs across all moq-transport drafts](/quest/m2/ietf-timestamp-ids-all-drafts.md) - removes the legacy `0x08` / dense-ordinal shim in `m2` first so drafts 18, 20, 22, and 23 share one Object ID space during mixed-draft proxying
+- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and `poll_settle` refusal rule before range proxying lifts the `moq-transport`-upstream refusal
 
 ## Related
 
-- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and refusal rule (implicit-`Largest` filters capped on origin/`lite`, explicit whole-group live FETCHes refused, `moq-transport`-relayed live caps deferred to proxying here)
 - [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
