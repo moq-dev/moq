@@ -307,6 +307,9 @@ struct Sample {
 	pts: u64,
 	/// Presentation time once the edit list applies, at the track's scale.
 	timestamp: Timestamp,
+	/// Where its presentation ends: past `timestamp` by its duration, or the track's shortest
+	/// declared one, else at `timestamp` when neither is known.
+	end: Timestamp,
 	duration: Option<u32>,
 	flags: u32,
 	sync: bool,
@@ -1591,6 +1594,7 @@ impl<E: crate::catalog::hang::CatalogExt> Fmp4Track<E> {
 					dts,
 					pts,
 					timestamp,
+					end: sample_end,
 					duration,
 					flags: sample.flags,
 					sync: sample.is_sync(),
@@ -1838,18 +1842,24 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 				tracing::debug!(dropped, "dropping samples that present before an earlier group ends");
 				self.sent.skip(dropped as u64);
 				run.dropped = true;
-				let mut timestamps = run.samples.iter().map(|sample| sample.timestamp);
-				let Some(first) = timestamps.next() else {
+				let mut samples = run.samples.iter();
+				let Some(first) = samples.next() else {
 					return Ok(None);
 				};
-				let (earliest, latest) = timestamps.fold((first, first), |(min, max), timestamp| {
-					(
-						crate::container::earlier(min, timestamp),
-						crate::container::later(max, timestamp),
-					)
-				});
+				// The end too: a dropped picture's reach is not the group's, which its GROUP_END says.
+				let (earliest, latest, end) = samples.fold(
+					(first.timestamp, first.timestamp, first.end),
+					|(min, max, end), sample| {
+						(
+							crate::container::earlier(min, sample.timestamp),
+							crate::container::later(max, sample.timestamp),
+							crate::container::later(end, sample.end),
+						)
+					},
+				);
 				run.earliest = earliest;
 				run.latest = latest;
+				run.end = end;
 			}
 		}
 
@@ -2065,7 +2075,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Dropping each track's rendition retires its catalog entry.
 		for track in std::mem::take(&mut self.tracks).into_values() {
 			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => {
-				let group = passthrough.group.take();
+				let mut group = passthrough.group.take();
+				// A group a cut closed holds every sample it will, only waiting on the next group's
+				// start: nothing follows now, so it ends whole at its last sample.
+				if !passthrough.open
+					&& let Some(closed) = group.take()
+				{
+					let _ = passthrough.end_group(closed, None);
+				}
 				let _ = passthrough.track.abort(err.clone());
 				drop(group);
 			});
@@ -2153,7 +2170,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Apply the controls deferred while a fragment was publishing, in the order HLS issues them.
 	///
 	/// An audio-only segment that now carries a join closes here, at the end of the fragment that
-	/// filled it, so the relay sees each group finish without waiting for the next fragment.
+	/// filled it, so the relay sees each group finish without waiting for the next fragment. A
+	/// passthrough group then finishes once the next opens, which its GROUP_END may not pass
+	/// (see [`Passthrough::close`]).
 	fn settle(&mut self) -> Result<()> {
 		let full = self
 			.tracks
@@ -2911,6 +2930,31 @@ mod tests {
 				(at(52_000), Some(at(56_410)))
 			]
 		);
+	}
+
+	/// A passthrough group a cut closed holds every sample it will, so an abort before the next
+	/// group opens ends it whole at its last sample rather than failing it with the abort.
+	#[test]
+	fn an_abort_ends_a_closed_passthrough_group_whole() {
+		use futures::FutureExt;
+		const SIZE: usize = 64;
+		let (mut import, id, _) = initialized(true);
+		let mut consumer = replay(&import.tracks[&id].output);
+		// 100 ms fills the join, which closes the group.
+		import
+			.decode(&media_header_lasting(id, 0, 4410, &[0], SIZE as u32, Some(SIZE)))
+			.unwrap();
+		import.decode(&[0xA5; SIZE]).unwrap();
+		import.abort(moq_net::Error::Transport("source failed".into()));
+
+		let mut group = consumer
+			.recv_group()
+			.now_or_never()
+			.and_then(|r| r.ok().flatten())
+			.expect("the closed group");
+		assert!(matches!(group.next_frame().now_or_never(), Some(Ok(Some(_)))));
+		assert!(matches!(group.next_frame().now_or_never(), Some(Ok(None))));
+		assert_eq!(group.end(), Some(start(&consumer, 4410)));
 	}
 
 	/// Each audio track's group fills from its own first fragment, so one track lagging another's
