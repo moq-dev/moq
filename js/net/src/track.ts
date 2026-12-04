@@ -1652,6 +1652,9 @@ export class Producer {
 						`groups ${start}..${end} reach past the track's end ${declared.at.group}/${declared.at.frame}`,
 					);
 				}
+				// A closed track records nothing, as the Rust `drop_local`, so readers still draining it
+				// see no new gap.
+				if (this.#state.closed.peek() !== undefined) return;
 				this.#keepSettled(start, end);
 				this.#drop(start, end, dropHole(), true);
 			},
@@ -7532,7 +7535,7 @@ export class Subscriber {
 		// recorded there before it finished goes unreported, as a peer past its SUBSCRIBE_END never
 		// names one.
 		const final = items.gaps.length > 0 ? this.#finalKey() : undefined;
-		if (final !== undefined) items.gaps = removeRun(items.gaps, final, UNBOUNDED);
+		if (final !== undefined) cutRun(items.gaps, final, UNBOUNDED);
 		switch (read.kind) {
 			case "group": {
 				const key = read.group.start;

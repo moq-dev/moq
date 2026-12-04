@@ -3867,7 +3867,8 @@ pub extern "C" fn moq_publish_track_finish(track: u32) -> i32 {
 /// Declare a raw track's exclusive final group start.
 ///
 /// Groups below `final_start` may still be created. Groups at or above it
-/// are rejected. The track remains open for groups below the boundary. Call
+/// are rejected, and a boundary at or below a group [moq_publish_requests_drop] gave up fails.
+/// The track remains open for groups below the boundary. Call
 /// [moq_publish_track_finish] after producing the remaining groups.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_finish_at(track: u32, final_start: u64) -> i32 {

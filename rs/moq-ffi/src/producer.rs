@@ -1044,7 +1044,8 @@ impl MoqTrackProducer {
 		Ok(())
 	}
 
-	/// End the track at the live edge.
+	/// End the track at the live edge, or past the highest group
+	/// [`MoqTrackRequests::drop_groups`] gave up above it.
 	///
 	/// [`finish_at`](Self::finish_at) declares the boundary ahead of time, so this keeps
 	/// that boundary. The handle remains so a later [`abort`](Self::abort) can still run, and
@@ -1073,8 +1074,10 @@ impl MoqTrackProducer {
 	/// Declare the exclusive final group start, possibly ahead of the live edge.
 	///
 	/// Groups below `final_start` may still be created afterwards. Groups at or
-	/// above it are rejected. The producer remains open for groups below the boundary;
-	/// call [`finish`](Self::finish) after producing the remaining groups.
+	/// above it are rejected. A boundary at or below a group
+	/// [`MoqTrackRequests::drop_groups`] gave up fails with a protocol violation. The producer
+	/// remains open for groups below the boundary; call [`finish`](Self::finish) after producing
+	/// the remaining groups.
 	pub fn finish_at(&self, final_start: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();

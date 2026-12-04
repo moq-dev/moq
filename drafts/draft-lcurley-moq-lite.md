@@ -879,6 +879,7 @@ SUBSCRIBE_END Message {
 }
 ~~~
 Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable.
+No Group exists at or past `Group`, so a subscriber ignores the part of any `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past it, whichever arrives first, and never treats one as a protocol violation.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~

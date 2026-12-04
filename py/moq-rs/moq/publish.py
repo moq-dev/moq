@@ -199,12 +199,16 @@ class TrackProducer:
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
-        The handle remains so :meth:`abort` can still run.
+        The end lands past the highest group ``requests().drop_groups`` gave up above the
+        newest one. The handle remains so :meth:`abort` can still run.
         """
         self._inner.finish()
 
     def finish_at(self, final_start: int) -> None:
-        """Declare the exclusive final group start ahead of the live edge."""
+        """Declare the exclusive final group start ahead of the live edge.
+
+        Fails at or below a group ``requests().drop_groups`` gave up.
+        """
         self._inner.finish_at(final_start)
 
 

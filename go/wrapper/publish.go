@@ -250,13 +250,15 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 	return &TrackConsumer{inner: inner}, nil
 }
 
-// Finish ends the track at the live edge. The handle remains so Abort can still run.
+// Finish ends the track at the live edge, or past the highest group a requests drop gave up
+// above it. The handle remains so Abort can still run.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
 
-// FinishAt declares the exclusive final group start ahead of the live edge.
-// The producer remains open for groups below the boundary.
+// FinishAt declares the exclusive final group start ahead of the live edge, failing at or
+// below a group a requests drop gave up. The producer remains open for groups below the
+// boundary.
 func (t *TrackProducer) FinishAt(finalStart uint64) error {
 	return t.inner.FinishAt(finalStart)
 }

@@ -260,13 +260,16 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	before.finishAt(mid);
 	const after = new TrackProducer("test");
 	const afterRequests = after.requests();
+	const afterRead = after.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(after, 0n);
 	after.finishAt(mid);
 	afterRequests.dropGroups(2n, 3n);
 	expect(() => afterRequests.dropGroups(3n, 4n)).toThrow();
 	after.close();
 	expect(() => afterRequests.dropGroups(3n, 4n)).toThrow();
+	// A closed track records nothing a reader still draining it would see.
 	afterRequests.dropGroups(1n, 2n);
+	expect(items(afterRead)).toEqual(["group 0", "gap 2..3 (not found)"]);
 
 	// A fill's miss past the newest group answers a reader that asked past what the source had,
 	// not the publisher: the end forgets it rather than refusing.
