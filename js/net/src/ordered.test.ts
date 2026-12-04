@@ -1084,6 +1084,12 @@ test("a bounded range refuses its last group past max age", () => {
 		}
 		const wide = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }] })).ordered();
 		expect(items(wide)).toEqual([want]);
+		// A range open past a gap leaves the bounded one before it short: group 1 sits in the gap,
+		// so only the whole track puts group 0 past the max age.
+		const tail = producer
+			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
+			.ordered();
+		expect(items(tail)).toEqual([want, "group 2"]);
 		const zero = producer
 			.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ start: 0n, end: 0n }] }))
 			.ordered();

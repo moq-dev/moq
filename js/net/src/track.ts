@@ -3860,9 +3860,10 @@ type Drift = {
 	end?: bigint;
 	// Judged within these groups rather than this reader's window, as a fetch is (every group).
 	scope?: Scope;
-	// Whether these groups stop short of the whole track: a cap, or a window that ends. The max
-	// age then judges against the whole track too; see `Subscriber.#maxAgePast`.
-	short: boolean;
+	// Where the run reaching past every group starts, undefined when none does. Past a cap, or
+	// below a gap before that run, these groups stop short of the whole track, and the max age
+	// judges against the whole track too; see `Subscriber.#maxAgePast`.
+	openFrom?: bigint;
 };
 
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
@@ -4139,7 +4140,7 @@ export class Subscriber {
 	#drift(
 		scope = this.#fetch ? WHOLE : undefined,
 		end = scope ? undefined : this.#cursor.peek().end,
-		open = scope !== undefined || this.#window.open(),
+		openFrom = scope !== undefined ? 0n : this.#window.openFrom(),
 	): Drift {
 		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
 		// newer group outside its one-group window still supersedes it. A moved group's scope
@@ -4170,7 +4171,7 @@ export class Subscriber {
 			presentation,
 			end,
 			scope,
-			short: end !== undefined || !open,
+			openFrom,
 		};
 	}
 
@@ -4280,17 +4281,20 @@ export class Subscriber {
 	// `walked` judges it along a walk.
 	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
 		if (this.#driftedAt(key, drift, wake, held, walked)) return true;
-		const whole = walked ? undefined : this.#maxAgePast(drift);
+		const whole = walked ? undefined : this.#maxAgePast(key, drift);
 		return whole !== undefined && this.#driftedAt(key, whole, wake);
 	}
 
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
-	// stops short of it: a cap, or a window that ends, such as a bounded range. Its own budget only
+	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
+	// between `key` and the run reaching past every group. Its own budget only
 	// ever judges within its window; the max age is the publisher's, and holds whatever follows the
 	// window. Within it, the reader's budget, never wider than the max age, already judges what this
 	// would. Mirrors the Rust `TrackState::aged_past`.
-	#maxAgePast(drift: Drift): Drift | undefined {
-		return drift.bound !== undefined && drift.short ? this.#driftFetched() : undefined;
+	#maxAgePast(key: bigint, drift: Drift): Drift | undefined {
+		if (drift.bound === undefined) return undefined;
+		const short = drift.end !== undefined || drift.openFrom === undefined || key + 1n < drift.openFrom;
+		return short ? this.#driftFetched() : undefined;
 	}
 
 	// {@link #staleAt} within `drift` alone. A fill's stretches judge only this: a stretch shares
@@ -6402,7 +6406,7 @@ export class Subscriber {
 			if (within) {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
-					const own = subscriber.#drift(within.contains, within.end(), within.open());
+					const own = subscriber.#drift(within.contains, within.end(), within.openFrom());
 					const named = within.budget();
 					return { ...own, budget: named.clamped(own.bound), named };
 				};

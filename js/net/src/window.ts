@@ -1220,9 +1220,9 @@ export class Window {
 		return this.#named.first();
 	}
 
-	/** Whether the groups in range run past every group: a range stays open, or a live join waits. */
-	open(): boolean {
-		return this.pending || this.#groups.end() === UNBOUNDED;
+	/** Where the run in range reaching past every group starts, undefined when none does. A live join that waits runs from 0. */
+	openFrom(): bigint | undefined {
+		return this.pending ? 0n : this.#groups.openFrom();
 	}
 
 	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */
