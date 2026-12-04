@@ -6866,7 +6866,6 @@ impl GroupIngest {
 			phase: IngestPhase::Delta,
 		}
 	}
-
 }
 
 impl Subscriber {
@@ -17763,8 +17762,7 @@ mod stitch_tests {
 		use futures::FutureExt;
 
 		let h = Harness::new(Fill::Done, vec![subgroup_stream(KEY, true, 3, &[b"late"])]);
-		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing =
-			Some(Timescale::MICRO);
+		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing = Some(Timescale::MICRO);
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
@@ -18007,12 +18005,8 @@ mod stitch_tests {
 		for evicted in [false, true] {
 			// The head's first object, then the peer goes quiet.
 			let session = ScriptedSession::per_stream(vec![fill_stream_for(FETCH, &[(KEY, &[b"head-0"])])]);
-			let h = Harness::with_session(
-				Fill::Serving(Some(Timescale::MICRO)),
-				session,
-				Some(Timescale::MICRO),
-			)
-			.with_joining(FETCH);
+			let h = Harness::with_session(Fill::Serving(Some(Timescale::MICRO)), session, Some(Timescale::MICRO))
+				.with_joining(FETCH);
 			let mut fill = h.stream().await;
 			let mut serving = h.subscriber.clone();
 			let mut recv = std::pin::pin!(serving.recv_fill(&mut fill));
