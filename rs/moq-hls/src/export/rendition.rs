@@ -3616,8 +3616,9 @@ mod tests {
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
 	}
 
-	// On a live timeline, a segment's span refuses a cached group past the track's max age, as a
-	// `fetch_group` of it does, rather than serving media no live reader may get.
+	// On a live timeline, a segment's span refuses a cached group that declared its end once it
+	// is past the track's max age, as a `fetch_group` of it does, rather than serving media no
+	// live reader may get.
 	#[tokio::test(start_paused = true)]
 	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
