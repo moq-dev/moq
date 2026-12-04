@@ -889,32 +889,16 @@ impl Producer {
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
 	/// keeps the track and its catalog rendition published, and can still
 	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
-	pub fn finish(self) -> Result<Finished, Error> {
-		self.end(None)
-	}
-
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed: subscribers keep
-	/// every packet published, then get `err` instead of the end of stream.
-	#[cfg(feature = "capture")]
-	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
-		self.end(Some(err))
-	}
-
-	/// Publish everything still held, then end the track with `err` or cleanly.
-	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
+	pub fn finish(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
 			// Every published packet stays readable, then subscribers get an error rather than an
-			// end that would claim the source was published whole: `err` when the source failed.
-			let _ = self
-				.track
-				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));
+			// end that would claim the source was published whole.
+			self.fail_track();
 			return Err(cause);
 		}
-		let track = match err {
-			None => self.track.finish()?,
-			Some(err) => self.track.fail(err)?,
-		};
-		Ok(Finished { track })
+		Ok(Finished {
+			track: self.track.finish()?,
+		})
 	}
 
 	/// Publish everything the codec, resampler, and backlog still hold.
