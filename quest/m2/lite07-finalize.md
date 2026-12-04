@@ -311,6 +311,16 @@ Decided 2026-12-02 (maintainer, `/quest-import` pre-`0.22.0` triage): ✅ [moq-d
 
 Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10443](https://github.com/moq-dev/moq/issues/10443)): ✅ claim-advance-race (done in [moq-dev/moq#10495](https://github.com/moq-dev/moq/pull/10495)) joins `m2` and gates freeze, stopping `claim.advance()` identity rotation on job retirement and giving each job's stream its own identity instead of lending the claim's identity (revising [moq-dev/moq#8063](https://github.com/moq-dev/moq/pull/8063); rejected: keeping `claim.advance()` with refusal tolerance).
 
+Decided 2026-12-04 (maintainer): ✅ start the lite-07 cut now, without waiting
+for cache-gap-soundness
+([moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), the last
+child of lite07-wire-invariants (finished in [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)),
+which leaves Required. The rename is mechanical: if #10446 needs a lite-07
+wire change, it lands before the cut PR or the cut PR picks it up.
+[moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492) also changes
+lite-07's track-end wire (without SUBSCRIBE_ABORT in its final shape), so it
+lands before or together with the cut PR.
+
 ## Related
 
 - [Takeover](/quest/m4/group-takeover.md) - a later lite version may let a group stream take over for another group; lite-07 freezes without it (maintainer, 2026-11-13)
