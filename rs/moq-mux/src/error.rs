@@ -163,8 +163,8 @@ pub enum Error {
 		limit: f64,
 	},
 
-	/// An export's source fell a delay behind again before the clock re-acquired on its last
-	/// lag had steered once.
+	/// An export's source fell a delay behind again, and stayed there as a pause does, before
+	/// the clock re-acquired on its last lag had steered once.
 	#[error("the source keeps falling behind the delay after the clock re-acquired on its lag")]
 	Lag,
 
