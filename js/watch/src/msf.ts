@@ -68,8 +68,9 @@ function jitterMillis(value: number): ReturnType<typeof u53> {
 	return u53(value < 0 ? value : Math.ceil(value));
 }
 
-// A frame rate may be fractional (29.97), but never zero, negative, or infinite.
-function positiveRate(value: number): number {
+// A frame rate may be fractional (29.97), and zero is no hint, as a Rust publisher can write it.
+function frameRate(value: number): number | undefined {
+	if (value === 0) return undefined;
 	if (!(value > 0 && Number.isFinite(value))) throw new Error(`MSF framerate must be positive: ${value}`);
 	return value;
 }
@@ -92,7 +93,7 @@ function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 		description,
 		codedWidth: track.width != null ? positive("width", track.width) : undefined,
 		codedHeight: track.height != null ? positive("height", track.height) : undefined,
-		framerate: track.framerate != null ? positiveRate(track.framerate) : undefined,
+		framerate: track.framerate != null ? frameRate(track.framerate) : undefined,
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
@@ -124,9 +125,10 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 	if (!info) return undefined;
 	const { container, description, init } = info;
 
-	// Only a plain decimal count is a channel count; anything else is read from the codec config.
+	// Only a decimal count (with an optional `+`, as Rust's u32 parse takes) is a channel count;
+	// anything else is read from the codec config.
 	const channels =
-		track.channelConfig !== undefined && /^\d+$/.test(track.channelConfig)
+		track.channelConfig !== undefined && /^\+?\d+$/.test(track.channelConfig)
 			? positive("channelConfig", Number(track.channelConfig))
 			: undefined;
 	// MSF leaves samplerate and channelConfig optional, so read what's missing from the codec config
@@ -177,7 +179,7 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
  * so a track in another broadcast can be referenced relative to it.
  * @throws If a track's `namespace` cannot be referenced from the catalog, a text track has no codec,
  * a numeric field is negative or fractional where hang takes a whole number (jitter and delay
- * round up first), or a dimension, sample rate, channel count, or frame rate is not positive.
+ * round up first), or a dimension, sample rate, or channel count is not positive, or a frame rate is negative.
  */
 export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 	// Track names are untrusted keys; a null prototype keeps `__proto__` an ordinary rendition.

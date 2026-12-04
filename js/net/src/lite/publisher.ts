@@ -65,7 +65,7 @@ import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
-import { Probe } from "./probe.ts";
+import { Probe, probeBitrate } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
@@ -3630,15 +3630,8 @@ export class Publisher {
 				// carries whole milliseconds and the varint encoder throws on a
 				// fractional value. Round before it ever reaches `Probe`.
 				const rtt = stats.smoothedRtt != null ? Math.round(stats.smoothedRtt) : undefined;
-				// The send rate is a double too, which a transport may report as fractional, NaN, or
-				// infinite. Only a finite positive rate is an estimate; round it to whole bits.
-				const rate = stats.estimatedSendRate;
-				const bitrate =
-					rate != null && Number.isFinite(rate) && rate > 0
-						? Math.min(Math.round(rate), Number.MAX_SAFE_INTEGER)
-						: undefined;
 				const report = new Probe({
-					bitrate,
+					bitrate: probeBitrate(stats.estimatedSendRate),
 					rtt: hasProbeRtt(this.version) ? rtt : undefined,
 				});
 

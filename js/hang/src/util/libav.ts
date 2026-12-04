@@ -2,6 +2,10 @@ import { objectType } from "./aac.ts";
 
 let loading: Promise<boolean> | undefined;
 
+// The browser's own audio codecs, read before any load: a load that fails partway can leave the
+// polyfill's globals installed, which a retry must not mistake for native support.
+let native: { encoder?: typeof AudioEncoder; decoder?: typeof AudioDecoder } | undefined;
+
 /**
  * Load the libav WebCodecs polyfill (Opus, plus AAC decoding) if AudioEncoder/AudioDecoder are missing. Resolves true once available.
  *
@@ -12,12 +16,13 @@ export async function polyfill(base?: URL): Promise<boolean> {
 	// The library installs its own globals before its load resolves, so once loading, every caller
 	// waits for it rather than seeing those globals and using an AudioDecoder that refuses AAC.
 	if (loading !== undefined) return await loading;
-	if (globalThis.AudioEncoder && globalThis.AudioDecoder) {
+	native ??= { encoder: globalThis.AudioEncoder, decoder: globalThis.AudioDecoder };
+	if (native.encoder && native.decoder) {
 		return true;
 	}
 
 	// A failed load (say, a dropped network fetch) leaves the next call free to try again.
-	const attempt = load(base).catch((err: unknown) => {
+	const attempt = load(base, native.decoder).catch((err: unknown) => {
 		if (loading === attempt) loading = undefined;
 		throw err;
 	});
@@ -25,9 +30,7 @@ export async function polyfill(base?: URL): Promise<boolean> {
 	return await attempt;
 }
 
-async function load(base: URL | undefined): Promise<boolean> {
-	// Whether the browser decodes natively, read before the imports yield to anything that installs one.
-	const native = globalThis.AudioDecoder;
+async function load(base: URL | undefined, native: typeof AudioDecoder | undefined): Promise<boolean> {
 	console.warn("using libav WebCodecs polyfill; performance may be degraded");
 
 	// @moq/libav is libav.js's opus-af variant plus the AAC decoder, which no published variant has.

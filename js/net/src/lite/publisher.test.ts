@@ -4392,6 +4392,7 @@ test("lite draft-05: a group waiting for a stream slot survives the track finish
 const PROBE_RATES: [string, number, number | undefined][] = [
 	["a whole", 1_000_000, 1_000_000],
 	["a fractional", 1_000_000.6, 1_000_001],
+	["a zero", 0, 1],
 	["a NaN", Number.NaN, undefined],
 	["an infinite", Number.POSITIVE_INFINITY, undefined],
 	["a negative", -5, undefined],

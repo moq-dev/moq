@@ -36,6 +36,7 @@ import { closeViolation } from "./error.ts";
 import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
+import { probeBitrate } from "./probe.ts";
 import { Publisher } from "./publisher.ts";
 import { SessionInfo } from "./session.ts";
 import { hasClientParameters, ProbeLevel, Setup } from "./setup.ts";
@@ -701,5 +702,5 @@ export async function probeLevel(quic: WebTransport, version: Version): Promise<
 	}
 
 	const rtt = hasProbeRtt(version) ? stats.smoothedRtt : undefined;
-	return stats.estimatedSendRate != null || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
+	return probeBitrate(stats.estimatedSendRate) !== undefined || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
 }
