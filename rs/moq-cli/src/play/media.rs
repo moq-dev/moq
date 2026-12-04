@@ -1445,6 +1445,9 @@ async fn play_audio<O: Output>(
 		// is observed, whatever the stretch.
 		let floor = consumer.options().delay.max.unwrap_or_default();
 		let mut asked = floor;
+		// A raised delay can hold packets inside one long read, so what it counted reaches the
+		// feedback on the report interval rather than only when the read returns.
+		let mut folding = kio::clock::interval(crate::report::INTERVAL);
 		loop {
 			let seen = schedule.delay();
 			let max = seen.saturating_add(REACH).max(floor);
@@ -1474,6 +1477,10 @@ async fn play_audio<O: Output>(
 					continue;
 				}
 				_ = role.delay_changed(seen) => continue,
+				_ = folding.tick(), if report.is_some() => {
+					consumer.fold();
+					continue;
+				}
 			};
 			consumer.fold();
 			let event = match event {
@@ -1854,7 +1861,7 @@ mod tests {
 		);
 	}
 
-	/// Packets a read counted reach the feedback when its track is cancelled mid-read, even while
+	/// Packets a read counted reach the feedback mid-read and when its track is cancelled, even while
 	/// the gate still holds them encoded.
 	#[tokio::test(start_paused = true)]
 	async fn a_cancelled_reads_packets_reach_the_feedback() {
@@ -1897,10 +1904,32 @@ mod tests {
 				.is_err(),
 			"the gate holds every packet"
 		);
+		let counted = || {
+			let stats = report.stats();
+			assert!(stats.arrival.is_some());
+			(stats.frames, stats.bytes, stats.decoded)
+		};
+		// The receive loop folds on the report interval while a read waits, then reads again.
+		consumer.fold();
+		assert_eq!(
+			counted(),
+			(3, 3 * 960 * 4, 0),
+			"a fold mid-hold reports the held packets"
+		);
+		assert!(
+			kio::clock::timeout(Duration::from_millis(100), consumer.read())
+				.await
+				.is_err(),
+			"a cancelled read keeps the gate's packets held"
+		);
+		consumer.fold();
+		assert_eq!(
+			counted(),
+			(3, 3 * 960 * 4, 0),
+			"a read after a cancelled one counts nothing twice"
+		);
 		drop(consumer);
-		let stats = report.stats();
-		assert_eq!((stats.frames, stats.bytes, stats.decoded), (3, 3 * 960 * 4, 0));
-		assert!(stats.arrival.is_some());
+		assert_eq!(counted(), (3, 3 * 960 * 4, 0));
 	}
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
