@@ -115,8 +115,8 @@ struct Refreshed {
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
 	/// Each track's new objects, fed live from the sequence given.
 	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
-	/// Each track's end, once the prefix holds `.end`.
-	ends: Option<Vec<(String, End)>>,
+	/// Each track's clean end, if it has one, once the prefix holds `.end`.
+	ends: Option<Vec<(String, Option<End>)>>,
 }
 
 /// A track as a refresh starts: where its listing resumes and whether its feed started.
@@ -332,8 +332,8 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 	for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
-		if let Some(end) = listed.end {
-			ends.push((track.name.clone(), end));
+		if ended {
+			ends.push((track.name.clone(), listed.end));
 		}
 
 		let (objects, from) = match track.started {

@@ -1486,17 +1486,24 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and end the track, cleanly or with `err`, for an owner that keeps this producer.
+	/// Flush and end the track, cleanly or aborted with `err`, for an owner that keeps this producer.
+	/// An aborted track releases its rendition: nobody can subscribe to it, so the catalog stops
+	/// advertising it while the owner still holds this producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group ends with the cause rather than staying open.
 			let _ = self.inner.clone().abort(cause.reason());
+			self.rendition = None;
 			return Err(cause);
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => drop(self.inner.clone().fail(err)?),
+			Some(err) => {
+				let aborted = self.inner.clone().abort(err);
+				self.rendition = None;
+				aborted?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -1949,6 +1956,21 @@ mod tests {
 			(buffered.jitter, buffered.delay),
 			(Some(std::time::Duration::from_millis(960)), None)
 		);
+	}
+
+	/// A rendition ended in error leaves the catalog at once, even while its owner keeps the
+	/// producer: its track is aborted, so nobody could subscribe to it.
+	#[test]
+	fn an_aborted_rendition_leaves_the_catalog() {
+		let (_broadcast, catalog, tracks) = renditions(&["failed", "live"]);
+		let Ok([mut failed, _live]) = <[_; 2]>::try_from(tracks) else {
+			unreachable!("two renditions")
+		};
+		failed.write(frame(1_000_000, true)).unwrap();
+		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
+		let renditions = catalog.snapshot().video.renditions;
+		assert!(!renditions.contains_key("failed"));
+		assert!(renditions.contains_key("live"));
 	}
 
 	/// A finished rendition may be kept around, but its media stops holding the others back.

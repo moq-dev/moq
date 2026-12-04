@@ -394,7 +394,7 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// A finish that fails ends the track with an error, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
 		if let Err(err) = self.end() {
-			// The objects already written stay readable, then subscribers get an error.
+			// A local reader already draining gets the objects already written, then the error.
 			let _ = self.media.end_with(Some(err.reason()));
 			return Err(err);
 		}
