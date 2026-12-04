@@ -10,7 +10,7 @@ here; the cut after m2's sorts them by kind into m1, m2, and m3.
 
 ## Plan
 
-Decided 2026-12-02 (maintainer, `/quest-plan` of batched QUIC I/O and the `kuic` 0.1 API audit): ✅ placed additive write-coalescing work ([quic-write-coalescing](/quest/m3/quic-write-coalescing.md): `kio::hold()` on `moq-tokio`'s connection `Mutex`, `Buf::chain` in `moq-net`'s `Writer::poll_write` and production frame senders, and single-stream `async fn finish_with` / `SendStream::poll_write_buf_fin` wired into WebTransport close paths and short MoQ streams) in `m3`, dropping multi-stream `conn.batch` (YANGI for MoQ) and stream corking in `kuic`, while keeping the breaking pre-0.1 `kuic` API cleanup in `m2` ([kuic-api](/quest/m2/kuic-api/README.md)) (rejected: placing additive batching in `m2`; keeping `conn.batch`; dropping `finish_with`).
+Decided 2026-12-02 (maintainer, `/quest-plan` of batched QUIC I/O and the `kuic` 0.1 API audit): ✅ placed additive write-coalescing work ([quic-write-coalescing](/quest/m3/quic-write-coalescing.md): `kio::hold()` on `moq-tokio`'s connection `Mutex`, `Buf::chain` in `moq-net`'s `Writer::poll_write` and production frame senders, and single-stream `async fn finish_with` / `SendStream::poll_write_buf_fin` wired into WebTransport close paths and short MoQ streams) in `m3`, dropping multi-stream `conn.batch` (YANGI for MoQ) and stream corking in `kuic`, while keeping the breaking pre-0.1 `kuic` API cleanup in `m2` (`kuic-api`) (rejected: placing additive batching in `m2`; keeping `conn.batch`; dropping `finish_with`).
 
 Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ placed the MPEG-TS broadcast-readiness bug-fix epics ([ts-import-bugs](/quest/m3/ts-import-bugs/README.md), [ts-export-bugs](/quest/m3/ts-export-bugs/README.md)), additive trunk and clock quests ([ts-passthrough-hardening](/quest/m3/ts-passthrough-hardening.md), [srt-passthrough](/quest/m3/srt-passthrough.md), [ts-passthrough-rtp](/quest/m3/ts-passthrough-rtp.md), [declared-clock-spacing](/quest/m3/declared-clock-spacing.md)), and post-cut wire relaxation ([ts-descriptor-in-place](/quest/m3/ts-descriptor-in-place.md)) in `m3`, keeping only the pre-`0.22.0` raw passthrough wire change in `m2` and placing the structural simplifications ([ts-simplify-import](/quest/m4/ts-simplify-import.md), [ts-simplify-export](/quest/m4/ts-simplify-export.md)) and software verification epic ([ts-verify](/quest/m4/ts-verify/README.md)) in `m4` (rejected: hardware IRD/commercial analyzer purchases; PID-split passthrough; dropping audio PES `Pack`).
 
@@ -33,7 +33,7 @@ Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit)
 `owed-group-pass-over`,
 [go-module-proxy](/quest/m3/go-module-proxy.md), and
 `kt-ffi-maven-0428` moved back to `m0`;
-[front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) and
+`front-drop-with-next-group` and
 [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) moved back to `m2`;
 `js-listing-synced-order` was deleted (already fixed on `main`); and
 [time-placement-predecessor](/quest/m3/time-placement-predecessor.md) moved up

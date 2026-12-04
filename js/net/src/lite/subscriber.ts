@@ -14,6 +14,7 @@ import { samePlaced } from "../demand.ts";
 import {
 	closeError,
 	error,
+	fromTransport,
 	NotFound,
 	ProtocolViolation,
 	reason,
@@ -48,7 +49,7 @@ import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { type Counted, Tail } from "../tail.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
-import { untilAborted } from "../util/abort.ts";
+import { raceAborted, untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
 import { Deadline } from "../util/deadline.ts";
@@ -126,6 +127,7 @@ import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import { decodeTracksEventMaybe, Tracks as TracksMessage } from "./tracks.ts";
 import {
 	fillsFromStart,
+	hasAbort,
 	hasAnnounceId,
 	hasAnnounceOk,
 	hasDatagrams,
@@ -1679,6 +1681,7 @@ export class Subscriber {
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
 				entry.fills?.finishFeed();
+				// A copy cut off is kept too, as its fills still serve the history below the cutoff.
 				if (entry.feedEnded || (entry.fills && !entry.fills.isEmpty())) {
 					if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 					await this.#serveFinished(broadcast, consumed, entry, demand, responsesEnded);
@@ -2411,10 +2414,9 @@ export class Subscriber {
 					if (started || resp.start.id !== 0n)
 						throw new ProtocolViolation("unexpected fetch subscribe SUBSCRIBE_START");
 					started = true;
-					if (resp.start.start === undefined || resp.start.start > key) {
-						entry.tail.account(key, key + 1n);
-						refused ??= new NotFound(`group ${key}`);
-					}
+					// A start past the group accounts for it, but the generic miss waits for the FIN, so a
+					// SUBSCRIBE_ABORT that follows supplies its cutoff's error instead.
+					if (resp.start.start === undefined || resp.start.start > key) entry.tail.account(key, key + 1n);
 				} else if ("drop" in resp || "skip" in resp || "old" in resp) {
 					const { start, end } = "drop" in resp ? resp.drop : "skip" in resp ? resp.skip : resp.old;
 					entry.tail.account(start, end);
@@ -2428,12 +2430,15 @@ export class Subscriber {
 						target.dropped ??= refused;
 						if (target.taken) hooks.abortGroup(target.producer, refused);
 					}
-				} else if ("end" in resp) {
+				} else if ("end" in resp || "abort" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 					ended = true;
-					if (resp.end.group <= key) {
+					const group = "end" in resp ? resp.end.group : resp.abort.group;
+					if (group <= key) {
 						entry.tail.account(key, key + 1n);
-						refused ??= new NotFound(`group ${key}`);
+						// Past a cutoff the group may exist elsewhere, so the fill fails with the cutoff's
+						// error rather than as not found.
+						refused ??= "abort" in resp ? resp.abort.cause() : new NotFound(`group ${key}`);
 					}
 				} else {
 					throw new ProtocolViolation("unexpected fetch subscribe response");
@@ -2993,25 +2998,34 @@ export class Subscriber {
 		fin: () => boolean,
 	): Promise<void> {
 		let started = false;
+		let empty = false;
 		let finished = false;
+		// Where a SUBSCRIBE_END or SUBSCRIBE_ABORT answered the rest of the run from.
+		let answered = groups.end;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
 				// The publisher FINs in reply to ours, or once it finished the track.
-				if (fin() || finished) return;
-				throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
+				if (!fin() && !finished) throw new ProtocolViolation("recovery subscribe ended without SUBSCRIBE_END");
+				// An empty start: none of the run below where a SUBSCRIBE_END or SUBSCRIBE_ABORT took over
+				// comes.
+				if (empty && groups.start < answered)
+					giveUp(groups.start, min(answered, groups.end), passing(new NotFound(`group ${groups.start}`)));
+				return;
 			}
 			if ("start" in resp) {
 				// One start, for its one range.
 				if (started || resp.start.id !== 0n) throw new ProtocolViolation("unexpected recovery SUBSCRIBE_START");
 				started = true;
-				// Below its start the publisher, asked with no max delay, lacks them.
-				const from = resp.start.start ?? groups.end;
-				giveUp(
-					groups.start,
-					max(groups.start, min(from, groups.end)),
-					passing(new NotFound(`group ${groups.start}`)),
-				);
+				// Below its start the publisher, asked with no max delay, lacks them. An empty start is
+				// answered once the request ends: a SUBSCRIBE_ABORT may still name its cutoff's error.
+				if (resp.start.start === undefined && hasAbort(this.version)) empty = true;
+				else
+					giveUp(
+						groups.start,
+						max(groups.start, min(resp.start.start ?? groups.end, groups.end)),
+						passing(new NotFound(`group ${groups.start}`)),
+					);
 				onStart(resp.start.start);
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
@@ -3029,12 +3043,15 @@ export class Subscriber {
 				// refused for now rather than answered.
 				entry.tail.drop(start, end);
 				giveUp(start, end, passing(cause));
-			} else if ("end" in resp) {
+			} else if ("end" in resp || "abort" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
-				// Nothing at or past the track's end will be produced.
-				const end = max(resp.end.group, groups.start);
-				giveUp(end, groups.end, dropped(new NotFound(`group ${end}`)));
+				// Nothing at or past the track's end will be produced, for good. Past a cutoff, only this
+				// request delivers nothing: another route may hold those groups, so later readers ask
+				// again, and the readers waiting now get the cutoff's error.
+				answered = max("end" in resp ? resp.end.group : resp.abort.group, groups.start);
+				if ("end" in resp) giveUp(answered, groups.end, dropped(new NotFound(`group ${answered}`)));
+				else giveUp(answered, groups.end, passing(resp.abort.cause()));
 			} else {
 				throw new ProtocolViolation("unexpected recovery subscribe response");
 			}
@@ -3227,15 +3244,18 @@ export class Subscriber {
 					if (entry.requested !== undefined && start !== undefined)
 						entry.tail.account(entry.requested, start);
 				}
-			} else if ("end" in resp) {
+			} else if ("end" in resp || "abort" in resp) {
+				// SUBSCRIBE_ABORT bounds the copy as SUBSCRIBE_END does, at where the publisher was cut
+				// off (lite-07 only), which the copy's readers reach as the error rather than the end.
 				if (entry.end !== undefined) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
-				entry.end = resp.end.group;
+				entry.end = "end" in resp ? resp.end.group : resp.abort.group;
 				// A local close can win the race with the response; there is nothing left to end.
 				if (hooks.trackReleased(entry.track).peek() !== undefined) continue;
 				try {
 					// Lower groups may still be on the wire behind a higher one, so readers hold
 					// at a hole below the end until the tail settles.
-					hooks.endTrack(entry.track, { group: entry.end, frame: 0 }, resp.end.cause());
+					const cutoff = "abort" in resp ? resp.abort.cause() : undefined;
+					hooks.endTrack(entry.track, { group: entry.end, frame: 0 }, cutoff);
 				} catch (err) {
 					// lite-05 specified an inclusive end, and @moq/net 0.1.3 to 0.1.9 sent one, so
 					// there an end below a received group only costs the early boundary: the FIN
@@ -3912,8 +3932,11 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				let end = await race([settled, stream.closed, ...feed]);
-				if (end === undefined) end = await race([settled, ...feed]);
+				// Only a failure of this stream ends the wait; its clean end, as the cancel after a reset
+				// is, waits on nothing new, so nothing stays on the copy past this race. The reset is
+				// decoded as `stream.closed` decodes it.
+				const failed = stream.closed.then(() => new Promise<never>(() => {}));
+				const end = await raceAborted([settled, failed, ...feed], stream.resetSignal, fromTransport);
 				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}
 			counted.resume();

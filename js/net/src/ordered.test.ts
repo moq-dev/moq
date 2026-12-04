@@ -200,7 +200,7 @@ test("a copy's drop past the end names nothing, as a relay past its SUBSCRIBE_EN
 	expect(await end).toBeUndefined();
 });
 
-test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
+test("a publisher's own drop and bound never cross, and a refused one records nothing", () => {
 	const local = new TrackProducer("test");
 	const requests = local.requests();
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -210,8 +210,7 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 		expect(() => local.finishAt({ group: end, frame: 0 })).toThrow(ProtocolViolation);
 	}
 	expect(() => local.finish()).toThrow(ProtocolViolation);
-	expect(() => local.fail(new Error("failed"))).toThrow(ProtocolViolation);
-	expect(() => local.failAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow(ProtocolViolation);
+	expect(() => local.abortAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow(ProtocolViolation);
 
 	// An end past the drop is the publisher's: the drop is a gap before it.
 	local.finishAt({ group: 4n, frame: 0 });
@@ -227,12 +226,15 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	put(local, 3n);
 	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
 
-	// An errored end past a dropped tail is the publisher's too.
-	const failed = new TrackProducer("test");
-	put(failed, 0n);
-	failed.requests().dropGroups(1n, 2n);
-	failed.failAt({ group: 2n, frame: 0 }, new Error("failed"));
-	expect(() => failed.failAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow();
+	// A cutoff past a dropped tail is the publisher's too, and refuses a drop past it with its error.
+	const cut = new TrackProducer("test");
+	const cutRequests = cut.requests();
+	const error = new Error("cut off");
+	put(cut, 0n);
+	cutRequests.dropGroups(1n, 2n);
+	cut.abortAt({ group: 2n, frame: 0 }, error);
+	expect(() => cutRequests.dropGroups(2n, 3n)).toThrow(error);
+	expect(() => cut.abortAt({ group: 2n, frame: 0 }, error)).toThrow();
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {

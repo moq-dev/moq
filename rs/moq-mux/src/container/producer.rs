@@ -1486,18 +1486,19 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed after
-	/// producing media worth keeping.
+	/// Cut the track off with `err` past its newest group ([`moq_net::track::Producer::abort_at`]),
+	/// for a source that failed after producing media worth keeping.
 	///
 	/// Unlike [`abort`](Self::abort), every group written stays readable and keeps being
-	/// served; a reader reaching the end gets `err` instead of the end of stream. Over IETF
+	/// served; a reader reaching the cutoff gets `err` instead of the end of stream. Over IETF
 	/// moq-transport, a remote subscriber is told only of a generic internal error.
 	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
 		self.end_with(Some(err))?;
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and end the track, cleanly or with `err`, for an owner that keeps this producer.
+	/// Flush and end the track cleanly, or cut it off with `err`, for an owner that keeps this
+	/// producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group ends with the cause rather than staying open.
@@ -1507,7 +1508,10 @@ where
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => drop(self.inner.clone().fail(err)?),
+			Some(err) => {
+				let at = self.inner.next_key();
+				self.inner.abort_at(moq_net::track::Position::group(at), err)?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -1522,7 +1526,7 @@ where
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
 	pub(crate) fn end(&mut self) -> crate::Result<()> {
-		if self.inner.finished().is_some() || self.inner.is_closed() {
+		if self.inner.finished().is_some() || self.inner.cutoff().is_some() || self.inner.is_closed() {
 			return Ok(());
 		}
 		self.end_with(None)
@@ -1594,9 +1598,9 @@ where
 		self.producer.estimate()
 	}
 
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the end
-	/// the track declared instead once every group below it finished: the clean end after [`Producer::finish`],
-	/// or the error [`Producer::fail`] gave.
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished; after [`Producer::fail`],
+	/// they get `err`.
 	pub fn abort(self, err: moq_net::Error) {
 		self.producer.abort(err);
 	}
@@ -1975,6 +1979,30 @@ mod tests {
 
 		live.write(frame(1_000_000, true)).unwrap();
 		assert_eq!(catalog.snapshot().video.renditions["live"].delay, None);
+	}
+
+	/// A rendition cut off by a failure is already ended: an owner about to drop it ends it
+	/// without trying to finish it too.
+	#[test]
+	fn a_cut_off_rendition_is_already_ended() {
+		let (_broadcast, _catalog, tracks) = renditions(&["failed"]);
+		let Ok([mut failed]) = <[_; 1]>::try_from(tracks) else {
+			unreachable!("one rendition")
+		};
+		failed.write(frame(1_000_000, true)).unwrap();
+		// A newest group aborted unfinished still holds its key, so the cutoff lands past it.
+		let newest = failed
+			.inner
+			.append_group(moq_net::frame::Frame::new(
+				Timestamp::from_secs(5).unwrap(),
+				Bytes::from_static(b"x"),
+			))
+			.unwrap();
+		let at = failed.next_key();
+		drop(newest);
+		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
+		assert_eq!(failed.cutoff(), Some(moq_net::track::Position::group(at)));
+		failed.end().unwrap();
 	}
 
 	/// A passthrough producer claims nothing until the first window closes, then

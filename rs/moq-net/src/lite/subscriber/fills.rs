@@ -814,6 +814,12 @@ impl Recovery {
 		}
 	}
 
+	/// The groups refused so far, not yet handed to their fills.
+	#[cfg(test)]
+	pub(super) fn fresh(&self) -> &RangeMap<u64, Refusal> {
+		&self.fresh
+	}
+
 	/// Ready once the recovery is over, with the groups it refused, or with the protocol
 	/// violation its publisher committed, which the subscription's would be too.
 	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<RangeMap<u64, Refusal>, Error>> {
@@ -937,12 +943,16 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Start(start))
 							if active.started.is_none() && start.id == 0 =>
 						{
-							// Below its start the publisher delivers nothing.
+							// Below its start the publisher delivers nothing. On lite-07 an empty start is
+							// answered once the request ends: a SUBSCRIBE_ABORT may still name its cutoff's
+							// error.
 							let from = start.start.unwrap_or(groups.end);
-							given_up(
-								groups.start..from.clamp(groups.start, groups.end),
-								Refusal::Passing(StreamError::NotFound),
-							);
+							if start.start.is_some() || !version.has_abort() {
+								given_up(
+									groups.start..from.clamp(groups.start, groups.end),
+									Refusal::Passing(StreamError::NotFound),
+								);
+							}
 							active.started = Some(start.start);
 							self.start = Some(start.start);
 							// Starting past the run answers all of it, so nothing more is asked.
@@ -973,9 +983,19 @@ impl Recovery {
 							given_up(old.groups, Refusal::Stale);
 						}
 						// Nothing at or past the track's end will be produced.
-						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
-							given_up(finish.group.max(groups.start)..groups.end, Refusal::Lost);
-							active.end = Some(finish);
+						Recv::Message(lite::SubscribeResponse::End(lite::SubscribeEnd { group }))
+							if active.end.is_none() =>
+						{
+							given_up(group.max(groups.start)..groups.end, Refusal::Lost);
+							active.end = Some(lite::SubscribeEnd { group });
+						}
+						// Nor delivered here past where its publisher was cut off, which says nothing of
+						// another route: refused with the cutoff's error, recorded nowhere.
+						Recv::Message(lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, error }))
+							if active.end.is_none() =>
+						{
+							given_up(group.max(groups.start)..groups.end, Refusal::Passing(error));
+							active.end = Some(lite::SubscribeEnd { group });
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}
 						// A second START or END, or a START for a range it never asked.
@@ -988,9 +1008,11 @@ impl Recovery {
 						// still arriving/reading before removing the subscription entry. Lite-07
 						// names every start without a grace timer.
 						Recv::Ended if *finished => {
+							// An empty start delivers nothing, so nothing is left to land.
 							let settled = {
 								let tail = active.tail.read();
-								tail.covers(groups.clone()) && !tail.is_reading()
+								let empty = active.started == Some(None) && version.has_abort();
+								(empty || tail.covers(groups.clone())) && !tail.is_reading()
 							};
 							if settled {
 								self.end(StreamError::NotFound);

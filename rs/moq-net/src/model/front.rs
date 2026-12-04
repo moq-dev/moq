@@ -100,6 +100,9 @@ pub(super) enum Event {
 		closing: bool,
 		result: Result<(), Error>,
 		delivered: bool,
+		/// Where the copy's publisher cut it off ([`track::Producer::abort_at`]), if it ended there:
+		/// the track is cut off there too, unless a route change already under way continues it.
+		cutoff: Option<track::Position>,
 	},
 	/// A reader arrived on the track.
 	Wanted { track: track::Key },
@@ -163,6 +166,13 @@ pub(super) enum Action {
 		track: track::Key,
 		err: Error,
 		retry: Option<Duration>,
+	},
+	/// The logical track is cut off at `at` with `err`, as the copy serving it was: readers keep
+	/// its history below `at`.
+	Cut {
+		track: track::Key,
+		at: track::Position,
+		err: Error,
 	},
 	/// Arm (or clear) the deadline the front wants to be woken at.
 	Arm { at: Option<Instant> },
@@ -400,7 +410,8 @@ impl Front {
 				closing,
 				result,
 				delivered,
-			} => self.track_ended(track, source, closing, result, delivered, &mut actions),
+				cutoff,
+			} => self.track_ended(track, source, closing, result, delivered, cutoff, &mut actions),
 			Event::Wanted { track } => self.wanted(track, &mut actions),
 			Event::Unwanted { track, now } => self.unwanted(track, now, &mut actions),
 			Event::Deadline { now } => self.deadline(now, &mut actions),
@@ -681,6 +692,7 @@ impl Front {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments, reason = "one event's fields, unpacked")]
 	fn track_ended(
 		&mut self,
 		name: track::Key,
@@ -688,6 +700,7 @@ impl Front {
 		closing: bool,
 		result: Result<(), Error>,
 		delivered: bool,
+		cutoff: Option<track::Position>,
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
@@ -750,10 +763,12 @@ impl Front {
 			// route it leaves may be what failed. A copy still read from a source that
 			// closed during the switch has no serving source to judge the identity by, so
 			// the route the switch asks speaks for it. What that copy died of is no
-			// serving copy's loss: the route's answer is its own verdict, as while waiting.
+			// serving copy's loss: the route's answer is its own verdict, as while waiting. A
+			// cutoff is its publisher's word whatever its error, so only a switch continues it:
+			// the route that cut it off is not asked again.
 			Err(err)
 				if delivered
-					&& (err.transient() || self.upstream.is_some())
+					&& (self.upstream.is_some() || cutoff.is_none() && err.transient())
 					&& (self.serving.map(|(_, candidate)| candidate))
 						.or(self.upstream)
 						.is_some_and(|candidate| candidate.carried) =>
@@ -790,10 +805,13 @@ impl Front {
 			Err(err) if delivered => {
 				track.state = TrackState::Idle;
 				track.ended = Some(Ended::Aborted);
-				actions.push(Action::Abort {
-					track: name,
-					err,
-					retry: None,
+				actions.push(match cutoff {
+					Some(at) => Action::Cut { track: name, at, err },
+					None => Action::Abort {
+						track: name,
+						err,
+						retry: None,
+					},
 				});
 			}
 			// Died before producing anything: a refusal.
@@ -1189,6 +1207,59 @@ mod tests {
 		front
 	}
 
+	/// A copy's cutoff is its publisher's word, local or received, whatever its error: the track
+	/// is cut off there rather than its route asked again. Only a switch already under way
+	/// continues past it.
+	#[test]
+	fn a_cutoff_cuts_the_track_off_unless_a_switch_continues_it() {
+		let ended = |err: Error| Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(err),
+			delivered: true,
+			cutoff: Some(track::Position::group(3)),
+		};
+		assert!(Error::Dropped.transient());
+		for candidate in [remote(1), local(1)] {
+			for err in [Error::App(7), Error::Dropped] {
+				let mut front = serving(candidate, 100);
+				assert_actions(
+					front.step(ended(err.clone())),
+					&[Action::Cut {
+						track: name("video"),
+						at: track::Position::group(3),
+						err,
+					}],
+				);
+			}
+		}
+
+		let mut front = serving(remote(1), 100);
+		front.step(Event::Selected {
+			best: Some(remote(2)),
+			serving_closing: false,
+			superseded: false,
+		});
+		let actions = front.step(ended(Error::App(7)));
+		assert!(
+			!actions
+				.iter()
+				.any(|action| matches!(action, Action::Cut { .. } | Action::Abort { .. })),
+			"{actions:?}"
+		);
+		let actions = front.step(Event::Resolved {
+			route: 2,
+			result: Ok(200),
+		});
+		assert!(
+			actions
+				.iter()
+				.any(|action| matches!(action, Action::Query { source: 200, .. })),
+			"{actions:?}"
+		);
+	}
+
 	#[test]
 	fn first_source_resolves_and_serves_read_tracks() {
 		let front = serving(remote(1), 100);
@@ -1407,6 +1478,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Session(crate::SessionError::Cancel)),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -1558,6 +1630,7 @@ mod tests {
 				closing: true,
 				result: Err(Error::Session(crate::SessionError::Cancel)),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -1618,6 +1691,7 @@ mod tests {
 				closing: true,
 				result: Err(Error::Session(crate::SessionError::Cancel)),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -1829,6 +1903,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Dropped),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Query {
 				track: name("video"),
@@ -1852,6 +1927,7 @@ mod tests {
 				closing: true,
 				result: Err(reset()),
 				delivered: false,
+				cutoff: None,
 			});
 			(front, actions)
 		};
@@ -1922,6 +1998,7 @@ mod tests {
 			closing: false,
 			result: Err(Error::Dropped),
 			delivered: true,
+			cutoff: None,
 		});
 		assert!(matches!(front.lost(&name("video")), Some(Error::Dropped)));
 		// A reader leaving abandons the recovery, so its loss is not reported later.
@@ -1965,6 +2042,7 @@ mod tests {
 						closing: false,
 						result: Err(err.clone()),
 						delivered: true,
+						cutoff: None,
 					}),
 					&[Action::Abort {
 						track: name("video"),
@@ -1990,6 +2068,7 @@ mod tests {
 				closing: false,
 				result: Err(err.clone()),
 				delivered: true,
+				cutoff: None,
 			};
 			assert_actions(front.step(lost), &[]);
 			// The table moved while the same route still wins: ask it again.
@@ -2089,6 +2168,7 @@ mod tests {
 						closing: false,
 						result: Err(err.clone()),
 						delivered: true,
+						cutoff: None,
 					};
 					assert_actions(front.step(lost), &abort);
 				}
@@ -2164,6 +2244,7 @@ mod tests {
 			closing: false,
 			result: Err(Error::Unroutable),
 			delivered: true,
+			cutoff: None,
 		};
 		assert_actions(front.step(lost()), &[]);
 		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
@@ -2204,6 +2285,7 @@ mod tests {
 			closing: false,
 			result: Ok(()),
 			delivered: true,
+			cutoff: None,
 		});
 		front.step(selected(claim(1), true));
 		let refused = || Event::TrackInfo {
@@ -2223,6 +2305,7 @@ mod tests {
 			closing: false,
 			result: Ok(()),
 			delivered: true,
+			cutoff: None,
 		});
 		front.step(selected(claim(2), true));
 		assert_actions(front.step(refused()), &[]);
@@ -2264,6 +2347,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::App(7)),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Abort {
 				track: name("video"),
@@ -2285,6 +2369,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Unroutable),
 				delivered: true,
+				cutoff: None,
 			});
 			// A cheaper route wins: ask it, and nothing else.
 			let cheaper = Event::Selected {
@@ -2392,6 +2477,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::App(7)),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Abort {
 				track: name("video"),
@@ -2439,6 +2525,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::from(crate::StreamError::Unroutable)),
 				delivered: false,
+				cutoff: None,
 			}),
 			&[Action::Abort {
 				track: name("video"),
@@ -2477,6 +2564,7 @@ mod tests {
 			closing: false,
 			result: Err(unroutable()),
 			delivered: true,
+			cutoff: None,
 		};
 		assert_actions(front.step(drained), &[]);
 		assert_actions(
@@ -2513,6 +2601,7 @@ mod tests {
 					closing,
 					result: Err(Error::App(7)),
 					delivered: true,
+					cutoff: None,
 				}),
 				&[Action::Abort {
 					track: name("video"),
@@ -2551,6 +2640,7 @@ mod tests {
 					closing: false,
 					result: Err(err.clone()),
 					delivered: true,
+					cutoff: None,
 				}),
 				&[],
 			);
@@ -2616,6 +2706,7 @@ mod tests {
 				closing: true,
 				result: Err(Error::Unroutable),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -2647,6 +2738,7 @@ mod tests {
 			closing: false,
 			result: Err(Error::Dropped),
 			delivered: true,
+			cutoff: None,
 		});
 		assert_actions(
 			front.step(Event::Selected {
@@ -2678,6 +2770,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Dropped),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -2714,6 +2807,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Dropped),
 				delivered: false,
+				cutoff: None,
 			}),
 			&[Action::Abort {
 				track: name("video"),
@@ -2733,6 +2827,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Finish { track: name("video") }],
 		);
@@ -2785,6 +2880,7 @@ mod tests {
 					closing: false,
 					result: Err(Error::Dropped),
 					delivered: true,
+					cutoff: None,
 				}),
 				&[Action::Abort {
 					track: name("video"),
@@ -2978,6 +3074,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Finish { track: name("video") }],
 		);
@@ -3039,6 +3136,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: false,
+				cutoff: None,
 			}),
 			&[],
 		);
@@ -3075,6 +3173,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: true,
+				cutoff: None,
 			});
 			let t0 = Instant::now();
 			front.step(Event::Unwanted {
@@ -3168,6 +3267,7 @@ mod tests {
 			closing: false,
 			result: Ok(()),
 			delivered: true,
+			cutoff: None,
 		});
 		front.step(Event::Selected {
 			best: Some(local(2)),
@@ -3201,6 +3301,7 @@ mod tests {
 			closing: false,
 			result: Err(Error::Dropped),
 			delivered: false,
+			cutoff: None,
 		});
 		let t0 = Instant::now();
 		assert_actions(
@@ -3460,6 +3561,7 @@ mod tests {
 				closing: false,
 				result: Err(Error::Dropped),
 				delivered: false,
+				cutoff: None,
 			},
 			Event::Deadline {
 				now: t0.saturating_add(LINGER),
@@ -3736,6 +3838,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[Action::Finish { track: name("video") }],
 		);
@@ -3770,6 +3873,7 @@ mod tests {
 				closing: false,
 				result: Ok(()),
 				delivered: true,
+				cutoff: None,
 			}),
 			&[
 				Action::Finish { track: name("video") },

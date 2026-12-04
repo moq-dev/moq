@@ -1559,6 +1559,8 @@ struct RouteEntry {
 	/// The absolute subtrees the announcing producer may not serve, even beneath
 	/// a covering prefix.
 	excluded: Arc<[Path]>,
+	/// The absolute prefixes beneath which the announcing producer serves no hidden path.
+	hidden: Arc<[Path]>,
 	hops: Hops,
 	cost: Cost,
 	/// The auth the request advertising the route carries; see [`RouteInfo::auth`].
@@ -1638,7 +1640,7 @@ impl RouteEntry {
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
 	/// grant covers the entry's whole subtree, less what it excludes.
 	fn authorizes(&self, path: &Path) -> bool {
-		!self.excluded.iter().any(|excluded| path.has_prefix(excluded))
+		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
 	}
 
 	/// Whether cursors see the entry and requests resolve through it.
@@ -2118,6 +2120,9 @@ struct OriginScope {
 	// The subtrees this handle never reaches despite `allowed`, absolute and
 	// named as the handle sees them; see [`Consumer::exclude`].
 	excluded: Arc<[Path]>,
+	// The prefixes beneath which this handle publishes and serves no hidden path, absolute;
+	// see [`Producer::exclude_hidden`]. Reads are unaffected.
+	hidden: Arc<[Path]>,
 }
 
 /// A subtree a handle reads from elsewhere on the origin: `at/rest` resolves at
@@ -2205,6 +2210,7 @@ impl OriginScope {
 			allowed: Prefixes::new(),
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
+			hidden: Arc::from([]),
 		}
 	}
 
@@ -2236,9 +2242,12 @@ impl OriginScope {
 	}
 
 	/// Whether this view may publish at the absolute `prefix`: a mount is read-only,
-	/// so nothing is published at or beneath one, nor in an excluded subtree.
+	/// so nothing is published at or beneath one, nor in an excluded subtree, nor at a
+	/// hidden path beneath an [`exclude_hidden`](Producer::exclude_hidden) prefix.
 	fn publishes(&self, prefix: &Path) -> bool {
-		self.mount(prefix).is_none() && !self.excluded.iter().any(|excluded| prefix.has_prefix(excluded))
+		self.mount(prefix).is_none()
+			&& !self.excluded.iter().any(|excluded| prefix.has_prefix(excluded))
+			&& !hides(&self.hidden, prefix)
 	}
 
 	/// Whether this view reaches the absolute `path`.
@@ -2277,6 +2286,7 @@ impl Default for OriginScope {
 			allowed: Prefixes::all(),
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
+			hidden: Arc::from([]),
 		}
 	}
 }
@@ -2687,6 +2697,7 @@ impl Producer {
 			requested: full.clone(),
 			prefixes: vec![(full.clone(), 0)],
 			excluded: self.scope.excluded.clone(),
+			hidden: self.scope.hidden.clone(),
 			local: true,
 			link: self.link,
 			priority: Priority::default(),
@@ -3010,6 +3021,17 @@ impl Producer {
 		Ok(producer)
 	}
 
+	/// A clone that publishes and serves no hidden path beneath `prefix`, relative to this
+	/// root: one with a segment below `prefix` that starts with `.`, as a socket or other
+	/// plumbing beneath a publisher's own prefix is named. Neither a route at such a path
+	/// nor a claim covering it serves it. Reads and [`allowed`](Self::allowed) are unchanged.
+	pub fn exclude_hidden(&self, prefix: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
+		let prefix = self.root.join(&path::convert(prefix)?)?;
+		let mut producer = self.clone();
+		producer.scope.hidden = self.scope.hidden.iter().cloned().chain([prefix]).collect();
+		Ok(producer)
+	}
+
 	/// Returns a producer that reads the subtree at `at` from `target` instead.
 	///
 	/// Both are relative to this producer's root. A consumer derived from the
@@ -3113,6 +3135,8 @@ struct Announcing {
 	prefixes: Vec<(Path, u8)>,
 	/// The absolute subtrees the producer may not serve.
 	excluded: Arc<[Path]>,
+	/// The absolute prefixes beneath which the producer serves no hidden path.
+	hidden: Arc<[Path]>,
 	local: bool,
 	/// The link the producer's routes arrive on.
 	link: Link,
@@ -3144,6 +3168,7 @@ impl Announcing {
 			requested,
 			prefixes,
 			excluded: producer.scope.excluded.clone(),
+			hidden: producer.scope.hidden.clone(),
 			local: false,
 			link: producer.link,
 			priority: producer.priority,
@@ -3193,6 +3218,7 @@ impl Announcing {
 				below: *below,
 				filed: filed.clone(),
 				excluded: self.excluded.clone(),
+				hidden: self.hidden.clone(),
 				hops: route.hops.clone(),
 				cost: route.cost,
 				auth: route.auth.clone(),
@@ -4571,8 +4597,9 @@ impl TrackIo {
 
 	/// End the track: cleanly with `Ok`, or failed for good. Readers drain what the
 	/// serving copy still holds. A request still waiting is refused with `retry`, the Retry
-	/// Interval an upstream refusal asked for, when there is one.
-	fn end(&mut self, result: Result<(), Error>, retry: Option<Duration>) {
+	/// Interval an upstream refusal asked for, when there is one. A failure at `cutoff` cuts the
+	/// track off there instead, so its readers keep its history across a hop.
+	fn end(&mut self, result: Result<(), Error>, retry: Option<Duration>, cutoff: Option<track::Position>) {
 		self.ready.wake_by_ref();
 		self.query = None;
 		self.staged = None;
@@ -4588,11 +4615,14 @@ impl TrackIo {
 					None => request.reject(err),
 				}
 			}
-			Logical::Accepted(accepted) => {
-				let _ = match &result {
-					Ok(()) => accepted.finish().map(drop),
+			Logical::Accepted(mut accepted) => {
+				let _ = match (&result, cutoff) {
+					(Ok(()), _) => accepted.finish().map(drop),
+					(Err(err), Some(at)) => accepted
+						.abort_at(at, err.clone())
+						.or_else(|_| accepted.abort(err.clone())),
 					// A failed track refuses newcomers too, so they ask afresh.
-					Err(err) => accepted.abort(err.clone()),
+					(Err(err), None) => accepted.abort(err.clone()),
 				};
 				self.routes.end(result);
 			}
@@ -4819,7 +4849,7 @@ enum FrontStep {
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
-	Ended(track::Key, u64, Result<(), Error>, bool),
+	Ended(track::Key, u64, Result<(), Error>, Option<u64>, Option<track::Position>),
 	Demand(track::Key),
 	Holders,
 	/// The broadcast closed: nobody can hold it again.
@@ -5173,9 +5203,10 @@ impl FrontServe {
 				}
 				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
 				// Settled once the copy closes: a group still open below a declared end is
-				// owed until then, and a session closing first means it never came.
+				// owed until then, and a session closing first means it never came. Or once it
+				// reaches a cutoff its producer keeps open, past which another route may continue.
 				if let Some((source, copy, _)) = &io.copy
-					&& copy.poll_closed(waiter).is_ready()
+					&& (copy.poll_closed(waiter).is_ready() || copy.poll_cut_off(waiter).is_ready())
 				{
 					let result = match copy.poll_complete(&kio::Waiter::noop()) {
 						Poll::Ready(result) => result,
@@ -5185,8 +5216,14 @@ impl FrontServe {
 							Err(Error::Stream(crate::StreamError::Cancel))
 						}
 					};
-					let delivered = copy.latest_key().is_some();
-					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
+					let cutoff = copy.cutoff().filter(|_| result.is_err()).map(|(at, _)| at);
+					return Some(FrontStep::Ended(
+						name.clone(),
+						*source,
+						result,
+						copy.latest_key(),
+						cutoff,
+					));
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -5529,7 +5566,7 @@ impl kio::Task for FrontServe {
 						}
 						Action::Finish { track: name } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
-								io.end(Ok(()), None);
+								io.end(Ok(()), None, None);
 							}
 						}
 						Action::Abort {
@@ -5539,7 +5576,13 @@ impl kio::Task for FrontServe {
 						} => {
 							if let Some(io) = self.tracks.get_mut(&name) {
 								tracing::debug!(name = %name, %err, "aborting track");
-								io.end(Err(err), retry);
+								io.end(Err(err), retry, None);
+							}
+						}
+						Action::Cut { track: name, at, err } => {
+							if let Some(io) = self.tracks.get_mut(&name) {
+								tracing::debug!(name = %name, %err, ?at, "cutting off track");
+								io.end(Err(err), None, Some(at));
 							}
 						}
 						Action::Arm { at } => self.deadline.set(at),
@@ -5597,7 +5640,7 @@ impl kio::Task for FrontServe {
 										// A track that already ended keeps its copy, which subscribes
 										// nothing any more, so a fetch still reads what it cached.
 										let ended = io.routes.ended();
-										io.end(Err(err.clone()), None);
+										io.end(Err(err.clone()), None, None);
 										// An unread track the front has not parked yet still holds
 										// its copy, which would keep its source subscribed.
 										if !wanted && !ended {
@@ -5784,7 +5827,7 @@ impl kio::Task for FrontServe {
 						result,
 					}
 				}
-				FrontStep::Ended(name, source, result, delivered) => {
+				FrontStep::Ended(name, source, result, latest, cutoff) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					io.copy = None;
@@ -5801,7 +5844,8 @@ impl kio::Task for FrontServe {
 						source,
 						closing,
 						result,
-						delivered,
+						delivered: latest.is_some(),
+						cutoff,
 					}
 				}
 				FrontStep::Demand(name) => {
@@ -7942,7 +7986,11 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeId> {
 		let whole = |root: &Path, scope: &OriginScope| {
-			root.is_empty() && scope.allowed.matches("") && scope.excluded.is_empty() && scope.mounts.is_empty()
+			root.is_empty()
+				&& scope.allowed.matches("")
+				&& scope.excluded.is_empty()
+				&& scope.hidden.is_empty()
+				&& scope.mounts.is_empty()
 		};
 		let routing = self.proxy
 			&& subscribe.link() != Link::Local
@@ -9559,7 +9607,7 @@ mod tests {
 				wanted: true,
 			};
 			let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
-			io.end(Ok(()), None);
+			io.end(Ok(()), None, None);
 
 			let mut group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 			assert_eq!(group.start, 7);
@@ -14000,6 +14048,34 @@ mod tests {
 		assert_eq!(request.path().as_str(), "room/alice");
 		request.serve(broadcast::Info::new().produce());
 		pending.await.expect("resolves outside the excluded subtree");
+	}
+
+	/// A producer excluding hidden paths beneath a prefix publishes and serves its plain
+	/// paths there, but neither publishes nor serves a hidden one, even through a claim
+	/// covering it, while paths outside the prefix stay its own.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn hidden_paths_are_never_published_or_served_beneath_an_excluded_prefix() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let limited = producer.exclude_hidden("robot/d").unwrap();
+		assert!(limited.route("robot/d/cam/.server", RouteOptions::default()).is_err());
+		assert!(limited.route("robot/d/.cam", RouteOptions::default()).is_err());
+		assert!(limited.claim("robot/d/cam/.client", RouteOptions::default()).is_err());
+		let _plain = limited.route("robot/d/cam", RouteOptions::default()).unwrap();
+		let _outside = limited.route("robot/.server/d", RouteOptions::default()).unwrap();
+
+		let server = limited.claim("robot/d", RouteOptions::default()).unwrap();
+		let Err(err) = consumer.request("robot/d/feed/.server", None).await else {
+			panic!("a hidden path served through a covering claim")
+		};
+		assert!(matches!(err, Error::Unroutable), "got {err:?}");
+
+		let pending = consumer.request("robot/d/feed", None);
+		let request = queued(&server).await;
+		assert_eq!(request.path().as_str(), "robot/d/feed");
+		request.serve(broadcast::Info::new().produce());
+		pending.await.expect("resolves a plain path beneath the prefix");
 	}
 
 	#[kio::test]

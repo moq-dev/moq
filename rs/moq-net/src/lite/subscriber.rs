@@ -4900,7 +4900,7 @@ mod tests {
 			join_ticks: Default::default(),
 			join_budgets: Default::default(),
 			declared: None,
-			end: Some(lite::SubscribeEnd { group: 10, error: None }),
+			end: Some(lite::SubscribeEnd { group: 10 }),
 			wanted: None,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
@@ -5092,7 +5092,7 @@ mod tests {
 			join_ticks: Default::default(),
 			join_budgets: Default::default(),
 			declared: None,
-			end: Some(lite::SubscribeEnd { group: 10, error: None }),
+			end: Some(lite::SubscribeEnd { group: 10 }),
 			wanted: None,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
@@ -6561,7 +6561,7 @@ mod tests {
 					version,
 				)
 				.unwrap();
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 2, error: None })
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 2 })
 				.encode(
 					&mut crate::coding::Encoder::new(&mut responses, version.into()),
 					version,
@@ -6656,10 +6656,7 @@ mod tests {
 		let mut responses = Vec::new();
 		for response in [
 			lite::SubscribeResponse::Start(start_answer(version, None)),
-			lite::SubscribeResponse::End(lite::SubscribeEnd {
-				group: sent,
-				error: None,
-			}),
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: sent }),
 		] {
 			response
 				.encode(
@@ -6760,7 +6757,7 @@ mod tests {
 		lite::SubscribeResponse::Start(start_answer(version, None))
 			.encode(&mut encoder, version)
 			.unwrap();
-		lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0, error: None })
+		lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0 })
 			.encode(&mut encoder, version)
 			.unwrap();
 		session.push(&answer);
@@ -7567,6 +7564,68 @@ mod tests {
 		);
 	}
 
+	/// A lite-07 recovery answered with an empty start owes its fill until the request ends:
+	/// a SUBSCRIBE_ABORT may still follow, and its cutoff's error answers the fill.
+	#[kio::test]
+	async fn an_empty_recovery_start_waits_for_its_cutoff() {
+		let version = Version::Lite07;
+		let start = lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: None,
+			largest: lite::Edge::Unknown,
+		});
+		let abort = lite::SubscribeResponse::Abort(lite::SubscribeAbort {
+			group: 4,
+			error: crate::StreamError::App(7),
+		});
+		let waiter = kio::Waiter::noop();
+		for (responses, ended) in [(vec![start.clone()], false), (vec![start, abort], true)] {
+			let responses = encode_responses(version, responses);
+			let session = match ended {
+				true => crate::lite::test_transport::ScriptedSession::eof(responses),
+				false => crate::lite::test_transport::ScriptedSession::new(responses),
+			};
+			let serve = serve_over(session, version);
+			let copy = crate::track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+			);
+			let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+			// The first poll establishes the subscription, which may already read its answer.
+			let mut polled = recovery.poll(&waiter);
+			if polled.is_pending() {
+				polled = recovery.poll(&waiter);
+			}
+			match ended {
+				false => {
+					assert!(polled.is_pending());
+					assert!(recovery.fresh().is_empty(), "answered early: {:?}", recovery.fresh());
+				}
+				true => {
+					let Poll::Ready(Ok(refused)) = polled else {
+						panic!("the request ended: {polled:?}");
+					};
+					let refused: Vec<_> = refused
+						.iter()
+						.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+						.collect();
+					// Below the cutoff the empty start answers NotFound at the FIN; past it, the cutoff's error.
+					assert!(
+						matches!(
+							refused[..],
+							[
+								(ref below, Error::Stream(crate::StreamError::NotFound)),
+								(ref past, Error::Stream(crate::StreamError::App(7))),
+							] if *below == (2..4) && *past == (4..6)
+						),
+						"{refused:?}"
+					);
+				}
+			}
+		}
+	}
+
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
 	/// it opened land. Nothing names a key after that FIN, so one that never lands is given up
 	/// after the grace, even when no max delay bounds the copy's own.
@@ -7580,7 +7639,7 @@ mod tests {
 					start: Some(2),
 					largest: lite::Edge::Unknown,
 				}),
-				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6 }),
 			],
 		);
 		let Recovering {
@@ -8443,7 +8502,7 @@ mod tests {
 				.unwrap();
 		}
 		if clean {
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0, error: None })
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0 })
 				.encode(
 					&mut crate::coding::Encoder::new(&mut responses, version.into()),
 					version,
@@ -8483,7 +8542,7 @@ mod tests {
 		lite::SubscribeResponse::Start(start_answer(version, None))
 			.encode(&mut encoder, version)
 			.unwrap();
-		lite::SubscribeResponse::End(lite::SubscribeEnd { group: 1, error: None })
+		lite::SubscribeResponse::End(lite::SubscribeEnd { group: 1 })
 			.encode(&mut encoder, version)
 			.unwrap();
 		responses
@@ -10512,7 +10571,7 @@ mod tests {
 			};
 			let drop = lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..2 });
 			let skip = lite::SubscribeResponse::Skip(lite::SubscribeSkip { groups: 0..1 });
-			let end = lite::SubscribeResponse::End(lite::SubscribeEnd { group: 2, error: None });
+			let end = lite::SubscribeResponse::End(lite::SubscribeEnd { group: 2 });
 			feed.writer.buffer(&start(0)).unwrap();
 			feed.writer.buffer(&end).unwrap();
 			let now = kio::clock::now();
@@ -10654,7 +10713,7 @@ mod tests {
 				send.reset(crate::StreamError::NotFound.to_code());
 			} else {
 				let mut end = Vec::new();
-				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0, error: None })
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 0 })
 					.encode(&mut crate::coding::Encoder::new(&mut end, version.into()), version)
 					.unwrap();
 				kio::wait(|waiter| send.poll_write(waiter, &end)).await.unwrap();
@@ -10745,10 +10804,7 @@ mod tests {
 			assert!(serving.poll(&serve, &kio::Waiter::noop()).is_pending());
 
 			// The publisher had already ended the track, so it never applies the update.
-			let end = respond(lite::SubscribeResponse::End(lite::SubscribeEnd {
-				group: 2,
-				error: None,
-			}));
+			let end = respond(lite::SubscribeResponse::End(lite::SubscribeEnd { group: 2 }));
 			kio::wait(|waiter| send.poll_write(waiter, &end)).await.unwrap();
 			send.finish().unwrap();
 			let gate = serve.gate();
@@ -15745,13 +15801,13 @@ impl TrackServeRun {
 									false => end.group.checked_add(1),
 								};
 								if let Some(at) = at {
-									let error = end.error.clone().map(Error::from);
-									let _ = serve_loop.serving.end_at(Position::group(at), error);
+									let _ = serve_loop.serving.finish_at(Position::group(at));
 								}
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
-							// Before lite-05: nothing but the live subscription fills a group.
+							// Before lite-05: nothing but the live subscription fills a group. A copy cut
+							// off is kept too, as its fills still serve the history below the cutoff.
 							if self.serve.subscriber.version.has_track_stream() {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
@@ -16610,9 +16666,13 @@ impl ServeLoop {
 			// still in flight. Record it on this segment's producer so
 			// consumers learn the boundary early; the tail then waits for
 			// the groups below it.
-			lite::SubscribeResponse::End(end) => {
+			// SUBSCRIBE_ABORT does the same for where the publisher was cut off (lite-07 only),
+			// which the copy's readers reach as the error rather than the end.
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group })
+			| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. }) => {
+				let group = *group;
 				if active.end.is_some() {
-					tracing::warn!(track = %serve.name, group = end.group, "duplicate subscribe finish");
+					tracing::warn!(track = %serve.name, group, "duplicate subscribe finish");
 					return Err(Error::ProtocolViolation);
 				}
 				// Lower groups may still be on the wire, behind a higher
@@ -16625,13 +16685,16 @@ impl ServeLoop {
 				// drafts made it exclusive, so a contradicting end is the
 				// publisher's violation.
 				if serve.subscriber.version != Version::Lite05 {
-					let error = end.error.clone().map(Error::from);
-					if let Err(err) = self.serving.end_at(Position::group(end.group), error) {
-						tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
+					let cut = match &msg {
+						lite::SubscribeResponse::Abort(abort) => Some(Error::from(abort.error.clone())),
+						_ => None,
+					};
+					if let Err(err) = self.serving.bound_at(Position::group(group), cut) {
+						tracing::warn!(track = %serve.name, group, %err, "subscribe end below a received group");
 						return Err(Error::ProtocolViolation);
 					}
 				}
-				active.end = Some(end.clone());
+				active.end = Some(lite::SubscribeEnd { group });
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
 				// than at a FIN, while demand and responses keep flowing.
 				if serve.subscriber.version.keeps_subscribe_open() {
@@ -18213,13 +18276,12 @@ impl kio::Task for SubFillRun {
 					match res {
 						Recv::Message(lite::SubscribeResponse::Start(start)) if !*started && start.id == 0 => {
 							*started = true;
-							if start.start.is_none_or(|s| s > key) {
-								if let Ok(mut tail) = self.tail.write() {
-									tail.account(key..key.saturating_add(1), now);
-								}
-								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::Stream(crate::StreamError::NotFound));
-								}
+							// No group there: accounted for now, but answered once the stream ends, so a
+							// SUBSCRIBE_ABORT still on its way gives the cutoff's error instead.
+							if start.start.is_none_or(|s| s > key)
+								&& let Ok(mut tail) = self.tail.write()
+							{
+								tail.account(key..key.saturating_add(1), now);
 							}
 						}
 						// A lite-07 drop answers this request alone: it will not deliver the groups,
@@ -18265,14 +18327,22 @@ impl kio::Task for SubFillRun {
 								req.skip();
 							}
 						}
-						Recv::Message(lite::SubscribeResponse::End(end)) if !*ended => {
+						// Past a cutoff the group may exist elsewhere, so the fill fails with the cutoff's
+						// error rather than as not found.
+						Recv::Message(
+							msg @ (lite::SubscribeResponse::End(lite::SubscribeEnd { group })
+							| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. })),
+						) if !*ended => {
 							*ended = true;
-							if end.group <= key {
+							if group <= key {
 								if let Ok(mut tail) = self.tail.write() {
 									tail.account(key..key.saturating_add(1), now);
 								}
 								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::Stream(crate::StreamError::NotFound));
+									req.reject(match msg {
+										lite::SubscribeResponse::Abort(abort) => abort.error.clone().into(),
+										_ => Error::Stream(crate::StreamError::NotFound),
+									});
 								}
 							}
 						}

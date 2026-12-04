@@ -829,14 +829,13 @@ export namespace Track {
 	export class Producer {
 		constructor(name: string);
 		abort(error: Error): void;
+		abortAt(at: Track.Position, error: Error): void;
 		accept(info?: Track.InfoInit): this;
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		demand(): Track.Demand;
-		fail(error: Error): Track.Finished;
-		failAt(end: Track.Position, error: Error): void;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
 		info(): Promise<Track.Info>;

@@ -227,15 +227,15 @@ Every stream starts with a varint `STREAM_TYPE` ({{stream_type}}).
 
 ### Subscribe {#subscribe-stream}
 Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` messages.
-Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
+Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known, or `SUBSCRIBE_ABORT` once the publisher was cut off ({{subscribe-abort}}).
 
 - Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track finishing with zero groups is answered by `SUBSCRIBE_END(Group=0)` alone.
 - Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code rather than hang.
 - Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
-- Neither `SUBSCRIBE_START` nor `SUBSCRIBE_END` closes the stream while the subscriber's send half is open: publishers never FIN first, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track's history.
+- No `SUBSCRIBE_START`, `SUBSCRIBE_END`, or `SUBSCRIBE_ABORT` closes the stream while the subscriber's send half is open: publishers never FIN first, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track's history.
 - Subscribers fill missing Groups, or read a single Group or frame slice, through Ranges: added to an open subscription with `SUBSCRIBE_UPDATE` when it has not already accounted for those Groups, or on a bounded `SUBSCRIBE` otherwise. Groups already delivered or dropped on a subscription are never reopened by `SUBSCRIBE_UPDATE` and require a new `SUBSCRIBE`.
-- A subscriber's clean FIN means it sends no further `SUBSCRIBE_UPDATE`, not that delivery stops: the publisher delivers every remaining requested Range (for a bounded subscription, until every Range resolved and every Group in range was delivered, skipped, or dropped and its Group Stream finished; for an unbounded one, through `SUBSCRIBE_END` and its tail) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN right after `SUBSCRIBE`, a one-round-trip request answered as if the FIN came later (a Range past the live edge still waits for its Groups); to stop delivery early it resets the stream instead.
-- After `SUBSCRIBE_END`, a subscriber whose send half is still open SHOULD FIN once its tail accounting settles: all Group Streams read/reset/dropped and all in-range starts arrived, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD`. Graceful session close MUST wait for subscriber FIN/reset on all Subscribe Streams.
+- A subscriber's clean FIN means it sends no further `SUBSCRIBE_UPDATE`, not that delivery stops: the publisher delivers every remaining requested Range (for a bounded subscription, until every Range resolved and every Group in range was delivered, skipped, or dropped and its Group Stream finished; for an unbounded one, through `SUBSCRIBE_END` or `SUBSCRIBE_ABORT` and its tail) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN right after `SUBSCRIBE`, a one-round-trip request answered as if the FIN came later (a Range past the live edge still waits for its Groups); to stop delivery early it resets the stream instead.
+- After `SUBSCRIBE_END` or `SUBSCRIBE_ABORT`, a subscriber whose send half is still open SHOULD FIN once its tail accounting settles: all Group Streams read/reset/dropped and all in-range starts arrived, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD`. Graceful session close MUST wait for subscriber FIN/reset on all Subscribe Streams.
 
 ### Track {#track-stream}
 Subscriber sends `TRACK`; publisher replies with one immutable `TRACK_INFO` and FINs (or resets on error).
@@ -381,7 +381,7 @@ Routing nodes form a path-vector mesh where routes lead to routing nodes (each o
 Requests (`TRACK`, `TRACKS`, `SUBSCRIBE`, `DATAGRAMS`) carry optional `Node` (the routing node owning the selected claim) and `Identity`/`Minted`:
 
 - A relay forwards a request naming `Node` (never back to the requester) along a route to `Node` via a neighbour that sent the claim (preferring its selected route), or along its selected route if it holds no covering claim of `Node`, or locally if `Node` is itself; else resets with `UNROUTABLE`. If the claim is available/eligible and a route exists to `Node` (not via requester) whose claims have not yet arrived, the relay holds the request until they arrive or eligibility ends.
-- Relays MAY seamlessly move live subscriptions across claims sharing an `Identity` (including onto a higher `Epoch`) resuming at the next missing frame, and MUST NOT splice across differing Identities.
+- Relays MAY seamlessly move live subscriptions across claims sharing an `Identity` (including onto a higher `Epoch`) resuming at the next missing frame, and MUST NOT splice across differing Identities. This includes moving past a `SUBSCRIBE_ABORT` ({{subscribe-abort}}) to a route that continues the Track.
 - Bridging an older version without Identities mints a fresh Identity per `ANNOUNCE_START` with `Minted = 1, Epoch = 0`.
 
 ## Floors {#floors}
@@ -876,10 +876,26 @@ SUBSCRIBE_END Message {
   Type (i) = 0x1,
   Message Length (i),
   Group (i),              ; exclusive end of Track (0 = ended with no Groups)
-  Error Code opt(i),      ; 0 = clean, else stream error code + 1
 }
 ~~~
-Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable, and the subscriber surfaces `Error Code` upon reaching `Group`.
+Names the Track's permanent end: no Group at or past `Group` will ever exist under this Identity.
+Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable, and the subscriber ends cleanly upon reaching `Group`.
+
+### SUBSCRIBE_ABORT {#subscribe-abort}
+~~~
+SUBSCRIBE_ABORT Message {
+  Type (i) = 0x6,
+  Message Length (i),
+  Group (i),              ; exclusive; where the publisher was cut off
+  Error Code (i),         ; stream error code
+}
+~~~
+Names where this publisher was cut off, with a stream error code ({{error-codes}}), such as a source that failed or a recording that stopped short: it delivers no Group at or past `Group`, but the Track may continue past it, so another route serving the same Identity may still deliver those Groups.
+Like `SUBSCRIBE_END`, it is sent as soon as known while lower Groups remain in flight, those Groups stay deliverable, and the stream stays open for them and for `SUBSCRIBE_UPDATE` into the history below `Group`.
+A subscriber reaching `Group` surfaces `Error Code`; a relay instead MAY first try another route past `Group` ({{routing}}), and surfaces `Error Code` only once none continues.
+A relay never caches it as the Track's end.
+At most one `SUBSCRIBE_END` or `SUBSCRIBE_ABORT` is sent per subscription; a second -> `PROTOCOL_VIOLATION`.
+Type `0x6` is the next unassigned Subscribe Stream response type; `0x0` is avoided because earlier versions used it for `SUBSCRIBE_START`.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~
@@ -1134,7 +1150,7 @@ This document has no IANA actions.
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
-- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_ABORT` (`0x6`), a temporary cutoff with an `Error Code` that a relay may route past, leaving `SUBSCRIBE_END` the permanent end; Subscribe Streams remain open until subscriber FIN.
 - A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
 - Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.

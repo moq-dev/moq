@@ -18,8 +18,10 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
+	toStreamCode,
 	toTransport,
 } from "../error.ts";
+import { FillGroups } from "../fill.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -55,6 +57,7 @@ import {
 	encodeSubscribeResponse,
 	LiveRanges,
 	Subscribe,
+	SubscribeAbort,
 	SubscribeDrop,
 	SubscribeEnd,
 	SubscribeOk,
@@ -1984,6 +1987,56 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 	},
 );
 
+// Lite-07: past a SUBSCRIBE_ABORT the group may exist on another route, so a fetch fails with the
+// cutoff's error rather than as not found.
+test("a fetch past a SUBSCRIBE_ABORT fails with the cutoff's error", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(
+			request,
+			version,
+			[{ start: answer(version, 0n) }, { abort: new SubscribeAbort(0n, toStreamCode(failed)) }],
+			true,
+		);
+		await expect(fetch).rejects.toMatchObject({ code: failed.code });
+	} finally {
+		subscriber.close();
+	}
+});
+
+// Lite-07: a publisher cut off before the group answers with an empty SUBSCRIBE_START, then the
+// SUBSCRIBE_ABORT, whose error the fetch fails with rather than as not found.
+test("a fetch answered empty then aborted fails with the cutoff's error", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(
+			request,
+			version,
+			[{ start: answer(version, undefined) }, { abort: new SubscribeAbort(0n, toStreamCode(failed)) }],
+			true,
+		);
+		await expect(fetch).rejects.toMatchObject({ code: failed.code });
+	} finally {
+		subscriber.close();
+	}
+});
+
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
@@ -2108,6 +2161,43 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 	}
 });
 
+// Lite-07: SUBSCRIBE_ABORT cuts the copy off where its publisher was: a reader gets the history
+// below it, then the error, and a cutoff is no end. Once its tail settles, the copy is kept as a
+// finished serve, whose fills still serve the history below the cutoff.
+test("lite-07: SUBSCRIBE_ABORT cuts the copy off, keeping its history", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		await respond(request, version, [{ start: answer(version, 0n) }]);
+
+		const stream = handStream(version);
+		stream.write(await liteFrame(new Uint8Array([1])));
+		stream.finish();
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), stream.reader);
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(request, version, [{ abort: new SubscribeAbort(1n, toStreamCode(failed)) }]);
+		const group = await track.recvGroup();
+		expect(group?.start).toBe(0n);
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+		await expect(track.recvGroup()).rejects.toMatchObject({ code: failed.code });
+		await expect(track.finished()).rejects.toMatchObject({ code: failed.code });
+		expect(hooks.subscriberEnd(track)).toBeUndefined();
+		expect(hooks.subscriberCutoff(track)?.at).toEqual({ group: 1n, frame: 0 });
+
+		// Its tail settled, so the subscription FINs, and the copy stays for its fills.
+		await request.finished;
+	} finally {
+		track.close();
+		subscriber.close();
+	}
+});
+
 // Lite-07: a stream a drop overtook holds no end, even once it takes the group from another
 // subscription's copy that failed while it waited: the drop already named this stream's group on
 // the wire, so its reset, which a browser can lose, may be all that is left of it.
@@ -2191,6 +2281,34 @@ test("a duplicate wait does not hold the end", async () => {
 
 		// A copy of group 0 this subscription's tail does not count, still arriving.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
+		// A reset can arrive while the first copy is still live and the duplicate holds
+		// unread reliable bytes. Its reader must cancel without pulling those bytes.
+		const reset = new AbortController();
+		let cancelled = false;
+		const parked = Object.assign(
+			new ReadableStream<Uint8Array>(
+				{
+					pull() {
+						throw new Error("parked duplicate read its prefix");
+					},
+					cancel() {
+						cancelled = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ resetSignal: reset.signal },
+		);
+		const parkedGroup = subscriber.runGroup(
+			new Group({ subscribe: 0n, key: 0n }),
+			new Reader(parked, undefined, version),
+		);
+		await drainReactions();
+		expect(cancelled).toBe(false);
+		reset.abort(toTransport(StreamCode.Cancel, "peer reset"));
+		await parkedGroup;
+		expect(cancelled).toBe(true);
+
 		const duplicate = handStream(version);
 		duplicate.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), duplicate.reader);
@@ -4172,6 +4290,130 @@ test("a lost-header drop on lite-07 records nothing, so a fill asks again", asyn
 	}
 });
 
+// Lite-07: past a recovery's SUBSCRIBE_ABORT only that request delivers nothing, since another
+// route may hold the groups: the copy records no lost group, so a later reader asks again.
+test("a recovery's SUBSCRIBE_ABORT refuses its span for that request alone", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = { track: Producer };
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	const readers: ReturnType<Producer["subscribe"]>[] = [];
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const stream = await opened(1);
+		await stream.reading;
+		// The copy's subscription gives group 2 up as stale, which only a recovery asks for again.
+		await respond(stream, version, [
+			{ start: answer(version, 0n) },
+			{ old: new SubscribeOld({ start: 2n, end: 3n, maxAge: 1000 }) },
+		]);
+		// The first group starts what watches the copy, such as its fills.
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		await drainReactions();
+		if (!entry) throw new Error("no subscription");
+		const copy = entry.track;
+		const ask = () => {
+			const reader = copy.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 2n, end: 2n }] }));
+			readers.push(reader);
+			void reader.recvGroup().catch(() => undefined);
+		};
+
+		ask();
+		const recovery = await opened(2);
+		await recovery.reading;
+		const failed = new StreamError(StreamCode.app(7));
+		await respond(
+			recovery,
+			version,
+			[{ start: answer(version, 2n) }, { abort: new SubscribeAbort(2n, toStreamCode(failed)) }],
+			true,
+		);
+		await drainReactions();
+		for (const reader of readers.splice(0)) reader.close();
+		await drainReactions();
+
+		ask();
+		await drainReactions();
+		expect(streams).toHaveLength(4);
+	} finally {
+		for (const reader of readers) reader.close();
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// An empty SUBSCRIBE_START answers a recovery's fill only once the request ends: a SUBSCRIBE_ABORT
+// may still follow with the cutoff's error. Mirrors the Rust
+// `an_empty_recovery_start_waits_for_its_cutoff`.
+test("an empty recovery start waits for its cutoff", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = { track: Producer };
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	let reader: ReturnType<Producer["subscribe"]> | undefined;
+	const refusals = spyOn(FillGroups.prototype, "refuseGroups");
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const stream = await opened(1);
+		await stream.reading;
+		await respond(stream, version, [
+			{ start: answer(version, 0n) },
+			{ old: new SubscribeOld({ start: 2n, end: 5n, maxAge: 1000 }) },
+		]);
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		await drainReactions();
+		if (!entry) throw new Error("no subscription");
+		reader = entry.track.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 2n, end: 4n }] }));
+		void reader.recvGroup().catch(() => undefined);
+		const recovery = await opened(2);
+		await recovery.reading;
+		await respond(recovery, version, [{ start: answer(version, undefined) }]);
+		await drainReactions();
+		expect(refusals.mock.calls).toHaveLength(0);
+		const failed = new StreamError(StreamCode.app(7));
+		// Cut off inside the run: below the cutoff the empty start's NotFound answers, past it the cutoff's error.
+		await respond(recovery, version, [{ abort: new SubscribeAbort(3n, toStreamCode(failed)) }], true);
+		await drainReactions();
+		expect(refusals.mock.calls.map(([start, end, error]) => [start, end, (error as StreamError).code])).toEqual([
+			[3n, 5n, failed.code],
+			[2n, 3n, StreamCode.NotFound],
+		]);
+	} finally {
+		refusals.mockRestore();
+		reader?.close();
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
 test.each(["separate", "buffered"] as const)(
 	"an unanswered time range keeps its floor across %s STARTs",
 	async (mode) => {
@@ -4481,7 +4723,7 @@ test("an unknown subscribe response type closes the session", async () => {
 		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await (await opened(1)).reading;
 		// An unassigned response type is a session protocol violation.
-		streams[1].inbound.enqueue(new Uint8Array([6, 0]));
+		streams[1].inbound.enqueue(new Uint8Array([7, 0]));
 		expect(await track.closed).toBeInstanceOf(ProtocolViolation);
 		await drainReactions();
 		expect(closes.map((info) => info?.closeCode)).toEqual([SessionCode.ProtocolViolation]);

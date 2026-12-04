@@ -37,6 +37,17 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
   whether the mock's delivery timer progresses without a wake or the probe
   misreads it before sweeping those suites (found on
   [moq-dev/moq#10102](https://github.com/moq-dev/moq/pull/10102)).
+  [#10485](https://github.com/moq-dev/moq/issues/10485) reports the same probe
+  failure in the session driver that `moq_tokio::Client::dial` spawns
+  (`rs/moq-tokio/src/client.rs`, `moq_net::clock::run(driver)`) for a dial
+  through `moq_relay::sim::Net`, whose `memory::Config::latency` is always
+  10 ms (`rs/moq-relay/src/sim.rs`). A smaller repro than the downstream
+  simulation it came from: `rs/moq-relay/tests/integration/cluster_drain.rs`
+  (which uses `Net::new()`) under `KIO_SIM_PROBE=1`. Start at the landing
+  sleep in `rs/moq-net/src/transport/memory.rs`. Settle whether it is a real
+  lost wakeup (a session stalls until an unrelated wake) or the probe misreading
+  that timer, and fix the root either way (folded here 2026-12-03, maintainer,
+  `/quest-import`; rejected: a separate quest).
 - Known finding: `a_group_fetched_as_written_is_asked_upstream_once`
   (`rs/moq-net/tests/integration/fetch_fanout.rs`) fails under
   `KIO_SIM_SCHEDULE=random` (seeds 1, 2, 4, 5): a round counts one upstream
@@ -45,3 +56,7 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
   (found on the cold-relay double-ask fix).
 
 Public API: none. Wire: none.
+
+## Closes
+
+- [#10485](https://github.com/moq-dev/moq/issues/10485)

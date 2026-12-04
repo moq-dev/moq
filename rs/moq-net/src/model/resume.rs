@@ -653,7 +653,6 @@ impl Consumer {
 				skips_queued: RangeSet::new(),
 				floor_skips: None,
 				declared: None,
-				declared_error: None,
 			})
 		});
 		// Subscribed to the serving copy at once, so groups it has now are the reader's
@@ -882,6 +881,12 @@ enum Below {
 }
 
 impl Copy {
+	/// Whether the copy's publisher was cut off ([`track::Producer::abort_at`]): past it, another
+	/// route may still continue the track.
+	fn cut_off(&self) -> bool {
+		self.track.cutoff().is_some()
+	}
+
 	/// The parts of `groups` under this copy's bound that its publisher declared skipped:
 	/// through its subscriber once ready, which for another front's track counts every route
 	/// that front holds.
@@ -1935,6 +1940,20 @@ impl Subscriber {
 		self.reader().set_range(start, end, delivered)
 	}
 
+	/// The final key of the serving copy's cutoff, once that copy drained at it: a read ending
+	/// there gets the cutoff's error only if its range reaches that key.
+	pub(super) fn cutoff_key(&self) -> Option<u64> {
+		let reader = self.reader();
+		let copy = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)?;
+		if !matches!(copy.done, Some(Err(_))) {
+			return None;
+		}
+		copy.track.cutoff()?.0.final_key()
+	}
+
 	/// Whether any subscribed copy still has a group matching `unread`.
 	pub(super) fn has_unread_group(&self, unread: &track::Unread<'_>) -> bool {
 		self.reader().copies.iter().any(|copy| match &copy.sub {
@@ -1976,35 +1995,11 @@ impl Subscriber {
 		route.poll_largest(seen, bounds, waiter)
 	}
 
-	/// The final key and the error the logical track ended with, once the serving copy
-	/// completed and its groups drained to that end.
-	pub(super) fn end_error(&self) -> Option<(u64, Error)> {
-		let reader = self.reader();
-		let serving = reader
-			.copies
-			.last()
-			.filter(|copy| Some(copy.generation) == reader.generation)?;
-		if !matches!(serving.done, Some(Ok(_)))
-			|| !matches!(serving.track.poll_complete(&kio::Waiter::noop()), Poll::Ready(Ok(())))
-		{
-			return None;
-		}
-		Some((reader.declared?.final_key()?, reader.declared_error.clone()?))
-	}
-
 	/// The first group the logical track's declared end excludes whole, reached or not.
 	pub(super) fn final_key(&self) -> Option<u64> {
 		let mut reader = self.reader();
 		reader.learn_end(None);
 		reader.declared?.final_key()
-	}
-
-	/// The error the logical track's declared end carries, reached or not.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn declared_error(&self) -> Option<Error> {
-		let mut reader = self.reader();
-		reader.learn_end(None);
-		reader.declared_error.clone()
 	}
 
 	/// The local group filter, as [`track::Subscriber::poll_largest`] reports within it.
@@ -2415,13 +2410,11 @@ fn keyed_resolution(keys: impl IntoIterator<Item = u64>, resolved: Vec<Option<Re
 
 /// A [`Subscriber`]'s state.
 struct Reader {
-	/// The first exclusive end any copy declared, refined by a matching mid-group end. A copy
-	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
-	/// nothing checks that copies agree.
+	/// The first clean exclusive end any copy declared, refined by a matching mid-group end. A
+	/// copy declaring another breaks the track's identity, which hurts only its own broadcast, so
+	/// nothing checks that copies agree. A copy's cutoff is no end: another route may continue
+	/// past it.
 	declared: Option<Position>,
-	/// The first error a copy's end carried, from a copy at the end [`Self::declared`] holds, kept
-	/// with the end so a route switch keeps it.
-	declared_error: Option<Error>,
 	this: Weak<Mutex<Reader>>,
 	route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
@@ -2986,7 +2979,8 @@ impl Reader {
 			.map(|(frames, head)| (Position::new(key, frames), head))
 	}
 
-	/// One logical track has one end, whichever route first reports it.
+	/// One logical track has one end, whichever route first reports it. Only a clean end counts:
+	/// a copy's cutoff leaves the track to fail over past it.
 	fn learn_end(&mut self, waiter: Option<&kio::Waiter>) {
 		for copy in &mut self.copies {
 			let end = match waiter {
@@ -3010,14 +3004,6 @@ impl Reader {
 					self.declared = Some(end);
 				}
 				Some(_) => {}
-			}
-			// A copy over a version with no end error declares the same end cleanly. Only a copy
-			// at the end that stands says how the track ended there.
-			let same = self
-				.declared
-				.is_some_and(|declared| declared == end || end.frame == 0 && end.final_key() == declared.final_key());
-			if same && self.declared_error.is_none() {
-				self.declared_error = copy.track.declared_error();
 			}
 		}
 	}
@@ -3866,10 +3852,11 @@ impl Reader {
 			.last()
 			.filter(|copy| Some(copy.generation) == self.generation);
 		// A drained copy's clean end or content verdict ends the track. Only a delivery
-		// failure is the front's to replace. Mirrors the JS reader's `#end`.
-		match serving.and_then(&done) {
-			Some(Ok(())) => return Some(Poll::Ready(Ok(None))),
-			Some(Err(err)) if !err.retryable() => return Some(Poll::Ready(Err(err))),
+		// failure, or a cutoff another route may continue past, is the front's to replace.
+		// Mirrors the JS reader's `#end`.
+		match serving.and_then(|copy| Some((done(copy)?, copy))) {
+			Some((Ok(()), _)) => return Some(Poll::Ready(Ok(None))),
+			Some((Err(err), copy)) if !err.retryable() && !copy.cut_off() => return Some(Poll::Ready(Err(err))),
 			_ => {}
 		}
 		let end = self.route.end();
@@ -3926,8 +3913,11 @@ impl Reader {
 				match copy.poll_ready(groups, waiter) {
 					Poll::Ready(Ok(sub)) => match sub.poll_finished(waiter) {
 						Poll::Ready(Ok(fin)) => return Poll::Ready(Ok(fin)),
-						// Only a delivery failure waits for the front to replace its copy.
-						Poll::Ready(Err(err)) if !err.retryable() || concluded.is_some() => {
+						// Only a delivery failure, or a cutoff, waits for the front to replace its
+						// copy.
+						Poll::Ready(Err(err))
+							if (!err.retryable() && copy.track.cutoff().is_none()) || concluded.is_some() =>
+						{
 							return Poll::Ready(Err(err));
 						}
 						_ => {}
@@ -4073,19 +4063,21 @@ impl Reader {
 			if run.is_empty() {
 				continue;
 			}
-			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
-			// the copy received it as its upstream's verdict on groups there: a live join reaching
-			// back past groups its max expired is told of each, and reads them as gaps directly too.
-			// Only for a reader within the budget it was judged under, as the copy bounds it: one
-			// widened since waits for the groups its wider budget asks upstream for again.
-			let runs: Vec<_> = match hole.error() == crate::StreamError::Old {
-				true => (self.received.overlapping(&run))
+			// A drop judged stale under a budget is passed, as a direct read passes the keys it owed
+			// that went stale, unless the copy received it as its upstream's verdict on groups
+			// there: a live join reaching back past groups its max expired is told of each, and
+			// reads them as gaps directly too. Only for a reader within the budget it was judged
+			// under, as the copy bounds it: one widened since waits for the groups its wider budget
+			// asks upstream for again. A verdict judged under no budget, as a lite-05/06 upstream
+			// gives, no widening reverses, so it is taken whole as a direct read reports it.
+			let runs: Vec<_> = match hole.stale_budget() {
+				Some(stale) => (self.received.overlapping(&run))
 					.map(|held| held.start.max(run.start)..held.end.min(run.end))
 					.flat_map(|held| budget.runs(held))
-					.filter(|(_, within)| hole.stale_budget().is_some_and(|stale| *within <= stale))
+					.filter(|(_, within)| *within <= stale)
 					.map(|(held, _)| held)
 					.collect(),
-				false => vec![run],
+				None => vec![run],
 			};
 			for run in runs {
 				for gap in delivered.gaps(run) {
@@ -4292,10 +4284,11 @@ impl Reader {
 	/// so it coalesces with the reports around it.
 	///
 	/// That is how a lite-05/06 upstream, which has no SUBSCRIBE_SKIP, names the keys between
-	/// a sparse track's groups: left untold, they keep a run per group in `reported` for as
-	/// long as an ordered read lives. No wider budget reverses such a verdict, so all that is
-	/// told away is the gap for a group that still lands there after the read passed it,
-	/// which only a new upstream subscription can bring. A run the reader's own budget judged
+	/// a sparse track's groups. One queued before the read passes them `take_drops_below`
+	/// reports as a gap; this is the drop that lands after, which left untold would keep a run
+	/// per group in `reported` for as long as an ordered read lives. No wider budget reverses
+	/// such a verdict, so all that is told away is the gap for a group that still lands there
+	/// after the read passed it, which only a new upstream subscription can bring. A run the reader's own budget judged
 	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
 	/// reader's record is a publisher's wire record, which only what its wire was told may
 	/// enter.
@@ -6032,33 +6025,75 @@ mod test {
 		);
 	}
 
-	/// A route switch keeps the error the logical end was declared with, even when the copy
-	/// serving at the end declares that end cleanly.
+	/// A copy's cutoff is no end of the logical track: its reader reads the history below it,
+	/// then waits at the cutoff for the front, and a route switch continues past it.
 	#[kio::test]
-	async fn an_errored_end_survives_a_route_switch() {
+	async fn a_copys_cutoff_continues_on_the_next_route() {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let mut a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
-		a.end_at(Position::group(1), Some(Error::App(7))).unwrap();
-		let mut b = copy();
-		routes.serve(b.consume());
-		write(&b, 0);
-		b.finish_at(Position::group(1)).unwrap();
-		assert_eq!(
-			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-			Poll::Ready(Position::group(1))
-		);
-		assert!(matches!(sub.end_error(), Some(Error::App(7))));
-		assert!(!sub.ended_with_error(), "group 0 is still to read");
+		a.abort_at(Position::group(1), Error::App(7)).unwrap();
 		assert_eq!(recv(&mut sub).start, 0);
+		assert!(
+			sub.poll_recv_group(&kio::Waiter::noop()).is_pending(),
+			"waits for the front"
+		);
+		assert!(
+			sub.poll_finished(&kio::Waiter::noop()).is_pending(),
+			"a cutoff is no end"
+		);
+		let b = copy();
+		routes.serve(b.consume());
+		for key in 0..3 {
+			write(&b, key);
+		}
+		let mut keys = drain(&mut sub, false);
+		keys.sort_unstable();
+		assert_eq!(keys, [1, 2]);
+	}
+
+	/// A copy's cutoff that no front moves past ends the reader with its error, once the front
+	/// fails the track.
+	#[kio::test]
+	async fn a_copys_cutoff_ends_the_read_once_the_front_gives_up() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		write(&a, 0);
+		a.abort_at(Position::group(1), Error::App(7)).unwrap();
+		assert_eq!(recv(&mut sub).start, 0);
+		assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+		routes.end(Err(Error::App(7)));
 		assert!(matches!(
 			sub.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::App(7)))
 		));
-		assert!(sub.ended_with_error());
+	}
+
+	/// An ordered read capped below a copy's cutoff ends cleanly once the front gives up: the
+	/// cutoff's error is only for a read that reaches it.
+	#[kio::test]
+	async fn a_read_capped_below_a_cutoff_ends_cleanly() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut a = copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical).ordered().with_range(..1);
+		write(&a, 0);
+		write(&a, 1);
+		a.abort_at(Position::group(2), Error::App(7)).unwrap();
+		let noop = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(group))) = sub.poll_next_group(&noop) else {
+			panic!("group 0")
+		};
+		assert_eq!(group.start, 0);
+		routes.end(Err(Error::App(7)));
+		assert!(matches!(sub.poll_next_group(&noop), Poll::Ready(Ok(None))));
 	}
 
 	/// The first end any copy declares stands, refined only by a mid-group end just before
@@ -6091,34 +6126,6 @@ mod test {
 				Poll::Ready(end),
 				"{first:?} then {next:?}"
 			);
-		}
-	}
-
-	/// A mid-group end carries the error its copy declared it with, as does a copy at that
-	/// end that can name only the group boundary just after it.
-	#[kio::test]
-	async fn a_mid_group_end_keeps_the_error_it_was_declared_with() {
-		let end = Position { group: 4, frame: 3 };
-		for boundary in [false, true] {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let mut a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, HOUR);
-			match boundary {
-				false => a.end_at(end, Some(Error::App(7))).unwrap(),
-				true => {
-					a.finish_at(end).unwrap();
-					let mut b = copy();
-					b.end_at(Position::group(5), Some(Error::App(7))).unwrap();
-					routes.serve(b.consume());
-				}
-			}
-			assert_eq!(
-				sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-				Poll::Ready(end)
-			);
-			assert!(matches!(sub.end_error(), Some(Error::App(7))), "boundary={boundary}");
 		}
 	}
 
@@ -6166,26 +6173,22 @@ mod test {
 		);
 	}
 
-	/// Only a copy at the end that stands says how the track ended: another copy's end, with
-	/// its error, leaves the first end clean.
+	/// A copy's cutoff is no end: the end another copy declares stands.
 	#[kio::test]
-	async fn a_contradicting_copys_end_error_leaves_the_end_clean() {
+	async fn a_cutoff_leaves_the_end_to_another_copy() {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let mut a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		write(&a, 4);
-		assert_eq!(recv(&mut sub).start, 4);
-		a.finish_at(Position::group(5)).unwrap();
+		a.abort_at(Position::group(5), Error::App(7)).unwrap();
 		let mut b = copy();
-		b.end_at(Position::group(6), Some(Error::App(7))).unwrap();
+		b.finish_at(Position::group(6)).unwrap();
 		routes.serve(b.consume());
 		assert_eq!(
 			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-			Poll::Ready(Position::group(5))
+			Poll::Ready(Position::group(6))
 		);
-		assert!(sub.end_error().is_none());
 	}
 
 	/// A copy holding a group past an end another copy declared never fails the reader.
@@ -10475,6 +10478,54 @@ mod test {
 				a.skip_groups(3..4);
 				write(&a, 4);
 				assert_eq!(read(&mut ordered), ["group 4"]);
+			}
+		}
+	}
+
+	/// A front's key-order reader reports a run its copy gave up before the group above it,
+	/// even when both land before the next read, exactly as a reader of the copy itself does.
+	#[test]
+	fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
+		// Every item a key-order reader hands out right now.
+		fn read(ordered: &mut track::Ordered) -> Vec<String> {
+			let mut items = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+				items.push(match item {
+					track::Item::Group(group) => format!("group {}", group.start),
+					track::Item::Gap { range, .. } => format!("gap {range:?}"),
+				});
+			}
+			items
+		}
+		let holes = [track::Hole::Drop, track::Hole::stale(HOUR), track::Hole::superseded()];
+		// The copy's own lowest group, if any, and where the read starts.
+		for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
+			for hole in &holes {
+				let case = format!("{hole:?}, {below:?} from {from}");
+				let routes = Producer::new();
+				let logical = logical(&routes);
+				let a = received_copy();
+				if let Some(key) = below {
+					write(&a, key);
+				}
+				routes.serve(a.consume());
+				let subscription = Subscription::default()
+					.with_ranges([track::Range::groups(from..)])
+					.with_max(HOUR);
+				let front = logical.consume().subscribe(subscription.clone());
+				let mut front = front.now_or_never().unwrap().unwrap().ordered();
+				let plain = a.consume().subscribe(subscription);
+				let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
+				// A time start at `from` places at the group below it, when the copy holds one.
+				let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
+				assert_eq!(read(&mut front), first, "front: {case}");
+				assert_eq!(read(&mut plain), first, "plain: {case}");
+				a.give_up(from..4, hole.clone());
+				write(&a, 4);
+				let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
+				let (front, plain) = (read(&mut front), read(&mut plain));
+				assert_eq!(front, plain, "front vs plain: {case}");
+				assert_eq!(front, expected, "front: {case}");
 			}
 		}
 	}
@@ -19565,8 +19616,8 @@ mod test {
 	/// live track's groups into the logical `reported` map even after `delivered.forget_below(key)`
 	/// passes them, so neither the logical record nor the copy's record grows. The keys come
 	/// declared skipped (lite-07) or given up as superseded, as a lite-05/06 upstream names them
-	/// with no SUBSCRIBE_SKIP: after the group above them lands, or before it, which a read in
-	/// between returns as a gap.
+	/// with no SUBSCRIBE_SKIP: before or after the group above them lands, either returned as a
+	/// gap before that group.
 	#[test]
 	#[cfg(feature = "async")]
 	fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported() {
@@ -19629,18 +19680,22 @@ mod test {
 					Between::DroppedAfter => {
 						group.finish().unwrap();
 						if n > 0 {
-							source.give_up(below, track::Hole::superseded());
+							source.give_up(below.clone(), track::Hole::superseded());
 						}
 					}
 				}
 				let mut read = Vec::new();
 				while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
 					read.push(match item {
-						track::Item::Group(group) => group.start,
-						track::Item::Gap { range, .. } => panic!("{between:?}: gap {range:?}"),
+						track::Item::Group(group) => format!("group {}", group.start),
+						track::Item::Gap { range, .. } => format!("gap {range:?}"),
 					});
 				}
-				assert_eq!(read, [key], "{between:?}");
+				let mut expected = vec![format!("group {key}")];
+				if let (Between::DroppedAfter, true) = (between, n > 0) {
+					expected.insert(0, format!("gap {below:?}"));
+				}
+				assert_eq!(read, expected, "{between:?}");
 				most = most.max(pool.recorded() / crate::model::record::RUN_OVERHEAD);
 			}
 			assert!(

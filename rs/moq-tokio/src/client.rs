@@ -30,6 +30,12 @@ pub struct Config {
 	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
 	#[cfg(feature = "test-support")]
 	pub sim: Option<crate::quic::driver::sim::Host>,
+
+	/// Where every dial goes instead of the network, whatever a URL's scheme. A client given
+	/// one opens no sockets, so nothing it builds runs off the simulator's thread. For tests
+	/// on `kio::clock::sim`; see [`crate::sim`].
+	#[cfg(feature = "test-support")]
+	pub network: Option<crate::sim::Network>,
 }
 
 impl Config {
@@ -83,7 +89,7 @@ pub struct Client {
 	/// Replaces the QUIC transport a probe reaches in tests.
 	#[cfg(test)]
 	pub(crate) prober: Option<std::sync::Arc<Prober>>,
-	/// Where every dial goes instead of the network, set by [`Self::with_network`].
+	/// Where every dial goes instead of the network; see [`Config::network`].
 	#[cfg(feature = "test-support")]
 	network: Option<crate::sim::Network>,
 }
@@ -109,7 +115,14 @@ impl Client {
 			quic,
 			#[cfg(feature = "test-support")]
 			sim,
+			#[cfg(feature = "test-support")]
+			network,
 		} = config;
+
+		#[cfg(feature = "test-support")]
+		if sim.is_some() && network.is_some() {
+			return Err(Error::SimAndNetwork);
+		}
 
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a dial that quietly ignored half of what it was given.
@@ -132,6 +145,10 @@ impl Client {
 		let qmux = crate::qmux_config(&quic.resolve());
 		// A provider that can't run QUIC still dials the stream transports.
 		let quic = match kuic::crypto::runs_quic(tls.crypto_provider()) {
+			// Every dial goes through the network, so a bound socket would only run its
+			// driver on a real runtime beside the simulator.
+			#[cfg(feature = "test-support")]
+			_ if network.is_some() => None,
 			#[cfg(not(feature = "test-support"))]
 			true => Some(crate::quic::Client::new(&config, &quic)?),
 			#[cfg(feature = "test-support")]
@@ -192,7 +209,7 @@ impl Client {
 			#[cfg(test)]
 			prober: None,
 			#[cfg(feature = "test-support")]
-			network: None,
+			network,
 		})
 	}
 
@@ -245,13 +262,6 @@ impl Client {
 	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
 		self.peer_node = Some(node);
 		self.moq = self.moq.with_peer_node(node);
-		self
-	}
-
-	/// Dial through `network` instead of opening sockets, whatever a URL's scheme.
-	#[cfg(feature = "test-support")]
-	pub fn with_network(mut self, network: crate::sim::Network) -> Self {
-		self.network = Some(network);
 		self
 	}
 
