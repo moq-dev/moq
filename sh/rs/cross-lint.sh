@@ -5,11 +5,13 @@
 # are the Mac runner's and the one release-binary.yml ships for Windows.
 #
 # Lints library, binary, and example targets only: test targets made up most of
-# this check's CPU, and the Nightly macOS and Windows lanes run them natively.
-# The caller adds `--lib` when a selected crate has a library, since cargo
-# rejects it for a selection of bin-only crates.
+# this check's CPU. The Nightly macOS and Windows lanes compile and run them
+# natively, but never run clippy on them, so a lint in platform-gated test or
+# bench code goes unchecked.
 #
-# Usage: sh/rs/cross-lint.sh CARGO_ARGS...
+# Usage: sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
+#   Pass `--lib` when a selected crate has a library: cargo rejects it for a
+#   selection of bin-only crates, so select.sh decides.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"

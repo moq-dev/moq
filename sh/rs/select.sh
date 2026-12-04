@@ -185,8 +185,8 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), `benches-examples` for benches and examples, `bins-examples` for
-# binaries and examples, or `all` for `--all-targets`.
+# (`.test`), `benches-examples` for benches and examples, or `all` for
+# `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -196,7 +196,6 @@ required_features() {
         | .targets[]
         | select(
             $which == "all"
-            or ($which == "bins-examples" and (.kind // [] | any(. == "bin" or . == "example")))
             or ($which == "tests" and .test)
             or ($which == "benches-examples" and (.kind // [] | any(. == "bench" or . == "example")))
         )
@@ -410,12 +409,13 @@ case "$action" in
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
         # Cargo skips a target whose required features are off, such as moq-boy's
         # binary without `openh264`, so turn those on for the selected crates,
-        # as the test build does. moq-gst is never built here. `cross` skips
-        # test targets (sh/rs/cross-lint.sh), so only `platform` needs theirs.
+        # as the test build does. They also compile the library code behind
+        # them, which cross-lint.sh must reach even when only a test or bench
+        # needs the feature. moq-gst is never built here.
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
-            required_features "$building" "$([[ "$action" == cross ]] && echo bins-examples || echo all)"
+            required_features "$building" all
         )
         for feature in $required; do
             [[ "$feature" == moq-gst/* || " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
@@ -423,7 +423,11 @@ case "$action" in
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
         if [[ "$action" == cross ]]; then
             # cross-lint.sh adds the bin and example targets.
-            if [[ "$(has_lib "$building")" == true ]]; then flags+=(--lib); fi
+            has_lib=$(
+                set -e
+                has_lib "$building"
+            )
+            if [[ "$has_lib" == true ]]; then flags+=(--lib); fi
             sh/rs/cross-lint.sh "${flags[@]}"
         else
             cargo check --locked "${flags[@]}" --all-targets
