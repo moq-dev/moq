@@ -77,8 +77,8 @@ export type CaptureOutput = {
 	format: Getter<Format | undefined>;
 
 	// The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
-	// Its context renders to no device where the browser supports `sinkId`, so nothing connected to
-	// its destination is heard. Undefined for decoded samples, which never touch Web Audio.
+	// On Windows and desktop Linux, its context renders to no device where the browser supports
+	// `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
 	root: Getter<AudioNode | undefined>;
 };
 
@@ -193,15 +193,15 @@ export class Capture {
 
 		// The worklet delivers samples one render callback at a time, and a device's callback can be long:
 		// Chromium on PipeWire renders 2048 samples (43 ms) per callback even at "interactive", so 60 ms
-		// frames left 36-94 ms apart. Nothing here is audible, so render to no device, which Chromium 155+
-		// paces every 10 ms. Older Chromium paces it at the default device's callback size, as before, and
-		// a browser without `sinkId` ignores it and keeps the default device.
+		// frames left 36-94 ms apart. Nothing here is audible, so where it keeps real time, render to no
+		// device, which Chromium 155+ paces every 10 ms. Older Chromium paces it at the default device's
+		// callback size, and a browser without `sinkId` ignores it and keeps the default device.
 		// Don't lower latencyHint instead: at 128 samples, a busy host misses callbacks and the capture
 		// clock falls behind.
-		const options: AudioContextOptions & { sinkId: { type: "none" } } = {
+		const options: AudioContextOptions & { sinkId?: { type: "none" } } = {
 			latencyHint: "interactive",
 			sampleRate,
-			sinkId: { type: "none" },
+			...(silentSinkKeepsTime(navigator.userAgent) ? { sinkId: { type: "none" } } : {}),
 		};
 		const context = new AudioContext(options);
 		effect.cleanup(() => context.close());
@@ -348,6 +348,14 @@ function planar(): TransformStream<AudioData, AudioFrame> {
 			data.close();
 		},
 	});
+}
+
+// Whether a context rendering to no device keeps real time on this platform. Chromium on macOS runs
+// one at about a quarter speed (0.23-0.28x of wall time, Chrome 156-158 on macOS 27.2), starving the
+// worklet of samples, while the default device keeps time. Real time is only measured on Windows and
+// desktop Linux, so every other platform keeps the default device. Android reports Linux too.
+function silentSinkKeepsTime(userAgent: string): boolean {
+	return userAgent.includes("Windows NT") || (userAgent.includes("Linux") && !userAgent.includes("Android"));
 }
 
 // getConstraints() echoes the constraints applied via getUserMedia, which (unlike getSettings)

@@ -21,7 +21,7 @@ async function settle(times = 5): Promise<void> {
 // Models the WebAudio surface the audio Capture touches. The key detail is `AudioContext.close()`: on
 // Firefox and Safari it does NOT synchronously flip `.state` to "closed" (it stays "suspended"), which
 // is exactly the browser behavior the old `context.state === "closed"` guard failed to account for.
-function installFakeWebAudio() {
+function installFakeWebAudio(userAgent = "Mozilla/5.0 (X11; Linux x86_64)") {
 	// Never resolves during the test, so the spawned worklet load stays pending until teardown.
 	const addModule = () => new Promise<void>(() => {});
 	let audioWorkletNodes = 0;
@@ -61,6 +61,7 @@ function installFakeWebAudio() {
 	}
 
 	const globals: Record<string, unknown> = {
+		navigator: { userAgent },
 		document: new EventTarget(),
 		AudioContext: FakeAudioContext,
 		MediaStream: FakeMediaStream,
@@ -164,20 +165,28 @@ test("honors an explicit rate override", async () => {
 });
 
 // A device's render callback can be 43 ms long, which bursts the frames handed to the encoder. The
-// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms.
-test("renders the capture graph to no output device", async () => {
-	using webaudio = installFakeWebAudio();
+// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms, but
+// only where that keeps real time: on macOS it runs at a quarter speed.
+for (const [platform, userAgent, sinkId] of [
+	["Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", { type: "none" }],
+	["Linux", "Mozilla/5.0 (X11; Linux x86_64)", { type: "none" }],
+	["macOS", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", undefined],
+	["Android", "Mozilla/5.0 (Linux; Android 10; K)", undefined],
+] as const) {
+	test(`picks the capture graph's output device on ${platform}`, async () => {
+		using webaudio = installFakeWebAudio(userAgent);
 
-	const capture = new Capture({
-		enabled: true,
-		source: new Signal(fakeSource()) as never,
+		const capture = new Capture({
+			enabled: true,
+			source: new Signal(fakeSource()) as never,
+		});
+		await settle();
+		capture.close();
+		await settle();
+
+		expect(webaudio.requested.at(-1)?.sinkId).toEqual(sinkId);
 	});
-	await settle();
-	capture.close();
-	await settle();
-
-	expect(webaudio.requested.at(-1)?.sinkId).toEqual({ type: "none" });
-});
+}
 
 // Regression: tweaking an encoder knob must not tear down the microphone. The capture used to take
 // the codec as an input, so it rebuilt the AudioContext on a codec change, dropping the worklet and
@@ -331,6 +340,7 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 		MediaStreamAudioSourceNode: FakeGraphNode,
 		AudioWorkletNode: GatedWorklet,
 		navigator: {
+			userAgent: "",
 			userActivation: {
 				get hasBeenActive() {
 					return activated;
