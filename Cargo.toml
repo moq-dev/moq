@@ -261,6 +261,10 @@ zeroize = { version = "1", features = ["derive"] }
 # the gateway and its simulated tests drive.
 [patch.crates-io]
 kio = { path = "rs/kio" }
+# TEMPORARY: rind-rustls's per-path QUIC packet keys from kixel-ai/rind#1278's head, cleared by a
+# writer's security pass for exactly this rev, so kuic's per-path tests run on the real provider.
+# Replace with the released rind-rustls before moq-dev/moq#10551 leaves draft.
+rind-rustls = { git = "https://github.com/Frando/rind", rev = "3c68f8fe10d86e18011179d8f5790cef38adf013" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`

@@ -1,4 +1,6 @@
 {
+  "git+https://github.com/Frando/rind?rev=3c68f8fe10d86e18011179d8f5790cef38adf013#0.4.0": "1hsyrggf33vb0m6pcvn8x83w5g0z29i81ilfkbbh8yn07dry0x0y",
+  "git+https://github.com/Frando/rind?rev=3c68f8fe10d86e18011179d8f5790cef38adf013#rind-rustls@0.23.4": "1hsyrggf33vb0m6pcvn8x83w5g0z29i81ilfkbbh8yn07dry0x0y",
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_bindgen@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
   "git+https://github.com/kixelated/uniffi-rs?rev=35209f3#uniffi_core@0.32.2": "0xl7aqjgs27pmd246pgj5sc103czr9qmfbaq9zdjn2hijn1p16y7",
