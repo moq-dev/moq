@@ -1,0 +1,50 @@
+import type { Caption } from "./model.ts";
+
+/**
+ * The most captions a timeline holds ahead of the playhead. A publisher whose timestamps run far
+ * ahead of the playhead would otherwise grow it without bound; the earliest go first.
+ */
+const MAX_PENDING = 1024;
+
+const EMPTY: Caption = { rows: [] };
+
+/**
+ * The captions a decoder produced, each from its frame's time until the next one's, so they show
+ * against the playhead rather than when they arrived.
+ */
+export class Timeline {
+	// Sorted by time. The first entry is the caption showing at the last `at`, once one is due.
+	#entries: { time: number; caption: Caption }[] = [];
+
+	/** Show `caption` from `time`, in seconds on the media clock, until a later entry. */
+	push(time: number, caption: Caption): void {
+		const entries = this.#entries;
+		let i = entries.length;
+		while (i > 0 && entries[i - 1].time > time) i--;
+		// A later frame at the same time replaces its caption.
+		if (i > 0 && entries[i - 1].time === time) entries[i - 1].caption = caption;
+		else entries.splice(i, 0, { time, caption });
+		if (entries.length > MAX_PENDING) entries.splice(0, entries.length - MAX_PENDING);
+	}
+
+	/**
+	 * Show nothing from `time` until the next `push`, as after a decoder reset. Captions due before
+	 * `time` still show until then; any from `time` on are forgotten.
+	 */
+	clear(time: number): void {
+		const entries = this.#entries;
+		let keep = entries.length;
+		while (keep > 0 && entries[keep - 1].time >= time) keep--;
+		entries.splice(keep, entries.length - keep, { time, caption: EMPTY });
+	}
+
+	/** The caption showing at `now`, dropping the ones it replaced. Empty before the first is due. */
+	at(now: number): Caption {
+		const entries = this.#entries;
+		let due = 0;
+		while (due < entries.length && entries[due].time <= now) due++;
+		if (due === 0) return EMPTY;
+		if (due > 1) entries.splice(0, due - 1);
+		return entries[0].caption;
+	}
+}

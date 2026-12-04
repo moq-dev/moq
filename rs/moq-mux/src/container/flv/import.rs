@@ -106,11 +106,13 @@ enum VideoStream {
 	H264 {
 		import: Box<crate::codec::h264::Import>,
 		record: Bytes,
+		captions: Box<Captioned>,
 	},
 	/// H.265 through its importer, which holds the hvcC the same way.
 	H265 {
 		import: Box<crate::codec::h265::Import>,
 		record: Bytes,
+		captions: Box<Captioned>,
 	},
 	/// AV1 or VP9, configured from its av1C or keyframe header.
 	Plain(Box<PlainVideo>),
@@ -122,11 +124,30 @@ struct PlainVideo {
 	config: VideoConfig,
 }
 
+/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
+/// while the SEI stays in the video.
+struct Captioned {
+	/// The NAL length prefix size of the track's record.
+	length_size: usize,
+	captions: crate::container::captions::Captions,
+}
+
+impl Captioned {
+	/// Read the captions of `frame`, once the video took it.
+	fn write(&mut self, frame: Frame, video: impl FnOnce(Frame) -> crate::Result<()>) -> crate::Result<()> {
+		let (payload, timestamp, decode, keyframe) =
+			(frame.payload.clone(), frame.timestamp, frame.decode, frame.keyframe);
+		video(frame)?;
+		self.captions
+			.access_unit(&payload, Some(self.length_size), timestamp, decode, keyframe)
+	}
+}
+
 impl VideoStream {
 	fn write(&mut self, frame: Frame) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.decode([frame]),
-			Self::H265 { import, .. } => import.decode([frame]),
+			Self::H264 { import, captions, .. } => captions.write(frame, |frame| import.decode([frame])),
+			Self::H265 { import, captions, .. } => captions.write(frame, |frame| import.decode([frame])),
 			Self::Plain(plain) => plain.track.write(frame),
 		}
 	}
@@ -134,8 +155,8 @@ impl VideoStream {
 	/// End the track for a successor or a drop, leaving a record no keyframe followed unpublished.
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.end(),
-			Self::H265 { import, .. } => import.end(),
+			Self::H264 { import, captions, .. } => import.end().and(captions.captions.end()),
+			Self::H265 { import, captions, .. } => import.end().and(captions.captions.end()),
 			Self::Plain(plain) => plain.track.end(),
 		}
 	}
@@ -143,16 +164,26 @@ impl VideoStream {
 	/// End the track as the input ends, publishing a record no keyframe followed as it stands.
 	fn finish(&mut self) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.finish_in_place(),
-			Self::H265 { import, .. } => import.finish_in_place(),
+			Self::H264 { import, captions, .. } => import.finish_in_place().and(captions.captions.end()),
+			Self::H265 { import, captions, .. } => import.finish_in_place().and(captions.captions.end()),
 			Self::Plain(plain) => plain.track.end(),
 		}
 	}
 
 	fn abort(self, err: moq_net::Error) {
 		match self {
-			Self::H264 { import, .. } => import.abort(err),
-			Self::H265 { import, .. } => import.abort(err),
+			Self::H264 {
+				import, mut captions, ..
+			} => {
+				captions.captions.abort(err.clone());
+				import.abort(err)
+			}
+			Self::H265 {
+				import, mut captions, ..
+			} => {
+				captions.captions.abort(err.clone());
+				import.abort(err)
+			}
 			Self::Plain(plain) => plain.track.abort(err),
 		}
 	}
@@ -699,12 +730,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			_ => drop(crate::codec::h264::config_from_avcc(record)?),
 		}
 		let last = match (self.video.get_mut(&track_id), fourcc) {
-			(Some(VideoStream::H264 { import, record: last }), b"avc1") if last.as_ref() != record => {
+			(
+				Some(VideoStream::H264 {
+					import,
+					record: last,
+					captions,
+				}),
+				b"avc1",
+			) if last.as_ref() != record => {
 				import.initialize(record)?;
+				captions.length_size = crate::codec::cea608::avcc_length_size(record);
 				last
 			}
-			(Some(VideoStream::H265 { import, record: last }), b"hvc1") if last.as_ref() != record => {
+			(
+				Some(VideoStream::H265 {
+					import,
+					record: last,
+					captions,
+				}),
+				b"hvc1",
+			) if last.as_ref() != record => {
 				import.initialize(record)?;
+				captions.length_size = crate::codec::cea608::hvcc_length_size(record);
 				last
 			}
 			// Unchanged, the importer would only re-detect what its last keyframe already settled.
@@ -731,12 +778,22 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			..Default::default()
 		};
 		let record = Bytes::copy_from_slice(record);
+		let captioned = |length_size, codec| {
+			Box::new(Captioned {
+				length_size,
+				captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
+			})
+		};
 		let stream = match fourcc {
 			b"hvc1" => {
 				let mut import = crate::codec::h265::Import::new(track, reserved, hint)?;
 				import.initialize(&record)?;
 				VideoStream::H265 {
 					import: Box::new(import),
+					captions: captioned(
+						crate::codec::cea608::hvcc_length_size(&record),
+						crate::codec::cea608::Codec::H265,
+					),
 					record,
 				}
 			}
@@ -745,6 +802,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				import.initialize(&record)?;
 				VideoStream::H264 {
 					import: Box::new(import),
+					captions: captioned(
+						crate::codec::cea608::avcc_length_size(&record),
+						crate::codec::cea608::Codec::H264,
+					),
 					record,
 				}
 			}

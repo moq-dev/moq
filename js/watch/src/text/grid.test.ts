@@ -1,0 +1,67 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import type { Caption } from "./cea608/index.ts";
+import * as Grid from "./grid.ts";
+
+// Just enough of the DOM for the grid, refusing any markup assignment.
+class Node {
+	readonly tag: string;
+	readonly style: Record<string, string> = {};
+	children: Node[] = [];
+	textContent = "";
+	constructor(tag: string) {
+		this.tag = tag;
+	}
+	appendChild(child: Node) {
+		this.children.push(child);
+	}
+	replaceChildren(...children: Node[]) {
+		this.children = children;
+	}
+	set innerHTML(_: string) {
+		throw new Error("innerHTML is never used for captions");
+	}
+}
+
+const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+beforeAll(() => {
+	Object.defineProperty(globalThis, "document", {
+		configurable: true,
+		value: { createElement: (tag: string) => new Node(tag) },
+	});
+});
+afterAll(() => {
+	if (saved) Object.defineProperty(globalThis, "document", saved);
+	else Reflect.deleteProperty(globalThis, "document");
+});
+
+test("lays rows out on the 608 grid and writes the text as text", () => {
+	const grid = Grid.create() as unknown as Node;
+	expect(grid.style.gridTemplateRows).toBe("repeat(15, 1fr)");
+	expect(grid.style.gridTemplateColumns).toBe("repeat(32, 1fr)");
+
+	const caption: Caption = {
+		rows: [
+			{
+				row: 14,
+				indent: 4,
+				spans: [
+					{ text: "<img src=x onerror=alert(1)>", color: "yellow", italic: false, underline: false },
+					{ text: " &amp;", color: "white", italic: true, underline: true },
+				],
+			},
+		],
+	};
+	Grid.fill(grid as unknown as HTMLElement, caption);
+
+	const [row] = grid.children;
+	expect(grid.children.length).toBe(1);
+	expect(row.style.gridRow).toBe("14");
+	expect(row.style.gridColumn).toBe("5 / -1");
+	expect(row.children.map((span) => span.textContent)).toEqual(["<img src=x onerror=alert(1)>", " &amp;"]);
+	expect(row.children[0].style.color).toBe("#ff0");
+	expect(row.children[1].style.fontStyle).toBe("italic");
+	expect(row.children[1].style.textDecoration).toBe("underline");
+
+	Grid.fill(grid as unknown as HTMLElement, { rows: [] });
+	expect(grid.children).toEqual([]);
+});
