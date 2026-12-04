@@ -1760,6 +1760,51 @@ mod tests {
 		assert_eq!(frame.timestamp.as_micros().unwrap(), 80_000, "the backlog was replayed");
 	}
 
+	/// A latest join on a paused track reads its end and none of the stopped encoder's media,
+	/// though the reach covers it in media time.
+	#[tokio::test(start_paused = true)]
+	async fn latest_on_a_paused_track_replays_nothing_before_the_end() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		for packet in 0..10u64 {
+			producer
+				.write(moq_mux::container::Frame {
+					timestamp: Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
+					decode: None,
+					duration: None,
+					payload: vec![0; 960 * size_of::<f32>()].into(),
+					keyframe: true,
+				})
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		// Paused a minute ago.
+		producer.discontinuity().unwrap();
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let options = Options {
+			start: Start::Latest,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(
+			matches!(read, Ok(Ok(Some(Read::End { .. })))),
+			"expected the end, got {read:?}"
+		);
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(read.is_err(), "nothing plays until media resumes, got {read:?}");
+	}
+
 	/// A cold latest join over the network starts at the group covering the live edge less the
 	/// playout delay and the warmup, two groups back here, and decodes from there with the warmup
 	/// trimmed. With neither, it starts at the live edge's group.
