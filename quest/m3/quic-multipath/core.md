@@ -84,8 +84,7 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 (no rebase) and resolve every file a piece rebuilt to `main`'s version, then
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
-`path::Id`, the per-path
-nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
+`path::Id`, packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([moq-dev/moq#10464](https://github.com/moq-dev/moq/pull/10464); their
@@ -97,6 +96,13 @@ becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
+Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
+the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
+its test providers in `per_path`.
+No piece rebuilds them, since kuic calls rustls's standard per-path methods
+and rind-rustls implements them
+([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), so merging `main`
+leaves them in place without a conflict.
 
 What stays here, already built on the PR and reviewed there:
 
@@ -246,7 +252,7 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others except path-nonce
 - [Per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
 
 ## Related

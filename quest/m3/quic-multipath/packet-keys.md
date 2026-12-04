@@ -15,10 +15,12 @@ Split out of [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
 (see [the epic](/quest/m3/quic-multipath/README.md)).
 
 ✅ The per-path nonce comes from rustls's standard trait, not from a
-moq-crypto wrapper (decided 2026-12-03, maintainer; rejected: PR 9897's
-`moq_crypto::multipath::PacketKey` and public `per_path`). rustls 0.23's
-`quic::PacketKey` defines both per-path methods with a default that
-refuses, and rustls's ring provider implements them. rind-rustls gains
+moq-crypto wrapper (decided 2026-12-03,
+[maintainer](https://github.com/moq-dev/moq/pull/10465#issuecomment-7379505687);
+rejected: PR 9897's `moq_crypto::multipath::PacketKey` and public
+`per_path`). rustls 0.23.33 added both per-path methods to
+`quic::PacketKey` with a default that refuses, and rustls's ring provider
+implements them. rind-rustls gains
 them in [kixel-ai/rind#1278](https://github.com/kixel-ai/rind/pull/1278);
 until that release, the default provider reports no multipath, which is
 harmless while every connection uses path 0.
@@ -34,14 +36,18 @@ called moq-crypto's wrapper:
   probe asks whether every TLS 1.3 suite's packet key can seal per path.
 - `fuzz/plaintext.rs`, `PartialEncode::finish` taking the path, and call
   sites passing path 0.
+- `Cargo.toml`: kuic's `rustls` requirement raised from 0.23.5 to 0.23.33,
+  the first release with the per-path methods.
 
 `PartialDecode::duplicate` stays with the protocol.
 
-Add unit tests: `multipath()` is false for today's default provider and
-true for one whose keys implement the per-path methods (a test-only
-provider or rustls's ring provider as a dev-dependency); a key seals and
-opens on path 3, matches rustls's own per-path output, and refuses a packet
-sealed for another path; path 0 seals the same bytes as today. Count
+Add unit tests against rustls's ring provider, a dev-dependency (`ring` is
+already in `Cargo.lock`) handed to the test configs, never installed as
+the process default: `multipath()` is true for it and false for a provider
+whose packet keys keep rustls's default per-path methods, so the false case
+outlives the rind-rustls bump; a key seals and opens on path 3, matches
+ring's own `encrypt_in_place_for_path` output, and refuses a packet sealed
+for another path; path 0 seals the same bytes as today. Count
 `endpoint_tls/*` and the counted rows against the merge-base: at most 1%
 over.
 
