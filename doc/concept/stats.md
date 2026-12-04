@@ -46,7 +46,9 @@ and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
 received, decoded, and played. Both reporters include uptime, PROBE RTT when
 available, and the loss counters their browser’s WebTransport implementation
 exposes. A publisher's `rate` is its transport's send estimate, beside its sent
-bytes; a viewer's is the peer's PROBE estimate of what it receives. See the
+bytes; a viewer's is the peer's PROBE estimate of what it receives. No shipping
+browser exposes WebTransport sent bytes or loss counters today, so a browser
+publisher's `loss` and `headroom` grade [`unknown`](#health). See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 

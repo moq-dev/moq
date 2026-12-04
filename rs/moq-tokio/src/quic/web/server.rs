@@ -59,10 +59,17 @@ impl Request {
 		if !response.status.is_client_error() && !response.status.is_server_error() {
 			return Err(HandshakeError::Status(response.status.as_u16()).into());
 		}
-		let (finished, _recv) = self.connect.reject(response).await?;
+		// The settings streams outlive the close, so they drop after the guard.
+		let Self {
+			conn,
+			settings: _settings,
+			connect,
+		} = self;
+		// Closes however this returns, including a caller cancelling it mid-grace.
+		let _close = CloseOnDrop(conn);
+		let (finished, _recv) = connect.reject(response).await?;
 		// Either way the connection closes next; a peer that never acknowledges idles out.
 		let _ = kio::clock::timeout(CLOSE_GRACE, finished).await;
-		self.conn.close(H3_NO_ERROR.into(), "");
 		Ok(())
 	}
 
@@ -74,5 +81,14 @@ impl Request {
 	/// Returns the underlying QUIC connection.
 	pub fn connection(&self) -> &crate::quic::driver::connection::Connection {
 		&self.conn
+	}
+}
+
+/// Closes a rejected connection with `H3_NO_ERROR` when dropped.
+struct CloseOnDrop(crate::quic::driver::connection::Connection);
+
+impl Drop for CloseOnDrop {
+	fn drop(&mut self) {
+		self.0.close(H3_NO_ERROR.into(), "");
 	}
 }

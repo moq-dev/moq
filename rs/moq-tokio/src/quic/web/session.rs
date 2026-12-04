@@ -1347,6 +1347,40 @@ mod tests {
 		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
 	}
 
+	/// A rejection cancelled while it waits for the client's acknowledgement still closes.
+	#[tokio::test]
+	async fn a_cancelled_rejection_still_closes() {
+		let (client, server, _endpoints, gate) = gated_pair().await;
+		// The caller may hold the connection past the rejection, so no last-handle close can help.
+		let conn = server.clone();
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			// The response cannot leave, so the rejection waits out its grace period.
+			gate.blocked.store(true, Ordering::SeqCst);
+			let mut reject = Box::pin(request.reject(http::StatusCode::SERVICE_UNAVAILABLE));
+			assert!(futures::poll!(&mut reject).is_pending());
+			drop(reject);
+			let reason = conn.close_reason();
+			assert!(
+				matches!(
+					reason,
+					Some(crate::quic::driver::connection::Error::LocallyClosed { .. })
+				),
+				"cancelling the rejection left it open: {reason:?}"
+			);
+			gate.blocked.store(false, Ordering::SeqCst);
+			for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
+				waker.wake();
+			}
+		};
+		// The close discards the unsent response, so the client's handshake just ends.
+		let (client, ()) = tokio::join!(
+			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
+			reject,
+		);
+		assert!(client.is_err());
+	}
+
 	/// An empty FIN needs no read; payload remains readable before the close watch ends.
 	#[tokio::test]
 	async fn clean_fin_ends_close_watch() {
