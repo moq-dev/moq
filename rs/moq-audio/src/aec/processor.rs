@@ -464,7 +464,10 @@ mod tests {
 	fn reset_discards_partial_frames() {
 		let formats = [stream(8_000), Stream::new(384_000, Layout::Stereo)];
 		let delays = [None, Some(Duration::ZERO), Some(Duration::from_millis(40))];
-		for (format, delay) in formats.into_iter().flat_map(|format| delays.map(|delay| (format, delay))) {
+		for (format, delay) in formats
+			.into_iter()
+			.flat_map(|format| delays.map(|delay| (format, delay)))
+		{
 			let channels = format.layout.channels() as usize;
 			let mut fresh = Processor::new(Config::default(), format, format).unwrap();
 			let mut reset = Processor::new(Config::default(), format, format).unwrap();
