@@ -101,43 +101,6 @@ mod test {
 		(Producer::new(track, Config::default()), reader)
 	}
 
-	/// What a reader reads once it has read every record available: the log's end or its failure.
-	fn ending(mut consumer: Consumer<Value>) -> Poll<crate::Result<Option<crate::Timed<Value>>>> {
-		let waiter = kio::Waiter::noop();
-		loop {
-			match consumer.poll_next(&waiter) {
-				Poll::Ready(Ok(Some(_))) => continue,
-				other => return other,
-			}
-		}
-	}
-
-	/// A reader of a log dropped unfinished reads `Dropped`, in the group it holds too, and the
-	/// log is not asked for again: the next producer would start a second log the reader would
-	/// take for the rest of this one.
-	#[test]
-	fn a_log_dropped_while_read_ends_rather_than_restarting() {
-		let mut broadcast = OnDemand::new("log");
-		let (mut producer, mut groups) = serve(&mut broadcast);
-		producer.append(&json!({ "n": 1 }), key()).unwrap();
-
-		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
-			panic!("expected the log's group");
-		};
-		drop(producer);
-		let ended = loop {
-			match group.poll_read_frame(&waiter) {
-				Poll::Ready(Ok(Some(_))) => continue,
-				other => break other,
-			}
-		};
-		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
-		let next = groups.poll_recv_group(&waiter);
-		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
-		assert!(!broadcast.asked_again());
-	}
-
 	/// A log nobody reads any more ends cleanly when its producer drops unfinished, and a later
 	/// reader's lookup asks for a fresh log.
 	#[test]
@@ -158,31 +121,6 @@ mod test {
 		producer.append(&json!({ "n": 2 }), key()).unwrap();
 		let _finished = producer.finish().unwrap();
 		assert_eq!(drain(consume(reader)), vec![json!({ "n": 2 })]);
-	}
-
-	/// A reader joining after the publisher saw the log go idle, but before it dropped the
-	/// producer, reads `Dropped` rather than being handed to a next producer, whose log would
-	/// start over.
-	#[test]
-	fn a_reader_joining_an_idle_drop_reads_dropped() {
-		let mut broadcast = OnDemand::new("log");
-		let (mut producer, reader) = serve(&mut broadcast);
-		producer.append(&json!({ "n": 1 }), key()).unwrap();
-		drop(reader);
-		let demand = producer.demand();
-		assert!(!demand.wanted());
-
-		let joined = broadcast.join();
-		drop(producer);
-		assert!(!broadcast.asked_again());
-		let ended = match joined.now_or_never().unwrap() {
-			Ok(reader) => ending(consume(reader)),
-			Err(err) => Poll::Ready(Err(err.into())),
-		};
-		assert!(
-			matches!(ended, Poll::Ready(Err(crate::Error::Net(moq_net::Error::Dropped)))),
-			"{ended:?}"
-		);
 	}
 
 	#[test]
@@ -354,10 +292,17 @@ mod test {
 			"a rejected record opened a group"
 		);
 
+		assert!(
+			producer
+				.append(&std::collections::BTreeMap::new(), moq_net::Timestamp::from_millis(1).unwrap())
+				.is_err(),
+			"the log is missing a record, so it must refuse later appends rather than stay writable"
+		);
+		drop(producer);
 		let waiter = kio::Waiter::noop();
 		assert!(
 			matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Err(_))),
-			"the log is missing a record, so the track must end rather than stay writable"
+			"dropping the failed log ends its reader with an error"
 		);
 	}
 
@@ -389,21 +334,31 @@ mod test {
 	fn a_failed_write_fails_its_reader() {
 		let mut producer = rejecting_producer();
 		let mut subscriber = producer.consume();
+		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
+			panic!("expected the log's group");
+		};
 
 		assert!(matches!(
 			producer.append(&json!({ "n": 1 }), rewound()),
 			Err(crate::Error::Net(_))
 		));
 
+		let waiter = kio::Waiter::noop();
+		let ended = loop {
+			match group.poll_read_frame(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => break other,
+			}
+		};
 		assert!(
-			fails(&mut subscriber),
+			matches!(ended, Poll::Ready(Err(_))),
 			"a truncated log must surface an error rather than read as a completed one"
 		);
 	}
 
 	/// The log ends with the group, so nothing opens a second one and splits it.
 	#[test]
-	fn a_failed_write_ends_the_track() {
+	fn a_failed_write_refuses_later_appends() {
 		let mut producer = rejecting_producer();
 
 		assert!(matches!(
@@ -416,26 +371,8 @@ mod test {
 				producer.append(&json!({ "n": 2 }), rewound()),
 				Err(crate::Error::Net(_))
 			),
-			"a second append must fail on the ended track rather than open another group"
+			"a second append must fail on the failed log rather than open another group"
 		);
-
-		// A subscriber taken after the failure finds the log already ended rather than waiting on
-		// it: nobody read it, so it closed as an unwanted drop does.
-		let mut late = producer.consume();
-		let end = late.poll_recv_group(&kio::Waiter::noop());
-		assert!(matches!(end, Poll::Ready(Ok(None))), "{:?}", end.map(|end| end.map(|group| group.map(|_| ()))));
-	}
-
-	/// Whether `subscriber` reaches a failure after reading past the groups it already has.
-	fn fails(subscriber: &mut moq_net::track::Subscriber) -> bool {
-		let waiter = kio::Waiter::noop();
-		loop {
-			match subscriber.poll_recv_group(&waiter) {
-				Poll::Ready(Ok(Some(_))) => continue,
-				Poll::Ready(Err(_)) => return true,
-				_ => return false,
-			}
-		}
 	}
 
 	/// A completed log is still readable, so finishing must not end the track the way an abort does.

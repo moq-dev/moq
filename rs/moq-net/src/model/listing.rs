@@ -1042,24 +1042,6 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["~d:b", "-b"]);
 	}
 
-	/// A listed track asked for again because its producer dropped while read is listed again
-	/// once its handler serves it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewed_track_is_listed_again() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		assert_eq!(drain(&mut tracks), ["synced", "+a"]);
-		drop(track);
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		let _next = requests.assert_request().accept(track::Info::timed());
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
 	/// Dropping a listed track's producer wakes a listing reader once the broadcast unlocks,
 	/// so an inline executor can look the broadcast up again from the wake.
 	#[test]
@@ -1074,28 +1056,6 @@ mod tests {
 		let waiter = reenter.waiter();
 		assert!(tracks.poll_next(&waiter).is_pending());
 		drop(track);
-		assert!(reenter.woken());
-	}
-
-	/// Accepting a renewal wakes a listing reader once the broadcast unlocks, so an inline
-	/// executor can look the broadcast up again from the wake.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn relisting_wakes_a_reader_after_unlocking() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-		let request = requests.assert_request();
-		assert_eq!(drain(&mut tracks), ["synced"]);
-
-		let reenter = Reenter::new(&consumer);
-		let waiter = reenter.waiter();
-		assert!(tracks.poll_next(&waiter).is_pending());
-		let _next = request.accept(track::Info::timed());
 		assert!(reenter.woken());
 	}
 

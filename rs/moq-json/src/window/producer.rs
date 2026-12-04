@@ -26,9 +26,13 @@ use crate::refresh::Refresh;
 ///
 /// [`finish`](Self::finish) a complete window. Dropping the last clone unfinished closes the track
 /// cleanly while nobody reads it, so an on-demand publisher drops it once its
-/// [`demand`](Self::demand) goes idle. Once it published, a reader still reading reads
-/// [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which would
-/// number its records afresh (see [`moq_net::track::Producer::abandon`]).
+/// [`demand`](Self::demand) goes idle, and a reader still reading reads
+/// [`moq_net::Error::Dropped`].
+///
+/// Records are numbered across the window's groups, so it has a single incarnation: a later
+/// producer of the same track name would number its records afresh. Don't drop and recreate one
+/// a reader may still want under the same name; keep it while idle, or publish a fresh window
+/// under a new name or broadcast.
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -277,14 +281,13 @@ impl<T> Inner<T> {
 
 	/// Stop publishing with `err`, which every later call reports. The first cause wins.
 	///
-	/// The open group is given up and the track abandoned, as dropping it unfinished does, so a
-	/// reader still reading sees it end short.
+	/// The open group is given up, so a reader still reading sees it end short. The track stays
+	/// until the producer drops.
 	fn fail(&mut self, err: crate::Error) {
 		self.encoder.reset();
 		if let Some(group) = self.track.group.take() {
 			group.abort();
 		}
-		self.track.inner.clone().abandon();
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -405,18 +408,6 @@ impl Track {
 	}
 }
 
-// Records are indexed across the window's groups, and the next producer of this track would
-// number its own from zero, so a reader handed over would take them for records it already has:
-// an unfinished window that published a header is abandoned instead of being requested again,
-// closing cleanly while nobody reads it and ending with `Dropped` for a reader that still does.
-impl Drop for Track {
-	fn drop(&mut self) {
-		if self.largest.is_some() && self.inner.finished().is_none() {
-			self.inner.clone().abandon();
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use std::task::Poll;
@@ -459,31 +450,6 @@ mod tests {
 		}
 	}
 
-	/// A reader of a window dropped unfinished reads `Dropped`, in the group it holds too, and the
-	/// window is not asked for again: the next producer would number its records afresh, which the
-	/// reader would take for records it already has.
-	#[test]
-	fn a_window_dropped_while_read_ends_rather_than_restarting() {
-		let mut broadcast = OnDemand::new("window");
-		let (producer, mut groups) = serve(&mut broadcast);
-
-		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
-			panic!("expected the window's group");
-		};
-		drop(producer);
-		let ended = loop {
-			match group.poll_read_frame(&waiter) {
-				Poll::Ready(Ok(Some(_))) => continue,
-				other => break other,
-			}
-		};
-		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
-		let next = groups.poll_recv_group(&waiter);
-		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
-		assert!(!broadcast.asked_again());
-	}
-
 	/// A window nobody reads any more ends cleanly when its producer drops unfinished, and a later
 	/// reader's lookup asks for a fresh window.
 	#[test]
@@ -502,27 +468,6 @@ mod tests {
 		let (producer, mut reader) = serve(&mut broadcast);
 		let _finished = producer.finish().unwrap();
 		assert!(matches!(ending(&mut reader), Poll::Ready(Ok(()))));
-	}
-
-	/// A reader joining after the publisher saw the window go idle, but before it dropped the
-	/// producer, reads `Dropped` rather than being handed to a next producer, whose records would
-	/// start over.
-	#[test]
-	fn a_reader_joining_an_idle_drop_reads_dropped() {
-		let mut broadcast = OnDemand::new("window");
-		let (producer, reader) = serve(&mut broadcast);
-		drop(reader);
-		let demand = producer.demand();
-		assert!(!demand.wanted());
-
-		let joined = broadcast.join();
-		drop(producer);
-		assert!(!broadcast.asked_again());
-		let ended = match joined.now_or_never().unwrap() {
-			Ok(mut reader) => ending(&mut reader),
-			Err(err) => Poll::Ready(Err(err)),
-		};
-		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 	}
 
 	/// A previous group already ended short fails the next header, which gives up the group it

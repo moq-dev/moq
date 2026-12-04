@@ -6551,7 +6551,8 @@ impl Producer {
 		self
 	}
 
-	/// Ask `home` for the track again if the last producer leaves while a reader wants it.
+	/// Tie the track to `home`, the broadcast it was created in, whose closing ends a track
+	/// still read when its last producer leaves with [`Error::Unroutable`].
 	pub(super) fn homed(self, home: broadcast::Home) -> Self {
 		let _ = self.alive.home.set(home);
 		self
@@ -7352,47 +7353,6 @@ impl Producer {
 		Ok(())
 	}
 
-	/// End the track as dropping its last producer does, except it is never asked for again: a
-	/// track nobody wants closes cleanly at its live edge, and one a reader still wants aborts
-	/// with [`Error::Dropped`]. A track whose end was declared ([`finish_at`](Self::finish_at))
-	/// is sealed at that end instead of aborted, so its readers end cleanly.
-	///
-	/// For a producer whose content the track's next producer could not continue, such as a log
-	/// riding one group, where dropping would hand a reader still wanting the track to that next
-	/// producer. Decided under the lock a reader joins the track under, so one joining after
-	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
-	/// track for every clone and [`Requests`], as a session resetting it on the wire does.
-	pub fn abandon(self) {
-		// Unlisted first, so the track leaves the listing before its name is free again. It
-		// finished if its producer declared its end.
-		let finished = self.state.read().outcome.end().is_some();
-		self.alive.unlist(finished);
-		// Publishing ends either way, and a closed track can't release it later.
-		if let Ok(mut state) = self.state.write() {
-			state.release_ingress();
-		}
-		match self.state.write_unwanted() {
-			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
-			kio::Unwanted::Wanted => {
-				let Ok(mut state) = self.modify() else { return };
-				match std::mem::take(&mut state.outcome) {
-					// As at a drop: groups still missing below the declared end can no longer
-					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
-					Outcome::Ending(end) => {
-						state.outcome = Outcome::Sealed(end);
-						state.close_cache();
-						state.close();
-					}
-					outcome => {
-						state.outcome = outcome;
-						commit_abort(state, Error::Dropped, None).abort();
-					}
-				}
-			}
-			kio::Unwanted::Closed => {}
-		}
-	}
-
 	/// Abort an unwanted track, returning the producer unchanged if consumers remain.
 	///
 	/// For a session that keeps serving a reader that joined since the track went idle on the
@@ -7921,9 +7881,13 @@ struct Alive {
 	// it and closed when this guard drops.
 	stats: OnceLock<stats::Subscription>,
 
-	// The broadcast a reader looked the track up in, which this guard asks for the track
-	// again when it drops while a reader still wants the track.
+	// The broadcast the track was created or requested in. Its closing ends a track still
+	// read when this guard drops with `Unroutable`, and a renewable track asks it again.
 	home: OnceLock<broadcast::Home>,
+
+	// Set for a track a `Requests` handler took, which its home is asked for again when this
+	// guard drops while a reader still wants it. A track created upfront never is.
+	renewable: AtomicBool,
 
 	// The broadcast's listing of a track its producer created, withdrawn once the track
 	// leaves the table: on abort, or when this guard drops.
@@ -7939,6 +7903,7 @@ impl Alive {
 			renewal: Default::default(),
 			stats: Default::default(),
 			home: OnceLock::new(),
+			renewable: Default::default(),
 			listed: kio::Lock::new(None),
 		})
 	}
@@ -7976,7 +7941,7 @@ impl Drop for Alive {
 		// Withdrawn before the state closes, so the track leaves the listing before a
 		// later one can take its name. It finished if its producer declared its end.
 		let finished = self.state.read().outcome.end().is_some();
-		let listed = self.unlist(finished);
+		self.unlist(finished);
 		if let Ok(mut state) = self.state.write() {
 			state.release_ingress();
 		}
@@ -7995,14 +7960,19 @@ impl Drop for Alive {
 		}
 		// Decided under the lock a lookup joins the track under: a reader either joins in
 		// time to be handed to the next producer, or finds the track closed and asks afresh.
-		let (mut state, home) = match self.state.write_unwanted() {
+		let (mut state, home, unroutable) = match self.state.write_unwanted() {
 			kio::Unwanted::Idle(state) => return Self::close_unwanted(state),
 			// Asked before the track's lock, which the broadcast's precedes: a broadcast nobody
-			// serves leaves the track to end as dropped, its budget unspent.
+			// serves leaves the track to end as dropped, its budget unspent, and one that closed
+			// leaves it to end as unroutable.
 			kio::Unwanted::Wanted => {
-				let home = self.home.get().filter(|home| home.serves()).cloned();
+				let home = self.home.get();
+				let unroutable = home.is_some_and(|home| home.closing());
+				let home = home
+					.filter(|home| self.renewable.load(Ordering::Relaxed) && home.serves())
+					.cloned();
 				match self.state.write() {
-					Ok(state) => (state, home),
+					Ok(state) => (state, home, unroutable),
 					Err(_) => return,
 				}
 			}
@@ -8024,6 +7994,12 @@ impl Drop for Alive {
 				return;
 			}
 		}
+		// Its broadcast went offline: a reader looks for another route rather than waiting on a
+		// producer that dropped.
+		if unroutable {
+			commit_abort(state, Error::Unroutable, None).abort();
+			return;
+		}
 		// Each renewal spends the budget a reader joining refilled: a handler failing each time
 		// would otherwise loop for as long as the reader stays.
 		let Some(home) = home else {
@@ -8043,11 +8019,8 @@ impl Drop for Alive {
 		// Registering the renewal's handler and queueing it wake readers, who may be polled
 		// inline and read this track or its broadcast: hold the wakes until those locks drop.
 		let _hold = kio::hold();
-		let mut request = Request::renew(self.name.clone(), self.state.clone(), home.clone());
-		// Listed again once served, as it was before this producer left.
-		if listed {
-			request = request.listed(home.list_on_accept(self.name.clone()));
-		}
+		// A track a handler served was never listed, so its renewal isn't either.
+		let request = Request::renew(self.name.clone(), self.state.clone(), home.clone());
 		let Err(request) = home.request(request) else {
 			return open.abort();
 		};
@@ -16722,8 +16695,8 @@ impl Ordered {
 	/// was lower), so a group created below that end afterward is never handed out.
 	///
 	/// Returns `Ok(Some(item))` when a group or gap is available, `Ok(None)` when the track is
-	/// finished (including an abort after its declared end settled, see [`Producer::abort`])
-	/// or the ranges are read, or the error when the track has been aborted short of its end.
+	/// finished (including a session reset after its declared end settled) or the ranges are
+	/// read, or the error when the track ended short of its end.
 	/// Every gap is returned before the end, even a clean one.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
@@ -17187,7 +17160,7 @@ impl Request {
 	fn renew(name: Arc<str>, state: kio::Producer<TrackState>, home: broadcast::Home) -> Self {
 		let request = Self {
 			renewed: true,
-			..Self::with_state(name, state).homed(home)
+			..Self::with_state(name, state).homed(home).renewable()
 		};
 		request.alive.renewal.store(true, Ordering::Relaxed);
 		request
@@ -17225,9 +17198,16 @@ impl Request {
 		self
 	}
 
-	/// Ask `home` for the track again if its last producer leaves while a reader wants it.
+	/// Tie the track to `home`, the broadcast it was requested in; see [`Producer::homed`].
 	pub(super) fn homed(self, home: broadcast::Home) -> Self {
 		let _ = self.alive.home.set(home);
+		self
+	}
+
+	/// Ask the track's home for it again if its last producer leaves while a reader wants it:
+	/// for a request a [`broadcast::Requests`] handler took, never a track created upfront.
+	pub(super) fn renewable(self) -> Self {
+		self.alive.renewable.store(true, Ordering::Relaxed);
 		self
 	}
 
@@ -26781,27 +26761,6 @@ mod test {
 		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "group 2"]);
 	}
 
-	/// Abandoning a track a reader wants keeps the end it declared, as a drop does, even while
-	/// a clone survives: the reader ends cleanly short of it rather than with `Dropped`.
-	#[test]
-	#[cfg(feature = "async")]
-	fn an_abandon_keeps_a_declared_end() {
-		let mut producer = track_producer("test", Info::timed());
-		producer
-			.create_empty(group::Info { start: 0 })
-			.unwrap()
-			.finish()
-			.unwrap();
-		producer.finish_at(Position::group(3)).unwrap();
-
-		let mut ordered = producer.subscribe(replay()).ordered();
-		let kept = producer.clone();
-		producer.abandon();
-
-		assert_eq!(items(&mut ordered), ["group 0"]);
-		assert!(kept.is_closed());
-	}
-
 	/// A finished track ends both readers with nothing left in range, whether the range
 	/// ends at the cursor or the rest was given up.
 	#[test]
@@ -29164,9 +29123,10 @@ mod test {
 		let producer = broadcast::Info::new().produce();
 		let mut dynamic = producer.requests();
 		let consumer = producer.consume();
-		let track = producer.create_track("video", Info::timed()).unwrap();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(Info::timed());
 		let handle = track.consume();
-		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+		let _reader = reader.await.unwrap();
 		let mut open = track.append_next().unwrap();
 		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
 		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
@@ -29189,9 +29149,10 @@ mod test {
 		let producer = broadcast::Info::new().produce();
 		let mut dynamic = producer.requests();
 		let consumer = producer.consume();
-		let track = producer.create_track("video", Info::timed()).unwrap();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(Info::timed());
 		let handle = track.consume();
-		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+		let _reader = reader.await.unwrap();
 		let mut group = track.append_next().unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"a".as_slice()))

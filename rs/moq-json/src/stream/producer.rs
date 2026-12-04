@@ -22,9 +22,12 @@ pub use super::Config;
 ///
 /// [`finish`](Self::finish) a complete log. Dropping the last clone unfinished closes the track
 /// cleanly while nobody reads it, so an on-demand publisher drops it once its
-/// [`demand`](Self::demand) goes idle. Once it published, a reader still reading reads
-/// [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which could
-/// not continue the log (see [`moq_net::track::Producer::abandon`]).
+/// [`demand`](Self::demand) goes idle, and a reader still reading reads
+/// [`moq_net::Error::Dropped`].
+///
+/// A log is one group, so it has a single incarnation: a later producer of the same track name
+/// could not continue it. Don't drop and recreate one a reader may still want under the same
+/// name; keep it while idle, or publish a fresh log under a new name or broadcast.
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -62,7 +65,6 @@ impl<T: Serialize> Producer<T> {
 				track: Track {
 					inner: track,
 					group: None,
-					published: false,
 				},
 				encoder: Encoder::new(config),
 				state: crate::state::State::Open,
@@ -218,8 +220,6 @@ struct Track {
 	/// Opened on the first append and never rolled.
 	group: Option<moq_net::group::Producer>,
 
-	/// Whether the group opened, even if a failed append gave it up since.
-	published: bool,
 }
 
 impl Track {
@@ -234,20 +234,17 @@ impl Track {
 			Some(group) => group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload.clone())),
 			None => {
 				self.group = Some(self.inner.append_group(Frame::new(timestamp, payload.clone()))?);
-				self.published = true;
 				Ok(())
 			}
 		}
 	}
 
-	/// End the log short: its group is given up and the track abandoned, as dropping it
-	/// unfinished does, so a reader still reading sees it end short rather than a log that
-	/// merely looks complete.
+	/// End the log short: its group is given up, so a reader still reading sees it end short
+	/// rather than a log that merely looks complete. The track stays until the last clone drops.
 	fn fail(&mut self) {
 		if let Some(group) = self.group.take() {
 			group.abort();
 		}
-		self.inner.clone().abandon();
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {
@@ -264,16 +261,5 @@ impl Track {
 		group?;
 		track?;
 		Ok(())
-	}
-}
-
-// A log is one group, so the next producer of this track could not continue it for a reader
-// handed over: an unfinished log is abandoned instead of being requested again, closing cleanly
-// while nobody reads it and ending with `Dropped` for a reader that still does.
-impl Drop for Track {
-	fn drop(&mut self) {
-		if self.published && self.inner.finished().is_none() {
-			self.inner.clone().abandon();
-		}
 	}
 }

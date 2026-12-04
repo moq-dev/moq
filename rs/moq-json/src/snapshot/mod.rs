@@ -960,9 +960,10 @@ mod test {
 			Poll::Ready(Ok(Some(_)))
 		));
 		assert!(subscriber.poll_next_group(&kio::Waiter::noop()).is_pending());
+		// The helper's broadcast is already gone, so the reader looks for another route.
 		drop(producer);
 		let end = subscriber.poll_next_group(&kio::Waiter::noop());
-		assert!(matches!(end, Poll::Ready(Err(moq_net::Error::Dropped))), "{:?}", end.map(|end| end.map(|group| group.map(|_| ()))));
+		assert!(matches!(end, Poll::Ready(Err(moq_net::Error::Unroutable))), "{:?}", end.map(|end| end.map(|group| group.map(|_| ()))));
 	}
 
 	#[test]
