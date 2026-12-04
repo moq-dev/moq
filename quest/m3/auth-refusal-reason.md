@@ -5,6 +5,8 @@
 A caller of `moq_auth::client` can tell "no valid credential" from "a valid credential that
 does not reach this path", both when admitting a session and when a re-check ends it, against
 `moq auth serve` and against any auth server answering the contract with a plain 401 or 403.
+The distinction lives in `refusal::Reason`, `lease::Reason`, the auth HTTP `end` report, and
+stats; MoQ close codes stay `Unauthorized`, since the registry has no forbidden code.
 
 ## Plan
 
@@ -17,12 +19,19 @@ driver carries a re-check's `forbidden` through a new `lease::Reason::Forbidden`
 carry the `Refusal`, a breaking change that would block the cut).
 
 Where: `Http::request` (`rs/moq-auth/src/client.rs`, the `UNAUTHORIZED || FORBIDDEN`
-branch), `admit`, and the lease driver's revalidation mapping. Update the test that asserts
-401 and 403 are the same refusal, and every caller that maps `lease::Reason` to a session
-close (relay, CLI listeners) so a forbidden re-check closes as forbidden. JS `@moq/auth` has
-no HTTP client, so nothing mirrors there.
+branch), `ask` (shared by admission and revalidation, which maps an empty grant), moq-relay's
+own `UselessGrant` mapping (`rs/moq-relay/src/auth.rs`, so an embedded decider's empty grant
+also refuses as `Forbidden`), and the lease driver's revalidation mapping. Have the refusal
+produce its `lease::Reason` directly rather than matching on the error inside the revalidation
+arm (AGENTS.md: never match on errors). Update the test asserting 401 and 403 are the same
+refusal. Relay session and stream closes stay `Unauthorized`.
 
-Public API: additive (`lease::Reason::Forbidden`). Wire: none.
+`lease::Reason` is the `end` reason the relay reports to the auth server, so `forbidden` is a
+new value on the auth HTTP contract: document it in `js/auth/src/contract.ts` and add it to
+`js/auth/src/interop.test.ts`. JS `@moq/auth` has no HTTP client, so nothing else mirrors.
+
+Public API: additive (`lease::Reason::Forbidden`). Wire: the auth HTTP contract's `end.reason`
+gains `forbidden`, which auth servers must accept; MoQ wire unchanged.
 
 ## Closes
 
@@ -30,4 +39,5 @@ Public API: additive (`lease::Reason::Forbidden`). Wire: none.
 
 ## Related
 
+- [The last error-variant matches outside moq-lite stop](/quest/m3/error-matches.md) - rewrites the same revalidation match
 - [Expose per-token live grants and peer verdicts](/quest/m3/net-token-verdicts.md) - revalidation verdicts in moq-net

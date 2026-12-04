@@ -14,10 +14,11 @@ the new parser. JS already treats both as identity (`js/publish/src/publication.
 `IDENTITY.text`, [moq-dev/moq#10579](https://github.com/moq-dev/moq/pull/10579)).
 
 Add `TextConfig::same_identity` comparing `format` and `container`, check it in
-`check_identity`, and list the text identity fields in the hang catalog draft and the
-`Rendition.config` docs.
+`check_identity`, and list the text identity fields in the hang catalog draft, the
+`Rendition.config` docs, and `rs/moq-mux/MIGRATE.md`'s identity note (which names only video
+and audio).
 
-Public API: none (a refused `set()` already exists for video and audio). Wire: none.
+Public API: additive (`hang::catalog::TextConfig::same_identity`). Wire: none.
 
 ## Closes
 

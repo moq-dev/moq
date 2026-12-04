@@ -16,7 +16,7 @@ From the 0.22 feature review ([moq-dev/moq#10382](https://github.com/moq-dev/moq
   drop the `received_reset()` re-checks in `moq-tokio` (`quic/driver/recv.rs`), `moq-uring`
   (`quic/driver/recv.rs`), and `qmux` (`session.rs`).
 - `send::Stream::poll_acked` (`streams/send.rs`) fails with `Closed` on STOP_SENDING; report
-  `Stopped(code)` and drop the drivers' follow-up `stopped()` calls (`moq-tokio`
+  `Stopped(code)` and drop the drivers' follow-up `stopped()` calls (`moq-tokio` and `moq-uring`
   `quic/driver/send.rs`).
 
 The third item (QUIC `Datagrams::send` never returning `ConnectionLost`) was fixed by

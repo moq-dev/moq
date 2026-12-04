@@ -18,14 +18,25 @@ the whole export when the rung was the last track reading. Every rung retires wh
 source's codec description changes, and the export subscribes to every cataloged video
 rendition, rungs included.
 
-Treat `NotFound` on a track the current catalog no longer lists as leaving; keep a
-`NotFound` on a still-listed track a failure. Test it through the export with a transcoded
-broadcast whose source changes codec description while the export reads only a rung.
+[drop-track-abort](/quest/m2/drop-track-abort.md) deletes the public `track::Producer::abort`
+the rung ends through (`rs/moq-transcode/src/rung.rs`), so after it a retired rung ends by
+`Drop`: readers see `Error::Dropped` (or `Unroutable` once the broadcast closed), which
+`follower::left` already counts as leaving (`Retry::Same`). So first write the regression test
+through the export, with a transcoded broadcast whose source changes codec description while
+the export reads only a rung, covering both orders: the rung ending before and after the
+replacement catalog arrives. If it passes, land the test only if no other test reaches that
+sequence, else delete this quest. If it fails, base retirement on the catalog withdrawing the
+track, never on the error the track ended with (AGENTS.md: never match on errors), so a rung
+ending before its catalog update waits for that update instead of failing the export.
 
 Decided 2026-12-04 (maintainer, `/quest-import`): ✅ m3, since it does not block the 0.22
 cut (rejected: m0).
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Delete track and datagram producer abort(err)](/quest/m2/drop-track-abort.md) - changes how a retired rung ends
 
 ## Closes
 
