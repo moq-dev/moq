@@ -957,6 +957,11 @@ fn spawn_export(
 			fragment_duration: container.fragment_duration,
 			mux_rate: container.mux_rate,
 			passthrough: container.passthrough,
+			// Every leg exporting the broadcast under one name derives the same SSRC.
+			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
+				ssrc: Some(rtp.ssrc.unwrap_or_else(|| moq_mux::container::ts::rtp::ssrc(&name))),
+				..rtp
+			}),
 			output: container.output,
 			catalog: export.catalog_format,
 			select: export.select,

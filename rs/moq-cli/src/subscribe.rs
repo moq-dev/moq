@@ -225,6 +225,9 @@ pub struct SubscribeArgs {
 	/// Write the passthrough track back out instead of muxing the media (TS only).
 	pub passthrough: bool,
 
+	/// Send the passthrough track as RTP instead of writing it to stdout (TS only).
+	pub rtp: Option<RtpArgs>,
+
 	/// The file to record to (MP4 only); the other formats write to stdout.
 	pub output: Option<std::path::PathBuf>,
 
@@ -314,6 +317,163 @@ fn log_release(release: &moq_mux::container::ts::stats::Release, message: &'stat
 		out_of_tolerance = release.out_of_tolerance,
 		"{message}"
 	);
+}
+
+/// Where and how `export ts --passthrough --rtp` sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtpArgs {
+	/// `udp://HOST:PORT`.
+	pub destination: String,
+	/// The multiplex's exact rate, in bits per second.
+	pub rate: u64,
+	/// The SSRC, by default a hash of the broadcast's name.
+	pub ssrc: Option<u32>,
+}
+
+/// The `HOST:PORT` of an `--rtp` destination, `udp://HOST:PORT` with a port other than 0.
+pub fn rtp_destination(url: &str) -> anyhow::Result<&str> {
+	let address = url
+		.strip_prefix("udp://")
+		.filter(|address| {
+			address
+				.rsplit_once(':')
+				.is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0))
+		})
+		.with_context(|| format!("--rtp takes udp://HOST:PORT with a port other than 0, not `{url}`"))?;
+	Ok(address)
+}
+
+/// `--rtp`'s datagrams, each sent [`HOLD`](moq_mux::container::ts::rtp::HOLD) after the release
+/// of its last packet.
+struct RtpSender {
+	socket: std::net::UdpSocket,
+	packetizer: moq_mux::container::ts::rtp::Packetizer,
+	queue: std::collections::VecDeque<moq_mux::container::ts::rtp::Datagram>,
+	unsent: Unsent,
+	/// The packetizer's withheld packets and anchorings, as last logged.
+	reported: (u64, u64),
+}
+
+impl RtpSender {
+	async fn open(args: &RtpArgs) -> anyhow::Result<Self> {
+		let address = rtp_destination(&args.destination)?;
+		let addr = tokio::net::lookup_host(address)
+			.await
+			.ok()
+			.and_then(|mut addrs| addrs.next())
+			.with_context(|| format!("--rtp could not resolve `{address}`"))?;
+		let socket = rtp_socket(addr).with_context(|| format!("could not open a UDP socket to {addr}"))?;
+		let ssrc = args.ssrc.context("--rtp has no SSRC")?;
+		let packetizer = moq_mux::container::ts::rtp::Packetizer::new(args.rate, ssrc)?;
+		Ok(Self {
+			socket,
+			packetizer,
+			queue: Default::default(),
+			unsent: Unsent::default(),
+			reported: (0, 0),
+		})
+	}
+
+	/// Take a run the release wrote now. Before the PCR PID is known nothing can be placed.
+	fn push(&mut self, run: &[u8], pcr_pid: Option<u16>) -> moq_mux::Result<()> {
+		let Some(pid) = pcr_pid else {
+			return Ok(());
+		};
+		self.packetizer.push(run, pid, kio::clock::now(), kio::clock::wall())?;
+		self.queue.extend(std::iter::from_fn(|| self.packetizer.pop()));
+		Ok(())
+	}
+
+	/// When the next datagram is due.
+	fn due(&self) -> Option<kio::clock::Instant> {
+		let datagram = self.queue.front()?;
+		Some(datagram.released.saturating_add(moq_mux::container::ts::rtp::HOLD))
+	}
+
+	/// Send every datagram due by now.
+	fn send_due(&mut self) {
+		let now = kio::clock::now();
+		while self.due().is_some_and(|due| due <= now) {
+			let datagram = self.queue.pop_front().expect("a datagram is due");
+			self.unsent.send(|| self.socket.send(&datagram.payload));
+		}
+	}
+
+	/// Send what is queued, each when it is due, as the source ends.
+	async fn finish(&mut self) {
+		while let Some(due) = self.due() {
+			kio::clock::sleep_until(due).await;
+			self.send_due();
+		}
+	}
+
+	/// Log the datagrams lost to the socket, and the packets withheld and anchorings, since
+	/// the last report.
+	fn report(&mut self) {
+		self.unsent.report();
+		let counts = (self.packetizer.withheld(), self.packetizer.anchors());
+		if counts != self.reported {
+			self.reported = counts;
+			tracing::info!(
+				withheld = counts.0,
+				anchors = counts.1,
+				"TS passthrough RTP placed on the PCR"
+			);
+		}
+	}
+}
+
+/// The datagrams `--rtp` could not send since it last reported them, and why the last one could
+/// not.
+#[derive(Default)]
+struct Unsent {
+	count: u64,
+	last: Option<std::io::Error>,
+}
+
+impl Unsent {
+	/// Send a datagram now with `send`, or count it lost: a full send queue or a route briefly
+	/// down loses that datagram, as the network would, not the stream, and the export never
+	/// waits on the socket. A receiver not listening yet answers with ICMP, which a connected
+	/// socket reports on its next send in place of sending it, so that send is tried once more.
+	/// The retry sends, into the void until the receiver starts, and so is not counted lost.
+	fn send(&mut self, mut send: impl FnMut() -> std::io::Result<usize>) {
+		let refused = |result: &std::io::Result<usize>| {
+			result
+				.as_ref()
+				.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+		};
+		let mut result = send();
+		if refused(&result) {
+			result = send();
+		}
+		if let Err(err) = result {
+			self.count += 1;
+			self.last = Some(err);
+		}
+	}
+
+	/// Log the datagrams lost since the last report, if any.
+	fn report(&mut self) {
+		if let Some(err) = self.last.take() {
+			let count = std::mem::take(&mut self.count);
+			tracing::warn!(count, %err, "--rtp dropped datagrams it could not send");
+		}
+	}
+}
+
+/// A UDP socket bound to an ephemeral port and connected to `addr`. It is nonblocking, and sent
+/// on directly ([`Unsent::send`]): tokio's own readiness would refuse a send until its reactor
+/// first saw the socket writable.
+fn rtp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+	let local: std::net::SocketAddr = match addr {
+		std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+		std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+	};
+	let socket = std::net::UdpSocket::bind(local)?;
+	socket.connect(addr)?;
+	socket.set_nonblocking(true)?;
+	Ok(socket)
 }
 
 impl Subscribe {
@@ -579,9 +739,13 @@ impl Subscribe {
 	}
 
 	/// Write the multiplex the broadcast's passthrough track carries, each run of packets as its
-	/// time on the source's PCR comes round.
+	/// time on the source's PCR comes round, or with `--rtp` send it.
 	async fn run_ts_passthrough(self) -> anyhow::Result<()> {
 		let mut stdout = tokio::io::stdout();
+		let mut rtp = match &self.args.rtp {
+			Some(args) => Some(RtpSender::open(args).await?),
+			None => None,
+		};
 		let release = moq_mux::container::ts::Release::new(self.source, self.catalog, self.args.max_delay).await?;
 		// The path's announcements carry it across the broadcast's returns and, with `--stitch`,
 		// onto a replacement, as they do the demultiplexed export.
@@ -596,13 +760,31 @@ impl Subscribe {
 		let mut sampled = kio::clock::now();
 		let mut reported = (0, 0, 0, 0);
 		let end = loop {
-			let run = match release.next().await {
-				Ok(Some(run)) => run,
-				Ok(None) => break Ok(()),
-				Err(err) => break Err(err),
+			let next = match rtp.as_ref().and_then(RtpSender::due) {
+				// Each datagram leaves on time whether or not a run is ready.
+				Some(due) => tokio::select! {
+					next = release.next() => Some(next),
+					() = kio::clock::sleep_until(due) => None,
+				},
+				None => Some(release.next().await),
 			};
-			stdout.write_all(&run.payload).await?;
-			stdout.flush().await?;
+			match (next, &mut rtp) {
+				(None, _) => {}
+				(Some(Ok(None)), _) => break Ok(()),
+				(Some(Err(err)), _) => break Err(err),
+				(Some(Ok(Some(run))), Some(rtp)) => {
+					if let Err(err) = rtp.push(&run.payload, release.export().pcr_pid()) {
+						break Err(err);
+					}
+				}
+				(Some(Ok(Some(run))), None) => {
+					stdout.write_all(&run.payload).await?;
+					stdout.flush().await?;
+				}
+			}
+			if let Some(rtp) = &mut rtp {
+				rtp.send_due();
+			}
 
 			if sampled.elapsed() >= moq_mux::container::ts::stats::Log::INTERVAL {
 				sampled = kio::clock::now();
@@ -613,11 +795,19 @@ impl Subscribe {
 					reported = counts;
 					log_release(&stats, "TS passthrough release clock");
 				}
+				if let Some(rtp) = &mut rtp {
+					rtp.report();
+				}
 			}
 		};
 		let stats = release.export().stats();
 		report(&stats);
 		log_release(&stats, "TS passthrough release clock");
+		// What the PCRs confirmed is sent however the source ends, as the partner leg sends it.
+		if let Some(rtp) = &mut rtp {
+			rtp.finish().await;
+			rtp.report();
+		}
 		replaced(end)
 	}
 
@@ -641,5 +831,41 @@ impl Subscribe {
 		}
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The send that reports a receiver's earlier ICMP refusal sends nothing, so it is tried
+	/// again: a receiver that started since still gets the datagram, which is not counted lost,
+	/// and one refused again is.
+	#[test]
+	fn a_refused_send_is_tried_again() {
+		let mut unsent = Unsent::default();
+		let mut tries = 0;
+		unsent.send(|| {
+			tries += 1;
+			match tries {
+				1 => Err(std::io::ErrorKind::ConnectionRefused.into()),
+				_ => Ok(1),
+			}
+		});
+		assert_eq!((tries, unsent.count), (2, 0));
+
+		let mut tries = 0;
+		unsent.send(|| {
+			tries += 1;
+			Err(std::io::ErrorKind::ConnectionRefused.into())
+		});
+		assert_eq!(
+			(tries, unsent.count),
+			(2, 1),
+			"a retry refused again sends nothing either"
+		);
+
+		unsent.send(|| Err(std::io::ErrorKind::WouldBlock.into()));
+		assert_eq!(unsent.count, 2, "a full send queue loses the datagram");
 	}
 }

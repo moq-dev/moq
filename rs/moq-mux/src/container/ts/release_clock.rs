@@ -79,7 +79,7 @@ impl Clock {
 		Ok(())
 	}
 
-	fn pid(&self) -> Option<u16> {
+	pub(super) fn pid(&self) -> Option<u16> {
 		self.declared.or(self.pmt_pcr_pid)
 	}
 
