@@ -485,6 +485,37 @@ test("polls stats only while live", async () => {
 	client.close();
 });
 
+test.each(["GetStreamStatus", "GetStats"])("stats recover after a failed %s request", async (failed) => {
+	const server = obs();
+	const client = await connect();
+	try {
+		server.bytes = 1000;
+		await client.start();
+		await clock.advance(Duration.ZERO);
+		expect(client.stats.peek()?.bytes).toBe(1000);
+
+		const handle = server.handle.bind(server);
+		server.handle = (type, data) => {
+			if (type === failed) throw [500, "sample unavailable"];
+			return handle(type, data);
+		};
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()).toBeUndefined();
+
+		server.handle = handle;
+		server.bytes = 3000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bytes).toBe(3000);
+		expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
+
+		server.bytes = 4000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bitrate).toBe(8000);
+	} finally {
+		client.close();
+	}
+});
+
 test("an empty URL credential conflicts with a separate token", async () => {
 	obs();
 	const client = await connect();
