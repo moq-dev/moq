@@ -16,8 +16,8 @@ Spike plan:
   1. `track::Info` matches the prior track's immutable info.
   2. No group is created at or past a previously declared `finish()` end.
   3. On `append_group`, either `start > prev_last_key`, or if `start == prev_last_key` (e.g. archive/deterministic replay) frame 0's hash matches `prev_frame0_hash` (note how `create_group` / archive replay of `start < prev_last_key` interacts so archive tests do not false-positive).
-- Run the full workspace Rust test suite (and check against `moq.pro`'s test suite if available) to separate real bugs from synthetic unit tests that intentionally reuse track names on one broadcast.
-- If the false-positive rate is low and catches real mistakes cleanly, land it behind `#[cfg(debug_assertions)]` (with a clear panic message pointing to `unique_track` or a fresh broadcast `Identity`); otherwise report findings and drop the prototype.
+- Run the full workspace Rust test suite (and check against `moq.pro`'s test suite if available) to separate real bugs from synthetic unit tests that intentionally reuse track names on one broadcast. Also evaluate whether to emit non-panicking diagnostics (`tracing::error!`) in multi-broadcast hosts vs `debug_assert!` in `cfg(test)` so one misbehaving publisher in a debug build never unwinds unrelated broadcasts.
+- If the false-positive rate is low and catches real mistakes cleanly, land it behind `#[cfg(debug_assertions)]` (with a clear diagnostic pointing to `unique_track` or a fresh broadcast `Identity`); otherwise report findings and drop the prototype.
 
 Public API: none. Wire: none.
 
