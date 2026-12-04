@@ -1205,8 +1205,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		const failure = new Error("audio codec failed");
 		live.fail(failure);
 		await settle();
-		// The cutoff ends the read with the failure once the subscriber reaches it.
-		await expect(subscriber.finished()).rejects.toBe(failure);
+		expect(subscriber.closed.peek()).toBe(failure);
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect((await catalog.latest())?.value.audio?.renditions.audio?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
@@ -1463,8 +1462,7 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 		subscriber = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
 		expect(encoder.out.error.peek()).toBe(failure);
-		// The cutoff ends the read with the failure once the subscriber reaches it.
-		await expect(subscriber.finished()).rejects.toBe(failure);
+		expect(subscriber.closed.peek()).toBe(failure);
 	} finally {
 		subscriber?.close();
 		encoder.close();

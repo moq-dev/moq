@@ -196,8 +196,8 @@ impl Publisher {
 	/// Finalize the track.
 	///
 	/// Consumes the publisher, releasing the splitter. The returned [`Finished`] keeps the track
-	/// and its catalog rendition published. A finish that fails ends the track with an error
-	/// instead.
+	/// and its catalog rendition published, and can still [`abort`](Finished::abort) them. A
+	/// finish that fails ends the track with an error instead.
 	pub fn finish(self) -> Result<Finished, Error> {
 		// Each publish flushed its access unit, so the splitter holds only input storage.
 		let track = match self.codecs {
@@ -218,7 +218,7 @@ impl Publisher {
 }
 
 /// A video track whose [`Producer`](super::Producer) or [`Publisher`] finished it: every frame
-/// is published, and it can still be watched, but not written to.
+/// is published, and it can still be watched or aborted, but not written to.
 ///
 /// Dropping it releases the track like dropping the producer.
 ///
@@ -236,6 +236,12 @@ impl Finished {
 	/// A watch-only handle to the track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.demand()
+	}
+
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
+	/// get the clean end instead once every group below the end finished.
+	pub fn abort(self, err: moq_net::Error) {
+		self.track.abort(err);
 	}
 }
 
@@ -498,6 +504,37 @@ mod tests {
 		// Neither is in the bitstream, so both come from the config that was probed.
 		assert_eq!(rendition.framerate, Some(30.0));
 		assert_eq!(rendition.bitrate, Some(6_000_000));
+	}
+
+	/// Finish returns a handle, so abort can still run.
+	#[tokio::test]
+	#[cfg(feature = "openh264")]
+	async fn abort_after_finish() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = encoder::Backend::Software;
+		let track = broadcast
+			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut subscriber = track.subscribe(None);
+		let mut producer = Publisher::new(
+			track,
+			catalog.reserve().with_interval(config.effective_join()),
+			config.probe().await.unwrap(),
+		)
+		.unwrap();
+		let mut encoder = Encoder::new(&config).unwrap();
+		let rgba = vec![0x80u8; 320 * 240 * 4];
+		let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
+		for encoded in encoder.encode_all(&frame).unwrap() {
+			producer.publish(&encoded).unwrap();
+		}
+
+		let finished = producer.finish().unwrap();
+		assert!(subscriber.recv_group().await.unwrap().is_some());
+		finished.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test]

@@ -418,8 +418,8 @@ impl Producer {
 	/// Drain the encoder into the track and finish it.
 	///
 	/// Consumes the producer, releasing the encoder and the bandwidth claim. The returned
-	/// [`Finished`] keeps the track and its catalog rendition published. A drain that fails ends
-	/// the track with an error instead,
+	/// [`Finished`] keeps the track and its catalog rendition published, and can still
+	/// [`abort`](Finished::abort) them. A drain that fails ends the track with an error instead,
 	/// since a clean end promises a subscriber everything the publisher produced.
 	pub async fn finish(self) -> Result<Finished, Error> {
 		let Self {

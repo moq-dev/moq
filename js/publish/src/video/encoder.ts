@@ -706,7 +706,6 @@ export class Encoder {
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
 		track.abort(cause);
-		track.close();
 	}
 
 	// Publishes the catalog for the probe: its codec string, the coded-size ceiling, and the bitrate and

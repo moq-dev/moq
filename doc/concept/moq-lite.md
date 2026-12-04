@@ -95,12 +95,8 @@ and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A publisher can
-instead be cut off, such as a replayed recording whose source failed: readers
-get its groups, then the error, but the track is not over, and a relay may
-continue it past the cutoff from another route of the same identity. Only
-moq-lite-07 carries a cutoff across a hop (`SUBSCRIBE_ABORT`); older versions
-reset instead. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. A track that fails
+aborts instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.

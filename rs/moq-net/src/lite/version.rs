@@ -310,15 +310,6 @@ impl Version {
 		)
 	}
 
-	/// Whether a subscription can be cut off with SUBSCRIBE_ABORT, so a cutoff keeps its history
-	/// across a hop. Added in lite-07; earlier versions can only reset.
-	pub(crate) fn has_abort(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
 	/// Whether announcements carry their identity and epoch, and track requests the
 	/// identity they pin. Added in lite-07. Older versions carry nothing, so the
 	/// receiving session mints an identity for each announcement.

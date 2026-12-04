@@ -200,7 +200,7 @@ test("a copy's drop past the end names nothing, as a relay past its SUBSCRIBE_EN
 	expect(await end).toBeUndefined();
 });
 
-test("a publisher's own drop and bound never cross, and a refused one records nothing", () => {
+test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
 	const local = new TrackProducer("test");
 	const requests = local.requests();
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -210,7 +210,6 @@ test("a publisher's own drop and bound never cross, and a refused one records no
 		expect(() => local.finishAt({ group: end, frame: 0 })).toThrow(ProtocolViolation);
 	}
 	expect(() => local.finish()).toThrow(ProtocolViolation);
-	expect(() => local.abortAt({ group: 2n, frame: 0 }, new Error("failed"))).toThrow(ProtocolViolation);
 
 	// An end past the drop is the publisher's: the drop is a gap before it.
 	local.finishAt({ group: 4n, frame: 0 });
@@ -225,16 +224,6 @@ test("a publisher's own drop and bound never cross, and a refused one records no
 	requests.dropGroups(1n, 2n);
 	put(local, 3n);
 	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
-
-	// A cutoff past a dropped tail is the publisher's too, and refuses a drop past it with its error.
-	const cut = new TrackProducer("test");
-	const cutRequests = cut.requests();
-	const error = new Error("cut off");
-	put(cut, 0n);
-	cutRequests.dropGroups(1n, 2n);
-	cut.abortAt({ group: 2n, frame: 0 }, error);
-	expect(() => cutRequests.dropGroups(2n, 3n)).toThrow(error);
-	expect(() => cut.abortAt({ group: 2n, frame: 0 }, error)).toThrow();
 
 	// A fill's miss past the newest group answers a reader that asked past what the source had,
 	// not the publisher: the end forgets it rather than refusing.
@@ -681,7 +670,7 @@ test("a held group drains before the track's abort", async () => {
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
 	const error = new StreamError(StreamCode.NotFound);
-	producer.halt(error);
+	producer.abort(error);
 	expect((await ordered.nextItem())?.group?.start).toBe(2n);
 	await expect(ordered.nextItem()).rejects.toBe(error);
 });

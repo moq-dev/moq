@@ -284,8 +284,8 @@ impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
 	/// A source failure is terminal, yet retained history stays reachable: subscribers
-	/// still encode it on demand until it is served or expires. The driver then ends the
-	/// track with the failure, keeping what it published, and returns it.
+	/// still encode it on demand until it is served or expires. The driver then aborts the
+	/// track with the failure and returns it.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -298,7 +298,9 @@ impl Driver {
 				// can no longer end cleanly, such as one aborted while it still retained audio.
 				let cause = moq_net::Error::Transport(failure.to_string());
 				match producer.set_active(false, now) {
-					Ok(()) => finished = producer.fail(cause).ok(),
+					Ok(()) => {
+						let _ = producer.fail(cause);
+					}
 					Err(_) => producer.abort(cause),
 				}
 				Err(failure)

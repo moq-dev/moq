@@ -879,7 +879,7 @@ impl TrackPhase {
 		}
 	}
 
-	/// Cut the track off with `err` past its newest group, unless it already finished.
+	/// End the track with `err`, unless it already finished.
 	fn abort(self, err: moq_net::Error) {
 		if let Self::Open { raw, .. } | Self::Finished(raw) = self
 			&& raw.finished().is_none()
@@ -1033,19 +1033,14 @@ impl MoqTrackProducer {
 		Ok(raw.largest().map(MoqPosition::from))
 	}
 
-	/// Cut this track off after its newest group with an application error code: readers still
-	/// get every group written, then the error, and an open group below the cutoff may still
-	/// finish. After [`Self::finish`], the end stands and this only releases the handle.
+	/// Abort this track with an application error code.
 	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
-		match &*phase {
-			// Through a clone, so a refused cutoff (one past a declared end) keeps the handle.
-			TrackPhase::Open { raw, .. } => raw.clone().abort(moq_net::Error::App(error_code))?,
-			TrackPhase::Finished(_) => {}
+		match std::mem::take(&mut *phase) {
+			TrackPhase::Open { raw, .. } | TrackPhase::Finished(raw) => raw.abort(moq_net::Error::App(error_code))?,
 			TrackPhase::Closed => return Err(MoqError::Closed),
 		}
-		*phase = TrackPhase::Closed;
 		Ok(())
 	}
 

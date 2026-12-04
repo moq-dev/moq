@@ -852,8 +852,8 @@ impl TrackStream {
 	}
 }
 
-/// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can no
-/// longer be written to.
+/// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can
+/// still be aborted, but not written to.
 ///
 /// Dropping it releases the track and its catalog rendition, as dropping the importer does.
 ///
@@ -879,6 +879,15 @@ impl Finished {
 		match &self.inner {
 			FinishedKind::Video(track) => track.name(),
 			FinishedKind::Audio(track) => track.name(),
+		}
+	}
+
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean end
+	/// instead once every group below the end finished.
+	pub fn abort(self, err: moq_net::Error) {
+		match self.inner {
+			FinishedKind::Video(track) => track.abort(err),
+			FinishedKind::Audio(track) => track.abort(err),
 		}
 	}
 }

@@ -255,10 +255,10 @@ impl Live {
 		Ok(())
 	}
 
-	/// Cut the feed off with `err` when serving the archive failed, so readers see why rather
-	/// than a dropped producer once they read what was replayed. The open group is given up.
+	/// End the feed with `err` when serving the archive failed, the open group included, so
+	/// readers see why rather than a dropped producer.
 	pub fn abort(self, err: moq_net::Error) {
-		// Held through the cutoff, which lands past the open group's key.
+		// Held through the track's abort, which ends the open group with `err` too.
 		let group = self.open.and_then(|mut open| open.feed.take());
 		let _ = self.producer.abort(err);
 		drop(group);
@@ -267,23 +267,13 @@ impl Live {
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
 		self.close(None)?;
-		match end {
-			End::Finish(at) => {
-				self.producer.finish_at(Position::new(at.group, at.frame))?;
-				// An empty group stores no object, so the replay declares it never produces what
-				// the archive holds nothing for up to the end, and the end settles over it.
-				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next().unwrap_or(0);
-				self.requests.skip_groups(from..fin);
-			}
-			End::Error(code) => {
-				// Cut off after the newest stored sequence, keeping the history an abort would
-				// refuse: the recording stopped there, though the broadcast may have gone on.
-				let err = moq_net::StreamError::from_code(code).into();
-				let at = self.reach.read().next().unwrap_or(0);
-				self.producer.abort_at(Position::group(at), err)?;
-			}
-		}
+		let End::Finish(at) = end;
+		self.producer.finish_at(Position::new(at.group, at.frame))?;
+		// An empty group stores no object, so the replay declares it never produces what the
+		// archive holds nothing for up to the end, and the end settles over it.
+		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
+		let from = self.reach.read().next().unwrap_or(0);
+		self.requests.skip_groups(from..fin);
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;
 		}
@@ -849,41 +839,5 @@ mod tests {
 			.unwrap();
 		assert_eq!(end, None);
 		finish(group, end).unwrap();
-	}
-
-	/// A replay cut off past a newest group whose head was pruned, so the feed never created it,
-	/// settles its track while the fills still serve the history: a local cutoff owes nothing
-	/// below it. https://github.com/moq-dev/moq/issues/10481 covers the clean end, which still
-	/// waits.
-	#[tokio::test(start_paused = true)]
-	async fn a_cutoff_past_a_pruned_newest_group_settles() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast.create_track("live", track::Info::default()).unwrap();
-		let mut live = Live::new(track.clone(), track.requests());
-		let frame = |payload: &str| Frame {
-			timestamp: None,
-			payload: payload.to_string().into(),
-		};
-		// Group 5's head was pruned: its object starts at frame 2, so the feed drops it.
-		live.push(
-			&[Arc::new(Object {
-				frame_start: 2,
-				entries: vec![Entry {
-					sequence: 5,
-					frames: vec![frame("c")],
-					end: None,
-				}],
-			})],
-			0,
-		)
-		.unwrap();
-		live.end(End::Error(64 + 7)).unwrap();
-		let closed = kio::clock::timeout(std::time::Duration::from_secs(10), track.closed())
-			.await
-			.expect("the track settles");
-		assert!(
-			matches!(closed, Err(moq_net::Error::Stream(moq_net::StreamError::App(7)))),
-			"{closed:?}"
-		);
 	}
 }

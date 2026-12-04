@@ -561,25 +561,6 @@ export function hasSkip(version: Version): boolean {
 }
 
 /**
- * Whether a subscription can be cut off with SUBSCRIBE_ABORT, so a cutoff keeps its history
- * across a hop. Added in lite-07; earlier versions can only reset.
- */
-export function hasAbort(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
-/**
  * The timescale the wire carries for a track with `timescale`, or `undefined` when its frames
  * and datagrams carry no timestamp. Lite-05 and lite-06 always carry one, so an untimed track
  * declares milliseconds there and its frames and datagrams carry 0, which receivers drop.

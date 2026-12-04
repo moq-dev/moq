@@ -654,7 +654,7 @@ impl TrackEntry {
 				) =>
 			{
 				tracing::warn!(group = hdr.key, "group past the declared end of track");
-				let _ = producer.clone().halt(Error::ProtocolViolation);
+				let _ = producer.clone().abort(Error::ProtocolViolation);
 				return Err(Error::ProtocolViolation);
 			}
 			// A whole copy the cache already holds refuses this one. Its span, as any copy that
@@ -1144,7 +1144,7 @@ impl SubscriptionCleanup {
 			if entry.tail.read().is_ended() {
 				let _ = producer.finish_shared();
 			}
-			let _ = producer.halt(err.clone());
+			let _ = producer.abort(err.clone());
 		}
 	}
 }
@@ -4394,7 +4394,7 @@ mod tests {
 		assert_eq!(fetches.polled - polled, 2);
 		assert_eq!(fetches.held.len(), 1);
 		assert!(fetches.held.contains_key(&3));
-		track.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		fetches.poll(&sub, start, &waiter);
 		assert!(fetches.held.is_empty(), "closure releases all remaining held groups");
 	}
@@ -7561,68 +7561,6 @@ mod tests {
 		);
 	}
 
-	/// A lite-07 recovery answered with an empty start owes its fill until the request ends:
-	/// a SUBSCRIBE_ABORT may still follow, and its cutoff's error answers the fill.
-	#[kio::test]
-	async fn an_empty_recovery_start_waits_for_its_cutoff() {
-		let version = Version::Lite07;
-		let start = lite::SubscribeResponse::Start(lite::SubscribeStart {
-			id: 0,
-			start: None,
-			largest: lite::Edge::Unknown,
-		});
-		let abort = lite::SubscribeResponse::Abort(lite::SubscribeAbort {
-			group: 4,
-			error: crate::StreamError::App(7),
-		});
-		let waiter = kio::Waiter::noop();
-		for (responses, ended) in [(vec![start.clone()], false), (vec![start, abort], true)] {
-			let responses = encode_responses(version, responses);
-			let session = match ended {
-				true => crate::lite::test_transport::ScriptedSession::eof(responses),
-				false => crate::lite::test_transport::ScriptedSession::new(responses),
-			};
-			let serve = serve_over(session, version);
-			let copy = crate::track::Producer::new(
-				std::sync::Arc::new(crate::broadcast::Info::default()),
-				"video",
-				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
-			);
-			let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
-			// The first poll establishes the subscription, which may already read its answer.
-			let mut polled = recovery.poll(&waiter);
-			if polled.is_pending() {
-				polled = recovery.poll(&waiter);
-			}
-			match ended {
-				false => {
-					assert!(polled.is_pending());
-					assert!(recovery.fresh().is_empty(), "answered early: {:?}", recovery.fresh());
-				}
-				true => {
-					let Poll::Ready(Ok(refused)) = polled else {
-						panic!("the request ended: {polled:?}");
-					};
-					let refused: Vec<_> = refused
-						.iter()
-						.map(|(groups, refusal)| (groups.clone(), refusal.error()))
-						.collect();
-					// Below the cutoff the empty start answers NotFound at the FIN; past it, the cutoff's error.
-					assert!(
-						matches!(
-							refused[..],
-							[
-								(ref below, Error::Stream(crate::StreamError::NotFound)),
-								(ref past, Error::Stream(crate::StreamError::App(7))),
-							] if *below == (2..4) && *past == (4..6)
-						),
-						"{refused:?}"
-					);
-				}
-			}
-		}
-	}
-
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
 	/// it opened land. Nothing names a key after that FIN, so one that never lands is given up
 	/// after the grace, even when no max delay bounds the copy's own.
@@ -10431,7 +10369,7 @@ mod tests {
 				// abort after the dynamic-request poll returned Pending.
 				serving.dynamic = other.requests();
 			}
-			serving.serving.clone().halt(Error::ProtocolViolation).unwrap();
+			serving.serving.clone().abort(Error::ProtocolViolation).unwrap();
 			assert!(matches!(
 				serving.poll(&h.serve, &kio::Waiter::noop()),
 				Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation))
@@ -10506,7 +10444,7 @@ mod tests {
 				panic!("{version:?} {ended:?}: the tail must hand the track back");
 			};
 			let track = serving.serving.clone();
-			serving.serving.halt(err).unwrap();
+			serving.serving.abort(err).unwrap();
 			let outcome = track.poll_closed(&kio::Waiter::noop());
 			match ended {
 				Some(true) => assert!(matches!(outcome, Poll::Ready(Ok(()))), "{version:?}: {outcome:?}"),
@@ -15373,7 +15311,7 @@ impl FinishedServe {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
 				if let Some(serving) = self.serving.take() {
 					serve.close_if_ending();
-					let _ = serving.halt(Error::from_transport(err));
+					let _ = serving.abort(Error::from_transport(err));
 				}
 				return Poll::Ready(());
 			}
@@ -15579,7 +15517,9 @@ impl TrackServeRun {
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop.serving.halt(Error::Stream(crate::StreamError::Unauthorized));
+				let _ = serve_loop
+					.serving
+					.abort(Error::Stream(crate::StreamError::Unauthorized));
 				// Reset rather than finish, so the publisher reads a revocation instead of
 				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
@@ -15603,7 +15543,7 @@ impl TrackServeRun {
 		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
 		// Each fetch in flight resets itself as it drops, seeing the denial.
 		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.halt(Error::Stream(crate::StreamError::Unauthorized));
+			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
 		}
 	}
 }
@@ -15859,8 +15799,7 @@ impl TrackServeRun {
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
-							// Before lite-05: nothing but the live subscription fills a group. A copy cut
-							// off is kept too, as its fills still serve the history below the cutoff.
+							// Before lite-05: nothing but the live subscription fills a group.
 							if self.serve.subscriber.version.has_track_stream() {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
@@ -15888,7 +15827,7 @@ impl TrackServeRun {
 								datagrams.end(Err(err.clone()));
 							}
 							self.serve.close_if_ending();
-							let _ = serve_loop.serving.halt(err);
+							let _ = serve_loop.serving.abort(err);
 						}
 					}
 					// Nobody reads the stream track: a datagram reader left behind asks again.
@@ -16719,13 +16658,9 @@ impl ServeLoop {
 			// still in flight. Record it on this segment's producer so
 			// consumers learn the boundary early; the tail then waits for
 			// the groups below it.
-			// SUBSCRIBE_ABORT does the same for where the publisher was cut off (lite-07 only),
-			// which the copy's readers reach as the error rather than the end.
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group })
-			| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. }) => {
-				let group = *group;
+			lite::SubscribeResponse::End(end) => {
 				if active.end.is_some() {
-					tracing::warn!(track = %serve.name, group, "duplicate subscribe finish");
+					tracing::warn!(track = %serve.name, group = end.group, "duplicate subscribe finish");
 					return Err(Error::ProtocolViolation);
 				}
 				// Lower groups may still be on the wire, behind a higher
@@ -16737,17 +16672,13 @@ impl ServeLoop {
 				// still in flight: the FIN finishes the track. Later
 				// drafts made it exclusive, so a contradicting end is the
 				// publisher's violation.
-				if serve.subscriber.version != Version::Lite05 {
-					let cut = match &msg {
-						lite::SubscribeResponse::Abort(abort) => Some(Error::from(abort.error.clone())),
-						_ => None,
-					};
-					if let Err(err) = self.serving.bound_at(Position::group(group), cut) {
-						tracing::warn!(track = %serve.name, group, %err, "subscribe end below a received group");
-						return Err(Error::ProtocolViolation);
-					}
+				if serve.subscriber.version != Version::Lite05
+					&& let Err(err) = self.serving.finish_at(Position::group(end.group))
+				{
+					tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
+					return Err(Error::ProtocolViolation);
 				}
-				active.end = Some(lite::SubscribeEnd { group });
+				active.end = Some(end.clone());
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
 				// than at a FIN, while demand and responses keep flowing.
 				if serve.subscriber.version.keeps_subscribe_open() {
@@ -18329,12 +18260,13 @@ impl kio::Task for SubFillRun {
 					match res {
 						Recv::Message(lite::SubscribeResponse::Start(start)) if !*started && start.id == 0 => {
 							*started = true;
-							// No group there: accounted for now, but answered once the stream ends, so a
-							// SUBSCRIBE_ABORT still on its way gives the cutoff's error instead.
-							if start.start.is_none_or(|s| s > key)
-								&& let Ok(mut tail) = self.tail.write()
-							{
-								tail.account(key..key.saturating_add(1), now);
+							if start.start.is_none_or(|s| s > key) {
+								if let Ok(mut tail) = self.tail.write() {
+									tail.account(key..key.saturating_add(1), now);
+								}
+								if let Some(req) = self.take_unaccepted() {
+									req.reject(Error::Stream(crate::StreamError::NotFound));
+								}
 							}
 						}
 						// A lite-07 drop answers this request alone: it will not deliver the groups,
@@ -18380,22 +18312,14 @@ impl kio::Task for SubFillRun {
 								req.skip();
 							}
 						}
-						// Past a cutoff the group may exist elsewhere, so the fill fails with the cutoff's
-						// error rather than as not found.
-						Recv::Message(
-							msg @ (lite::SubscribeResponse::End(lite::SubscribeEnd { group })
-							| lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, .. })),
-						) if !*ended => {
+						Recv::Message(lite::SubscribeResponse::End(end)) if !*ended => {
 							*ended = true;
-							if group <= key {
+							if end.group <= key {
 								if let Ok(mut tail) = self.tail.write() {
 									tail.account(key..key.saturating_add(1), now);
 								}
 								if let Some(req) = self.take_unaccepted() {
-									req.reject(match msg {
-										lite::SubscribeResponse::Abort(abort) => abort.error.clone().into(),
-										_ => Error::Stream(crate::StreamError::NotFound),
-									});
+									req.reject(Error::Stream(crate::StreamError::NotFound));
 								}
 							}
 						}

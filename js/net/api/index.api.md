@@ -757,6 +757,7 @@ export namespace Track {
 		wantedChanged(): Promise<bigint | undefined>;
 	}
 	export interface Finished {
+		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
 		info(): Promise<Track.Info>;
@@ -828,7 +829,6 @@ export namespace Track {
 	export class Producer {
 		constructor(name: string);
 		abort(error: Error): void;
-		abortAt(at: Track.Position, error: Error): void;
 		accept(info?: Track.InfoInit): this;
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;

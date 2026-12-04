@@ -226,8 +226,7 @@ func (t *TrackProducer) Largest() (*Position, error) {
 	return t.inner.Largest()
 }
 
-// Abort cuts the track off after its newest group with an application error code: readers
-// still get every group written, then the error. After Finish, the end stands.
+// Abort closes the track with an application error code.
 func (t *TrackProducer) Abort(errorCode uint16) error {
 	return t.inner.Abort(errorCode)
 }

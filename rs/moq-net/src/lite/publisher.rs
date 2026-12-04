@@ -3616,7 +3616,7 @@ mod test {
 		// With no more groups ready yet, the declared boundary surfaces even though the
 		// track isn't finished (group 6 is still outstanding).
 		match recv_next(&mut subscriber, true).await.unwrap() {
-			Recv::Boundary(Boundary::End(7)) => {}
+			Recv::Boundary(end) => assert_eq!(end.group, 7),
 			_ => panic!("expected the future boundary"),
 		}
 
@@ -3634,37 +3634,6 @@ mod test {
 		match recv_next(&mut subscriber, false).await.unwrap() {
 			Recv::Finished => {}
 			_ => panic!("expected finished once the boundary is reached"),
-		}
-	}
-
-	/// Without SUBSCRIBE_ABORT on the wire, a cutoff is never sent as a clean boundary, which
-	/// the subscriber would keep as the track's end: a local cutoff, reached at once, resets,
-	/// and a range capped below it stays open.
-	#[kio::test]
-	async fn recv_next_resets_at_a_cutoff_without_subscribe_abort() {
-		use futures::FutureExt;
-
-		for (abort, capped) in [(false, false), (true, false), (false, true)] {
-			let mut producer = track_producer("test");
-			let subscriber = producer.subscribe(None);
-			// A range that stops short of the cutoff is owed no error, nor told of it.
-			let mut subscriber = match capped {
-				true => subscriber.with_range(..3),
-				false => subscriber,
-			};
-			producer.abort_at(track::Position::group(7), Error::App(7)).unwrap();
-			let next = |subscriber: &mut track::Subscriber| {
-				kio::wait(|waiter| poll_recv_next(subscriber, Admit::All, true, abort, waiter)).now_or_never()
-			};
-			match next(&mut subscriber) {
-				Some(Ok(Recv::Boundary(Boundary::Abort(7, StreamError::App(7))))) if abort => {}
-				None if capped => {}
-				Some(Err(Error::App(7))) if !abort && !capped => {}
-				other => panic!(
-					"abort={abort} capped={capped}: unexpected {:?}",
-					other.map(|res| res.map(|recv| matches!(recv, Recv::Finished)))
-				),
-			}
 		}
 	}
 
@@ -4893,49 +4862,14 @@ impl Stamp {
 )]
 enum Recv {
 	Group(group::Consumer),
-	Boundary(Boundary),
+	Boundary(lite::SubscribeEnd),
 	Finished,
-}
-
-/// The track's bound as the subscription forwards it.
-#[derive(Debug)]
-enum Boundary {
-	/// SUBSCRIBE_END: the track's clean end, for good.
-	End(u64),
-	/// SUBSCRIBE_ABORT: where the publisher was cut off.
-	Abort(u64, StreamError),
-}
-
-impl Boundary {
-	/// The exclusive final group.
-	fn group_mut(&mut self) -> &mut u64 {
-		match self {
-			Self::End(group) | Self::Abort(group, _) => group,
-		}
-	}
-
-	fn response(self) -> lite::SubscribeResponse {
-		match self {
-			Self::End(group) => lite::SubscribeResponse::End(lite::SubscribeEnd { group }),
-			Self::Abort(group, error) => lite::SubscribeResponse::Abort(lite::SubscribeAbort { group, error }),
-		}
-	}
 }
 
 /// The group boundary SUBSCRIBE_END carries. Lite cannot name a frame, so a mid-group end
 /// rounds up past its group, whose own stream FIN says where it stops.
 fn final_key(end: track::Position) -> u64 {
 	end.final_key().unwrap_or(u64::MAX)
-}
-
-/// Where a finished read stopped: its clean end, or the cutoff it reached, which bounds what
-/// the subscription is owed the same way.
-fn finished_at(track: &mut track::Subscriber) -> Option<track::Position> {
-	match track.poll_finished(&kio::Waiter::noop()) {
-		Poll::Ready(Ok(fin)) => Some(fin),
-		Poll::Ready(Err(_)) => track.cutoff().map(|(at, _)| at),
-		Poll::Pending => None,
-	}
 }
 
 /// Poll a single [`track::Subscriber`] for the next group (cap-aware, as an arrival read).
@@ -4954,14 +4888,10 @@ fn finished_at(track: &mut track::Subscriber) -> Option<track::Position> {
 /// [`Recv::Boundary`] in an idle moment (after groups), so the caller can send
 /// SUBSCRIBE_END as soon as the ending is known rather than waiting for the live edge to reach
 /// it. The caller clears `emit_boundary` after the first boundary so it fires once.
-///
-/// When `abort` is set, a cutoff goes out as SUBSCRIBE_ABORT, and reaching it finishes like a
-/// clean end. Otherwise reaching it is the error, which resets.
 fn poll_recv_next(
 	track: &mut track::Subscriber,
 	admit: Admit,
 	emit_boundary: bool,
-	abort: bool,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Recv, Error>> {
 	{
@@ -4975,26 +4905,13 @@ fn poll_recv_next(
 		match next {
 			Poll::Ready(Ok(Some(group))) => return Poll::Ready(Ok(Recv::Group(group))),
 			Poll::Ready(Ok(None)) => groups_finished = true,
-			Poll::Ready(Err(_)) if abort && track.reached_cutoff() => groups_finished = true,
 			Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 			Poll::Pending => {}
 		}
 		// No live data ready: report the boundary (if declared) before signalling Finished, so a
 		// future boundary reaches the subscriber while the trailing groups are still in flight.
 		if emit_boundary && let Poll::Ready(res) = track.poll_finished(waiter) {
-			let boundary = match (res, track.cutoff()) {
-				(Ok(end), _) => Some(Boundary::End(final_key(end))),
-				(Err(_), Some((at, err))) if abort => Some(Boundary::Abort(final_key(at), StreamError::from(&err))),
-				// Without SUBSCRIBE_ABORT on the wire, a cutoff is only the reset reaching it. No
-				// end goes out, which the subscriber would keep as the track's, nor a bare FIN, which
-				// it takes as a violation: a range capped below it stays open until it is widened to
-				// reach the reset, or cancelled.
-				(Err(_), Some(_)) => return Poll::Pending,
-				(Err(err), None) => return Poll::Ready(Err(err)),
-			};
-			if let Some(boundary) = boundary {
-				return Poll::Ready(Ok(Recv::Boundary(boundary)));
-			}
+			return Poll::Ready(res.map(|end| Recv::Boundary(lite::SubscribeEnd { group: final_key(end) })));
 		}
 		if groups_finished {
 			return Poll::Ready(Ok(Recv::Finished));
@@ -5006,7 +4923,7 @@ fn poll_recv_next(
 /// The async form of [`poll_recv_next`], for callers with nothing else to poll.
 #[cfg(test)]
 async fn recv_next(track: &mut track::Subscriber, emit_boundary: bool) -> Result<Recv, Error> {
-	kio::wait(|waiter| poll_recv_next(track, Admit::All, emit_boundary, true, waiter)).await
+	kio::wait(|waiter| poll_recv_next(track, Admit::All, emit_boundary, waiter)).await
 }
 
 /// Bound `group` to what this subscription asked for, or `None` when it cannot be served
@@ -5765,7 +5682,7 @@ enum Single {
 		skipped: RangeMap<u64, Hole>,
 		/// The track's end, declared meanwhile. A SUBSCRIBE_END ahead of the START says no group
 		/// was served, so it waits for the start, or goes out alone once none can arrive.
-		held_end: Option<lite::SubscribeResponse>,
+		held_end: Option<lite::SubscribeEnd>,
 	},
 	/// Reported: delivery starts at this group.
 	Started(u64),
@@ -6994,8 +6911,7 @@ impl TrackRun {
 			(Some(_), None) => Admit::None,
 			(Some(_), Some(waiting)) => Admit::Above(waiting),
 		};
-		let abort = self.ctx.version.has_abort();
-		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, abort, waiter);
+		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
 		// With nothing left to hand out, no group that gave way waits unread.
 		if polled.is_pending() && matches!(admit, Admit::Best) {
 			self.gave_way = false;
@@ -7056,7 +6972,7 @@ impl TrackRun {
 						}
 					}
 				}
-				Recv::Boundary(mut boundary) => {
+				Recv::Boundary(mut end) => {
 					// The track declared its exclusive final key. Forward it now,
 					// even if trailing groups (below it) are still in flight, then
 					// keep serving them until the live edge reaches the boundary.
@@ -7067,8 +6983,8 @@ impl TrackRun {
 					// the stream's own end is dropped, and no later datagram is sent. Keys below
 					// that end stay open, since the stream's groups may be in flight.
 					if let Some(datagrams) = self.datagrams.take() {
-						let (combined, span) = datagrams.settle(*boundary.group_mut());
-						*boundary.group_mut() = combined;
+						let (combined, span) = datagrams.settle(end.group);
+						end.group = combined;
 						if let Some(span) = span {
 							let hole = Hole::Drop;
 							match self.answer.is_unresolved() {
@@ -7079,10 +6995,9 @@ impl TrackRun {
 							}
 						}
 					}
-					let end = boundary.response();
 					match &mut self.answer {
 						Answer::Single(Single::Waiting { held_end, .. }) => *held_end = Some(end),
-						_ => writer.buffer(&end)?,
+						_ => writer.buffer(&lite::SubscribeResponse::End(end))?,
 					}
 				}
 				Recv::Finished => {
@@ -7113,7 +7028,7 @@ impl TrackRun {
 					let mut answered = false;
 					if self.ctx.version.keeps_subscribe_open()
 						&& self.answer.is_unresolved()
-						&& let Some(fin) = finished_at(&mut self.track)
+						&& let Poll::Ready(Ok(fin)) = self.track.poll_finished(&kio::Waiter::noop())
 					{
 						match final_key(fin) {
 							0 => self.answer_empty(),
@@ -7132,7 +7047,7 @@ impl TrackRun {
 						if let Answer::Single(Single::Waiting { held_end, .. }) = &mut self.answer
 							&& let Some(end) = held_end.take()
 						{
-							writer.buffer(&end)?;
+							writer.buffer(&lite::SubscribeResponse::End(end))?;
 						}
 						return Poll::Ready(Ok(ControlFlow::Break(())));
 					}
@@ -7428,7 +7343,7 @@ impl TrackRun {
 			// `SubStream::owed`), so there is nothing to drop.
 			return Ok(false);
 		};
-		let Some(fin) = finished_at(&mut self.track) else {
+		let Poll::Ready(Ok(fin)) = self.track.poll_finished(&kio::Waiter::noop()) else {
 			// A track closed without a final key sent no SUBSCRIBE_END, so the subscriber
 			// owes itself no range either.
 			return Ok(false);
@@ -7734,7 +7649,7 @@ impl TrackRun {
 				self.name_skipped(start, &skipped, writer)?;
 				// An end declared while this start was held follows it.
 				if let Some(end) = held_end {
-					writer.buffer(&end)?;
+					writer.buffer(&lite::SubscribeResponse::End(end))?;
 				}
 				return Ok(());
 			}
@@ -14381,26 +14296,6 @@ mod serve_group_test {
 		}
 	}
 
-	/// A lite-07 cutoff bounds what the subscription is owed as an end does: the keys below it
-	/// never served, past the newest group included, are dropped once it is reached.
-	#[kio::test]
-	async fn a_cutoff_drops_the_keys_never_served() {
-		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
-		let subscriber = track.subscribe(None);
-		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-		write_group(&mut track, 0, 0);
-		write_group(&mut track, 2, 2);
-		track.abort_at(track::Position::group(4), Error::App(7)).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		// Delivery starts at the newest group, so those below it are named too.
-		assert_eq!(drops(&mut writer, &log, version).await, [(0, 1), (3, 3)]);
-	}
-
 	/// An upstream DROP is forwarded while the track is still live, and the end sweep
 	/// does not name it again.
 	#[kio::test]
@@ -18152,7 +18047,7 @@ mod tests {
 						}
 					};
 					assert_eq!(keys, expected, "{version}, start={start:?}");
-					track.halt(Error::Stream(StreamError::Cancel)).unwrap();
+					track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				}
 			}
 		}

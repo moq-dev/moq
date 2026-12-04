@@ -55,7 +55,7 @@ async function forward(input: BroadcastConsumer): Promise<BroadcastProducer> {
 			for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) out.writeFrame(frame);
 			out.finish();
 		}
-	})().catch((err: unknown) => video.halt(err instanceof Error ? err : new Error(String(err))));
+	})().catch((err: unknown) => video.abort(err instanceof Error ? err : new Error(String(err))));
 	return copy;
 }
 

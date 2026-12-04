@@ -1486,30 +1486,35 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and cut the track off with `err` past its newest group
-	/// ([`moq_net::track::Producer::abort`]), for a source that failed after producing media worth
-	/// keeping.
+	/// Flush any buffered frames, then abort the track with `err`
+	/// ([`moq_net::track::Producer::abort`]) and release its catalog rendition, for a source that
+	/// failed after producing media. The producer stays a dead handle, refusing every write.
 	///
-	/// Unlike [`abort`](Self::abort), the buffered frames and the open group are kept too; a
-	/// reader reaching the cutoff gets `err` instead of the end of stream. Over IETF
-	/// moq-transport, a remote subscriber is told only of a generic internal error.
-	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
-		self.end_with(Some(err))?;
-		Ok(Finished { producer: self })
+	/// Unlike [`abort`](Self::abort), the buffered frames are written first, so a local reader
+	/// already draining gets them before `err`. A reader joining later, or one behind a relay
+	/// whose groups were still in flight, gets `err`.
+	pub fn fail(&mut self, err: moq_net::Error) -> crate::Result<()> {
+		self.end_with(Some(err))
 	}
 
-	/// Flush and end the track cleanly, or cut it off with `err`, for an owner that keeps this
-	/// producer.
+	/// Flush and end the track, cleanly or aborted with `err`, for an owner that keeps this producer.
+	/// An aborted track releases its rendition: nobody can subscribe to it, so the catalog stops
+	/// advertising it while the owner still holds this producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group ends with the cause rather than staying open.
 			let _ = self.inner.clone().abort(cause.reason());
+			self.rendition = None;
 			return Err(cause);
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => self.inner.clone().abort(err)?,
+			Some(err) => {
+				let aborted = self.inner.clone().abort(err);
+				self.rendition = None;
+				aborted?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -1524,28 +1529,24 @@ where
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
 	pub(crate) fn end(&mut self) -> crate::Result<()> {
-		if self.inner.finished().is_some() || self.inner.cutoff().is_some() || self.inner.is_closed() {
+		if self.inner.finished().is_some() || self.inner.is_closed() {
 			return Ok(());
 		}
 		self.end_with(None)
 	}
 
-	/// Give up the open group and cut the track off after it with `err`
-	/// ([`moq_net::track::Producer::abort`]).
+	/// Abort the track and any open group with the given error.
 	///
-	/// The counterpart to [`Self::finish`] for a failed teardown: consumers read every group
-	/// written before it, then observe `err` instead of the generic
-	/// [`moq_net::Error::Dropped`] a bare drop surfaces, so the real cause (a disconnect, a
-	/// decode failure) reaches them. Any buffered frames are discarded, not flushed. Consumes
-	/// the producer.
+	/// The counterpart to [`Self::finish`] for a failed teardown: consumers observe
+	/// `err` instead of the generic [`moq_net::Error::Dropped`] a bare drop surfaces,
+	/// so the real cause (a disconnect, a decode failure) reaches them. Any buffered
+	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		// Held through the cutoff, which lands past the open group's key.
+		// Held through the track's abort, which ends the open group with `err` too.
 		let group = self.take_group();
 		let _ = self.inner.abort(err);
-		if let Some(group) = group {
-			group.abort();
-		}
+		drop(group);
 	}
 
 	/// Create a consumer for this track.
@@ -1598,6 +1599,12 @@ where
 	/// [`Producer::estimate`].
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.producer.estimate()
+	}
+
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished.
+	pub fn abort(self, err: moq_net::Error) {
+		self.producer.abort(err);
 	}
 }
 
@@ -1962,6 +1969,22 @@ mod tests {
 		);
 	}
 
+	/// A failed rendition leaves the catalog at once, even while its owner keeps the producer: its
+	/// track is aborted, so nobody could subscribe to it.
+	#[test]
+	fn a_failed_rendition_leaves_the_catalog() {
+		let (_broadcast, catalog, tracks) = renditions(&["failed", "live"]);
+		let Ok([mut failed, _live]) = <[_; 2]>::try_from(tracks) else {
+			unreachable!("two renditions")
+		};
+		failed.write(frame(1_000_000, true)).unwrap();
+		failed.fail(moq_net::Error::App(7)).unwrap();
+		let renditions = catalog.snapshot().video.renditions;
+		assert!(!renditions.contains_key("failed"));
+		assert!(renditions.contains_key("live"));
+		assert!(failed.write(frame(2_000_000, true)).is_err());
+	}
+
 	/// A finished rendition may be kept around, but its media stops holding the others back.
 	#[test]
 	fn a_finished_rendition_stops_holding_others_back() {
@@ -1974,30 +1997,6 @@ mod tests {
 
 		live.write(frame(1_000_000, true)).unwrap();
 		assert_eq!(catalog.snapshot().video.renditions["live"].delay, None);
-	}
-
-	/// A rendition cut off by a failure is already ended: an owner about to drop it ends it
-	/// without trying to finish it too.
-	#[test]
-	fn a_cut_off_rendition_is_already_ended() {
-		let (_broadcast, _catalog, tracks) = renditions(&["failed"]);
-		let Ok([mut failed]) = <[_; 1]>::try_from(tracks) else {
-			unreachable!("one rendition")
-		};
-		failed.write(frame(1_000_000, true)).unwrap();
-		// A newest group aborted unfinished still holds its key, so the cutoff lands past it.
-		let newest = failed
-			.inner
-			.append_group(moq_net::frame::Frame::new(
-				Timestamp::from_secs(5).unwrap(),
-				Bytes::from_static(b"x"),
-			))
-			.unwrap();
-		let at = newest.start + 1;
-		drop(newest);
-		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
-		assert_eq!(failed.cutoff(), Some(moq_net::track::Position::group(at)));
-		failed.end().unwrap();
 	}
 
 	/// A passthrough producer claims nothing until the first window closes, then

@@ -51,7 +51,7 @@ async function forward(
 			}
 		}
 	})()
-		.catch((err: unknown) => video.halt(asError(err)))
+		.catch((err: unknown) => video.abort(asError(err)))
 		.finally(() => writer.close());
 	return { copy, video };
 }
@@ -146,7 +146,7 @@ test("a violation on a forwarded track ends only that track downstream", async (
 		(await c.badReader.recvGroup())?.close();
 
 		// Another session's verdict on the track, as a group past its declared end gives.
-		defined(c.copies.get("bad")).halt(new ProtocolViolation("upstream broke the track"));
+		defined(c.copies.get("bad")).abort(new ProtocolViolation("upstream broke the track"));
 		malformedTrack(await c.badReader.recvGroup().catch((err: unknown) => err));
 		await c.goodFlows(0n);
 	} finally {

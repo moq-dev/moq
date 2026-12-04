@@ -114,8 +114,8 @@ impl ReadyWait {
 	}
 }
 
-/// Closing a broadcast cuts its open tracks off past their newest group, so like a track that
-/// declared its end, each keeps taking groups below it, and a group's ready wait lasts until the
+/// Closing a broadcast ends its open tracks' groups and so their ready waits, but a track
+/// that declared its end keeps taking groups below it, so its group's wait lasts until the
 /// group itself ends.
 #[test]
 fn group_ready_across_a_broadcast_close() {
@@ -133,18 +133,25 @@ fn group_ready_across_a_broadcast_close() {
 	let (mut open_wait, mut declared_wait) = (ReadyWait::park(open_group), ReadyWait::park(declared_group));
 
 	assert_eq!(moq_publish_close(broadcast), 0);
-	// The close cuts the open track off past its newest group, as the declared end already
-	// bounds the other: either group below it stays open until its own writer ends it.
+	assert!(open_wait.woken() && open_wait.poll(), "the close ends the group");
 	let payload = b"late";
-	for (group, wait) in [(open_group, &mut open_wait), (declared_group, &mut declared_wait)] {
-		assert!(!wait.poll(), "a group below the bound stays open");
-		assert_eq!(
-			unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(0)) },
-			0
-		);
-		assert_eq!(moq_publish_group_finish(group), 0);
-		assert!(wait.woken() && wait.poll());
-	}
+	assert!(
+		unsafe { moq_publish_group_frame(open_group, payload.as_ptr(), payload.len(), &micros(0)) } < 0,
+		"the next write reports why"
+	);
+	assert!(!declared_wait.poll(), "a declared-end track's group stays open");
+	assert_eq!(
+		unsafe { moq_publish_group_frame(declared_group, payload.as_ptr(), payload.len(), &micros(0)) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(declared_group), 0);
+	assert!(declared_wait.woken() && declared_wait.poll());
+
+	assert_eq!(
+		moq_publish_group_abort(open_group),
+		0,
+		"the close already ended the group; this only releases its handle"
+	);
 	assert_eq!(moq_origin_close(origin), 0);
 }
 

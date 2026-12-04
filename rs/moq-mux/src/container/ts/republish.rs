@@ -306,8 +306,8 @@ impl Finished {
 		self.import.stats()
 	}
 
-	/// Abort with `err` rather than dropping. Every media track already finished, so it keeps its
-	/// clean end.
+	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
+	/// every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.import.abort(err);
 	}

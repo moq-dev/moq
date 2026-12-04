@@ -144,7 +144,7 @@ test("a track leaving the table is removed", async () => {
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+a", "+b", "synced"]);
 	broadcast.removeTrack("a");
-	b.halt(new Error("aborted"));
+	b.abort(new Error("aborted"));
 	expect(await tracks.drain()).toEqual(["-a", "-b"]);
 });
 

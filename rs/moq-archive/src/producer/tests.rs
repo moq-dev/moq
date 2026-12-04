@@ -499,6 +499,8 @@ async fn changed_properties_fail_the_resume() {
 		),
 		"{err}"
 	);
+	// The refused run recorded nothing, so the stored end still stands.
+	assert!(end(&store, "video").await.is_some());
 }
 
 /// A prefix in another format version, such as one a main build wrote before the format shipped,
@@ -745,33 +747,9 @@ async fn markers_wait_for_the_listing_to_end() {
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 1000, frame: 2 }))
 	);
-	// An error end is recorded, and the broadcast still completes.
-	assert_eq!(end(&store, "audio").await, Some(End::Error(64 + 7)));
-	assert!(complete(&store).await);
-}
-
-/// A track cut off with an error records that error, though every group below the cutoff stays.
-#[tokio::test(start_paused = true)]
-async fn a_cutoff_records_its_error() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let mut video = broadcast.create_track("video", timed()).unwrap();
-	let task = spawn(&store, &broadcast, config());
-	subscribed(&video).await;
-	group(&video, &[(0, "a")]);
-	group(&video, &[(1000, "b")]);
-	video.abort_at(Position::group(1001), moq_net::Error::App(7)).unwrap();
-	settle().await;
-	broadcast.close();
-	finished(task).await;
-
-	let frames: Vec<String> = contents(&objects(&store, "video", true).await)
-		.into_iter()
-		.flatten()
-		.flat_map(|(_, frames)| frames)
-		.collect();
-	assert_eq!(frames, ["0/a", "1000/b"]);
-	assert_eq!(end(&store, "video").await, Some(End::Error(64 + 7)));
+	// An aborted track records no end, so the broadcast reads as one whose producer stopped early.
+	assert_eq!(end(&store, "audio").await, None);
+	assert!(!complete(&store).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -803,7 +781,8 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
-	assert_eq!(end(&store, "video").await, Some(End::Error(64 + 3)));
+	// The first run finished, but the last one aborted, which leaves no end.
+	assert_eq!(end(&store, "video").await, None);
 }
 
 /// A re-added track that still holds the last group stored whole hands it back, since the next
@@ -915,6 +894,52 @@ async fn a_completed_broadcast_records_nothing() {
 	finished(spawn(&store, &broadcast, config())).await;
 	assert_eq!(keys(&store).await, [".end"]);
 	assert!(video.subscription().is_none());
+}
+
+/// A track that runs again no longer stands on the end an earlier session stored: a later
+/// session that never sees the track must not seal the archive short of what it holds.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_track_that_aborts_drops_its_stored_end() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	subscribed(&audio).await;
+	group(&video, &[(0, "a")]);
+	let _video = video.finish().unwrap();
+	audio.abort(moq_net::Error::App(7)).unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 1, frame: 0 })));
+	assert!(!complete(&store).await);
+
+	// Video grows past its stored end, then aborts.
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	group(&video, &[(1000, "b")]);
+	settle().await;
+	video.abort(moq_net::Error::App(7)).unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert_eq!(end(&store, "video").await, None);
+
+	// Audio finishes while video is never listed again, which leaves the archive open.
+	let broadcast = broadcast::Info::new().produce();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&audio).await;
+	let _audio = audio.finish().unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert!(end(&store, "audio").await.is_some());
+	assert!(!complete(&store).await);
 }
 
 #[tokio::test(start_paused = true)]
