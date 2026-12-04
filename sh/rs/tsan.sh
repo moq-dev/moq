@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Run kio's and moq-net's library tests under ThreadSanitizer (Linux). Observes the
-# schedules that happen to run: a pass is evidence, not proof. Nightly only, since
-# the sanitizer and `-Zbuild-std` are unstable.
+# Run kio's and moq-net's library tests under ThreadSanitizer (Linux). A pass covers
+# only the schedules exercised. Nightly Rust provides the sanitizer and `-Zbuild-std`.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"

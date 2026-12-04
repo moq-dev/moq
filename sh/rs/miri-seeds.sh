@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Run thread-spawning unit tests in kio and moq-net across many Miri scheduler seeds:
-# sh/rs/miri-seeds.sh [SEEDS]. Random schedules, not exhaustive: a pass is evidence,
-# not proof. Nightly only, as sh/rs/miri.sh is.
+# Sweep Miri scheduler seeds over kio's and moq-net's thread-spawning unit tests.
+# Use sh/rs/miri-seeds.sh [SEEDS] with nightly Rust. A pass covers only the sampled schedules.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+seeds=${1-8}
+if [[ ! $seeds =~ ^[1-9][0-9]*$ ]]; then
+    echo "rs: the Miri seed count must be a positive integer" >&2
+    exit 2
+fi
 COMPONENTS=miri,rust-src source sh/rs/nightly.sh
-seeds=${1:-8}
 
 # Every kio library test that spawns a thread or a Tokio worker (grep `rs/kio/src/` for
-# `thread::` and `new_multi_thread`). A rename fails the count below, not silently.
+# `thread::` and `new_multi_thread`). The count below catches renames.
 kio_tests=(
     channel::tests::racing_publishes_and_closes_wake_every_waiter
     clock::captured::tests::a_paused_runtime_reads_the_same_everywhere

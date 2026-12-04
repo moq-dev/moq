@@ -453,12 +453,12 @@ doctest *args:
 miri *args:
     bash sh/rs/miri.sh "$@"
 
-# Run thread-spawning unit tests in kio and moq-net across Miri scheduler seeds (nightly with miri). A pass is evidence, not proof.
+# Run thread-spawning unit tests in kio and moq-net across Miri scheduler seeds (nightly with miri). A pass covers only the sampled schedules.
 [positional-arguments]
 miri-seeds seeds="8":
     bash sh/rs/miri-seeds.sh "$1"
 
-# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass is evidence, not proof.
+# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
 tsan:
     bash sh/rs/tsan.sh
 
