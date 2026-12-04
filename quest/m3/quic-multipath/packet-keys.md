@@ -33,7 +33,9 @@ called moq-crypto's wrapper:
 - `crypto/rustls.rs`: the `OnceLock<bool>` probe on `QuicClientConfig` and
   `QuicServerConfig`, so building a handshake never pays for it (PR 9897
   measured 12% on the handshake before that), and the path-0 dispatch. The
-  probe asks whether every TLS 1.3 suite's packet key can seal per path.
+  probe asks whether every TLS 1.3 suite's packet key seals on a non-zero
+  path, since rind-rustls's `fips` build seals per path only on path 0 and
+  kuic's seal unwraps.
 - `fuzz/plaintext.rs`, `PartialEncode::finish` taking the path, and call
   sites passing path 0.
 - `Cargo.toml`: kuic's `rustls` requirement raised from 0.23.5 to 0.23.33,
