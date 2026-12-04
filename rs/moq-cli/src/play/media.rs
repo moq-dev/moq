@@ -1887,7 +1887,7 @@ mod tests {
 		let mut consumer = Reading::new(consumer, Some(report.clone()));
 		let backpressure = consumer.backpressure();
 		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
-		for index in 0..3u64 {
+		let mut write = |index: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
@@ -1897,6 +1897,9 @@ mod tests {
 					keyframe: true,
 				})
 				.unwrap();
+		};
+		for index in 0..3u64 {
+			write(index);
 		}
 		assert!(
 			kio::clock::timeout(Duration::from_millis(100), consumer.read())
@@ -1928,8 +1931,15 @@ mod tests {
 			(3, 3 * 960 * 4, 0),
 			"a read after a cancelled one counts nothing twice"
 		);
+		// A packet read since the last fold reaches the feedback when the consumer goes.
+		write(3);
+		assert!(
+			kio::clock::timeout(Duration::from_millis(100), consumer.read())
+				.await
+				.is_err()
+		);
 		drop(consumer);
-		assert_eq!(counted(), (3, 3 * 960 * 4, 0));
+		assert_eq!(counted(), (4, 4 * 960 * 4, 0));
 	}
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
