@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hashlink::LinkedHashMap;
 
 use super::{BroadcastState, Consumer};
-use crate::model::slots::Slots;
 use crate::{Error, datagram, track};
 
 /// Which of a broadcast's two namespaces a listed track is in.
@@ -144,9 +143,9 @@ pub(super) struct ListingState {
 	/// Every listed track, in the order it was listed.
 	live: LinkedHashMap<Key, Entry>,
 	/// The queue of every reader of the current answer.
-	readers: Slots<kio::Shared<Queue>>,
+	readers: slab::Slab<kio::Shared<Queue>>,
 	/// Each owner's reader, by its key in `readers`.
-	owners: HashMap<Owner, u64>,
+	owners: HashMap<Owner, usize>,
 	/// Whether a [`Lister`] exists. While one does, readers wait for its answer to sync.
 	lister: bool,
 	/// Whether the handler's answer has synced.
@@ -160,13 +159,13 @@ impl ListingState {
 	}
 
 	fn each(&self, mut f: impl FnMut(&mut Queue)) {
-		for queue in self.readers.values() {
+		for (_, queue) in &self.readers {
 			f(&mut queue.lock());
 		}
 	}
 
 	/// Start a reader with every listed track queued, ending `owner`'s older one.
-	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, u64) {
+	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, usize) {
 		let mut queue = Queue::default();
 		for (key, entry) in &self.live {
 			queue.pending.insert(key.clone(), Pending::Add(entry.info.clone()));
@@ -176,16 +175,14 @@ impl ListingState {
 		}
 		let queue = kio::Shared::new(queue);
 		let key = self.readers.insert(queue.clone());
-		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key))
-			&& let Some(older) = self.readers.remove(older)
-		{
-			older.lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
+		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key)) {
+			self.readers.remove(older).lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
 		}
 		(queue, key)
 	}
 
-	fn release(&mut self, key: u64, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
-		// A replaced or ended reader already left.
+	fn release(&mut self, key: usize, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
+		// A replaced or ended reader already left, and its key may be another's now.
 		if !self.readers.get(key).is_some_and(|current| current.is_clone(queue)) {
 			return;
 		}
@@ -574,7 +571,7 @@ fn removal((kind, name): Key, finished: bool) -> TracksEvent {
 pub struct Tracks {
 	broadcast: Consumer,
 	queue: kio::Shared<Queue>,
-	key: u64,
+	key: usize,
 	owner: Option<Owner>,
 }
 
