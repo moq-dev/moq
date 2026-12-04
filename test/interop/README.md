@@ -330,6 +330,14 @@ Subscriber names: `rust`, `python`, `go`, `cpp`, `js` (browser), `js-native-node
 A client whose source build fails fails only its own matrix cells (see
 `mark_broken` in `interop.sh`); it never aborts the rest of the run.
 
+On Linux, add `--finish-node-stack` to capture the Node reader's native thread
+stacks in its case log if a finish case reaches its timeout. With `eu-stack`
+from elfutils on `PATH`, run:
+
+```bash
+just test interop --finish --publishers go --subscribers js-native-node --finish-node-stack
+```
+
 ## Released wire compatibility
 
 `just test wire-compat` compares this checkout with the newest stable,
