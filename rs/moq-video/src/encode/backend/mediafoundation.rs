@@ -868,7 +868,8 @@ impl Backend for MediaFoundation {
 
 	fn applied(&self) -> Applied {
 		// `set_codec` only logs a refused knob, so nothing confirms low-latency
-		// mode took.
+		// mode took. No codec property governs frame skipping, which is up to the
+		// MFT, so frame drops stay allowed whatever was asked for.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }

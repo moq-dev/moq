@@ -49,7 +49,7 @@ use kodecs_nvenc::sys::nvEncodeAPI::{
 };
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
@@ -289,13 +289,16 @@ impl Nvenc {
 		Ok(Box::new(Self {
 			session,
 			// Every control above is checked, so a session that started has them all.
+			// NVENC's rate control has no frame skip: under VBV pressure it raises the
+			// quantizer, and every picture still yields a bitstream.
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {} under the cap, {VBV_FRAMES}-frame VBV, no frame skipping",
 					target_quality(config.codec)
 				),
-			),
+			)
+			.with_frame_drops(FrameDrops::Never),
 			converter: config
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
@@ -738,6 +741,25 @@ mod tests {
 					assert_eq!(encoded.len(), 1, "{codec:?} {preset:?} held frame {i}");
 				}
 			}
+		}
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs. Skips without an NVIDIA GPU.
+	#[test]
+	fn nvenc_codes_every_frame_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.codec = codec;
+			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+			config.frame_drops = FrameDrops::Never;
+			let Some((fed, units)) = noise_units(&config, 30) else {
+				return;
+			};
+			assert_eq!(units, fed, "{codec:?} dropped a frame");
 		}
 	}
 

@@ -495,6 +495,8 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
+		// Plain CBR rather than `BITRATE_MODE_CBR_FD` asks for no frame drops,
+		// but a vendor's rate control may still drop, so they stay allowed.
 		Applied::unconfirmed("low-latency and no-B-frame hints requested, unconfirmed; CBR")
 	}
 }

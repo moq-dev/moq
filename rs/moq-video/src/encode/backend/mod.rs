@@ -660,6 +660,43 @@ pub(crate) mod test_util {
 		})
 	}
 
+	/// Encode `frames` frames of fresh noise, which no quantizer below the
+	/// coarsest codes under a tight cap, then flush. Returns the timestamps fed in
+	/// and those of the access units that came out, in order. `None` when the
+	/// backend `config` names cannot open on this machine; once it opens, any
+	/// failure panics.
+	pub(crate) fn noise_units(
+		config: &crate::encode::Config,
+		frames: u64,
+	) -> Option<(Vec<moq_net::Timestamp>, Vec<moq_net::Timestamp>)> {
+		let mut encoder = crate::encode::Encoder::new(config).ok()?;
+		let size = crate::Size::new(config.width, config.height);
+		let interval = 1_000_000 * u64::from(config.framerate.denominator()) / u64::from(config.framerate.numerator());
+		let mut noise = 0x2545_f491_4f6c_dd1du64;
+		let mut fed = Vec::new();
+		let mut units = Vec::new();
+		for index in 0..frames {
+			let pixels = (0..crate::I420::len(size).expect("frame size"))
+				.map(|_| {
+					noise ^= noise << 13;
+					noise ^= noise >> 7;
+					noise ^= noise << 17;
+					noise as u8
+				})
+				.collect();
+			let surface = crate::Surface::I420(crate::I420::new(size, pixels).expect("wrap the frame"));
+			let timestamp = moq_net::Timestamp::from_micros(index * interval).expect("frame timestamp");
+			fed.push(timestamp);
+			let coded = encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame");
+			units.extend(coded.into_iter().map(|unit| unit.timestamp));
+		}
+		let flushed = encoder.flush_all().expect("flush the encoder");
+		units.extend(flushed.into_iter().map(|unit| unit.timestamp));
+		Some((fed, units))
+	}
+
 	/// A stream's VUI color description, as the raw code points ISO/IEC 23091-2
 	/// assigns them plus the range flag.
 	///

@@ -9,6 +9,9 @@
 //! cap and the floor ([`MIN_QP`] unless [`Config::qp_floor`] sets another) is the
 //! quality: a scene that needs more bits than the cap gets a coarser quantizer,
 //! and one the floor already codes cleanly spends less.
+//!
+//! It holds that cap by skipping frames, coding a frame that would overshoot to
+//! nothing, unless [`Config::frame_drops`] rules that out.
 
 use std::collections::VecDeque;
 
@@ -25,7 +28,7 @@ use openh264_sys2::{
 	ENCODER_OPTION_COMPLEXITY, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, LOW_COMPLEXITY, MEDIUM_COMPLEXITY, SEncParamExt,
 };
 
-use super::super::encoder::{Applied, Config, Preset};
+use super::super::encoder::{Applied, Config, FrameDrops, Preset};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::{Error, Frame};
@@ -89,6 +92,11 @@ impl Openh264 {
 		// Clamped here rather than left to openh264, which reads a floor of 0 as
 		// unset and swaps in its default range, lowering the ceiling to 42 as well.
 		let floor = config.qp_floor.unwrap_or(MIN_QP).clamp(CODEC_MIN_QP, 51);
+		// openh264's own default is to skip.
+		let (skip, skipping) = match config.frame_drops {
+			FrameDrops::Allowed => (true, ""),
+			FrameDrops::Never => (false, ", no frame skipping"),
+		};
 
 		// Measured at 720p and 1080p (see `examples/encode-presets.rs`): Low saves
 		// about 1.5 ms and 15% CPU per frame over Medium for under 0.1 dB, and High
@@ -97,13 +105,20 @@ impl Openh264 {
 		let (complexity, applied) = match config.preset {
 			Preset::LowLatency => (
 				Complexity::Low,
-				Applied::new(Preset::LowLatency, format!("low complexity, QP {floor} floor")),
+				Applied::new(
+					Preset::LowLatency,
+					format!("low complexity, QP {floor} floor{skipping}"),
+				),
 			),
 			Preset::Balanced | Preset::Quality => (
 				Complexity::Medium,
-				Applied::new(Preset::Balanced, format!("medium complexity, QP {floor} floor")),
+				Applied::new(
+					Preset::Balanced,
+					format!("medium complexity, QP {floor} floor{skipping}"),
+				),
 			),
 		};
+		let applied = applied.with_frame_drops(config.frame_drops);
 		let cfg = EncoderConfig::new()
 			.bitrate(BitRate::from_bps(
 				config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32,
@@ -111,6 +126,7 @@ impl Openh264 {
 			.max_frame_rate(FrameRate::from_hz(config.framerate.as_f64() as f32))
 			.rate_control_mode(RateControlMode::Bitrate)
 			.qp(QpRange::new(floor, 51))
+			.skip_frames(skip)
 			// Real-time camera: prioritize latency over compression.
 			.usage_type(UsageType::CameraVideoRealTime)
 			.intra_frame_period(IntraFramePeriod::from_num_frames(interval))
@@ -166,6 +182,13 @@ impl Openh264 {
 	/// Read the quantizer range back off the live encoder, like `read_bitrate`.
 	#[cfg(test)]
 	fn read_qp(&mut self) -> (i32, i32) {
+		let params = self.read_params();
+		(params.iMinQp, params.iMaxQp)
+	}
+
+	/// Read the encoder's parameters back off the live encoder, like `read_bitrate`.
+	#[cfg(test)]
+	fn read_params(&mut self) -> SEncParamExt {
 		// SAFETY: a plain C struct of integers, bools, and nested structs of the same.
 		let mut params: SEncParamExt = unsafe { std::mem::zeroed() };
 		let status = unsafe {
@@ -176,7 +199,7 @@ impl Openh264 {
 			)
 		};
 		assert_eq!(status, 0, "openh264 get params failed");
-		(params.iMinQp, params.iMaxQp)
+		params
 	}
 
 	/// Set the rate on the live encoder. Only valid once it exists; see `pending`.
@@ -420,6 +443,45 @@ mod tests {
 				"{floor:?}"
 			);
 		}
+	}
+
+	/// The frame-drop setting reaches the codec as its skip flag, read back off the
+	/// live encoder, and the report states it.
+	#[test]
+	fn frame_drops_reach_the_codec() {
+		for (frame_drops, skip) in [(FrameDrops::Allowed, true), (FrameDrops::Never, false)] {
+			let mut enc = Openh264::new(&Config {
+				frame_drops,
+				..config()
+			})
+			.unwrap();
+			enc.encode_all(&gray(), true).unwrap();
+			assert_eq!(enc.read_params().bEnableFrameSkip, skip, "{frame_drops:?}");
+			assert_eq!(enc.applied().frame_drops, frame_drops);
+			assert_eq!(
+				enc.applied().controls.contains("no frame skipping"),
+				!skip,
+				"{frame_drops:?}"
+			);
+		}
+	}
+
+	/// Under a cap far below what fresh noise costs, openh264 skips frames to
+	/// hold it, and with drops ruled out every frame still comes out, stamped
+	/// with its own timestamp.
+	#[test]
+	fn with_frame_drops_ruled_out_every_frame_comes_out() {
+		use super::super::test_util::noise_units;
+
+		let at = |frame_drops| Config {
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
+			frame_drops,
+			..config()
+		};
+		let (fed, allowed) = noise_units(&at(FrameDrops::Allowed), 30).unwrap();
+		assert!(allowed.len() < fed.len(), "nothing skipped to hold the cap");
+		let (fed, never) = noise_units(&at(FrameDrops::Never), 30).unwrap();
+		assert_eq!(never, fed, "a frame dropped with drops ruled out");
 	}
 
 	/// Without the floor, a calm scene buys a finer quantizer with more of a

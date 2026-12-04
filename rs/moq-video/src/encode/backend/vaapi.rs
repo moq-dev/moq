@@ -46,7 +46,7 @@ use std::collections::{HashSet, VecDeque};
 use bytes::Bytes;
 use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
@@ -220,15 +220,19 @@ impl Backend for Vaapi {
 
 	fn applied(&self) -> Applied {
 		// kodecs-vaapi codes IDR and P pictures one frame at a time and exposes no
-		// effort control, so every preset gets the same controls.
+		// effort control, so every preset gets the same controls. It sets
+		// `disable_frame_skip` on every picture, so rate control never drops one.
 		let rate = match self.encoder.rate_control() {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
 		};
 		Applied::new(
 			Preset::LowLatency,
-			format!("IDR/P only, one frame in flight, {rate} with a QP floor, {HRD_FRAMES}-frame HRD"),
+			format!(
+				"IDR/P only, one frame in flight, {rate} with a QP floor, {HRD_FRAMES}-frame HRD, no frame skipping"
+			),
 		)
+		.with_frame_drops(FrameDrops::Never)
 	}
 }
 
@@ -686,6 +690,31 @@ mod tests {
 		};
 		let reference = expected.resize(half).unwrap();
 		assert_eq!(mae(pixels.y(), reference.y()), 0, "the CPU path is the CPU resize");
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs, and the report says so whatever was asked for.
+	#[test]
+	fn every_frame_comes_out_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			for frame_drops in [FrameDrops::Allowed, FrameDrops::Never] {
+				let config = Config {
+					bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
+					codec,
+					frame_drops,
+					..config()
+				};
+				let Some((fed, units)) = noise_units(&config, 30) else {
+					eprintln!("skipping: no VA-API {codec:?} encoder");
+					continue;
+				};
+				assert_eq!(units, fed, "{codec:?} {frame_drops:?} dropped a frame");
+				let applied = CrateEncoder::new(&config).unwrap().applied();
+				assert_eq!(applied.frame_drops, FrameDrops::Never, "{codec:?} {frame_drops:?}");
+			}
+		}
 	}
 
 	/// The SPS names the color space the stream was configured with, read back
