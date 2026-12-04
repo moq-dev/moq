@@ -6,7 +6,8 @@ A caller of `moq_auth::client` can tell "no valid credential" from "a valid cred
 does not reach this path", both when admitting a session and when a re-check ends it, against
 `moq auth serve` and against any auth server answering the contract with a plain 401 or 403.
 The distinction lives in `refusal::Reason`, `lease::Reason`, the auth HTTP `end` report, and
-stats; MoQ close codes stay `Unauthorized`, since the registry has no forbidden code.
+admission refusal stats (the relay's session accounting keeps re-check refusals in one
+bucket); MoQ close codes stay `Unauthorized`, since the registry has no forbidden code.
 
 ## Plan
 
