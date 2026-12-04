@@ -110,9 +110,9 @@ Span = tuple[Fraction, Fraction, Fraction]
 
 def latest_starts(source: dict[str, "Stream"], captured: dict[str, Fraction], join: Fraction) -> dict[str, Fraction]:
     """The latest each stream's capture may start, in seconds, by PID: `join` past its source's
-    start, or its first frame from where the capture's video starts, if later. The export starts
-    every stream on the first video keyframe it keeps, so a stream joins with the video; the video
-    counts no later than its own join. `captured` maps PIDs to the capture's first PTS."""
+    start, or for audio, its first frame from where the capture's video starts, if later. The
+    export starts every stream on the first video keyframe it keeps, so audio joins with the video;
+    the video counts no later than its own join. `captured` maps PIDs to the capture's first PTS."""
     videos = [
         min(captured[pid], src.span[0] + join)
         for pid, src in source.items()
@@ -121,10 +121,10 @@ def latest_starts(source: dict[str, "Stream"], captured: dict[str, Fraction], jo
     latest = {}
     for pid, src in source.items():
         latest[pid] = src.span[0] + join
-        if videos:
+        if videos and src.info.get("codec_type") == "audio":
             base = Fraction(src.info["time_base"])
-            joined = [t * base for t in src.pts if t * base >= min(videos)]
-            latest[pid] = max([latest[pid], *joined[:1]])
+            joined = min((t * base for t in src.pts if t * base >= min(videos)), default=latest[pid])
+            latest[pid] = max(latest[pid], joined)
     return latest
 
 
