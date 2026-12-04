@@ -746,12 +746,6 @@ impl Producer {
 		self.backlog.deadline()
 	}
 
-	/// Whether unencoded history is still retained.
-	#[cfg(feature = "capture")]
-	pub(crate) fn retains(&self) -> bool {
-		!self.backlog.is_empty()
-	}
-
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
 	/// earlier to fold in codec priming the catalog can't signal.
 	///

@@ -65,10 +65,7 @@ pub enum Status {
 	/// Post-processing samples are being encoded and published.
 	Live,
 	/// The source failed, or the driver ended with a conversion, encoding, or
-	/// publishing error.
-	///
-	/// After a source failure the driver keeps serving retained history on demand
-	/// until it is served or expires, then returns the failure.
+	/// publishing error. Either aborts the track, discarding any retained history.
 	Failed(Error),
 	/// The MoQ track ended, so the driver has stopped.
 	Ended,
@@ -276,16 +273,15 @@ impl Drop for Driver {
 enum End {
 	/// The track closed.
 	Closed,
-	/// The source failed, and every retained frame since was served or expired.
+	/// The source failed.
 	Failed(Error),
 }
 
 impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
-	/// A source failure is terminal, yet retained history stays reachable: subscribers
-	/// still encode it on demand until it is served or expires. The driver then aborts the
-	/// track with the failure and returns it.
+	/// A source failure aborts the track with the failure, discarding any retained history,
+	/// and returns it.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -294,8 +290,8 @@ impl Driver {
 		let mut finished = None;
 		let result = match end {
 			Ok(End::Failed(failure)) => {
-				// Retention already reports the failure, and the history it kept was served or expired.
 				producer.abort(moq_net::Error::Transport(failure.to_string()));
+				self.update(Status::Failed(failure.clone()));
 				Err(failure)
 			}
 			// The track closed, or encoding or publishing failed.
@@ -335,19 +331,18 @@ impl Driver {
 			clock: self.clock.clone(),
 			state: &self.state,
 			level: &self.level,
-			failed: false,
 		};
 		let reader = &mut self.capture;
 		let mut lost_remainder = 0;
 		retention.refresh(producer)?;
-		let failure = loop {
+		loop {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
-						Err(error) => break error,
+						Err(error) => return Ok(End::Failed(error)),
 					};
 					if samples.gap {
 						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
@@ -361,20 +356,7 @@ impl Driver {
 				}
 				changed = retention.changed(producer) => changed?,
 			}
-		};
-
-		// The source failed, yet retained history stays reachable: subscribers still encode
-		// it on demand until none is left or nothing can want it any more.
-		retention.failed(&failure);
-		retention.refresh(producer)?;
-		while producer.retains() {
-			tokio::select! {
-				biased;
-				_ = track.closed() => break,
-				changed = retention.changed(producer) => changed?,
-			}
 		}
-		Ok(End::Failed(failure))
 	}
 
 	fn update(&self, status: Status) {
@@ -431,10 +413,7 @@ fn stamp(clock: &moq_mux::Clock, captured: Instant) -> Result<u64, Error> {
 }
 
 /// Encodes retained history while a subscriber wants it, and expires it otherwise.
-///
-/// Runs whether or not the source is still capturing, so history stays reachable
-/// after a source failure. Publishes whether the track is live or waiting, until
-/// the source fails.
+/// Publishes whether the track is live or waiting.
 struct Retention<'a> {
 	/// Watched for a live subscription: only one states how far back it reaches, which sizes
 	/// the replay. Other demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch,
@@ -444,8 +423,6 @@ struct Retention<'a> {
 	clock: moq_mux::Clock,
 	state: &'a kio::Producer<Published>,
 	level: &'a kio::Producer<Level>,
-	/// The source failed, so the status stays failed.
-	failed: bool,
 }
 
 impl Retention<'_> {
@@ -453,9 +430,7 @@ impl Retention<'_> {
 	fn refresh(&self, producer: &mut Producer) -> Result<(), Error> {
 		let active = !self.retain || self.track.subscription().is_some();
 		producer.set_active(active, self.clock.now())?;
-		if !self.failed {
-			publish_state(self.state, if active { Status::Live } else { Status::Waiting });
-		}
+		publish_state(self.state, if active { Status::Live } else { Status::Waiting });
 		Ok(())
 	}
 
@@ -482,13 +457,6 @@ impl Retention<'_> {
 
 	fn level(&self, level: Level) {
 		publish_level(self.level, level);
-	}
-
-	/// The source failed: the level goes quiet and the status stays failed.
-	fn failed(&mut self, failure: &Error) {
-		publish_level(self.level, Level::default());
-		publish_state(self.state, Status::Failed(failure.clone()));
-		self.failed = true;
 	}
 }
 
@@ -903,60 +871,39 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_source_serves_retained_history_then_ends_with_the_failure() {
+	async fn a_failed_source_aborts_the_track_discarding_retained_history() {
 		tokio::task::LocalSet::new()
 			.run_until(async {
-				for subscribe_late in [true, false] {
-					let Fixture {
-						capture,
-						samples,
-						mut publication,
-						driver,
-						broadcast,
-						catalog: _catalog,
-						epoch,
-					} = fixture(true);
-					let mut observer = capture.consume();
-					let capture_task = tokio::task::spawn_local(capture.run());
-					let encode_task = tokio::spawn(driver.run());
-					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
-					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
-					samples.try_push(Ok(block)).unwrap();
-					observer.read().await.unwrap();
-					retained(&publication).await;
-					samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
-					status(&mut publication, |status| matches!(status, Status::Failed(_))).await;
-					assert!(
-						matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
-					);
-					// Failure is terminal, but the publication still serves what it retained.
-					assert!(!publication.is_finished());
-					let track = if subscribe_late {
-						let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
-						assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), 100_000);
-						Some(track)
-					} else {
-						None
-					};
-					// Once served, or expired unwanted, the history is gone and the driver reports the failure.
-					let result = encode_task.await.unwrap();
-					assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
-					assert!(publication.is_finished());
-					assert!(matches!(publication.state().status(), Status::Failed(_)));
-					if let Some(mut track) = track {
-						// The track ends with the failure rather than cleanly.
-						let error = loop {
-							match track.read().await {
-								Ok(Some(_)) => {}
-								Ok(None) => panic!("the failed track ended cleanly"),
-								Err(error) => break error,
-							}
-						};
-						assert!(error.to_string().contains("device lost"), "{error}");
-					}
-					assert!(capture_task.await.unwrap().is_err());
-				}
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(true);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+				let mut block = Samples::plain(vec![0.25; 1920], false);
+				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				retained(&publication).await;
+				samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
+				// The driver stops at once rather than waiting for a subscriber to want the history.
+				let result = encode_task.await.unwrap();
+				assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
+				assert!(publication.is_finished());
+				assert!(
+					matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
+				);
+				// The aborted track leaves the broadcast, so a subscriber arriving after the failure
+				// finds no retained history to subscribe to.
+				assert!(broadcast.track("audio").is_err());
+				assert!(capture_task.await.unwrap().is_err());
 			})
 			.await;
 	}
