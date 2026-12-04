@@ -336,7 +336,7 @@ impl crypto::ClientConfig for QuicClientConfig {
 	}
 
 	fn multipath(&self) -> bool {
-		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
+		probed(&self.multipath, self.inner.crypto_provider())
 	}
 }
 
@@ -402,7 +402,7 @@ impl crypto::ServerConfig for QuicServerConfig {
 	}
 
 	fn multipath(&self) -> bool {
-		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
+		probed(&self.multipath, self.inner.crypto_provider())
 	}
 
 	fn initial_keys(&self, version: crate::Version, dst_cid: ConnectionId) -> Option<Keys> {
@@ -449,6 +449,11 @@ pub(crate) fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option
 		.quic_suite()
 }
 
+/// `provider`'s answer to [`multipath`], probed the first time `answer` is asked
+fn probed(answer: &OnceLock<bool>, provider: &rustls::crypto::CryptoProvider) -> bool {
+	*answer.get_or_init(|| multipath(provider))
+}
+
 /// Whether every QUIC suite `provider` offers seals and opens packets on a path other than 0, as
 /// RFC 10069 section 2.4's nonce needs.
 ///
@@ -456,6 +461,7 @@ pub(crate) fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option
 /// alone or answer only path 0, so this seals and opens on path 1. A per-path seal that matches
 /// path 0's ignores the path, and would reuse each nonce on every path. Suites without QUIC keys
 /// are skipped: rustls never negotiates them on a QUIC connection.
+#[cold]
 fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 	let mut suites = provider
 		.cipher_suites
@@ -508,13 +514,15 @@ pub(crate) fn initial_keys(version: Version, dst_cid: ConnectionId, side: Side, 
 
 // Path 0's RFC 10069 nonce is RFC 9001's, so it takes the single-path methods every provider
 // implements; only another path asks for the per-path ones, which rustls refuses by default.
+// Those calls stay out of line and cold, keeping path 0's seal and open as small as a
+// single-path key's.
 impl crypto::PacketKey for Box<dyn PacketKey> {
 	fn encrypt(&self, path: path::Id, packet: u64, buf: &mut [u8], header_len: usize) {
 		let (header, payload_tag) = buf.split_at_mut(header_len);
 		let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
 		let tag = match path {
 			path::Id::ZERO => self.encrypt_in_place(packet, &*header, payload),
-			path::Id(path) => self.encrypt_in_place_for_path(path, packet, &*header, payload),
+			path => seal_on_path(&**self, path, packet, header, payload),
 		}
 		// A payload never outgrows the AEAD, and only a provider whose multipath probe passed is
 		// asked to seal on another path.
@@ -525,7 +533,7 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
 	fn decrypt(&self, path: path::Id, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
 		let plain = match path {
 			path::Id::ZERO => self.decrypt_in_place(packet, header, payload.as_mut()),
-			path::Id(path) => self.decrypt_in_place_for_path(path, packet, header, payload.as_mut()),
+			path => open_on_path(&**self, path, packet, header, payload.as_mut()),
 		}
 		.map_err(|_| CryptoError)?;
 		let plain_len = plain.len();
@@ -544,6 +552,32 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
 	fn integrity_limit(&self) -> u64 {
 		(**self).integrity_limit()
 	}
+}
+
+/// Seals on a path other than 0, which only a connection that negotiated multipath has
+#[cold]
+#[inline(never)]
+fn seal_on_path(
+	key: &dyn PacketKey,
+	path: path::Id,
+	packet: u64,
+	header: &[u8],
+	payload: &mut [u8],
+) -> Result<rustls::quic::Tag, rustls::Error> {
+	key.encrypt_in_place_for_path(path.0, packet, header, payload)
+}
+
+/// Opens on a path other than 0, which only a connection that negotiated multipath has
+#[cold]
+#[inline(never)]
+fn open_on_path<'a>(
+	key: &dyn PacketKey,
+	path: path::Id,
+	packet: u64,
+	header: &[u8],
+	payload: &'a mut [u8],
+) -> Result<&'a [u8], rustls::Error> {
+	key.decrypt_in_place_for_path(path.0, packet, header, payload)
 }
 
 fn rustls_version(version: crate::Version) -> Version {
