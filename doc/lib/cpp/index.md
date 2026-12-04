@@ -246,6 +246,10 @@ A producer publishes everything you write, subscribed or not, so a late subscrib
 
 To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one, or once that request's producer is released too before another subscriber joins.
 
+## Relaying
+
+An origin that relays between sessions, such as one a server takes as both `publish` and `consume`, needs `proxy` set on the `moq::OriginConfig` passed to `moq::OriginProducer::init`. On moq-lite-07 an origin otherwise sends a peer only the broadcasts published on it, not those it learned from its other sessions; older versions forward both either way.
+
 ## Authorization
 
 On `moq-lite-07-wip` (opt in with `ClientConfig::versions`), `session->grants()` returns a `GrantConsumer`: `grant()` is the `Grant` the relay sent back, empty until it answers and while a client session reconnects, and `changed()` waits for the next one until `cancel()`.

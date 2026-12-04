@@ -1486,17 +1486,6 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed after
-	/// producing media worth keeping.
-	///
-	/// Unlike [`abort`](Self::abort), every group written stays readable and keeps being
-	/// served; a reader reaching the end gets `err` instead of the end of stream. Over IETF
-	/// moq-transport, a remote subscriber is told only of a generic internal error.
-	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
-		self.end_with(Some(err))?;
-		Ok(Finished { producer: self })
-	}
-
 	/// Flush and end the track, cleanly or with `err`, for an owner that keeps this producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
@@ -1594,9 +1583,8 @@ where
 		self.producer.estimate()
 	}
 
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the end
-	/// the track declared instead once every group below it finished: the clean end after [`Producer::finish`],
-	/// or the error [`Producer::fail`] gave.
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.producer.abort(err);
 	}

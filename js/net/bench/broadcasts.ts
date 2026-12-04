@@ -10,12 +10,10 @@ import { toHop, WireRoute } from "../src/hop.ts";
 import * as Identity from "../src/identity.ts";
 import { Publisher } from "../src/lite/publisher.ts";
 import { Subscriber } from "../src/lite/subscriber.ts";
-import { TrackInfo } from "../src/lite/track.ts";
 import { ALPN_07_WIP, Version } from "../src/lite/version.ts";
 import { createMockTransportPair } from "../src/mock.ts";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
-import { Writer } from "../src/stream.ts";
 import { wireOf } from "../src/wire.ts";
 
 // Keep protocol diagnostics out of the measured CSV on stdout.
@@ -154,42 +152,10 @@ for (const pinned of [false, true]) {
 	}
 }
 
-// Grant updates touch every live fetch, with pattern lookup as the independent table axis.
-const info: Uint8Array[] = [];
-const writer = new Writer(
-	new WritableStream<Uint8Array>({
-		write: (chunk) => {
-			info.push(new Uint8Array(chunk));
-		},
-	}),
-	Version.DRAFT_05,
-);
-await new TrackInfo({}).encode(writer, Version.DRAFT_05);
-writer.close();
-await writer.closed;
+// Grant updates touch every live fetch, with pattern lookup as the independent table axis. The peer
+// never answers, so each fetch stays in setup, holding its grant watch.
 const quic = {
-	createBidirectionalStream: async () => {
-		let inbound!: ReadableStreamDefaultController<Uint8Array>;
-		let first = true;
-		return {
-			readable: new ReadableStream<Uint8Array>({
-				start: (controller) => {
-					inbound = controller;
-				},
-			}),
-			writable: new WritableStream<Uint8Array>({
-				write: (chunk) => {
-					if (!first) return;
-					first = false;
-					if (chunk[0] === 6) {
-						for (const bytes of info) inbound.enqueue(bytes);
-						inbound.close();
-					} else if (chunk[0] === 3) inbound.enqueue(Uint8Array.of(0, 1, 42));
-					else throw new Error("unexpected benchmark stream");
-				},
-			}),
-		};
-	},
+	createBidirectionalStream: async () => ({ readable: new ReadableStream(), writable: new WritableStream() }),
 } as unknown as WebTransport;
 console.log("auth,prefixes,fetches,grant_update_us");
 for (const prefixCount of [8, 32, 128]) {
@@ -199,21 +165,24 @@ for (const prefixCount of [8, 32, 128]) {
 			...Array.from({ length: prefixCount - 1 }, (_, i) => `other/${i}`),
 		]);
 		const grant = new Signal<Grant | undefined>({ publish: new Path.Prefixes(), subscribe });
-		const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n), undefined, undefined, undefined, grant);
-		const groups = await Promise.all(
-			Array.from({ length: fetchCount }, (_, i) => subscriber.fetchGroup(Path.from(`room/${i}`), "video", 0n)),
+		const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n), undefined, undefined, undefined, grant);
+		let ended = false;
+		const fetches = Array.from({ length: fetchCount }, (_, i) =>
+			subscriber.fetchGroup(Path.from(`room/${i}`), "video", 0n).catch(() => {
+				ended = true;
+			}),
 		);
+		// Every fetch arms its grant watch before opening its streams.
+		await new Promise((resolve) => setTimeout(resolve, 0));
 		const start = performance.now();
 		for (let i = 0; i < 1024; i++) {
 			grant.set({ publish: new Path.Prefixes(), subscribe, expires: Wall.unixMillis(i) });
 			await Promise.resolve();
 		}
 		console.log(`fetch,${prefixCount},${fetchCount},${(((performance.now() - start) * 1000) / 1024).toFixed(2)}`);
-		for (const group of groups) {
-			if (group.closed.peek() !== undefined) throw new Error("allowed fetch ended");
-			group.close();
-		}
+		if (ended) throw new Error("allowed fetch ended");
 		subscriber.close();
+		await Promise.all(fetches);
 	}
 }
 

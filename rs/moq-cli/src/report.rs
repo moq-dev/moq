@@ -598,9 +598,10 @@ mod tests {
 	use super::*;
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
-	/// Patches that grow a report past `MAX_REPORT` end the read instead of growing the sink.
+	/// A report past `MAX_REPORT` is skipped instead of growing the sink, and the read resyncs at
+	/// the next in-cap snapshot.
 	#[tokio::test]
-	async fn a_report_past_the_cap_ends_the_read() {
+	async fn a_report_past_the_cap_is_skipped() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track(hang::stats::TRACK, None)
@@ -613,7 +614,14 @@ mod tests {
 				moq_net::Timestamp::unscaled(0),
 			)
 			.unwrap();
-		assert!(matches!(read.next().await, Err(moq_json::Error::TooLarge(MAX_REPORT))));
+		assert!(futures::FutureExt::now_or_never(read.next()).is_none());
+
+		report.cut().unwrap();
+		report
+			.update(&serde_json::json!({ "ok": true }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+		let next = read.next().await.unwrap().unwrap();
+		assert_eq!(next.value, serde_json::json!({ "ok": true }));
 	}
 
 	/// A grade spans the time the reporter says its counters cover, over the connection's sent

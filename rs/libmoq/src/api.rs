@@ -1130,6 +1130,16 @@ pub struct moq_stable_identity {
 	pub epoch: u64,
 }
 
+/// How [moq_origin_create_with] builds an origin. Zeroed (or NULL) is the default.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct moq_origin_config {
+	/// Forward broadcasts between sessions, as a relay does: a moq-lite-07 peer also sees
+	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
+	/// sees only broadcasts published on this origin. Older versions forward both either way.
+	pub proxy: bool,
+}
+
 /// How a route advertises itself: its visibility at creation, a static cost and, optionally,
 /// a stable identity.
 ///
@@ -2361,7 +2371,22 @@ pub extern "C" fn moq_session_request_free(request: u32) -> i32 {
 /// Returns a non-zero handle to the origin on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_origin_create() -> i32 {
-	ffi::enter(move || State::lock().origin.create())
+	unsafe { moq_origin_create_with(std::ptr::null()) }
+}
+
+/// [moq_origin_create] with a config, such as `proxy` for an origin that relays between sessions.
+///
+/// Returns a non-zero handle to the origin on success.
+///
+/// # Safety
+/// `config` may be NULL for the default, or must point at a readable [moq_origin_config].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_origin_create_with(config: *const moq_origin_config) -> i32 {
+	let mut origin = moq_net::origin::Config::default();
+	if let Some(config) = unsafe { config.as_ref() } {
+		origin.proxy = config.proxy;
+	}
+	ffi::enter(move || State::lock().origin.create(origin))
 }
 
 /// Create a route at exactly `path` on an origin, owning a new broadcast to fill.

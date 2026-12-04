@@ -725,6 +725,11 @@ pub(crate) mod test_util {
 
 		let signal = sps.vui?.video_signal?;
 		let colour = signal.colour?;
+		// Code point 2 means "unspecified": a flagged description of 2s still
+		// leaves the decoder guessing, so it describes nothing.
+		if [colour.primaries, colour.transfer, colour.matrix].contains(&2) {
+			return None;
+		}
 		Some(Described {
 			primaries: colour.primaries,
 			transfer: colour.transfer,

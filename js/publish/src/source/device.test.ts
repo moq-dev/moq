@@ -75,6 +75,29 @@ async function settle(times = 10): Promise<void> {
 	for (let i = 0; i < times; i++) await flush();
 }
 
+test.each(["prompt", "granted"])("empty device inventory preserves %s permission", async (state) => {
+	using media = install([]);
+	const original = Object.getOwnPropertyDescriptor(navigator, "permissions");
+	const status = Object.assign(new EventTarget(), { state });
+	Object.defineProperty(navigator, "permissions", {
+		configurable: true,
+		value: { query: async () => status },
+	});
+	const device = new Device("audio");
+	try {
+		await settle();
+		expect(device.out.available.peek()).toEqual([]);
+		expect(device.out.permission.peek()).toBe(state === "granted");
+
+		device.requestPermission();
+		expect(media.requests).toEqual(state === "prompt" ? [{ audio: true }] : []);
+	} finally {
+		device.close();
+		if (original) Object.defineProperty(navigator, "permissions", original);
+		else Reflect.deleteProperty(navigator, "permissions");
+	}
+});
+
 test("an unresolvable default pins nothing", async () => {
 	using _media = install(ANDROID);
 

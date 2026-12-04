@@ -30794,9 +30794,9 @@ mod test {
 		let second = consumer.fetch_group(5, None);
 
 		drop(first);
-		assert!(req.poll_unwanted(&kio::Waiter::noop()).is_pending());
+		assert!(req.is_wanted());
 		drop(second);
-		assert!(req.poll_unwanted(&kio::Waiter::noop()).is_ready());
+		assert!(!req.is_wanted());
 
 		let retry = consumer.fetch_group(5, None);
 		let fresh = dynamic
@@ -30805,7 +30805,7 @@ mod test {
 			.expect("the retry queues a fresh request")
 			.unwrap();
 		drop(req);
-		assert!(fresh.poll_unwanted(&kio::Waiter::noop()).is_pending());
+		assert!(fresh.is_wanted());
 		fresh
 			.accept(Info::timed())
 			.unwrap()

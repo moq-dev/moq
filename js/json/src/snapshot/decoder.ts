@@ -27,20 +27,24 @@ export class Decoder<T> {
 	/**
 	 * Apply a group's first frame: a full snapshot that replaces the current value.
 	 *
-	 * Call this at every group boundary, not only the first.
+	 * Call this at every group boundary, not only the first. A refused snapshot clears the value.
 	 */
 	snapshot(payload: Uint8Array): void {
+		this.#current = undefined;
 		this.#current = parse(payload);
 	}
 
 	/**
 	 * Apply one of a group's later frames: an RFC 7396 merge patch against the current value.
 	 *
-	 * Throws when no snapshot has been applied yet, since a patch has nothing to apply to.
+	 * Throws when no snapshot has been applied yet, since a patch has nothing to apply to. A failed
+	 * snapshot or delta clears the value, so later deltas fail until the next snapshot.
 	 */
 	delta(payload: Uint8Array): void {
-		if (this.#current === undefined) throw new MissingSnapshot();
-		this.#current = merge(this.#current, parse(payload));
+		const current = this.#current;
+		if (current === undefined) throw new MissingSnapshot();
+		this.#current = undefined;
+		this.#current = merge(current, parse(payload));
 	}
 
 	/**

@@ -150,7 +150,7 @@ func WithServerPublishOrigin(o *OriginProducer) ServerOption {
 
 // WithServerConsumeOrigin sets the origin that receives broadcasts published by incoming
 // sessions. Without it, each session gets its own fresh origin; pass the publish origin here
-// too to let sessions see each other's broadcasts.
+// too, created with OriginConfig.Proxy, to let sessions see each other's broadcasts.
 func WithServerConsumeOrigin(o *OriginProducer) ServerOption {
 	return func(c *serverConfig) { c.consume = o }
 }
@@ -240,8 +240,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 
 // Serve accepts every session in a loop, holding each one alive in its own
 // goroutine until it closes, so memory does not grow with past connections. It
-// returns when Accept stops (nil) or fails, after the in-flight sessions wind
-// down.
+// returns after accepting stops or fails and all of its sessions have closed.
 //
 // To inspect or reject requests, range over All instead:
 //
@@ -288,11 +287,10 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-// Close stops accepting new sessions and releases the listening socket before
-// it returns, so the same address can be bound again immediately. In-flight
-// sessions stay alive until their handles are dropped or cancelled. Safe to call
-// more than once and from multiple goroutines (Serve calls it on ctx-driven
-// shutdown).
+// Close stops accepting new sessions, closes every connection, and releases the
+// listening socket before it returns, so the same address can be bound again
+// immediately. Safe to call more than once and from multiple goroutines (Serve
+// calls it on ctx-driven shutdown).
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		if s.inner != nil {
