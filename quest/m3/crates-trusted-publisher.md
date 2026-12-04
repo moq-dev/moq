@@ -30,12 +30,15 @@ Updated 2026-11-30 ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/1006
 to `kuic-sock`, a first publish by token, so eight crates remain; `moq-sock`'s
 existing trusted publisher stays for its pointer release. Corrected
 2026-11-30: `kopus` moved to moq-dev/kodecs (as `kodecs-opus`), which owns its trusted
-publisher; seven crates remain.
+publisher; seven crates remain. Corrected 2026-12-02
+([moq-dev/moq#10406](https://github.com/moq-dev/moq/pull/10406)): `moq-vaapi`
+moved to moq-dev/kodecs as `kodecs-vaapi`, which owns its trusted publisher;
+six crates remain.
 
 ## Waiting
 
 - Maintainer: after [the cut](/quest/m3/release/cut.md) publishes
-  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, moq-vaapi, and moq-webrtc by
+  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, and moq-webrtc by
   token, add their trusted publishers the same way. Settings pages need a
   crates.io login, so check with a `release-rs.yml` run that publishes through
   OIDC.

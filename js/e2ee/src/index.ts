@@ -22,7 +22,7 @@
  * broadcast never runs a key out.
  *
  * ```ts
- * const credential = new Credential({ profile: "moq-e2ee-01", context, kid, secret });
+ * const credential = new Credential({ profile: "moq-e2ee-01", context, key: { kid, secret } });
  * const generation = credential.produce("meeting.hang");
  * const route = origin.route(await credential.path("meeting.hang"), {
  *   hidden: true,

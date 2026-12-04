@@ -22,6 +22,12 @@ pub struct Config {
 	pub profile: Profile,
 	/// Opaque bytes both ends agree on as the broadcast's end-to-end identity.
 	pub context: Bytes,
+	/// The key identifier and secret that rotate together.
+	pub key: Key,
+}
+
+/// A credential key and its rotation identifier.
+pub struct Key {
 	/// Selects among the credentials the application retains; rotating the secret is a new kid.
 	pub kid: u64,
 	/// 32 bytes from a cryptographically secure random generator.
@@ -29,13 +35,12 @@ pub struct Config {
 }
 
 impl Config {
-	/// Name every field: the profile, context, kid, and secret.
-	pub fn new(profile: Profile, context: impl Into<Bytes>, kid: u64, secret: [u8; SECRET_LEN]) -> Self {
+	/// Build a config with the given profile, context, and key.
+	pub fn new(profile: Profile, context: impl Into<Bytes>, key: Key) -> Self {
 		Self {
 			profile,
 			context: context.into(),
-			kid,
-			secret,
+			key,
 		}
 	}
 }
@@ -79,15 +84,16 @@ impl Credential {
 	/// [`Error::Identity`](crate::Error::Identity) if `context` exceeds 65535 bytes or `kid` exceeds `2^53-1`.
 	pub fn new(config: Config) -> Result<Self> {
 		check_bytes(config.context.len())?;
-		check_u53(config.kid)?;
-		let secret = Secret(config.secret);
+		let Key { kid, secret } = config.key;
+		check_u53(kid)?;
+		let secret = Secret(secret);
 		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, config.profile.as_str().as_bytes())
 			.extract(&secret.0)
 			.expect("rind's HKDF never fails");
 		Ok(Self(Arc::new(Inner {
 			profile: config.profile,
 			context: config.context,
-			kid: config.kid,
+			kid,
 			_secret: secret,
 			prk,
 			claims: Mutex::default(),

@@ -149,20 +149,22 @@ impl Group {
 		self.inner.index()
 	}
 
+	/// The group's declared end in its track's timescale, if it finished with one.
+	pub fn end(&self) -> Option<u64> {
+		self.inner.end()
+	}
+
 	/// The next frame's header: its timestamp and declared plain size, without its payload.
 	///
 	/// Returns `None` once the group ends. A real empty frame reads as size 0.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
-		let Some(frame) = ready!(self.inner.poll_next_frame(waiter))? else {
-			return Poll::Ready(Ok(None));
-		};
-		// Nothing waits for the payload, so a copy failing partway through it tears nothing.
-		self.inner.forget_payload();
-		Poll::Ready(Ok(Some(frame::Info {
-			size: frame.inflated.unwrap_or(frame.size),
-			timestamp: frame.timestamp,
-		})))
+		self.inner.poll_next_header(waiter).map_ok(|header| {
+			header.map(|header| frame::Info {
+				size: header.inflated.unwrap_or(header.info.size),
+				timestamp: header.info.timestamp,
+			})
+		})
 	}
 }
 

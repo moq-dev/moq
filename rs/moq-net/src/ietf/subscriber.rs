@@ -1030,7 +1030,7 @@ struct BroadcastState {
 	// Each live advertisement of the namespace with the route it describes, oldest first.
 	// A publisher replacing its identity withdraws one advertisement and makes another, on
 	// separate streams that can arrive in either order: the newest stands until it goes,
-	// and an update to an older one changes nothing.
+	// and an update to an older one changes nothing. Session draining lives on the active route.
 	adverts: Vec<(u64, crate::origin::RouteInfo)>,
 
 	// The served route: dropping it (and the serve task's clone) retracts the
@@ -3024,10 +3024,6 @@ impl Subscriber {
 	) -> Result<(), Error> {
 		let Advertised { mut route } = advert;
 
-		// A namespace published after the peer's GOAWAY, or while it is stale, starts out
-		// draining, so a late arrival on a dying connection can't take over as primary.
-		route.draining = self.draining.is_set();
-
 		match state.broadcasts.entry(path.clone()) {
 			Entry::Occupied(entry) => {
 				let entry = entry.into_mut();
@@ -3043,6 +3039,7 @@ impl Subscriber {
 				let (newest, route) = entry.adverts.last().expect("just recorded");
 				if *newest == id {
 					entry.route = route.clone();
+					entry.route.draining = self.draining.is_set();
 					if let Some(dynamic) = &entry.dynamic {
 						dynamic.update(entry.route.clone())?;
 					}
@@ -3053,6 +3050,9 @@ impl Subscriber {
 				// moq-transport carries no identity, so each namespace the peer advertises anew
 				// is a stream of its own, even one it advertised before on this session.
 				route.identity = Some(crate::Identity::minted());
+				let adverts = vec![(id, route.clone())];
+				// A late arrival on a dying connection can't take over as primary.
+				route.draining = self.draining.is_set();
 				// A peer past its limits loses the session, not just this namespace.
 				let slot = match slot {
 					Some(slot) => slot,
@@ -3066,7 +3066,7 @@ impl Subscriber {
 					tracing::debug!(route = %crate::path::Rooted(self.origin.root(), &path), "withholding announce outside the limit");
 					entry.insert(BroadcastState {
 						route: route.clone(),
-						adverts: vec![(id, route)],
+						adverts,
 						dynamic: None,
 						generation: 0,
 						tokens: usize::from(token),
@@ -3080,7 +3080,7 @@ impl Subscriber {
 
 				entry.insert(BroadcastState {
 					route: route.clone(),
-					adverts: vec![(id, route)],
+					adverts,
 					dynamic: Some(dynamic),
 					generation: 0,
 					tokens: usize::from(token),
@@ -3130,12 +3130,16 @@ impl Subscriber {
 					}
 					return Ok(());
 				}
-				// The newest went while an older one stands: that one is what remains.
-				let (_, newest) = state.adverts.last().expect("not empty");
-				if *newest != state.route {
-					state.route = newest.clone();
-					if let Some(dynamic) = &state.dynamic {
-						dynamic.update(state.route.clone())?;
+				if index == state.adverts.len() {
+					// An older advert takes over at the route's current liveness.
+					let (_, newest) = state.adverts.last().expect("not empty");
+					let mut restored = newest.clone();
+					restored.draining = state.route.draining;
+					if restored != state.route {
+						state.route = restored;
+						if let Some(dynamic) = &state.dynamic {
+							dynamic.update(state.route.clone())?;
+						}
 					}
 				}
 				if state.tokens == 0
@@ -3173,11 +3177,6 @@ impl Subscriber {
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return;
 		};
-		// Every standing advert too, even when the current route already matches: a newer
-		// advert may have attached after the change, and withdrawing it restores an older one.
-		for (_, route) in &mut entry.adverts {
-			route.draining = draining;
-		}
 		if entry.route.draining == draining {
 			return;
 		}
@@ -3196,7 +3195,8 @@ impl Subscriber {
 		broadcast: broadcast::Requests,
 		route: Option<kio::Consumer<()>>,
 	) {
-		let mut run = RunBroadcast::new(self.clone(), path, source, broadcast, route);
+		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast);
+		let mut run = RunBroadcast::new(self.clone(), path, source, handlers, route);
 		kio::wait(|waiter| kio::Task::poll(&mut run, waiter)).await
 	}
 
@@ -3394,9 +3394,10 @@ impl kio::Task for RunRoute {
 				this.origin.create_source(requested.clone(), validity),
 				false,
 			);
-			// The handler exists before the requester sees the source, so a track it asks
-			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
-			let dynamic = source.requests();
+			// The handlers exist before the requester sees the source, so what it asks
+			// for before `RunBroadcast` first polls queues instead of failing `NotFound`,
+			// and its listing waits for the peer's.
+			let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 			request.serve(&*source);
 
 			// The namespace's token closes the source as it is retracted. If it was
@@ -3414,9 +3415,9 @@ impl kio::Task for RunRoute {
 			}
 
 			let mut this = this.clone();
-			this.validity = dynamic.validity().clone();
+			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, dynamic, route));
+				.push(RunBroadcast::new(this, requested, source, handlers, route));
 		}
 	}
 }
@@ -3444,20 +3445,16 @@ impl RunBroadcast {
 		this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
-		broadcast: broadcast::Requests,
+		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
-		let lister = std::sync::Arc::new(
-			broadcast
-				.lister()
-				.expect("only the source answers its broadcast's listings"),
-		);
+		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
 			path,
 			source,
-			datagrams: broadcast.datagrams(),
-			broadcast,
+			datagrams: handlers.datagrams,
+			broadcast: handlers.tracks,
 			route,
 			subscribes: TaskSet::owned(),
 			lister,
@@ -11333,10 +11330,10 @@ mod tests {
 		subscriber.start_announce(b, last, Admit::Session(None)).unwrap();
 	}
 
-	/// A namespace re-advertised while its peer was draining, then heard again, falls back
-	/// to the older advert undrained once the newer one is withdrawn.
+	/// Changing liveness touches only the active route, and withdrawing a newer advert
+	/// restores the older one at the current liveness.
 	#[kio::test]
-	async fn a_restored_advert_drops_a_cleared_drain() {
+	async fn a_restored_advert_takes_the_routes_current_liveness() {
 		let session = crate::lite::test_transport::SinkSession::new(Default::default());
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
@@ -11355,23 +11352,25 @@ mod tests {
 		);
 		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
 		let a = crate::Path::from_static("a");
-		let (older, newer) = (advert(&subscriber), advert(&subscriber));
 		subscriber
-			.start_announce(a.clone(), older, Admit::Session(None))
+			.start_announce(a.clone(), advert(&subscriber), Admit::Session(None))
 			.unwrap();
+		let original = subscriber.state.lock().broadcasts[&a].adverts.clone();
 		subscriber.drain_route(&a, true);
-		// The newer advert attaches once the peer is heard again, ahead of the run's pass.
-		let newer = subscriber
-			.start_announce(a.clone(), newer, Admit::Session(None))
-			.unwrap();
-		subscriber.drain_route(&a, false);
-		subscriber.stop_announce(a.clone(), newer, false, false).unwrap();
+		assert_eq!(subscriber.state.lock().broadcasts[&a].adverts, original);
+		for draining in [true, false] {
+			let mut newer = advert(&subscriber);
+			newer.route.cost = crate::origin::Cost::new(10);
+			let newer = subscriber
+				.start_announce(a.clone(), newer, Admit::Session(None))
+				.unwrap();
+			subscriber.drain_route(&a, draining);
+			subscriber.stop_announce(a.clone(), newer, false, false).unwrap();
 
-		let state = subscriber.state.lock();
-		assert!(
-			!state.broadcasts[&a].route.draining,
-			"the older advert kept a cleared drain"
-		);
+			let state = subscriber.state.lock();
+			assert_eq!(state.broadcasts[&a].route.cost, original[0].1.cost);
+			assert_eq!(state.broadcasts[&a].route.draining, draining);
+		}
 	}
 
 	/// A namespace advertised while the peer was stale, which is heard again before the

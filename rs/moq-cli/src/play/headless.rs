@@ -49,6 +49,7 @@ pub(crate) async fn run(
 	origin: origin::Consumer,
 	broadcast: String,
 	args: Args,
+	echo: Option<crate::report::EchoTarget>,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let (events, mut received) = mpsc::unbounded_channel();
@@ -64,6 +65,7 @@ pub(crate) async fn run(
 	let output = Headless { events, observe };
 	let mut media = tokio::spawn(
 		Media {
+			echo,
 			origin,
 			broadcast,
 			presentation,
@@ -85,7 +87,7 @@ pub(crate) async fn run(
 	let result = loop {
 		tokio::select! {
 			event = received.recv() => match event {
-				Some(Event::Wake) => {}
+				Some(Event::Wake | Event::VideoReport(_)) => {}
 				Some(Event::Ended | Event::Finished) => break Ok(()),
 				Some(Event::Failed(error)) => break Err(anyhow::anyhow!(error)),
 				Some(Event::Utterance(timestamp)) => {
@@ -144,6 +146,7 @@ mod tests {
 	async fn audio_only_needs_no_display_event_loop() {
 		let producer = moq_tokio::origin::spawn();
 		let args = Args {
+			echo: None,
 			catalog_format: None,
 			metrics: None,
 			vaapi_device: None,
@@ -157,7 +160,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, network)
+		super::super::run(producer.consume(), "audio".into(), args, None, network)
 			.await
 			.unwrap();
 	}
@@ -170,6 +173,7 @@ mod tests {
 		let path = dir.path().join("play.ndjson");
 		let producer = moq_tokio::origin::spawn();
 		let args = Args {
+			echo: None,
 			catalog_format: None,
 			metrics: Some(path.clone()),
 			vaapi_device: None,
@@ -183,7 +187,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, network)
+		super::super::run(producer.consume(), "audio".into(), args, None, network)
 			.await
 			.unwrap();
 
@@ -199,6 +203,7 @@ mod tests {
 	async fn transport_failure_reaches_the_headless_caller() {
 		let producer = moq_tokio::origin::spawn();
 		let args = Args {
+			echo: None,
 			catalog_format: None,
 			metrics: None,
 			vaapi_device: None,
@@ -212,7 +217,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { anyhow::bail!("transport test failure") });
-		let error = super::super::run(producer.consume(), "audio".into(), args, network)
+		let error = super::super::run(producer.consume(), "audio".into(), args, None, network)
 			.await
 			.unwrap_err();
 		assert!(format!("{error:#}").contains("transport test failure"));

@@ -337,10 +337,10 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
   > which can be awaited for acknowledgement or a peer stop; `reset(self, code)` and
   > `stop(self, code)` consume their stream. Each stream exposes its ID as `id()`.
   >
-  > `web::Request` dereferences to `web_transport_proto::ConnectRequest`: read `url` and
+  > `web::Request::request()` returns a `web::ConnectRequest`: read `url` and
   > `protocols` there instead of `Request::url()` and `protocols()`. `Request::connection()`
   > names the underlying QUIC connection. `Request::respond` takes
-  > `impl Into<web_transport_proto::ConnectResponse>` and requires status OK, replacing
+  > `impl Into<web::ConnectResponse>` and requires status OK, replacing
   > `web::Response`; `reject(status: u16)` takes a 4xx or 5xx status code, replacing
   > `web::Rejected`.
   >
@@ -778,7 +778,7 @@ plain peer, even for an upstream). Keep `"peer": true` beside any `link` until n
 runs; a grant naming a link with `peer` false is refused with `Error::InvalidGrant`.
 
 A grant is read only from a JSON object, and a field outside `publish`, `subscribe`, `root`,
-`mounts`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
+`mounts`, `exclude_hidden`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
 An auth server sends a field newer than the relay only when `Request::relay` (absent before
 0.22) names a relay that reads it. A reply the relay cannot read or accept is a final
 refusal, not an outage to retry.

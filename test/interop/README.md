@@ -77,8 +77,23 @@ moq-transport the subscription starts after Largest Object, so the relay does no
 the group on it: a subscriber, Rust or JS, and the relay toward its publisher, recover the
 head with a joining FETCH before draft 22 and a fill from it.
 
-`--tail` runs the FETCH round, the late joins, and the five finite-tail lanes. The
+`--tail` runs the FETCH round, the late joins, the lite-07 delivery lane, and the five finite-tail lanes. The
 wire-compat lanes, which swap in released relays and clients, skip them.
+
+A lite-07 delivery lane runs Rust-to-Rust and Rust/Node/Bun in both directions, one
+subscriber session through the relay. The publisher serves a millisecond track whose groups
+start every second and end at the next (`GROUP_END`), four frames each whose payload is its own
+timestamp, with one group retracted and the newest declaring no end, so no wall clock ages it
+out before the latest join reads it, beside an untimed compressed track and a datagram track.
+The subscriber checks, in order: the TRACKS listing and every listed info field; a `Time` range
+naming the groups containing both ends; two ranges of their own priority and order; one group
+fetched by its exact start; a bounded range across the retracted group, which ends only once
+`SUBSCRIBE_SKIP` accounts for it; the latest group; a live join two seconds behind the live
+edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
+the publisher answers with a new group; the listing's removal and finishes; and the declared
+end. Every frame's timestamp and payload is checked. The subscriber's `live`, `tracks`, and
+`end` lines step the publisher, so no step races a timer. See
+[`clients/rust/lite07.rs`](clients/rust/lite07.rs).
 
 On lite-07, Node and Bun also replace tracks in a claimed broadcast through the
 relay over WebSocket and WebTransport. Pre-connected readers subscribe immediately

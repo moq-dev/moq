@@ -1,4 +1,4 @@
-import { afterAll, expect, mock, test } from "bun:test";
+import { afterAll, expect, mock, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 
 mock.module("./audio/capture-worklet.ts?worklet", () => ({ default: async () => "blob:capture" }));
@@ -47,6 +47,34 @@ const settle = () => yieldNow();
 
 test("importing the publish entrypoint registers the element", () => {
 	expect(registry.get("moq-publish")).toBe(MoqPublish);
+});
+
+test("defaults and child observation wait for the first mount", async () => {
+	const observe = spyOn(MutationObserver.prototype, "observe");
+	const disconnect = spyOn(MutationObserver.prototype, "disconnect");
+	const el = new MoqPublish();
+	const reflect = spyOn(el, "setAttribute");
+	try {
+		await settle();
+		expect(observe).not.toHaveBeenCalled();
+		expect(reflect).not.toHaveBeenCalled();
+		el.connectedCallback();
+		await settle();
+		expect(observe).toHaveBeenCalledTimes(1);
+		el.disconnectedCallback();
+		expect(disconnect).toHaveBeenCalledTimes(1);
+		el.invisible = true;
+		await settle();
+		expect(reflect).toHaveBeenCalledWith("invisible", "");
+		el.connectedCallback();
+		await settle();
+		expect(observe).toHaveBeenCalledTimes(2);
+		expect(el.invisible).toBe(true);
+	} finally {
+		el.signals.close();
+		observe.mockRestore();
+		disconnect.mockRestore();
+	}
 });
 
 test("a corrected attribute resumes the element", async () => {

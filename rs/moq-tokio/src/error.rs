@@ -147,6 +147,11 @@ pub enum Error {
 	#[error("{0}:// can't be dialed from a simulated host; dial https://, moqt://, or moql:// instead")]
 	SimScheme(String),
 
+	/// A client was given both a simulated host and a network to dial through.
+	#[cfg(feature = "test-support")]
+	#[error("a client dials from a simulated host or through a network, not both")]
+	SimAndNetwork,
+
 	/// The server rejected the connection with an auth status. See [`crate::ConnectError`].
 	#[error(transparent)]
 	Connect(#[from] crate::ConnectError),

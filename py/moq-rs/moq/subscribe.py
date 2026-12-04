@@ -167,6 +167,11 @@ class MetaGroup(_Stream[FrameHeader]):
         """The start of this group within the track."""
         return self._inner.start()
 
+    @property
+    def index(self) -> int:
+        """The index of the next frame this reader returns."""
+        return self._inner.index()
+
     async def _next(self) -> FrameHeader | None:
         return await self.next_header()
 

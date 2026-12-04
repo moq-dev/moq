@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use moq_e2ee::credential::Config;
+use moq_e2ee::credential::{Config, Key};
 use moq_e2ee::datagram::Datagram;
 use moq_e2ee::group::Frame;
 use moq_e2ee::{Credential, Profile};
@@ -41,8 +41,10 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	let cred = Credential::new(Config::new(
 		Profile::E2ee01,
 		format!("transport-{version}-{label}"),
-		7,
-		*b"moq-e2ee-01 test secret!!!!!!!!!",
+		Key {
+			kid: 7,
+			secret: *b"moq-e2ee-01 test secret!!!!!!!!!",
+		},
 	))
 	.unwrap();
 	let generation = cred.produce("meeting.hang", None).unwrap();

@@ -446,6 +446,7 @@ impl<E: CatalogExt> Outputs<E> {
 /// group (deltas disabled). This routes catalog publishing through the JSON merge-patch helper
 /// so deltas can be enabled later without changing the wire format used today.
 pub struct Producer<E: CatalogExt = ()> {
+	report: Option<crate::report::Session>,
 	outputs: Outputs<E>,
 
 	current: Arc<Mutex<State<E>>>,
@@ -463,13 +464,14 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// `delay` is measured against.
 	order: super::estimate::Order,
 	/// What each media track minted under this catalog has written. See [`stats`](Self::stats).
-	sent: Arc<crate::stats::Registry<crate::stats::Sent>>,
+	pub(crate) sent: Arc<crate::stats::Registry<crate::stats::Sent>>,
 }
 
 // Manual Clone so a producer is cheaply clonable regardless of whether `E` is.
 impl<E: CatalogExt> Clone for Producer<E> {
 	fn clone(&self) -> Self {
 		Self {
+			report: self.report.clone(),
 			outputs: self.outputs.clone(),
 			current: self.current.clone(),
 			intervals: self.intervals.clone(),
@@ -490,6 +492,8 @@ impl<E: CatalogExt> Clone for Producer<E> {
 /// [`Reserved`](super::Reserved) taken at any point mints tracks under the same policy.
 #[derive(Clone)]
 pub struct Config<E: CatalogExt = ()> {
+	pub(crate) report: Option<crate::report::Reports>,
+	pub(crate) echo: Option<hang::catalog::Echo>,
 	catalog: Catalog<E>,
 	max_age: Option<std::time::Duration>,
 	bandwidth: moq_net::bandwidth::Allocator,
@@ -499,6 +503,8 @@ pub struct Config<E: CatalogExt = ()> {
 impl Default for Config<()> {
 	fn default() -> Self {
 		Self {
+			report: None,
+			echo: None,
 			catalog: Catalog::default(),
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
@@ -514,6 +520,8 @@ impl<E: CatalogExt> Config<E> {
 	/// replaced (see [`Producer::new`]).
 	pub fn with_catalog<F: CatalogExt>(self, catalog: Catalog<F>) -> Config<F> {
 		Config {
+			report: self.report,
+			echo: self.echo,
 			catalog,
 			max_age: self.max_age,
 			bandwidth: self.bandwidth,
@@ -579,6 +587,17 @@ impl<E: CatalogExt> Producer<E> {
 		// Resolved before any track exists, so a refused seed leaves the broadcast untouched.
 		let anchored = config.clock.is_some();
 		let mut catalog = config.catalog;
+		let sent = Arc::default();
+		let report = if let Some(reports) = config.report {
+			let stats = crate::report::Stats::create(broadcast, Arc::clone(&sent))?;
+			catalog.stats = Some(hang::catalog::Stats::new(crate::report::STATS_TRACK));
+			Some(reports.register(stats))
+		} else {
+			None
+		};
+		if let Some(echo) = config.echo {
+			catalog.echo = Some(echo);
+		}
 		// An unseeded catalog runs on the configured clock, or a fresh one.
 		let clock = config.clock.unwrap_or_default();
 		let clock = match catalog.sync.clock {
@@ -607,6 +626,7 @@ impl<E: CatalogExt> Producer<E> {
 		let hang = moq_json::snapshot::Producer::new(hang_track.clone(), json_config);
 
 		Ok(Self {
+			report,
 			outputs: Outputs {
 				hang,
 				hang_track,
@@ -631,7 +651,7 @@ impl<E: CatalogExt> Producer<E> {
 			max_age: config.max_age,
 			bandwidth: config.bandwidth,
 			order: Default::default(),
-			sent: Default::default(),
+			sent,
 		})
 	}
 
@@ -1206,6 +1226,7 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Abort every catalog track with `err`, preventing further edits.
 	pub fn abort(mut self, err: moq_net::Error) {
+		let _hold = kio::hold();
 		let reason = crate::Error::from(err.clone());
 		{
 			let mut state = take(&self.current);
@@ -1213,6 +1234,9 @@ impl<E: CatalogExt> Producer<E> {
 				return;
 			}
 			state.closed = Some(reason.clone());
+		}
+		if let Some(report) = &self.report {
+			report.abort(err);
 		}
 		self.outputs.abort(&reason);
 	}
@@ -1229,6 +1253,7 @@ impl<E: CatalogExt> Producer<E> {
 	/// A failure is final: both catalog tracks end (the other one aborted with that error), and every
 	/// later call reports it.
 	pub fn finish(&mut self) -> crate::Result<()> {
+		let _hold = kio::hold();
 		let mut state = take(&self.current);
 		if let Some(err) = &state.closed {
 			return Err(err.clone());
@@ -1246,10 +1271,16 @@ impl<E: CatalogExt> Producer<E> {
 			});
 		match result {
 			Ok(()) => {
+				if let Some(report) = &self.report {
+					report.finish();
+				}
 				state.closed = Some(moq_net::Error::Closed.into());
 				Ok(())
 			}
 			Err(err) => {
+				if let Some(report) = &self.report {
+					report.abort(moq_net::Error::Transport(err.to_string()));
+				}
 				self.outputs.abort(&err);
 				state.closed = Some(err.clone());
 				Err(err)

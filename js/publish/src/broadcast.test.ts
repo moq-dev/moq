@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
@@ -947,6 +947,7 @@ test("stats names a track in the catalog and reports each listed rendition while
 		name: Path.from("test.hang"),
 		stats,
 		probe,
+		sample: { at: now(), bytesSent: 2_000, bytesLost: 0, packetsLost: 0, estimatedSendRate: 1234.5 },
 	});
 	try {
 		const video = broadcast.video("video");
@@ -971,7 +972,15 @@ test("stats names a track in the catalog and reports each listed rendition while
 		await clock.advance(Duration.millis(1000));
 		// Sub-millisecond durations are floored on the wire.
 		expect((await consumer.latest())?.value as unknown).toEqual({
-			transport: { rtt: Duration.millis(12) },
+			transport: {
+				uptime: Duration.secs(1),
+				age: Duration.secs(1),
+				rtt: Duration.millis(12),
+				sentBytes: 2_000,
+				lostBytes: 0,
+				lostPackets: 0,
+				rate: 1234,
+			},
 			renditions: { video: { frames: 3, bytes: 300, keyframes: 1, skipped: 2, bitrate: 1_000_000 } },
 		});
 		consumer.close();

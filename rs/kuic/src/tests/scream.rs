@@ -256,12 +256,12 @@ fn run(scenario: &Scenario) -> Outcome {
 		}
 		for (id, (received, completed)) in reading.iter_mut() {
 			let mut stream = conn.recv_stream(*id);
-			let Ok(mut chunks) = stream.read() else { continue };
+			let mut chunks = stream.test_reader();
 			while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-				*received += chunk.bytes.len() as u64;
-				read += chunk.bytes.len() as u64;
+				*received += chunk.len() as u64;
+				read += chunk.len() as u64;
 			}
-			chunks.finalize();
+
 			let frames = &groups[(id.index() - groups[0].id.index()) as usize].frames;
 			while let Some(&(written, end)) = frames.get(*completed)
 				&& end <= *received

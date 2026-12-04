@@ -9,7 +9,7 @@
 
 import { Prefix } from "@moq/net/prefix";
 import * as z from "zod/mini";
-import { paths, UnixSecondsSchema, WireAccessSchema, writtenAccess } from "./wire.ts";
+import { paths, UnixSecondsSchema, WireAccessSchema, WirePrefixListSchema, writtenAccess } from "./wire.ts";
 
 // A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
 const PathSchema = z.string().check(
@@ -69,7 +69,7 @@ export const PeerSchema = z.object({
 	 * Absent from a relay that predates it: read that as the leaf alone. */
 	chain: z.optional(z.array(z.string())),
 	/** The certificate's notAfter, as unix seconds. */
-	expires: z.optional(z.int()),
+	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
 });
@@ -185,7 +185,7 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
-		duration: z.number(),
+		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
 	}),
@@ -224,6 +224,8 @@ export const GrantSchema = z.pipe(
 			root: z.optional(z.string()),
 			/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
 			mounts: z.optional(z.record(z.string(), z.string())),
+			/** Prefixes, relative to the root, beneath which the session publishes no hidden path: none with a segment below the prefix that starts with `.`. Spelled as the publish list is; a wildcard is refused. */
+			exclude_hidden: z.optional(WirePrefixListSchema),
 			/** When the session closes, as whole unix seconds. */
 			expires: z.optional(UnixSecondsSchema),
 			/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */

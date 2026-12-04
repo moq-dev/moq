@@ -972,6 +972,55 @@ test("a stalled group whose copy then fails asks again with the failure", async 
 	await expect(read).rejects.toBe(verdict);
 });
 
+test.each([false, true])("an open DEFLATE header wins a stalled read's race (replacement ready: %s)", async (ready) => {
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, true);
+	const consumer = producer.mirror();
+	const payload = producer.mirror();
+	const alternate = new Producer(0n);
+	const replace = Promise.withResolvers<Replacement>();
+	let adopted = false;
+	let discarded = false;
+	const replacement = {
+		group: alternate.mirror(),
+		expiry: { expired: () => false, changed: [] },
+		adopt: () => {
+			adopted = true;
+		},
+		discard: () => {
+			discarded = true;
+		},
+	};
+	hooks.recoverGroup(consumer, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "stalled",
+		replace: () => replace.promise,
+	});
+	let size: number | undefined;
+	const read = hooks.readGroupFrame(consumer, true, 0, true).then((frame) => {
+		size = frame?.inflated;
+	});
+	let payloadReady = false;
+	const body = payload.readFrame().then((frame) => {
+		payloadReady = true;
+		return frame;
+	});
+	if (ready) replace.resolve(replacement);
+	const frame = producer.createFrame({ size: 1, timestamp: Timestamp.fromMillis(0) });
+	await yieldNow();
+	expect(size).toBe(1);
+	await read;
+	expect(payloadReady).toBe(false);
+	expect(adopted).toBe(false);
+	if (ready) expect(discarded).toBe(true);
+	frame.write(new Uint8Array([7]));
+	frame.finish().finish();
+	expect((await body)?.payload).toEqual(new Uint8Array([7]));
+	consumer.close();
+	if (!ready) replace.resolve(replacement);
+	alternate.finish();
+});
+
 test("a drained unfinished group fails with Old when its budget gives up", async () => {
 	const { producer, consumer } = pair(0n);
 	producer.writeFrame(textFrame("a"));

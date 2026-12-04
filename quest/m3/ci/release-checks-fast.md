@@ -2,7 +2,7 @@
 
 ## Goal
 
-`release-checks.yml` ([release checks](/quest/m0/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/m3/ci/nightly-batch.md).
+`release-checks.yml` ([release checks](/quest/m3/ci/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/m3/ci/nightly-batch.md).
 
 ## Plan
 
@@ -42,7 +42,7 @@ Caching and dependency decoupling:
   - In `.github/workflows/release-ffi.yml`, split the `x86_64-unknown-linux-gnu` build into its own job so `bindings` waits only on that Linux job (~14 min instead of ~87 min for the Apple targets) when Linux is requested, while retaining the source-build fallback for Apple-only Swift dispatches that do not build Linux.
   - Decouple `release-c` and `release-cpp` from waiting on the entire `release-shared-ffi` reusable workflow **and** remove the whole-`native` matrix wait before `cpp-native` in `.github/workflows/release-shared-ffi.yml` (carry the per-target dependency end to end through native build, installed-consumer check, and C/C++ packaging so Linux C/C++ does not wait on iOS/macOS builds), keeping validation evidence attached to the artifacts.
 - `mbx`: the self-hosted shards and every dry-run build read and write it. The publish wrappers keep compiling shipped binaries from source without `mbx`, as `release-ffi.yml`'s comment requires; only the release checks' dry-run builds read it, through an input of the shared build workflow that the publish wrapper leaves off.
-- Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a candidate whose tree matches one already checked (a promotion right after a batch, or a rerun) costs little. A tag on a commit the `release` queue already checked does not rerun the checks at all: its publish wrapper reads the queue's evidence ([release checks](/quest/m0/release-checks.md)).
+- Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a candidate whose tree matches one already checked (a promotion right after a batch, or a rerun) costs little. A tag on a commit the `release` queue already checked does not rerun the checks at all: its publish wrapper reads the queue's evidence ([release checks](/quest/m3/ci/release-checks.md)).
 - Nix: the dev shell comes from `nix.moq.dev` ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)). A release check that misses it builds the shell once per runner and keeps it in the host's store.
 
 Measure the release checks' wall time on three candidates after each step lands, and record it here.
@@ -51,7 +51,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the workflow this speeds up
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - the workflow this speeds up
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - the tiers the left-out suites run in
 - [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - the dev shell the checks substitute
 

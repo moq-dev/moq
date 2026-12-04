@@ -28,6 +28,7 @@ test("a connect request parses with every field", () => {
 			issuer: "CN=cluster",
 		},
 	});
+	expect(RequestSchema.safeParse({ ...request, tls: { ...request.tls, expires: -1 } }).success).toBe(false);
 	expect(request.event).toBe("connect");
 	expect(request.tls?.name).toBe("edge0");
 	expect(request.tls?.chain?.[1]).toBe("cd".repeat(32));
@@ -51,6 +52,7 @@ test("an end request carries its facts beside the rest", () => {
 		bytes: { sent: 10, received: 20 },
 	});
 	if (request.event !== "end") throw new Error("expected an end");
+	expect(RequestSchema.safeParse({ ...request, duration: -0.1 }).success).toBe(false);
 	expect(request.reason).toBe("disconnected");
 	expect(request.bytes.received).toBe(20);
 
