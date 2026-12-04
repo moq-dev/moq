@@ -3618,9 +3618,9 @@ mod tests {
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
 	}
 
-	// On a live timeline, a segment's span refuses a cached group that declared its end once it
-	// is past the track's max age, as a `fetch_group` of it does, rather than serving media no
-	// live reader may get.
+	// On a live timeline, a segment's span refuses a cached group once it is past the track's
+	// max age, as a `fetch_group` of it does, rather than serving media no live reader may get:
+	// whether it declared its end or only its successor past the span bounds it.
 	#[tokio::test(start_paused = true)]
 	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -3662,6 +3662,25 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
+
+		// A segment's last group without a GROUP_END, as a lite-06 publisher's, ages by its
+		// successor past the span's end: served within the max age, refused once past it.
+		track.append_group(at(7_000)).unwrap().finish().unwrap();
+		track.append_group(at(8_000)).unwrap().finish().unwrap();
+		let spanned = async || {
+			let mut span = source.span(7_000, 7_000);
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 7_000, &source.broadcast))
+				.await
+		};
+		let got = spanned().await;
+		assert!(matches!(got, Ok(Ok(_))), "{:?}", got.map(|got| got.map(|_| ())));
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let got = spanned().await;
+		assert!(
+			matches!(got, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			got.map(|got| got.map(|_| ()))
+		);
 	}
 
 	#[test]

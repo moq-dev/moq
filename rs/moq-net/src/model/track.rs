@@ -3405,8 +3405,31 @@ impl TrackState {
 	///
 	/// A group below [`Self::cache_floor`] is stale whether or not the cache still holds
 	/// it: an eviction between selecting it and this verdict must not hand it out.
+	///
+	/// A group past the track's max age is stale too, judged as [`Self::aged_past`] does.
 	fn is_stale(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		key < self.cache_floor(budget) || (self.lookup.contains_key(&key) && self.drifted(key, edge, budget))
+		key < self.cache_floor(budget)
+			|| (self.lookup.contains_key(&key)
+				&& (self.drifted(key, edge, budget) || self.aged_past(key, &edge.servable)))
+	}
+
+	/// Whether group `key` is past the track's max age against the whole track, where
+	/// `servable` stops short of it: a reader whose drift is measured within a window that
+	/// ends, such as a bounded range, still never gets a group a fetch of it refuses as old.
+	/// Its own budget only ever judges within its window; the max age is the publisher's, and
+	/// holds whatever follows the window. Within it, the reader's budget, never wider than the
+	/// max age, already judges what this would.
+	fn aged_past(&self, key: u64, servable: &Servable) -> bool {
+		let Some(bound) = self.max_age_past(servable) else {
+			return false;
+		};
+		self.drifted(key, &self.drift_edge(&Servable::ALL), bound)
+	}
+
+	/// The track's max age, when `servable` stops short of the whole track so that judging
+	/// against the rest of it may convict more; see [`Self::aged_past`].
+	fn max_age_past(&self, servable: &Servable) -> Option<Duration> {
+		servable.short().then(|| self.max_age_bound()).flatten()
 	}
 
 	/// Whether `budget` gave up group `key`, whose head a fill still owes, parking `waiter` on
@@ -3589,9 +3612,17 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 		waiter: &kio::Waiter,
 	) -> bool {
-		self.poll_drifted_wall(key, servable, budget, superseded, waiter, |at| {
-			self.cache.watch_wall(at, waiter)
-		})
+		let wall = |at| self.cache.watch_wall(at, waiter);
+		if self.poll_drifted_wall(key, servable, budget, superseded, waiter, wall) {
+			return true;
+		}
+		// Past the track's max age against the whole track, as [`Self::aged_past`] judges it.
+		// Parked on the whole track's successor and edge, which a landing above `key` the
+		// caller parks on reaches too.
+		match self.max_age_past(servable) {
+			Some(bound) => self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall),
+			None => false,
+		}
 	}
 
 	/// Judge drift with the caller collecting the wall deadline. A scan over fills needs
@@ -11288,6 +11319,15 @@ impl Servable {
 
 	/// No group.
 	const NONE: Self = Self::Run { start: 0, end: Some(0) };
+
+	/// Whether these stop short of the whole track: a run or window that ends, or a cap. A run
+	/// with no end gives a group in it the same successor and live edge the whole track does.
+	fn short(&self) -> bool {
+		match self {
+			Self::Run { end, .. } => end.is_some(),
+			Self::Runs(several) => several.cap.is_some() || several.groups.open_from().is_none(),
+		}
+	}
 
 	/// Whether group `key` is among these.
 	fn contains(&self, key: u64) -> bool {
@@ -21256,7 +21296,9 @@ mod test {
 	fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 		let budget = Duration::from_millis(400);
 		for cached in [false, true] {
-			let mut producer = track_producer("test", Info::default());
+			// A max age as long as the budget: the default zero one refuses the history as old,
+			// as a fetch of it does, once the live group past the reader's cap arrived.
+			let mut producer = track_producer("test", Info::default().with_max_age(budget));
 			let requests = producer.requests();
 			producer.received();
 			for key in 0..3 {
@@ -25902,6 +25944,25 @@ mod test {
 		// A budget that covers it delivers the range, and nothing above it.
 		let mut subscriber = producer.subscribe(within(Duration::from_secs(30), 1));
 		assert_eq!(drain(&mut subscriber), vec![1, 0]);
+	}
+
+	/// A bounded range judges its last group against the track's max age past its end, as a
+	/// fetch of it does: one with no end of its own whose successor puts it past the max age is
+	/// old, though nothing in the range follows it. One within the max age is served.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_bounded_range_refuses_its_last_group_past_max_age() {
+		for (edge, want) in [(2_500, "gap 0..1 (old)"), (1_500, "group 0")] {
+			let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
+			for millis in [0, 1_000, edge] {
+				append_at(&mut producer, millis);
+			}
+			let mut subscriber = producer.subscribe(replay().with_ranges([Range::groups(0..1)])).ordered();
+			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms");
+			// The reader's own budget still judges only within its range.
+			let mut subscriber = producer.subscribe(within(Duration::ZERO, 0)).ordered();
+			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms, a zero budget");
+		}
 	}
 
 	/// Drift is measured only against groups the ranges cover: a group in the gap between

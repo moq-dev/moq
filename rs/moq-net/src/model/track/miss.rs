@@ -3515,7 +3515,7 @@ mod tests {
 					.map(|(&key, _)| key);
 				for at in cached.chain(std::iter::once(run.end)) {
 					for (part, budget) in drift.budget.runs(from..at) {
-						if state.poll_drifted(part.start, &drift.edge.servable, budget, None, &waiter) {
+						if state.poll_drifted_wall(part.start, &drift.edge.servable, budget, None, &waiter, |_| {}) {
 							stale.insert(part);
 						}
 					}

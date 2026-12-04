@@ -18348,10 +18348,11 @@ mod serve_tests {
 		async fn serve(object: Option<u64>, whole: bool) -> (ietf::GroupHeader, bytes::Bytes) {
 			let log = crate::lite::test_transport::Log::default();
 			let session = SinkSession::new(log.clone());
+			// No max age: a zero one, the default, would refuse the superseded group as old.
 			let track = track::Producer::new(
 				std::sync::Arc::new(crate::broadcast::Info::default()),
 				"test",
-				crate::track::Info::default(),
+				crate::track::Info::default().with_max_age(None),
 			);
 			let subscriber = track.subscribe(None);
 
