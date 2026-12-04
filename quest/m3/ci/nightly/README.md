@@ -54,8 +54,8 @@ This README's own work, after the children:
   threshold is calibrated in [Paired comparison](/bench/README.md#paired-comparison). The moq-net benchmark
   fixtures were repaired in [moq-dev/moq#7940](https://github.com/moq-dev/moq/pull/7940).
   The receive-windows benchmark's overcommitted cells, skipped since
-  [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838), moved to
-  [m1](/quest/m3/receive-windows-evicted.md) on 2026-11-04 (maintainer).
+  [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838), run again
+  since [moq-dev/moq#10545](https://github.com/moq-dev/moq/pull/10545).
 - Recheck the first scheduled results on `main` after
   [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merged:
   `platform / macOS`, `TS long recovery`, `features / Features (rs features test)`
