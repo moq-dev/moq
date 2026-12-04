@@ -714,6 +714,12 @@ impl Producer {
 			self.reset_pending = true;
 			self.pending_discontinuity = true;
 		}
+		// The frame that carried a break expired, yet the audio already replayed ahead of it still
+		// ends there: declare it now, since a muted capture writes nothing that would.
+		if self.backlog.take_ended() && !self.decoder_boundary {
+			self.track.discontinuity()?;
+			self.decoder_boundary = true;
+		}
 		// Nothing reads on, so the open group ends where its last packet does: a reader of it,
 		// such as a fetch, finishes while the audio is retained. The epoch continues, so the
 		// replay that follows opens the next group with no marker.
@@ -1753,6 +1759,63 @@ mod tests {
 			.unwrap();
 		assert!(producer.backlog.is_empty());
 		assert!(!producer.encoder.started());
+		let _finished = producer.finish().unwrap();
+	}
+
+	/// A replay that published the audio before a break, then lost the frame carrying the break to
+	/// expiry, still declares the end right away: a muted capture writes nothing that would.
+	#[tokio::test(start_paused = true)]
+	async fn an_expired_end_still_follows_the_replayed_audio() {
+		let input = Input::default();
+		let options = Options {
+			track: Some("audio".into()),
+			config: Config::from_input(super::super::Codec::Pcm, &input),
+			..Options::default()
+		};
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let track = consumer
+			.track("audio")
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(60)),
+						max: Some(Duration::from_secs(60)),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
+		producer
+			.set_active(false, Timestamp::from_micros(1_000_000).unwrap())
+			.unwrap();
+		producer.write(&pcm_frame(&vec![0.1; 1920], 1_000_000)).unwrap();
+		producer.write(&pcm_frame(&vec![0.2; 1920], 1_020_000)).unwrap();
+		// The mute marks the newest retained frame.
+		producer.discontinuity().unwrap();
+		// One replay turn publishes the first frame, then the second expires before the next turn.
+		producer
+			.set_active(true, Timestamp::from_micros(1_040_000).unwrap())
+			.unwrap();
+		producer
+			.set_active(true, Timestamp::from_micros(31_040_000).unwrap())
+			.unwrap();
+
+		let first = reader.read().await.unwrap().unwrap();
+		assert!(
+			matches!(&first, moq_mux::container::Read::Frame { frame, .. } if frame.timestamp.as_micros().unwrap() == 1_000_000),
+			"{first:?}"
+		);
+		let next = now_or_never(reader.read()).expect("the end follows the replayed audio");
+		assert!(
+			matches!(next, Ok(Some(moq_mux::container::Read::End { .. }))),
+			"{next:?}"
+		);
 		let _finished = producer.finish().unwrap();
 	}
 

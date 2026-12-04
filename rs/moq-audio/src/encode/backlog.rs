@@ -27,6 +27,8 @@ pub(super) struct Backlog {
 	retention: Duration,
 	limit: usize,
 	evicted: bool,
+	/// Eviction took a frame that carried a break, which the audio published before it still needs.
+	ended: bool,
 }
 
 impl Backlog {
@@ -34,6 +36,7 @@ impl Backlog {
 		Self {
 			frames: VecDeque::new(),
 			evicted: false,
+			ended: false,
 			retention,
 			limit: usize::try_from(
 				retention.as_nanos() * u128::from(sample_rate) / (frame_size as u128 * 1_000_000_000),
@@ -84,7 +87,9 @@ impl Backlog {
 	}
 
 	fn evict(&mut self) {
-		self.frames.pop_front();
+		if self.frames.pop_front().is_some_and(|raw| raw.ends) {
+			self.ended = true;
+		}
 		if let Some(first) = self.frames.front_mut() {
 			// Eviction is a real gap in codec state, unlike a loss of demand.
 			first.reset = true;
@@ -111,6 +116,12 @@ impl Backlog {
 	#[cfg(any(feature = "capture", test))]
 	pub fn take_evicted(&mut self) -> bool {
 		std::mem::take(&mut self.evicted)
+	}
+
+	/// Whether eviction took a frame carrying a break since the last call.
+	#[cfg(any(feature = "capture", test))]
+	pub fn take_ended(&mut self) -> bool {
+		std::mem::take(&mut self.ended)
 	}
 
 	pub fn is_empty(&self) -> bool {
