@@ -2195,6 +2195,96 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("drops a hidden member's join delay once the playhead moves past the cap from it", async () => {
+		const group = new Timeline({ cap: Duration.millis(500) });
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4100, 5000, 2100);
+		steady(b.video, 4000, 5000, 2100);
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		// B is hidden; a camera 450ms slower than A joins and settles, and the playhead follows it.
+		b.video.reset();
+		const c = member(group, 1000);
+		await flush();
+		steady(c.video, 4550, 7200, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(470));
+		// B's last reading would join 570ms behind, past the cap: it joins at its own target instead.
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const s of [a.sync, b.sync, c.sync, group]) s.close();
+	});
+
+	it("follows when a returning picture's unsettled anchor takes the reference from audio", async () => {
+		const group = new Timeline();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		const audio = b.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4000, 5000, 2100);
+		steady(audio, 4000, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// Hidden, then shown again: one picture of a retained GOP, 500ms late, and its link stalls.
+		b.video.reset();
+		await flush();
+		b.video.received(Duration.millis(7200 - 4500), at(7200));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// Congestion moves the audio anchor 800ms later, a window on, past the picture's: the reference passes to the
+		// picture, whose arrivals never settled, so it follows rather than drag the wall back 500ms.
+		steady(audio, 4800, 7240, 4200);
+		await flush();
+		expect(b.sync.out.reference.peek()).toBe(4500);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(apart(b.sync)).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("lets a finished tile follow, rather than hold the wall at its last place", async () => {
+		const group = new Timeline();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4300, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
+		// B's publisher finished and its last frame played; its broadcast is still announced.
+		b.video.finish();
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(apart(b.sync)).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("lets an audio member joining with a backlog follow a settled audio wall until it settles", async () => {
+		const group = new Timeline();
+		const a = member(group, 1000, 20, "audio");
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// B joins with a backlog 1s old: the head of it lands first, the rest of it a moment later.
+		const b = member(group, 1000, 20, "audio");
+		await flush();
+		for (let i = 0; i < 5; i++) b.video.received(Duration.millis(2200 + 40 * i), at(7200));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(apart(b.sync)).toBe(false);
+		for (let ts = 2400; ts <= 3200; ts += 40) b.video.received(Duration.millis(ts), at(7240));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(apart(b.sync)).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("plays a member whose catalog carries no clock apart, at its own delay, before its first frame", async () => {
 		const group = new Timeline({ delay: Duration.secs(2) });
 		// `null`: the catalog arrived, without a clock.
