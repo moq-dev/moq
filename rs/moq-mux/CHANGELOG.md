@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A TS import's catalog goes out with the first media instead of waiting two seconds to measure `mpegts.muxRate`, which arrives as a catalog update once a PCR window measures it. An export with no `with_mux_rate` waits up to one window for it before it subscribes the tracks, so a padded export still starts padded; a variable-rate source costs it that one wait.
 - [**breaking**] Declare per-track archive durations from GOP hints or the first completed record.
 - [**breaking**] Update the re-exported `mp4_atom` to 0.17, whose `Trun.entries` is now `Trun.samples`: a run without per-sample fields decodes as a count, so a moof of field-less runs no longer materializes an entry per sample before import refuses it. Read entries with `trun.samples.iter()` and build them with `samples: entries.into()`. `TrunEntry::cts` widens to `i64` (a version 0 offset is unsigned), `EsDescriptor` gains its optional fields, and `Dref.urls` becomes typed `entries`. `Dops` gains `channel_mapping: Option<OpusChannelMapping>` (`None` for family 0).
-- Parses H.264 with kodecs-h264 0.2, now MIT OR Apache-2.0, and H.265 with kodecs-h265 0.2. MPEG-TS import derives a missing H.264 access unit timestamp from its picture order count only for what kodecs-h264 parses, progressive 8-bit 4:2:0 up to High profile within its level's limits; any other H.264 stream needs a PES timestamp on each access unit, as the field-coded 1080i broadcast captures in the tests carry.
+- Parses H.264 with kodecs-h264 0.3, now MIT OR Apache-2.0, and H.265 with kodecs-h265 0.2.
 
 ### Fixed
 

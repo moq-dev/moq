@@ -16136,11 +16136,28 @@ rec {
         ];
 
       };
-      "kodecs-h264" = rec {
+      "kodecs-h264 0.2.2" = rec {
         crateName = "kodecs-h264";
         version = "0.2.2";
         edition = "2024";
         sha256 = "0bfrc0jv72p0k3nw5wnd2l3f1ylzb589790nwjkgbgcbvrqw1fim";
+        libName = "kodecs_h264";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-h264 0.3.0" = rec {
+        crateName = "kodecs-h264";
+        version = "0.3.0";
+        edition = "2024";
+        sha256 = "04chjz5p18blbkifhjwxqgyy7yl2wnpns98x5x055w2a1csj2pgv";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16167,7 +16184,7 @@ rec {
         dependencies = [
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.2.2";
           }
           {
             name = "thiserror";
@@ -16298,9 +16315,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.2.1";
+        version = "0.3.0";
         edition = "2021";
-        sha256 = "1pw6pyzcgc0ma4ii2x1marpzmwpnibsf7rk5f5lanv3na7rg3hkp";
+        sha256 = "0wx941va3nazcvfdliashpzf1v3dmzn5vdcmbbvl97mrnp4n7g21";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -16318,7 +16335,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.3.0";
           }
           {
             name = "kodecs-h265";
@@ -20271,7 +20288,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.3.0";
           }
           {
             name = "kodecs-h265";
@@ -22611,7 +22628,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.3.0";
           }
           {
             name = "kodecs-h265";

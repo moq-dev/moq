@@ -112,11 +112,11 @@ impl Clock {
 					.map_err(|err| err.to_string())?
 					.header;
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
-				let kodecs_h264::Unit::Slice(hdr) = ctx.parse(&bytes).map_err(|err| err.to_string())? else {
+				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } =
+					ctx.parse(&bytes).map_err(|err| err.to_string())?
+				else {
 					continue;
 				};
-				let pps = ctx.pps(hdr.pps_id).ok_or("missing AVC PPS")?;
-				let sps = ctx.sps(pps.sps_id).ok_or("missing AVC SPS")?;
 				let rate = sps
 					.vui
 					.as_ref()
@@ -132,6 +132,8 @@ impl Clock {
 					header: AvcHeader {
 						frame_num: hdr.frame_num,
 						pic_order_cnt_lsb: hdr.pic_order_cnt_lsb,
+						field_pic: hdr.field_pic,
+						bottom_field: hdr.bottom_field,
 						delta_pic_order_cnt_bottom: hdr.delta_pic_order_cnt_bottom,
 						delta_pic_order_cnt: hdr.delta_pic_order_cnt,
 						mmco5: match &hdr.marking {
@@ -290,7 +292,7 @@ struct AvcPoc {
 }
 
 impl AvcPoc {
-	/// The picture order count of a frame (8.2.1): kodecs-h264 parses only progressive streams.
+	/// The picture order count of a frame or field (8.2.1).
 	fn compute(&mut self, slice: &AvcSlice, sps: &AvcSps) -> Result<(i64, bool), String> {
 		let hdr = &slice.header;
 		let idr = slice.idr;
@@ -378,7 +380,13 @@ impl AvcPoc {
 				(top, bottom, 0)
 			}
 		};
-		let poc = top.min(bottom);
+		// A field omits the bottom deltas, which parse as 0, so the frame formulas give each field's
+		// count, and after MMCO 5 a field's `ref_top` is 0 as 8.2.1.1 sets for a bottom one.
+		let poc = match (hdr.field_pic, hdr.bottom_field) {
+			(false, _) => top.min(bottom),
+			(true, false) => top,
+			(true, true) => bottom,
+		};
 		let mmco5 = hdr.mmco5;
 		self.frame_num = if mmco5 { 0 } else { frame };
 		self.frame_offset = if mmco5 { 0 } else { offset };
@@ -519,11 +527,51 @@ mod tests {
 		);
 	}
 
-	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
-	/// costs no access unit its clock. A field-coded stream, which kodecs-h264 does not parse,
-	/// gets no POC clock, so an access unit of it without a PTS fails.
+	/// Each field of a pair takes its own count: the top field's, or the bottom's past
+	/// `offset_for_top_to_bottom_field`.
 	#[test]
-	fn avc_skips_a_damaged_sei_and_needs_a_pts_for_field_coding() {
+	fn fields_take_their_own_parity_count() {
+		let field = |frame, lsb, bottom, idr| {
+			let mut slice = slice(frame, lsb, true, idr);
+			slice.header.field_pic = true;
+			slice.header.bottom_field = bottom;
+			slice
+		};
+		let mut state = AvcPoc::default();
+		for (frame, lsb, bottom, expected) in [(0, 0, false, 0), (0, 1, true, 1), (1, 4, false, 4), (1, 5, true, 5)] {
+			assert_eq!(
+				state
+					.compute(&field(frame, lsb, bottom, expected == 0), &lsb_sps())
+					.unwrap()
+					.0,
+				expected
+			);
+		}
+		let sps = AvcSps {
+			log2_max_frame_num: 4,
+			pic_order_cnt: kodecs_h264::PicOrderCnt::Cycle {
+				delta_always_zero: true,
+				offset_for_non_ref_pic: 0,
+				offset_for_top_to_bottom_field: 1,
+				offset_for_ref_frame: vec![2],
+			},
+		};
+		let mut state = AvcPoc::default();
+		for (frame, bottom, expected) in [(0, false, 0), (0, true, 1), (1, false, 2), (1, true, 3)] {
+			assert_eq!(
+				state
+					.compute(&field(frame, 0, bottom, frame == 0 && !bottom), &sps)
+					.unwrap()
+					.0,
+				expected
+			);
+		}
+	}
+
+	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
+	/// costs no access unit its clock.
+	#[test]
+	fn avc_skips_a_damaged_sei() {
 		// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
 		const SPS: [u8; 23] = [
 			0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
@@ -554,15 +602,6 @@ mod tests {
 			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR], pts), std::iter::empty())
 			.unwrap();
 		assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
-
-		let field = crate::codec::h264::fixtures::SPS_FIELD;
-		let mut clock = Clock::default();
-		assert!(
-			clock
-				.avc(&unit(&[field, &PPS, &IDR], None), std::iter::empty())
-				.is_err()
-		);
-		assert!(clock.avc_ctx.is_none());
 	}
 
 	#[test]
@@ -635,6 +674,8 @@ struct AvcSlice {
 struct AvcHeader {
 	frame_num: u32,
 	pic_order_cnt_lsb: u32,
+	field_pic: bool,
+	bottom_field: bool,
 	delta_pic_order_cnt_bottom: i32,
 	delta_pic_order_cnt: [i32; 2],
 	mmco5: bool,
