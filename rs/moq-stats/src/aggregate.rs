@@ -1673,11 +1673,11 @@ mod tests {
 
 		lister.remove(broadcast::Kind::Track, name.clone()).unwrap();
 		lister.add(name, timed()).unwrap();
-		// The second copy starts with the same snapshot and delta as the first.
-		// Only a new delta at that timestamp can re-arm the retry for the third copy.
+		// The in-process route resumes its track on the second copy, which replays the same
+		// prefix. Only a new delta at that timestamp can re-arm the retry for the third copy.
 		for (stamp, values) in [
 			(0, &[(100, true), (120, true)][..]),
-			(0, &[(100, false), (120, true), (140, true)][..]),
+			(0, &[(100, false), (120, false), (140, true)][..]),
 			(1, &[(160, true)][..]),
 		] {
 			assert!(poll().is_pending());
