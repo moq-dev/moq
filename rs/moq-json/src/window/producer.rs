@@ -311,9 +311,10 @@ impl<T> Inner<T> {
 		// next group is the one after it.
 		let track = &self.track.inner;
 		let next = track.largest().map_or(0, |largest| largest.group.saturating_add(1));
-		// A cutoff bounds appends as an end does.
 		if track.is_closed()
-			|| (track.finished().or(track.cutoff())).is_some_and(|end| moq_net::track::Position::group(next) >= end)
+			|| track
+				.finished()
+				.is_some_and(|end| moq_net::track::Position::group(next) >= end)
 		{
 			return Err(moq_net::Error::Closed.into());
 		}

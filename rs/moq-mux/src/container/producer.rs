@@ -1502,14 +1502,8 @@ where
 	/// producer.
 	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
 		if let Err(cause) = self.cut(None) {
-			// A track that cannot close its last group is cut off with the cause, and the group
-			// given up, rather than left open for its readers to wait on.
-			self.buffer.clear();
-			let group = self.take_group();
+			// A track that cannot close its last group ends with the cause rather than staying open.
 			let _ = self.inner.clone().abort(cause.reason());
-			if let Some(group) = group {
-				group.abort();
-			}
 			return Err(cause);
 		}
 		// The producer keeps its own clone, whose appends the end refuses.

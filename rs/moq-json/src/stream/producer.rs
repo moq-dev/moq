@@ -244,15 +244,18 @@ impl Track {
 	/// cache and the consumer still reads a clean end, which is exactly what a completed log looks
 	/// like, so a truncated log would be indistinguishable from a whole one.
 	fn abort(&mut self, err: moq_net::Error) {
-		// The cutoff falls past the log's group, which this then gives up: a reader sitting in it
-		// takes the track's error once the cutoff settles, rather than the group's cancel.
+		// The cutoff falls past the log's group, which this then finishes: every record in it is
+		// whole, so a reader drains them and then takes the cutoff's error from the track. Giving
+		// the group up instead would hand that reader the group's cancel.
 		let group = self.group.take();
 
 		// Abort through a clone, since aborting consumes a handle and the state is shared. Keeping
 		// ours means `consume` still hands back a subscriber, which is how a reader learns the log
 		// ended badly rather than cleanly.
 		let _ = self.inner.clone().abort(err);
-		drop(group);
+		if let Some(group) = group {
+			let _ = group.finish();
+		}
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {
