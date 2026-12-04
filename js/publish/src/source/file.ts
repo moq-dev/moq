@@ -161,7 +161,11 @@ export class File {
 			throw new Error(`Cannot publish "${file.name}": no decodable audio or video track.`);
 		}
 
-		const duration = await input.computeDuration();
+		// Pace from the first published sample rather than zero: an MPEG-TS PTS, for one, starts
+		// wherever the recording did, and audio priming can start before zero. One origin for both
+		// tracks keeps their offset.
+		const published = [videoOk ? video : null, audioOk ? audio : null].filter((track) => track !== null);
+		const [start, end] = await Promise.all([input.getFirstTimestamp(published), input.computeDuration(published)]);
 
 		// The encoder sizes its bitrate off this, and a file's real cadence beats assuming 30fps.
 		const frameRate =
@@ -176,7 +180,7 @@ export class File {
 		// the first samples already overdue, so playback would open with a catch-up burst.
 		//
 		// One timeline for both tracks, so they restart together and stay in sync across loops.
-		const timeline = new Timeline(now(), duration);
+		const timeline = new Timeline(now(), { start, end });
 
 		const source: Media = {
 			video:

@@ -184,3 +184,11 @@ test("a finished run yields its final frame before it ends", async () => {
 	bucket.close();
 	origin.close();
 });
+
+test("a bucket reader refuses a bucket no track name could carry", () => {
+	const origin = new Origin.Producer();
+	const consumer = new Consumer(origin.route(Path.from(".stats/node/a")).broadcast.consume());
+	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
+	consumer.bucket("acme/live").close();
+	origin.close();
+});

@@ -599,8 +599,8 @@ mod tests {
 	}
 
 	/// A track aborted with an error code, then its route dropped, ends only its own recording.
-	/// The archive records the abort as an end and returns `Ok`, so this does not reach the
-	/// failure isolation the tests above pin.
+	/// The archive stores no end for the aborted track and returns `Ok`, so this does not reach
+	/// the failure isolation the tests above pin.
 	#[tokio::test(start_paused = true)]
 	async fn an_aborted_track_leaves_the_others_recording() {
 		let dir = tempfile::tempdir().unwrap();

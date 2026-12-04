@@ -74,8 +74,9 @@ final class Server {
   ///
   /// Sessions are isolated by default: an omitted [ListenOptions.publish] or
   /// [ListenOptions.consume] origin gives each accepted session its own. Pass
-  /// the same [OriginProducer] as both to relay between sessions, or answer a
-  /// [Request] with `accept(publish:, consume:)` to choose per session.
+  /// the same [OriginProducer], created with [OriginConfig.proxy], as both to
+  /// relay between sessions, or answer a [Request] with
+  /// `accept(publish:, consume:)` to choose per session.
   static Future<Server> listen({
     ListenOptions options = const ListenOptions(),
   }) async {

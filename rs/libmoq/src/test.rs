@@ -9070,13 +9070,21 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 
 /// Listen on an ephemeral loopback port with a generated certificate.
 fn listen(cb: &Callback) -> (u32, String, String) {
+	listen_versions(cb, &[])
+}
+
+/// [listen], accepting only `versions`, or every default version when empty.
+fn listen_versions(cb: &Callback, versions: &[&str]) -> (u32, String, String) {
 	let bind = "127.0.0.1:0";
 	let generate = [moq_str("localhost")];
+	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config: moq_server_config = unsafe { std::mem::zeroed() };
 	config.bind = bind.as_ptr() as *const c_char;
 	config.bind_len = bind.len();
 	config.tls_generate = generate.as_ptr();
 	config.tls_generate_len = generate.len();
+	config.versions = versions.as_ptr();
+	config.versions_len = versions.len();
 	let server = id(unsafe { moq_server_listen(&config, Some(channel_callback), cb.ptr) });
 
 	let mut addr = moq_str("");
@@ -9098,8 +9106,23 @@ fn listen(cb: &Callback) -> (u32, String, String) {
 /// Dial `url`, pinning `fingerprint`, announcing `publish` to the peer and with `consume`
 /// receiving the peer's broadcasts.
 fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_data: *mut c_void) -> u32 {
+	dial_pinned_versions(url, fingerprint, &[], publish, consume, user_data)
+}
+
+/// [dial_pinned], offering only `versions`, or every default version when empty.
+fn dial_pinned_versions(
+	url: &str,
+	fingerprint: &str,
+	versions: &[&str],
+	publish: u32,
+	consume: u32,
+	user_data: *mut c_void,
+) -> u32 {
 	let fingerprints = [moq_str(fingerprint)];
+	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config = client_config();
+	config.versions = versions.as_ptr();
+	config.versions_len = versions.len();
 	config.tls_fingerprints = fingerprints.as_ptr();
 	config.tls_fingerprints_len = fingerprints.len();
 	config.tls_host_name = "localhost".as_ptr() as *const c_char;
@@ -9124,21 +9147,32 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 /// a session forwarding the relay's origin downstream is not.
 #[test]
 fn announce_route_crosses_a_relay_session() {
+	announce_route_crosses_a_relay(&[]);
+}
+
+/// [announce_route_crosses_a_relay_session] over moq-lite-07, which forwards another
+/// session's broadcast only from a `proxy` origin.
+#[test]
+fn announce_route_crosses_a_relay_session_lite_07() {
+	announce_route_crosses_a_relay(&["moq-lite-07-wip"]);
+}
+
+fn announce_route_crosses_a_relay(versions: &[&str]) {
 	let source = id(moq_origin_create());
-	let relay = id(moq_origin_create());
+	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
-	let (server, addr, fingerprint) = listen(&server_cb);
+	let (server, addr, fingerprint) = listen_versions(&server_cb, versions);
 	let url = format!("https://{addr}/");
 
 	let upstream_client_cb = States::new();
-	let upstream_client = dial_pinned(&url, &fingerprint, source, 0, upstream_client_cb.ptr);
+	let upstream_client = dial_pinned_versions(&url, &fingerprint, versions, source, 0, upstream_client_cb.ptr);
 	let upstream_cb = States::new();
 	let upstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), 0, relay, Some(state_callback), upstream_cb.ptr)
 	});
 	let downstream_client_cb = States::new();
-	let downstream_client = dial_pinned(&url, &fingerprint, 0, sink, downstream_client_cb.ptr);
+	let downstream_client = dial_pinned_versions(&url, &fingerprint, versions, 0, sink, downstream_client_cb.ptr);
 	let downstream_cb = States::new();
 	let downstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), relay, 0, Some(state_callback), downstream_cb.ptr)

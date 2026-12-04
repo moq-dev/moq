@@ -710,8 +710,14 @@ impl Publish {
 		match inner.finish() {
 			Ok(finished) => {
 				driver.check()?;
+				// A track that failed on its own (only a text cue the input never ended) fails the
+				// finish too, while the rest stay finished.
+				let failed = !finished.failed().is_empty();
 				children.keep(Child::Container(id), finished);
-				Ok(())
+				match failed {
+					true => Err(moq_mux::Error::from(moq_mux::container::fmp4::Error::UnendedTextSample).into()),
+					false => Ok(()),
+				}
 			}
 			// A failed finish already ended every track, with an error where it could not finish.
 			Err(err) => {

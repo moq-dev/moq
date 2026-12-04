@@ -3,7 +3,7 @@
 //!
 //! The edge relay reaches the origin relay over moq-transport, and the viewer's fetches
 //! reach the edge as one range of groups it does not hold. A moq-transport publisher
-//! refuses a FETCH spanning more than one group until `quest/m4/ietf-range-fetch.md`
+//! refuses a FETCH spanning more than one group until `quest/m3/ietf-range-fetch.md`
 //! serves ranges, so the edge has to get past that refusal or report it.
 //!
 //! The relays run on kio's simulator, so a hang shows up as a timeout in simulated time.
