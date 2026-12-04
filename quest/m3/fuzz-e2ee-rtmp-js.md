@@ -14,10 +14,10 @@ Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 
 Implementation steps:
 
-- **`rs/moq-e2ee` and `js/e2ee` crypto verification and fuzzing**:
-  - Add `cargo-fuzz` targets for `moq-e2ee` frame/header parsing and decryption (truncated, oversized, corrupted tags, invalid key IDs/epochs, and arbitrary peer bytes must never panic or leak plaintext).
-  - Add Kani or `proptest` proofs for nonce construction uniqueness across the `2^16`-frame window and epoch rollover boundaries (proving no `(key, nonce)` reuse is reachable across wraps, retries, or out-of-order frames).
-  - Add Rust-vs-JS differential property tests (`moq-e2ee` vs `js/e2ee`) covering encrypt/decrypt round-trips, epoch rotation, and malformed frame rejection. Note: check [e2ee-format](/quest/m3/e2ee-format.md) if the wire framing changes before starting so tests target the current format.
+- **`rs/moq-e2ee` and `js/e2ee` crypto verification and fuzzing (`moq-e2ee-01`)**:
+  - Add `cargo-fuzz` targets for `moq-e2ee` group-frame and datagram decryption (malformed ciphertext, corrupted AES-128-GCM auth tags, truncated/oversize payloads past `MAX_GROUPED_PLAINTEXT` / `MAX_DATAGRAM_PLAINTEXT`, mismatched physical track names or publisher generations, and arbitrary peer bytes must never panic or leak plaintext).
+  - Add Kani or `proptest` proofs for `moq-e2ee-01`'s real key and nonce boundaries: per-group key derivation and frame nonce uniqueness, publisher generation changes (`generation::Producer`/`Consumer` bound to route instance) and derived physical track names, the `2^16` datagram timestamp run-key boundary (every run of `2^16` datagram timestamps shares one key) and `2^53 - 1` identity limit, `Claim` strictly-rising timestamp enforcement, and `DatagramWindow` (`DATAGRAM_WINDOW = 1024`) duplicate suppression proving forged datagrams never mark or burn real timestamps.
+  - Add Rust-vs-JS differential property tests (`moq-e2ee` vs `js/e2ee`) covering encrypt/decrypt round-trips across group keys, `2^16` datagram timestamp boundaries, publisher generation changes, and malformed ciphertext/tag rejection. Note: check [e2ee-format](/quest/m3/e2ee-format.md) if the profile changes before starting so tests target the current format.
 - **`rs/moq-rtmp` and `rs/moq-mux` exporter fuzzing**:
   - Add `cargo-fuzz` targets for `moq-rtmp` handshake, chunk-stream demuxing, AMF0/AMF3 decoding, and RTMP command/media framing (omitted from `fuzz-gateway-parsers.md`).
   - Add `cargo-fuzz` round-trip / malformed-input targets for `moq-mux` exporters (fMP4, MKV, FLV, and CMAF header/chunk writers fed adversarial tracks, timestamps, and codec configs) so malformed publisher tracks never panic a relay or gateway exporter.

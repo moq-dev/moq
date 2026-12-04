@@ -118,30 +118,41 @@ PR on `main` sets `phase` in `version.json` to `additive` (the cut PR keeps
 the old phase, so its API diff only reports its breaks) and performs the re-split the root
 [questline](/quest/README.md) describes (updated 2026-12-04). This epic's remaining publication and
 adoption quests move to m1's release epic, m3's other quests sort by kind
-into m1 (internal / no public API or wire impact), m2 (additive API/wire) and
-m3 (breaking API/wire), m4 stays as the later-cycle bucket, m5 stays as the
-deferred bucket with its `Required` repointed to the cycle's breaking cut in m4
-(no m6 is created), each milestone README's Goal and current Plan rule are
-rewritten for its new role (dated decision entries stay as history), and each
-audit's recurrence names m4 and the cycle cut instead of m3 and this path.
+(clamped so every quest lands no earlier than its latest `Required`
+prerequisite, preserving the rule that no quest requires one in a later
+milestone) into m1 (internal / no public API or wire impact), m2 (additive
+public API; no wire changes) and m3 (breaking API and all wire changes), m4
+stays as the later-cycle bucket, m5 stays as the deferred bucket with its
+`Required` repointed to `/quest/m4/cycle-cut.md` (no m6 is created), each
+milestone README's Goal and current Plan rule are rewritten for its new role
+(dated decision entries stay as history), and each audit's recurrence names m4
+and `/quest/m4/cycle-cut.md` instead of m3 and this path.
 
 Every cut's PR removes its own path from every `Required`, which releases the
 quests waiting on it, and rewrites every link to a moved path. Each cut
 recurs as one of two quests, which keep their Goal, these recurrence
 paragraphs, and the cut gate template with its decision:
 
-- **The on-demand cut**, `/quest/m1/release/cut.md` in m1's release epic: the next patch/additive or API cut. It
-  has no `Required` and a `## Waiting` item for the maintainer's instruction
-  naming the cut and its kind. Any quest that waits only for the next
-  publication requires it. Every cut's PR, the cycle cut's included, removes
-  this path from every `Required` and re-creates it.
-- **The cycle cut**, `/quest/m4/cycle-cut.md`: the breaking cut that ends the cycle. It
-  requires `/quest/m3/README.md`, so it becomes ready once the cycle's breaking
-  API/wire changes and the cut gate in m3 have merged, and it has no `## Waiting`,
-  since the maintainer opens the breaking phase before that. [m5](/quest/m5/README.md)
-  requires it: the gate that holds deferred work. The hygiene audits and the
-  vendor sync's children recur behind it in m4. Its PR re-creates it at the same
-  path and keeps the m5 link, so the gate holds the next cycle too.
+- **The on-demand cut**, `/quest/m1/release/cut.md` in m1's release epic: an
+  on-demand `additive` patch cut during `phase = "additive"`, or an optional
+  mid-cycle `API` minor cut during `phase = "api"` (before the `wire` phase
+  opens). It has no `Required` and a `## Waiting` item for the maintainer's
+  instruction naming the cut and its kind. Any quest that waits only for the
+  next publication requires it. Every cut's PR, the cycle cut's included,
+  removes this path from every `Required` and re-creates it.
+- **The cycle cut**, `/quest/m4/cycle-cut.md`: the breaking/wire cut that ends
+  the cycle. It requires `/quest/m2/README.md` and `/quest/m3/README.md`, so it
+  becomes ready only once the cycle's additive public API work (m2), breaking
+  API and wire work (m3), and the cut gate in m3 have merged or been explicitly
+  deferred; it has no `## Waiting`, since the maintainer opens the `api` and
+  `wire` phases in `version.json` before m3 runs (after finishing or explicitly
+  deferring the cycle's selected m1 work other than the recurring on-demand cut
+  and post-cut follow-ups, plus m2). Within m3, API breaks land during
+  `phase = "api"` and wire changes land only during `phase = "wire"`.
+  [m5](/quest/m5/README.md) requires `/quest/m4/cycle-cut.md`: the gate that
+  holds deferred work. The hygiene audits and the vendor sync's children recur
+  behind it in m4. Its PR re-creates it at the same path and keeps the m5 link,
+  so the gate holds the next cycle too.
 
 The cycle cut lives in m4 because no quest requires one in a later milestone,
 so it sits after m3, the last milestone it waits on; m3 can't hold it,
@@ -155,28 +166,31 @@ the cycle cut requires m3 whole, and a cut re-created there would never let it
 start. Not m4: nothing in m1 to m3 could require it. A quest that waits only
 for the next publication joins m1 or later so it can require it.
 
-Each run follows its kind:
+Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
+[Releases](/RELEASE.md#releases)):
 
-- **Additive** (covers m1 internal and m2 additive work): the readiness checks, with the API diff refusing any break.
+- **Additive** (`phase = "additive"`, carrying m1 internal and m2 additive
+  public API work): the readiness checks, with the API diff refusing any break.
   Changed JS packages and binding wrappers take patch bumps on `main` first;
   release-plz proposes the Rust patches.
-- **API or wire**: first re-create the [API shape
-  review](/quest/m3/release/api-review.md), the [feature
-  review](/quest/m3/release/feature-review.md), the [Cargo feature
+- **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
+  re-create the [API shape review](/quest/m3/release/api-review.md), the
+  [feature review](/quest/m3/release/feature-review.md), the [Cargo feature
   review](/quest/m3/release/feature-flags.md), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m1's release
-  epic, each keeping
+  audit](/quest/m3/release/migrate-audit.md) in m1's release epic, each keeping
   its Goal and recurrence paragraph, scoped to what changed since the last
-  breaking cut and requiring nothing, and add them to the cut's
-  `Required`. Then advance the shared minor with `just version`.
-- **Cycle cut (breaking)**, which ends the cycle: finalize any unpublished wire version, then,
-  once it merges into `release` and its packages are published, set `phase`
-  back to `additive` on `main`, and shift the milestones: remaining
-  publication and adoption quests to m1's release epic, m4's quests other than the cycle cut
-  by kind into m1 (internal), m2 (additive) and m3 (breaking), leaving m4 empty
-  for the next later cycle and m5 as the deferred bucket.
-  Rewrite the Goal and the current Plan rule of each milestone it updates to match,
-  so no README keeps a rule from an older split.
+  breaking cut and requiring nothing, and add them to the cut's `Required`.
+  Then advance the shared minor with `just version`.
+- **Cycle cut (wire/breaking)**, which ends the cycle: finalize any unpublished
+  wire version (if the cycle opened `phase = "wire"`), then, once it merges into
+  `release` and its packages are published, set `phase` back to `additive` on
+  `main`, and shift the milestones: remaining publication and adoption quests to
+  m1's release epic, m4's quests other than `/quest/m4/cycle-cut.md` by kind
+  (clamped so no quest lands earlier than its latest `Required` prerequisite)
+  into m1 (internal), m2 (additive public API) and m3 (breaking API and all wire
+  changes), leaving m4 empty for the next later cycle and m5 as the deferred
+  bucket. Rewrite the Goal and the current Plan rule of each milestone it
+  updates to match, so no README keeps a rule from an older split.
 
 The `0.22.0` cut re-creates both quests, points m5's `Required` at the cycle
 cut in place of this path, and drops m4's, so m4 opens. It and each cycle cut
@@ -232,7 +246,7 @@ break nothing: `main` is no slower than `release`, vendored code has the
 upstream fixes it needs, and the hand-written `libmoq` (retired after `0.22`) is at parity with
 moq-ffi. It has no work of its own and completes when every child merges. It
 recurs once per release cycle, always in m3, and never re-creates itself: m3
-holds it and the cycle's wire cut requires m3, so a copy made before that cut
+holds it and the cycle cut (`/quest/m4/cycle-cut.md`) requires m2 and m3, so a copy made before that cut
 would block it forever. Cuts earlier in the cycle do not wait on it, but each
 confirms on its candidate that the gate's finished checks still hold.
 Re-create its README with that Goal and this recurrence, a fresh "main is no slower than release" child with its Goal and no

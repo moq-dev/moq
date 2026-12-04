@@ -419,8 +419,8 @@ uplink hands it to one other drone, not four (94 against settled pulls'
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
-  - If it has not landed yet when this port runs (since `m3` cannot require
-    an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in step with the
+  - If it has not landed yet when this port runs (while `kla` waits on
+    crates.io publication), keep `verify-warm` (`WarmSettle.tla`) in step with the
     port and move its Coverage table from the simulator onto the port;
     [formal-invariants](/quest/m3/formal-invariants/README.md)'s closing work
     then replaces `WarmSettle.tla` and retires `verify-warm` once it lands.

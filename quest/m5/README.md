@@ -17,7 +17,7 @@ does; also gating m3, which holds the cut). The cut's PR deletes the cut
 quest and points this gate at the next cycle's wire cut, which keeps it
 every cycle; m5's quests start once the shift brings them into m4.
 
-Current rule (updated 2026-12-04, see [quest/README.md](/quest/README.md)): m5 stays the deferred bucket across cuts (no m6 is created at the `0.22.0` cut); its `Required` moves from the `0.22.0` cut to the next cycle's breaking cut in `m4`. The entries below are history.
+Current rule (updated 2026-12-04, see [quest/README.md](/quest/README.md)): m5 stays the deferred bucket across cuts (no m6 is created at the `0.22.0` cut); its `Required` moves from the `0.22.0` cut to the next cycle's cycle cut (`/quest/m4/cycle-cut.md`) in `m4`. The entries below are history.
 
 A quest gated on the outside world has a condition quest beside it, as the
 root [questline](/quest/README.md) describes. A speculative feature or study

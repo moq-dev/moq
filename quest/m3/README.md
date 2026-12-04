@@ -8,8 +8,9 @@ downstream deployments, bug fixes in shipped code, and active correctness,
 formal verification, fuzzing, simulation, agent-guardrail, and UX quality work,
 plus every m0 to m2 quest that need not block the `0.22.0` cut, which ships
 later in a patch version. Internal, additive, and breaking work mix here; the
-`0.22.0` cut sorts them by kind into m1 (internal / no API or wire impact), m2
-(additive API/wire), and m3 (breaking API/wire).
+`0.22.0` cut sorts them by kind (clamped so no quest lands earlier than its
+latest `Required` prerequisite) into m1 (internal / no public API or wire
+impact), m2 (additive public API), and m3 (breaking API and wire changes).
 
 ## Plan
 
