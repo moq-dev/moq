@@ -2,6 +2,7 @@ import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
+import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
 
 beforeEach(resetKeys);
@@ -241,8 +242,10 @@ for (const compress of [false, true]) {
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });
-		const pad = "x".repeat(1024 * 1024);
-		for (let n = 0; n < 100; n++) {
+		// Three records of 3/8 of the live tail overflow it once (9/8 of it) while the fast reader
+		// still reads past the eviction; many small records cost far more to deflate for the same result.
+		const pad = "x".repeat((TAIL_BYTES * 3) / 8);
+		for (let n = 0; n < 3; n++) {
 			producer.append({ n, pad }, key());
 			expect((await fast.next())?.value.n).toBe(n);
 		}
