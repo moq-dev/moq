@@ -100,10 +100,9 @@ pub(super) enum Event {
 		closing: bool,
 		result: Result<(), Error>,
 		delivered: bool,
-		/// `Some` when the copy ended at its publisher's cutoff, past which another route of the
-		/// identity may continue the track, holding whether it lies past any cutoff the track met
-		/// before, so moving past one is never asked twice.
-		cutoff: Option<bool>,
+		/// Where the copy's publisher cut it off ([`track::Producer::abort_at`]), if it ended there:
+		/// the track is cut off there too, unless a route change already under way continues it.
+		cutoff: Option<track::Position>,
 	},
 	/// A reader arrived on the track.
 	Wanted { track: track::Key },
@@ -167,6 +166,13 @@ pub(super) enum Action {
 		track: track::Key,
 		err: Error,
 		retry: Option<Duration>,
+	},
+	/// The logical track is cut off at `at` with `err`, as the copy serving it was: readers keep
+	/// its history below `at`.
+	Cut {
+		track: track::Key,
+		at: track::Position,
+		err: Error,
 	},
 	/// Arm (or clear) the deadline the front wants to be woken at.
 	Arm { at: Option<Instant> },
@@ -694,7 +700,7 @@ impl Front {
 		closing: bool,
 		result: Result<(), Error>,
 		delivered: bool,
-		cutoff: Option<bool>,
+		cutoff: Option<track::Position>,
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
@@ -758,22 +764,14 @@ impl Front {
 			// closed during the switch has no serving source to judge the identity by, so
 			// the route the switch asks speaks for it. What that copy died of is no
 			// serving copy's loss: the route's answer is its own verdict, as while waiting. A
-			// received cutoff is no verdict on the track either: the source is asked again past
-			// it, and a copy cut off there again is. A local publisher's cutoff is its word.
+			// cutoff is its publisher's word whatever its error, so only a switch continues it:
+			// the route that cut it off is not asked again.
 			Err(err)
 				if delivered
-					&& match cutoff {
-						// Judged as a cutoff whatever its error, so one that did not move is never
-						// retried as a transient failure.
-						Some(moved) => {
-							moved
-								&& (self.serving.is_some_and(|(_, candidate)| !candidate.local)
-									|| self.upstream.is_some())
-						}
-						None => err.transient() || self.upstream.is_some(),
-					} && (self.serving.map(|(_, candidate)| candidate))
-					.or(self.upstream)
-					.is_some_and(|candidate| candidate.carried) =>
+					&& (self.upstream.is_some() || cutoff.is_none() && err.transient())
+					&& (self.serving.map(|(_, candidate)| candidate))
+						.or(self.upstream)
+						.is_some_and(|candidate| candidate.carried) =>
 			{
 				track.state = TrackState::Idle;
 				if late {
@@ -807,10 +805,13 @@ impl Front {
 			Err(err) if delivered => {
 				track.state = TrackState::Idle;
 				track.ended = Some(Ended::Aborted);
-				actions.push(Action::Abort {
-					track: name,
-					err,
-					retry: None,
+				actions.push(match cutoff {
+					Some(at) => Action::Cut { track: name, at, err },
+					None => Action::Abort {
+						track: name,
+						err,
+						retry: None,
+					},
 				});
 			}
 			// Died before producing anything: a refusal.
@@ -1206,54 +1207,56 @@ mod tests {
 		front
 	}
 
-	/// A received copy's cutoff is no verdict on the track: the serving source is asked again
-	/// past it. A copy ending at no further cutoff is its verdict, as is a local publisher's,
-	/// whatever its error: a transient one is not retried as a delivery failure.
+	/// A copy's cutoff is its publisher's word, local or received, whatever its error: the track
+	/// is cut off there rather than its route asked again. Only a switch already under way
+	/// continues past it.
 	#[test]
-	fn a_cutoff_asks_its_route_again_once() {
-		let ended_with = |err: Error, moved| Event::TrackEnded {
+	fn a_cutoff_cuts_the_track_off_unless_a_switch_continues_it() {
+		let ended = |err: Error| Event::TrackEnded {
 			track: name("video"),
 			source: 100,
 			closing: false,
 			result: Err(err),
 			delivered: true,
-			cutoff: Some(moved),
+			cutoff: Some(track::Position::group(3)),
 		};
-		let ended = |moved| ended_with(Error::App(7), moved);
-		let mut front = serving(remote(1), 100);
-		assert_actions(
-			front.step(ended(true)),
-			&[Action::Query {
-				track: name("video"),
-				source: 100,
-			}],
-		);
-		front.step(Event::TrackInfo {
-			track: name("video"),
-			source: 100,
-			closing: false,
-			result: Ok(info()),
-			retry: None,
-		});
-		let abort = [Action::Abort {
-			track: name("video"),
-			err: Error::App(7),
-			retry: None,
-		}];
-		assert_actions(front.step(ended(false)), &abort);
-
-		let mut front = serving(local(1), 100);
-		assert_actions(front.step(ended(true)), &abort);
-
 		assert!(Error::Dropped.transient());
-		let mut front = serving(local(1), 100);
-		assert_actions(
-			front.step(ended_with(Error::Dropped, true)),
-			&[Action::Abort {
-				track: name("video"),
-				err: Error::Dropped,
-				retry: None,
-			}],
+		for candidate in [remote(1), local(1)] {
+			for err in [Error::App(7), Error::Dropped] {
+				let mut front = serving(candidate, 100);
+				assert_actions(
+					front.step(ended(err.clone())),
+					&[Action::Cut {
+						track: name("video"),
+						at: track::Position::group(3),
+						err,
+					}],
+				);
+			}
+		}
+
+		let mut front = serving(remote(1), 100);
+		front.step(Event::Selected {
+			best: Some(remote(2)),
+			serving_closing: false,
+			superseded: false,
+		});
+		let actions = front.step(ended(Error::App(7)));
+		assert!(
+			!actions
+				.iter()
+				.any(|action| matches!(action, Action::Cut { .. } | Action::Abort { .. })),
+			"{actions:?}"
+		);
+		let actions = front.step(Event::Resolved {
+			route: 2,
+			result: Ok(200),
+		});
+		assert!(
+			actions
+				.iter()
+				.any(|action| matches!(action, Action::Query { source: 200, .. })),
+			"{actions:?}"
 		);
 	}
 
