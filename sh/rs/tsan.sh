@@ -20,4 +20,4 @@ fi
 # Optimize the instrumented tests so exhaustive model checks fit nextest's timeouts.
 CARGO_PROFILE_TEST_OPT_LEVEL=1 RUSTFLAGS="-Zsanitizer=thread" \
     "$cargo_cmd" nextest run --locked -p kio -p moq-net --lib --all-features \
-        -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan"
+    -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan"
