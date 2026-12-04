@@ -29,15 +29,18 @@ relay rollout can still put a `lite-06` hop between a publisher and an exporter.
 therefore needs one last-sample rule that every path computes the same way, and that is the
 decision below.
 
-## Waiting
+Maintainer decisions (2026-12-04):
 
-- Maintainer: Which rule times a segment's last sample, so one URL gives the same fragment and `S@d` on every edge (an edge over `lite-06` never sees GROUP_END)?
-  - Sample-based (Recommended) - the last sample's duration comes from in-band data (a codec duration or duration marker), else the spacing of the samples before it, never from GROUP_END or the successor, and the grid computes `S@d` by the same rule. Bytes no longer depend on the wire version or on arrival order. GROUP_END only decides when a segment lists. Costs: the watcher must compute the same rule for `S@d`, and on variable frame rate the last sample can be off by a frame, leaving a small gap or overlap at the boundary.
-  - GROUP_END, else successor - keep today's rule and make the grid wait for a segment's last group to finish before completing it. That removes the arrival-order difference in (2), but `S@d` only matches the fragment if the grid also takes the muxer's precedence (an in-band last-sample duration first, as CMAF passthrough carries, then GROUP_END, then the successor's start). Otherwise a group closed without GROUP_END before a pause puts the pause in `S@d` while the fragment ends before it. (1) remains on mixed `lite-06`/`lite-07` paths until the rollout ends. Costs: a short listing delay whenever the successor arrives before GROUP_END.
-- Maintainer: A segment fetch reads its groups through one bounded `SUBSCRIBE` (`Start::Time`), not `fetch_group()`. The span already judges freshness within its own range: it clamps its budget to `max_age` and checks both media time and wall clock against the window it can serve (`poll_drift` and `drifted_by` in `rs/moq-net/src/model/track.rs`). A group with a declared end, or one followed by another group in the same span, is therefore refused as `Old` once past `max_age` (`a_span_refuses_a_group_past_max_age_as_a_fetch_does`). What the span does not use is anything outside its range: the successor group and the live edge that `fetch_group()` judges against. So a segment's last group closed without GROUP_END (a `lite-06` publisher, CMAF passthrough) is served long after `fetch_group()` refuses it, because only the out-of-range successor bounds it. Should a bounded span judge drift against the successor and live edge outside its range, as `fetch_group()` does?
-  - Judge drift on a bounded range (Recommended) - change moq-net so a `Start::Time` range with an end judges drift against the track's successor and live edge past its end, as `fetch_group()` does. The exporter's one-request fetch stays, and every bounded history reader gets the same freshness rule. This changes moq-net behavior for those readers.
-  - Fetch each group - go back to one `fetch_group()` per group for timed tracks. Exact parity, at the cost of a round trip per group (many per segment on audio).
-  - Accept the difference - a listed segment's groups stay servable while cached. A segment's last group without GROUP_END stays servable while cached, contrary to the quest's original goal.
+- ✅ Segment last-sample timing (findings 1 and 2): keep "GROUP_END, else the next group's
+  start", and make the manifest wait for a segment's last group to end, so the DASH `S@d` and the
+  fragment always use the same end (`Grid::place` / `Grid::end` never list an end the fragment
+  would disagree with). Cross-edge byte divergence behind `lite-06` hops is accepted until
+  `lite-06` hops are gone.
+- ✅ Bounded-subscribe staleness: fix in `moq-net` (Rust and JS) so a bounded range judges the
+  track's max age against the successor and live edge past its end, as `fetch_group()` does,
+  refusing such a group as `Old`. The reader's own budget keeps judging within its window, so
+  resume's clipped copy subscriptions are unchanged. Not a `0.22` cut blocker: it ships in
+  `0.22.x` if it misses the cut.
 
 ## Related
 
