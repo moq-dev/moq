@@ -2,32 +2,44 @@
 //! languages from source.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::{self, HashMap, RandomState};
+use std::collections::hash_map::{HashMap, RandomState};
 use std::collections::{BTreeMap, btree_map};
 use std::hash::Hash;
 
 /// A hash map that keeps its entries in order: an insert goes to the back, or with
 /// [`Self::insert_front`] the front, and moves an entry already there.
 ///
-/// Each entry's place is a position in an ordered index beside the map, so moving one costs
-/// a lookup there rather than a walk.
+/// The entries form a list linked by index through a vector of nodes, which reuses the nodes
+/// of removed entries, so a move costs no allocation.
 pub(crate) struct Ordered<K, V> {
 	// Keeps the standard map's hasher for peer-chosen names.
-	map: HashMap<K, (u64, V), RandomState>,
-	order: BTreeMap<u64, K>,
-	// The next position at the front, which counts down, and at the back, which counts up.
-	front: u64,
-	back: u64,
+	map: HashMap<K, usize, RandomState>,
+	nodes: Vec<Node<K, V>>,
+	// Nodes holding no entry, for the next insert to take.
+	free: Vec<usize>,
+	ends: Option<Ends>,
+}
+
+struct Node<K, V> {
+	entry: Option<(K, V)>,
+	prev: Option<usize>,
+	next: Option<usize>,
+}
+
+/// The first and last node of a nonempty list.
+#[derive(Clone, Copy)]
+struct Ends {
+	front: usize,
+	back: usize,
 }
 
 impl<K, V> Default for Ordered<K, V> {
 	fn default() -> Self {
-		// Both ends start at the middle, so neither runs out.
 		Self {
 			map: HashMap::default(),
-			order: BTreeMap::new(),
-			front: u64::MAX / 2,
-			back: u64::MAX / 2 + 1,
+			nodes: Vec::new(),
+			free: Vec::new(),
+			ends: None,
 		}
 	}
 }
@@ -41,12 +53,16 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 		self.map.is_empty()
 	}
 
+	fn entry(&self, node: usize) -> &(K, V) {
+		self.nodes[node].entry.as_ref().expect("a linked node holds an entry")
+	}
+
 	pub fn get<Q>(&self, key: &Q) -> Option<&V>
 	where
 		K: Borrow<Q>,
 		Q: Hash + Eq + ?Sized,
 	{
-		self.map.get(key).map(|(_, value)| value)
+		Some(&self.entry(*self.map.get(key)?).1)
 	}
 
 	pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -54,7 +70,8 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 		K: Borrow<Q>,
 		Q: Hash + Eq + ?Sized,
 	{
-		self.map.get_mut(key).map(|(_, value)| value)
+		let node = *self.map.get(key)?;
+		Some(&mut self.nodes[node].entry.as_mut().expect("a linked node holds an entry").1)
 	}
 
 	pub fn contains_key<Q>(&self, key: &Q) -> bool
@@ -67,32 +84,88 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 
 	/// Put `value` at the back under `key`, returning the value it replaced.
 	pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-		let at = self.back;
-		self.back += 1;
-		self.place(key, value, at)
+		self.place(key, value, false)
 	}
 
 	/// Put `value` at the front under `key`, returning the value it replaced.
 	pub fn insert_front(&mut self, key: K, value: V) -> Option<V> {
-		let at = self.front;
-		self.front -= 1;
-		self.place(key, value, at)
+		self.place(key, value, true)
 	}
 
-	fn place(&mut self, key: K, value: V, at: u64) -> Option<V> {
-		match self.map.entry(key) {
-			hash_map::Entry::Occupied(mut entry) => {
-				let (was, old) = std::mem::replace(entry.get_mut(), (at, value));
-				let key = self.order.remove(&was).expect("every entry has a place");
-				self.order.insert(at, key);
-				Some(old)
+	fn place(&mut self, key: K, value: V, front: bool) -> Option<V> {
+		if let Some(&node) = self.map.get(&key) {
+			self.unlink(node);
+			self.link(node, front);
+			let entry = self.nodes[node].entry.as_mut().expect("a linked node holds an entry");
+			return Some(std::mem::replace(&mut entry.1, value));
+		}
+		let entry = Some((key.clone(), value));
+		let node = match self.free.pop() {
+			Some(node) => {
+				self.nodes[node].entry = entry;
+				node
 			}
-			hash_map::Entry::Vacant(entry) => {
-				self.order.insert(at, entry.key().clone());
-				entry.insert((at, value));
-				None
+			None => {
+				self.nodes.push(Node {
+					entry,
+					prev: None,
+					next: None,
+				});
+				self.nodes.len() - 1
+			}
+		};
+		self.link(node, front);
+		self.map.insert(key, node);
+		None
+	}
+
+	/// Link the unlinked `node` in at the front or the back.
+	fn link(&mut self, node: usize, front: bool) {
+		let Some(ends) = self.ends else {
+			self.nodes[node].prev = None;
+			self.nodes[node].next = None;
+			self.ends = Some(Ends {
+				front: node,
+				back: node,
+			});
+			return;
+		};
+		if front {
+			self.nodes[node].prev = None;
+			self.nodes[node].next = Some(ends.front);
+			self.nodes[ends.front].prev = Some(node);
+			self.ends = Some(Ends { front: node, ..ends });
+		} else {
+			self.nodes[node].prev = Some(ends.back);
+			self.nodes[node].next = None;
+			self.nodes[ends.back].next = Some(node);
+			self.ends = Some(Ends { back: node, ..ends });
+		}
+	}
+
+	/// Take `node` out of the list, leaving its entry in place.
+	fn unlink(&mut self, node: usize) {
+		let Node { prev, next, .. } = self.nodes[node];
+		match prev {
+			Some(prev) => self.nodes[prev].next = next,
+			None => {
+				self.ends = next.map(|front| Ends {
+					front,
+					..self.ends.expect("a linked node is listed")
+				})
 			}
 		}
+		match next {
+			Some(next) => self.nodes[next].prev = prev,
+			None => self.ends = prev.and_then(|back| Some(Ends { back, ..self.ends? })),
+		}
+	}
+
+	/// Unlink `node` and free it, returning its entry.
+	fn take(&mut self, node: usize) -> (K, V) {
+		self.unlink(node);
+		self.free.push(node);
+		self.nodes[node].entry.take().expect("a linked node holds an entry")
 	}
 
 	pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -108,21 +181,20 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 		K: Borrow<Q>,
 		Q: Hash + Eq + ?Sized,
 	{
-		let (key, (at, value)) = self.map.remove_entry(key)?;
-		self.order.remove(&at);
-		Some((key, value))
+		let node = self.map.remove(key)?;
+		Some(self.take(node))
 	}
 
 	/// The entry at the front.
 	pub fn front(&self) -> Option<(&K, &V)> {
-		let (_, key) = self.order.first_key_value()?;
-		let (key, (_, value)) = self.map.get_key_value(key)?;
+		let (key, value) = self.entry(self.ends?.front);
 		Some((key, value))
 	}
 
 	pub fn pop_front(&mut self) -> Option<(K, V)> {
-		let (_, key) = self.order.pop_first()?;
-		let (key, (_, value)) = self.map.remove_entry(&key).expect("every place has an entry");
+		let node = self.ends?.front;
+		let (key, value) = self.take(node);
+		self.map.remove(&key);
 		Some((key, value))
 	}
 
@@ -132,26 +204,23 @@ impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
 		K: Borrow<Q>,
 		Q: Hash + Eq + ?Sized,
 	{
-		let Some((at, _)) = self.map.get_mut(key) else {
-			return;
-		};
-		let was = std::mem::replace(at, self.back);
-		let key = self.order.remove(&was).expect("every entry has a place");
-		self.order.insert(self.back, key);
-		self.back += 1;
-	}
-
-	/// The keys, front to back.
-	pub fn keys(&self) -> btree_map::Values<'_, u64, K> {
-		self.order.values()
+		if let Some(&node) = self.map.get(key) {
+			self.unlink(node);
+			self.link(node, false);
+		}
 	}
 
 	/// The entries, front to back.
 	pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-		self.order.values().map(|key| {
-			let (key, (_, value)) = self.map.get_key_value(key).expect("every place has an entry");
+		std::iter::successors(self.ends.map(|ends| ends.front), |&node| self.nodes[node].next).map(|node| {
+			let (key, value) = self.entry(node);
 			(key, value)
 		})
+	}
+
+	/// The keys, front to back.
+	pub fn keys(&self) -> impl Iterator<Item = &K> {
+		self.iter().map(|(key, _)| key)
 	}
 
 	/// The values, front to back.
@@ -263,5 +332,40 @@ mod tests {
 		assert_eq!(map.len(), 1);
 		assert_eq!(map.pop_front(), Some(("a", 4)));
 		assert!(map.is_empty() && map.pop_front().is_none());
+	}
+
+	proptest::proptest! {
+		/// Any run of operations leaves the same entries, in the same order, as a plain list.
+		#[test]
+		fn matches_a_list(ops in proptest::collection::vec((0u8..5, 0u8..8, 0u32..100), 0..64)) {
+			let mut map = Ordered::default();
+			let mut list: Vec<(u8, u32)> = Vec::new();
+			for (op, key, value) in ops {
+				let at = list.iter().position(|(k, _)| *k == key);
+				match op {
+					0 | 1 => {
+						let old = at.map(|at| list.remove(at).1);
+						let got = match op {
+							0 => { list.push((key, value)); map.insert(key, value) }
+							_ => { list.insert(0, (key, value)); map.insert_front(key, value) }
+						};
+						proptest::prop_assert_eq!(got, old);
+					}
+					2 => proptest::prop_assert_eq!(map.remove(&key), at.map(|at| list.remove(at).1)),
+					3 => {
+						if let Some(at) = at {
+							let entry = list.remove(at);
+							list.push(entry);
+						}
+						map.to_back(&key);
+					}
+					_ => proptest::prop_assert_eq!(map.pop_front(), (!list.is_empty()).then(|| list.remove(0))),
+				}
+				let entries: Vec<_> = map.iter().map(|(k, v)| (*k, *v)).collect();
+				proptest::prop_assert_eq!(&entries, &list);
+				proptest::prop_assert_eq!(map.len(), list.len());
+				proptest::prop_assert_eq!(map.front().map(|(k, v)| (*k, *v)), list.first().copied());
+			}
+		}
 	}
 }
