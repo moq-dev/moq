@@ -772,6 +772,43 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
+    func testJsonSnapshotPositionSurvivesRejectedValue() async throws {
+        struct Status: Decodable, Sendable {
+            let viewers: Int
+        }
+
+        let broadcast = try BroadcastProducer()
+        let producer = try Json.SnapshotProducer<[String: Int]>(
+            broadcast: broadcast,
+            track: try broadcast.publishTrack(name: "status", info: TrackInfo(maxAge: 0, timescale: 1_000_000)))
+        let consumer = try Json.SnapshotConsumer<Status>(
+            broadcast: try broadcast.consume(), name: "status")
+        XCTAssertNil(consumer.position())
+
+        try producer.update(["viewers": 1], timestamp: micros(0))
+        let first = try await consumer.next()
+        XCTAssertEqual(first?.value.viewers, 1)
+        let lastPosition = try XCTUnwrap(consumer.position())
+
+        try producer.update(["missing": 2], timestamp: micros(1000))
+        do {
+            _ = try await consumer.latest()
+            XCTFail("expected typed decoding to reject the snapshot")
+        } catch {
+            XCTAssertEqual(consumer.position(), lastPosition)
+        }
+
+        try producer.update(["viewers": 3], timestamp: micros(2000))
+        let latest = try await consumer.latest()
+        XCTAssertEqual(latest?.value.viewers, 3)
+        let latestPosition = try XCTUnwrap(consumer.position())
+        XCTAssertNotEqual(latestPosition, lastPosition)
+        consumer.cancel()
+        XCTAssertNil(consumer.position())
+        try producer.finish()
+        try broadcast.close()
+    }
+
     func testJsonStreamRoundTrip() async throws {
         struct Event: Codable, Equatable {
             let n: Int

@@ -256,6 +256,16 @@ impl MoqJsonValue {
 	}
 }
 
+/// A reconstructed JSON snapshot and the position of its last frame.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[non_exhaustive]
+pub struct MoqJsonSnapshot {
+	/// The JSON value and its timestamp.
+	pub value: MoqJsonValue,
+	/// The group and frame that yielded the state.
+	pub position: MoqPosition,
+}
+
 /// Consumes a JSON snapshot track, yielding each reconstructed state or skipping to the newest.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotConsumer {
@@ -296,22 +306,39 @@ impl MoqJsonSnapshotConsumer {
 	///
 	/// Skips every group a newer one supersedes.
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
-		let value = self
-			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
-			.await?;
-		MoqJsonValue::new(value)
+		Ok(self.read(false).await?.map(|snapshot| snapshot.value))
 	}
 
 	/// Skip to the newest state, or wait for one. Returns `None` once the track ends.
 	///
 	/// Skipped states are gone; a later `next()` continues after this one.
 	pub async fn latest(&self) -> Result<Option<MoqJsonValue>, MoqError> {
-		let value = self
+		Ok(self.read(true).await?.map(|snapshot| snapshot.value))
+	}
+
+	/// Read the next or latest state with its position captured in the same read.
+	pub async fn read(&self, latest: bool) -> Result<Option<MoqJsonSnapshot>, MoqError> {
+		let (value, position) = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?)))
+			.wait(|consumer, waiter| {
+				let value = ready!(if latest {
+					consumer.poll_latest(waiter)
+				} else {
+					consumer.poll_next(waiter)
+				})?;
+				Poll::Ready(Ok((value, consumer.position())))
+			})
 			.await?;
-		MoqJsonValue::new(value)
+		let Some(value) = MoqJsonValue::new(value)? else {
+			return Ok(None);
+		};
+		let position = position.ok_or_else(|| MoqError::Internal {
+			reason: "a yielded snapshot has no position".into(),
+		})?;
+		Ok(Some(MoqJsonSnapshot {
+			value,
+			position: position.into(),
+		}))
 	}
 
 	/// Cancel all current and future `next()` and `latest()` calls.

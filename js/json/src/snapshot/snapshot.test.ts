@@ -259,11 +259,13 @@ test("close ends a pending read", async () => {
 	const consumer = new Consumer<Value>({ track });
 	producer.update({ a: 1 }, key());
 	expect((await consumer.latest())?.value).toEqual({ a: 1 });
+	expect(consumer.position).toBeDefined();
 
 	const pending = [consumer.latest(), consumer.next()];
 	producer.update({ a: 2 }, key());
 	consumer.close();
 	expect(await Promise.all(pending)).toEqual([undefined, undefined]);
+	expect(consumer.position).toBeUndefined();
 	// The subscription the consumer owned is gone.
 	expect(track.demand().wanted.peek()).toBe(false);
 	expect(await consumer.latest()).toBeUndefined();

@@ -53,7 +53,7 @@ export class Consumer<T> {
 		this.#decoder = new Decoder(config);
 	}
 
-	/** The group and frame of the last state yielded, or `undefined` before the first yield. */
+	/** The group and frame of the last state yielded, or `undefined` before a yield or after close. */
 	get position(): Readonly<Moq.Track.Position> | undefined {
 		return this.#position && { ...this.#position };
 	}
@@ -62,6 +62,7 @@ export class Consumer<T> {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#position = undefined;
 		this.#group?.close();
 		this.#track.close();
 	}
