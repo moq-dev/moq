@@ -2,7 +2,7 @@
 
 ## Goal
 
-In `rs/moq-net`, what a `moq-lite-07` subscription delivers never depends on what a copy happens to hold in cache, and proven gap ledgers never forge missing-group proof or suppress a valid fill. Each invariant is proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
+In `rs/moq-net`, what a `moq-lite-07` subscription delivers never depends on what a copy happens to hold in cache, and proven gap ledgers never forge missing-group proof or suppress a valid fill. Each invariant is proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](https://github.com/moq-dev/moq/pull/10595) freezes the wire.
 
 Non-goals: the other three wire-invariant families (sibling quests in this epic); non-wire lifecycles, which wait in [formal invariants](/quest/m4/formal-invariants/README.md).
 

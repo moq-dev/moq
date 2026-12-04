@@ -28,7 +28,7 @@ the PR. Each only shows up around pauses or on a mixed-version path:
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ pulled back from `m3` to `m2` so mixed `lite-06`/`lite-07` rollout URL byte divergence and pure `lite-07` DASH `S@d` mismatches are fixed before `0.22.0` ships (reversing [moq-dev/moq#9842](https://github.com/moq-dev/moq/pull/9842)'s move to `m3`).
 
-Recheck once [lite-07 is finalized](/quest/m2/lite07-finalize.md):
+Recheck once [lite-07 is finalized](https://github.com/moq-dev/moq/pull/10595):
 
 - If lite-06 hops can still sit between a publisher and an exporter, (1) and (2) need one
   last-sample rule shared by the fragment and the manifest on every path. One option is to take
@@ -43,11 +43,6 @@ Recheck once [lite-07 is finalized](/quest/m2/lite07-finalize.md):
   `Old`. Confirm on main that a segment fetch no longer serves such a group.
 - Compare a lite-06 publisher's exported segments byte for byte with the same broadcast over
   lite-07, pauses included, and fix or quest any difference.
-
-## Required
-
-- [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - settles which relay paths still carry
-  lite-06, which decides whether findings (1) and (2) still happen
 
 ## Related
 
