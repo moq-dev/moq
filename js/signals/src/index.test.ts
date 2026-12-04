@@ -1737,6 +1737,24 @@ describe("spawn retention", () => {
 });
 
 describe("Signal.race", () => {
+	test.each(["subscribe", "changed", "watch"] as const)(
+		"skips a %s listener disposed during settlement",
+		async (method) => {
+			const source = new Signal(0);
+			const pending = Signal.race(source);
+			pending.subscribe(() => dispose());
+			const seen: (number | undefined)[] = [];
+			const dispose = pending[method]((value) => seen.push(value));
+			await flush();
+			const initial = method === "watch" ? [undefined] : [];
+			expect(seen).toEqual(initial);
+
+			source.set(1);
+			expect(await pending).toBe(1);
+			expect(seen).toEqual(initial);
+		},
+	);
+
 	test("starts lazily, shares listeners, and restarts after the last subscriber leaves", async () => {
 		const first = counted<number>();
 		const second = counted<string>();
