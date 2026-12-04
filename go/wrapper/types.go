@@ -22,7 +22,8 @@ type (
 	OriginConfig = ffi.MoqOriginConfig
 	// RouteInfo is the read-only facts on a received route: the Identity of the stream it serves (routes with one identity are one continuous stream), its static production and link cost (lower wins), and whether a usable path reaches it (Available).
 	RouteInfo = ffi.MoqRouteInfo
-	// StableIdentity pairs a continuous stream with its publisher epoch.
+	// StableIdentity pairs a continuous stream with its publisher epoch. Build one with
+	// NewStableIdentity rather than a struct literal, which can leave Id nil.
 	StableIdentity = ffi.MoqStableIdentity
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
@@ -94,6 +95,14 @@ func UnlimitedCongestionControl() *CongestionControl {
 // ParseIdentity names an identity with text, failing with ErrInvalidIdentity when it is empty or longer than 256 UTF-8 bytes.
 func ParseIdentity(text string) (*Identity, error) {
 	return ffi.MoqIdentityParse(text)
+}
+
+// NewStableIdentity names the stream id served by publisher run epoch, raised on each restart. It panics if id is nil.
+func NewStableIdentity(id *Identity, epoch uint64) StableIdentity {
+	if id == nil {
+		panic("moq: NewStableIdentity with a nil identity")
+	}
+	return StableIdentity{Id: id, Epoch: epoch}
 }
 
 // Versions lists the protocol versions offered by default, most preferred
