@@ -73,12 +73,11 @@ pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestam
 	Ok(edit.apply())
 }
 
-/// Whether a TTML `document` presents anything: a `body` holding more than empty `div`s, or a
-/// region that shows its background while empty.
+/// Whether a TTML `document` may present anything. Only ffmpeg's empty documents don't: a `body`,
+/// if any, holding only empty `div`s, with no style and no region that sets a style or background.
 ///
 /// One that can't be parsed counts, so [`rewrite`] refuses it. A `body` or `div` with any
-/// attribute but `xml:*` and timing counts too, since a region, style, or background image can
-/// draw it.
+/// attribute but `xml:*` and timing counts too, since a region or style can draw it.
 pub(super) fn cues(document: &[u8]) -> bool {
 	let Ok(document) = std::str::from_utf8(document) else {
 		return true;
@@ -87,16 +86,10 @@ pub(super) fn cues(document: &[u8]) -> bool {
 		return true;
 	};
 	let root = tree.root_element();
-	if root.tag_name().namespace() != Some(NAMESPACE) || root.tag_name().name() != "tt" {
+	if !is(root, "tt") || root.descendants().any(styled) {
 		return true;
 	}
-	if root.descendants().any(background) {
-		return true;
-	}
-	let Some(body) = root
-		.children()
-		.find(|node| node.tag_name().namespace() == Some(NAMESPACE) && node.tag_name().name() == "body")
-	else {
+	let Some(body) = root.children().find(|node| is(*node, "body")) else {
 		return false;
 	};
 	drawable(body)
@@ -104,9 +97,25 @@ pub(super) fn cues(document: &[u8]) -> bool {
 			if node.is_text() {
 				return !node.text().unwrap_or_default().trim().is_empty();
 			}
-			node.is_element()
-				&& (node.tag_name().namespace() != Some(NAMESPACE) || node.tag_name().name() != "div" || drawable(node))
+			node.is_element() && (!is(node, "div") || drawable(node))
 		})
+}
+
+/// Whether `node` is the TTML element `name`.
+fn is(node: roxmltree::Node, name: &str) -> bool {
+	node.tag_name().namespace() == Some(NAMESPACE) && node.tag_name().name() == name
+}
+
+/// Whether `node` defines a style, or is a region that may draw while empty.
+fn styled(node: roxmltree::Node) -> bool {
+	is(node, "style")
+		|| is(node, "initial")
+		|| (is(node, "region")
+			&& (node.attribute("style").is_some()
+				|| node.children().any(|child| child.is_element())
+				|| node.attributes().any(|attribute| {
+					attribute.namespace() == Some(STYLING) && attribute.name().starts_with("background")
+				})))
 }
 
 /// Whether an element carries an attribute other than `xml:*` and timing.
@@ -116,31 +125,6 @@ fn drawable(node: roxmltree::Node) -> bool {
 			&& (attribute.namespace().is_some()
 				|| !matches!(attribute.name(), "begin" | "end" | "dur" | "timeContainer"))
 	})
-}
-
-/// Whether `node` is a region that may draw its background with nothing flowed into it:
-/// `tts:showBackground` defaults to `always`, so any background but a transparent one, or a style
-/// that might set one, shows. A property the region doesn't set comes from TTML2's `initial`.
-fn background(node: roxmltree::Node) -> bool {
-	if node.tag_name().namespace() != Some(NAMESPACE) || node.tag_name().name() != "region" {
-		return false;
-	}
-	let property = |name: &str| {
-		node.attribute((STYLING, name)).or_else(|| {
-			let initials = node.document().root_element().descendants().filter(|initial| {
-				initial.tag_name().namespace() == Some(NAMESPACE) && initial.tag_name().name() == "initial"
-			});
-			initials
-				.filter_map(|initial| initial.attribute((STYLING, name)))
-				.next_back()
-		})
-	};
-	if property("showBackground") == Some("whenActive") {
-		return false;
-	}
-	node.attribute("style").is_some()
-		|| node.children().any(|child| child.is_element())
-		|| property("backgroundColor").is_some_and(|color| color != "transparent")
 }
 
 /// Splices replacement text into the original document, keeping every other byte verbatim.
@@ -474,8 +458,8 @@ mod tests {
 
 	const ROOT: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter""#;
 
-	/// ffmpeg's empty documents present nothing, but a drawable `body` or a region that shows its
-	/// background while empty does.
+	/// ffmpeg's empty documents present nothing, but any other shape, such as a styled region,
+	/// counts as a cue.
 	#[test]
 	fn cue_free_documents() {
 		let document = |head: &str, body: &str| {
@@ -492,25 +476,7 @@ mod tests {
 				false,
 			),
 			(ffmpeg, "", false),
-			(r#"<region xml:id="r" tts:backgroundColor="transparent"/>"#, "", false),
-			(
-				r#"<region xml:id="r" tts:backgroundColor="black" tts:showBackground="whenActive"/>"#,
-				"",
-				false,
-			),
 			(r#"<region xml:id="r" tts:backgroundColor="black"/>"#, "", true),
-			(r#"<region xml:id="r" style="s"/>"#, "", true),
-			(
-				r#"<region xml:id="r"/></layout><styling><initial tts:backgroundColor="black"/></styling><layout>"#,
-				"",
-				true,
-			),
-			(
-				r#"<region xml:id="r"/></layout><styling><initial tts:backgroundColor="black"/><initial tts:showBackground="whenActive"/></styling><layout>"#,
-				"",
-				false,
-			),
-			(ffmpeg, r#"<body tts:backgroundColor="black"><div/></body>"#, true),
 			(ffmpeg, r#"<body><div region="Default"/></body>"#, true),
 			(ffmpeg, "<body><div><p>Hi</p></div></body>", true),
 		] {

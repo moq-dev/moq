@@ -82,8 +82,9 @@ impl Track {
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
 		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
 		// A refused successor leaves the sample held, so finishing still fails its track.
-		let duration = match &self.held {
-			None => None,
+		let mut duration = None;
+		match &self.held {
+			None => {}
 			Some(Held::Planned) => {
 				return Err(
 					Error::InvalidSubtitle("subtitle fragment follows a durationless sample in the same moof").into(),
@@ -93,13 +94,17 @@ impl Track {
 			Some(Held::Arrived { .. }) if self.end_decode_time.is_none() => {
 				return Err(Error::UnendedTextSample.into());
 			}
-			Some(Held::Arrived { sample, .. }) => match dts.checked_sub(sample.dts) {
+			Some(Held::Arrived { sample, data }) => match dts.checked_sub(sample.dts) {
 				None => return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into()),
-				Some(0) => return Err(Error::InvalidSubtitle("subtitle sample ends where it starts").into()),
-				Some(duration) => Some(Timestamp::new(duration, self.timescale)?),
+				// Shown for no time, so dropped like a sample without cues, once validated: ffmpeg
+				// writes a cue starting and ending on one video frame this way.
+				Some(0) => drop(self.render(sample, sample.timestamp, data)?),
+				Some(span) => duration = Some(Timestamp::new(span, self.timescale)?),
 			},
-		};
-		if let (Some(duration), Some(Held::Arrived { sample, data })) = (duration, self.held.take()) {
+		}
+		if let Some(Held::Arrived { sample, data }) = self.held.take()
+			&& let Some(duration) = duration
+		{
 			self.ended = Some((sample, duration, data));
 		}
 		let mut samples = Vec::with_capacity(sample::count(traf) as usize);

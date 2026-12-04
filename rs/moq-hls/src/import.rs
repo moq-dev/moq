@@ -702,13 +702,15 @@ impl TrackState {
 		// The old generation must finish before retiring its catalog entries, so a subscriber
 		// draining its final group sees a clean end instead of a dropped producer.
 		// A text cue the old init held has no next fragment to end it. Across a discontinuity or a
-		// skip, its end was lost anyway, so drop it as a gap does; on a contiguous change, finishing
-		// reports it.
+		// skip, its end was lost anyway, so drop it as a gap does. On a contiguous change, finishing
+		// fails only that track, which its subscribers see; the other tracks keep importing.
 		if let Some(mut previous) = self.generation.take() {
 			if self.next_sequence != Some(sequence) || previous.discontinuity != Some(discontinuity_sequence) {
 				previous.importer.rejoin()?;
 			}
-			drop(previous.importer.finish()?);
+			if let Err(err) = previous.importer.finish() {
+				warn!(label = %self.label, %err, "HLS init segment generation ended with an error");
+			}
 		}
 		self.generation = Some(Generation {
 			map: resource,
@@ -2625,6 +2627,119 @@ mod tests {
 			terminal,
 			new_groups,
 		}
+	}
+
+	/// `init` with a TTML track 2 added, at a 1 kHz timescale.
+	fn with_ttml(init: &[u8]) -> Vec<u8> {
+		use mp4_atom::{Decode as _, Encode as _};
+
+		let mut cursor = std::io::Cursor::new(init);
+		let ftyp = mp4_atom::Ftyp::decode(&mut cursor).unwrap();
+		let mut moov = mp4_atom::Moov::decode(&mut cursor).unwrap();
+		let mut trak = moov.trak[0].clone();
+		trak.tkhd.track_id = 2;
+		trak.mdia.hdlr.handler = b"subt".into();
+		trak.mdia.mdhd.timescale = 1000;
+		trak.mdia.minf.stbl.stsd.codecs = vec![mp4_atom::Codec::Metx(mp4_atom::Metx {
+			metadata: mp4_atom::MetaData {
+				data_reference_index: 1,
+			},
+			content_encoding: "http://www.w3.org/ns/ttml".into(),
+			namespace: String::new(),
+			schema_location: String::new(),
+			btrt: None,
+		})];
+		moov.trak.push(trak);
+		let mvex = moov.mvex.as_mut().unwrap();
+		let mut trex = mvex.trex[0].clone();
+		trex.track_id = 2;
+		mvex.trex.push(trex);
+		let mut output = Vec::new();
+		ftyp.encode(&mut output).unwrap();
+		moov.encode(&mut output).unwrap();
+		// mp4-atom writes TTML's `stpp` entry as the `metx` it shares a layout with.
+		let at = output.windows(4).position(|kind| kind == b"metx").unwrap();
+		output[at..at + 4].copy_from_slice(b"stpp");
+		output
+	}
+
+	/// A fragment carrying one TTML cue on track 2 at `decode_time` ms, with no duration.
+	fn durationless_ttml(decode_time: u64) -> Vec<u8> {
+		use mp4_atom::Encode as _;
+
+		let cue =
+			br#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0s" end="1s">Hello</p></div></body></tt>"#;
+		let moof = mp4_atom::Moof {
+			mfhd: mp4_atom::Mfhd { sequence_number: 1 },
+			traf: vec![mp4_atom::Traf {
+				tfhd: mp4_atom::Tfhd {
+					track_id: 2,
+					default_sample_duration: Some(0),
+					..Default::default()
+				},
+				tfdt: Some(mp4_atom::Tfdt {
+					base_media_decode_time: decode_time,
+				}),
+				trun: vec![mp4_atom::Trun {
+					data_offset: None,
+					samples: vec![mp4_atom::TrunEntry {
+						size: Some(cue.len() as u32),
+						..Default::default()
+					}]
+					.into(),
+				}],
+				..Default::default()
+			}],
+		};
+		let mut output = Vec::new();
+		moof.encode(&mut output).unwrap();
+		mp4_atom::Mdat { data: cue.to_vec() }.encode(&mut output).unwrap();
+		output
+	}
+
+	/// A contiguous `EXT-X-MAP` change while a TTML cue waits for the fragment that ends it fails
+	/// only the text track: the rendition keeps importing under the new init.
+	#[tokio::test]
+	async fn contiguous_map_change_fails_only_a_held_cue() {
+		let dir = temp_dir();
+		let muxer = synth(false);
+		write_synth(&dir, &muxer, "", &[5_000_000, 5_020_000]);
+		let init = std::fs::read(dir.join("init.mp4")).unwrap();
+		std::fs::write(dir.join("text.mp4"), with_ttml(&init)).unwrap();
+		let mut segment = std::fs::read(dir.join("0.m4s")).unwrap();
+		segment.extend(durationless_ttml(5_000));
+		std::fs::write(dir.join("0.m4s"), segment).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut track = TrackState::new(
+			"audio".to_string(),
+			Url::from_file_path(dir.join("media.m3u8")).unwrap(),
+			select_audio_only(),
+			Sink::new(broadcast, catalog.clone(), false),
+		);
+		let local = fetcher(&track.playlist);
+		let base = track.playlist.clone();
+		let before = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"text.mp4\"\n#EXTINF:1,\n0.m4s\n";
+		let before = m3u8_rs::parse_media_playlist_res(before.as_bytes()).unwrap();
+		track.consume_segments(&local, &before, &base).await.unwrap();
+		let text = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+		let mut text = consumer.track(&text).unwrap().subscribe(None).await.unwrap().ordered();
+
+		let after = format!(
+			"{}#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n1.m4s\n",
+			"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"text.mp4\"\n#EXTINF:1,\n0.m4s\n"
+		);
+		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
+		track.consume_segments(&local, &after, &base).await.unwrap();
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.text.renditions.is_empty());
+		assert_eq!(snapshot.audio.renditions.len(), 1);
+		let (groups, error) = group_stamps(&mut text);
+		assert!(groups.is_empty());
+		assert!(error.is_some(), "the held cue's track ends cleanly");
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[tokio::test]
