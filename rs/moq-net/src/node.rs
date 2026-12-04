@@ -42,6 +42,7 @@ impl NodeId {
 impl NodeId {
 	/// The node a test session assigns its peer when the test doesn't care which: far from
 	/// the small ids tests give origins and hops, so it never excludes one of theirs.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) const TEST_PEER: Self = Self(NonZeroU64::new(0x7e57_9ee2).unwrap());
 }
 
