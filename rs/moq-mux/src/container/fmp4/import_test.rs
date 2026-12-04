@@ -3870,16 +3870,16 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	);
 }
 
-/// ffmpeg's document for a fragment that passes no subtitle time.
+/// ffmpeg's document for a fragment that passes no subtitle time, plus an empty timed `div`.
 fn empty() -> Vec<u8> {
 	br#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
-	</div></body></tt>"#
+	</div><div begin="0s" end="1s"/></body></tt>"#
 		.to_vec()
 }
 
-/// ffmpeg's live TTML writes each fragment's sample with no duration, and repeats an empty document
-/// at the same decode time for each fragment that passes no subtitle time. Each sample ends at its
-/// track's next `tfdt`, and the empty documents publish nothing.
+/// A fragment's final sample may have no duration. Each such sample ends at its track's next
+/// `tfdt`. ffmpeg writes only cue-free documents this way, repeating an empty one at the same decode
+/// time for each fragment that passes no subtitle time; those publish nothing.
 #[tokio::test(start_paused = true)]
 async fn durationless_ttml_samples_end_at_the_next_fragment() {
 	let doc = || TTML.as_bytes().to_vec();
@@ -4029,7 +4029,7 @@ async fn unended_text_samples_are_refused() {
 	assert!(reader.read_frame().await.unwrap().is_some());
 	assert!(reader.read_frame().await.is_err());
 
-	// One that ends where it starts.
+	// One that ends where it starts is refused, and stays held, so finishing still fails its track.
 	let (mut importer, _catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
@@ -4039,6 +4039,7 @@ async fn unended_text_samples_are_refused() {
 		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
 		"{result:?}"
 	);
+	unended(importer.finish().map(drop));
 
 	// A moof refused before the held sample's bytes arrived reports only its own cause.
 	let fragment = webvtt_fragment(0, std::slice::from_ref(&doc), 0);
