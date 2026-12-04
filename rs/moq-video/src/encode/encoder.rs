@@ -192,8 +192,8 @@ impl Applied {
 ///   advertises fails at open.
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
-/// - VA-API: none yet. Its rate control keeps its own 24 to 51, and it refuses
-///   any bound.
+/// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
+///   a ceiling of 0, which libva reads as no ceiling.
 /// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, read back from the
 ///   driver, which may clamp them to its range.
 /// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
