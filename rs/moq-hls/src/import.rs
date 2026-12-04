@@ -469,7 +469,7 @@ struct TrackState {
 	/// The last generation's tracks once [`Import::finish`] ended them, kept servable while held.
 	finished: Option<moq_mux::container::fmp4::Finished>,
 	/// Tracks a finished generation failed on their own, by name; see [`Finished::failed`]. A live
-	/// import may retire generations forever, so only the first retired one's are kept.
+	/// import may retire generations forever, so only the first retired one with failures is kept.
 	failed: Vec<String>,
 	next_sequence: Option<u64>,
 	media_range: RangeCursor,
@@ -838,9 +838,9 @@ pub struct Finished {
 
 impl Finished {
 	/// The tracks that failed on their own while the rest finished, by name: a text cue no later
-	/// fragment ended; see [`moq_mux::container::fmp4::Finished::failed`]. Of the init segment
-	/// generations a rendition retired before its last, only the first's are listed; every one is
-	/// logged as it retires.
+	/// fragment ended; see [`moq_mux::container::fmp4::Finished::failed`]. Per rendition, it lists
+	/// the first retired init segment generation that failed a track and the last generation's
+	/// failures; every one is logged as its generation retires.
 	pub fn failed(&self) -> &[String] {
 		&self.failed
 	}
