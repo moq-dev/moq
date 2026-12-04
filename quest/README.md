@@ -21,9 +21,13 @@ would need one if it landed right after the cut. The
 the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
-release execution, and bug fixes in shipped code; m4 holds tests, tooling,
-benchmarks, optimizations, and features nobody waits on yet. m5 holds work
-gated on the outside world, or speculative work with no named consumer.
+release execution, bug fixes in shipped code, and active correctness, formal
+verification, fuzzing, simulation, agent-guardrail, and UX quality work; m4
+holds benchmarks, optimizations, speculative tooling, and features nobody waits
+on yet. m5 holds work gated on the outside world, or speculative work with no
+named consumer.
+
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works and milestone consistency): ✅ adopt a 3-tier patch-first milestone model at the `0.22.0` cut (`m0` release blockers, `m1` internal changes with no public API or wire impact, `m2` additive public API and wire changes, `m3` breaking API and wire changes, `m4` later cycle, `m5` deferred) so patch-safe internal hardening and fixes always finish before additive APIs, and both finish before any semver-breaking work; move active correctness, formal verification, fuzzing, simulation, and UX quality quests from `m4` into `m3` now so the imminent `0.22.0` cut sorts them straight into `m1` ahead of `m2` and `m3` (rejected: repeating 3-tier urgency bands `m1`-`m9`/`m10`; keeping the 2026-11-05/11-09 `m1` additive / `m2` API breaks / `m3` wire / `m4`-`m6` split; pausing to wait on upstream `kixel-ai/quest` version-named milestones, filed in [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)).
 
 Decided 2026-12-02 (maintainer, `/quest-import` of the remaining 70 unlabeled open issues): ✅ every open GitHub issue is triaged into a quest (with the `quest` label) or closed, never left open unlabeled (superseding earlier `Leave open` deferrals in [moq-dev/moq#10292](https://github.com/moq-dev/moq/pull/10292), [moq-dev/moq#10357](https://github.com/moq-dev/moq/pull/10357), and [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178); upstream workflow fix filed in [kixel-ai/quest#1279](https://github.com/kixel-ai/quest/issues/1279)).
 
@@ -119,32 +123,31 @@ milestone; the wire phase is short and its cut ends the cycle. A change to an
 unpublished `-wip` wire version is wire work.
 
 The next cut performs a re-split, and each cut that ends a cycle shifts the
-milestones (decided 2026-10-19, rule replaced 2026-11-05 and 2026-11-09). The
+milestones (decided 2026-10-19, updated 2026-11-05, 2026-11-09, and 2026-12-04). The
 [release cut](/quest/m3/release/cut.md) does both:
 
 - The next cut moves remaining release-execution quests to m1's release
-  epic, where the on-demand additive and API cuts recur (decided 2026-12-01:
+  epic, where the on-demand internal/additive and breaking cuts recur (decided 2026-12-01:
   not m0, since anything in m0 blocks every release, and not m3, which the
-  wire cut requires whole), and sorts m3's other quests by kind: additive into m1, API breaks into m2, wire changes
-  stay in m3. m4 keeps its quests as later work of higher priority, m5 starts
-  empty as later work of lower priority, and today's m5 moves to m6, the
-  deferred bucket. m1 is then additive work, m2 API breaks, and m3 wire
-  changes.
-- Each later cut that ends a cycle moves remaining release-execution quests
-  to m1's release epic, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
-  leaves m5 empty and m6 the deferred bucket.
+  breaking cut requires whole), and sorts m3's other quests by kind (2026-12-04 rule):
+  internal changes with no public API or wire impact (tests, verification, guardrails,
+  refactors, internal bug fixes) into m1, additive public API and wire changes into m2,
+  and breaking API and wire changes stay in m3. m4 keeps its quests as later-cycle work,
+  and m5 stays the deferred bucket (no m6 is created). m1 is then internal work, m2
+  additive API/wire work, and m3 breaking API/wire work.
+- Each later breaking cut that ends a cycle moves remaining release-execution quests
+  to m1's release epic, sorts m4's quests by kind into m1 (internal), m2 (additive),
+  and m3 (breaking), leaves m4 empty for the next later cycle, and keeps m5 as the
+  deferred bucket.
 
-Ordering holds the phases: m1 work ranks first, and while `phase` in
-`version.json` is `additive`, Nightly and the cut refuse a public API break on
-`main`. Wire work is held by planning alone: it waits in m3 until the
-maintainer opens the wire phase. The cut gate is re-created in m3, which the
-cycle's last cut waits on. That wire cut lives in m4, the higher-priority
-later-work milestone: it requires m2 and m3, so it can't sit in an earlier
-milestone or in the m3 it waits on (decided 2026-11-14, under /quest-afk,
-for the maintainer's review). m5 and m6 require it, so each cycle
-spare capacity goes to m0 to m4, and m5's quests start once
-the shift brings them into m4. The hygiene audits recur behind the cut in the
-higher-priority later-work milestone (m3 until the next cut, m4 after it), so
+Ordering holds the phases: m1 (internal) runs first, then m2 (additive), and while
+`phase` in `version.json` is `additive`, Nightly and the cut refuse any public API
+break on `main` (both m1 and m2 are patch-safe). Breaking API and wire work waits in
+m3 until the maintainer opens the breaking phase. The cut gate is re-created in m3,
+which the cycle's breaking cut waits on. That cycle cut lives in m4, the later-cycle
+milestone: it requires m3, so it can't sit in an earlier milestone or in the m3 it
+waits on (decided 2026-11-14, updated 2026-12-04). m5 requires it, so each cycle
+spare capacity goes to m0 to m4, and the hygiene audits recur behind the cut in m4 so
 the shift brings each into m1.
 
 The [release execution](/quest/m3/release/README.md) starts once m2 is done.

@@ -1,14 +1,20 @@
-# [L] Audio outlives video under bufferbloat
+# [L] Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat
 
 ## Goal
 
-A nightly test sends audio and video together through a bufferbloated link
-and proves audio holds up better than video: audio stays within its underrun
-and skip budgets while video may freeze, skip, or lag audio. Today no test
-publishes both through the shaper, and the audio-quality profiles leave rate
-limits off.
+A nightly test sends audio and multi-rung video together through a bufferbloated
+link and proves both that audio outlives video congestion (staying within its
+underrun and skip budgets while video adapts or skips) and that video recovery
+and ABR rung switching stay within measured budgets: bounded video freeze
+episodes and max freeze duration, bounded recovery time after congestion clears,
+and smooth bandwidth-staircase downgrade/upgrade without oscillation. It also
+enforces the native `pulse` audio-quality rows once their intermittent stall is
+root-caused. Today no test publishes audio and video together through the
+shaper, and the audio-quality profiles leave rate limits off.
 
 ## Plan
+
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved from `m4` to `m3` and expanded from audio-only gating to also gate live video freeze/recovery metrics (inter-frame gaps past `2 * frame_interval`, max freeze duration, and recovery time after congestion clears) and a multi-rung ABR bandwidth-staircase row (downgrade speed below stall bound, bounded rung oscillation per step, audio continuity throughout, and top-rung recovery when bandwidth returns), with ceilings calibrated from Nightly baselines rather than arbitrary constants (rejected: keeping video freezes and ABR ungated; relying solely on existing audio-quality and offline VMAF). Complements the fast deterministic PR-gate replays in [watch-av-replay-gate](/quest/m3/watch-av-replay-gate.md).
 
 Decided in planning (2026-10-20):
 
@@ -21,8 +27,9 @@ Decided in planning (2026-10-20):
   shaper: add rows whose publisher sends the media QA pattern (frame counter
   plus stepped tone), and reuse the tap worklet, budgets, captures, and
   replays. Add media QA's sync probe to report each rendered frame's gap to
-  audio. Video freezes, skips, and lag are reported, not gated: the point is
-  that audio does not pay for them. Since 2026-11-05 the shared clock never
+  audio. Video freezes, skips, and lag were originally report-only (amended on
+  2026-12-04 above to also gate video freeze/recovery and ABR staircase budgets
+  from Nightly baselines). Since 2026-11-05 the shared clock never
   follows audio, so congested video lags it by design, and steady-state lip
   sync belongs to the audio ring's time stretch. Since 2026-11-13 audio
   trails the clock by at most its 200 ms `stretch` threshold and snaps onto
@@ -58,4 +65,5 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/m3/watch-av-replay-gate.md) - fast deterministic PR-gate replays of the same video, ABR, and failover UX metrics
 - [ViSQOL grading](/quest/m5/audio-visqol.md) - adds a quality score to the same harness

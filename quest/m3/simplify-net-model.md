@@ -34,4 +34,4 @@ Public API: none in this quest (breaking candidates become follow-up quests). Wi
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - complementary `lite`/`ietf` wire-layer deduplication
 - [Prune and consolidate rs/moq-net unit and integration tests](/quest/m4/prune-tests/moq-net.md) - complementary test-side reduction
 - [Consolidate resume and track state](/quest/m3/resume-track-consolidation.md) - owns the `TrackState` and `resume` architecture changes this audit may encounter
-- [Make implicit invariants explicit](/quest/m4/formal-invariants/README.md) - owns replacing the existing TLA+ checks with code-level proofs
+- [Make implicit invariants explicit](/quest/m3/formal-invariants/README.md) - owns replacing the existing TLA+ checks with code-level proofs

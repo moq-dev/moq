@@ -43,5 +43,5 @@ Public API: possibly, see above. Wire: none.
 
 ## Required
 
-- [Harness](/quest/m4/video-quality/harness.md) - the scorer this fix is measured with
+- [Harness](/quest/m3/video-quality/harness.md) - the scorer this fix is measured with
 - [libretro](/quest/m4/cade/libretro.md) - the emulator whose output this scores

@@ -14,7 +14,7 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
 - ✅ Lint set: `clippy::unwrap_used`, `clippy::indexing_slicing`, `clippy::arithmetic_side_effects`, and `clippy::panic`, keeping documented `.expect(...)` and `unreachable!(...)` (rejected: dropping `arithmetic_side_effects` in favor of `integer_division` only; forbidding `expect_used` and `unreachable` too). `arithmetic_side_effects` also covers integer division and remainder while respecting `NonZero` and constants.
 - ✅ Deliverable: report signal-to-noise and fix clear, small reachable panic bugs in this PR (filing `m0`/`m1` follow-ups for larger fixes), leaving the lints off in `main` until a follow-up decides which ones graduate to CI (rejected: enabling lints directly in the spike PR; report-only with no bug fixes).
 
-Milestone m4: `m9` was retired on 2026-11-26 and internal tooling spikes now live in m4 behind the release cut, beside [Kani codec proofs](/quest/m4/codec-kani.md).
+Milestone m4: `m9` was retired on 2026-11-26 and internal tooling spikes now live in m4 behind the release cut, beside [Kani codec proofs](/quest/m3/codec-kani.md).
 
 Guidance for the implementer:
 
@@ -27,5 +27,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Kani proves the varint codecs and length arithmetic for every input](/quest/m4/codec-kani.md) - formal panic-freedom proofs for `moq-net` varints and peer length arithmetic
+- [Kani proves the varint codecs and length arithmetic for every input](/quest/m3/codec-kani.md) - formal panic-freedom proofs for `moq-net` varints and peer length arithmetic
 - [Audit code hygiene](/quest/m3/audit-code.md) - recurring lint and suppression audit

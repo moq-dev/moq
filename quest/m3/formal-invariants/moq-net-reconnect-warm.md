@@ -16,7 +16,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
 - ✅ Proceed with the reconnect and existing routing checks here without gating on the unported ranked-reader warm policy, and move `WarmSettle.tla` replacement and `.agents/skills/verify-warm/` retirement to [cache-routing/select](/quest/m3/cache-routing/select.md) so `WarmSettle.tla` retires only with equivalent `kio::model` proof (or if that quest is dropped) (rejected: gating the combined quest on [cache-routing/select](/quest/m3/cache-routing/select.md)).
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) lands, liveness (handover progress only; `PullsQuiet` and `EventuallyFed` belong to [cache-routing/select](/quest/m3/cache-routing/select.md)) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, liveness (handover progress only; `PullsQuiet` and `EventuallyFed` belong to [cache-routing/select](/quest/m3/cache-routing/select.md)) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Scope:
 1. **Reconnect and GOAWAY handover (`Handover.tla` replacement):** Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kla`, covering per-dial tokens (`Dials`), predecessor drain/retirement, fallback probes, redirect redials, and restart handoffs. Preserve negative witness tests for any open findings until fixed.
@@ -27,7 +27,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - checks handover progress without TLC
+- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks handover progress without TLC
 
 ## Related
 

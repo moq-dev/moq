@@ -18,5 +18,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Add passthrough mode and single-broadcast listener fixes to moq-srt](/quest/m3/srt-passthrough.md) - exercises SRT passthrough against `libsrt`
-- [A nightly soak shows a churning relay stops growing](/quest/m4/relay-soak.md) - shares `test/lib/growth.py` slope judge
+- [A nightly soak shows a churning relay stops growing](/quest/m3/relay-soak.md) - shares `test/lib/growth.py` slope judge
 - [Prune and consolidate rs/moq-mux and MPEG-TS tests](/quest/m4/prune-tests/moq-mux-ts.md) - complementary test cleanup

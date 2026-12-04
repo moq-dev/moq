@@ -3,11 +3,15 @@
 ## Goal
 
 Work that follows the next breaking release with nobody waiting on it yet:
-tests, tooling, benchmarks, optimizations, conditions on outside parties that
-only later work needs, and features only a downstream deployment's later
-plans need.
+benchmarks, performance optimizations, speculative tooling, conditions on outside
+parties that only later work needs, and features only a downstream deployment's
+later plans need. Active correctness, verification, fuzzing, simulation, and UX
+quality quests live in [m3](/quest/m3/README.md) (sorting into m1 internal after
+the `0.22.0` cut).
 
 ## Plan
+
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works and milestone consistency): ✅ active correctness, formal verification, fuzzing, simulation, and UX quality quests moved to [m3](/quest/m3/README.md) so patch-safe verification runs first in `m1` after the `0.22.0` cut rather than stalling behind an entire breaking cycle here. At the `0.22.0` cut, this milestone becomes the later-cycle bucket (holding the cycle's breaking cut and sorting into `m1` internal / `m2` additive / `m3` breaking at the next cycle cut), while `m5` remains the deferred bucket. See [quest/README.md](/quest/README.md).
 
 Decided 2026-11-13 (maintainer, /quest-plan): this milestone requires the
 [release cut](/quest/m3/release/cut.md), so until it lands spare capacity goes

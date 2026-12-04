@@ -10,7 +10,7 @@ scores reach the benchmark table.
 
 ## Plan
 
-Decisions are recorded in the [epic](/quest/m4/video-quality/README.md).
+Decisions are recorded in the [epic](/quest/m3/video-quality/README.md).
 
 - Layout: `test/video-quality/`, mirroring `test/audio-quality/`, with
   per-row floors and ceilings in a budgets file measured from nightlies by the
