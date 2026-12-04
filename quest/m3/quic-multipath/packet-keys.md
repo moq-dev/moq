@@ -45,9 +45,10 @@ called moq-crypto's wrapper:
 
 Add unit tests against rustls's ring provider, a dev-dependency (`ring` is
 already in `Cargo.lock`) handed to the test configs, never installed as
-the process default: `multipath()` is true for it and false for a provider
-whose packet keys keep rustls's default per-path methods, so the false case
-outlives the rind-rustls bump; a key seals and opens on path 3, matches
+the process default: `multipath()` is true for it and false for test
+providers whose packet keys keep rustls's default per-path methods or seal
+per path only on path 0, so the false cases outlive the rind-rustls bump
+and pin the probe to a non-zero path; a key seals and opens on path 3, matches
 ring's own `encrypt_in_place_for_path` output, and refuses a packet sealed
 for another path; path 0 seals the same bytes as today. Count
 `endpoint_tls/*` and the counted rows against the merge-base: at most 1%
