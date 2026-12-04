@@ -82,7 +82,7 @@ impl Track {
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
 		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
 		// A refused successor leaves the sample held, so finishing still fails its track.
-		let mut duration = None;
+		let mut ended = None;
 		match &self.held {
 			None => {}
 			Some(Held::Planned) => {
@@ -94,16 +94,13 @@ impl Track {
 			Some(Held::Arrived { .. }) if self.end_decode_time.is_none() => {
 				return Err(Error::UnendedTextSample.into());
 			}
-			Some(Held::Arrived { sample, data }) => match dts.checked_sub(sample.dts) {
+			Some(Held::Arrived { sample, .. }) => match dts.checked_sub(sample.dts) {
 				None => return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into()),
-				// Shown for no time, so dropped like a sample without cues, once validated: ffmpeg
-				// writes a cue starting and ending on one video frame this way.
-				Some(0) => drop(self.render(sample, sample.timestamp, data)?),
-				Some(span) => duration = Some(Timestamp::new(span, self.timescale)?),
+				Some(span) => ended = Some(Timestamp::new(span, self.timescale)?),
 			},
 		}
-		if let Some(Held::Arrived { sample, data }) = self.held.take()
-			&& let Some(duration) = duration
+		if let Some(duration) = ended
+			&& let Some(Held::Arrived { sample, data }) = self.held.take()
 		{
 			self.ended = Some((sample, duration, data));
 		}
@@ -176,9 +173,15 @@ impl Track {
 
 	/// Publish the held sample a validated fragment ended, keeping it until it publishes so a
 	/// refused one still fails the track when it finishes.
+	///
+	/// One ended where it starts is shown for no time, so it is dropped like a sample without
+	/// cues, once validated: ffmpeg writes a cue starting and ending on one video frame this way.
 	pub fn flush(&mut self) -> crate::Result<()> {
 		if let Some((sample, duration, data)) = self.ended.clone() {
-			self.publish(&sample, duration, &data)?;
+			match duration.value() {
+				0 => drop(self.render(&sample, sample.timestamp, &data)?),
+				_ => self.publish(&sample, duration, &data)?,
+			}
 			self.ended = None;
 		}
 		Ok(())
@@ -190,23 +193,21 @@ impl Track {
 		self.ended = None;
 	}
 
-	/// End the track, failing it if a cue never published: one is still held with nothing to end
-	/// it, or a refused moof ended it before it could flush.
+	/// End the track, or fail only this track with [`Error::UnendedTextSample`] if a cue never
+	/// published: one is still held with nothing to end it, or a refused moof ended it before it
+	/// could flush. Returns whether it failed.
 	///
 	/// One only planned never arrived, so the input's own refusal or truncation reports it.
-	pub fn finish(&mut self) -> crate::Result<()> {
+	pub fn finish(&mut self) -> crate::Result<bool> {
 		let unpublished = self.ended.take().is_some();
-		match self.held.take() {
-			Some(Held::Arrived { .. }) => self.fail(),
-			_ if unpublished => self.fail(),
-			_ => self.producer.end(),
+		let held = matches!(self.held.take(), Some(Held::Arrived { .. }));
+		if unpublished || held {
+			let err: crate::Error = Error::UnendedTextSample.into();
+			self.producer.end_with(Some(err.reason()))?;
+			return Ok(true);
 		}
-	}
-
-	fn fail(&mut self) -> crate::Result<()> {
-		let err: crate::Error = Error::UnendedTextSample.into();
-		self.producer.end_with(Some(err.reason()))?;
-		Err(err)
+		self.producer.end()?;
+		Ok(false)
 	}
 
 	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {

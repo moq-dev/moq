@@ -4007,11 +4007,10 @@ async fn unended_text_samples_are_refused() {
 			.unwrap();
 		(importer, catalog)
 	};
-	let unended = |result: crate::Result<()>| {
-		assert!(
-			matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSample))),
-			"{result:?}"
-		);
+	// An unended cue fails only its own track, which finishing reports.
+	let unended = |importer: super::Import, catalog: &crate::catalog::Producer| {
+		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+		assert_eq!(importer.finish().unwrap().failed(), [name]);
 	};
 
 	// Subscribers read the cues before it, then the failure instead of a clean end.
@@ -4025,7 +4024,7 @@ async fn unended_text_samples_are_refused() {
 	importer.decode(&input).unwrap();
 	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
 	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
-	unended(importer.finish().map(drop));
+	unended(importer, &catalog);
 	let mut reader =
 		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	assert!(reader.read_frame().await.unwrap().is_some());
@@ -4047,7 +4046,7 @@ async fn unended_text_samples_are_refused() {
 		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
 		"{result:?}"
 	);
-	let _finished = importer.finish().unwrap();
+	assert!(importer.finish().unwrap().failed().is_empty());
 
 	// A dropped importer fails the track the same way.
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -4065,7 +4064,7 @@ async fn unended_text_samples_are_refused() {
 	assert!(reader.read_frame().await.is_err());
 
 	// An ended cue that fails to publish is not lost silently either.
-	let (mut importer, _catalog) = import();
+	let (mut importer, catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 1000))
 		.unwrap();
@@ -4077,36 +4076,44 @@ async fn unended_text_samples_are_refused() {
 		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
 		"{result:?}"
 	);
-	unended(importer.finish().map(drop));
+	unended(importer, &catalog);
 
 	// A moof that ends the held cue but refuses a later track never publishes it, so finishing
-	// fails the track rather than ending it cleanly without the cue.
-	let fragment = webvtt_fragment(1000, std::slice::from_ref(&doc), 1000);
-	let mut cursor = std::io::Cursor::new(fragment.as_slice());
-	let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
-	let mut unknown = moof.traf[0].clone();
-	unknown.tfhd.track_id = 99;
-	moof.traf.push(unknown);
-	let mut input = Vec::new();
-	moof.encode(&mut input).unwrap();
-	input.extend_from_slice(&fragment[cursor.position() as usize..]);
-	let (mut importer, _catalog) = import();
-	importer
-		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
-		.unwrap();
-	let result = importer.decode(&input);
-	assert!(
-		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
-		"{result:?}"
-	);
-	unended(importer.finish().map(drop));
+	// fails the track rather than ending it cleanly without the cue, even when that moof ends the
+	// cue where it starts.
+	for decode_time in [1000, 0] {
+		let fragment = webvtt_fragment(decode_time, std::slice::from_ref(&doc), 1000);
+		let mut cursor = std::io::Cursor::new(fragment.as_slice());
+		let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
+		let mut unknown = moof.traf[0].clone();
+		unknown.tfhd.track_id = 99;
+		moof.traf.push(unknown);
+		let mut input = Vec::new();
+		moof.encode(&mut input).unwrap();
+		input.extend_from_slice(&fragment[cursor.position() as usize..]);
+		let (mut importer, catalog) = import();
+		importer
+			.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+			.unwrap();
+		let result = importer.decode(&input);
+		assert!(
+			matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+			"{result:?}"
+		);
+		unended(importer, &catalog);
+	}
 
 	let (mut importer, _catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
 		.unwrap();
 	importer.discontinuity().unwrap();
-	unended(importer.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000)));
+	// A discontinuity moved to another timeline, so the input itself is refused.
+	let result = importer.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSample))),
+		"{result:?}"
+	);
 
 	// A rejoin lost what came between, so the held sample is dropped rather than stretched.
 	let (mut importer, _catalog) = import();
@@ -4117,7 +4124,7 @@ async fn unended_text_samples_are_refused() {
 	importer
 		.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000))
 		.unwrap();
-	let _finished = importer.finish().unwrap();
+	assert!(importer.finish().unwrap().failed().is_empty());
 
 	let size = super::MAX_HELD_BYTES / super::MAX_TRACKS + 1;
 	let (mut importer, _catalog) = import();

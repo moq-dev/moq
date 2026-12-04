@@ -708,9 +708,7 @@ impl TrackState {
 			if self.next_sequence != Some(sequence) || previous.discontinuity != Some(discontinuity_sequence) {
 				previous.importer.rejoin()?;
 			}
-			if let Err(err) = previous.importer.finish() {
-				warn!(label = %self.label, %err, "HLS init segment generation ended with an error");
-			}
+			drop(previous.importer.finish()?);
 		}
 		self.generation = Some(Generation {
 			map: resource,
@@ -2739,6 +2737,47 @@ mod tests {
 		let (groups, error) = group_stamps(&mut text);
 		assert!(groups.is_empty());
 		assert!(error.is_some(), "the held cue's track ends cleanly");
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	/// A segment truncated mid-sample right before a contiguous `EXT-X-MAP` change still stops the
+	/// import: only a held cue fails just its own track.
+	#[tokio::test]
+	async fn contiguous_map_change_reports_a_truncated_segment() {
+		let dir = temp_dir();
+		let muxer = synth(false);
+		write_synth(&dir, &muxer, "", &[5_000_000, 5_020_000]);
+		std::fs::copy(dir.join("init.mp4"), dir.join("other.mp4")).unwrap();
+		let segment = std::fs::read(dir.join("0.m4s")).unwrap();
+		std::fs::write(dir.join("0.m4s"), &segment[..segment.len() - 2]).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut track = TrackState::new(
+			"audio".to_string(),
+			Url::from_file_path(dir.join("media.m3u8")).unwrap(),
+			select_audio_only(),
+			Sink::new(broadcast, catalog, false),
+		);
+		let local = fetcher(&track.playlist);
+		let base = track.playlist.clone();
+		let before = "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MAP:URI=\"other.mp4\"
+#EXTINF:1,
+0.m4s
+";
+		let parsed = m3u8_rs::parse_media_playlist_res(before.as_bytes()).unwrap();
+		track.consume_segments(&local, &parsed, &base).await.unwrap();
+
+		let after = format!(
+			"{before}#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:1,
+1.m4s
+"
+		);
+		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
+		assert!(track.consume_segments(&local, &after, &base).await.is_err());
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 

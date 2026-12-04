@@ -1958,15 +1958,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// their groups, every track still finishes, and this returns
 	/// [`UnexpectedEof`](mp4_atom::Error::UnexpectedEof). After a decode error, this ends the
 	/// accepted media without reading more input. Either way every track has ended, so a failed
-	/// finish can't be retried.
+	/// finish can't be retried. A text cue that no fragment ended fails only its own track, which
+	/// [`Finished::failed`] lists.
 	pub fn finish(mut self) -> Result<Finished<E>> {
-		self.finish_in_place()?;
-		Ok(Finished { import: self })
+		let failed = self.finish_in_place()?;
+		Ok(Finished { import: self, failed })
 	}
 
-	fn finish_in_place(&mut self) -> Result<()> {
+	/// Returns the text tracks that failed rather than ended.
+	fn finish_in_place(&mut self) -> Result<Vec<String>> {
 		match &self.input {
-			crate::container::Input::Finished => return Ok(()),
+			crate::container::Input::Finished => return Ok(Vec::new()),
 			crate::container::Input::Failed(err) => return Err(err.clone()),
 			crate::container::Input::Open | crate::container::Input::Refused(_) => {}
 		}
@@ -1986,9 +1988,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			false => Ok(()),
 		};
 		// End every track even on refusal, keeping the first error. A track whose finish fails
-		// aborts with the cause, so none is left open.
+		// aborts with the cause, so none is left open. A text cue nothing ended fails only its own
+		// track, which is reported rather than failing the input.
+		let mut failed = Vec::new();
 		for track in self.text.values_mut() {
-			result = result.and(track.finish());
+			match track.finish() {
+				Ok(true) => failed.push(track.producer.name().to_string()),
+				Ok(false) => {}
+				Err(err) => result = result.and(Err(err)),
+			}
 		}
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
@@ -2002,7 +2010,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Ok(()) => self.input = crate::container::Input::Finished,
 			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
 		}
-		result
+		result.map(|()| failed)
 	}
 
 	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
@@ -2154,9 +2162,16 @@ struct Deferred {
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 	import: Import<E>,
+	failed: Vec<String>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
+	/// The tracks that failed instead of ending cleanly, by name: a text cue no later fragment
+	/// ended fails only its own track with [`Error::UnendedTextSample`](super::Error::UnendedTextSample).
+	pub fn failed(&self) -> &[String] {
+		&self.failed
+	}
+
 	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
 	/// clean end instead once every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {
@@ -2172,8 +2187,13 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 			mdat.abort();
 		}
 		for track in self.text.values_mut() {
-			if let Err(err) = track.finish() {
-				tracing::warn!(%err, "failed to end a dropped fMP4 text track");
+			match track.finish() {
+				Ok(true) => tracing::warn!(
+					track = track.producer.name(),
+					"a dropped fMP4 text track held an unended cue"
+				),
+				Ok(false) => {}
+				Err(err) => tracing::warn!(%err, "failed to end a dropped fMP4 text track"),
 			}
 		}
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
