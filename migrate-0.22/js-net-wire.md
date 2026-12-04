@@ -429,7 +429,7 @@ A 0.22 publisher keys each group by its first frame's timestamp in the track's t
 
 Over every moq-transport draft (18, 20, 22, and 23), time rides the IDs per [moq-timestamp](/draft/moq-timestamp) ([#9794](https://github.com/moq-dev/moq/pull/9794), [#10632](https://github.com/moq-dev/moq/pull/10632)): a timed track declares `ID_TIMESCALE` (`0x40B70`), and each object's time is `Group ID + Object ID - TIMESTAMP_TIE` (`0x40B72`), so Object IDs are sparse. A 0.22 node no longer writes or reads the per-object Timestamp property (`0x10`) or `TIMESCALE` (`0x08`), which pass through opaquely as LOC's. Between our own releases over moq-transport:
 
-- A released subscriber receives no Timestamp property and stamps the 0.22 publisher's objects with their arrival time.
+- A released subscriber receives no Timestamp property and stamps the 0.22 publisher's objects with their arrival time. It also expects consecutive Object IDs within a group, so a timed group whose IDs skip (0, then 33) may fail or end early, and on draft 18 it refuses a bounded FETCH that ends before its End Location.
 - A 0.22 subscriber reads a released publisher's `TIMESCALE` (`0x08`) as opaque, so its tracks arrive untimed.
 
 Link our own nodes over moq-lite, or upgrade both ends of a moq-transport link together.

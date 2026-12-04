@@ -296,32 +296,6 @@ impl Drop for State {
 	}
 }
 
-/// How a received track's wire Object IDs map to frame timestamps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ObjectTiming {
-	/// The track's declared `ID_TIMESCALE`, `None` for untimed. A timed track's Object IDs
-	/// encode `DTS - Group ID` (sparse IDs + `TIMESTAMP_TIE`).
-	pub(crate) timescale: Option<Timescale>,
-}
-
-impl ObjectTiming {
-	fn from_properties(properties: &ietf::Properties) -> Self {
-		Self {
-			timescale: properties.timescale,
-		}
-	}
-
-	/// Whether Object IDs encode timestamps.
-	pub(crate) fn timestamp_ids(&self) -> bool {
-		self.timescale.is_some()
-	}
-
-	#[cfg(test)]
-	fn timed(timescale: Option<Timescale>) -> Self {
-		Self { timescale }
-	}
-}
-
 /// The head of a joined group, delivered on the subscription's fill fetch stream.
 ///
 /// Draft-22's current-group join (section 3.5) splits one group across two streams: the
@@ -338,7 +312,7 @@ enum Fill {
 	Requested,
 
 	/// Ready to be served, in these timestamp units.
-	Serving(ObjectTiming),
+	Serving(Option<Timescale>),
 
 	/// A fetch stream is writing the head. A second one answers no request of ours.
 	Active,
@@ -544,7 +518,7 @@ enum GroupFetch {
 /// What FETCH_OK settled about a range FETCH, for the fetch stream writing its groups.
 struct RangeFetch {
 	fill: std::sync::Arc<track::FillGroups>,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	/// The first group requested.
 	first: u64,
 	/// The last group the answer covers.
@@ -960,7 +934,7 @@ struct TrackState {
 
 	// Units and Object ID timing mode for this track's objects, from SUBSCRIBE_OK's
 	// Track Properties. Default (untimed) until it arrives.
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	fill_largest: Option<u64>,
 	// The exact sent update's fill floor; a snapshot below it opens no fill stream.
 	fill_start: Option<ietf::Location>,
@@ -1010,7 +984,7 @@ impl TrackState {
 			name,
 			alias: None,
 			broadcast,
-			timing: ObjectTiming::default(),
+			timing: None,
 			fill_largest: None,
 			fill_start: None,
 			fill,
@@ -3944,7 +3918,7 @@ struct Established {
 	properties: ietf::Properties,
 	/// The answer's Largest Location.
 	largest: Option<ietf::Location>,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	track: track::Producer,
 	dynamic: track::Requests,
 	/// Forwards the track's datagrams, when the session carries them.
@@ -4614,7 +4588,7 @@ impl SubscribeOnce {
 			}
 			_ => properties,
 		};
-		let timing = ObjectTiming::from_properties(&properties);
+		let timing = properties.timescale;
 		let info = accepted_info(&properties, this.version);
 		let resuming = resumed.is_some().then(|| {
 			largest.map(|largest| track::Position {
@@ -5355,7 +5329,7 @@ impl Linger {
 						broadcast_path.clone(),
 						track_name.to_owned(),
 						fill,
-						Later::Known(ObjectTiming::from_properties(&idle.properties)),
+						Later::Known(idle.properties.timescale),
 						None,
 						None,
 					));
@@ -5758,7 +5732,7 @@ impl JoinFetch {
 /// status still learns the track from one: many relays answer FETCH but not TRACK_STATUS.
 /// Only once every fetch ends unanswered does the refusal fail the request.
 struct TrackStatus {
-	timing: crate::util::Learning<ObjectTiming>,
+	timing: crate::util::Learning<Option<Timescale>>,
 	step: StatusStep,
 }
 
@@ -5795,7 +5769,7 @@ impl TrackStatus {
 				StatusStep::Learn(learn) => {
 					match ready!(learn.poll(waiter, this, broadcast_path, track_name, group_fetches, gate)) {
 						Ok(idle) => {
-							self.timing.resolve(Ok(ObjectTiming::from_properties(&idle.properties)));
+							self.timing.resolve(Ok(idle.properties.timescale));
 							return Poll::Ready(Some(idle));
 						}
 						Err(err) => {
@@ -5817,7 +5791,7 @@ impl TrackStatus {
 struct LearnTrackStatus {
 	validity: crate::model::broadcast::RequestValidity,
 	/// The object timing the fetches sent alongside read their objects in.
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	/// What the first FETCH_OK the fetches sent alongside get says of the track (its
 	/// properties, and draft-23's Largest Object), which a refused status learns it from instead.
 	fetched: crate::util::Learning<ietf::TrackStatusOk>,
@@ -5879,7 +5853,7 @@ enum LearnStep {
 }
 
 impl LearnTrackStatus {
-	fn new(this: &Subscriber, request: track::Request, timing: Later<ObjectTiming>) -> Self {
+	fn new(this: &Subscriber, request: track::Request, timing: Later<Option<Timescale>>) -> Self {
 		Self {
 			validity: this.validity.start(),
 			timing,
@@ -6410,7 +6384,7 @@ impl RecvGroup {
 			.producer
 			.clone()
 			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
-		let timing: ObjectTiming = held.timing;
+		let timing: Option<Timescale> = held.timing;
 		let fill: kio::Producer<Fill> = held.fill.clone();
 		let headless: bool = held.headless_through.is_some_and(|through| group.group_id <= through);
 		// Every data stream counts toward PUBLISH_DONE's Stream Count, even one dropped
@@ -6430,7 +6404,7 @@ impl RecvGroup {
 		// Otherwise dropping the local subscriber cannot end this handler.
 		let passthrough: bool = !fill.read().outstanding();
 		let mut opening: track::Producer = track.clone();
-		let mut open: OpenGroup = OpenGroup::new(headless, timing.timestamp_ids());
+		let mut open: OpenGroup = OpenGroup::new(headless, timing.is_some());
 		let opened = wait!(Open => match track.poll_aborted(waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => open.poll(waiter, stream, opening, fill, group, reading),
@@ -6455,7 +6429,7 @@ impl RecvGroup {
 			Opened::Group(producer, start) => (producer, start),
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
-				let end = if timing.timestamp_ids() && object > 0 {
+				let end = if timing.is_some() && object > 0 {
 					match track.consume().peek_group(group.group_id) {
 						Some(existing) if existing.is_finished() => track::Position {
 							group: group.group_id,
@@ -6494,7 +6468,7 @@ impl RecvGroup {
 		let mut producer: crate::recv::Group = crate::recv::Group::new(producer);
 		let observing: group::Handle = producer.handle().clone();
 
-		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing.timescale).with_timing(timing);
+		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing);
 		ingest.expected_first = Some(start);
 		ingest.track = Some(track.clone());
 		let res = wait!(Ingest => {
@@ -6548,7 +6522,7 @@ impl RecvGroup {
 			}
 			// No object past this group's last one exists, so the track ends after it.
 			Ok(Ended::Track { object, properties }) => {
-				let frame = match timing.timestamp_ids() {
+				let frame = match timing.is_some() {
 					true => producer.frame_count() as u64,
 					false => object,
 				};
@@ -6835,7 +6809,7 @@ pub(crate) struct GroupIngest {
 	has_extensions: bool,
 	/// The stream claims the group's first object (FIRST_OBJECT).
 	first_object: bool,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	version: Version,
 	prior_object: Option<u64>,
 	/// The live tail must begin exactly after the filled head, even if it is quiet.
@@ -6879,7 +6853,7 @@ impl GroupIngest {
 			track: None,
 			has_extensions: group.flags.has_extensions,
 			first_object: group.flags.first_object,
-			timing: ObjectTiming { timescale },
+			timing: timescale,
 			version,
 			prior_object: None,
 			expected_first: None,
@@ -6893,10 +6867,6 @@ impl GroupIngest {
 		}
 	}
 
-	pub(crate) fn with_timing(mut self, timing: ObjectTiming) -> Self {
-		self.timing = timing;
-		self
-	}
 }
 
 impl Subscriber {
@@ -6919,7 +6889,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 		multiple: bool,
 	) -> Result<Fill, Error> {
-		let timing = ObjectTiming { timescale };
+		let timing = timescale;
 		let mut fill = RunFill::new(self.version, timing, multiple);
 		kio::wait(|waiter| fill.poll(waiter, stream, track)).await
 	}
@@ -6992,7 +6962,7 @@ impl RecvFill {
 		// SUBSCRIBE_OK declares the units these object timestamps are in, and this stream can
 		// be reordered ahead of it. Taking the fill in the same step is what refuses a second
 		// stream for a request that asked for one fill.
-		let timing: ObjectTiming = wait!(Accept => {
+		let timing: Option<Timescale> = wait!(Accept => {
 			let accepted = fill.poll(waiter, |fill| match **fill {
 				Fill::Requested => Poll::Pending,
 				_ => Poll::Ready(()),
@@ -7101,7 +7071,7 @@ impl RecvFill {
 /// waits for its live tail. A Prior Object ID Gap accounts for every missing ID.
 struct RunFill {
 	version: Version,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	/// Whether the stream may carry several groups, as a widening's fill does.
 	multiple: bool,
 	/// The group being written, the next Object ID it expects, and its producer.
@@ -7134,7 +7104,7 @@ enum FillStep {
 }
 
 impl RunFill {
-	fn new(version: Version, timing: ObjectTiming, multiple: bool) -> Self {
+	fn new(version: Version, timing: Option<Timescale>, multiple: bool) -> Self {
 		Self {
 			version,
 			timing,
@@ -7286,7 +7256,7 @@ impl RunFill {
 		if id < expected {
 			return Err(Error::ProtocolViolation);
 		}
-		if !self.timing.timestamp_ids() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
+		if !self.timing.is_some() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
 			return Err(Error::Unsupported);
 		}
 		let current = self
@@ -7348,7 +7318,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 	) {
 		let run = fill.start().group..fill.end();
-		let timing = ObjectTiming { timescale };
+		let timing = timescale;
 		let mut fetch = FetchRun::new(
 			self,
 			broadcast,
@@ -7382,7 +7352,7 @@ struct ServeFill {
 	broadcast: Path,
 	name: String,
 	fill: std::sync::Arc<track::FillGroups>,
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	heading: Option<Heading>,
 	/// Told what each FETCH_OK says of the track while the track is still being learned.
 	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
@@ -7410,7 +7380,7 @@ impl ServeFill {
 		broadcast: Path,
 		name: String,
 		fill: track::FillGroups,
-		timing: Later<ObjectTiming>,
+		timing: Later<Option<Timescale>>,
 		heading: Option<Heading>,
 		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
@@ -7533,7 +7503,7 @@ struct FetchRun {
 	name: String,
 	fill: std::sync::Arc<track::FillGroups>,
 	run: std::ops::Range<u64>,
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	/// Told what this run's FETCH_OK says of the track while the track is still being learned.
 	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	validity: crate::model::broadcast::RequestValidity,
@@ -7588,12 +7558,12 @@ impl FetchRun {
 		name: String,
 		fill: std::sync::Arc<track::FillGroups>,
 		run: std::ops::Range<u64>,
-		timing: Later<ObjectTiming>,
+		timing: Later<Option<Timescale>>,
 		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
 		// On timed tracks with moq-timestamp Object IDs, `fill.frame_start` is a frame ordinal,
 		// not a wire Object ID, so fetch from Object ID 0 and let the group position by ordinal.
-		let start = match !matches!(timing.peek(), Some(Ok(t)) if t.timescale.is_none()) {
+		let start = match !matches!(timing.peek(), Some(Ok(None))) {
 			true => 0,
 			false => fill.frame_start(run.start),
 		};
@@ -7792,7 +7762,7 @@ impl FetchRun {
 				// answer into the timestamps a timed copy needs. A FETCH sent alongside
 				// TRACK_STATUS cannot know yet, so it asks.
 				properties_wanted: match self.timing.peek() {
-					Some(Ok(timing)) => timing.timescale.is_some(),
+					Some(Ok(timing)) => timing.is_some(),
 					_ => true,
 				},
 			},
@@ -7835,7 +7805,7 @@ impl FetchRun {
 	}
 
 	/// The timescale the objects are stamped in, or why the fetch ends without it.
-	fn poll_timescale(&mut self, waiter: &kio::Waiter) -> Poll<Result<ObjectTiming, Error>> {
+	fn poll_timescale(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Timescale>, Error>> {
 		// The objects are stamped in the track's timescale, which the TRACK_STATUS sent
 		// alongside may still owe: they wait unread in their stream until it lands, or a
 		// refused one learns it from this or another FETCH_OK, and its failure fails the fetch.
@@ -7989,7 +7959,7 @@ impl FetchRun {
 
 	/// Settle what FETCH_OK covers and hand the run to its fetch stream, or end the request
 	/// when the answer covers nothing it can take.
-	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: ObjectTiming) -> FetchRunStep {
+	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: Option<Timescale>) -> FetchRunStep {
 		let (run, last, start) = (self.run.clone(), self.last, self.start);
 		// Validated as it arrived, before accepting a group or letting End of Track mark where
 		// the track ends.
@@ -8205,8 +8175,7 @@ impl RecvGroupFetch {
 
 /// Decodes a FETCH's objects into the groups of its run, preserving marked gaps and their
 /// properties, never past FETCH_OK's End Location. A group's objects end where the next
-/// group's begin, since a FETCH carries every object of its range in order. Before
-/// draft-22 the stream must also reach an object bound inside the last group.
+/// group's begin, since a FETCH carries every object of its range in order.
 struct GroupFetchObjects {
 	version: Version,
 	/// The next Object ID expected in the current group.
@@ -8329,7 +8298,7 @@ impl GroupFetchObjects {
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
-			if !timing.timestamp_ids() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
+			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
 				return Poll::Ready(Err(Error::Unsupported));
 			}
 			let payload = if writer.skip_frames > 0 {
@@ -8350,20 +8319,9 @@ impl GroupFetchObjects {
 			self.payload = Some((key, id, payload));
 		}
 
-		// A clean FIN short of the promised end would otherwise cache a truncated group as
-		// a complete one. Draft-22's End Location is the range covered, not the last object
-		// sent: objects missing before it do not exist (section 9.11). Before draft-22 the
-		// stream must reach the bounded group at all, not just its objects.
-		if !Filter::is_draft20(self.version)
-			&& let Some(end) = writer.fetch.end
-			&& (writer.key() != Some(writer.fetch.last) || self.next < end)
-		{
-			let key = writer.key();
-			let next = self.next;
-			tracing::warn!(?key, next, "a group fetch ended before FETCH_OK's End Location");
-			return Poll::Ready(Err(Error::ProtocolViolation));
-		}
-
+		// End Location is the range covered, not the last object sent, on every draft
+		// (draft-18 section 10.13, draft-22 section 9.11): objects missing before it do not
+		// exist, as timestamp Object IDs skip ticks.
 		Poll::Ready(Ok(()))
 	}
 }
@@ -8412,7 +8370,7 @@ impl SkipPayload {
 
 struct FetchPayload {
 	decoded: super::object::Decoded,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	id: u64,
 	/// Whether this is the group's first object, which a draft-23 group starts at.
 	first: bool,
@@ -8449,8 +8407,8 @@ impl FetchPayloadRecv {
 			first,
 		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
-		// A draft-23 group starts at its first object's time, so that object sits at the Group ID.
-		if timing.timestamp_ids() && first && timestamp.value() != producer.key {
+		// A timed group starts at its first object's time, so that object sits at the Group ID.
+		if timing.is_some() && first && timestamp.value() != producer.key {
 			return Poll::Ready(Err(Error::TimestampMismatch));
 		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
@@ -8690,8 +8648,8 @@ fn first_piece(run: std::ops::Range<u64>, group: u64, order: track::Order) -> st
 
 /// A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
 /// (per draft-lcurley-moq-timestamp), else unscaled `Group ID`.
-fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Result<crate::Timestamp, Error> {
-	match timing.timescale {
+fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) -> Result<crate::Timestamp, Error> {
+	match timing {
 		Some(timescale) => {
 			let dts = key
 				.checked_add(object_id)
@@ -8708,7 +8666,7 @@ impl GroupIngest {
 	/// object sits: one this stream carries, by FIRST_OBJECT or at Object ID 0, must sit there.
 	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
 		let first = group.frame_count() == 0 && (self.first_object || id == 0);
-		match self.timing.timestamp_ids() && first && timestamp.value() != group.start {
+		match self.timing.is_some() && first && timestamp.value() != group.start {
 			true => Err(Error::TimestampMismatch),
 			false => Ok(()),
 		}
@@ -8781,7 +8739,7 @@ impl GroupIngest {
 						return Poll::Ready(Ok(Ended::Group));
 					};
 					let id = next_object_id(self.prior_object, id_delta)?;
-					let bad_first = match self.timing.timestamp_ids() {
+					let bad_first = match self.timing.is_some() {
 						true => self.expected_first.is_some_and(|expected| id < expected),
 						false => self.expected_first.is_some_and(|expected| expected != id),
 					};
@@ -9841,7 +9799,7 @@ mod tests {
 		let mut consumer = {
 			let mut state = subscriber.state.lock();
 			let track = state.subscribes.get_mut(&RequestId(11)).unwrap();
-			track.timing.timescale = Some(Timescale::MILLI);
+			track.timing = Some(Timescale::MILLI);
 			track.producer.as_ref().unwrap().subscribe(None)
 		};
 
@@ -9888,7 +9846,7 @@ mod tests {
 			// Only the datagram model half is present in this receive fixture.
 			track.producer = None;
 			track.datagram = Some(producer);
-			track.timing.timescale = Some(Timescale::MILLI);
+			track.timing = Some(Timescale::MILLI);
 		}
 
 		let mut properties = Vec::new();
@@ -11433,8 +11391,7 @@ mod tests {
 				.values()
 				.next()
 				.expect("the subscription is registered")
-				.timing
-				.timescale;
+				.timing;
 			assert_eq!(
 				timescale,
 				timed.then_some(declared),
@@ -15762,7 +15719,7 @@ mod stitch_tests {
 			let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
 			let timing = match &fill {
 				Fill::Serving(timing) => *timing,
-				_ => ObjectTiming { timescale },
+				_ => timescale,
 			};
 			let fill = kio::Producer::new(fill);
 
@@ -15898,7 +15855,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_fill_and_its_tail_stitch_into_one_group() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -15935,7 +15892,7 @@ mod stitch_tests {
 		let history: &[&[u8]] = &[b"history"];
 		let head: &[&[u8]] = &[b"head"];
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for(REQUEST, &[(KEY - 2, history), (KEY, head)]),
 				tail_stream(KEY, 1, &[b"tail"]),
@@ -15974,7 +15931,7 @@ mod stitch_tests {
 	async fn cancelling_an_update_fill_does_not_park_the_live_tail() {
 		const UPDATE: RequestId = RequestId(99);
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"initial"]),
 				tail_stream(KEY + 1, 1, &[b"tail"]),
@@ -16014,7 +15971,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_fill_holds_the_end_open() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -16616,7 +16573,7 @@ mod stitch_tests {
 			}
 
 			let tail = object_stream(version, false, &[(9, &[], None)]);
-			let mut h = Harness::with_timescale(Fill::Serving(ObjectTiming::default()), vec![tail], None);
+			let mut h = Harness::with_timescale(Fill::Serving(None), vec![tail], None);
 			h.subscriber.version = version;
 			let mut run = GroupFetchRun::new(version, objects).await;
 			let fill = h
@@ -17072,7 +17029,7 @@ mod stitch_tests {
 			.unwrap();
 		script.push(42);
 
-		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![script]);
+		let h = Harness::new(Fill::Serving(Some(Timescale::MICRO)), vec![script]);
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_fill(&mut stream).await.unwrap();
 		assert!(h.track.closed().now_or_never().is_none(), "the track goes on");
@@ -17179,7 +17136,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_empty_tail_finishes_the_filled_group() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0", b"head-1"]), tail_stream(KEY, 2, &[])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17201,7 +17158,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_headless_tail_after_the_fill_settles_is_dropped() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for::<&[u8]>(REQUEST, &[]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -17229,7 +17186,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_headless_tail_before_the_fill_settles_is_dropped() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for::<&[u8]>(REQUEST, &[]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -17461,7 +17418,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_head_is_cancelled_when_the_subscription_goes() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17482,7 +17439,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_head_is_cancelled_when_the_session_closes() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17507,7 +17464,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_for_a_headed_key_is_refused() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 0, &[b"again-0"]),
@@ -17537,7 +17494,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_cancelled_session_aborts_a_waiting_fill_head() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17563,7 +17520,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn session_death_keeps_a_waiting_fill_heads_resume_position() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let track = h.track.consume();
@@ -17589,7 +17546,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_that_precedes_the_head_wins_the_key() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"whole-0"]),
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
@@ -17742,7 +17699,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_head_that_misses_the_tail_is_refused() {
 		let h = Harness::with_timescale(
-			Fill::Serving(ObjectTiming::default()),
+			Fill::Serving(None),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 5, &[b"tail-5"]),
@@ -17769,7 +17726,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_sparse_timed_tail_stitches_onto_its_head() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 5, &[b"tail-5"]),
@@ -17807,7 +17764,7 @@ mod stitch_tests {
 
 		let h = Harness::new(Fill::Done, vec![subgroup_stream(KEY, true, 3, &[b"late"])]);
 		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing =
-			ObjectTiming::timed(Some(Timescale::MICRO));
+			Some(Timescale::MICRO);
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
@@ -17815,7 +17772,7 @@ mod stitch_tests {
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
-	/// A joining FETCH's head is the group from its first object, so on a draft-23 timed track
+	/// A joining FETCH's head is the group from its first object, so on a timed track
 	/// that object sits at the Group ID: one stamped past it is refused before it lands.
 	#[kio::test]
 	async fn a_fetched_head_whose_first_object_misses_its_group_id_is_refused() {
@@ -17840,7 +17797,7 @@ mod stitch_tests {
 		crate::coding::Encoder::new(&mut buf, VERSION.into()).varint(4).unwrap();
 		buf.extend_from_slice(b"late");
 
-		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![buf]);
+		let h = Harness::new(Fill::Serving(Some(Timescale::MICRO)), vec![buf]);
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_fill(&mut stream).await;
@@ -17884,7 +17841,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn receive_drain_ends_a_tail_waiting_for_a_missing_fill() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![tail_stream(KEY, 1, &[b"tail"])],
 		);
 		let mut stream = h.stream().await;
@@ -17898,7 +17855,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn receive_drain_preserves_a_buffered_fill_and_tail() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![tail_stream(KEY, 1, &[b"tail"]), fill_stream(KEY, &[b"head"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17958,7 +17915,7 @@ mod stitch_tests {
 			let mut state = h.subscriber.state.lock();
 			state.subscribes.get_mut(&REQUEST).unwrap().producer = Some(h.track.clone());
 		}
-		*h.fill.write().ok().unwrap() = Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO)));
+		*h.fill.write().ok().unwrap() = Fill::Serving(Some(Timescale::MICRO));
 		receiving.await.expect("early fill");
 		assert!(matches!(*h.fill.read(), Fill::Ready { .. }));
 	}
@@ -17983,7 +17940,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_joining_fetch_stitches_a_mid_group_tail() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for(FETCH, &[(KEY, &[b"head-0", b"head-1"])]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -18014,7 +17971,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_stream_discards_the_joining_fetch() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"whole-0"]),
 				fill_stream_for(FETCH, &[(KEY, &[b"head-0", b"head-1"])]),
@@ -18051,7 +18008,7 @@ mod stitch_tests {
 			// The head's first object, then the peer goes quiet.
 			let session = ScriptedSession::per_stream(vec![fill_stream_for(FETCH, &[(KEY, &[b"head-0"])])]);
 			let h = Harness::with_session(
-				Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+				Fill::Serving(Some(Timescale::MICRO)),
 				session,
 				Some(Timescale::MICRO),
 			)
@@ -18089,7 +18046,7 @@ mod stitch_tests {
 	async fn a_joining_fetch_spanning_several_groups_is_refused() {
 		let groups: &[(u64, &[&[u8]])] = &[(9, &[b"g9-0"]), (10, &[b"g10-0"])];
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream_for(FETCH, groups)],
 		)
 		.with_joining(FETCH);
@@ -18157,15 +18114,14 @@ mod stitch_tests {
 	}
 
 	/// FETCH_OK's End Location inside the group bounds the stream: one that runs past it
-	/// fails the group instead of caching it. Before draft-22 the End Location also promises
-	/// every object before it, so a stream that FINs short fails too. From draft-22 it is the
-	/// range covered, and the objects missing before it do not exist (section 9.11).
+	/// fails the group instead of caching it. On every draft it is the range covered, not a
+	/// promise of every object before it: a stream that FINs short is whole, since timestamp
+	/// Object IDs skip ticks (draft-18 section 10.13, draft-22 section 9.11).
 	#[kio::test]
 	async fn a_group_fetch_stays_within_its_end_location() {
 		const END: u64 = 3;
-		for version in [Version::Draft18, VERSION] {
-			let short = Filter::is_draft20(version);
-			for (count, complete) in [(2, short), (3, true), (4, false)] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			for (count, complete) in [(2, true), (3, true), (4, false)] {
 				let payloads: Vec<&[u8]> = [b"a", b"b", b"c", b"d"][..count].iter().map(|p| &p[..]).collect();
 				let mut run = GroupFetchRun::new(version, group_fetch_objects(KEY, 0, &payloads)).await;
 
@@ -18194,12 +18150,12 @@ mod stitch_tests {
 	}
 
 	/// A stream that FINs before the group its End Location bounds, with no objects or after
-	/// an earlier group, is short before draft-22. From draft-22 the bounded group is refused
-	/// for now, since objects past the bound may still be written.
+	/// an earlier group, refuses the bounded group for now on every draft, since objects past
+	/// the bound may still be written.
 	#[kio::test]
-	async fn a_range_fetch_must_reach_its_bounded_group() {
+	async fn a_range_fetch_refuses_an_unreached_bounded_group() {
 		let last = KEY + 2;
-		for version in [Version::Draft18, VERSION] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			for objects in [Vec::new(), group_fetch_objects(KEY, 0, &[b"a"])] {
 				let empty = objects.is_empty();
 				let mut run = GroupFetchRun::new(version, objects).await;
@@ -18223,30 +18179,22 @@ mod stitch_tests {
 				let bounded = consumer.fetch_group(last, None);
 				let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 					fill: std::sync::Arc::new(fill),
-					timing: ObjectTiming::default(),
+					timing: None,
 					first: 0,
 					last,
 					start: 0,
 					end: Some(2),
 				}));
 				let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
-				match Filter::is_draft20(version) {
-					false => assert!(
-						matches!(res, Err(Error::ProtocolViolation)),
-						"{version} empty={empty}: {res:?}"
-					),
-					true => {
-						assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
-						let bounded = kio::clock::timeout(Duration::from_secs(1), bounded)
-							.await
-							.expect("refused");
-						assert!(
-							matches!(bounded, Err(Error::Stream(crate::StreamError::NotFound))),
-							"{version} empty={empty}: {:?}",
-							bounded.err()
-						);
-					}
-				}
+				assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
+				let bounded = kio::clock::timeout(Duration::from_secs(1), bounded)
+					.await
+					.expect("refused");
+				assert!(
+					matches!(bounded, Err(Error::Stream(crate::StreamError::NotFound))),
+					"{version} empty={empty}: {:?}",
+					bounded.err()
+				);
 			}
 		}
 	}
@@ -18378,7 +18326,7 @@ mod stitch_tests {
 		assert_eq!(fill.first_alone(0..3), Some(1));
 
 		let fill = std::sync::Arc::new(fill);
-		let timing = Later::Known(ObjectTiming { timescale: None });
+		let timing = Later::Known(None);
 		let mut fetch = FetchRun::new(
 			run.subscriber.clone(),
 			Path::from_static("broadcast"),
@@ -18432,7 +18380,7 @@ mod stitch_tests {
 			let missing = [3, 5].map(|key| consumer.fetch_group(key, None));
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
-				timing: ObjectTiming::default(),
+				timing: None,
 				first: 0,
 				last: 6,
 				start: 0,
@@ -18485,7 +18433,7 @@ mod stitch_tests {
 		fill.extend(datagram_object(KEY));
 
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill, tail_stream(KEY + 1, 0, &[b"next"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -18629,7 +18577,7 @@ mod stitch_tests {
 		let fill = dynamic.requested_fill().await.expect("group request");
 		let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 			fill: std::sync::Arc::new(fill),
-			timing: ObjectTiming::timed(Some(Timescale::MILLI)),
+			timing: Some(Timescale::MILLI),
 			first: KEY,
 			last: KEY,
 			start: 0,
@@ -18786,7 +18734,7 @@ mod stitch_tests {
 			let fill = dynamic.requested_fill().await.expect("group request");
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
-				timing: ObjectTiming::timed(timescale),
+				timing: timescale,
 				first: KEY,
 				last: KEY,
 				start: 0,
@@ -21012,7 +20960,7 @@ mod new_group_tests {
 
 		// No stream claimed the head after all. This request can be retired without
 		// waiting for a failure signal that could never identify the request.
-		*fill.write().ok().unwrap() = Fill::Serving(ObjectTiming::default());
+		*fill.write().ok().unwrap() = Fill::Serving(None);
 		let (id, body) = read(&mut stream).await;
 		assert_eq!(id, ietf::SubscribeUpdate::ID);
 		let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
@@ -21576,7 +21524,7 @@ mod compression_negotiation_tests {
 				RequestId(1),
 				TrackState {
 					alias: Some(7),
-					timing: ObjectTiming::timed(Some(Timescale::MILLI)),
+					timing: Some(Timescale::MILLI),
 					..TrackState::new(track.clone(), Path::from_static("room"), fill)
 				},
 			);

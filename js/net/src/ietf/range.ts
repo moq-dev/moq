@@ -8,7 +8,6 @@ import type { Cursor, Reader } from "../stream.ts";
 import type { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
-import { isDraft20 } from "./filter.ts";
 import { decodeFetchObject, EndOfRange, hasGroupEnd, objectDeltaBias, objectTime } from "./object.ts";
 import type { IetfVersion } from "./version.ts";
 
@@ -225,12 +224,8 @@ export class RangeFetch {
 				next = id + 1;
 				first = false;
 			}
-			if (
-				!isDraft20(version) &&
-				this.bound !== undefined &&
-				(this.#current?.key !== this.last || next < this.bound)
-			)
-				throw new ProtocolViolation("FETCH ended before FETCH_OK's End Location");
+			// End Location is the range covered, not the last object sent, on every draft: objects
+			// missing before it do not exist, as timestamp Object IDs skip ticks.
 			this.#closeGroup();
 			this.fill.dropGroups(this.#next, this.last + 1n);
 			this.#finish();
