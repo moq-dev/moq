@@ -926,8 +926,8 @@ impl Rate {
 	/// Read what the MFT advertises, and settle the quantizer bounds `qp` asks
 	/// for against it; nothing is set until the stream starts.
 	///
-	/// Fails with [`Error::UnsupportedConfig`] when a bound falls outside the
-	/// range the MFT advertises for it, so [`Backend::Auto`](crate::encode::Backend::Auto)
+	/// Fails with [`Error::UnsupportedConfig`] when a bound other than the
+	/// default floor falls outside the range the MFT advertises for it, so [`Backend::Auto`](crate::encode::Backend::Auto)
 	/// can try another backend rather than end the stream on its first frame.
 	fn probe(codec_api: &ICodecAPI, qp: Qp) -> Result<Self, Error> {
 		let capped = rate_modes(codec_api).contains(&(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
@@ -943,7 +943,11 @@ impl Rate {
 			Ceiling::Set(_) | Ceiling::Unset => qp.resolve(MIN_QP).0,
 		};
 		let floor = supports(codec_api, &CODECAPI_AVEncVideoMinQP).then_some(min);
-		if let Some(floor) = floor {
+		// The default floor is left unchecked, as before `Config::qp`: an MFT may
+		// leave it out of the range it advertises yet accept it when set.
+		if let Some(floor) = floor
+			&& floor != MIN_QP
+		{
 			check_range(codec_api, &CODECAPI_AVEncVideoMinQP, floor, "floor")?;
 		}
 		if let Ceiling::Set(ceiling) = ceiling {
@@ -1190,17 +1194,21 @@ mod tests {
 	use super::super::test_util::{Scene, spend};
 	use super::*;
 
-	/// What the first hardware MFT for `codec` advertises, or `None` without one.
-	fn advertised(codec: Codec) -> Option<Rate> {
+	/// How the first hardware MFT for `codec` settles `qp`, or `None` without
+	/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather
+	/// than skipping it.
+	fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		Rate::probe(&transform.cast::<ICodecAPI>().ok()?, Qp::default()).ok()
+		let codec_api = transform.cast::<ICodecAPI>().ok()?;
+		Some(Rate::probe(&codec_api, qp).expect("the MFT refused the QP bounds"))
 	}
 
 	/// A still, detailed picture's periodic keyframe is held to a few frames of
 	/// the cap, which an NVIDIA RTX 500's MFT meets with a quantizer so coarse
 	/// the picture blurs (11 KB at 13 dB PSNR, against 37 dB for the frames
-	/// before it). A ceiling keeps it sharp by spending past the cap instead.
+	/// before it). A ceiling keeps it sharp by spending past the cap instead:
+	/// QP 34 took it to 89 KB there, and an RTX 5060 Ti's from 34 KB to 95 KB.
 	/// Skips without a hardware MFT, or one without a ceiling.
 	#[test]
 	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
@@ -1215,16 +1223,16 @@ mod tests {
 			eprintln!("skipping: no hardware H.264 MFT");
 			return;
 		};
-		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
-		// The ceiling took as `QP <floor>-34`, or `QP ceiling 34` on an MFT
-		// without a floor.
-		if !controls.contains("-34,") && !controls.contains("ceiling 34,") {
-			eprintln!("skipping: the MFT has no quantizer ceiling ({controls})");
+		let ceiling = Qp::default().with_max(34);
+		let rate = advertised(Codec::H264, ceiling).expect("an MFT encoded, so one enumerates");
+		if rate.ceiling != Ceiling::Set(34) {
+			eprintln!("skipping: the MFT has no quantizer ceiling ({rate})");
 			return;
 		}
+		let (sharp, _) = still_keyframe(&at(ceiling)).unwrap();
 		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
 		assert!(
-			sharp > 3 * held,
+			sharp > 2 * held,
 			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
 		);
 	}
@@ -1235,7 +1243,7 @@ mod tests {
 	#[test]
 	fn the_qp_floor_holds_under_a_ceiling() {
 		for codec in [Codec::H264, Codec::H265] {
-			let Some(rate) = advertised(codec) else {
+			let Some(rate) = advertised(codec, Qp::default()) else {
 				eprintln!("skipping: no hardware {codec:?} MFT");
 				continue;
 			};
@@ -1352,7 +1360,7 @@ mod tests {
 	#[test]
 	fn quality_under_a_cap() {
 		for codec in [Codec::H264, Codec::H265] {
-			let Some(rate) = advertised(codec) else {
+			let Some(rate) = advertised(codec, Qp::default()) else {
 				eprintln!("skipping: no hardware {codec:?} MFT");
 				continue;
 			};

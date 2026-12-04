@@ -180,16 +180,17 @@ impl Applied {
 ///
 /// Each backend applies them through its own control:
 ///
-/// - openh264: its QP range. It never codes finer than 12, whatever the floor,
-///   and it holds the cap by skipping frames, so under a ceiling a scene the
-///   cap cannot afford mostly loses frames rather than spending past it (noise
-///   under 500 kbit/s spent 560 with a ceiling of 34, against 415 without).
+/// - openh264: its QP range. It never codes finer than 12: it raises a lower
+///   floor to 12 and refuses a lower ceiling. It holds the cap by skipping
+///   frames, so under a ceiling a scene the cap cannot afford both loses frames
+///   and runs somewhat over the cap (noise under 500 kbit/s spent 560 with a
+///   ceiling of 34, against 415 without).
 /// - VideoToolbox: `MinAllowedFrameQP` (macOS 13 and iOS 16) and
 ///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
 ///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
 /// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
-///   where the encoder supports them. A bound outside the range the encoder
-///   advertises fails at open.
+///   where the encoder supports them. A bound set here outside the range the
+///   encoder advertises fails at open.
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
 /// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
@@ -217,7 +218,8 @@ pub struct Qp {
 	pub min: Option<u8>,
 	/// The coarsest quantizer the rate control may pick, or `None` to let it go
 	/// as coarse as the cap needs. Set it where a sharp picture matters more
-	/// than holding the bitrate.
+	/// than holding the bitrate. The catalog still advertises the cap, which
+	/// the stream may then spend past.
 	pub max: Option<u8>,
 }
 

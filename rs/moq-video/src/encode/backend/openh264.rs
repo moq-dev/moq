@@ -86,10 +86,17 @@ impl Openh264 {
 			})
 			.full_range(color.range == Range::Full);
 
-		// Raised here rather than left to openh264, which reads a floor of 0 as
-		// unset and swaps in its default range, lowering the ceiling to 42 as well.
+		// A ceiling finer than openh264 codes cannot be held, so refuse it rather
+		// than code coarser than the caller allowed. A floor below it is raised
+		// here rather than left to openh264, which reads a floor of 0 as unset and
+		// swaps in its default range, lowering the ceiling to 42 as well.
 		let (floor, ceiling) = config.qp.resolve(MIN_QP);
-		let (floor, ceiling) = (floor.max(CODEC_MIN_QP), ceiling.max(CODEC_MIN_QP));
+		if ceiling < CODEC_MIN_QP {
+			return Err(Error::UnsupportedConfig(format!(
+				"openh264 codes no finer than QP {CODEC_MIN_QP}, above a ceiling of {ceiling}"
+			)));
+		}
+		let floor = floor.max(CODEC_MIN_QP);
 		let quantizer = format!("QP {floor}-{ceiling}");
 
 		// Measured at 720p and 1080p (see `examples/encode-presets.rs`): Low saves
@@ -418,12 +425,23 @@ mod tests {
 			(Qp::default().with_max(34), (22, 34)),
 			(Qp::default().with_max(16), (16, 16)),
 			(Qp::default().with_min(26).with_max(30), (26, 30)),
+			(Qp::default().with_max(12), (12, 12)),
 		] {
 			let mut enc = Openh264::new(&Config { qp, ..config() }).unwrap();
 			enc.encode_all(&gray(), true).unwrap();
 			assert_eq!(enc.read_qp(), expected, "{qp:?}");
 			let (min, max) = expected;
 			assert!(enc.applied().controls.contains(&format!("QP {min}-{max}")), "{qp:?}");
+		}
+	}
+
+	/// A ceiling finer than openh264 codes is refused at open rather than raised
+	/// to 12, which would code coarser than the caller allowed.
+	#[test]
+	fn a_ceiling_below_the_codec_floor_is_refused() {
+		for qp in [Qp::default().with_max(11), Qp::default().with_min(0).with_max(0)] {
+			let err = Openh264::new(&Config { qp, ..config() }).err().expect("refused");
+			assert!(matches!(err, Error::UnsupportedConfig(_)), "{qp:?}: {err:?}");
 		}
 	}
 
