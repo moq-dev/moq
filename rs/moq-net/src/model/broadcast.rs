@@ -1972,7 +1972,7 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
-		video.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		video.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 		assert!(!demand.wanted());
 	}
@@ -2288,7 +2288,7 @@ mod test {
 
 		// Aborting the producer closes its lookup entry; the next subscribe sees the
 		// stale weak, evicts it, and creates a fresh request.
-		producer1.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		producer1.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let c4_fut = subscribe_pending!(bc, "unknown_track");
 		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
@@ -3169,7 +3169,7 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let _viewer = consumer.track("video").unwrap().subscribe(None);
 		assert!(track.demand().is_wanted());
-		track.clone().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		track.clone().halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(!track.demand().is_wanted());
 		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
 		producer.close();

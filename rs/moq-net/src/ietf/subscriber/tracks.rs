@@ -1506,7 +1506,7 @@ impl Watch {
 		// idle: the end is past groups it never saw, so a returning reader's SUBSCRIBE learns
 		// where, as for a copy whose subscription was cancelled.
 		if let (Err(err), Some(copy)) = (&end, upstream.copy.take()) {
-			let _ = copy.abort(err.clone());
+			let _ = copy.halt(err.clone());
 		}
 		let mut listings = self.this.listings.lock();
 		if listings.watched_by(key, &self.handoff).is_some() {

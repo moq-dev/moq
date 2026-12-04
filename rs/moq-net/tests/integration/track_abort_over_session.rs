@@ -84,7 +84,7 @@ abort_test!(abort_05_two, "moq-lite-05", 2);
 abort_test!(abort_06_one, "moq-lite-06", 1);
 abort_test!(abort_06_two, "moq-lite-06", 2);
 
-/// The publisher replaces an aborted track. The identity lets the front resume onto the
+/// The publisher replaces a dropped track. The identity lets the front resume onto the
 /// replacement, and a group reader alone must drive that, without polling the next
 /// group.
 async fn recreate(finish: bool) {
@@ -100,9 +100,9 @@ async fn recreate(finish: bool) {
 	let mut group = sub.recv_group().await.unwrap().unwrap();
 	assert_eq!(group.start, 2);
 	group.read_frame().await.unwrap().unwrap();
-	track
-		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		.unwrap();
+	// Dropped rather than aborted: an abort is the publisher's cutoff, which ends the track
+	// there for its readers.
+	drop(track);
 	let fresh = broadcast.broadcast().create_track("video", timed()).unwrap();
 	let _next = fresh
 		.append_group(Frame::new(fresh.key_time(3), b"next".as_ref()))

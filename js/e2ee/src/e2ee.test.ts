@@ -745,7 +745,7 @@ test("finish then release drains pending writes before the end", async () => {
 	).toBe("group is closed");
 });
 
-test("a declared track end leaves existing groups writable and abortable", async () => {
+test("a declared track end leaves existing groups writable until an abort releases them", async () => {
 	const p = await pair("video");
 	const group = await p.producer.appendGroup({ timestamp: ms(1), payload: text("first") });
 	const received = await recvGroup(p.consumer);
@@ -755,11 +755,11 @@ test("a declared track end leaves existing groups writable and abortable", async
 	expect(await readText(received)).toBe("last");
 	expect(p.producer.closed.peek()).toBeUndefined();
 	await expect(p.producer.appendGroup({ timestamp: ms(3), payload: text("x") })).rejects.toThrow("track is closed");
-	const aborted = new Error("unfinished group");
-	p.producer.abort(aborted);
-	expect(await p.producer.closed).toBe(aborted);
-	expect(await group.closed).toBe(aborted);
-	await expect(received.readFrame()).rejects.toBe(aborted);
+	// The end stands: an abort after it only releases the track, giving up the open group.
+	p.producer.abort(new Error("unfinished group"));
+	expect(await p.producer.closed).toBeNull();
+	expect(await group.closed).toBeInstanceOf(Error);
+	await expect(received.readFrame()).rejects.toThrow();
 });
 
 test("abort after declaring an end stops an in-flight seal and its queued writes", async () => {
@@ -796,7 +796,8 @@ test("abort after declaring an end stops an in-flight seal and its queued writes
 			{ status: "rejected", reason: aborted },
 		]);
 		expect(seals).toBe(1);
-		expect(await group.closed).toBe(aborted);
+		// The end was still queued behind the seal, so the abort's cutoff is the track's.
+		expect(await group.closed).toBeInstanceOf(Error);
 		expect(await p.producer.closed).toBe(aborted);
 	} finally {
 		Key.prototype.encrypt = encrypt;

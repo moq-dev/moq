@@ -254,7 +254,7 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 	if (!state.served) {
 		// Answer through the track rather than throwing, so a peer's subscribe is refused with
 		// the code instead of an unhandled error.
-		producer.abort(new NotFound(`track ${name}`));
+		producer.halt(new NotFound(`track ${name}`));
 		return { producer, requested: false };
 	}
 

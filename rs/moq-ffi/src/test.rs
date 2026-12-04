@@ -3048,7 +3048,9 @@ async fn abort_after_finish_keeps_the_track_handle() {
 		.unwrap();
 	track.finish().unwrap();
 	assert!(consumer.read_frame().await.unwrap().is_some());
+	// The end stands: an abort after it has nothing to cut off and only releases the handle.
 	track.abort(409).unwrap();
+	assert!(consumer.read_frame().await.unwrap().is_none());
 }
 
 /// A finished group was produced: aborting it only releases the handle, so its readers still
@@ -5876,9 +5878,9 @@ async fn accepting_a_request_after_close_is_refused() {
 	assert_left([reader]).await;
 }
 
-/// A broadcast's request handlers end with `None` once it closes, and a track's fills end with
-/// the abort that ended the track.
-#[tokio::test]
+/// A broadcast's request handlers end with `None` once it closes, while a cut-off track's fills
+/// stay open for the history below the cutoff.
+#[tokio::test(start_paused = true)]
 async fn request_handlers_end_with_none() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let tracks = broadcast.requests().unwrap();
@@ -5887,10 +5889,12 @@ async fn request_handlers_end_with_none() {
 	let fills = aborted.requests().unwrap();
 
 	aborted.abort(7).unwrap();
-	let Err(MoqError::Protocol { details }) = fills.requested_fill().await else {
-		panic!("an aborted track's fills ended without its cause");
-	};
-	assert_eq!(details.kind, MoqProtocolKind::App);
+	// A cutoff keeps the history below it fillable, so its fills handler stays open.
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), fills.requested_fill())
+			.await
+			.is_err()
+	);
 
 	broadcast.close().unwrap();
 	assert!(tracks.requested_track().await.unwrap().is_none());

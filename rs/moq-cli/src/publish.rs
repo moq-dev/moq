@@ -258,6 +258,7 @@ impl PublishDecoder {
 }
 
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
+#[expect(dead_code, reason = "each variant only holds its tracks open")]
 enum FinishedDecoder {
 	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
@@ -283,17 +284,6 @@ impl FinishedDecoder {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
 			Self::H264(_) | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::H264(import) => import.abort(err),
-			Self::Fmp4(d) => d.abort(err),
-			Self::Ts(d) => d.abort(err),
-			Self::TsPrograms(d) => d.abort(err),
-			Self::TsPassthrough(d) => d.abort(err),
-			Self::Flv(d) => d.abort(err),
 		}
 	}
 }
@@ -1135,7 +1125,7 @@ impl Identity {
 				Ok(())
 			});
 			if let Err(err) = declared {
-				decoder.abort(moq_net::Error::Transport(err.to_string()));
+				drop(decoder);
 				return Err(fail(catalog, report, err));
 			}
 		}

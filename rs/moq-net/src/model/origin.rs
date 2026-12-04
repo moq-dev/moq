@@ -4620,9 +4620,9 @@ impl TrackIo {
 					(Ok(()), _) => accepted.finish().map(drop),
 					(Err(err), Some(at)) => accepted
 						.abort_at(at, err.clone())
-						.or_else(|_| accepted.abort(err.clone())),
+						.or_else(|_| accepted.halt(err.clone())),
 					// A failed track refuses newcomers too, so they ask afresh.
-					(Err(err), None) => accepted.abort(err.clone()),
+					(Err(err), None) => accepted.halt(err.clone()),
 				};
 				self.routes.end(result);
 			}
@@ -4703,7 +4703,7 @@ impl InFlight {
 		match self.logical {
 			Logical::Requested(request) => request.reject(Error::Stream(crate::StreamError::Cancel)),
 			Logical::Accepted(accepted) => {
-				let _ = accepted.abort(Error::Stream(crate::StreamError::Cancel));
+				let _ = accepted.halt(Error::Stream(crate::StreamError::Cancel));
 			}
 			Logical::Ended => {}
 		}
@@ -4746,7 +4746,7 @@ impl Drop for FrontServeRun {
 	fn drop(&mut self) {
 		let close = |logical: &mut Logical| {
 			if let Logical::Accepted(accepted) = std::mem::replace(logical, Logical::Ended) {
-				let _ = accepted.abort(Error::Closed);
+				let _ = accepted.halt(Error::Closed);
 			}
 		};
 		match &mut self.state {
@@ -5797,10 +5797,20 @@ impl kio::Task for FrontServe {
 					let retry = asked.query.retry();
 					// An aborted copy with history still splices, so its readers drain that
 					// history before the outcome, as local readers do. One that delivered
-					// nothing is a refusal, which leaves a draining incumbent serving.
+					// nothing is a refusal, which leaves a draining incumbent serving. Unless
+					// it was cut off and nothing else serves: that is its publisher's word, so it
+					// splices and ends at its cutoff, as any copy reaching one does.
+					let draining = io
+						.copy
+						.as_ref()
+						.is_some_and(|(_, copy, _)| copy.poll_complete(&kio::Waiter::noop()).is_pending());
 					let result = match result {
 						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(Err(err)) if asked.copy.latest_key().is_none() => Err(err),
+							Poll::Ready(Err(err))
+								if asked.copy.latest_key().is_none() && (draining || asked.copy.cutoff().is_none()) =>
+							{
+								Err(err)
+							}
 							_ => Ok(info),
 						},
 						Err(err) => Err(err),
@@ -9554,7 +9564,7 @@ mod tests {
 			.write_frame(Frame::new(group.key_time(), b"history".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
-		track.abort(Error::App(7)).unwrap();
+		track.halt(Error::App(7)).unwrap();
 		driver.poll(now, &waiter).unwrap();
 		let Poll::Ready(Ok(mut subscriber)) = subscribing.poll_ok(&waiter) else {
 			panic!("the errored copy's info resolves");
@@ -12995,6 +13005,35 @@ mod tests {
 		(server, upstream, dynamic, resolved)
 	}
 
+	/// The source accepts a track and cuts it off before any group, all before the front
+	/// handles the answer: with no copy draining, that is the source's cutoff rather than a
+	/// refusal, so the reader gets its error instead of waiting for another route, whatever the
+	/// error.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_cutoff_before_the_info_cuts_the_track_off() {
+		for err in [Error::Unroutable, Error::Dropped, Error::App(7)] {
+			let (_server, _upstream, mut dynamic, resolved) = served_front().await;
+			let track = resolved.track("video").unwrap();
+			let subscribing = kio::clock::sim::spawn(async move { track.subscribe(None).await });
+			let request = kio::clock::timeout(Duration::from_secs(1), dynamic.requested_track())
+				.await
+				.expect("the front asked the source")
+				.expect("request");
+			request.accept(crate::track::Info::timed()).abort(err.clone()).unwrap();
+			let read = kio::clock::timeout(Duration::from_secs(1), async move {
+				let mut subscription = subscribing.await.unwrap()?;
+				Ok(next_group(&mut subscription).await?.map(|group| group.start))
+			})
+			.await
+			.unwrap_or_else(|_| panic!("{err:?}: the reader waits for another route"));
+			assert!(
+				matches!(&read, Err(got) if crate::StreamError::from(got).to_code() == crate::StreamError::from(&err).to_code()),
+				"{err:?}: {read:?}"
+			);
+		}
+	}
+
 	/// A finished track stays readable from the front while it is read and for the
 	/// linger after, then leaves the broadcast so it stops pinning its cache: the next
 	/// reader asks the source afresh.
@@ -13217,7 +13256,7 @@ mod tests {
 		settle(|| source.demand().is_wanted()).await;
 
 		// The source refuses the track before delivering, which ends it for the reader.
-		source.abort(Error::Stream(crate::StreamError::NotFound)).unwrap();
+		source.halt(Error::Stream(crate::StreamError::NotFound)).unwrap();
 		drop(resolved);
 
 		kio::clock::sleep(track::IDLE_LINGER).await;
@@ -16717,7 +16756,7 @@ mod tests {
 				.unwrap();
 			group.finish().unwrap();
 			request.serve(&successor);
-			rig.incumbent_track.clone().abort(Error::Dropped).unwrap();
+			rig.incumbent_track.clone().halt(Error::Dropped).unwrap();
 
 			assert!(
 				matches!(rig.subscription.recv_group().await, Err(Error::Unsupported)),
@@ -16749,7 +16788,7 @@ mod tests {
 
 			drop(incumbent);
 			drop(source);
-			rig.incumbent_track.clone().abort(Error::Dropped).unwrap();
+			rig.incumbent_track.clone().halt(Error::Dropped).unwrap();
 
 			assert_resumes(&mut rig, &standby).await;
 		}
@@ -16771,7 +16810,7 @@ mod tests {
 		let standby = rig.standby(&[10, 20]);
 		drop(incumbent);
 		drop(source);
-		rig.incumbent_track.clone().abort(Error::Dropped).unwrap();
+		rig.incumbent_track.clone().halt(Error::Dropped).unwrap();
 		let replacement = broadcast::Info::new().produce();
 		let mut handler = replacement.requests();
 		queued(&standby).await.serve(&replacement);
@@ -16860,7 +16899,7 @@ mod tests {
 			// The serving route dies, like a session.
 			drop(incumbent);
 			drop(source);
-			track.abort(Error::Dropped).unwrap();
+			track.halt(Error::Dropped).unwrap();
 
 			match peer {
 				Some(_) => {
@@ -17732,45 +17771,50 @@ mod tests {
 		);
 	}
 
-	/// The newcomer answers "video" with matching metadata but aborts before delivering a
-	/// group, all before the front polls the answer: that is a refusal, so the incumbent
-	/// keeps serving rather than the track ending on the newcomer's error.
+	/// The newcomer answers "video" with matching metadata but halts or cuts off before
+	/// delivering a group, all before the front polls the answer: while the incumbent still
+	/// serves, either is a refusal, so the incumbent keeps serving rather than the track ending
+	/// on the newcomer's error.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		for cut in [false, true] {
+			let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
 
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+			let newcomer = producer
+				.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+				.unwrap();
+			let mut handler = newcomer.broadcast().requests();
+			newcomer.announce().unwrap();
+			let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
+				.await
+				.expect("the front asked the newcomer")
+				.expect("request");
+			let accepted = request.accept(crate::track::Info::timed());
+			match cut {
+				true => accepted.abort(Error::App(7)),
+				false => accepted.halt(Error::App(7)),
+			}
 			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		request
-			.accept(crate::track::Info::timed())
-			.abort(Error::App(7))
-			.unwrap();
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+
+			let mut group = old.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			let mut group = next_group(&mut subscription)
+				.await
+				.expect("the incumbent keeps serving")
+				.expect("track open");
+			assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
+
+			// The incumbent's clean end is the track's, not the newcomer's error.
+			let _old = old.finish().unwrap();
+			assert!(matches!(next_group(&mut subscription).await, Ok(None)), "cut={cut}");
 		}
-
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent keeps serving")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-		// The incumbent's clean end is the track's, not the newcomer's error.
-		let _old = old.finish().unwrap();
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The serving route is withdrawn while its copy of the track is still open, and the
@@ -17866,7 +17910,7 @@ mod tests {
 		for _ in 0..10 {
 			kio::clock::sim::yield_now().await;
 		}
-		replacement.abort(Error::App(7)).unwrap();
+		replacement.halt(Error::App(7)).unwrap();
 		for _ in 0..10 {
 			kio::clock::sim::yield_now().await;
 		}
@@ -17913,7 +17957,7 @@ mod tests {
 			.unwrap();
 		group.finish().unwrap();
 		let _old = old.finish().unwrap();
-		replacement.abort(Error::App(7)).unwrap();
+		replacement.halt(Error::App(7)).unwrap();
 
 		let mut group = next_group(&mut subscription)
 			.await
@@ -17967,7 +18011,7 @@ mod tests {
 			kio::clock::sim::yield_now().await;
 		}
 		let _old = old.finish().unwrap();
-		replacement.abort(Error::App(7)).unwrap();
+		replacement.halt(Error::App(7)).unwrap();
 
 		for reader in [&mut later, &mut joiner] {
 			let mut group = next_group(reader)

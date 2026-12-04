@@ -274,14 +274,14 @@ impl State {
 				datagrams.abort(err.clone());
 			}
 			if let Some(producer) = track.producer {
-				let _ = producer.abort(err.clone());
+				let _ = producer.halt(err.clone());
 			}
 			if let Ok(mut fill) = track.fill.write() {
 				fill.abort(err.clone());
 			}
 		}
 		for (_, producer) in self.lingering.drain() {
-			let _ = producer.abort(err.clone());
+			let _ = producer.halt(err.clone());
 		}
 	}
 }
@@ -856,7 +856,7 @@ impl Target {
 		match self {
 			Self::Request(request) => request.reject(err),
 			Self::Resume(idle) => {
-				let _ = idle.track.abort(err);
+				let _ = idle.track.halt(err);
 			}
 		}
 	}
@@ -4564,7 +4564,7 @@ impl SubscribeOnce {
 					this.remove_subscribe(request_id);
 					this.entry_ended(&self.key, request_id, Err(err.clone()));
 					if let Some(idle) = resumed {
-						let _ = idle.track.abort(err);
+						let _ = idle.track.halt(err);
 					}
 					return Flow::Next(OnceStep::Refuse(Subscriber::cancelling(req.stream)));
 				}
@@ -4594,7 +4594,7 @@ impl SubscribeOnce {
 				if let Some(idle) = resumed {
 					let _ = match retry {
 						Some(retry) => idle.track.refuse(err, retry),
-						None => idle.track.abort(err),
+						None => idle.track.halt(err),
 					};
 				}
 				return match cancel {
@@ -4720,11 +4720,11 @@ impl SubscribeOnce {
 				// Refuse before waiting on the peer to acknowledge the cancellation.
 				this.remove_subscribe(request_id);
 				this.entry_ended(&self.key, request_id, Err(err.clone()));
-				let _ = track.abort(err);
+				let _ = track.halt(err);
 				return Flow::Next(OnceStep::Refuse(Subscriber::cancelling(req.stream)));
 			}
 			this.remove_subscribe(request_id);
-			let _ = track.abort(err);
+			let _ = track.halt(err);
 			return Flow::Ready(None);
 		}
 		let fetching = match plan.join.fetch && largest.is_some() {
@@ -4988,7 +4988,7 @@ impl SubscribeOnce {
 		let Serving { req, live } = serving;
 		match end {
 			ServeEnd::Invalid(err) => {
-				let _ = live.track.clone().abort(err.clone());
+				let _ = live.track.clone().halt(err.clone());
 				Served::Ended(Ending::Cancelled { err, revoked: false })
 			}
 			ServeEnd::Update(update_id, update, bounds) => {
@@ -5007,7 +5007,7 @@ impl SubscribeOnce {
 					},
 				) {
 					tracing::debug!(%err, "failed to update the subscription");
-					let _ = live.track.clone().abort(err.clone());
+					let _ = live.track.clone().halt(err.clone());
 					return Served::Ended(Ending::Closed(Err(err)));
 				}
 				if changed_range {
@@ -5025,15 +5025,12 @@ impl SubscribeOnce {
 			}
 			ServeEnd::Failed(err) => {
 				tracing::debug!(%err, "failed to update the subscription");
-				let _ = live.track.clone().abort(err.clone());
+				let _ = live.track.clone().halt(err.clone());
 				Served::Ended(Ending::Closed(Err(err)))
 			}
 			ServeEnd::Revoked => {
 				tracing::info!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "subscription no longer authorized");
-				let _ = live
-					.track
-					.clone()
-					.abort(Error::Stream(crate::StreamError::Unauthorized));
+				let _ = live.track.clone().halt(Error::Stream(crate::StreamError::Unauthorized));
 				Served::Ended(Ending::Cancelled {
 					err: Error::Stream(crate::StreamError::Unauthorized),
 					revoked: true,
@@ -5090,7 +5087,7 @@ impl SubscribeOnce {
 					}
 					Err(err) => {
 						tracing::debug!(%err, "subscribe ended with error");
-						let _ = live.track.clone().abort(err);
+						let _ = live.track.clone().halt(err);
 					}
 				}
 				// The publisher already ended the request, so there is nothing to cancel.
@@ -5228,7 +5225,7 @@ impl Established {
 				let _ = self.track.finish_shared();
 			}
 			Err(err) => {
-				let _ = self.track.clone().abort(err.clone());
+				let _ = self.track.clone().halt(err.clone());
 			}
 		}
 	}
@@ -5383,10 +5380,7 @@ impl Linger {
 				}
 				LingerStep::Revoked => {
 					tracing::info!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "lingering track no longer authorized");
-					let _ = idle
-						.track
-						.clone()
-						.abort(Error::Stream(crate::StreamError::Unauthorized));
+					let _ = idle.track.clone().halt(Error::Stream(crate::StreamError::Unauthorized));
 					self.revoked = true;
 				}
 				LingerStep::Closed => return self.finish(this, false),
@@ -6175,14 +6169,14 @@ impl Subscriber {
 fn end_track(track: &mut track::Producer, end: track::Position, properties: bool) -> Result<(), Error> {
 	if properties {
 		tracing::warn!(?end, "END_OF_TRACK properties are unsupported");
-		let _ = track.clone().abort(Error::Unsupported);
+		let _ = track.clone().halt(Error::Unsupported);
 		return Err(Error::Unsupported);
 	}
 	// Lower groups may still be on the wire, behind the one that carried the end: the
 	// received copy holds readers at a hole for the grace.
 	if let Err(err) = track.finish_at(end) {
 		tracing::warn!(%err, ?end, "invalid END_OF_TRACK");
-		let _ = track.clone().abort(Error::ProtocolViolation);
+		let _ = track.clone().halt(Error::ProtocolViolation);
 		return Err(Error::ProtocolViolation);
 	}
 	Ok(())
@@ -6349,12 +6343,12 @@ impl RecvGroup {
 			// can repair.
 			Err(Error::Closed) => {
 				tracing::warn!(group = group.group_id, "group past the declared end of track");
-				let _ = track.abort(Error::ProtocolViolation);
+				let _ = track.halt(Error::ProtocolViolation);
 				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			Err(Error::MalformedTrack) => {
 				tracing::warn!(group = group.group_id, "malformed track");
-				let _ = track.abort(Error::MalformedTrack);
+				let _ = track.halt(Error::MalformedTrack);
 				return Poll::Ready(Err(Error::MalformedTrack));
 			}
 			Err(err) => return Poll::Ready(Err(err)),
@@ -6439,7 +6433,7 @@ impl RecvGroup {
 			Err(Error::MalformedTrack) => {
 				tracing::warn!(group = %producer.key, "malformed track");
 				let _ = producer.abort(Error::MalformedTrack);
-				let _ = track.abort(Error::MalformedTrack);
+				let _ = track.halt(Error::MalformedTrack);
 				Err(Error::MalformedTrack)
 			}
 			// The peer reset the stream, the transport failed, or the track went away.
@@ -6968,7 +6962,7 @@ impl RecvFill {
 				}
 				// As for a subgroup object: the track is malformed, not just this fill.
 				if matches!(err, Error::MalformedTrack) {
-					let _ = track.abort(Error::MalformedTrack);
+					let _ = track.halt(Error::MalformedTrack);
 				}
 				drop(filling);
 				drop(counted);
@@ -10428,7 +10422,7 @@ mod tests {
 		{
 			// The owning subscribe/linger loop observes this same gate and aborts
 			// the copy before polling its standalone fetch jobs.
-			let _ = track.clone().abort(expected.clone());
+			let _ = track.clone().halt(expected.clone());
 		}
 		let done = futures::poll!(work.as_mut()).is_ready();
 		let result = match group.as_mut() {
@@ -18920,7 +18914,7 @@ mod joining_fetch_tests {
 					drop(route);
 				} else {
 					// Grant loss is enforced by the owning subscription's existing gate.
-					let _ = track.clone().abort(Error::Stream(crate::StreamError::Unauthorized));
+					let _ = track.clone().halt(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				assert!(
 					joining.poll(&kio::Waiter::noop()).is_ready(),

@@ -184,13 +184,6 @@ impl<T> Finished<T> {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.inner.lock().unwrap().track.inner.demand()
 	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
-	/// get the clean end instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.lock().unwrap().abort(err.into());
-		Ok(())
-	}
 }
 
 /// Shared publishing state behind [`Producer`]'s `Arc<Mutex>`.
@@ -547,7 +540,7 @@ mod tests {
 	}
 
 	/// A previous group already aborted fails the next header, which aborts the group it just
-	/// published with the same error rather than dropping it as `Dropped`.
+	/// published with the same error.
 	#[test]
 	fn a_previous_group_that_cannot_close_aborts_the_next() {
 		let track = moq_net::broadcast::Info::new()
@@ -565,7 +558,7 @@ mod tests {
 			.unwrap();
 
 		let mut inner = producer.inner.lock().unwrap();
-		// Swap in a group its own track's abort already failed, keeping the handle.
+		// Swap in a group its own track's teardown already failed, keeping the handle.
 		let other = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("other", moq_net::track::Info::default())
@@ -573,14 +566,16 @@ mod tests {
 		let aborted = other
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
-		other.abort(moq_net::Error::GroupTooLarge).unwrap();
+		// A reader keeps the track wanted, so dropping its producer fails the open group.
+		let _reader = other.subscribe(None);
+		drop(other);
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();
 		let err = inner
 			.track
 			.write_header(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
 			.unwrap_err();
-		assert!(matches!(err, crate::Error::Net(moq_net::Error::GroupTooLarge)), "{err}");
+		assert!(matches!(err, crate::Error::Net(moq_net::Error::Dropped)), "{err}");
 		assert!(inner.track.group.is_none());
 		drop(inner);
 

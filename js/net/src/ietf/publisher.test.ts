@@ -2285,7 +2285,7 @@ test("subscription completion sends PUBLISH_DONE on every supported draft", asyn
 
 			expect(await client.reader.u53()).toBe(SubscribeOk.id);
 			await SubscribeOk.decode(client.reader, version);
-			if (abort) track.abort(abort);
+			if (abort) track.halt(abort);
 			else {
 				track.finish();
 				track.close();
@@ -4119,7 +4119,7 @@ test("a resume looks its datagram track up again once its stream track aborted",
 	};
 	try {
 		await forward(2n, false);
-		track.abort(new Error("gone"));
+		track.halt(new Error("gone"));
 		// Only an abort evicts a track; its release settles asynchronously.
 		await Promise.resolve();
 		await forward(4n, true);

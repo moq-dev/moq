@@ -613,7 +613,7 @@ test("a finished track is still served from its cache", async () => {
 
 test("an aborted track is gone, so a subscribe with no handler answers NotFound", async () => {
 	const broadcast = new BroadcastProducer();
-	defined(broadcast.createTrack("track1")).abort(new Error("boom"));
+	defined(broadcast.createTrack("track1")).halt(new Error("boom"));
 
 	// Nothing serves requests on demand, so this must fail rather than wait forever.
 	const subscriber = broadcast.consume().track("track1").subscribe();
@@ -625,7 +625,7 @@ test("an aborted track is gone, so a subscribe with no handler answers NotFound"
 test("an aborted track falls through to a request when a handler is serving", async () => {
 	const broadcast = new BroadcastProducer();
 	const pulled = wireOf(broadcast).requested();
-	defined(broadcast.createTrack("track1")).abort(new Error("boom"));
+	defined(broadcast.createTrack("track1")).halt(new Error("boom"));
 
 	broadcast.track("track1").subscribe();
 	expect((await pulled)?.name).toBe("track1");
