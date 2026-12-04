@@ -16,8 +16,13 @@ export async function polyfill(base?: URL): Promise<boolean> {
 		return true;
 	}
 
-	loading = load(base);
-	return await loading;
+	// A failed load (say, a dropped network fetch) leaves the next call free to try again.
+	const attempt = load(base).catch((err: unknown) => {
+		if (loading === attempt) loading = undefined;
+		throw err;
+	});
+	loading = attempt;
+	return await attempt;
 }
 
 async function load(base: URL | undefined): Promise<boolean> {
@@ -32,8 +37,8 @@ async function load(base: URL | undefined): Promise<boolean> {
 		import("@kixelated/libavjs-webcodecs-polyfill"),
 	]);
 	// libav.js otherwise loads its worker and wasm beside its own module, a path consumer bundlers move.
-	// It joins `base` and the file name with "/", so drop the trailing one.
-	const libavOptions = base ? { base: base.href.slice(0, -1) } : {};
+	// It joins `base` and the file name with "/", so drop any trailing one.
+	const libavOptions = base ? { base: base.href.replace(/\/+$/, "") } : {};
 	await libav.load({ LibAV, polyfill: true, libavOptions });
 	if (native) return true;
 

@@ -511,6 +511,9 @@ export class Obs {
 	// coalesces a quick STARTING then STOPPED back into the value it started at.
 	async #transition(request: string, target: "STARTED" | "STOPPED") {
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		// A STOPPED event can reject this while the request is in flight, or after the connection
+		// closing has already settled the race; either way the error reaches the caller elsewhere.
+		promise.catch(() => {});
 		const dispose = this.#session.on("StreamStateChanged", (data) => {
 			const state = StreamStateChanged.safeParse(data).data?.outputState;
 			if (state === `OBS_WEBSOCKET_OUTPUT_${target}`) resolve();

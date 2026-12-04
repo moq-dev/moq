@@ -68,6 +68,18 @@ function jitterMillis(value: number): ReturnType<typeof u53> {
 	return u53(value < 0 ? value : Math.ceil(value));
 }
 
+// A frame rate may be fractional (29.97), but never zero, negative, or infinite.
+function positiveRate(value: number): number {
+	if (!(value > 0 && Number.isFinite(value))) throw new Error(`MSF framerate must be positive: ${value}`);
+	return value;
+}
+
+// A dimension, rate, or channel count hang reads as a whole number of at least one.
+function positive(field: string, value: number): ReturnType<typeof u53> {
+	if (!(value > 0)) throw new Error(`MSF ${field} must be positive: ${value}`);
+	return u53(value);
+}
+
 function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 	if (!track.codec) return undefined;
 
@@ -78,9 +90,9 @@ function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
-		codedWidth: track.width != null ? u53(track.width) : undefined,
-		codedHeight: track.height != null ? u53(track.height) : undefined,
-		framerate: track.framerate,
+		codedWidth: track.width != null ? positive("width", track.width) : undefined,
+		codedHeight: track.height != null ? positive("height", track.height) : undefined,
+		framerate: track.framerate != null ? positiveRate(track.framerate) : undefined,
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
@@ -112,8 +124,11 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 	if (!info) return undefined;
 	const { container, description, init } = info;
 
-	const parsed = track.channelConfig ? Number.parseInt(track.channelConfig, 10) : Number.NaN;
-	const channels = Number.isFinite(parsed) ? parsed : undefined;
+	// Only a plain decimal count is a channel count; anything else is read from the codec config.
+	const channels =
+		track.channelConfig !== undefined && /^\d+$/.test(track.channelConfig)
+			? positive("channelConfig", Number(track.channelConfig))
+			: undefined;
 	// MSF leaves samplerate and channelConfig optional, so read what's missing from the codec config
 	// before guessing: raw, cts, and legacy time each packet from the rate. A CMAF init stays unread
 	// here, since its parser loads lazily and its fragments carry their own sample durations.
@@ -122,8 +137,11 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
-		sampleRate: u53(track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
-		numberOfChannels: u53(channels ?? derived?.numberOfChannels ?? DEFAULT_NUMBER_OF_CHANNELS),
+		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
+		numberOfChannels: positive(
+			"channelConfig",
+			channels ?? derived?.numberOfChannels ?? DEFAULT_NUMBER_OF_CHANNELS,
+		),
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
 		warmup: track.codec === "opus" ? u53(Util.Opus.WARMUP) : undefined,
@@ -158,8 +176,8 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
  * @param base - The catalog's own broadcast path; required when a track names a `namespace`,
  * so a track in another broadcast can be referenced relative to it.
  * @throws If a track's `namespace` cannot be referenced from the catalog, a text track has no codec,
- * or a numeric field is negative or fractional where hang takes a whole number (jitter and delay
- * round up first).
+ * a numeric field is negative or fractional where hang takes a whole number (jitter and delay
+ * round up first), or a dimension, sample rate, channel count, or frame rate is not positive.
  */
 export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 	// Track names are untrusted keys; a null prototype keeps `__proto__` an ordinary rendition.

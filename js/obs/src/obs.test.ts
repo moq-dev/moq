@@ -416,6 +416,22 @@ test("a start the output abandons rejects", async () => {
 	client.close();
 });
 
+test("a start that stops before OBS replies rejects without an unhandled rejection", async () => {
+	obs({ failStart: "stopped", replyLate: (type) => type === "StartStream" });
+	const unhandled: unknown[] = [];
+	const record = (error: unknown) => unhandled.push(error);
+	process.on("unhandledRejection", record);
+	try {
+		const client = await connect();
+		await expect(client.start()).rejects.toThrow("OBS stopped the stream before it went live");
+		client.close();
+		await clock.advance(Duration.ZERO);
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", record);
+	}
+});
+
 test("a start OBS fails without an event rejects at the deadline", async () => {
 	obs({ failStart: "silent" });
 	const client = await connect();
