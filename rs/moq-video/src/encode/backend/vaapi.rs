@@ -704,7 +704,7 @@ mod tests {
 					bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
 					codec,
 					frame_drops,
-					..config()
+					..config_at(Size::new(640, 480))
 				};
 				let Some((fed, units)) = noise_units(&config, 30) else {
 					eprintln!("skipping: no VA-API {codec:?} encoder");
