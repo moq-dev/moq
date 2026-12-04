@@ -2825,6 +2825,8 @@ struct MintedSource {
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's track handler, registered before its requester could ask for a track.
 	dynamic: crate::broadcast::Requests,
+	/// The source's datagram handler, registered as early for the same reason.
+	datagrams: crate::broadcast::DatagramRequests,
 	/// Closes when the route that minted the source goes.
 	route: kio::Consumer<()>,
 }
@@ -3009,7 +3011,7 @@ impl SourceServe {
 			identity: minted.identity,
 			node: minted.node,
 			source: minted.source,
-			datagram_requests: minted.dynamic.datagrams(),
+			datagram_requests: minted.datagrams,
 			dynamic: minted.dynamic,
 			route: minted.route,
 			closed,
@@ -9636,11 +9638,13 @@ mod tests {
 		let source = crate::broadcast::Info::new().produce();
 		let consumer = source.consume();
 		let route = kio::Producer::new(());
+		let dynamic = source.requests();
 		let _ = subscriber.sources.try_push(MintedSource {
 			path: Path::from_static("room"),
 			identity: None,
 			node: None,
-			dynamic: source.requests(),
+			datagrams: dynamic.datagrams(),
+			dynamic,
 			source: crate::model::broadcast::SourceGuard::new(source, true),
 			route: route.consume(),
 		});
@@ -9680,6 +9684,7 @@ mod tests {
 		let broadcast = crate::broadcast::Info::new().produce().with_validity(validity);
 		let consumer = broadcast.consume();
 		let dynamic = broadcast.requests();
+		let datagrams = dynamic.datagrams();
 		let route = kio::Producer::new(());
 		let serve = SourceServe::new(
 			subscriber,
@@ -9689,6 +9694,7 @@ mod tests {
 				node: None,
 				source: crate::model::broadcast::SourceGuard::new(broadcast, true),
 				dynamic,
+				datagrams,
 				route: route.consume(),
 			},
 		);
@@ -11719,6 +11725,60 @@ mod tests {
 		match serve.dynamic.poll_requested_track(&kio::Waiter::noop()) {
 			Poll::Ready(Ok(request)) => assert_eq!(request.name(), "video"),
 			other => panic!("the track never queued for the source: {:?}", other.map(|r| r.err())),
+		}
+	}
+
+	/// A datagram track read before the minted source's serve machine first runs queues for
+	/// that machine too, rather than finding no handler and failing `NotFound`.
+	#[kio::test]
+	async fn a_datagram_track_read_before_its_source_is_served_queues() {
+		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::clock::sim(),
+			session: crate::driver::Transport::new(SinkSession::new(Default::default())),
+			origin: origin.clone(),
+			recv_bandwidth: None,
+			version: Version::Lite07,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			cost: None,
+			peer_node: Some(crate::Hop::new(777).unwrap()),
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		let mut announced = Announced::default();
+		subscriber
+			.start_announce(
+				Path::from_static("pool"),
+				None,
+				crate::Hops::new(),
+				crate::origin::Cost::default(),
+				0,
+				None,
+				&mut announced,
+			)
+			.unwrap();
+		announced.poll_serve(&subscriber, &kio::Waiter::noop());
+
+		let consumer = origin.consume();
+		let request = kio::clock::sim::spawn(async move { consumer.request("pool/p", None).await });
+		let ready = kio::wait(|waiter| announced.ready.poll_pop(waiter)).await.unwrap();
+		announced.ready.try_push(ready).unwrap();
+		announced.poll_serve(&subscriber, &kio::Waiter::noop());
+		let resolved = request.await.unwrap().expect("resolves");
+
+		// The reader asks the source for the datagram track while its serve machine is still queued.
+		let _reading = resolved.datagrams("events").expect("queued for the source's handler");
+
+		let minted = subscriber.sources.try_pop().unwrap().expect("a source was minted");
+		let mut serve = SourceServe::new(subscriber.clone(), minted);
+		match serve.datagram_requests.poll_requested(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(request)) => assert_eq!(request.name(), "events"),
+			other => panic!(
+				"the datagram track never queued for the source: {:?}",
+				other.map(|r| r.err())
+			),
 		}
 	}
 
@@ -14196,11 +14256,12 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 		if subscriber.version.has_meta() {
 			source.serve_meta();
 		}
-		// The handler exists before the requester sees the source, so a track it
-		// asks for before the serve machine first runs queues instead of failing
-		// `NotFound`. Accepted before the push, so the requester holds the source
-		// before its serve machine can see it unheld.
+		// The handlers exist before the requester sees the source, so a track or
+		// datagram track it asks for before the serve machine first runs queues
+		// instead of failing `NotFound`. Accepted before the push, so the requester
+		// holds the source before its serve machine can see it unheld.
 		let dynamic = source.requests();
+		let datagrams = dynamic.datagrams();
 		request.serve(&source);
 		let _ = subscriber.sources.try_push(MintedSource {
 			path,
@@ -14208,6 +14269,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			node,
 			source: crate::model::broadcast::SourceGuard::new(source, subscriber.version.has_datagram_tracks()),
 			dynamic,
+			datagrams,
 			route: entry.live.consume(),
 		});
 	}
