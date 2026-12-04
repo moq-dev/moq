@@ -848,13 +848,6 @@ impl Backend for MediaFoundation {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = clamp_u32(bitrate);
 
-		// Before the first frame the rate waits for `start`, which applies the
-		// codec settings again after any device bind.
-		if matches!(self.phase, Phase::Unstarted) {
-			self.bitrate = bitrate;
-			return Ok(());
-		}
-
 		// An MFT refusing a rate change means the control loop is talking to
 		// itself, and a peak left behind breaks the cap, so either is an error.
 		self.set_rate(bitrate, Some(self.bitrate))?;
@@ -1141,6 +1134,29 @@ mod tests {
 		if crate::encode::Encoder::new(&named).is_err() {
 			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
 		}
+	}
+
+	/// A cut before the first frame reaches the MFT, which `open` already
+	/// configured, and the first frame still encodes. Skips without a hardware
+	/// MFT.
+	#[test]
+	fn cut_before_the_first_frame() {
+		let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let halved = encoder.bitrate().scaled(0.5);
+		encoder.set_bitrate(halved).unwrap();
+		assert_eq!(encoder.bitrate(), halved);
+		let size = crate::Size::new(640, 360);
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let mut encoded = encoder
+			.encode_all(&Frame::new(Timestamp::from_micros(0).unwrap(), surface))
+			.unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
 	}
 
 	/// Reports how many encode calls hand out their own frame's access unit,
