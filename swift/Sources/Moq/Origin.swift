@@ -6,9 +6,12 @@ public final class OriginProducer: Sendable {
     let ffi: MoqOriginProducer
 
     /// Create a standalone origin, optionally capping its cache at `cacheCapacityBytes`
-    /// (nil uses the default capacity).
-    public init(cacheCapacityBytes: UInt64? = nil) {
-        ffi = MoqOriginProducer(config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes))
+    /// (nil uses the default capacity). Set `proxy` to forward broadcasts between sessions,
+    /// as a relay does: a moq-lite-07 peer then also sees broadcasts this origin learned from
+    /// its other sessions, not only those published on it.
+    public init(cacheCapacityBytes: UInt64? = nil, proxy: Bool = false) {
+        ffi = MoqOriginProducer(
+            config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes, proxy: proxy))
     }
 
     init(_ ffi: MoqOriginProducer) {

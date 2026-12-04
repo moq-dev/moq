@@ -146,7 +146,7 @@ client = moq.Client(
   - `.session`. The established `Session` (or `None` before entering / after exit).
 - **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
   - `quic=QuicConfig(...)`. QUIC tuning, as for `Client`.
-  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer` to both to relay between sessions, and register routes on it with `origin.route(...)`.
+  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer(proxy=True)` to both to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).
   - `.cert_fingerprints()`. SHA-256 fingerprints of the configured TLS certificates, for `serverCertificateHashes` browser cert pinning.
 - **`Request`**. An incoming session, yielded by `async for request in server`.
@@ -163,7 +163,7 @@ client = moq.Client(
   - `.state()` and `await .state_changed(after)`. Read one lifecycle snapshot and wait with its revision; reconnects share the same session.
   - `.allocator() → Allocator`. Divide the send estimate between encoders and app-owned tracks.
   - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
-  - `.grants() → GrantConsumer`. On `moq-lite-07-wip`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
+  - `.grants() → GrantConsumer`. On `moq-lite-07`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
   - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal.
   - `.credential(token) → Credential`. Present a request token for a route or claim to carry with `.set_auth(credential)`. `await .answered()` raises the peer's refusal (`Unsupported` on moq-lite without AUTH); `.cancel()`, or leaving an `async with`, withdraws it unless a route or claim still names it.
 
@@ -182,9 +182,9 @@ client = moq.Client(
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
   - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
   - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
-  - `.finish()` ends at the live edge; the handle remains so `.abort()` can still run.
+  - `.finish()` ends at the live edge, or past the highest group `.drop_groups` gave up above it; the handle remains so `.abort()` can still run.
   - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
-  - `.finish_at(final_start)` declares the first group that will never be produced; lower groups stay writable through `.requests().create_group(...)`.
+  - `.finish_at(final_start)` declares the first group that will never be produced, failing at or below a group `.drop_groups` gave up; lower groups stay writable through `.requests().create_group(...)`.
   - `.abort(error_code)` (`TrackProducer`) terminates the track with an application error.
   - `.largest() -> Position | None` (`TrackProducer`) reports the newest group written, at its newest frame. Datagrams are numbered apart from groups and never move it.
 
@@ -262,7 +262,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Origin (advanced)
 
-- **`OriginProducer(*, cache_capacity_bytes=None)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin.
+- **`OriginProducer(*, cache_capacity_bytes=None, proxy=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, and `proxy` to forward broadcasts between sessions as a relay does: on moq-lite-07, an origin otherwise sends a peer only the broadcasts published on it.
   - `.consume() → OriginConsumer`
   - `.route(path, *, hidden=False, cost=0, identity=None) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity by default. For a stable stream, pass `identity=moq.StableIdentity(id=camera, epoch=run)` to `.route()` or `.claim()`.
   - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kio::clock::Instant;
 
 use crate::route::prefix::within;
-use crate::route::relay::{self, Claim, Msg, Next, NodeId, Port, Role};
+use crate::route::relay::{self, Claim, Msg, Next, NodeName, Port, Role};
 
 use super::bakeoff::{Failure, Row, carries, fail, shapes};
 use super::compare::{Arm, Chan, Faults, Held, Lab, Mesh, Net, Sent, churn, run, tally};
@@ -69,7 +69,7 @@ pub(super) struct RelaySim {
 	now: Instant,
 	debounce: Duration,
 	/// Each forwarding node's claims at every revision, kept past its restart.
-	histories: BTreeMap<NodeId, Vec<relay::Claims<Id, ()>>>,
+	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, ()>>>,
 	mutant: Option<relay::Mutant>,
 	/// Whether each router rebuilds its indexes after every input to compare.
 	checked: bool,
@@ -129,9 +129,9 @@ impl RelaySim {
 	}
 
 	/// How `node` names itself on a path as it runs now: a restart is a new relay.
-	pub fn id(&self, node: Node) -> NodeId {
+	pub fn id(&self, node: Node) -> NodeName {
 		let generation = u64::from(self.restarts[node]);
-		NodeId::new(node as Id | generation << 32)
+		NodeName::new(node as Id | generation << 32)
 	}
 
 	fn fresh(&self, node: Node) -> Router {
@@ -168,7 +168,7 @@ impl RelaySim {
 	}
 
 	/// `origin`'s claims at revision `floor`, as it announced them.
-	pub fn truth(&self, origin: NodeId, floor: Rev) -> Option<&relay::Claims<Id, ()>> {
+	pub fn truth(&self, origin: NodeName, floor: Rev) -> Option<&relay::Claims<Id, ()>> {
 		let current = (0..self.spots.len())
 			.filter_map(|node| self.router(node))
 			.find_map(|router| router.history(origin));

@@ -100,7 +100,7 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 	}
 
 	let subscriber = produce_origin(2);
-	let _pair = peer("moq-lite-07-wip".parse::<Version>().unwrap(), &publisher, &subscriber).await;
+	let _pair = peer("moq-lite-07".parse::<Version>().unwrap(), &publisher, &subscriber).await;
 	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("room", None).unwrap().available())
 		.await
 		.expect("resolve timeout")

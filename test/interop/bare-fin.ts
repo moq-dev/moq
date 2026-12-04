@@ -28,7 +28,7 @@ const path = Path.from("room");
 const lite: Record<string, LiteVersion> = {
 	"moq-lite-05": LiteVersion.DRAFT_05,
 	"moq-lite-06": LiteVersion.DRAFT_06,
-	"moq-lite-07-wip": LiteVersion.DRAFT_07,
+	"moq-lite-07": LiteVersion.DRAFT_07,
 };
 const version = lite[input.version];
 const bytes: number[] = [];

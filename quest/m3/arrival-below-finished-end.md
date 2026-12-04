@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10455](https://github.com/moq-dev/moq/issues/10455)
-
-## Related
-
-- [Cache-gap soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md) - adds the parity model this reuses

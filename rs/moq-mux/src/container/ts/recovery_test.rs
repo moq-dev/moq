@@ -984,7 +984,7 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 				// What the relay neither delivered nor skipped below this group it lost.
 				let from = producers[t].largest().map_or(0, |largest| largest.group + 1);
 				if from < *sequence {
-					requests[t].drop_groups(from..*sequence);
+					requests[t].drop_groups(from..*sequence).unwrap();
 				}
 			}
 			let (timestamp, payload) = (frames[f].timestamp, frames[f].payload.clone());

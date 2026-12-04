@@ -286,6 +286,14 @@ impl FinishedDecoder {
 		}
 	}
 
+	/// The tracks that failed on their own while the rest finished; see [`fmp4::Finished::failed`].
+	fn failed(&self) -> &[String] {
+		match self {
+			Self::Fmp4(d) => d.failed(),
+			Self::H264(_) | Self::Ts(_) | Self::TsPrograms(_) | Self::TsPassthrough(_) | Self::Flv(_) => &[],
+		}
+	}
+
 	fn abort(self, err: moq_net::Error) {
 		match self {
 			Self::H264(import) => import.abort(err),
@@ -790,7 +798,7 @@ async fn capture(
 /// mid-session, as a USB microphone re-enumerating or a sample-rate change does.
 ///
 /// moq-audio never reopens a failed device, so this loop does. Each reopen publishes a new track,
-/// since the failed one ends with its error. Returns once the track closes, or with the last
+/// since the failed one is aborted first. Returns once the track closes, or with the last
 /// failure once failures outlast [`Reopen::BUDGET`].
 ///
 /// A first open or publication that fails is a setup problem, such as a wrong device id or a
@@ -802,9 +810,6 @@ async fn publish_audio(
 	catalog: moq_mux::catalog::Producer,
 	(config, encode, retain): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
 ) -> anyhow::Result<anyhow::Result<()>> {
-	// A failed track keeps serving its retained audio until it is served or expires, up to
-	// `--max-age`, without holding up the reopen or the report.
-	let mut draining = tokio::task::JoinSet::new();
 	let mut reopen = Reopen::default();
 	let mut published = false;
 	let result = loop {
@@ -821,7 +826,8 @@ async fn publish_audio(
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
-					draining.spawn(publish);
+					// The capture's failure reaches the driver, which aborts its track before the reopen.
+					let _ = publish.await;
 					result
 				}
 				result = &mut publish => result,
@@ -834,7 +840,6 @@ async fn publish_audio(
 		if !published {
 			return Err(err);
 		}
-		while draining.try_join_next().is_some() {}
 		match reopen.failed(live, kio::clock::Instant::now()) {
 			Some(wait) => {
 				tracing::warn!(error = %format_args!("{err:#}"), ?wait, "audio capture failed; reopening");
@@ -843,9 +848,6 @@ async fn publish_audio(
 			None => break Err(err.context(format!("audio capture kept failing for {:?}", Reopen::BUDGET))),
 		}
 	};
-	// Report at once: the failed tracks keep draining in the background while the video runs,
-	// each ending with its error, and are dropped when the command exits.
-	draining.detach_all();
 	Ok(result)
 }
 
@@ -1159,11 +1161,14 @@ impl Identity {
 		catalog.finish()?;
 		let mut broadcasts = decoder.broadcasts();
 		broadcasts.extend(broadcast);
+		// The other tracks finished, so they still linger; the failed ones fail the import after.
+		let failed = decoder.failed().to_vec();
 		tracing::info!(?linger, "input ended; serving the finished broadcast");
 		// The decoder and catalog hold the finished tracks, so they go only once it closes.
 		moq_mux::Linger::new(broadcasts, (decoder, catalog, report, control), linger)
 			.wait()
 			.await;
+		anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 		Ok(())
 	}
 }
@@ -1981,7 +1986,7 @@ pub(crate) mod tests {
 		let input = [lead, &second].concat();
 
 		moq_tokio::crypto::install_default();
-		for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
+		for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18"] {
 			let fixture = moq_relay::test_relay().await.unwrap();
 			let ready = fixture.relay.ready();
 			tokio::spawn(fixture.relay.run());
@@ -2153,7 +2158,7 @@ pub(crate) mod tests {
 		// starts with a flagged jump, still within the recorder's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
-		let version = "moq-lite-07-wip".parse().unwrap();
+		let version = "moq-lite-07".parse().unwrap();
 		let publisher = moq_tokio::origin::spawn();
 		let mut config = moq_net::origin::Config::default();
 		config.proxy = true;
@@ -2499,6 +2504,99 @@ pub(crate) mod tests {
 		import.await.unwrap();
 		assert!(started.elapsed() >= LINGER, "returned after {:?}", started.elapsed());
 		assert!(consumer.is_closed(), "the broadcast ends with the linger");
+	}
+
+	/// An fMP4 import whose last TTML cue has no duration, so nothing ever ends it, fails: the
+	/// other tracks finish, but `moq import` exits non-zero naming the failed one.
+	#[tokio::test(start_paused = true)]
+	async fn an_unended_last_cue_fails_the_import() {
+		use mp4_atom::{Decode as _, Encode as _};
+
+		const FMP4: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4");
+		let mut cursor = std::io::Cursor::new(FMP4);
+		let ftyp = mp4_atom::Ftyp::decode(&mut cursor).unwrap();
+		let mut moov = mp4_atom::Moov::decode(&mut cursor).unwrap();
+		let id = moov.trak.iter().map(|trak| trak.tkhd.track_id).max().unwrap() + 1;
+		let mut trak = moov.trak[0].clone();
+		trak.tkhd.track_id = id;
+		trak.mdia.hdlr.handler = b"subt".into();
+		trak.mdia.mdhd.timescale = 1000;
+		trak.mdia.minf.stbl.stsd.codecs = vec![mp4_atom::Codec::Metx(mp4_atom::Metx {
+			metadata: mp4_atom::MetaData {
+				data_reference_index: 1,
+			},
+			content_encoding: "http://www.w3.org/ns/ttml".into(),
+			namespace: String::new(),
+			schema_location: String::new(),
+			btrt: None,
+		})];
+		moov.trak.push(trak);
+		let mvex = moov.mvex.as_mut().unwrap();
+		let mut trex = mvex.trex[0].clone();
+		trex.track_id = id;
+		mvex.trex.push(trex);
+		let mut input = Vec::new();
+		ftyp.encode(&mut input).unwrap();
+		moov.encode(&mut input).unwrap();
+		// mp4-atom writes TTML's `stpp` entry as the `metx` it shares a layout with.
+		let at = input.windows(4).position(|kind| kind == b"metx").unwrap();
+		input[at..at + 4].copy_from_slice(b"stpp");
+
+		// The last cue has no duration, so only a later fragment could end it.
+		let cue =
+			br#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0s" end="1s">Hello</p></div></body></tt>"#;
+		let moof = mp4_atom::Moof {
+			mfhd: mp4_atom::Mfhd { sequence_number: 1 },
+			traf: vec![mp4_atom::Traf {
+				tfhd: mp4_atom::Tfhd {
+					track_id: id,
+					default_sample_duration: Some(0),
+					..Default::default()
+				},
+				tfdt: Some(mp4_atom::Tfdt {
+					base_media_decode_time: 0,
+				}),
+				trun: vec![mp4_atom::Trun {
+					data_offset: None,
+					samples: vec![mp4_atom::TrunEntry {
+						size: Some(cue.len() as u32),
+						..Default::default()
+					}]
+					.into(),
+				}],
+				..Default::default()
+			}],
+		};
+		moof.encode(&mut input).unwrap();
+		mp4_atom::Mdat { data: cue.to_vec() }.encode(&mut input).unwrap();
+
+		let origin = moq_tokio::origin::spawn();
+		let publish = Publish::stdin(
+			&origin,
+			"demo",
+			moq_net::Identity::random(),
+			&PublishFormat::Fmp4 { cmaf: false },
+			Default::default(),
+		)
+		.unwrap();
+		#[cfg_attr(
+			not(feature = "capture"),
+			expect(
+				irrefutable_let_patterns,
+				reason = "`Source::Capture` exists only with the capture feature"
+			)
+		)]
+		let Source::Stream { decoder, catalog } = publish.source else {
+			panic!("expected a stream source");
+		};
+		let publication = Publication {
+			broadcast: publish.broadcast.clone(),
+			..Default::default()
+		};
+		let err = decode(decoder, catalog, input.as_slice(), publication)
+			.await
+			.unwrap_err();
+		assert!(err.to_string().starts_with("tracks failed: "), "{err:#}");
 	}
 
 	/// A stdin import announces only once its input has declared its tracks, so whoever

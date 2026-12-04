@@ -1839,7 +1839,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer::PeerSetup::declared(peer::Peer::default()),
 			crate::Hop::new(1).unwrap(),
 			None,

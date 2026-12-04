@@ -436,7 +436,7 @@ fn liveness() {
 #[test]
 fn stale_routes_drain() {
 	use moq_net::transport::Liveness;
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		let version: Version = version.parse().unwrap();
 		kio::clock::sim::run(async move {
 			let network = Network::new(3);

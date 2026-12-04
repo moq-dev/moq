@@ -659,7 +659,7 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.requests().drop_groups(0..start);
+				self.track.requests().drop_groups(0..start)?;
 			}
 			let group = self
 				.track
@@ -1829,7 +1829,7 @@ mod tests {
 	/// is reclaimed. A re-hold must refresh that cache before exposing any frame.
 	#[tokio::test(start_paused = true)]
 	async fn reheld_wire_presence_refreshes_two_relay_caches() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let registry = Registry::new(moq_net::stats::Config::new());
 			let origin = produce_origin();
 			let mut drain = Drain::new(Task {
@@ -1973,7 +1973,7 @@ mod tests {
 	/// group's stream. A cut there would drop the deltas a counter's reader needs.
 	#[tokio::test(start_paused = true)]
 	async fn a_patient_reader_waits_for_a_finish_behind_the_next_group() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let origin = produce_origin();
 			let route = origin
 				.route(Path::from_static(".stats/node"), origin::RouteOptions::default())
@@ -3727,7 +3727,7 @@ mod tests {
 		})
 		.unwrap();
 		let (edge, _cache) = relay();
-		let _link = link(&origin, &edge, "moq-lite-07-wip".parse().unwrap()).await;
+		let _link = link(&origin, &edge, "moq-lite-07".parse().unwrap()).await;
 		let start = Instant::now();
 
 		let acme =

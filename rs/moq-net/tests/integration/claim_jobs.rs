@@ -26,7 +26,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 fn lite06() -> Version {

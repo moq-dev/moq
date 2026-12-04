@@ -186,8 +186,10 @@ pub struct MoqAudioDecoderOutput {
 	#[uniffi(default = true)]
 	pub estimate: bool,
 	/// Where to start on a track that already holds groups, or `None` for the oldest. A live
-	/// player picks [`Latest`](crate::media::MoqDecodeStart::Latest) so a reopened decoder
-	/// skips the backlog.
+	/// player picks [`Latest`](crate::media::MoqDecodeStart::Latest), which skips the backlog
+	/// but reaches back by the playout delay plus the warmup, as far as the max delay and the
+	/// track's max age keep groups, so a player switching renditions trims at the last media it
+	/// played.
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
 }

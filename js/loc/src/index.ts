@@ -31,6 +31,11 @@ const PROP_TIMESTAMP = 0x10;
 // so it is not accepted here.
 const PROP_TIMESTAMP_DRAFT03 = 0x06;
 
+const PROP_TIMESCALE_ID = BigInt(PROP_TIMESCALE);
+const PROP_TIMESTAMP_ID = BigInt(PROP_TIMESTAMP);
+const PROP_TIMESTAMP_DRAFT03_ID = BigInt(PROP_TIMESTAMP_DRAFT03);
+const U64_MAX = 2n ** 64n - 1n;
+
 /** Decode one LOC frame. Throws on malformed input or a missing timestamp. */
 export function decode(buf: Uint8Array): Frame {
 	const [propsLen, afterLen] = Varint.decode(buf);
@@ -41,26 +46,26 @@ export function decode(buf: Uint8Array): Frame {
 
 	let timestamp: number | undefined;
 	let timescale: Time.Timescale | undefined;
-	let prevType = 0;
-	let first = true;
+	// Type ids are 62-bit varints accumulating as a u64, so a high unknown id is skipped exactly.
+	let prevType = 0n;
 	let cursor = afterLen.subarray(0, propsLen);
 
 	while (cursor.byteLength > 0) {
-		const [delta, afterDelta] = Varint.decode(cursor);
-		const abs = first ? delta : prevType + delta;
-		first = false;
+		const [delta, afterDelta] = Varint.decodeBigInt(cursor);
+		const abs = prevType + delta;
+		if (abs > U64_MAX) throw new Error("loc: property type exceeds 64 bits");
 		prevType = abs;
 		cursor = afterDelta;
 
-		if (abs === PROP_TIMESTAMP || abs === PROP_TIMESTAMP_DRAFT03) {
+		if (abs === PROP_TIMESTAMP_ID || abs === PROP_TIMESTAMP_DRAFT03_ID) {
 			[timestamp, cursor] = Varint.decode(cursor);
-		} else if (abs === PROP_TIMESCALE) {
+		} else if (abs === PROP_TIMESCALE_ID) {
 			let value: number;
 			[value, cursor] = Varint.decode(cursor);
 			// A zero timescale would divide by zero.
 			if (value === 0) throw new Error("loc: timescale property must be non-zero");
 			timescale = Time.Timescale(value);
-		} else if (abs % 2 === 0) {
+		} else if (abs % 2n === 0n) {
 			// An unknown varint property may use all 62 bits, which a number can't hold; skip it.
 			cursor = Varint.decodeBigInt(cursor)[1];
 		} else {

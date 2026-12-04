@@ -55,7 +55,7 @@ pass).
 
 Until the `0.22.0` cut (decided 2026-11-28, maintainer, /quest-run), m0 to m2
 focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
-only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
+only when the cut's `Required` or [lite-07 finalization](https://github.com/moq-dev/moq/pull/10595)
 needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
 blockers: the failures and flakes that turn moq's release checks red, and the
