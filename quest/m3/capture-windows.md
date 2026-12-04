@@ -18,7 +18,7 @@ including the cursor, already run on the Windows.Graphics.Capture backend
   reason here, and a listing uses apps only to group windows
   (rejected: (B) build app capture by composing a process tree's windows). No
   consumer asks for it, and it matches the
-  [capture listing](/quest/m3/capture-list.md)'s rule that a listed app must
+  capture listing's rule (`capture::App::source`) that a listed app must
   not hand out a source that fails at open.
 - **System audio** needs WASAPI loopback. `moq_audio::capture::Source::System`
   exists but is macOS-only and returns `Unsupported` elsewhere. Unlike macOS
@@ -35,6 +35,5 @@ including the cursor, already run on the Windows.Graphics.Capture backend
 ## Related
 
 - [Windows.Graphics.Capture](/quest/m3/capture-wgc.md) - display and window capture with the cursor, which this quest no longer owns
-- [A capture listing a picker can draw](/quest/m3/capture-list.md) - lists apps on Windows and gives them the identity an app capture would name
 - [Linux capture parity](/quest/m3/capture-linux.md) - the same gaps, through
   the portal and PipeWire
