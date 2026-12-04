@@ -115,8 +115,8 @@ internal constructor(
          *
          * An origin left null gives each accepted session its own, so sessions are isolated by
          * default. Pass one [OriginProducer] as [ServerConfig.publish] to serve the routes created
-         * on it to every session, and the same one as [ServerConfig.consume] to also let sessions
-         * see each other's broadcasts.
+         * on it to every session, and the same one, created with [OriginConfig.proxy], as
+         * [ServerConfig.consume] to also let sessions see each other's broadcasts.
          */
         suspend fun listen(config: ServerConfig): Server {
             val server =

@@ -835,7 +835,6 @@ export namespace Track {
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		demand(): Track.Demand;
-		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
 		info(): Promise<Track.Info>;

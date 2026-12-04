@@ -164,7 +164,7 @@ export class Publication {
 
 /**
  * The fields a consumer can't change without reinitializing its decoder (or demuxer, for
- * `container`), so changing any of them takes a new track name. Mirrors hang's
+ * `container`, or cue parser, for text's `format`), so changing any of them takes a new track name. Mirrors hang's
  * `VideoConfig::same_identity` and `AudioConfig::same_identity`.
  */
 export type Identity = Record<string, unknown>;
@@ -172,7 +172,7 @@ export type Identity = Record<string, unknown>;
 const IDENTITY: Record<Kind, readonly string[]> = {
 	video: ["codec", "description", "container", "displayAspectWidth", "displayAspectHeight", "interlaced"],
 	audio: ["codec", "description", "container", "sampleRate", "numberOfChannels"],
-	text: ["container"],
+	text: ["format", "container"],
 };
 
 /**

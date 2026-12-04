@@ -7251,27 +7251,6 @@ test("a group-only reader of a finite track settles closed and lets go of its co
 	a.close();
 });
 
-test("a routed track's errored end outlives the copy that declared it", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const ta = copy(a);
-	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe();
-	ta.write(0n);
-	const failed = new StreamError(StreamCode.app(7));
-	ta.producer.fail(failed);
-	const group = await sub.recvGroup();
-	expect(group?.start).toBe(0n);
-	group?.close();
-	// Concluding releases the copy that declared the end.
-	await settle();
-	await expect(sub.recvGroup()).rejects.toBe(failed);
-
-	sub.close();
-	front.consumer.close();
-	a.close();
-});
-
 test("a group-only fork of a finite track settles closed and lets go of its copy", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7311,13 +7290,11 @@ test("an end a replaced copy declared holds across a swap", async () => {
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
 	expect(await sub.finished()).toEqual({ group: 2n, frame: 0 });
 
-	// A copy declaring another end leaves the first one, and its error with it.
-	// Past its live edge, which only a received copy declares with an error.
-	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
+	// A copy declaring another end leaves the first one.
+	hooks.endTrack(tb.producer, { group: 3n, frame: 0 });
 	await settle();
 	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
-	expect(hooks.subscriberEndError(sub)).toBeUndefined();
 
 	sub.close();
 	front.consumer.close();
