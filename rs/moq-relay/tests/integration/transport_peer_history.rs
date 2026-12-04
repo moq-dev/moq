@@ -80,7 +80,7 @@ async fn history_across_a_transport_peer(link: &'static str) {
 		TIMEOUT,
 		memory::connect(
 			moq_net::Client::new().with_publisher(published.consume()),
-			version("moq-lite-07-wip"),
+			version("moq-lite-07"),
 			&origin,
 			&auth,
 		),
@@ -94,7 +94,7 @@ async fn history_across_a_transport_peer(link: &'static str) {
 		TIMEOUT,
 		memory::connect(
 			moq_net::Client::new().with_subscriber(viewed.clone()),
-			version("moq-lite-07-wip"),
+			version("moq-lite-07"),
 			&edge,
 			&auth,
 		),

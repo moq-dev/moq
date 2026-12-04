@@ -20,30 +20,28 @@ func ptr[T any](v T) *T { return &v }
 // relay is a local MoQ server plus the sessions it accepted, so a test can drop
 // both the way a fleet deploy does and bring a replacement up on the same port.
 type relay struct {
-	server   *moq.Server
-	addr     string
-	versions []string
+	server *moq.Server
+	addr   string
 
 	mu       sync.Mutex
 	sessions []*moq.Session
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0), accepting versions (every default one when empty), and accepts
-// sessions until ctx ends. Every session shares one proxy origin, so one
+// host:0) and accepts sessions until ctx ends. Every session shares one proxy origin, so one
 // client's broadcast reaches another. Close releases the socket before it
 // returns, so a restart reuses the port with no retry.
-func startRelay(t *testing.T, ctx context.Context, addr string, versions ...string) *relay {
+func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
 	origin := moq.NewOriginProducerWithConfig(moq.OriginConfig{Proxy: true})
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"), moq.WithServerVersions(versions...),
+	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
 		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
 
-	r := &relay{server: server, addr: server.LocalAddr(), versions: versions}
+	r := &relay{server: server, addr: server.LocalAddr()}
 	go func() {
 		for req, err := range server.All(ctx) {
 			if err != nil {
@@ -76,18 +74,16 @@ func (r *relay) restart(t *testing.T, ctx context.Context) *relay {
 	r.mu.Unlock()
 
 	_ = r.server.Close()
-	return startRelay(t, ctx, r.addr, r.versions...)
+	return startRelay(t, ctx, r.addr)
 }
 
 // dialWorker connects as a Worker would: automatic reconnects with fast retries
-// that never give up, against a relay with a self-signed certificate, offering
-// versions (every default one when empty).
-func dialWorker(t *testing.T, ctx context.Context, url string, versions ...string) *moq.Client {
+// that never give up, against a relay with a self-signed certificate.
+func dialWorker(t *testing.T, ctx context.Context, url string) *moq.Client {
 	t.Helper()
 
 	client, err := moq.Dial(ctx, url, moq.ClientConfig{
-		Versions: versions,
-		TLS:      moq.ClientTLS{Insecure: true},
+		TLS: moq.ClientTLS{Insecure: true},
 		Backoff: moq.Backoff{
 			Initial: ptr(50 * time.Millisecond),
 			Max:     ptr(time.Second),
@@ -182,25 +178,15 @@ func TestListenQUICConfig(t *testing.T) {
 // relay, and the subscriber's subscription receives frames again. The connect count
 // pairs with Status so a worker can log each reconnect.
 func TestReconnectAcrossRelayRestart(t *testing.T) {
-	reconnectAcrossRelayRestart(t)
-}
-
-// TestReconnectAcrossRelayRestart over moq-lite-07, where the relay forwards one
-// session's broadcast to another only because its origin is a proxy.
-func TestReconnectAcrossRelayRestartLite07(t *testing.T) {
-	reconnectAcrossRelayRestart(t, "moq-lite-07-wip")
-}
-
-func reconnectAcrossRelayRestart(t *testing.T, versions ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 
-	current := startRelay(t, ctx, "127.0.0.1:0", versions...)
+	current := startRelay(t, ctx, "127.0.0.1:0")
 	url := "https://" + current.addr
 
 	// Publisher: a continuous track keeps a frame available on the far side of
 	// the restart, since an unwatched live track drops what it writes.
-	publisher := dialWorker(t, ctx, url, versions...)
+	publisher := dialWorker(t, ctx, url)
 	defer publisher.Close()
 
 	route, err := publisher.Route("live", moq.RouteOptions{Hidden: true})
@@ -222,7 +208,7 @@ func reconnectAcrossRelayRestart(t *testing.T, versions ...string) {
 
 	// Subscriber: finds the broadcast and reads a frame before the restart, so
 	// the post-restart read proves delivery resumed rather than never started.
-	subscriber := dialWorker(t, ctx, url, versions...)
+	subscriber := dialWorker(t, ctx, url)
 	defer subscriber.Close()
 
 	announced, err := subscriber.Announced(moq.AnnounceOptions{})

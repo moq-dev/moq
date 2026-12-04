@@ -44,7 +44,7 @@ const VERSIONS: &[&str] = &[
 	"moq-lite-04",
 	"moq-lite-05",
 	"moq-lite-06",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 ];

@@ -1040,7 +1040,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	// peer link refuses (it serves history one group per FETCH), so the gap fails rather
 	// than arriving. Run it on lite-07 once quest/m3/ietf-range-fetch.md serves ranges;
 	// tests/integration/transport_peer_history.rs guards that it never hangs meanwhile.
-	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
+	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
 	let downstream = match link {
 		PeerLink::Transport => transport,
@@ -1641,8 +1641,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	config.connect = dial();
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
-	// lite-07 is work in progress and off by default.
-	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
+	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	config.listen.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
 	let edge = RelayHost::start(config).await;
 

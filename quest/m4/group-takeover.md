@@ -135,10 +135,6 @@ marker, and multi-group streams. lite-07 GROUP already carries `Frame Start`
 for a subscription that starts partway through a group. Say how a lite-08
 continuation obtains that position after a pause.
 
-## Required
-
-- [Finalize lite-07](/quest/m2/lite07-finalize.md) - takeover targets lite-08 after lite-07 freezes
-
 ## Related
 
 - [A reader fetches a group reset to make room](/quest/m3/fetch-preempted-group.md) - the drop plus one-shot bounded SUBSCRIBE (formerly FETCH) that Measure first compares a continuation against

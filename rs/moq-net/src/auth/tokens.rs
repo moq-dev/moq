@@ -1046,7 +1046,7 @@ mod tests {
 	#[test]
 	fn setup_versions_keep_the_credential_out_of_the_url() {
 		let url: Url = "https://relay.example.com/room".parse().unwrap();
-		let dialed = locate(&url, "a", &versions(&["moq-lite-07-wip", "moq-transport-18"]));
+		let dialed = locate(&url, "a", &versions(&["moq-lite-07", "moq-transport-18"]));
 		assert_eq!(dialed, url);
 	}
 

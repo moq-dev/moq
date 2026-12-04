@@ -1300,7 +1300,7 @@ mod tests {
 		let ws_addr: crate::connect::Addr = Url::parse(&format!("http://localhost:{ws_port}")).unwrap().into();
 
 		// Keep this aligned with the newest default Lite version, as in tests/integration/broadcast.rs.
-		let expected_version: moq_net::Version = "moq-lite-06".parse().expect("invalid version");
+		let expected_version: moq_net::Version = "moq-lite-07".parse().expect("invalid version");
 
 		let server_handle = tokio::spawn(async move {
 			let request = server.accept().await.expect("no incoming connection");

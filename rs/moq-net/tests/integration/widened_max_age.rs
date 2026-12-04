@@ -30,11 +30,11 @@ const WIDE: Duration = Duration::from_millis(6500);
 
 /// The wires whose publisher resolves the start from the budget. Lite-05 and moq-transport
 /// start at the live edge, below which a reader fills only the floor its ranges name.
-const VERSIONS: &[&str] = &["moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-06", "moq-lite-07"];
 
 /// The wire for the tests on one version: only lite-07 fills below the start, so only it can
 /// pull a group twice.
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 fn origin(hop: u64) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -151,7 +151,7 @@ async fn a_fresh_reader_fills_nothing_below_its_start() {
 		("moq-lite-04", GROUPS - 1..GROUPS),
 		("moq-lite-05", GROUPS - 1..GROUPS),
 		("moq-lite-06", 6..GROUPS),
-		("moq-lite-07-wip", 6..GROUPS),
+		("moq-lite-07", 6..GROUPS),
 		("moq-transport-18", GROUPS - 1..GROUPS),
 		("moq-transport-22", GROUPS - 1..GROUPS),
 	] {

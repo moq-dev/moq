@@ -243,15 +243,16 @@ fn session_tokens_and_grants() {
 		0
 	);
 
-	// The grant is delivered at once; the default protocol carries no AUTH, so it stays absent.
+	// The grant is delivered at once: lite-07's AUTH_OK lets the client subscribe to what the
+	// server serves and publish nothing.
 	let grants = Callback::new();
 	let watcher = id(unsafe { moq_session_grants(client, Some(channel_callback), grants.ptr) });
 	let grant = id(grants.recv());
 	let mut info: moq_grant = unsafe { std::mem::zeroed() };
 	info.present = true;
 	assert_eq!(unsafe { moq_grant_info(grant, &mut info) }, 0);
-	assert!(!info.present);
-	assert_eq!((info.publish_len, info.subscribe_len), (0, 0));
+	assert!(info.present);
+	assert_eq!((info.publish_len, info.subscribe_len), (0, 1));
 	assert_eq!(moq_grant_free(grant), 0);
 	assert!(moq_grant_free(grant) < 0);
 	assert_eq!(moq_session_grants_cancel(watcher), 0);

@@ -33,7 +33,7 @@ function relay(refused?: string) {
 	const served: Served[] = [];
 	const stub = function StubWebTransport(target: string | URL) {
 		const url = new URL(target);
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+		const pair = createMockTransportPair(Lite.ALPN_07);
 		const session: Served = { server: pair.server, credential: url.searchParams.get("auth"), inband: [] };
 		served.push(session);
 		void accept({ transport: pair.server, url }).then(async (accepted) => {
