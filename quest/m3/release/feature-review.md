@@ -115,6 +115,10 @@ through [`480f1cb712`](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef581
 and pre-reviewed the open m2 PRs. The maintainer settled its 13 decisions on
 2026-12-03; that PR's `## Decisions` records each, and
 [moq-dev/moq#10550](https://github.com/moq-dev/moq/pull/10550) applies the
-ones that change this repository. Before the cut, judge only first-parent commits after
-`480f1cb712` through the candidate, in every milestone, including whatever
-those PRs land as.
+ones that change this repository. A third interim pass on 2026-12-04 judged
+the 47 first-parent commits through
+[`b0205e40a2`](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
+and re-read the open m2 PRs against #10492's settled shape (`finish`/`finish_at`
+plus a hard-stop `abort(err)`, no cutoff). Before the cut, judge only
+first-parent commits after `b0205e40a2` through the candidate, in every
+milestone, including whatever those PRs land as.
