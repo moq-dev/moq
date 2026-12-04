@@ -131,7 +131,7 @@ impl Finish {
 		self.write_to(file)
 	}
 
-	fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
+	pub(crate) fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
 		if self.reopen {
 			file.write_at(self.mdat_offset, &FREE[..8])?;
 			file.sync()?;
@@ -152,7 +152,7 @@ impl Finish {
 }
 
 /// What [`Finish::write`] needs from a file.
-trait Disk {
+pub(crate) trait Disk {
 	fn set_len(&mut self, len: u64) -> std::io::Result<()>;
 	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()>;
 	/// Return once everything written so far is on disk.
@@ -172,6 +172,28 @@ impl Disk for std::fs::File {
 
 	fn sync(&mut self) -> std::io::Result<()> {
 		self.sync_all()
+	}
+}
+
+/// A file in memory, which the tests and the `mp4_repair` fuzz target finish.
+#[cfg(any(test, feature = "fuzz"))]
+impl Disk for Vec<u8> {
+	fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+		self.resize(len as usize, 0);
+		Ok(())
+	}
+
+	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+		let offset = offset as usize;
+		if self.len() < offset + data.len() {
+			self.resize(offset + data.len(), 0);
+		}
+		self[offset..offset + data.len()].copy_from_slice(data);
+		Ok(())
+	}
+
+	fn sync(&mut self) -> std::io::Result<()> {
+		Ok(())
 	}
 }
 
@@ -1389,26 +1411,6 @@ mod tests {
 	/// Make the writes of `finish` to `file`.
 	fn apply(finish: super::Finish, file: &mut Vec<u8>) {
 		finish.write_to(file).unwrap();
-	}
-
-	impl super::Disk for Vec<u8> {
-		fn set_len(&mut self, len: u64) -> std::io::Result<()> {
-			self.resize(len as usize, 0);
-			Ok(())
-		}
-
-		fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-			let offset = offset as usize;
-			if self.len() < offset + data.len() {
-				self.resize(offset + data.len(), 0);
-			}
-			self[offset..offset + data.len()].copy_from_slice(data);
-			Ok(())
-		}
-
-		fn sync(&mut self) -> std::io::Result<()> {
-			Ok(())
-		}
 	}
 
 	/// One call a finish made to its file.

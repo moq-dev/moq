@@ -1,0 +1,216 @@
+//! Test support, enabled by the `fuzz` feature: the `archive` fuzz target body, plus its seeds.
+//!
+//! A consumer decodes whatever the store holds: object tables, `end` markers, and the keys it
+//! lists. The body lives here rather than in `fuzz/fuzz_targets/` because the layout is
+//! private, and so the tests below replay it on stable.
+//!
+//! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
+//! the workflow.
+
+use bytes::Bytes;
+
+use crate::layout::{At, End, Entry, Frame, Name, Object, Start, parse_track};
+use crate::path::encode_track;
+
+/// One fuzz target body: it returns whether the input decoded.
+pub type Target = fn(&[u8]) -> bool;
+
+/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+pub const TARGETS: &[(&str, Target)] = &[("archive", archive)];
+
+/// What the leading byte, modulo their count, decodes the rest as.
+#[derive(Clone, Copy)]
+enum Kind {
+	/// An object of a track without a timescale.
+	Untimed,
+	/// An object of a track with a timescale.
+	Timed,
+	/// A track's `end` marker.
+	End,
+	/// The last segment of a key, as a track's directory or an entry under it.
+	Key,
+}
+
+const KINDS: [Kind; 4] = [Kind::Untimed, Kind::Timed, Kind::End, Kind::Key];
+
+/// Something a consumer reads from the store, picked by the leading byte.
+///
+/// - An object that decodes encodes to one that decodes back the same, and its key, resume
+///   position, and weight are defined.
+/// - An `end` that decodes encodes to one that decodes back the same.
+/// - A key segment that parses is the one its parse names: no two segments parse the same.
+pub fn archive(data: &[u8]) -> bool {
+	let Some((&selector, data)) = data.split_first() else {
+		return false;
+	};
+	match KINDS[selector as usize % KINDS.len()] {
+		Kind::Untimed => object(data, false),
+		Kind::Timed => object(data, true),
+		Kind::End => end(data),
+		Kind::Key => key(data),
+	}
+}
+
+fn object(data: &[u8], timed: bool) -> bool {
+	let Ok(object) = Object::decode(data, timed) else {
+		return false;
+	};
+	let encoded = object
+		.encode(timed)
+		.unwrap_or_else(|err| panic!("{object:?} does not encode: {err}"));
+	let again = Object::decode(encoded.clone(), timed).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	assert_eq!(again, object, "{data:?}");
+	let start = object.start().expect("a decoded object has an entry");
+	let name = start.name().expect("a decoded object's start is within the IDs");
+	assert_eq!(Name::parse(&name).expect("an object key parses"), Name::Object(start));
+	object.next().expect("a decoded object has a next position");
+	object.timestamp();
+	object.weight();
+	true
+}
+
+fn end(data: &[u8]) -> bool {
+	let Ok(end) = End::decode(data) else {
+		return false;
+	};
+	let encoded = end.encode().unwrap_or_else(|err| panic!("{end:?} does not encode: {err}"));
+	let again = End::decode(&encoded).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	assert_eq!(again, end, "{data:?}");
+	true
+}
+
+fn key(data: &[u8]) -> bool {
+	let Ok(segment) = std::str::from_utf8(data) else {
+		return false;
+	};
+	let mut accepted = false;
+	if let Ok(name) = Name::parse(segment) {
+		if let Name::Object(start) = name {
+			assert_eq!(start.name().expect("a parsed start is within the IDs"), segment);
+		}
+		accepted = true;
+	}
+	if let Ok(track) = parse_track(segment) {
+		assert_eq!(encode_track(&track).expect("a parsed track encodes"), segment);
+		accepted = true;
+	}
+	accepted
+}
+
+/// One input to start a target from.
+pub struct Seed {
+	/// The target it feeds, a key of [`TARGETS`].
+	pub target: &'static str,
+	/// The input, selector byte included.
+	pub data: Vec<u8>,
+}
+
+/// The starting corpus: objects with and without timestamps, an end-only object, `end`
+/// markers at either end of the IDs, and keys of every kind.
+pub fn seeds() -> Vec<Seed> {
+	let mut seeds = Vec::new();
+	let mut push = |kind: Kind, bytes: &[u8]| {
+		let mut data = vec![kind as u8];
+		data.extend_from_slice(bytes);
+		seeds.push(Seed {
+			target: "archive",
+			data,
+		});
+	};
+
+	let frame = |timestamp, payload: &'static [u8]| Frame {
+		timestamp,
+		payload: Bytes::from_static(payload),
+	};
+	let timed = Object {
+		frame_start: 4,
+		entries: vec![
+			Entry {
+				sequence: 3,
+				end: Some(10),
+				frames: vec![frame(Some(10), b"a"), frame(Some(9), b"bb")],
+			},
+			Entry {
+				sequence: 7,
+				end: None,
+				frames: vec![frame(Some(crate::ID_MAX), b"ccc")],
+			},
+		],
+	};
+	push(Kind::Timed, &timed.encode(true).expect("a seed encodes"));
+	let untimed = Object {
+		frame_start: 0,
+		entries: vec![Entry {
+			sequence: crate::ID_MAX,
+			end: None,
+			frames: vec![frame(None, b"x"), frame(None, b"yz")],
+		}],
+	};
+	push(Kind::Untimed, &untimed.encode(false).expect("a seed encodes"));
+	let end_only = Object {
+		frame_start: 3,
+		entries: vec![Entry {
+			sequence: 7,
+			end: Some(u64::MAX),
+			frames: Vec::new(),
+		}],
+	};
+	push(Kind::Untimed, &end_only.encode(false).expect("a seed encodes"));
+
+	for at in [
+		At { group: 5, frame: 3 },
+		At {
+			group: crate::ID_MAX + 1,
+			frame: 0,
+		},
+	] {
+		push(Kind::End, &End::Finish(at).encode().expect("a seed encodes"));
+	}
+
+	let start = Start {
+		group: crate::ID_MAX,
+		frame: 2,
+	};
+	push(Kind::Key, start.name().expect("a seed names").as_bytes());
+	push(Kind::Key, b".info");
+	push(Kind::Key, b"end");
+	push(Kind::Key, encode_track("catalog.json").expect("a seed encodes").as_bytes());
+	seeds
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Every seed is accepted, so the fuzzer starts from inputs that reach past the first field.
+	#[test]
+	fn seeds_are_accepted() {
+		for (index, seed) in seeds().iter().enumerate() {
+			let (_, target) = TARGETS.iter().find(|(name, _)| *name == seed.target).unwrap();
+			assert!(target(&seed.data), "{} seed {index} refused", seed.target);
+		}
+	}
+
+	/// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays
+	/// fixed on the stable toolchain, in the suite CI already runs.
+	#[test]
+	fn regressions() {
+		let root =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/regressions");
+
+		for (name, target) in TARGETS {
+			let dir = root.join(name);
+			// Skip only a missing directory, so an unreadable one fails instead of passing empty.
+			if !dir.try_exists().expect("could not check the regression directory") {
+				continue;
+			}
+			let entries = std::fs::read_dir(&dir).expect("could not read the regression directory");
+			for entry in entries {
+				let path = entry.expect("could not read the regression directory").path();
+				let data = std::fs::read(&path).expect("could not read a regression input");
+				target(&data);
+			}
+		}
+	}
+}
