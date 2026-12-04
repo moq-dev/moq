@@ -1,5 +1,6 @@
 //! Contains encoding and decoding helpers.
 
+#[cfg(feature = "async")]
 mod codes;
 mod decode;
 mod encode;
@@ -12,6 +13,7 @@ mod version;
 #[cfg(feature = "async")]
 mod writer;
 
+#[cfg(feature = "async")]
 pub use codes::*;
 pub use decode::*;
 pub use encode::*;

@@ -16672,11 +16672,11 @@ impl ServeLoop {
 				// still in flight: the FIN finishes the track. Later
 				// drafts made it exclusive, so a contradicting end is the
 				// publisher's violation.
-				if serve.subscriber.version != Version::Lite05 {
-					if let Err(err) = self.serving.finish_at(Position::group(end.group)) {
-						tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
-						return Err(Error::ProtocolViolation);
-					}
+				if serve.subscriber.version != Version::Lite05
+					&& let Err(err) = self.serving.finish_at(Position::group(end.group))
+				{
+					tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
+					return Err(Error::ProtocolViolation);
 				}
 				active.end = Some(end.clone());
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
