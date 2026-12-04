@@ -54,9 +54,9 @@ ffmpeg encodes video plus two AAC tracks to MP4, then
 `gpac -i av.mp4:alltk -i subs.vtt:#Language=en reframer:rt=on -o stdout:ext=mp4:frag:cmaf=cmf2:cdur=1`
 pipes into `moq import fmp4`, which published `1.mp4-a`, `2.mp4-a`, and a
 `vtt` text rendition whose cues arrived one group each, on time. GPAC is
-needed because ffmpeg cannot write WebVTT into MP4, and ffmpeg's TTML is
-either one document for the whole file or (fragmented) rejected by the
-importer, which [the TTML fix](/quest/m3/fmp4-text-zero-duration.md) owns.
+needed because ffmpeg cannot write WebVTT into MP4; ffmpeg's fragmented TTML
+imports since [moq-dev/moq#10574](https://github.com/moq-dev/moq/pull/10574),
+so the demo may use it instead.
 `:alltk` keeps the second audio track, which ffmpeg marks disabled. Generate
 the VTT file in the recipe, since ffmpeg and GPAC can't loop one. Imported
 audio carries no `lang` until
