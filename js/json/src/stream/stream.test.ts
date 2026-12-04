@@ -241,8 +241,10 @@ for (const compress of [false, true]) {
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });
-		const pad = "x".repeat(1024 * 1024);
-		for (let n = 0; n < 100; n++) {
+		// Three 12 MiB records are the fewest that overflow the 32 MiB live tail while the fast reader
+		// still sees several; a hundred small ones cost far more to deflate for the same eviction.
+		const pad = "x".repeat(12 * 1024 * 1024);
+		for (let n = 0; n < 3; n++) {
 			producer.append({ n, pad }, key());
 			expect((await fast.next())?.value.n).toBe(n);
 		}
