@@ -2,18 +2,19 @@
 //! languages from source.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::{self, HashMap, RandomState};
 use std::collections::{BTreeMap, btree_map};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
+
+use hashbrown::{HashMap, hash_map};
 
 /// A hash map that keeps its entries in order: an insert goes to the back, or with
 /// [`Self::insert_front`] the front, and moves an entry already there.
 ///
 /// The entries form a list linked by index through a vector of nodes, which reuses the nodes
-/// of removed entries, so a move costs no allocation.
-pub(crate) struct Ordered<K, V> {
-	// Keeps the standard map's hasher for peer-chosen names.
-	map: HashMap<K, usize, RandomState>,
+/// of removed entries, so a move costs no allocation. Hashed by `S`, the hash map's default
+/// unless a caller names another.
+pub(crate) struct Ordered<K, V, S = hashbrown::DefaultHashBuilder> {
+	map: HashMap<K, usize, S>,
 	nodes: Vec<Node<K, V>>,
 	// Nodes holding no entry, for the next insert to take.
 	free: Vec<usize>,
@@ -33,7 +34,7 @@ struct Ends {
 	back: usize,
 }
 
-impl<K, V> Default for Ordered<K, V> {
+impl<K, V, S: Default> Default for Ordered<K, V, S> {
 	fn default() -> Self {
 		Self {
 			map: HashMap::default(),
@@ -44,7 +45,7 @@ impl<K, V> Default for Ordered<K, V> {
 	}
 }
 
-impl<K: Clone + Eq + Hash, V> Ordered<K, V> {
+impl<K: Clone + Eq + Hash, V, S: BuildHasher> Ordered<K, V, S> {
 	pub fn len(&self) -> usize {
 		self.map.len()
 	}
@@ -342,7 +343,7 @@ mod tests {
 		/// Any run of operations leaves the same entries, in the same order, as a plain list.
 		#[test]
 		fn matches_a_list(ops in proptest::collection::vec((0u8..5, 0u8..8, 0u32..100), 0..64)) {
-			let mut map = Ordered::default();
+			let mut map: Ordered<_, _> = Ordered::default();
 			let mut list: Vec<(u8, u32)> = Vec::new();
 			for (op, key, value) in ops {
 				let at = list.iter().position(|(k, _)| *k == key);

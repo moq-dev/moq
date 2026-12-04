@@ -43,7 +43,7 @@ bytes = { workspace = true }
 # space left but the flush unfinished, silently truncating the frame.
 flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
-hashbrown = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
 num_enum = { workspace = true }
 rand = { workspace = true }

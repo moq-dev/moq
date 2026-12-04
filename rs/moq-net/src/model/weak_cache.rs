@@ -1,6 +1,6 @@
 //! A keyed cache of weak handles with amortized garbage collection.
 
-use std::{borrow::Borrow, hash::Hash};
+use std::{borrow::Borrow, collections::hash_map::RandomState, hash::Hash};
 
 use super::ordered::Ordered;
 
@@ -25,7 +25,8 @@ const GC_PROBE: usize = 2;
 /// no later operation arrives. Inserts and owner removals also probe a bounded
 /// window, so closed one-shot keys do not accumulate or require a whole-table scan.
 pub(super) struct WeakCache<K, V> {
-	map: Ordered<K, V>,
+	// Preserve the standard map's hasher for peer-chosen names.
+	map: Ordered<K, V, RandomState>,
 }
 
 impl<K, V> Default for WeakCache<K, V> {
