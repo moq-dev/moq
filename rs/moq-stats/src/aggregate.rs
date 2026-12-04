@@ -835,7 +835,7 @@ impl<S: Shape> Node<S> {
 		self.shape.observe(frame);
 	}
 
-	/// Reject older snapshots, and require a retry to advance past the last snapshot.
+	/// Accept a snapshot unless the same listed track already delivered a newer one.
 	fn observe_snapshot(
 		&mut self,
 		track: Option<(Arc<str>, Position)>,
@@ -848,10 +848,10 @@ impl<S: Shape> Node<S> {
 				Some((last_track, last)) if *last_track == track => {
 					// A retry can join behind our last snapshot. Applying older
 					// counters would fold them as a reset. Deltas can share a timestamp.
-					// A fresh route or listing can restore live gauges from the last frame.
-					if progress < *last || (self.retry_spent && progress == *last) {
+					if progress < *last {
 						return false;
 					}
+					// An exact replay can restore live gauges, without re-arming a retry.
 					if progress > *last {
 						*last = progress;
 						self.retry_spent = false;
@@ -1677,7 +1677,7 @@ mod tests {
 		// Only a new delta at that timestamp can re-arm the retry for the third copy.
 		for (stamp, values) in [
 			(0, &[(100, true), (120, true)][..]),
-			(0, &[(100, false), (120, false), (140, true)][..]),
+			(0, &[(100, false), (120, true), (140, true)][..]),
 			(1, &[(160, true)][..]),
 		] {
 			assert!(poll().is_pending());
@@ -1686,7 +1686,7 @@ mod tests {
 			};
 			let track = request.accept(timed());
 			let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
-			for &(bytes, fresh) in values {
+			for &(bytes, yielded) in values {
 				let mut bucket = Bucket::default();
 				bucket.paths.entry("acme/room".into()).or_default().publisher.bytes = bytes;
 				let frame = BucketFrame {
@@ -1695,7 +1695,7 @@ mod tests {
 				};
 				writer.update(&frame, Timestamp::from_millis(stamp).unwrap()).unwrap();
 				let update = poll();
-				if fresh {
+				if yielded {
 					let Poll::Ready(Ok(Some(frame))) = update else {
 						panic!("expected {bytes} bytes at {stamp}");
 					};
@@ -1743,7 +1743,7 @@ mod tests {
 		node.retry_spent = true;
 		assert!(!node.observe_snapshot(at(1, 0), snapshot(1, 100), &mut totals));
 		assert!(!node.observe_snapshot(at(2, 0), snapshot(2, 100), &mut totals));
-		assert!(!node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
+		assert!(node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
 		assert!(node.retry_spent);
 		assert!(node.observe_snapshot(at(2, 2), snapshot(2, 140), &mut totals));
 		assert!(!node.retry_spent);
