@@ -32,8 +32,8 @@
 //! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
 //! is filed and dropped, swept over those prefixes and the claims already filed at each.
 //!
-//! A claim's answer, and its retraction moving the claim to a fresh identity, is swept
-//! over the paths the claim already answered and the cursors watching it.
+//! A claim's answer, and its retraction leaving the claim as it is, is swept over the
+//! paths the claim already answered and the cursors watching it.
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
 //!

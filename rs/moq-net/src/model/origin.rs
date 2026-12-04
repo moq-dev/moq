@@ -8360,8 +8360,13 @@ impl Consumer {
 	/// Another identity winning the path leaves the broadcast to its readers until its
 	/// routes go, while the next request resolves the winner on a fresh broadcast.
 	/// [`Consumer::routes`] reports that as [`RouteKind::Restart`], and
-	/// [`Self::follow`] yields the next broadcast. A job's exact route answering a
-	/// claim's request continues the claim's identity, so it is no restart.
+	/// [`Self::follow`] yields the next broadcast.
+	///
+	/// A job's exact route ([`Request::route`]) carries its own identity. On this origin, a
+	/// request waiting on the job's claim resolves onto the job once its route announces.
+	/// Through a peer's claim, the request resolves the claim's broadcast instead, which is
+	/// reset once the job's route announces: read an on-demand job across a session with
+	/// [`Self::follow`].
 	///
 	/// Pass an owned [`Identity`] to refuse a different stream, both when requesting
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.

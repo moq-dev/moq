@@ -2458,6 +2458,11 @@ export class Consumer implements Reader {
 	 * discovery instead. With no session attached, such as between reconnects, it waits. Once resolved it keeps
 	 * that identity, ending when the identity stops serving. Use {@link follow} to move on
 	 * to the next one. Await the handle for the broadcast, or the error ending it first.
+	 *
+	 * A job's exact route ({@link Request.route}) carries its own identity. On this origin, a
+	 * request waiting on the job's claim resolves onto the job once its route announces. Through
+	 * a peer's claim, the request resolves the claim's broadcast instead, which is reset once the
+	 * job's route announces: read an on-demand job across a session with {@link follow}.
 	 */
 	request(path: Path.Valid, options: RequestOptions = {}): Requesting {
 		return this.#resolve(path, options.identity, false);

@@ -231,6 +231,11 @@ A lazy job's lifecycle, as a viewer of `transcode/alice` sees it through a relay
 5. **Done.** Closing the last job leaves only the claim, which serves the next
    request as in step 1.
 
+So a remote reader of a path a lazy job answers should use `follow(path)`: a
+remote `request(path)` resolves through the claim and is reset once the job's
+own route announces, as in step 2. A `request(path)` on the worker's own origin
+waits on the claim and resolves onto the job directly.
+
 ### Pools
 
 Several hosts can claim one prefix, such as a set of transcoders or control
