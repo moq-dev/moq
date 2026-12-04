@@ -739,7 +739,8 @@ session with "handshake timeout".
   > is refused; mint it again with prefixes. Legacy `put`/`get` tokens keep their meaning.
   >
   > A role may carry a cap in bits per second, written `{"path": ["alice"], "rate": 8000000}`:
-  > build it with `Access::new(prefixes).with_rate(Rate::from_bps(bps)?)` or
+  > build it with `Access::new(prefixes).with_rate(Rate::from_bps(bps)?)` (a grant's publish role
+  > with `Publish::new(prefixes).with_rate(...)`) or
   > `Claims::with_publish_rate`/`with_subscribe_rate`. moq-auth 0.2.4 refuses a capped role, so
   > upgrade verifiers before minting one.
   >

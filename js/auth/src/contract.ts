@@ -56,9 +56,10 @@ const WrittenAccessSchema = z.pipe(WireAccessSchema, z.transform(writtenAccess))
  * session publishes no hidden (`.`-led) path even through a covering `path`. Grant-only: a
  * token's claims stay a plain role, since a relay applies no hidden exclusion there.
  *
- * A relay before 0.22 reads only the list or `{path, rate}`, so send `exclude_hidden` only to a
- * relay whose request names a `relay` that reads it. Parsing writes the list form unless capped
- * or excluding, as the Rust crate does.
+ * A relay before 0.22 reads only the list and refuses the object, so send a cap or
+ * `exclude_hidden` only to a relay whose request names a `relay` that reads it. Parsing writes
+ * the list form unless capped or excluding, as the Rust crate does, though it keeps each list's
+ * members as given where Rust reduces them to a sorted set.
  *
  * Mirrors `moq_auth::Publish` in the Rust crate.
  */

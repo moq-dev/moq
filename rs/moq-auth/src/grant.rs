@@ -72,8 +72,8 @@ pub struct Grant {
 ///
 /// On the wire it is the list of prefixes, or `{"path": [...], "rate": bps, "exclude_hidden": [...]}`
 /// when capped or excluding, each of `rate` and `exclude_hidden` present only when set. A
-/// relay before 0.22 reads only the list or `{path, rate}`, so a server sends exclusions
-/// only to a relay whose [`Request::relay`](crate::Request::relay) says it reads them.
+/// relay before 0.22 reads only the list and refuses the object, so a server sends a cap or
+/// exclusions only to a relay whose [`Request::relay`](crate::Request::relay) says it reads them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Publish {
