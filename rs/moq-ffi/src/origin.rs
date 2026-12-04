@@ -151,8 +151,8 @@ pub struct MoqRoute {
 	reads: Polled<moq_net::origin::Route>,
 	/// The route's broadcast, wrapped once so every caller shares its catalog.
 	broadcast: Arc<MoqBroadcastProducer>,
-	/// The identity last read, reported once the route is cancelled.
-	identity: std::sync::Mutex<Option<moq_net::Identity>>,
+	/// The stream the route serves, fixed at creation.
+	identity: Arc<MoqIdentity>,
 	driver: Background,
 }
 
@@ -165,8 +165,8 @@ pub struct MoqRoute {
 pub struct MoqClaim {
 	/// The claim itself, released on cancel.
 	reads: Polled<moq_net::origin::Claim>,
-	/// The identity last read, reported once the claim is cancelled.
-	identity: std::sync::Mutex<moq_net::Identity>,
+	/// The stream the claim serves, fixed at creation.
+	identity: Arc<MoqIdentity>,
 	driver: Background,
 }
 
@@ -437,9 +437,8 @@ impl MoqRoute {
 		if visible {
 			route.announce()?;
 		}
-		let identity = Some(route.identity().clone());
 		Ok(Self {
-			identity: std::sync::Mutex::new(identity),
+			identity: MoqIdentity::wrap(route.identity()),
 			reads: Polled::new(route).supervised(driver.clone()),
 			broadcast: Arc::new(broadcast),
 			driver,
@@ -464,13 +463,9 @@ impl MoqRoute {
 	}
 
 	/// The stream this route serves, minted at creation unless the options named one, and
-	/// kept once cancelled. Always present.
-	pub fn identity(&self) -> Option<Arc<MoqIdentity>> {
-		let mut last = self.identity.lock().unwrap();
-		if let Some(current) = self.reads.peek(|route| route.identity().clone()) {
-			*last = Some(current);
-		}
-		last.clone().map(MoqIdentity::wrap)
+	/// kept once cancelled.
+	pub fn identity(&self) -> Arc<MoqIdentity> {
+		self.identity.clone()
 	}
 
 	/// Make the route visible, or keep it so.
@@ -482,12 +477,7 @@ impl MoqRoute {
 	/// released or its claim retracted meanwhile, or would cost more than its visible claim
 	/// at the claim's own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
-		let identity = self.with(|route| {
-			route.announce()?;
-			Ok(route.identity().clone())
-		})?;
-		*self.identity.lock().unwrap() = Some(identity);
-		Ok(())
+		self.with(|route| route.announce())
 	}
 
 	/// Hide the route from everyone, keeping its broadcast and identity: `announce` brings the
@@ -533,7 +523,7 @@ impl MoqRoute {
 impl MoqClaim {
 	fn new(claim: moq_net::origin::Claim, driver: Background) -> Self {
 		Self {
-			identity: std::sync::Mutex::new(claim.identity().clone()),
+			identity: MoqIdentity::wrap(claim.identity()),
 			reads: Polled::new(claim).supervised(driver.clone()),
 			driver,
 		}
@@ -554,22 +544,13 @@ impl MoqClaim {
 	/// The stream this claim serves, minted at creation unless the options named one, and
 	/// kept whatever its jobs do.
 	pub fn identity(&self) -> Arc<MoqIdentity> {
-		let mut last = self.identity.lock().unwrap();
-		if let Some(current) = self.reads.peek(|claim| claim.identity().clone()) {
-			*last = current;
-		}
-		MoqIdentity::wrap(last.clone())
+		self.identity.clone()
 	}
 
 	/// Make the claim visible, or keep it so. Errors with `Unroutable`, staying hidden, when
 	/// it would cost less than a visible job's route at its own prefix.
 	pub fn announce(&self) -> Result<(), MoqError> {
-		let identity = self.with(|claim| {
-			claim.announce()?;
-			Ok(claim.identity().clone())
-		})?;
-		*self.identity.lock().unwrap() = identity;
-		Ok(())
+		self.with(|claim| claim.announce())
 	}
 
 	/// Hide the claim from everyone, keeping its identity: `announce` brings it back.

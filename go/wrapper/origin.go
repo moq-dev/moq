@@ -101,10 +101,7 @@ func (r *Route) Broadcast() *BroadcastProducer {
 // Identity returns the stream this route serves, minted at creation unless
 // [RouteOptions] named one, and kept once cancelled.
 func (r *Route) Identity() *Identity {
-	if identity := r.inner.Identity(); identity != nil {
-		return *identity
-	}
-	return nil
+	return r.inner.Identity()
 }
 
 // Announce makes the route visible, or keeps it so. A route from

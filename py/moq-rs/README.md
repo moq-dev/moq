@@ -268,7 +268,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
   - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
 - **`Route`**. An exact route on an origin, owning one broadcast. Hold it: dropping or cancelling it retracts it, and so does closing its broadcast.
   - `.broadcast → BroadcastProducer`. The broadcast the route owns.
-  - `.identity → Identity | None`. The stream it serves, minted at creation unless one is named, kept across `withdraw()`, `announce()`, and cancellation. Never `None`.
+  - `.identity → Identity`. The stream it serves, minted at creation unless one is named, kept across `withdraw()`, `announce()`, and cancellation.
   - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place; `announce`, `set_cost`, and `set_auth` raise `Closed` once the broadcast closed, and a job's `announce` and `set_cost` raise `Unroutable` when it would cost more than its visible claim at the claim's own prefix.
 - **`Claim`**. A prefix route on an origin. Hold it: dropping or cancelling it retracts it and rejects the requests still waiting.
   - `.identity → Identity`. The stream it serves, minted at creation unless one is named, and kept whatever its jobs do.
