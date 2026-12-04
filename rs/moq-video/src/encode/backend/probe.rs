@@ -141,7 +141,7 @@ pub(crate) fn lose_tail() {
 
 /// How many [`Pipelined`] encoders opened, so a test can tell a rendition took a frame that
 /// opens one: the codec thread opens it, which no await on the test's side waits for.
-#[cfg(feature = "openh264")]
+#[cfg(all(feature = "openh264", feature = "capture"))]
 pub(crate) fn pipelined_opens() -> u32 {
 	*PIPELINED_OPENS.lock().unwrap()
 }
