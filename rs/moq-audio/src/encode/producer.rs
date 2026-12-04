@@ -179,35 +179,36 @@ struct Reserved {
 }
 
 impl Reserved {
-	/// Publish on the track `create` makes from the catalog's info.
+	/// Publish on the track `create` makes from the catalog's info, registering the rendition
+	/// `registered` describes.
 	fn new<E: CatalogExt>(
 		catalog: moq_mux::catalog::Producer<E>,
-		options: &Options,
+		registered: &Registered,
 		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
 	) -> Result<Self, Error> {
-		if options.join.is_zero() {
-			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
-		}
 		// The catalog's info carries the microsecond timescale audio hang frames stamp, so
 		// Lite05 subscribers know what scale to expect and the model layer accepts
 		// Frame::timestamp on append, plus whatever max age the catalog declared.
 		let track = create(catalog.track_info(hang::catalog::PRIORITY.audio))?;
 		// A rendition the catalog refuses drops the track unfinished.
-		let track = catalog.audio(
+		let mut track = catalog.audio(
 			track,
 			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
 			None,
 		)?;
-
+		track.set(registered.config.clone())?;
 		Ok(Self { track })
 	}
+}
 
-	/// Build the encoder for `input` and register the rendition describing it.
-	///
-	/// Separate from [`encode`](Self::encode), which cannot fail, so a layout the
-	/// codec rejects drops the track before anything is published. A `drift`
-	/// encode always resamples, so its ratio can follow the input's timestamps.
-	fn register(&mut self, input: Input, options: &Options, drift: Option<Drift>) -> Result<Registered, Error> {
+impl Registered {
+	/// Build the encoder for `input` and the rendition describing it, before any track exists,
+	/// so a layout the codec rejects fails before a request is accepted or a track created. A
+	/// `drift` encode always resamples, so its ratio can follow the input's timestamps.
+	fn new(input: Input, options: &Options, drift: Option<Drift>) -> Result<Self, Error> {
+		if options.join.is_zero() {
+			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
+		}
 		let remix = (input.layout != options.config.layout)
 			.then(|| Remix::new(input.layout, options.config.layout))
 			.transpose()?;
@@ -240,21 +241,23 @@ impl Reserved {
 		if resampler.is_some() {
 			catalog.delay = None;
 		}
-		self.track.set(catalog)?;
 
 		let group_samples = options.join.as_nanos() * u128::from(encoder.codec_rate());
 		let group_samples = u64::try_from(group_samples.div_ceil(1_000_000_000)).unwrap_or(u64::MAX);
 
-		Ok(Registered {
+		Ok(Self {
 			encoder,
 			input,
 			remix,
 			resampler,
 			drift,
 			group_samples,
+			config: catalog,
 		})
 	}
+}
 
+impl Reserved {
 	/// Spend the reservation on a registered encoder, publishing through the track.
 	fn encode(self, registered: Registered) -> Producer {
 		let history = self.track.track().info().max_age.unwrap_or(hang::container::MAX_AGE);
@@ -322,10 +325,10 @@ fn accepted(
 	}
 }
 
-/// A registered rendition, waiting for its [`Reserved`] to be spent on it.
+/// An encoder built for its input, with the rendition describing it, waiting for a track.
 ///
-/// Proof that [`Reserved::register`] succeeded, so [`Reserved::encode`] takes no
-/// fallible step and cannot strand the track it consumes.
+/// Built before the track, so [`Reserved::encode`] takes no fallible step and cannot strand the
+/// track it consumes.
 struct Registered {
 	encoder: Encoder,
 	input: Input,
@@ -333,6 +336,7 @@ struct Registered {
 	resampler: Option<Resampler>,
 	drift: Option<Drift>,
 	group_samples: u64,
+	config: hang::catalog::AudioConfig,
 }
 
 impl Producer {
@@ -355,9 +359,10 @@ impl Producer {
 	/// hold the track info they set, so options that change it end the track with
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
-	/// request names the track, so [`Options::track`] must be `None`. A failure before the request
-	/// is accepted rejects it with [`NotFound`](moq_net::StreamError::NotFound); one after, such as
-	/// a config the codec refuses, drops the accepted track unfinished.
+	/// request names the track, so [`Options::track`] must be `None`. The encoder and catalog name
+	/// are checked before the request is accepted, and a failure there rejects it with
+	/// [`NotFound`](moq_net::StreamError::NotFound); a failure after, such as the track info
+	/// changing, drops the accepted track unfinished.
 	pub fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
 		catalog: moq_mux::catalog::Producer<E>,
@@ -365,9 +370,14 @@ impl Producer {
 		options: &Options,
 	) -> Result<Self, Error> {
 		let mut request = Some(request);
+		let claims = catalog.clone();
 		let built = match options.track {
 			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
 			None => Self::build(catalog, input, options, None, |info| {
+				let name = request.as_ref().expect("accepted once").name();
+				if claims.is_claimed::<hang::catalog::AudioConfig>(name) {
+					return Err(hang::Error::Duplicate(name.to_owned()).into());
+				}
 				Ok(accepted(request.take().expect("accepted once"), info)?)
 			}),
 		};
@@ -399,9 +409,9 @@ impl Producer {
 		drift: Option<Drift>,
 		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
 	) -> Result<Self, Error> {
-		let mut reserved = Reserved::new(catalog, options, create)?;
-		// A failure drops the reserved track unfinished.
-		let registered = reserved.register(input, options, drift)?;
+		let registered = Registered::new(input, options, drift)?;
+		// A failure from here drops the track unfinished.
+		let reserved = Reserved::new(catalog, &registered, create)?;
 		Ok(reserved.encode(registered))
 	}
 
@@ -1096,9 +1106,12 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), input.clone(), &options).unwrap();
-		let name = producer.track_name().to_owned();
-		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+		// Only a track a handler served is asked for again, so the first producer serves one too.
+		let name = "audio";
+		let track = consumer.track(name).unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut producer = Producer::requested(request, catalog.clone(), input.clone(), &options).unwrap();
+		let track = track.await.unwrap();
 		let mut reader =
 			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
 		producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap();
@@ -1110,8 +1123,9 @@ mod tests {
 
 		let request = requests.requested_track().await.unwrap();
 		assert_eq!(request.name(), name);
+		assert!(!catalog.snapshot().audio.renditions.contains_key(name));
 		let mut next = Producer::requested(request, catalog.clone(), input, &options).unwrap();
-		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
+		assert!(catalog.snapshot().audio.renditions.contains_key(name));
 		next.write(&pcm_frame(&[0.25; 1920], 20_000)).unwrap();
 		assert_eq!(
 			packet(&mut reader).await.unwrap().timestamp,
@@ -1156,16 +1170,13 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let track = broadcast
-			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio - 1))
-			.unwrap();
-		let mut reader = broadcast
-			.consume()
-			.track("audio")
-			.unwrap()
-			.subscribe(None)
+		let reader = broadcast.consume().track("audio").unwrap().subscribe(None);
+		let track = requests
+			.requested_track()
 			.await
-			.unwrap();
+			.unwrap()
+			.accept(catalog.track_info(hang::catalog::PRIORITY.audio - 1));
+		let mut reader = reader.await.unwrap();
 		drop(track);
 
 		let request = requests.requested_track().await.unwrap();
@@ -1175,11 +1186,10 @@ mod tests {
 		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::MalformedTrack)));
 	}
 
-	/// A rendition the catalog refuses after the request was accepted, here a name another
-	/// producer claims, drops the track: the reader's renewal was already spent on this request,
-	/// so it reads the drop rather than waiting on another.
+	/// A name the catalog already gives another producer is refused before the request is
+	/// accepted, rejecting it with `NotFound` rather than a drop its reader would ask again for.
 	#[tokio::test]
-	async fn a_requested_producer_drops_a_track_the_catalog_refuses() {
+	async fn a_requested_producer_rejects_a_name_the_catalog_refuses() {
 		let input = Input::default();
 		let options = Options {
 			config: Config::from_input(super::super::Codec::Pcm, &input),
@@ -1195,21 +1205,14 @@ mod tests {
 		};
 		let _claim = Producer::new(&mut other, catalog.clone(), input.clone(), &claimed).unwrap();
 
-		let track = broadcast
-			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
-			.unwrap();
-		let mut reader = broadcast
-			.consume()
-			.track("audio")
-			.unwrap()
-			.subscribe(None)
-			.await
-			.unwrap();
-		drop(track);
-
+		let reader = broadcast.consume().track("audio").unwrap().subscribe(None);
 		let request = requests.requested_track().await.unwrap();
-		assert!(Producer::requested(request, catalog, input, &options).is_err());
-		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Dropped)));
+		let refused = Producer::requested(request, catalog, input, &options);
+		assert!(matches!(refused, Err(Error::Hang(hang::Error::Duplicate(_)))));
+		assert!(matches!(
+			reader.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// A request names its track, so a requested producer given a name of its own fails and

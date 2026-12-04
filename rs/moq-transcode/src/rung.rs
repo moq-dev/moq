@@ -49,10 +49,10 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
 ///
-/// Retiring aborts the track at the next group boundary rather than dropping the
-/// task mid-group, so a subscriber reads out the group it is in. It aborts rather
+/// Retiring drops the track at the next group boundary rather than dropping the
+/// task mid-group, so a subscriber reads out the group it is in. It drops rather
 /// than finishes because only a source finish ends a rung for good (see [`serve`]).
-/// The abort waits on the fetches still in flight, so a group a consumer asked for
+/// The drop waits on the fetches still in flight, so a group a consumer asked for
 /// before retirement still reaches it.
 ///
 /// The same one-shot flag also carries the source catalog's end and a rung's fetches draining.
@@ -2224,13 +2224,14 @@ mod tests {
 		}
 	}
 
-	/// A restarted source cancels the serving future even while a rung waits for media.
-	/// Its subscribers must see that cause, rather than an unfinished producer drop.
+	/// A restarted source cancels the serving future even while a rung waits for media. Its
+	/// track drops unfinished, and a subscriber still reading it asks the handler for it again
+	/// rather than stalling on the cancelled serve.
 	#[tokio::test(start_paused = true)]
-	async fn cancelling_an_idle_rung_reports_cancel() {
+	async fn cancelling_an_idle_rung_asks_for_it_again() {
 		let (rung, source, _retire) = idle_rung();
 		// The subscriber below starts the live path. Without a source track its feed fails
-		// on its own and ends the serve before the abort lands.
+		// on its own and ends the serve before the cancel lands.
 		let video = source.create_track("video", None).unwrap();
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut dynamic = output.requests();
@@ -2245,19 +2246,24 @@ mod tests {
 		while !demand.wanted_changed().await.unwrap() {}
 		running.abort();
 		assert!(running.await.unwrap_err().is_cancelled());
+		let again = dynamic.requested_track().await.unwrap();
+		assert_eq!(again.name(), "rung");
+		// Refusing the renewal reaches the reader still waiting on the track.
+		again.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(matches!(
 			track.recv_group().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 		));
 	}
 
+	/// A source ending while the rung idles ends the live path unfinished, leaving the track for
+	/// `serve` to drop rather than finishing it.
 	#[tokio::test(start_paused = true)]
-	async fn internal_idle_source_end_is_cancel() {
+	async fn an_idle_source_end_leaves_the_rung_unfinished() {
 		use std::future::Future;
 		let (rung, source, _retire) = idle_rung();
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut track = output.create_track("video/120p", None).unwrap();
-		let observed = track.clone();
 		let claims = track.requests();
 		let mut running = std::pin::pin!(live(&rung, &mut track, &claims));
 		assert!(
@@ -2268,16 +2274,14 @@ mod tests {
 		);
 		source.close();
 		assert!(matches!(running.await, Ok(Ended::Unfinished)));
-		assert!(matches!(
-			observed.closed().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		));
+		assert!(track.finished().is_none(), "an idle source end finishes nothing");
 	}
 
 	/// The track is admitted before the serving future is spawned, so it also owns cleanup
-	/// when its caller abandons that future without polling it at all.
+	/// when its caller abandons that future without polling it at all: the track drops, and a
+	/// subscriber still reading it asks the handler for it again.
 	#[tokio::test(start_paused = true)]
-	async fn an_unpolled_rung_reports_cancel() {
+	async fn an_unpolled_rung_asks_for_it_again() {
 		let (rung, _source, _retire) = idle_rung();
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut dynamic = output.requests();
@@ -2287,10 +2291,11 @@ mod tests {
 		let running = serve(rung, request);
 		let mut track = subscribing.await.unwrap();
 		drop(running);
-		assert!(matches!(
-			track.recv_group().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		));
+		let again = dynamic.requested_track().await.unwrap();
+		assert_eq!(again.name(), "rung");
+		drop(dynamic);
+		drop(again);
+		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Dropped)));
 	}
 
 	/// A source switching color space mid-stream (an SDR insert in an HDR

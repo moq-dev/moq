@@ -297,10 +297,10 @@ mod tests {
 	use crate::testing::{self, *};
 
 	/// Constructing a transcoder registers its catalog synchronously, so even an unpolled
-	/// run future owns published state that must end deliberately when abandoned. The
+	/// run future owns published state, which it drops unfinished when abandoned. The
 	/// output itself stays open while the caller holds it.
 	#[tokio::test(start_paused = true)]
-	async fn an_unpolled_run_cancels_its_registered_catalog() {
+	async fn an_unpolled_run_drops_its_registered_catalog() {
 		let source = moq_net::broadcast::Info::new().produce();
 		let output = moq_net::broadcast::Info::new().produce();
 		let consumer = output.consume();
@@ -312,10 +312,7 @@ mod tests {
 			.await
 			.unwrap();
 		drop(transcoder.run());
-		assert!(matches!(
-			catalog.recv_group().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		));
+		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Dropped)));
 		assert!(
 			!consumer.is_closed(),
 			"the caller's handle decides the output's lifetime"
@@ -1667,13 +1664,14 @@ mod tests {
 		assert_eq!(replacement.coded_width, Some(160));
 		assert_eq!(replacement.coded_height, Some(120));
 
-		// The retired name aborts rather than finishing: its source did not finish.
+		// The retired name is refused rather than finished: its source did not finish. Dropped
+		// while read, it is asked for again, and the ladder no longer serves it.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -1768,13 +1766,14 @@ mod tests {
 		);
 
 		// The retired rung ends its track, so a subscriber reselects rather than
-		// stalling. It aborts, since its source did not finish.
+		// stalling. It is refused as NotFound, since its source did not finish and the ladder no
+		// longer serves its name.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -2803,8 +2802,8 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 		subscribe(&consumer, "video/120p.2").await;

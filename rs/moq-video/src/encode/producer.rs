@@ -182,18 +182,23 @@ impl Producer {
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
 	/// request names the track, so [`Options::track`] must be `None`. A config this machine can't
-	/// encode rejects the request with [`NotFound`](moq_net::StreamError::NotFound), and a
-	/// rendition the catalog refuses ends the accepted track with it.
+	/// encode, or a name the catalog already gives another rendition, rejects the request with
+	/// [`NotFound`](moq_net::StreamError::NotFound) before it is accepted.
 	pub async fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
 		catalog: moq_mux::catalog::Producer<E>,
 		options: Options,
 	) -> Result<Self, Error> {
 		let mut request = Some(request);
+		let claims = catalog.clone();
 		let opened = match options.track {
 			Some(_) => Err(Error::UnsupportedConfig("a requested track is already named".into())),
 			None => {
 				Self::open_on(catalog, options, |info| {
+					let name = request.as_ref().expect("accepted once").name();
+					if claims.is_claimed::<hang::catalog::VideoConfig>(name) {
+						return Err(moq_mux::Error::from(hang::Error::Duplicate(name.to_owned())).into());
+					}
 					Ok(accepted(request.take().expect("accepted once"), info)?)
 				})
 				.await
@@ -1406,10 +1411,11 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
-		let mut first = options.clone();
-		first.track = Some("video".into());
-		let mut producer = Producer::new(&broadcast, catalog.clone(), first).await.unwrap();
-		let mut reader = subscribe(&broadcast).await;
+		// Only a track a handler served is asked for again, so the first producer serves one too.
+		let reader = subscribe(&broadcast);
+		let request = requests.requested_track().await.unwrap();
+		let mut producer = Producer::requested(request, catalog.clone(), options.clone()).await.unwrap();
+		let mut reader = reader.await;
 		let mut micros = 0;
 		producer.write(frame(&mut micros)).await.unwrap();
 		producer.cut().await.unwrap();
@@ -1442,10 +1448,13 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		// Published as a higher rung would be, one priority below the default.
-		let track = broadcast
-			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video - 1))
-			.unwrap();
-		let mut reader = subscribe(&broadcast).await;
+		let reader = subscribe(&broadcast);
+		let track = requests
+			.requested_track()
+			.await
+			.unwrap()
+			.accept(catalog.track_info(hang::catalog::PRIORITY.video - 1));
+		let mut reader = reader.await;
 		drop(track);
 
 		let request = requests.requested_track().await.unwrap();
@@ -1502,15 +1511,11 @@ mod tests {
 
 	/// Subscribe to `video`, skipping no group however far behind the reader falls.
 	#[cfg(feature = "openh264")]
-	async fn subscribe(broadcast: &moq_net::broadcast::Producer) -> moq_net::track::Subscriber {
+	/// Subscribe to `video` from its oldest group, resolving once a producer serves it.
+	fn subscribe(broadcast: &moq_net::broadcast::Producer) -> impl Future<Output = moq_net::track::Subscriber> {
 		let history = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
-		broadcast
-			.consume()
-			.track("video")
-			.unwrap()
-			.subscribe(history)
-			.await
-			.unwrap()
+		let pending = broadcast.consume().track("video").unwrap().subscribe(history);
+		async move { pending.await.unwrap() }
 	}
 
 	/// The frames in each group `consumer` reads, until the track ends.
