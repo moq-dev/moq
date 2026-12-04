@@ -17,7 +17,7 @@ use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
 use crate::media::MoqTimestamp;
-use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
+use crate::producer::{Child, Children, MoqBroadcastProducer, MoqPosition, MoqTrackProducer};
 
 /// Options for a JSON snapshot producer (lossy latest-value mode).
 ///
@@ -282,6 +282,14 @@ impl MoqJsonSnapshotConsumer {
 		Ok(Arc::new(Self {
 			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 		}))
+	}
+
+	/// The group and frame of the last state yielded, or `None` before a yield or after cancellation.
+	pub fn position(&self) -> Option<MoqPosition> {
+		self.reads
+			.peek(moq_json::snapshot::Consumer::position)
+			.flatten()
+			.map(Into::into)
 	}
 
 	/// Get the next state in order. Returns `None` once the track ends.

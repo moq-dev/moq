@@ -15,6 +15,7 @@ use std::time::Duration;
 use kio::clock::Instant;
 use kio::{Pending, Waiter};
 use moq_net::stats::{Presence, Traffic};
+use moq_net::track::Position;
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
@@ -783,7 +784,7 @@ struct Node<S: Shape> {
 	/// One re-resolution is allowed without a route, listing, or snapshot update.
 	retry_spent: bool,
 	/// The newest snapshot accepted from the last listed track read.
-	last_snapshot: Option<(Arc<str>, Timestamp)>,
+	last_snapshot: Option<(Arc<str>, (Timestamp, Position))>,
 	/// The announced path, relative to the announce cursor: what a re-resolve
 	/// after the reader ends requests again.
 	path: Path,
@@ -834,28 +835,30 @@ impl<S: Shape> Node<S> {
 		self.shape.observe(frame);
 	}
 
-	/// Accept a snapshot unless the same track already delivered a newer one.
+	/// Reject older snapshots, and require a retry to advance past the last snapshot.
 	fn observe_snapshot(
 		&mut self,
-		track: Option<Arc<str>>,
+		track: Option<(Arc<str>, Position)>,
 		frame: moq_json::Timed<S::Frame>,
 		retired: &mut S::Merged,
 	) -> bool {
-		if let Some(track) = track {
+		if let Some((track, position)) = track {
+			let progress = (frame.at, position);
 			match &mut self.last_snapshot {
-				Some((last_track, at)) if *last_track == track => {
+				Some((last_track, last)) if *last_track == track => {
 					// A retry can join behind our last snapshot. Applying older
-					// counters would fold them as a reset.
-					if frame.at < *at {
+					// counters would fold them as a reset. Deltas can share a timestamp.
+					// A fresh route or listing can restore live gauges from the last frame.
+					if progress < *last || (self.retry_spent && progress == *last) {
 						return false;
 					}
-					if frame.at > *at {
-						*at = frame.at;
+					if progress > *last {
+						*last = progress;
 						self.retry_spent = false;
 					}
 				}
 				last_snapshot => {
-					*last_snapshot = Some((track, frame.at));
+					*last_snapshot = Some((track, progress));
 					self.retry_spent = false;
 				}
 			}
@@ -885,6 +888,7 @@ impl<S: Shape> Node<S> {
 		}
 		self.shape.contribute(retired);
 		self.shape.clear();
+		self.last_snapshot = None;
 		true
 	}
 }
@@ -1257,7 +1261,7 @@ fn advance<S: Shape>(
 			},
 			Reader::Active(reader) => match reader.consumer.poll_latest(waiter) {
 				Poll::Ready(Ok(Some(frame))) => {
-					let track = reader.listed_name.clone();
+					let track = reader.listed_name.clone().zip(reader.consumer.position());
 					changed |= node.observe_snapshot(track, frame, retired);
 				}
 				// The subscription ended: the serving session died (a failover to
@@ -1532,9 +1536,10 @@ mod tests {
 		}
 	}
 
-	/// A millisecond past every group on `track`, so each publish opens the next group.
+	/// Each publish opens a new group, including after serving the same track from a new copy.
 	fn next_stamp(track: &track::Producer) -> Timestamp {
-		Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap()
+		let now = Timestamp::from(kio::clock::now()).value();
+		Timestamp::from_millis(track.largest().map_or(now, |largest| now.max(largest.group + 1))).unwrap()
 	}
 
 	/// A hand-published node broadcast at `.stats/node/<node>` with one plain
@@ -1606,15 +1611,12 @@ mod tests {
 			self.bucket.update(&frame, next_stamp(&self.track)).expect("publish");
 		}
 
-		/// Fail the node's reader: append a frame the snapshot decoder can't
-		/// parse, so the subscription errors while the broadcast stays announced.
-		fn fail_traffic(&mut self) {
-			let at = next_stamp(&self.track);
-			let group = self
-				.track
-				.append_group(Frame::new(at, b"not json".to_vec()))
-				.expect("append group");
-			group.finish().expect("close group");
+		/// Fail the node's reader while the broadcast stays announced.
+		fn fail_traffic(&self) {
+			self.track
+				.clone()
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+				.unwrap();
 		}
 	}
 
@@ -1671,26 +1673,37 @@ mod tests {
 
 		lister.remove(broadcast::Kind::Track, name.clone()).unwrap();
 		lister.add(name, timed()).unwrap();
-		// Recover on a fresh listing, then on the same listing after each newer
-		// snapshot. The listing survives each abort of its served track copy.
-		for (stamp, bytes) in [(0, 100), (1, 120), (2, 140)] {
+		// The second copy starts with the same snapshot and delta as the first.
+		// Only a new delta at that timestamp can re-arm the retry for the third copy.
+		for (stamp, values) in [
+			(0, &[(100, true), (120, true)][..]),
+			(0, &[(100, false), (120, false), (140, true)][..]),
+			(1, &[(160, true)][..]),
+		] {
 			assert!(poll().is_pending());
 			let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) else {
 				panic!("expected a fresh subscription for the snapshot at {stamp}");
 			};
 			let track = request.accept(timed());
 			let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
-			let mut bucket = Bucket::default();
-			bucket.paths.entry("acme/room".into()).or_default().publisher.bytes = bytes;
-			let frame = BucketFrame {
-				epoch: epoch.clone(),
-				tiers: BTreeMap::from([(String::new(), bucket)]),
-			};
-			writer.update(&frame, Timestamp::from_millis(stamp).unwrap()).unwrap();
-			let Poll::Ready(Ok(Some(frame))) = poll() else {
-				panic!("expected the snapshot at {stamp}");
-			};
-			assert_eq!(publisher(&frame)["acme/room"].bytes, bytes);
+			for &(bytes, fresh) in values {
+				let mut bucket = Bucket::default();
+				bucket.paths.entry("acme/room".into()).or_default().publisher.bytes = bytes;
+				let frame = BucketFrame {
+					epoch: epoch.clone(),
+					tiers: BTreeMap::from([(String::new(), bucket)]),
+				};
+				writer.update(&frame, Timestamp::from_millis(stamp).unwrap()).unwrap();
+				let update = poll();
+				if fresh {
+					let Poll::Ready(Ok(Some(frame))) = update else {
+						panic!("expected {bytes} bytes at {stamp}");
+					};
+					assert_eq!(publisher(&frame)["acme/room"].bytes, bytes);
+				} else {
+					assert!(update.is_pending(), "replayed {bytes} bytes at {stamp}");
+				}
+			}
 			track
 				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 				.unwrap();
@@ -1698,7 +1711,7 @@ mod tests {
 	}
 
 	#[test]
-	fn bucket_retry_ignores_older_snapshots() {
+	fn bucket_retry_ignores_replayed_snapshots() {
 		let mut node = Node {
 			reader: Reader::Waiting,
 			listing: None,
@@ -1724,12 +1737,15 @@ mod tests {
 			)
 		};
 		let mut totals = BTreeMap::new();
-		assert!(node.observe_snapshot(Some(track.clone()), snapshot(2, 120), &mut totals));
+		let at = |group, frame| Some((track.clone(), Position::new(group, frame)));
+		assert!(node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
 		node.depart();
 		node.retry_spent = true;
-		assert!(!node.observe_snapshot(Some(track.clone()), snapshot(1, 100), &mut totals));
+		assert!(!node.observe_snapshot(at(1, 0), snapshot(1, 100), &mut totals));
+		assert!(!node.observe_snapshot(at(2, 0), snapshot(2, 100), &mut totals));
+		assert!(!node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
 		assert!(node.retry_spent);
-		assert!(node.observe_snapshot(Some(track), snapshot(3, 140), &mut totals));
+		assert!(node.observe_snapshot(at(2, 2), snapshot(2, 140), &mut totals));
 		assert!(!node.retry_spent);
 		node.shape.contribute(&mut totals);
 		assert_eq!(totals[""].publisher.bytes, 140);

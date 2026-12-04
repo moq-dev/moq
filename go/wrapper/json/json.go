@@ -196,6 +196,11 @@ func NewSnapshotConsumer(broadcast *moq.BroadcastConsumer, name string, options 
 	return &SnapshotConsumer{inner: inner}, nil
 }
 
+// Position returns the group and frame of the last state yielded, or nil before a yield or after cancellation.
+func (c *SnapshotConsumer) Position() *moq.Position {
+	return c.inner.Position()
+}
+
 // Next returns the next state in order, or nil when the track ends. It skips
 // every group a newer one supersedes.
 func (c *SnapshotConsumer) Next(ctx context.Context) (*Timed, error) {

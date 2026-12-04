@@ -839,7 +839,9 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 			{ n: 3 },
 		]);
 		// Catching up through a backlog yields nothing from the group it fails in.
-		expect(await drainLatest(track([[snapshot, payload, delta]]))).toEqual([]);
+		const latest = track([[snapshot, payload, delta]]);
+		expect(await drainLatest(latest)).toEqual([]);
+		expect(latest.position).toBeUndefined();
 		// A malformed snapshot: the delta after it is not applied as a snapshot.
 		expect(await drain(track([[payload, delta]]))).toEqual([]);
 	}
@@ -914,8 +916,11 @@ test("a scale-less state reads back with its group's key", async () => {
 
 	const consumer = new Consumer<Value>({ track });
 	const at = Time.Timestamp.unscaled(7n);
+	expect(consumer.position).toBeUndefined();
 	expect(await consumer.next()).toEqual({ value: { a: 1, b: "x".repeat(64) }, at });
+	expect(consumer.position).toEqual({ group: 7n, frame: 0 });
 	expect(await consumer.next()).toEqual({ value: { a: 2, b: "x".repeat(64) }, at });
+	expect(consumer.position).toEqual({ group: 7n, frame: 1 });
 });
 
 // Each state carries the timestamp of the frame that produced it, snapshot or delta, so a caller can
@@ -941,6 +946,7 @@ test("each state reads back with its frame's timestamp", async () => {
 	const head = await latest.latest();
 	expect(head?.value.n).toBe(3);
 	expect(head?.at?.as(Time.Timescale.MILLI)).toBe(3_000);
+	expect(latest.position).toEqual({ group: 1_000n, frame: 2 });
 });
 
 // Mirrors the Rust `snapshot::Finished` doctest: the value `finish` returns takes no update, at

@@ -58,6 +58,7 @@ pub use producer::{Finished, Guard, Producer};
 #[cfg(test)]
 mod test {
 	use moq_net::frame::Frame;
+	use moq_net::track::Position;
 	use std::task::Poll;
 
 	use bytes::Bytes;
@@ -331,6 +332,7 @@ mod test {
 					.create_track("test", timed())
 					.unwrap();
 				let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
+				assert_eq!(consumer.position(), None);
 
 				// A malformed delta, read frame by frame or caught up through as a backlog.
 				let mut group = track.append_group(frame(0, br#"{"keep":true,"n":0}"#)).unwrap();
@@ -345,6 +347,8 @@ mod test {
 					read(&mut consumer, skip).is_pending(),
 					"nothing to yield from the group"
 				);
+				let previous = (!skip).then_some(Position::group(0));
+				assert_eq!(consumer.position(), previous);
 
 				// A malformed snapshot: the delta after it is not applied as a snapshot.
 				let mut group = track.append_group(frame(3, payload)).unwrap();
@@ -353,9 +357,11 @@ mod test {
 					read(&mut consumer, skip).is_pending(),
 					"nothing to yield from the group"
 				);
+				assert_eq!(consumer.position(), previous);
 
-				let _group = track.append_group(frame(5, br#"{"n":3}"#)).unwrap();
+				let group = track.append_group(frame(5, br#"{"n":3}"#)).unwrap();
 				assert!(matches!(read(&mut consumer, skip), Poll::Ready(Ok(Some(v))) if v.value == json!({ "n": 3 })));
+				assert_eq!(consumer.position(), Some(Position::group(group.start)));
 			}
 		}
 	}

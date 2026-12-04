@@ -106,6 +106,11 @@ extension Json {
             ffi = try MoqJsonSnapshotConsumer(broadcast: broadcast.ffi, name: name, config: config)
         }
 
+        /// The group and frame of the last state yielded, or `nil` before a yield or after cancellation.
+        public func position() -> Position? {
+            ffi.position()
+        }
+
         /// The next state in order, or `nil` once the track ends or is closed.
         public func next() async throws -> Timed<Value>? {
             try Timed(try await ffi.next())

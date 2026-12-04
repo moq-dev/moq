@@ -41,6 +41,7 @@ from . import publish, subscribe
 from ._records import Timestamp
 from ._stream import _Stream
 from .publish import BroadcastProducer, TrackDemand
+from .types import Position
 
 __all__ = [
     "SnapshotConsumer",
@@ -159,6 +160,10 @@ class SnapshotConsumer(_Stream[Timed]):
     ) -> None:
         config = MoqJsonSnapshotConsumerConfig(priority=priority, delay=delay)
         self._inner = MoqJsonSnapshotConsumer(broadcast._inner, name, config)
+
+    def position(self) -> Position | None:
+        """The group and frame of the last state yielded, or ``None`` before a yield or after cancellation."""
+        return self._inner.position()
 
     async def _next(self) -> Timed | None:
         return Timed._from_ffi(await self._inner.next())
