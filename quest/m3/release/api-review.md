@@ -110,6 +110,13 @@ equal even across changes to the Linux API. Compare the renamed
 `kuic-sock` to the published `moq-sock` source. Compare both QMux
 packages to their final registry baselines after both publishers freeze.
 
+Second interim checkpoint (2026-12-03): [main at 480f1cb712](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef5811ae0f783a9b89fcca3433).
+The draft review covers everything through it, and pre-reviewed the last m2
+API PRs (abort_at, claim identity, cache-gap soundness, lite-05/06 FETCH
+removal). The final pass starts its source diff here instead. `kodecs-*`
+crates now publish from moq-dev/kodecs, so `just api-diff` here no longer
+sees VA-API or H.265: review their API in that repository.
+
 The [maintainer's December 2 decision](https://github.com/moq-dev/moq/pull/10380#issuecomment-7362170249)
 approved five changes before 0.22.0. The [m2 planning PR](https://github.com/moq-dev/moq/pull/10396)
 assigns the implementation work.
