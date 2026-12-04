@@ -2558,6 +2558,23 @@ async function idleBut(keys: bigint[], evicted: bigint[]) {
 	return { producer, clock };
 }
 
+// Assert the cache keeps the groups at `keys` but those in `evicted`, so a test of what outlives an
+// eviction first proves the eviction happened.
+function expectEvicted(producer: TrackProducer, keys: bigint[], evicted: bigint[]) {
+	for (const key of keys) {
+		expect([key, hooks.producerHoldsGroup(producer, key)]).toEqual([key, !evicted.includes(key)]);
+	}
+}
+
+// Whether the cache keeps group `key` in any state, an aborted one included, which `cachedGroup`
+// never offers.
+function keeps(producer: TrackProducer, key: bigint): boolean {
+	const probe = producer.subscribe();
+	const landed = hooks.landed(probe, key, key + 1n);
+	probe.close();
+	return landed !== undefined;
+}
+
 // A group stays stale once the cache lets its successor go: the one gone still bounds its reach
 // and starts its wall clock, rather than the next group the cache happens to keep. Mirrors the
 // Rust `an_evicted_successor_still_bounds_the_reach`.
@@ -2569,6 +2586,7 @@ test("an evicted successor still bounds the reach", async () => {
 		const { producer, clock } = await idleBut([0n, 1000n], evicted);
 		try {
 			for (const key of [5000n, 6000n]) putGroup(producer, key, Number(key));
+			expectEvicted(producer, [0n, 1000n], evicted);
 			const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(2000) } }));
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
@@ -2587,6 +2605,7 @@ test("an evicted successor past an unserved one still bounds the reach", async (
 		const { producer, clock } = await idleBut([0n, 1000n, 2000n, 3000n], evicted);
 		try {
 			putGroup(producer, 4000n, 4000);
+			expectEvicted(producer, [0n, 1000n, 2000n, 3000n], evicted);
 			const subscriber = producer.subscribe(
 				withMax({ ranges: [{ end: 0n }, { start: 3000n }], delay: { max: Duration.millis(500) } }),
 			);
@@ -2624,6 +2643,7 @@ test("a join ignores an evicted older group running past the edge", async () => 
 			reader.close();
 			clock.set(10_000 + CACHE_WINDOW_MS + 200);
 			putGroup(producer, 3001n, 3001);
+			expectEvicted(producer, [1000n, 2000n, 3000n], evicted ? [1000n] : []);
 			const subscriber = producer.subscribe({
 				ranges: [{ start: { live: { min: Duration.millis(500), max: null } } }],
 			});
@@ -2648,6 +2668,7 @@ test("a local time start ignores an older group kept past an evicted one", async
 		const { producer, clock } = await idleBut([1000n, 2000n], evicted);
 		try {
 			putGroup(producer, 3000n, 3000);
+			expectEvicted(producer, [1000n, 2000n], evicted);
 			const subscriber = producer.subscribe({ ranges: [{ start: 2500n }] });
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
@@ -2687,6 +2708,7 @@ test("a join after the end measures an evicted edge", async () => {
 			const subscriber = producer.subscribe({
 				ranges: [{ start: { live: { min: Duration.millis(1500), max: null } } }],
 			});
+			expectEvicted(producer, keys, evicted);
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
 			producer.close();
@@ -2715,11 +2737,12 @@ test("an evicted successor with unread frames still starts the wall clock", asyn
 			stale = true;
 			return err;
 		});
-		write(); // the successor, left unread
+		const successor = write(); // left unread
 		await settle();
-		// A later live edge, so the successor ages out of the cache.
-		await clock.advanceTo(20_000);
+		// A later live edge past the cache window, so the successor ages out of the cache.
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 10_000);
 		write();
+		expect(hooks.producerHoldsGroup(producer, successor)).toBe(false);
 
 		await clock.advanceTo(10_000 + budget - 1);
 		expect(stale).toBe(false);
@@ -2765,6 +2788,8 @@ test("a failed successor hands the wall clock on after the cache evicts it", asy
 		// Frozen media time, presenting at its key, so only the wall clock convicts.
 		live.writeFrame({ payload: enc.encode("y"), timestamp: Timestamp.fromMillis(Number(live.start)) });
 		live.finish();
+		// An aborted group is no cache hit, so ask for what the cache keeps of it.
+		expect(hooks.landed(track, failed.start, failed.start + 1n)).toBeUndefined();
 
 		await clock.advanceTo(10_000 + budget + 1);
 		expect(stale).toBe(false);
@@ -2821,6 +2846,7 @@ test("a live track retains its newest closed group through idle expiry", async (
 		}
 		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 200);
 		const replay = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+		expectEvicted(producer, [1n, 2n], [1n]);
 		expect(replay.tryRecvGroup()?.start).toBe(2n);
 		expect(replay.tryRecvGroup()).toBeUndefined();
 		replay.close();
@@ -3003,6 +3029,7 @@ test("retention pruning preserves clean EOF for a drained mirror", async () => {
 		producer.close();
 		clock.set(10_000 + CACHE_WINDOW_MS + 200);
 		producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+		expectEvicted(producer, [source.start], [source.start]);
 
 		expect(await group.readFrame()).toBeUndefined();
 		expect(await group.closed).toBeNull();
@@ -4243,7 +4270,7 @@ test("a group aborted before the end is declared still holds it once reclaimed",
 		head.abort();
 		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
 		await settle();
-		expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+		expect(keeps(producer, 0n)).toBe(false);
 
 		producer.finishAt({ group: 2n, frame: 0 });
 		await settle();
@@ -4272,6 +4299,7 @@ test("a resolved cut releases the end", async () => {
 				last.finish();
 				head.abort();
 				if (reclaimed) await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+				expect([resolve, reclaimed, keeps(producer, 0n)]).toEqual([resolve, reclaimed, !reclaimed]);
 				producer.finishAt({ group: 2n, frame: 0 });
 				await settle();
 				expect(producer.closed.peek()).toBeUndefined();
@@ -5230,7 +5258,8 @@ test("a mid-group end survives eviction and a filtered late reader", async () =>
 		group.finish();
 		producer.finish();
 		producer.close();
-		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 1);
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		expectEvicted(producer, [5n], [5n]);
 		expect(await producer.subscribe().largest()).toEqual({ group: 5n, frame: 4 });
 		// The cap excludes the only group, so nothing is within it.
 		const reader = producer.subscribe().withRange({ end: { excluded: 5n } });
@@ -5872,6 +5901,7 @@ test("an evicted group still fills a pending tail", async () => {
 		}
 		clock.set(CACHE_WINDOW_MS + 1000);
 		write(2n);
+		expectEvicted(producer, [0n, 1n, 2n], [0n, 1n]);
 		// A late subscriber replays only what the cache still holds.
 		expect(producer.subscribe({ ranges: [{}] }).tryRecvGroup()?.start).toBe(2n);
 		expect((await reader.recvGroup())?.start).toBe(2n);
@@ -7827,6 +7857,7 @@ test("local group finishAt skips its span while cached and preserves it on evict
 			const trigger = hooks.createEmpty(producer, 21n);
 			trigger.writeFrame(textFrame("z", Timestamp.unscaled(21n)));
 			trigger.finish();
+			expectEvicted(producer, [10n, 20n, 21n], [10n, 20n]);
 
 			const after = producer.subscribe({ ranges: [{ start: 11n, end: 19n }] });
 			expect(await after.recvGroup()).toBeUndefined();
