@@ -603,6 +603,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added `transport.sentBytes` and `transport.uptime`.
+- `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.

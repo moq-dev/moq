@@ -1166,17 +1166,73 @@ fn report_read(report: &moq_mux::report::Received, last: &mut moq_audio::decode:
 	delta.bytes = now.bytes.saturating_sub(last.bytes);
 	delta.decoded = now.decoded.saturating_sub(last.decoded);
 	delta.errors = now.errors.saturating_sub(last.errors);
-	delta.arrival = now.arrival.clone();
+	// Only a packet read moves the arrival, so another reader's newer one is never replaced by this
+	// reader's older one.
+	if delta.frames != 0 {
+		delta.arrival = now.arrival.clone();
+	}
 	report.add(&delta);
 	*last = now;
 }
 
-/// Add the underruns a sink counted since `last` to its rendition's feedback.
-fn report_played(report: &moq_mux::report::Received, last: &mut u64, now: moq_audio::playback::Stats) {
-	let mut delta = hang::echo::Rendition::default();
-	delta.underruns = now.underruns.saturating_sub(*last);
-	report.add(&delta);
-	*last = now.underruns;
+/// A sink whose underruns reach its rendition's feedback: folded in after each write, on the
+/// report interval while it waits for media, and when it goes, however the track ends.
+struct Reported<S: Sink> {
+	/// `None` only once [`into_inner`](Self::into_inner) took it.
+	sink: Option<S>,
+	report: Option<Arc<moq_mux::report::Received>>,
+	/// The sink's underruns as of the last fold.
+	underruns: u64,
+}
+
+impl<S: Sink> Reported<S> {
+	fn new(sink: S, report: Option<Arc<moq_mux::report::Received>>) -> Self {
+		Self {
+			sink: Some(sink),
+			report,
+			underruns: 0,
+		}
+	}
+
+	/// Add the underruns the sink counted since the last fold.
+	fn fold(&mut self) {
+		let (Some(report), Some(sink)) = (&self.report, &self.sink) else {
+			return;
+		};
+		let underruns = sink.stats().underruns;
+		let mut delta = hang::echo::Rendition::default();
+		delta.underruns = underruns.saturating_sub(self.underruns);
+		if delta.underruns != 0 {
+			report.add(&delta);
+		}
+		self.underruns = underruns;
+	}
+
+	/// Fold what is left and hand the sink over.
+	fn into_inner(mut self) -> S {
+		self.fold();
+		self.sink.take().expect("taken only here")
+	}
+}
+
+impl<S: Sink> std::ops::Deref for Reported<S> {
+	type Target = S;
+
+	fn deref(&self) -> &S {
+		self.sink.as_ref().expect("taken only on the way out")
+	}
+}
+
+impl<S: Sink> std::ops::DerefMut for Reported<S> {
+	fn deref_mut(&mut self) -> &mut S {
+		self.sink.as_mut().expect("taken only on the way out")
+	}
+}
+
+impl<S: Sink> Drop for Reported<S> {
+	fn drop(&mut self) {
+		self.fold();
+	}
 }
 
 /// Play a track until it ends, or until `retired` resolves, which ends it where
@@ -1223,7 +1279,7 @@ async fn play_audio<O: Output>(
 	// must fit from setup. An estimated target moves: update the callback's
 	// target on each write and let it stretch received PCM to converge.
 	input.latency = latency;
-	let mut sink = speaker.sink(input.clone())?;
+	let mut sink = Reported::new(speaker.sink(input.clone())?, report.clone());
 
 	// One sample across every channel, the unit a write has to stay aligned to.
 	let stride = channels as usize * size_of::<f32>();
@@ -1431,8 +1487,6 @@ async fn play_audio<O: Output>(
 		}
 	};
 	let play = async {
-		// The underruns the current sink counted, as of the last write.
-		let mut underruns = 0;
 		let mut catalog = stated.clone();
 		// Sleep until `deadline`, recomputing it whenever the shared or the catalog delay
 		// changes, so a change while asleep never leaves audio on a stale deadline.
@@ -1474,10 +1528,13 @@ async fn play_audio<O: Output>(
 				let seen = schedule.delay();
 				tokio::select! {
 					() = arrived.notified() => {}
+					// A speaker running dry while nothing arrives reaches the feedback as it reports.
+					() = kio::clock::sleep(crate::report::INTERVAL), if report.is_some() => sink.fold(),
 					// No write may come to carry a delay change, so the speaker follows it now.
 					_ = role.delay_changed(seen) => {
 						steer(wrote);
-						sink.set_latency(target(&sink))?;
+						let latency = target(&sink);
+						sink.set_latency(latency)?;
 						if let Some((_, end)) = wrote {
 							anchor(&mut sink, end);
 						}
@@ -1553,16 +1610,12 @@ async fn play_audio<O: Output>(
 			// timeline region the player skipped.
 			if timing.reset_sink {
 				silent = false;
-				if let Some(report) = &report {
-					report_played(report, &mut underruns, sink.stats());
-				}
-				underruns = 0;
 				drop(sink);
 				// The media either side of the break is unrelated, so its arrivals
 				// stop holding the clock and the playhead starts over.
 				role.reset();
 				playhead.restart();
-				sink = speaker.sink(input.clone())?;
+				sink = Reported::new(speaker.sink(input.clone())?, report.clone());
 				fresh = true;
 			}
 
@@ -1608,7 +1661,8 @@ async fn play_audio<O: Output>(
 			// Convergence is the callback's: it slows down when its buffer runs low and
 			// catches up with the clock once it holds more than its target, and only
 			// skips what trails the clock past what the subscription still delivers.
-			sink.set_latency(target(&sink))?;
+			let latency = target(&sink);
+			sink.set_latency(latency)?;
 
 			// The packet pays for the channel count; the catalog cannot allocate
 			// a duration's worth of silence before any samples arrive.
@@ -1625,9 +1679,7 @@ async fn play_audio<O: Output>(
 				quiet -= frames as u64;
 			}
 			let written = sink.write(&frame.data)?;
-			if let Some(report) = &report {
-				report_played(report, &mut underruns, sink.stats());
-			}
+			sink.fold();
 			anchor(&mut sink, timing.end);
 			let trimmed = written.dropped_sample_frames as u64;
 			if trimmed > 0 {
@@ -1667,10 +1719,7 @@ async fn play_audio<O: Output>(
 			}
 		}
 
-		if let Some(report) = &report {
-			report_played(report, &mut underruns, sink.stats());
-		}
-		Ok::<_, anyhow::Error>(sink)
+		Ok::<_, anyhow::Error>(sink.into_inner())
 	};
 	let (_, sink) = tokio::try_join!(receive, play)?;
 	Ok(sink)
@@ -1726,6 +1775,39 @@ mod tests {
 	use moq_net::frame::Frame;
 
 	use super::*;
+
+	/// A sink's underruns reach the feedback however it goes: on a fold, dropped as a cancelled
+	/// track drops it mid-stall, and handed over at the track's end.
+	#[tokio::test(start_paused = true)]
+	async fn a_sinks_underruns_reach_the_feedback_however_it_goes() {
+		let recorder = crate::play::fake::Recorder::default();
+		let report = Arc::new(moq_mux::report::Received::default());
+		let underruns = || report.stats().underruns;
+
+		let mut sink = Reported::new(
+			recorder.sink(moq_audio::playback::Input::default()).unwrap(),
+			Some(report.clone()),
+		);
+		(*sink).underruns = 1;
+		sink.fold();
+		sink.fold();
+		assert_eq!(underruns(), 1, "a fold adds only what is new");
+		(*sink).underruns = 3;
+		drop(sink);
+		assert_eq!(underruns(), 3, "a dropped sink folds what it counted since");
+
+		let mut sink = Reported::new(
+			recorder.sink(moq_audio::playback::Input::default()).unwrap(),
+			Some(report.clone()),
+		);
+		(*sink).underruns = 2;
+		let _sink = sink.into_inner();
+		assert_eq!(
+			underruns(),
+			5,
+			"a new sink counts from zero, and is folded when handed over"
+		);
+	}
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
 	fn oriented() -> hang::catalog::Video {

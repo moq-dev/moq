@@ -18,7 +18,7 @@ use moq_tokio::connection::Monitor;
 use tokio::io::AsyncWriteExt;
 
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
-const INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 
 /// Lines `export echo` queues for stdout before its readers wait for it to catch up.
 const LINES: usize = 64;

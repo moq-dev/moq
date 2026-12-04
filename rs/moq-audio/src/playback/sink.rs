@@ -117,8 +117,6 @@ impl Write {
 	}
 }
 
-/// One stream of PCM being played, mixed with every other sink on the device.
-///
 /// What a [`Sink`] has played, cumulative for its life.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -127,6 +125,8 @@ pub struct Stats {
 	pub underruns: u64,
 }
 
+/// One stream of PCM being played, mixed with every other sink on the device.
+///
 /// Write decoded samples with [`write`](Self::write), then [`finish`](Self::finish)
 /// to play the tail or drop the sink to stop immediately.
 /// Writes are cheap and never block on the device: they remix to the device's
