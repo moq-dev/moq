@@ -38,17 +38,8 @@ impl<T> Slots<T> {
 		self.slots.get_mut(&key)
 	}
 
-	#[cfg(test)]
-	pub fn len(&self) -> usize {
-		self.slots.len()
-	}
-
 	pub fn is_empty(&self) -> bool {
 		self.slots.is_empty()
-	}
-
-	pub fn clear(&mut self) {
-		self.slots.clear();
 	}
 
 	pub fn values(&self) -> btree_map::Values<'_, u64, T> {
