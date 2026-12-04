@@ -2925,6 +2925,13 @@ class Reader implements ResumeSource {
 		return serving && hooks.servingEnd(serving.sub);
 	}
 
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined {
+		this.sync();
+		const end = this.#learnEnd();
+		return end && finalKey(end);
+	}
+
 	async finished(): Promise<track.Position> {
 		for (;;) {
 			this.sync();

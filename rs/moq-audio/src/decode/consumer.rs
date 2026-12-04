@@ -1590,7 +1590,7 @@ mod tests {
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		let writer = track.requests();
 		let group = writer.create_group(legacy(timestamp, payload)).unwrap();
-		writer.drop_groups(from..group.start);
+		writer.drop_groups(from..group.start).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -1603,7 +1603,7 @@ mod tests {
 		let lost = writer
 			.create_group(moq_net::frame::Frame::new(lost, Bytes::new()))
 			.unwrap();
-		writer.drop_groups(lost.start..lost.start + 1);
+		writer.drop_groups(lost.start..lost.start + 1).unwrap();
 		writer
 			.create_group(legacy(timestamp, payload))
 			.unwrap()
@@ -2076,7 +2076,7 @@ mod tests {
 							let group = writer
 								.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
 								.unwrap();
-							writer.drop_groups(0..group.start);
+							writer.drop_groups(0..group.start).unwrap();
 							group
 						}
 						false => track

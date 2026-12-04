@@ -659,7 +659,7 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.requests().drop_groups(0..start);
+				self.track.requests().drop_groups(0..start)?;
 			}
 			let group = self
 				.track

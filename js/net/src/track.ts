@@ -1643,6 +1643,18 @@ export class Producer {
 				return opened(group, () => group.createFrame(info));
 			},
 			dropGroups: (start, end) => {
+				// Nothing at or past the declared end exists to give up, refused as a write there is. A
+				// copy forgets a wire verdict there instead (see `#drop`), since refusing it would fail the
+				// session every broadcast on it shares.
+				const declared = this.#state.end.peek();
+				if (start < end && declared !== undefined && end > finalKey(declared.at)) {
+					throw new Error(
+						`groups ${start}..${end} reach past the track's end ${declared.at.group}/${declared.at.frame}`,
+					);
+				}
+				// A closed track records nothing, as the Rust `drop_local`, so readers still draining it
+				// see no new gap.
+				if (this.#state.closed.peek() !== undefined) return;
 				this.#keepSettled(start, end);
 				this.#drop(start, end, dropHole(), true);
 			},
@@ -2240,6 +2252,9 @@ export class Producer {
 	// also ends the groups still arriving in it with its error, so their readers settle now
 	// rather than once the stream's reset lands. A skip names nothing produced.
 	#drop(start: bigint, end: bigint, hole: Hole, open = false): Run[] {
+		// Nothing at or past the end exists to give up, and a reader would ask for it again.
+		const declared = this.#state.end.peek()?.at;
+		if (hole.reason !== "skip" && declared !== undefined) end = min(end, finalKey(declared));
 		if (start >= end) return [];
 		const skipped =
 			hole.reason === "skip"
@@ -2286,17 +2301,20 @@ export class Producer {
 			if (entry.group.closed.peek() === undefined)
 				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
-		if (this.#wire) {
+		// Nothing at or past the end exists to ask for.
+		const declared = this.#state.end.peek()?.at;
+		const lost = declared === undefined ? end : min(end, finalKey(declared));
+		if (this.#wire && start < lost) {
 			this.#wire.dropped ??= [];
 			const dropped = this.#wire.dropped;
-			insertRun(dropped, start, end);
+			insertRun(dropped, start, lost);
 			if (dropped.length > MAX_RUNS) dropped.shift();
 		}
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
 		// the feed for one looks again, rather than on its next change.
-		for (const sink of this.#sinks) {
-			lose(sink, start, end);
+		for (const sink of start < lost ? this.#sinks : []) {
+			lose(sink, start, lost);
 			if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
 		}
 		this.#endLargest();
@@ -3427,13 +3445,32 @@ export class Producer {
 	 * at or past it is refused. Unlike {@link close} it is not terminal: call `close()` once
 	 * the remaining groups are written. Readers end once the live edge reaches the end's
 	 * group, independently of closure. Throws if the track is closed, already has an end, or
-	 * `end` would orphan a group or frame already produced.
+	 * `end` would orphan a group or frame already produced or sit at or below a group
+	 * {@link Requests.dropGroups} gave up. Use {@link finish} to end at the live edge, or past it
+	 * when {@link Requests.dropGroups} gave up a higher group.
 	 */
 	finishAt(end: Position): void {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		const declared = this.#state.end.peek()?.at;
 		if (declared !== undefined) throw new Error(`track already ends at ${declared.group}/${declared.frame}`);
+		this.#refuseDropsPast(end);
 		this.#declareEnd(end, "local");
+	}
+
+	// This track's own publisher gave up a group at or past `end` with `Requests.dropGroups`, so
+	// the end contradicts it. Every other drop there is forgotten instead (see `#declareEnd`): a
+	// copy's wire verdict, since refusing it would fail the session every broadcast on it shares,
+	// and a fill's miss, which answers a reader that asked past what the source had. The
+	// publisher's own drops at or past an end above the newest group are in `#produced` (see
+	// `#keepSettled`), while a fill's are not. Mirrors the Rust `refuse_dropped_past`.
+	#refuseDropsPast(end: Position): void {
+		if (this.#copy) return;
+		const final = finalKey(end);
+		const own = (start: bigint, end: bigint) => this.#produced.some((run) => run.start < end && start < run.end);
+		const past = this.#state.drops.overlapping(final, UNBOUNDED);
+		if (past.some((run) => run.reason !== "skip" && own(max(run.start, final), run.end))) {
+			throw new ProtocolViolation(`track end ${end.group}/${end.frame} is below a group the publisher dropped`);
+		}
 	}
 
 	// The wire's end: repeating it is a no-op, and a mid-group end may refine the group
@@ -3613,6 +3650,12 @@ export class Producer {
 		const cut = frame === 0 ? undefined : this.#cached.get(group)?.group;
 		if (cut) hooks.limitGroup(cut, frame);
 		const declared: End = { at: { group, frame }, tail };
+		// Nothing at or past the end exists: a copy's drop or stale verdict recorded there before the
+		// end was known is forgotten, or a reader would ask for what can never arrive.
+		if (this.#wire?.dropped) this.#wire.dropped = removeRun(this.#wire.dropped, final, UNBOUNDED);
+		for (const run of [...this.#state.drops.overlapping(final, UNBOUNDED)]) {
+			if (run.reason !== "skip") this.#setDrops(max(run.start, final), run.end);
+		}
 		for (const state of [this.#state, ...this.#sinks]) state.end.set(declared);
 		this.#endLargest();
 	}
@@ -3644,8 +3687,11 @@ export class Producer {
 	}
 
 	/**
-	 * Declare the track's end after the highest key written, returning it as {@link Finished}.
-	 * A no-op once an end is declared or the track closed, so a cleanup path can finish whatever
+	 * Declare the track's end after the highest key written, or after the highest group
+	 * {@link Requests.dropGroups} gave up above it, returning it as {@link Finished}. The keys
+	 * between the highest key written and that drop that were never produced are skipped, so a
+	 * track that wrote groups 0 to 5 and dropped 8 and 9 ends at 10, with 6 and 7 skipped. A
+	 * no-op once an end is declared or the track closed, so a cleanup path can finish whatever
 	 * the track's state. A track that closed first keeps its outcome and declares no end, so its
 	 * readers' `finished()` rejects.
 	 *
@@ -3653,9 +3699,39 @@ export class Producer {
 	 * reaches it.
 	 */
 	finish(): Finished {
-		if (this.#state.end.peek() === undefined && this.#state.closed.peek() === undefined)
-			this.finishAt({ group: this.#received, frame: 0 });
+		if (this.#state.end.peek() !== undefined || this.#state.closed.peek() !== undefined) return this;
+		// Past the publisher's own drop above the newest group, so it stays a gap before the end at
+		// every hop. The keys up to it the publisher never produced are skipped, as an append past
+		// them would, or a reader would wait on them while the producer is held. Mirrors the Rust
+		// `TrackState::finish_local`.
+		const next = this.#received;
+		const end = max(next, this.#ownDroppedEnd(next) ?? next);
+		this.finishAt({ group: end, frame: 0 });
+		if (end > next) {
+			const kept = this.#kept(next, end);
+			for (const run of this.#state.drops.overlapping(next, end)) insertRun(kept, run.start, run.end);
+			// Skipped outright, not through `#settleRun`: a local track keeps every drop at or above its
+			// edge, so widening `#droppedSpan` over these keys would report them lost.
+			for (const gap of runGaps(kept, next, end)) this.#drop(gap.start, gap.end, skipHole());
+		}
 		return this;
+	}
+
+	// One past the highest group at or past `from` this track's own publisher gave up with
+	// `Requests.dropGroups`: those at or above `#appended` are in `#produced` (see
+	// `#keepSettled`). Mirrors the Rust `TrackState::own_dropped_end`.
+	#ownDroppedEnd(from: bigint): bigint | undefined {
+		if (this.#copy) return undefined;
+		for (let i = this.#produced.length - 1; i >= 0; i--) {
+			const run = this.#produced[i];
+			if (run.end <= from) return undefined;
+			const own = this.#state.drops
+				.overlapping(max(run.start, from), run.end)
+				.filter((drop) => drop.reason !== "skip");
+			const last = own.at(-1);
+			if (last) return min(last.end, run.end);
+		}
+		return undefined;
 	}
 
 	/**
@@ -7436,8 +7512,16 @@ export class Subscriber {
 		}
 	}
 
+	// The first group the track's declared end excludes whole, undefined while it is open ended.
+	#finalKey(): bigint | undefined {
+		if (this.#resume) return this.#resume.finalKey();
+		const end = this.#state.end.peek()?.at;
+		return end && finalKey(end);
+	}
+
 	// The synchronous half of #nextItem: the next group, or a gap the read gave up on below it,
-	// as the Rust `Ordered::poll_item` merges them. Every gap goes out before the end.
+	// as the Rust `Ordered::poll_item` merges them. Every gap below the declared end goes out
+	// before the end.
 	#tryItem(): ItemRecv {
 		let items = this.#items;
 		if (!items) {
@@ -7447,6 +7531,11 @@ export class Subscriber {
 		}
 		const read = this.#readHeld(items);
 		this.#findGaps(items);
+		// No group exists at or past the declared end, so no gap there is owed: a drop the publisher
+		// recorded there before it finished goes unreported, as a peer past its SUBSCRIBE_END never
+		// names one.
+		const final = items.gaps.length > 0 ? this.#finalKey() : undefined;
+		if (final !== undefined) cutRun(items.gaps, final, UNBOUNDED);
 		switch (read.kind) {
 			case "group": {
 				const key = read.group.start;
@@ -7465,7 +7554,8 @@ export class Subscriber {
 				this.#fold(this.#delivered.runEnd(0n) ?? 0n);
 				return read;
 			}
-			// Every gap goes out before the end, but none past a group still held.
+			// Every gap below the declared end goes out before the end, but none past a group still
+			// held.
 			case "done":
 			case "error": {
 				const lowest = this.#lowestGap(items);
