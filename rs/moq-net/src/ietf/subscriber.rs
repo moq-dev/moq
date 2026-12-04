@@ -6076,6 +6076,9 @@ impl LearnTrackStatus {
 						return asked.reject(err);
 					}
 					self.queue_fills(&asked, this, broadcast_path, track_name, group_fetches, waiter);
+					// Drained first: the fetches run here, so one answering as it ends still
+					// wins below.
+					let drained = this.poll_drain(group_fetches, waiter).is_ready();
 					match fetched.poll(waiter) {
 						Poll::Ready(Ok(ok)) => {
 							// Refused, as above, when it needs a property we do not understand.
@@ -6092,19 +6095,17 @@ impl LearnTrackStatus {
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
 							return Poll::Ready(Ok(Self::accept(this, asked, ok)));
 						}
-						_ => {
-							// The session ending fails it with the session's reason, as while the
-							// status was pending, not the refusal.
-							if let Poll::Ready(closed) = this.session.poll_closed(waiter) {
-								return asked.reject(this.version.transport_error(closed));
-							}
-							// Every fetch ended without a FETCH_OK.
-							if this.poll_drain(group_fetches, waiter).is_ready() {
-								return asked.reject(err);
-							}
+						_ if !drained => {
 							self.step = LearnStep::Fetching { asked, err, fetched };
 							return Poll::Pending;
 						}
+						// Every fetch ended without a FETCH_OK, or the session did. The session is
+						// read last, so its ending fails it with the session's reason, as while the
+						// status was pending, not the refusal.
+						_ => match this.session.poll_closed(waiter) {
+							Poll::Ready(closed) => return asked.reject(this.version.transport_error(closed)),
+							Poll::Pending => return asked.reject(err),
+						},
 					}
 				}
 				LearnStep::Done => return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
