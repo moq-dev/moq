@@ -249,8 +249,6 @@ interface SubscribeEntry {
 	// range. And the track's exclusive end, once SUBSCRIBE_END declares it.
 	start?: bigint | null;
 	end?: bigint;
-	// Lite-05: the cause its SUBSCRIBE_END carried, declared with the end once the tail settles.
-	endCause?: Error;
 	// The ranges on the wire by Range ID (lite-07), which each update edits.
 	live: LiveRanges;
 	// Where each live range's SUBSCRIBE_START says it starts on lite-07, by Range
@@ -1665,7 +1663,6 @@ export class Subscriber {
 			// subscription nobody wants anymore is a released copy, not finished content.
 			if (tailSettled) {
 				if (entry.feedEnded?.peek() === undefined) entry.feedEnded?.set("ended");
-				this.#endLite05(entry);
 				if (entry.stream.kind === "finished") producer.finish();
 				hooks.settleTail(producer);
 				entry.fills?.finishFeed();
@@ -2931,13 +2928,6 @@ export class Subscriber {
 			} else if ("end" in resp) {
 				if (entry.end !== undefined) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				entry.end = resp.end.group;
-				// lite-05 specified an inclusive end, and @moq/net 0.1.3 to 0.1.9 sent one, so an
-				// early end would refuse a final group still in flight: it is declared once the tail
-				// settles (see `#endLite05`). Later drafts made it exclusive.
-				if (this.version === Version.DRAFT_05) {
-					entry.endCause = resp.end.cause();
-					continue;
-				}
 				// A local close can win the race with the response; there is nothing left to end.
 				if (hooks.trackReleased(entry.track).peek() !== undefined) continue;
 				try {
@@ -2945,7 +2935,13 @@ export class Subscriber {
 					// at a hole below the end until the tail settles.
 					hooks.endTrack(entry.track, { group: entry.end, frame: 0 }, resp.end.cause());
 				} catch (err) {
-					throw new ProtocolViolation(`invalid SUBSCRIBE_END: ${reason(error(err))}`);
+					// lite-05 specified an inclusive end, and @moq/net 0.1.3 to 0.1.9 sent one, so
+					// there an end below a received group only costs the early boundary: the FIN
+					// still finishes the track. Later drafts made it exclusive.
+					if (this.version !== Version.DRAFT_05) {
+						throw new ProtocolViolation(`invalid SUBSCRIBE_END: ${reason(error(err))}`);
+					}
+					console.warn(`invalid SUBSCRIBE_END: ${reason(error(err))}`);
 				}
 				// Lite-07 keeps the stream open past SUBSCRIBE_END: FIN once the tail settles,
 				// and the publisher's FIN in reply ends this loop.
@@ -3066,27 +3062,6 @@ export class Subscriber {
 			entry.fills?.finishFeed();
 			entry.feedEnded?.set("ended");
 			return;
-		}
-	}
-
-	// Declare a lite-05 SUBSCRIBE_END, which may be inclusive, once the tail drained. A copy that
-	// reached the group below it (or an end of 0) reads it as exclusive, so a complete feed forwards
-	// the end it was given; otherwise it ends just past the group named, which stays fetchable
-	// upstream. A higher group received ends the track at the highest instead. Mirrors the Rust
-	// `TrackRun` drain of a finished lite-05 feed.
-	#endLite05(entry: SubscribeEntry): void {
-		const end = entry.end;
-		if (this.version !== Version.DRAFT_05 || end === undefined) return;
-		if (hooks.trackReleased(entry.track).peek() !== undefined) return;
-		const largest = entry.track.largest()?.group;
-		const reached = largest !== undefined && largest + 1n >= end;
-		const at = end === 0n || reached ? end : end + 1n;
-		// A group at or past it ends the track at the highest, which the finish declares.
-		if (largest !== undefined && largest >= at) return;
-		try {
-			hooks.endTrack(entry.track, { group: at, frame: 0 }, entry.endCause);
-		} catch (err) {
-			console.warn(`invalid SUBSCRIBE_END: ${reason(error(err))}`);
 		}
 	}
 
@@ -3607,7 +3582,8 @@ export class Subscriber {
 
 		try {
 			// The publisher contradicted its own end, which no later group can repair. lite-05
-			// specified an inclusive end, so its last group lands on it: that end waits for the tail.
+			// specified an inclusive end, so its last group lands on it: the write below drops
+			// only that group there.
 			if (entry.end !== undefined && group.key >= entry.end && this.version !== Version.DRAFT_05) {
 				const violation = new ProtocolViolation(
 					`group ${group.key} is at or past the declared end ${entry.end}`,
