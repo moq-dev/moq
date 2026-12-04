@@ -429,7 +429,7 @@ struct Track {
 	timing: Timing,
 	/// The receiver's buffers for an audio or verbatim track; video's come from [`Timing`].
 	buffer: Option<Buffer>,
-	/// The output pads to a multiplex rate, which times each packet exactly ([`Self::fit`]).
+	/// The tables lead a multiplex rate, so the schedule times each packet exactly ([`Self::fit`]).
 	padded: bool,
 	/// The audio frames muxed into a PES that has yet to go out.
 	pack: Option<Pack>,
@@ -1640,6 +1640,15 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
+	/// Lead the tables with `rate`, which the schedule pads to once they go out, and pack each
+	/// track's PESs for it ([`Track::fit`]). Returns whether it changed.
+	fn lead_rate(&mut self, rate: Option<u64>) -> bool {
+		for track in self.tracks.values_mut() {
+			track.padded = rate.is_some();
+		}
+		std::mem::replace(&mut self.led_rate, rate) != rate
+	}
+
 	fn new(mut source: crate::Source, catalog: S, delay: Duration) -> Self {
 		source.isolate();
 		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
@@ -1765,10 +1774,7 @@ where
 		}
 		self.program.mux_rate_override = Some(mux_rate);
 		self.program.mux_rate = sanitize_mux_rate(mux_rate);
-		for track in self.program.tracks.values_mut() {
-			track.padded = self.program.mux_rate.is_some();
-		}
-		self.program.led_rate = self.program.mux_rate;
+		self.program.lead_rate(self.program.mux_rate);
 		self.program.schedule.set_rate(self.program.mux_rate);
 		self
 	}
@@ -2493,7 +2499,7 @@ where
 			self.program.revised = true;
 		}
 		if self.program.psi.is_none() {
-			self.program.led_rate = self.program.mux_rate;
+			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
 		}
 
@@ -2784,7 +2790,8 @@ where
 			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
 		for (name, track) in self.program.tracks.iter_mut() {
-			track.padded = self.program.mux_rate.is_some();
+			// A new track packs for the rate the tables lead, as the others do.
+			track.padded = self.program.led_rate.is_some();
 			if let Some(buffer) = track
 				.buffer
 				.as_mut()
@@ -3772,7 +3779,7 @@ where
 				self.program.mux_rate
 			}
 		};
-		if std::mem::replace(&mut self.program.led_rate, rate) != rate {
+		if self.program.lead_rate(rate) {
 			let buffers: Vec<_> = self
 				.program
 				.tracks
