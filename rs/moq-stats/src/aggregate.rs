@@ -1255,15 +1255,17 @@ fn advance<S: Shape>(
 		}
 
 		match &mut node.reader {
+			// Take a surviving offer now rather than wait on a retry, or the lookup a
+			// withdrawn retry became, that may stay pending.
+			Reader::Resolving(_) | Reader::Retrying { .. }
+				if node.listing.as_ref().is_some_and(|listing| listing.offered.is_some()) =>
+			{
+				node.reader = Reader::Waiting;
+			}
 			// Subscribe the failed track again through the fresh resolution. The
 			// current listing keeps reporting offers, where a new one would first
 			// replay its inventory as if it were news.
 			Reader::Retrying { pending, .. } if node.listing.is_some() => {
-				// Take a fresh offer now rather than wait on a retry that may stay pending.
-				if node.listing.as_ref().is_some_and(|listing| listing.offered.is_some()) {
-					node.reader = Reader::Waiting;
-					continue;
-				}
 				let result = match pending.poll_ok(waiter) {
 					Poll::Ready(result) => result,
 					Poll::Pending => return changed,
@@ -1995,6 +1997,34 @@ mod tests {
 		assert!(
 			requests.poll_requested_track(&waiter).is_ready(),
 			"the offer waited on the retry"
+		);
+	}
+
+	#[test]
+	fn a_replacement_offered_as_the_retried_track_is_withdrawn_is_taken_at_once() {
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		// A claim that never answers keeps the retry's resolution pending.
+		let options = origin::RouteOptions::default().with_identity("a".parse().unwrap(), 0);
+		let _claim = origin.claim(".stats/node", options).unwrap();
+		let origin = origin.consume();
+		let old = broadcast::Producer::new(broadcast::Info::default());
+		let mut requests = old.requests();
+		let (mut node, lister, track) = failed_listed_read(&origin, &old);
+		let (config, waiter, mut totals) = (Default::default(), Waiter::noop(), BTreeMap::new());
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(matches!(node.reader, Reader::Retrying { .. }));
+
+		let next: Arc<str> = crate::bucket_track(
+			Path::from_static("acme"),
+			&"01900000-0000-7000-8000-000000000100".parse().unwrap(),
+		)
+		.into();
+		lister.add(next, timed()).unwrap();
+		lister.remove(broadcast::Kind::Track, track).unwrap();
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(
+			requests.poll_requested_track(&waiter).is_ready(),
+			"the replacement waited on the lookup"
 		);
 	}
 
