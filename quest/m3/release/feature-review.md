@@ -112,7 +112,9 @@ was to ship the HLS pending-fetch scan as-is in 0.22.0. The
 with any fix going into a 0.22.x patch. The maintainer rejected making the
 measurement a cut blocker. On 2026-12-04 it judged the 76 first-parent commits
 through [`480f1cb712`](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef5811ae0f783a9b89fcca3433)
-and pre-reviewed the open m2 PRs; its open decisions are in that PR's
-`## Waiting`. Before the cut, judge only first-parent commits after
+and pre-reviewed the open m2 PRs. The maintainer settled its 13 decisions on
+2026-12-03; that PR's `## Decisions` records each, and
+[moq-dev/moq#10550](https://github.com/moq-dev/moq/pull/10550) applies the
+ones that change this repository. Before the cut, judge only first-parent commits after
 `480f1cb712` through the candidate, in every milestone, including whatever
 those PRs land as.
