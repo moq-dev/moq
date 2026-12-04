@@ -151,6 +151,9 @@ struct Track {
 	std::unique_ptr<VideoDecoder> video_decoder;
 	AudioLayout audio_layout;
 	uint64_t audio_frames = 0;
+	// Where the audio the rendition this one replaced output ends, in OBS nanoseconds, until a
+	// frame passes it.
+	std::optional<uint64_t> resume;
 
 	// Video reads encoded frames to decode here; audio reads PCM moq-audio decoded.
 	std::shared_ptr<moq::MediaTrackConsumer> consumer;
@@ -188,7 +191,7 @@ struct Connection {
 	std::shared_ptr<Track> pending_video;
 	std::shared_ptr<Track> pending_audio;
 	// Where the audio output so far ends, in OBS nanoseconds, which a replacement resumes at.
-	uint64_t audio_end = 0;
+	std::optional<uint64_t> audio_end;
 };
 
 struct moq_source {
@@ -885,18 +888,28 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	const uint64_t frames = plane / sizeof(float);
 	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
 	const uint64_t timestamp = moq_source_nanoseconds(frame.timestamp);
-	// A replacement's Latest join reaches back over audio the rendition it replaces already
-	// output, so it resumes where that ended. A frame further back than any join reaches is on
-	// a timeline that does not continue the old one, so it plays whole.
+	// A candidate's first frame commits it. Its Latest join reaches back over audio the
+	// rendition it replaces already output, so it resumes where that ended, fixed now: the old
+	// one stops here, and a replacement trailing it would otherwise never catch up. Only the
+	// same publisher continues that timeline; a restarted one starts its own.
+	if (track == conn->pending_audio) {
+		if (conn->audio && conn->audio->identity == track->identity)
+			track->resume = conn->audio_end;
+		conn->audio = std::move(conn->pending_audio);
+	}
+	// A frame further back than any join reaches is on a timeline that does not continue the
+	// old one, so it plays whole.
 	uint64_t skip = 0;
-	if (track == conn->pending_audio && conn->audio && timestamp < conn->audio_end &&
-	    conn->audio_end - timestamp <= kResumeReach) {
-		skip = std::min(frames,
-				((conn->audio_end - timestamp) * layout.sample_rate + 500'000'000) / 1'000'000'000);
-		if (skip == frames) {
-			moq_source_read_audio(ctx, conn, track);
-			return false;
+	if (track->resume) {
+		const uint64_t at = *track->resume;
+		if (timestamp < at && at - timestamp <= kResumeReach) {
+			skip = std::min(frames, ((at - timestamp) * layout.sample_rate + 500'000'000) / 1'000'000'000);
+			if (skip == frames) {
+				moq_source_read_audio(ctx, conn, track);
+				return false;
+			}
 		}
+		track->resume.reset();
 	}
 	for (uint32_t i = 0; i < layout.channels; i++)
 		audio.data[i] = frame.data.data() + i * plane + skip * sizeof(float);
@@ -907,8 +920,6 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	audio.timestamp = timestamp + skip * 1'000'000'000 / layout.sample_rate;
 	conn->audio_end = audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate;
 
-	if (track == conn->pending_audio)
-		conn->audio = std::move(conn->pending_audio);
 	if (++track->audio_frames == 1)
 		LOG_INFO("First audio frame output: %u samples, %u Hz, %u ch", audio.frames, layout.sample_rate,
 			 layout.channels);
@@ -1143,7 +1154,7 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		output.channels = layout->channels;
 		// A live player joins the playout delay plus the warmup behind the live edge instead of
 		// replaying the track's backlog. A switch's replacement reaches back over audio the
-		// rendition it replaces already output, which it drops (see moq_source_on_audio_frame).
+		// rendition it replaces already output, which it drops (see moq_source_on_audio_read).
 		output.start = moq::DecodeStart::kLatest;
 		// Follows the rendition's broadcast and track itself, like moq_source_subscribe_track.
 		track->call =

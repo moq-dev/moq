@@ -57,9 +57,6 @@ const AUDIO_SILENCE: usize = 960;
 /// hanging on the way out.
 const AUDIO_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-/// The furthest a Latest join reaches back: the longest playout delay plus the longest warmup.
-const RESUME_REACH: Duration = moq_mux::container::DELAY_MAX.saturating_mul(2);
-
 /// Everything the media task needs to fill the window and the speaker.
 #[derive(Clone)]
 pub(super) struct Media<O: Output> {
@@ -1332,6 +1329,15 @@ async fn play_audio<O: Output>(
 	let popped = tokio::sync::Notify::new();
 	let max_delay = consumer.max_delay();
 	let estimate = consumer.options().estimate;
+	// The furthest this track's Latest join reaches back: its playout delay, which an estimate
+	// keeps within DELAY_MAX, plus a warmup capped at DELAY_MAX.
+	let join_reach = consumer
+		.options()
+		.delay
+		.min
+		.unwrap_or_default()
+		.max(moq_mux::container::DELAY_MAX)
+		+ moq_mux::container::DELAY_MAX;
 	let sample_rate = consumer.sample_rate();
 	let layout = consumer.layout();
 	let channels = layout.channels();
@@ -1513,7 +1519,7 @@ async fn play_audio<O: Output>(
 			// rendition already played, so they go with its frames.
 			let event = match (event, resume) {
 				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
-					match resumed(frame, at, sample_rate, stride)? {
+					match resumed(frame, at, join_reach, sample_rate, stride)? {
 						Some(frame) => {
 							resume = None;
 							Ok(Some(moq_audio::decode::Read::Frame(frame)))
@@ -1523,7 +1529,7 @@ async fn play_audio<O: Output>(
 				}
 				(Ok(Some(moq_audio::decode::Read::Gap { .. })), Some(_)) => continue,
 				(Ok(Some(moq_audio::decode::Read::End { end, .. })), Some(at))
-					if (at.saturating_sub(RESUME_REACH)..=at).contains(&Duration::try_from(end)?) =>
+					if (at.saturating_sub(join_reach)..=at).contains(&Duration::try_from(end)?) =>
 				{
 					continue;
 				}
@@ -1824,16 +1830,17 @@ async fn play_audio<O: Output>(
 }
 
 /// `frame` with whatever starts before `at` cut off, or `None` if all of it does. A frame
-/// starting more than [`RESUME_REACH`] before `at` is on a timeline that does not continue the
-/// one `at` is on, so it plays whole.
+/// starting more than `reach` before `at` is on a timeline that does not continue the one `at`
+/// is on, so it plays whole: no join reaches back that far.
 fn resumed(
 	mut frame: moq_audio::Frame,
 	at: Duration,
+	reach: Duration,
 	sample_rate: u32,
 	stride: usize,
 ) -> anyhow::Result<Option<moq_audio::Frame>> {
 	let start = Duration::try_from(frame.timestamp)?;
-	if start >= at || start + RESUME_REACH < at {
+	if start >= at || start + reach < at {
 		return Ok(Some(frame));
 	}
 	let length = frame.data.len() / stride;
@@ -2043,7 +2050,8 @@ mod tests {
 			)
 		};
 		let at = Duration::from_millis(30_000);
-		let resume = |ms| resumed(frame(ms), at, SAMPLE_RATE, stride).unwrap();
+		let reach = Duration::from_secs(20);
+		let resume = |ms| resumed(frame(ms), at, reach, SAMPLE_RATE, stride).unwrap();
 
 		assert!(resume(29_600).is_none(), "a replayed frame played");
 		assert!(resume(29_980).is_none(), "a frame ending at the switch played");

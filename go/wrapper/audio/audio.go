@@ -87,7 +87,8 @@ type DecoderOutput struct {
 	// exactly Delay.Min. nil estimates.
 	Estimate *bool
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
-	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
+	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
+	// the playout delay plus the warmup, so a player switching renditions trims at the last media it played.
 	Start media.DecodeStart
 }
 

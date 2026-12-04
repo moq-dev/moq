@@ -1110,8 +1110,9 @@ int main()
 	}
 
 	// A replacement audio rendition's live join reaches back over audio the one it replaces
-	// already handed OBS, so it resumes where that ended instead of rewinding.
-	{
+	// already handed OBS, so it resumes where that ended instead of rewinding, whether its live
+	// edge leads the old one's or trails it.
+	for (int64_t lead_us : {20'000, -100'000}) {
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
@@ -1138,7 +1139,7 @@ int main()
 			       "write pcm");
 			timestamp_us += 20'000;
 		};
-		while (timestamp_us < g_audio_end / 1000 + 20'000)
+		while (int64_t(timestamp_us) < int64_t(g_audio_end / 1000) + lead_us)
 			write();
 		auto *ctx = static_cast<moq_source *>(source);
 		{
@@ -1152,8 +1153,9 @@ int main()
 		}));
 		CHECK(!g_audio_rewound);
 		destroySource(source);
+		report(lead_us > 0 ? "replacement audio resumes where the old ended"
+				   : "trailing replacement audio takes over where the old ended");
 	}
-	report("replacement audio resumes where the old ended");
 
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{

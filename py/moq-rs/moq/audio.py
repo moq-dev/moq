@@ -90,8 +90,9 @@ class DecoderOutput:
     decoder starts as zero, or with ``estimate`` at the estimator's cold start, and ``max``
     to zero.
     ``start`` picks where to begin on a track that already holds groups, ``None``
-    for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
-    decoder skips the cached backlog.
+    for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    cached backlog but reaches back by the playout delay plus the warmup, so a player
+    switching renditions trims at the last media it played.
     """
 
     format: SampleFormat
