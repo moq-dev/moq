@@ -19,8 +19,8 @@ use crate::layout::{self, End, Entry, Frame, Object};
 use crate::{Error, Info, Result};
 
 /// Record each run of the track `name` reported through `queue`, until the queue closes with the
-/// broadcast's listing. Returns how the last run ended, `None` when it aborted, or the stored
-/// marker when no run did.
+/// broadcast's listing. Returns the last run's clean end, none when it stopped without finishing,
+/// or the stored end when no run recorded anything.
 pub(super) async fn record<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	name: String,
@@ -165,8 +165,7 @@ impl<S: ObjectStore> Track<S> {
 		Ok(())
 	}
 
-	/// Record one subscription until its groups end, returning the clean end, or `None` when the
-	/// track was refused or aborted.
+	/// Record one subscription until its groups end, returning its clean end, if it had one.
 	async fn run(&mut self, info: &moq_net::track::Info) -> Result<Option<End>> {
 		// History, never a live join: every group from the floor on is delivered or resolved by the
 		// publisher, bounded only by its max age, so nothing expires for staleness here.
@@ -183,16 +182,17 @@ impl<S: ObjectStore> Track<S> {
 		let subscriber = match subscribed {
 			Ok(subscriber) => subscriber,
 			Err(_) => {
-				// The track keeps its `.info`, though this run leaves no `end`.
+				// The track keeps its `.info`, and a refused run that recorded nothing keeps the
+				// end the track already had.
 				self.properties(info).await?;
-				return Ok(None);
+				return Ok(self.end);
 			}
 		};
 		// The listing's info may describe an identity the name no longer resolves to, so the
 		// subscribed one's properties are what its frames are stored under.
 		self.properties(subscriber.info()).await?;
-		// This run continues the track, so an end an earlier session stored no longer stands, even
-		// when this run stores none: one left behind could seal the archive short of what it holds.
+		// This run continues the track, so an end an earlier session stored no longer stands: one
+		// left behind by a recorder dropped mid-run could seal the archive short of what it holds.
 		if self.stored_end {
 			self.forget_end().await?;
 			self.stored_end = false;
@@ -261,6 +261,7 @@ impl<S: ObjectStore> Track<S> {
 			}
 		}
 
+		// A track that stopped without finishing stores no end.
 		let end = match failed {
 			true => None,
 			false => kio::wait(|waiter| ordered.poll_finished(waiter))

@@ -7,7 +7,7 @@ import { DEFAULT_EXPIRY } from "./cache.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
-import { type Asker, FillState, rejectGroups, requestsOf } from "./fill.ts";
+import { type Asker, FillState, requestsOf } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
@@ -1381,65 +1381,6 @@ test("fill: a lite-07 ranged subscription reads history the publisher never cach
 	} finally {
 		peer.close();
 	}
-});
-
-// A fill's OLD answer under the publisher's max age binds every reader, so the track holds it as
-// a stale verdict under that age rather than a loss for good: the readers waiting now are refused,
-// a later reader no wider is settled without asking, and once new terms forget the verdict a
-// reader asks again. Mirrors the Rust `a_fills_old_answer_under_the_max_age_is_held_until_forgotten`.
-test("fill: an OLD answer under the max age is held as stale until forgotten", async () => {
-	const broadcast = new BroadcastProducer();
-	const track = defined(broadcast.createTrack("video", { maxAge: Duration.millis(10_000) }));
-	const live = hooks.createEmpty(track, 3n);
-	live.writeFrame({ payload: enc.encode("live 3"), timestamp: Timestamp.unscaled(live.start) });
-	live.finish();
-	const requests = track.requests();
-	const terms: Subscription = withMax({
-		ranges: [{ start: 0n }],
-		delay: { max: Duration.millis(60_000) },
-		order: "ascending",
-	});
-	const asked = async () => {
-		const fills: bigint[][] = [];
-		for (;;) {
-			const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
-			if (!fill) return fills;
-			fills.push([fill.start, fill.end]);
-			fill.close();
-		}
-	};
-	const reader = track.subscribe(terms);
-	expect(reader.tryRecvGroup()?.start).toBe(3n);
-	reader.tryRecvGroup();
-	// A reader of the run alone, which the verdict does not settle, waits on the same fill.
-	const bounded = track.subscribe(everyRange({ ...terms, ranges: [{ start: 0n, end: 2n }] }, topPolicy(terms) ?? {}));
-	bounded.tryRecvGroup();
-	const fill = await requests.requestedFill();
-	if (!fill) throw new Error("no fill of groups");
-	expect([fill.start, fill.end]).toEqual([0n, 3n]);
-	const old = new StreamError(StreamCode.Old, { message: "old" });
-	rejectGroups(fill, 0n, 3n, old, 10_000);
-	expect(hooks.tryDrop(bounded)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "old" });
-	fill.close();
-
-	const later = track.subscribe(terms);
-	expect(later.tryRecvGroup()?.start).toBe(3n);
-	later.tryRecvGroup();
-	expect(hooks.tryDrop(later)).toMatchObject({ kind: "drop", start: 0n, end: 3n, maxAge: 10_000 });
-	expect(await asked()).toEqual([]);
-
-	hooks.supersedeStale(track);
-	const again = track.subscribe(terms);
-	expect(again.tryRecvGroup()?.start).toBe(3n);
-	again.tryRecvGroup();
-	expect(await asked()).toEqual([[0n, 3n]]);
-
-	reader.close();
-	bounded.close();
-	later.close();
-	again.close();
-	requests.close();
-	broadcast.close();
 });
 
 // A track holding group 2 from frame 3 only, as a copy that joined it mid-group does, and group 3

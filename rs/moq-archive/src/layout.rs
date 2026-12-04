@@ -90,9 +90,9 @@ fn parse_id(field: &str) -> Option<Result<u64>> {
 	)
 }
 
-/// How a track's last run ended, stored in its `end` once the broadcast ended: only a clean end
-/// is stored, so a run that aborted reads as one whose producer stopped early. An unknown kind is
-/// refused, since skipping it would misreport how the track ended.
+/// A track's clean end, stored in its `end` once the broadcast ended. A track that stopped
+/// without finishing stores none. An unknown kind is refused, since skipping it would misreport
+/// how the track ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum End {

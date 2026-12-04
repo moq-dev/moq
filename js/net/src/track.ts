@@ -1623,12 +1623,10 @@ export class Producer {
 				if (info !== undefined && this.#state.info.peek() === undefined) this.accept(info);
 				return this.#createGroup(key, 0, { fetched: true });
 			},
-			drop: (start, end, hole) => {
+			drop: (start, end) => {
 				// A drop the publisher's own fill gave is never later called a skip, even once the
 				// cache forgets it.
-				for (const run of this.#drop(start, end, hole)) {
-					if (hole.maxAge === undefined) this.#recordLost(run.start, run.end);
-				}
+				for (const run of this.#drop(start, end, dropHole())) this.#recordLost(run.start, run.end);
 			},
 			holds: (key) => {
 				const entry = this.#cached.get(key);
@@ -4068,8 +4066,6 @@ export class Subscriber {
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
-	// The first frame a fetch asks of its group: a copy starting past it lacks its head.
-	#fetchFrom = 0;
 	// The first frame a wire publisher serves of each group, which it reads whole from there. Set
 	// through `hooks.wholeGroups`.
 	#whole?: (key: bigint) => number | undefined;
@@ -5866,13 +5862,13 @@ export class Subscriber {
 	}
 
 	// Whether `group` is one this reader hands out only from its first frame, which it lacks: the
-	// window is bounded, so it reads whole groups as a fetch would, from the frame a fetch asks, or
-	// a wire publisher reads it whole from the frame it serves. Mirrors the Rust
+	// window is bounded, so it reads whole groups as a fetch would, or a wire publisher reads it
+	// whole from the frame it serves. Mirrors the Rust
 	// `Cursor::lacks_head`, a fetch's `poll_fetch_cached` frame bounds, and `position_group`.
 	#lacksHead(group: GroupConsumer): boolean {
 		const whole = this.#whole?.(group.start);
 		if (whole !== undefined) return hooks.groupFirstFrame(group) > whole;
-		return this.#window.end() !== undefined && hooks.groupFirstFrame(group) > this.#fetchFrom;
+		return this.#window.end() !== undefined && hooks.groupFirstFrame(group) > 0;
 	}
 
 	// Ask a fill for the head of group `key` once, as a fetch from frame 0 would, unless one
@@ -6587,9 +6583,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.fetchFrom = (subscriber, frameStart = 0) => {
+		hooks.asFetch = (subscriber) => {
 			subscriber.#fetch = true;
-			subscriber.#fetchFrom = frameStart;
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();

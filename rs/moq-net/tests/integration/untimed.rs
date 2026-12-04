@@ -266,8 +266,7 @@ async fn datagrams_arrive_as_published() {
 	}
 }
 
-/// A standalone FETCH of an untimed track answers with untimed objects. A lite-05/06 copy
-/// refuses a fetch by key.
+/// A standalone fetch of an untimed track answers with untimed objects.
 #[kio::test]
 async fn a_fetched_untimed_frame_arrives_untimed() {
 	for version in ["moq-lite-07-wip", "moq-transport-18"] {

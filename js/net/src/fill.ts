@@ -12,10 +12,10 @@
  * @module
  */
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
-import { type Skipped, StreamCode, type TimestampMismatch, toStreamCode } from "./error.ts";
+import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
-import { cutRun, dropHole, type Hole, holeError, hooks, insertRun, runGaps, runsFrom, staleHole } from "./internal.ts";
+import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
 import type { Info, Order } from "./track.ts";
 import { checkEnd, checkKey, max, min } from "./util/key.ts";
 
@@ -33,11 +33,8 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/**
-	 * Record `[start, end)` as never to be delivered, as `hole` says: not found, or judged too old
-	 * under its budget in milliseconds, a verdict only on readers no more tolerant.
-	 */
-	drop(start: bigint, end: bigint, hole: Hole): void;
+	/** Record `[start, end)` as never to be delivered: the source does not have them. */
+	drop(start: bigint, end: bigint): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -84,7 +81,7 @@ export interface Asker {
 let fillOps: {
 	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
-	drop(state: FillState, pending: Pending, start: bigint, end: bigint, hole?: Hole): void;
+	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
 	settle(state: FillState, pending: Pending): void;
 	name(state: FillState): string;
@@ -416,7 +413,7 @@ export class FillState {
 	#settle(pending: Pending): void {
 		const owed = pending.owed();
 		if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-		for (const run of owed) this.#track.drop(run.start, run.end, dropHole());
+		for (const run of owed) this.#track.drop(run.start, run.end);
 		this.#finish(pending);
 	}
 
@@ -473,16 +470,13 @@ export class FillState {
 				} else state.#resolve(pending, key, key + 1n);
 				return true;
 			},
-			drop: (state, pending, start, end, hole) => {
+			drop: (state, pending, start, end) => {
 				const owed = pending.owed(start, end);
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end, hole ?? dropHole());
+					state.#track.drop(run.start, run.end);
 				}
-				// A stale verdict settles only readers that read every group above it, so the readers
-				// waiting now are refused as well, as the Rust `Inner::drop_groups` does.
-				if (hole?.maxAge !== undefined) fillOps.refuse(state, pending, start, end, holeError(hole));
-				else state.#resolve(pending, start, end);
+				state.#resolve(pending, start, end);
 			},
 			refuse: (state, pending, start, end, error) => {
 				// A time start's refusal reaches its reader through the lookup, as the error its
@@ -547,23 +541,6 @@ export interface Lookup {
 	/** Stop waiting on it, withdrawing it once nobody does. */
 	leave(): void;
 }
-
-/**
- * Answer `[start, end)` of `fill` with its source's refusal of a request for them. An OLD one,
- * past the publisher's max age `bound` in milliseconds, says every older group of the fill is
- * stale too, since a timed track's starts never rewind: it binds every reader, so the track
- * records it as a stale verdict under that age, which a new upstream subscription or the drop
- * set's expiry window forgets. Any other refusal, or an OLD one with no max age known here,
- * answers only `[start, end)`, for now. Mirrors the Rust `Inner::reject`.
- * @internal
- */
-export let rejectGroups: (
-	fill: FillGroups,
-	start: bigint,
-	end: bigint,
-	error: Error,
-	bound: number | undefined,
-) => void;
 
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
@@ -772,10 +749,6 @@ export class FillGroups {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
-		rejectGroups = (fill, start, end, error, bound) => {
-			if (toStreamCode(error) !== StreamCode.Old || bound === undefined) fill.refuseGroups(start, end, error);
-			else fillOps.drop(fill.#state, fill.#pending, fill.start, end, staleHole(bound));
-		};
 	}
 
 	/** The most urgent delivery priority among the readers waiting on it now. */

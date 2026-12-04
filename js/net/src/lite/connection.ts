@@ -17,6 +17,7 @@ import {
 	peerEnded,
 	SessionCode,
 	StreamCode,
+	StreamError,
 	sessionCause,
 } from "../error.ts";
 import { type Cost, type Hop, randomHop } from "../hop.ts";
@@ -33,7 +34,6 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
 import { closeViolation } from "./error.ts";
-import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { Publisher } from "./publisher.ts";
@@ -48,7 +48,6 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
-	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -508,7 +507,7 @@ export class Connection implements Session {
 		const typ = await stream.reader.u53();
 
 		// A type this version does not know, including one it predates, is an extension stream
-		// opened without negotiating it: a plain error resets the stream and keeps the session.
+		// opened without negotiating it: NOT_SUPPORTED resets the stream and keeps the session.
 		if (typ === StreamId.Session) {
 			throw new ProtocolViolation("duplicate session stream");
 		} else if (typ === StreamId.Announce && !hasRoutes(this.#version)) {
@@ -524,23 +523,15 @@ export class Connection implements Session {
 				})(),
 			);
 		} else if (typ === StreamId.Datagrams) {
-			if (!hasDatagramTracks(this.#version)) throw new Error("DATAGRAMS is not supported on this version");
+			if (!hasDatagramTracks(this.#version)) throw unsupported("DATAGRAMS");
 			await this.#publisher.owe(
 				(async () => {
 					const msg = await Datagrams.decode(stream.reader, this.#version);
 					await this.#publisher.runDatagrams(msg, stream);
 				})(),
 			);
-		} else if (typ === StreamId.Fetch) {
-			if (!hasFetch(this.#version)) throw new Error("FETCH is not supported on this version");
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Fetch.decode(stream.reader, this.#version);
-					await this.#publisher.runFetch(msg, stream);
-				})(),
-			);
 		} else if (typ === StreamId.Track) {
-			if (!hasTrackStream(this.#version)) throw new Error("TRACK is not supported on this version");
+			if (!hasTrackStream(this.#version)) throw unsupported("TRACK");
 			await this.#publisher.owe(
 				(async () => {
 					const msg = await TrackMessage.decode(stream.reader, this.#version);
@@ -548,25 +539,24 @@ export class Connection implements Session {
 				})(),
 			);
 		} else if (typ === StreamId.Tracks) {
-			if (!hasTracks(this.#version)) throw new Error("TRACKS is not supported on this version");
+			if (!hasTracks(this.#version)) throw unsupported("TRACKS");
 			const msg = await TracksMessage.decode(stream.reader, this.#version);
 			await this.#publisher.runTracks(msg, stream);
 		} else if (typ === StreamId.Probe) {
-			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02)
-				throw new Error("PROBE is not supported on this version");
+			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02) throw unsupported("PROBE");
 			await this.#publisher.runProbe(stream);
 		} else if (typ === StreamId.Auth) {
-			if (!hasAuth(this.#version)) throw new Error("AUTH is not supported on this version");
+			if (!hasAuth(this.#version)) throw unsupported("AUTH");
 			await this.#auth.serve(stream);
 		} else if (typ === StreamId.Goaway) {
-			if (!hasGoaway(this.#version)) throw new Error("GOAWAY is not supported on this version");
+			if (!hasGoaway(this.#version)) throw unsupported("GOAWAY");
 			const msg = await Goaway.decode(stream.reader, this.#version);
 			// A peer sends at most one; a second is a protocol violation.
 			if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
 			if (!this.#client && msg.uri !== "") throw new ProtocolViolation("client GOAWAY URI must be empty");
 			this.#goaway.set({ uri: msg.uri });
 		} else {
-			throw new Error(`unknown stream type: ${typ.toString()}`);
+			throw unsupported(`stream type ${typ.toString()}`);
 		}
 	}
 
@@ -671,6 +661,11 @@ export class Connection implements Session {
 	get closed(): GetPromise<Error | null> {
 		return this.#closed;
 	}
+}
+
+// Refuses a bidirectional stream of a type this version does not serve.
+function unsupported(what: string): StreamError {
+	return new StreamError(StreamCode.NotSupported, { message: `${what} is not supported on this version` });
 }
 
 /**

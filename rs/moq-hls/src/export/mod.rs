@@ -5189,6 +5189,28 @@ mod tests {
 		assert_eq!(breaks, [false, false, false, true, false]);
 	}
 
+	// A final group off the grid that resizes in band still ends its content where its GROUP_END
+	// says, though the resize keeps that end from completing its segment early.
+	#[tokio::test(start_paused = true)]
+	async fn a_resizing_final_group_ends_at_its_group_end() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut media = test.publish("video0");
+		for sequence in 0..3 {
+			media.gop(sequence);
+		}
+		test.listed("video0", 1).await;
+		media.sized_until(6_900, (640, 480), Some(7_000));
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		media.finish();
+		let rendition = test.rendition("video0");
+		test.listed("video0", 3).await;
+		assert_eq!(
+			rendition.rows().last().and_then(|row| row.content),
+			Some(Duration::from_millis(7_000)),
+			"its content stops at the declared end"
+		);
+	}
+
 	// Mid-segment, the retiring identity lists its part of the segment, ending where the resize's
 	// first group starts, even though it read that group before the catalog update.
 	#[tokio::test(start_paused = true)]

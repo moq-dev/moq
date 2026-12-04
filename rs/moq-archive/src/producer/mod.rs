@@ -159,8 +159,8 @@ impl<S: ObjectStore> Producer<S> {
 		}
 	}
 
-	/// Record until the broadcast ends, then write the `end` of each track that ended cleanly, and
-	/// the broadcast's `.end` once every track has one.
+	/// Record until the broadcast ends, then write each clean track `end` and the broadcast's
+	/// `.end`.
 	///
 	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
 	/// is refused with not found, since the path names no broadcast. Any other refusal, a store
@@ -248,8 +248,9 @@ impl<S: ObjectStore> Producer<S> {
 				store.inner().put(&path, PutPayload::from(end.encode()?)).await?;
 			}
 		}
-		// A stored track that ended unseen, or was never listed again, may still grow.
-		let complete = ends.values().all(Option::is_some) && stored.values().all(|track| track.end.is_some());
+		// A stored track never listed again may still grow: without an `end`, it may have dropped or
+		// its recorder may have stopped mid-run.
+		let complete = stored.values().all(|track| track.end.is_some());
 		if complete {
 			let path = push(store.prefix(), layout::BROADCAST_END)?;
 			store.inner().put(&path, PutPayload::new()).await?;
