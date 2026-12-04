@@ -110,6 +110,7 @@ futures = "0.3"
 h2 = "0.4"
 hang = { version = "0.21.11", path = "rs/hang" }
 hashbrown = { version = "0.17.1", default-features = false }
+hashlink = "0.12.2"
 hex = "0.4"
 http-body = "1.0.1"
 httparse = "1.10"

@@ -160,7 +160,7 @@ struct State {
 	// Live producer-side handles: producers and an unanswered request.
 	producers: usize,
 	// Each live consumer's priority, or None for passive forwarding over an existing stream.
-	priorities: super::ordered::Slots<Option<i8>>,
+	priorities: super::slots::Slots<Option<i8>>,
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
 }

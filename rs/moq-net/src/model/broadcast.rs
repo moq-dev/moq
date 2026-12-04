@@ -19,7 +19,7 @@ use std::{
 
 use crate::Error;
 
-use super::ordered::Slots;
+use super::slots::Slots;
 use super::{RequestQueue, WeakCache, WeakEntry};
 
 #[path = "listing.rs"]

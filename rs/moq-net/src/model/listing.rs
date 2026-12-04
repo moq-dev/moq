@@ -21,8 +21,10 @@ use std::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hashlink::LinkedHashMap;
+
 use super::{BroadcastState, Consumer};
-use crate::model::ordered::{Ordered, Slots};
+use crate::model::slots::Slots;
 use crate::{Error, datagram, track};
 
 /// Which of a broadcast's two namespaces a listed track is in.
@@ -140,7 +142,7 @@ impl Owner {
 #[derive(Default)]
 pub(super) struct ListingState {
 	/// Every listed track, in the order it was listed.
-	live: Ordered<Key, Entry>,
+	live: LinkedHashMap<Key, Entry>,
 	/// The queue of every reader of the current answer.
 	readers: Slots<kio::Shared<Queue>>,
 	/// Each owner's reader, by its key in `readers`.
@@ -165,11 +167,8 @@ impl ListingState {
 
 	/// Start a reader with every listed track queued, ending `owner`'s older one.
 	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, u64) {
-		let mut queue = Queue {
-			pending: Ordered::with_capacity(self.live.len()),
-			..Default::default()
-		};
-		for (key, entry) in self.live.iter() {
+		let mut queue = Queue::default();
+		for (key, entry) in &self.live {
 			queue.pending.insert(key.clone(), Pending::Add(entry.info.clone()));
 		}
 		if self.synced() {
@@ -441,7 +440,7 @@ enum Pending {
 /// One reader's pending changes, keyed by kind and name in the order they happened.
 #[derive(Default)]
 pub(super) struct Queue {
-	pending: Ordered<Key, Pending>,
+	pending: LinkedHashMap<Key, Pending>,
 	sync: SyncPhase,
 	/// How the listing ended for this reader, once it did: its broadcast ended, or a newer
 	/// reader of the same owner replaced it.

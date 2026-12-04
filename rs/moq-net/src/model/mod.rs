@@ -41,7 +41,7 @@ mod resume;
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
 // Group spans and frame timestamps checked exhaustively.
-pub(crate) mod ordered;
+pub(crate) mod slots;
 #[cfg(all(test, feature = "async"))]
 mod spans_model;
 mod subscription;
