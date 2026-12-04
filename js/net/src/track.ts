@@ -3721,7 +3721,9 @@ export class Producer {
 		for (let i = this.#produced.length - 1; i >= 0; i--) {
 			const run = this.#produced[i];
 			if (run.end <= from) return undefined;
-			const own = this.#state.drops.overlapping(max(run.start, from), run.end).filter((drop) => drop.reason !== "skip");
+			const own = this.#state.drops
+				.overlapping(max(run.start, from), run.end)
+				.filter((drop) => drop.reason !== "skip");
 			const last = own.at(-1);
 			if (last) return min(last.end, run.end);
 		}

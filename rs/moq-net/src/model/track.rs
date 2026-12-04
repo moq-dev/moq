@@ -4948,7 +4948,7 @@ impl TrackState {
 				(self.drops.overlapping(&run))
 					.filter(|(_, hole)| **hole != Hole::Skip)
 					.map(|(drop, _)| drop.end.min(run.end))
-					.last()
+					.next_back()
 			})
 	}
 
