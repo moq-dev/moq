@@ -271,11 +271,14 @@ impl InBandCodec {
 		};
 		let rbsp = rbsp_prefix(nal, header);
 		let r = &mut kodecs_h264::BitReader::new(&rbsp).map_err(|_| Error::ParameterSetId(nal_type))?;
+		// Each id stays within its syntax range, so a stream can't grow the map past what the
+		// codec defines.
 		let id = match (self, nal_type) {
 			// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
-			(Self::H264, 7) => r.skip_bits(24).and_then(|()| r.read_ue()),
+			(Self::H264, 7) => r.skip_bits(24).and_then(|()| r.read_ue_max(31)),
 			// pic_parameter_set_id opens a PPS in both codecs.
-			(Self::H264, 8) | (Self::H265, 34) => r.read_ue(),
+			(Self::H264, 8) => r.read_ue_max(255),
+			(Self::H265, 34) => r.read_ue_max(63),
 			(Self::H265, 32) => r.read_bits(4),
 			(Self::H265, 33) => crate::codec::h265::sps_id(r, layer),
 			_ => return Err(Error::ParameterSetId(nal_type)),
@@ -685,6 +688,23 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// An id past its syntax range is refused rather than stored, so a stream can't grow the map.
+	#[test]
+	fn parameter_set_ids_stay_in_range() {
+		let mut sets = ParameterSets::new();
+		// pic_parameter_set_id 255, the largest, then 256.
+		InBandCodec::H264
+			.insert_parameter_set(&mut sets, &Bytes::from_static(&[0x68, 0x00, 0x80, 0x40]))
+			.unwrap();
+		assert!(sets.contains_key(&(0, 255)));
+		assert!(
+			InBandCodec::H264
+				.insert_parameter_set(&mut sets, &Bytes::from_static(&[0x68, 0x00, 0x80, 0xc0]))
+				.is_err()
+		);
+		assert_eq!(sets.len(), 1);
 	}
 
 	#[test]

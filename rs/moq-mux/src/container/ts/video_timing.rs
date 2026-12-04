@@ -103,9 +103,9 @@ impl Clock {
 			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
-				// Only parameter sets and slices bear on timing; a damaged SEI or extension unit must
-				// not cost the access unit its clock.
-				if !matches!(bytes.first().map(|byte| byte & 0x1f), Some(1 | 5 | 7 | 8)) {
+				// Only parameter sets and slice headers (whole slices or data partition A) bear on
+				// timing; a damaged SEI or extension unit must not cost the access unit its clock.
+				if !matches!(bytes.first().map(|byte| byte & 0x1f), Some(1 | 2 | 5 | 7 | 8)) {
 					continue;
 				}
 				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)

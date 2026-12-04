@@ -186,12 +186,12 @@ pub(crate) fn id(r: &mut BitReader<'_>, layer: u8) -> ReadResult<u32> {
 	let max_sub_layers_minus1 = r.read_bits(3)? as u8;
 	// MultiLayerExtSpsFlag: an enhancement layer's SPS that inherits its profile_tier_level.
 	if layer > 0 && max_sub_layers_minus1 == 7 {
-		return r.read_ue();
+		return r.read_ue_max(15);
 	}
 	r.skip_bits(1)?;
 	r.skip_bits(96)?; // the general profile's 88 bits and general_level_idc
 	skip_sub_layers(r, max_sub_layers_minus1)?;
-	r.read_ue()
+	r.read_ue_max(15)
 }
 
 /// Skip the sub-layer half of profile_tier_level (7.3.3), which follows `general_level_idc`.
