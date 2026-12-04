@@ -4,8 +4,9 @@
 //! and cache pools collect at the one they are handed. What reads the clock here is
 //! the explicit [`Timestamp::now`](crate::Timestamp::now) convenience, the
 //! [`anchor`] that maps an instant onto a timestamp, the arrival a group stamps on
-//! each frame it caches, and the cache's wall-clock staleness, so a port swaps this
-//! module for its platform's clock.
+//! each frame it caches, the cache's wall-clock staleness, and the age a datagram
+//! track holds its datagrams for, so a port swaps this module for its platform's
+//! clock.
 
 use std::hash::{Hash, Hasher};
 #[cfg(test)]

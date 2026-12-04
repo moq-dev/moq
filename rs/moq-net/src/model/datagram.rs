@@ -40,11 +40,12 @@ use std::{
 		atomic::{AtomicUsize, Ordering},
 	},
 	task::{Poll, ready},
+	time::Duration,
 };
 
 use bytes::Bytes;
 
-use crate::{Error, Result, Timescale, Timestamp, broadcast, stats};
+use crate::{Error, Result, Timescale, Timestamp, broadcast, clock::Instant, stats};
 
 /// Hard ceiling on a datagram payload, matching the QUIC DATAGRAM frame limit.
 ///
@@ -58,11 +59,15 @@ pub(crate) const MAX_PAYLOAD: usize = u16::MAX as usize;
 /// yet, beyond which it drops the oldest, though never the newest. A consumer that fell
 /// further behind skips to the oldest one still held.
 ///
-/// A track holds only what some consumer has yet to read, so this bounds a stalled reader,
-/// not a burst: a writer may hand over a whole keyframe's datagrams before the session sends
-/// any, and the transport's send buffer, which drops by priority, decides what the network
-/// loses. Matches that buffer's usual size (kuic's default).
-const MAX_BUFFERED_BYTES: usize = 1 << 20;
+/// The buffer only carries datagrams across the hop from a writer to the session that
+/// flushes them to the transport, so it holds a burst no larger than a UDP socket would
+/// take at once: Linux's default send buffer (`net.core.wmem_default`).
+const MAX_BUFFERED_BYTES: usize = 212_992;
+
+/// How long a track holds a datagram after it was written. Long enough for the session's
+/// sender to be scheduled, short enough that a reader that stalled resumes live rather
+/// than queuing stale datagrams ahead of fresh ones.
+const MAX_AGE: Duration = Duration::from_millis(20);
 
 /// What each held datagram costs beyond its payload, so empty payloads are bounded too.
 const ENTRY_COST: usize = 64;
@@ -104,12 +109,19 @@ struct Stored {
 	/// since of one that had not read it. Only touched under the state's lock; atomic so a
 	/// read counts down without marking the state modified, which would wake every consumer.
 	unread: AtomicUsize,
+	/// When it was written, which [`MAX_AGE`] counts from.
+	written: Instant,
 }
 
 impl Stored {
 	/// What holding it costs against [`MAX_BUFFERED_BYTES`].
 	fn cost(&self) -> usize {
 		self.datagram.payload.len() + ENTRY_COST
+	}
+
+	/// Whether it is older than [`MAX_AGE`] at `now`.
+	fn expired(&self, now: Instant) -> bool {
+		now.saturating_duration_since(self.written) > MAX_AGE
 	}
 }
 
@@ -191,7 +203,7 @@ impl State {
 
 	/// Hold `datagram` for the live consumers. With none there is nobody to hold it for: a
 	/// consumer joining later starts past it.
-	fn push(&mut self, datagram: Datagram, wire: Option<u64>) {
+	fn push(&mut self, datagram: Datagram, wire: Option<u64>, now: Instant) {
 		let readers = self.priorities.len();
 		if readers == 0 {
 			return;
@@ -200,18 +212,19 @@ impl State {
 			datagram,
 			wire,
 			unread: AtomicUsize::new(readers),
+			written: now,
 		};
 		self.bytes += stored.cost();
 		self.buffer.push_back(stored);
-		self.trim();
+		self.trim(now);
 	}
 
-	/// Drop the oldest datagrams every consumer has read, then the oldest over the budget,
-	/// though never the newest.
-	fn trim(&mut self) {
+	/// Drop the oldest datagrams every consumer has read or that expired, then the oldest
+	/// over the budget, though never the newest.
+	fn trim(&mut self, now: Instant) {
 		while let Some(oldest) = self.buffer.front() {
-			let read = oldest.unread.load(Ordering::Relaxed) == 0;
-			if !read && (self.bytes <= MAX_BUFFERED_BYTES || self.buffer.len() == 1) {
+			let gone = oldest.unread.load(Ordering::Relaxed) == 0 || oldest.expired(now);
+			if !gone && (self.bytes <= MAX_BUFFERED_BYTES || self.buffer.len() == 1) {
 				break;
 			}
 			let dropped = self.buffer.pop_front().expect("not empty");
@@ -257,10 +270,12 @@ impl State {
 		self.bytes = 0;
 	}
 
-	/// Whether a consumer at `cursor` has a datagram to read: past what was dropped, it reads
-	/// the oldest one still held.
-	fn has_next(&self, cursor: u64) -> bool {
-		!self.buffer.is_empty() && self.offset + (self.buffer.len() as u64) > cursor
+	/// Whether a consumer at `cursor` has a datagram to read at `now`: past what was dropped,
+	/// it reads the oldest one still held that has not expired. Datagrams are held in write
+	/// order, so the newest is the last to expire.
+	fn has_next(&self, cursor: u64, now: Instant) -> bool {
+		self.offset + (self.buffer.len() as u64) > cursor
+			&& self.buffer.back().is_some_and(|newest| !newest.expired(now))
 	}
 
 	fn priority(&self) -> Option<i8> {
@@ -381,7 +396,7 @@ impl Producer {
 		state.closed()?;
 		datagram.timestamp = self.info.rescale(datagram.timestamp)?;
 		self.stats.meter().datagram(datagram.payload.len() as u64);
-		state.push(datagram, wire);
+		state.push(datagram, wire, super::clock::wall());
 		Ok(())
 	}
 
@@ -663,24 +678,32 @@ impl Consumer {
 	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
 	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
+		let now = super::clock::wall();
 		let state = ready!(self.state.poll(waiter, |state| {
-			match state.end.is_some() || state.has_next(cursor) {
+			match state.end.is_some() || state.has_next(cursor, now) {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
 		}));
 		// Buffered datagrams first: a finished track still delivers them.
-		if !state.has_next(cursor) {
+		if !state.has_next(cursor, now) {
 			let end = state.end.clone().expect("ready only once ended or buffered");
 			return Poll::Ready(end.map(|()| None));
 		}
-		let index = self.cursor.max(state.offset);
-		let stored = &state.buffer[(index - state.offset) as usize];
-		// Only a consumer with a slot counts in; the next mutation drops what nobody has left
-		// to read.
-		if self.slot.is_some() {
-			stored.unread.fetch_sub(1, Ordering::Relaxed);
-		}
+		// Skip what expired; one remains, since the newest has not. Only a consumer with a slot
+		// counts in, and counts out of each datagram it passes; the next mutation drops what
+		// nobody has left to read.
+		let mut index = self.cursor.max(state.offset);
+		let stored = loop {
+			let stored = &state.buffer[(index - state.offset) as usize];
+			if self.slot.is_some() {
+				stored.unread.fetch_sub(1, Ordering::Relaxed);
+			}
+			if !stored.expired(now) {
+				break stored;
+			}
+			index += 1;
+		};
 		let (datagram, wire) = (stored.datagram.clone(), stored.wire);
 		drop(state);
 		self.cursor = index + 1;
@@ -754,7 +777,7 @@ impl Drop for Consumer {
 			let mut state = self.state.lock();
 			state.priorities.remove(slot);
 			state.count_unread(self.cursor, false);
-			state.trim();
+			state.trim(super::clock::wall());
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
@@ -864,13 +887,39 @@ mod tests {
 	fn a_keyframe_burst_is_held_whole() {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
-		// A 600 KB keyframe in path-sized datagrams, written before the reader runs.
-		for sequence in 0..500 {
+		// A 180 KB keyframe in path-sized datagrams, written before the reader runs.
+		for sequence in 0..150 {
 			producer.write(Datagram::new(seq(sequence), vec![0; 1200])).unwrap();
 		}
-		for expected in 0..500 {
+		for expected in 0..150 {
 			assert_eq!(sequence(&mut consumer), expected);
 		}
+	}
+
+	/// A reader that stalls past [`MAX_AGE`] resumes live: what expired is skipped and
+	/// dropped, never queued ahead of fresh datagrams.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_stalled_consumer_resumes_live() {
+		let mut producer = Info::default().produce("dg");
+		let mut stalled = producer.consume();
+		let mut fresh = producer.consume();
+		for sequence in 0..3 {
+			producer.write(Datagram::new(seq(sequence), "old")).unwrap();
+		}
+		assert_eq!(sequence(&mut fresh), 0);
+		kio::clock::sleep(MAX_AGE + Duration::from_millis(1)).await;
+		// Nothing fresh is held, so both wait.
+		assert!(recv(&mut stalled).is_pending());
+		assert!(recv(&mut fresh).is_pending());
+		producer.write(Datagram::new(seq(3), "new")).unwrap();
+		assert_eq!(producer.state.read().buffer.len(), 1, "the expired ones went");
+		assert_eq!(sequence(&mut stalled), 3);
+		assert_eq!(sequence(&mut fresh), 3);
+		// Within the age, a write survives the wait.
+		producer.write(Datagram::new(seq(4), "x")).unwrap();
+		kio::clock::sleep(MAX_AGE).await;
+		assert_eq!(sequence(&mut stalled), 4);
 	}
 
 	#[test]
