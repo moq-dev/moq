@@ -44,11 +44,13 @@ one-group refusal.
   would provably answer. Only GROUP_END and SUBSCRIBE_SKIP prove a group
   never produced (a hole, `0x8C` on moq-transport). An upstream
   SUBSCRIBE_DROP or SUBSCRIBE_OLD proves nothing for a `FETCH` (the group may
-  still be held further up), so that group goes into the upstream fill; only
-  this relay's own cut, eviction, or expiry counts as gone, and never as a
-  hole. lite-07's `GROUP` header no longer carries Previous Start
-  (`/quest/m2/lite07-wire-invariants/cache-gap-soundness.md`), so the issue's
-  mention of it maps to GROUP_END. On a lite-07 upstream, a group neither
+  still be held further up), so that group goes into the upstream fill. A
+  group this relay's cache evicted or expired is likewise uncached and goes
+  into the fill; only the origin publisher's own cut, eviction, or expiry
+  (no upstream) counts as gone, and never as a hole. lite-07's `GROUP`
+  header no longer carries Previous Start
+  (`/quest/m2/lite07-wire-invariants/cache-gap-soundness.md`), so the
+  issue's mention of it maps to GROUP_END. On a lite-07 upstream, a group neither
   cached nor proven goes into the upstream fill.
 - Open: on a lite-05/06 upstream, whether a range with any uncached group is
   refused whole (recommended: matches today's whole-range refusal and needs
