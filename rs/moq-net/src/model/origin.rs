@@ -8447,9 +8447,9 @@ impl Consumer {
 		// Nothing serves the path: no announced broadcast and no served route.
 		// Checked before joining a front, so a front still draining after its
 		// route retracted takes no newcomers.
-		let Some((winner, winning)) = state
+		let Some((winner, winning, local)) = state
 			.best_route(&absolute, horizon, &HashSet::new(), |_| true)
-			.map(|best| (best.identity.clone(), best.epoch))
+			.map(|best| (best.identity.clone(), best.epoch, best.local))
 		else {
 			return kio::Pending::new(Lookup::failed(Error::Unroutable));
 		};
@@ -8459,6 +8459,12 @@ impl Consumer {
 		let (best, epoch) = match &pin {
 			None => (winner, winning),
 			Some(pin) => match state.best_route(&absolute, horizon, &HashSet::new(), |entry| entry.identity == *pin) {
+				// An application claim refuses a pin to it while a broadcast this origin publishes
+				// wins the path (see [`Claim::poll_requested`]), so the request joins no front
+				// still holding an answer the claim gave before.
+				Some(entry) if local && entry.server.as_ref().is_some_and(|server| server.lock().publishing) => {
+					return kio::Pending::new(Lookup::failed(Error::Unroutable));
+				}
 				Some(entry) => (pin.clone(), entry.epoch),
 				None => return kio::Pending::new(Lookup::failed(Error::Unroutable)),
 			},
@@ -15036,6 +15042,28 @@ mod tests {
 		let first = consumer.request("room/alice", None);
 		let held = broadcast::Info::default().produce();
 		queued(&claim).await.serve(held.consume());
+		let first = first.await.unwrap();
+		assert_eq!(first.info().identity, Some(routing.clone()));
+
+		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
+		let pinned = consumer.request("room/alice", routing).await;
+		assert!(matches!(pinned, Err(Error::Unroutable)));
+	}
+
+	/// The same for a fresh pin to a broader claim that a narrower one outranks, while an
+	/// earlier pin still holds the broader claim's answer.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fresh_pin_to_a_broader_claim_is_refused_once_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let broad = producer.claim("room", RouteOptions::default()).unwrap();
+		let _narrow = producer.claim("room/alice", RouteOptions::default()).unwrap();
+		let routing = broad.identity();
+
+		let first = consumer.request("room/alice", routing.clone());
+		let held = broadcast::Info::default().produce();
+		queued(&broad).await.serve(held.consume());
 		let first = first.await.unwrap();
 		assert_eq!(first.info().identity, Some(routing.clone()));
 

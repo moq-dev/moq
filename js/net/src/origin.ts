@@ -1370,6 +1370,16 @@ class OriginState {
 	}
 
 	/**
+	 * Whether a claim of `identity` serving `path` refuses a new request pinned to it, because
+	 * this origin publishes the path under another identity (see {@link publishes}).
+	 */
+	refuses(path: Path.Valid, identity: Identity.Valid): boolean {
+		const skip: Skip = (claim, route) =>
+			route.identity !== identity || (!(claim instanceof broadcast.Consumer) && !claim.server);
+		return this.bestEntry(path, skip)?.server?.publishes(path) ?? false;
+	}
+
+	/**
 	 * Whether an announced local broadcast of another identity than `identity` wins `path`, so a
 	 * request reaching a claim of `identity` for it can only be pinned to that identity. Another
 	 * epoch of `identity` continues its stream, so it does not count. Mirrors the Rust `publishes`.
@@ -2603,11 +2613,13 @@ export class Consumer implements Reader {
 		const pin =
 			identity !== undefined && this.#state.identity(path)?.route.identity !== identity ? identity : undefined;
 		let fresh: RequestSlot | undefined;
+		// A claim refusing the pin hands a new handle no answer it held from before.
+		const refused = pin !== undefined && this.#state.refuses(path, pin);
 		let slot =
 			pin === undefined
 				? requests.get(path)
 				: [...(this.#state.detached.get(path) ?? [])].find(
-						(other) => other.pin === pin && !this.#state.retained.has(other) && !outdated(other),
+						(other) => other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
 					);
 		if (!slot && pin !== undefined) {
 			const created: RequestSlot = {

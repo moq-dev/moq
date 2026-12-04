@@ -1227,6 +1227,37 @@ test("a claim's held answer is refused once this origin publishes its path", asy
 	origin.close();
 });
 
+// The same for a fresh pin to a broader claim that a narrower one outranks: it must not join the
+// slot an earlier pin holds the broader claim's answer on.
+test("a fresh pin to a broader claim is refused once this origin publishes its path", async () => {
+	const origin = new Producer();
+	const path = Path.from("room/alice");
+	const broad = origin.claim(Path.from("room"));
+	const narrow = origin.claim(path);
+	const routing = broad.identity;
+	const requests = broad.requested();
+	const first = origin.request(path, { identity: routing });
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const source = new BroadcastProducer();
+	pending.serve(source.consume());
+	await settle();
+	expect(first.active.peek()?.identity).toBe(routing);
+
+	const route = origin.route(path);
+	await settle();
+	const pinned = origin.request(path, { identity: routing });
+	await settle();
+	expect((pinned.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+
+	for (const request of [first, pinned]) request.close();
+	route.close();
+	source.close();
+	narrow.close();
+	broad.close();
+	origin.close();
+});
+
 // A job that ends ends only its own stream: the claim keeps its identity, a request pinned to the
 // ended job's identity is refused rather than handed the next job, and the restarted job is a new
 // stream.
