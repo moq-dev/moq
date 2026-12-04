@@ -39,11 +39,9 @@ typedef EncoderOutput = MoqVideoEncoderOutput;
 /// Set `backend: SoftwareDecoder()` to use OpenH264 for H.264.
 typedef DecoderOutput = MoqVideoDecoderOutput;
 
-/// The decoder backend preference.
+/// A specific decoder backend. A null `backend` prefers a platform hardware
+/// decoder, falling back to software.
 typedef DecoderBackend = MoqVideoDecoderBackend;
-
-/// Prefer a platform hardware decoder, falling back to software.
-typedef AutoDecoder = AutoMoqVideoDecoderBackend;
 
 /// Hardware only; fails if none is available.
 typedef HardwareDecoder = HardwareMoqVideoDecoderBackend;
@@ -66,11 +64,9 @@ typedef Codec = MoqVideoCodec;
 /// A CPU pixel layout (I420 or RGBA).
 typedef PixelFormat = MoqVideoPixelFormat;
 
-/// The encoder backend preference.
+/// A specific encoder backend. A null `backend` prefers a platform hardware
+/// encoder, falling back to software.
 typedef EncoderBackend = MoqVideoEncoderBackend;
-
-/// Prefer a platform hardware encoder, falling back to software.
-typedef AutoEncoder = AutoMoqVideoEncoderBackend;
 
 /// Hardware only; fails if none is available. On Android this means MediaCodec,
 /// whose preferred encoder is a software one on a device without hardware for

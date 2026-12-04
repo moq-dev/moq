@@ -111,7 +111,7 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_backend` discriminant.
+	/// `moq_video_encoder_backend` discriminant. Zero selects automatically.
 	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
 	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.

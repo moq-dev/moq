@@ -37,8 +37,8 @@ func (o *OriginProducer) Consume() *OriginConsumer {
 
 // RouteOptions is how a [Route] or [Claim] advertises itself. The zero value is visible at
 // once, at cost 0, under a fresh identity the route keeps for its lifetime, so a restarted
-// publisher is a new stream viewers restart onto. Supply a [StableIdentity] when group starts
-// continue across restarts, raising its epoch on each run.
+// publisher is a new stream viewers restart onto. Supply a [StableIdentity] from
+// [NewStableIdentity] when group starts continue across restarts, raising its epoch on each run.
 type RouteOptions = ffi.MoqRouteOptions
 
 // optional lowers a nil ffi object to the ffi's None.
