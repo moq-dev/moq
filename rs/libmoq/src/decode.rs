@@ -31,7 +31,8 @@ pub enum moq_decode_start {
 	/// The oldest group the track still holds, decoding everything cached. What a recorder,
 	/// an export, or anything reading a finished track wants.
 	MOQ_DECODE_START_OLDEST = 0,
-	/// The newest group, skipping the cached backlog. What a live player wants, so reopening
+	/// The group covering the live edge less the playout delay (and an audio track's warmup),
+	/// skipping the older cached backlog. What a live player wants, so reopening
 	/// a decoder does not replay what it already played. Opening waits for the track's live
 	/// edge, or its end.
 	MOQ_DECODE_START_LATEST = 1,
