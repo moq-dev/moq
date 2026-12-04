@@ -404,7 +404,10 @@ mod tests {
 				if path.is_dir() {
 					pending.push(path);
 				} else {
-					files.push(path.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+					// Joined with `/` like the object keys, whatever the host's separator.
+					let relative = path.strip_prefix(dir).unwrap().components();
+					let parts: Vec<_> = relative.map(|part| part.as_os_str().to_string_lossy()).collect();
+					files.push(parts.join("/"));
 				}
 			}
 		}
