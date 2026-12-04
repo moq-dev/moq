@@ -514,8 +514,8 @@ pub(crate) fn initial_keys(version: Version, dst_cid: ConnectionId, side: Side, 
 
 // Path 0's RFC 10069 nonce is RFC 9001's, so it takes the single-path methods every provider
 // implements; only another path asks for the per-path ones, which rustls refuses by default.
-// Those calls stay out of line and cold, keeping path 0's seal and open as small as a
-// single-path key's.
+// Those calls stay out of line and cold, so path 0 falls straight through to the single-path
+// call.
 impl crypto::PacketKey for Box<dyn PacketKey> {
 	fn encrypt(&self, path: path::Id, packet: u64, buf: &mut [u8], header_len: usize) {
 		let (header, payload_tag) = buf.split_at_mut(header_len);
