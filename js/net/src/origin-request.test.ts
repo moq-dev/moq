@@ -1175,6 +1175,58 @@ test("a request pinned to the claim is refused once its job announces", async ()
 	origin.close();
 });
 
+// A job may name its claim's identity: a peer pinned to that identity and waiting on the claim
+// reads the job once it announces, rather than being refused.
+test("a peer pinned to the claim reads a job carrying the claim's identity", async () => {
+	const origin = new Producer();
+	const wire = wireOf(origin.consume());
+	const path = Path.from("room/alice");
+	const claim = origin.claim(Path.from("room"));
+	const routing = claim.identity;
+	const requests = claim.requested();
+	const demanded = wire.demand(path, routing);
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const job = pending.route({ identity: { id: routing, epoch: 0n } });
+	expect(job.identity).toBe(routing);
+	expect(await demanded).toBeDefined();
+	job.close();
+	claim.close();
+	origin.close();
+});
+
+// A claim's held answer belongs to the claim's identity, but once this origin publishes the path
+// under another identity, the claim refuses a request pinned to it rather than hand that answer out
+// again, here or to a peer, as it refuses before ever answering.
+test("a claim's held answer is refused once this origin publishes its path", async () => {
+	const origin = new Producer();
+	const wire = wireOf(origin.consume());
+	const path = Path.from("room/alice");
+	const claim = origin.claim(Path.from("room"));
+	const routing = claim.identity;
+	const requests = claim.requested();
+	const first = origin.request(path);
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const source = new BroadcastProducer();
+	pending.serve(source.consume());
+	await settle();
+	expect(first.active.peek()?.identity).toBe(routing);
+
+	const route = origin.route(path);
+	await settle();
+	const pinned = origin.request(path, { identity: routing });
+	await settle();
+	expect((pinned.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+	await expect(wire.demand(path, routing)).rejects.toMatchObject({ code: StreamCode.Unroutable });
+
+	for (const request of [first, pinned]) request.close();
+	route.close();
+	source.close();
+	claim.close();
+	origin.close();
+});
+
 // A job that ends ends only its own stream: the claim keeps its identity, a request pinned to the
 // ended job's identity is refused rather than handed the next job, and the restarted job is a new
 // stream.

@@ -1044,16 +1044,17 @@ class OriginState {
 			slot.failover = undefined;
 			return;
 		}
+		// An application's claim refuses a path this origin publishes, rather than ask its
+		// handler for another job or hand out an answer it held from before: see
+		// {@link ServeState.publishes}.
+		if (entry.server.publishes(path)) {
+			slot.failover = undefined;
+			for (const closed of slot.handles) refusedRequests.add(closed);
+			this.drop(path, slot, unroutable());
+			return;
+		}
 		const served = entry.server.served.get(path);
 		if (!served || served.closed.peek() !== undefined) {
-			// An application's claim refuses a path this origin publishes, rather than ask its
-			// handler for another job: see {@link ServeState.publishes}.
-			if (entry.server.publishes(path)) {
-				slot.failover = undefined;
-				for (const closed of slot.handles) refusedRequests.add(closed);
-				this.drop(path, slot, unroutable());
-				return;
-			}
 			// Held by the slot, so the pending request outlives a forget.
 			slot.failover = entry;
 			entry.server.enqueue(path);
@@ -3108,11 +3109,12 @@ export class Consumer implements Reader {
 				}
 
 				const server = entry.server;
+				// Past a broadcast this origin publishes at the path, such as the job answering it,
+				// an application's claim refuses rather than ask its handler for another or hand
+				// out an answer it held from before.
+				if (server.publishes(path)) throw unroutable();
 				const live = server.served.get(path);
 				if (live && live.closed.peek() === undefined) return live;
-				// Past a broadcast this origin publishes at the path, such as the job answering it,
-				// an application's claim refuses rather than ask its handler for another.
-				if (server.publishes(path)) throw unroutable();
 
 				const resets = server.resets;
 				server.enqueue(path);
@@ -3152,8 +3154,10 @@ export class Consumer implements Reader {
 						if (!server.pending.has(path)) {
 							// Released by a job's exact route, a stream of its own: a peer naming no
 							// identity subscribes again once that route's announcement reaches it, and
-							// one pinned to the claim's identity is refused.
+							// one pinned to the claim's identity is refused, unless the job carries it.
 							if (identity === undefined) return undefined;
+							const job = this.#local(path, identity);
+							if (job) return job;
 							throw unroutable();
 						}
 						await race([Signal.race(server.settled, server.closed), cancelled]);

@@ -15022,6 +15022,28 @@ mod tests {
 		);
 	}
 
+	/// A claim's held answer belongs to the claim's identity, but once this origin publishes the
+	/// path under another identity, the claim refuses a request pinned to it rather than hand
+	/// that answer out again, as it refuses before ever answering.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_claims_held_answer_is_refused_once_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let routing = claim.identity();
+
+		let first = consumer.request("room/alice", None);
+		let held = broadcast::Info::default().produce();
+		queued(&claim).await.serve(held.consume());
+		let first = first.await.unwrap();
+		assert_eq!(first.info().identity, Some(routing.clone()));
+
+		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
+		let pinned = consumer.request("room/alice", routing).await;
+		assert!(matches!(pinned, Err(Error::Unroutable)));
+	}
+
 	/// Once a job ends, a request pinned to its identity is refused without asking the
 	/// claim, which serves another stream, while an unpinned one starts the next job.
 	#[kio::test]
@@ -18852,3 +18874,4 @@ mod tests {
 		);
 	}
 }
+
