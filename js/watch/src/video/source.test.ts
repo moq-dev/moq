@@ -235,8 +235,7 @@ describe("Source disabled rendition selection", () => {
 			}),
 		});
 
-		// Let the catalog be considered before checking that it selects nothing.
-		await yieldNow();
+		await waitFor(source.out.available, (value) => Object.keys(value).length === 2);
 		expect(source.out.track.peek()).toBeUndefined();
 		expect(source.out.config.peek()).toBeUndefined();
 		source.close();

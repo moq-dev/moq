@@ -10,7 +10,9 @@ import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { Source as VideoSource } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {
 	return origin.route(path).broadcast;
@@ -774,35 +776,40 @@ describe("refusal", () => {
 
 describe("cross-broadcast renditions", () => {
 	it("isolates a refused rendition from playable media", async () => {
+		using _support = stubSupport({ video: () => true });
 		const owner = new Origin.Producer();
 		const scoped = owner.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+		const origin = new Signal<Moq.Origin.Reader>(scoped);
 		const name = Path.from("room/main.hang");
 		const local = defined(publish(scoped, name).createTrack("local", { timescale: Moq.Time.Timescale.MILLI }));
 		local.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
 		const source = new Broadcast({
-			origin: scoped,
+			origin,
 			name,
 			follow: false,
 			catalogFormat: "manual",
 			catalog: { video: { renditions: { local: video("vp8"), outside: video("vp8", "../outside") } } },
 		});
 		const effect = new Effect();
+		const selection = new VideoSource({ broadcast: source, target: { name: "outside" } });
 		const warning = spyOn(console, "warn").mockImplementation(() => {});
 		try {
-			const catalog = await waitFor(source.out.catalog, (value) => value?.video !== undefined);
-			const renditions = defined(catalog?.video?.renditions);
-			expect(source.relativeBroadcast(effect, renditions.outside.broadcast)).toBeUndefined();
+			const media = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
+			effect.run((run) => {
+				const config = run.get(selection.out.config);
+				if (config) run.set(media, source.relativeBroadcast(run, config.broadcast), undefined);
+			});
+			const active = defined(await waitFor(source.out.active, (value) => value !== undefined));
+			await waitFor(selection.out.track, (value) => value === "local");
+			expect(videoRenditions(source)).toEqual(["local"]);
 			expect(warning).toHaveBeenCalledWith(
 				"broadcast reference refused",
 				Path.from("outside"),
 				expect.any(Error),
 			);
 
-			const active = defined(await waitFor(source.out.active, (value) => value !== undefined));
-			const track = defined(source.relativeBroadcast(effect, renditions.local.broadcast))
-				.track("local")
-				.subscribe()
-				.ordered();
+			const playable = defined(await waitFor(media, (value) => value !== undefined));
+			const track = playable.track("local").subscribe().ordered();
 			try {
 				expect(await track.readString()).toBe("frame");
 				expect(source.out.active.peek()).toBe(active);
@@ -811,9 +818,16 @@ describe("cross-broadcast renditions", () => {
 			} finally {
 				track.close();
 			}
+
+			expect(warning).toHaveBeenCalledTimes(1);
+			publish(owner, Path.from("outside"));
+			origin.set(owner);
+			await waitFor(selection.out.track, (value) => value === "outside");
+			expect(videoRenditions(source)).toEqual(["local", "outside"]);
 		} finally {
 			warning.mockRestore();
 			effect.close();
+			selection.close();
 			source.close();
 			owner.close();
 		}

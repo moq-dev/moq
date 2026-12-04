@@ -19,9 +19,11 @@ describe("delay and lookahead", () => {
 	});
 
 	it("holds no lookahead by default", async () => {
-		const sync = new Sync({ delay: Duration.millis(100) });
+		const sync = new Sync();
+		const track = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(100)) });
 		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.buffered.peek()).toBe(false);
+		track.close();
 		sync.close();
 	});
 

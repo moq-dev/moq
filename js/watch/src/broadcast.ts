@@ -319,6 +319,9 @@ export class Broadcast {
 			users: number;
 		}
 	>();
+	readonly #refusals = new Signal<
+		{ origin: Moq.Origin.Reader; follow: boolean; paths: ReadonlySet<Moq.Path.Valid> } | undefined
+	>(undefined);
 
 	// The catalog as published, before renditions this consumer cannot use are dropped. Kept
 	// separate so the effective catalog can be re-derived when a reference becomes reachable.
@@ -396,12 +399,15 @@ export class Broadcast {
 		this.#out.status.set(connecting ? "connecting" : "offline");
 	}
 
-	// Publish the catalog minus every rendition naming a broadcast that isn't announced to us.
-	// Selecting one would render nothing, since `relativeBroadcast` resolves it to no broadcast at
-	// all. Reruns as announcements arrive, so a rendition appears once its broadcast does.
+	// Omit unreachable renditions. Announcements can restore a rendition, and a new origin or
+	// request mode can make a previously refused reference usable again.
 	#runFiltered(effect: Effect): void {
 		const raw = effect.get(this.#raw);
-		if (!raw) return;
+		const refusals = effect.get(this.#refusals);
+		if (!raw) {
+			this.#refusals.set(undefined);
+			return;
+		}
 
 		const included: Included[] = [];
 		for (const [id, child] of effect.get(this.#included)) {
@@ -410,11 +416,26 @@ export class Broadcast {
 			if (listed && catalog) included.push({ id, path: effect.get(child.in.name), catalog });
 		}
 
-		const usable: Usable = (rel) => this.#relativeTarget(effect, rel) !== undefined;
+		const applicable =
+			refusals && refusals.origin === effect.get(this.in.origin) && refusals.follow === effect.get(this.in.follow)
+				? refusals
+				: undefined;
+		const retained = new Set<Moq.Path.Valid>();
+		const usable: Usable = (rel) => {
+			const target = this.#relativeTarget(effect, rel);
+			if (!target) return false;
+			if (target.local || !applicable?.paths.has(target.path)) return true;
+			retained.add(target.path);
+			return false;
+		};
 		effect.set(
 			this.#out.catalog,
 			withIncludes(raw, filterCatalog(raw, usable), effect.get(this.in.name), included, usable),
 		);
+		// Only remember refusals for references the current catalog still lists.
+		if (applicable !== refusals || (applicable && retained.size !== applicable.paths.size)) {
+			this.#refusals.set(applicable && retained.size ? { ...applicable, paths: retained } : undefined);
+		}
 	}
 
 	// Select every include the catalog lists, opening each one's catalog but none of its media. An
@@ -747,7 +768,16 @@ export class Broadcast {
 			effect,
 			origin,
 			target.path,
-			refused ?? ((error) => console.warn("broadcast reference refused", target.path, error)),
+			refused ??
+				((error) => {
+					const follow = this.in.follow.peek();
+					const previous = this.#refusals.peek();
+					const paths =
+						previous?.origin === origin && previous.follow === follow ? previous.paths : undefined;
+					if (paths?.has(target.path)) return;
+					this.#refusals.set({ origin, follow, paths: new Set([...(paths ?? []), target.path]) });
+					console.warn("broadcast reference refused", target.path, error);
+				}),
 		);
 	}
 

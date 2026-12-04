@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Echo as Schema } from "@moq/hang";
@@ -162,6 +162,7 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 	const first = watched(origin, "room/live.hang", catalog);
 	const second = watched(origin, "room/live.hang", catalog);
 	const enabled = new Signal(true);
+	const warnings = spyOn(console, "warn").mockImplementation(() => {});
 	const reporters = [
 		new Echo({
 			broadcast: first,
@@ -197,13 +198,17 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 		expect((await read(origin, "room/viewers/alice.echo", clock))?.renditions?.video.frames as unknown).toBe(1);
 
 		// The holder leaving frees the path for a waiting reporter, which takes it over.
+		warnings.mockClear();
 		enabled.set(true);
+		await waitFor(
+			() => warnings.mock.calls,
+			(calls) => calls.some(([message]) => String(message).startsWith("feedback path already in use")),
+		);
 		reporters[0].close();
-		// An ownership handover should leave the advertised path unchanged.
-		await yieldNow();
-		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock))?.renditions?.video.frames as unknown).toBe(10);
+		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 	} finally {
+		warnings.mockRestore();
 		for (const reporter of reporters) reporter.close();
 		first.close();
 		second.close();

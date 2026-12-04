@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
@@ -99,8 +98,7 @@ test("skips a disabled rendition on the initial selection", async () => {
 	const state = broadcast({ mic: config("opus", { enabled: false }) });
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		// Let the CTS-only catalog be considered before checking that it selects nothing.
-		await yieldNow();
+		await waitFor(source.out.available, (value) => value.mic !== undefined);
 		expect(source.out.track.peek()).toBeUndefined();
 
 		state.catalog.set({ audio: { renditions: { mic: config("opus") } } });

@@ -1368,6 +1368,8 @@ describe("Decoder across a rendition's absence", () => {
 				playback.push(read);
 				return read.frame.timestamp.asMicros();
 			});
+			// The first received frame parks at the worklet; later frames remain queued behind it.
+			await waitFor(playback.stats, (value) => (value?.frames ?? 0) > 0);
 			expect(playback.inserted()).toEqual([]);
 
 			load();
