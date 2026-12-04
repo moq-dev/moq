@@ -93,14 +93,15 @@ What to check first in this pass:
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
 The interim review covers `main` through
-[eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5).
-The [draft PR](https://github.com/moq-dev/moq/pull/10381) records the findings
-and the remaining re-check. The [maintainer approved](https://github.com/moq-dev/moq/pull/10381#issuecomment-7366278171)
-enabling V4L2 in the Linux UniFFI and C artifacts and renaming the relay-only
-IETF feature to `_relay` in moq-net and moq-tokio. The m2 plans track
-[V4L2 packaging and verification](https://github.com/moq-dev/moq/pull/10434)
-and the [private relay feature](https://github.com/moq-dev/moq/pull/10428).
-Both changes land before the final audit.
+[480f1cb712](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef5811ae0f783a9b89fcca3433)
+(first pass at [eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5),
+then a delta). The [draft PR](https://github.com/moq-dev/moq/pull/10381) records
+the findings and the remaining re-check. Both [approved](https://github.com/moq-dev/moq/pull/10381#issuecomment-7366278171)
+changes landed: V4L2 in the Linux UniFFI and C artifacts
+([moq-dev/moq#10434](https://github.com/moq-dev/moq/pull/10434)) and the private
+`_relay` feature in moq-net and moq-tokio
+([moq-dev/moq#10428](https://github.com/moq-dev/moq/pull/10428)). What remains is
+re-checking the landings after 480f1cb712 through the release candidate.
 
 ## Related
 
