@@ -1493,6 +1493,15 @@ export class Producer {
 	// `detach`.
 	#detached = new Set<GroupProducer>();
 	#detachedKept = 0;
+	// The keys from the lowest through the highest whose live copy failed unfinished for now and left
+	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
+	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
+	// it finishes or it is given up for good, which retires the low end past it while the record still
+	// shows it (#retireCut). One span, so nothing grows with the groups given up. The cost: a key
+	// inside it that resolved and left the cache before the low end reached it, as when two cuts
+	// resolve out of key order, still holds the end, so a later track abort reports its error rather
+	// than a clean end. Mirrors the Rust `TrackState::cut`.
+	#cut: Run | undefined;
 	// The cached groups' checked starts, sorted by key, so a first frame finds its
 	// neighbors' with a search.
 	#bounds: CheckedStart[] = [];
@@ -1678,6 +1687,7 @@ export class Producer {
 	// `TrackState::change_drops`.
 	#setDrops(start: bigint, end: bigint, hole?: Hole): void {
 		this.#state.drops.set(start, end, hole);
+		this.#retireCut();
 		if (hole?.reason === "skip") {
 			const largest = this.#state.largest.peek()?.group;
 			if (largest !== undefined && start <= largest && largest < end && this.#state.largestGroup === "open") {
@@ -2764,6 +2774,17 @@ export class Producer {
 	// Drop a cached group's mirror from every sink so no consumer can pin it, the cache pool
 	// having reclaimed it for idling, or a new copy having replaced it.
 	#evict(entry: CachedGroup): void {
+		const closed = entry.group.closed.peek();
+		const start = entry.group.start;
+		if (
+			!entry.fetched &&
+			closed instanceof Error &&
+			!EVICTED.has(closed) &&
+			holeEnd(this.#state.drops, start, true) === undefined
+		)
+			this.#cut = this.#cut
+				? { start: min(this.#cut.start, start), end: max(this.#cut.end, start + 1n) }
+				: { start, end: start + 1n };
 		// Reclaiming a group the publisher never closed ends it as the gap it is, before
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
@@ -2816,6 +2837,8 @@ export class Producer {
 
 	// Take a cached group out of the cache lookups and its track's account.
 	#uncache(entry: CachedGroup, evicted = false): void {
+		// Judged while the entry still shows whether it finished.
+		this.#retireCut();
 		this.#cache.delete(entry);
 		const key = entry.group.start;
 		if (this.#cached.get(key) === entry) {
@@ -3749,6 +3772,38 @@ export class Producer {
 		this.#evictExpired(true);
 	}
 
+	// The lowest key in #cut still unresolved: no copy of it since restored every frame the track
+	// promised (#restores), and it was not given up for good. Each step passes a cached group or a
+	// hole's run. Mirrors the Rust `TrackState::cut_from`.
+	#cutFrom(): bigint | undefined {
+		if (!this.#cut) return undefined;
+		let key = this.#cut.start;
+		while (key < this.#cut.end) {
+			const hole = holeEnd(this.#state.drops, key, true);
+			if (hole !== undefined) key = hole;
+			else if (this.#restores(key)) key += 1n;
+			else return key;
+		}
+		return undefined;
+	}
+
+	// Whether the cached copy of group `key` finished holding every frame the track promised of it:
+	// from frame 0, through the group's end or, written, through the declared end inside it. Mirrors
+	// the Rust `TrackState::restores`.
+	#restores(key: bigint): boolean {
+		const group = this.#cached.get(key)?.group;
+		if (!group || group.closed.peek() !== null || hooks.groupOffset(group) !== 0) return false;
+		const at = this.#state.end.peek()?.at;
+		return at === undefined || at.group !== key || hooks.groupFrameCount(group) >= at.frame;
+	}
+
+	// Move #cut's low end past the keys resolved now, before the cache or the drops forget what
+	// resolved them. Mirrors the Rust `TrackState::retire_cut`.
+	#retireCut(): void {
+		const from = this.#cutFrom();
+		this.#cut = from === undefined || !this.#cut ? undefined : { start: from, end: this.#cut.end };
+	}
+
 	// Whether the declared end was reached, the pending tail owes nothing below it, and every
 	// cached group below it finished, so the track already holds everything it promised. An
 	// abort over a group the tail still owed cut it off, so readers get the error rather than
@@ -3758,9 +3813,12 @@ export class Producer {
 		const end = this.#state.end.peek();
 		if (end === undefined) return false;
 		const final = finalKey(end.at);
+		const cut = this.#cutFrom();
+		if (cut !== undefined && cut < final) return false;
 		if (!reaches(this.#received, this.#state.drops, end) || this.#owes(final)) return false;
 		for (const { group, fetched } of this.#cache) {
-			if (group.start >= final) continue;
+			// The end does not wait for a key given up for good, whatever copy of it failed.
+			if (group.start >= final || holeEnd(this.#state.drops, group.start, true) !== undefined) continue;
 			const closed = group.closed.peek();
 			if (closed !== null && !(fetched && closed instanceof Error)) return false;
 		}

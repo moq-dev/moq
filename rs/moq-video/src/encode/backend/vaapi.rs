@@ -101,16 +101,16 @@ impl Vaapi {
 				config.qp
 			)));
 		}
-		let vaapi = VaapiConfig {
-			device: vaapi::device(codec, config.device.render()),
-			color: vaapi::color(color)?,
-			codec,
-			width: config.width,
-			height: config.height,
-			framerate: config.framerate.rounded(),
+		let mut vaapi = VaapiConfig::new(
+			config.width,
+			config.height,
+			config.framerate.rounded(),
 			bitrate,
-			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-		};
+			std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+		);
+		vaapi.codec = codec;
+		vaapi.device = vaapi::device(codec, config.device.render());
+		vaapi.color = vaapi::color(color)?;
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(

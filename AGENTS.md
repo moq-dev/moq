@@ -22,7 +22,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
 - Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
 - Keep package boundaries modular; prefer a module in an existing package over a one-off package.
-- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery.
+- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery and from grants that exclude hidden paths.
 - Enforce policy where the object is created, not checked (signer bounds token lifetime; verifier accepts valid tokens). Don't add `allow-*` opt-out flags; generalize the rule.
 
 # Development

@@ -274,12 +274,12 @@ impl Peer {
 			}
 			if self.sink != Sink::Ignore {
 				for dir in [Dir::Uni, Dir::Bi] {
-					while let Some(id) = conn.streams().accept(dir) {
+					while let Some(id) = conn.streams().accept_now(dir) {
 						self.tasks.start(Task::Read(ch, id));
 					}
 				}
 			}
-			while conn.datagrams().recv().is_some() {
+			while conn.datagrams().recv_now().is_some() {
 				self.received.datagrams += 1;
 			}
 			// Runs what woke, then what those runs woke in turn.
@@ -327,6 +327,58 @@ impl WriteNow for send::Stream<'_> {
 	}
 }
 
+/// Opening and accepting streams without waiting
+pub(crate) trait StreamsNow {
+	/// Open a stream scheduled by `options`.
+	///
+	/// # Panics
+	/// - when the peer's limit allows no other stream, or the connection was lost
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId;
+
+	/// A stream the peer opened, or `None` while it opened none.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId>;
+}
+
+impl StreamsNow for kuic::connection::Streams<'_> {
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId {
+		match self.poll_open(&kio::Waiter::noop(), dir, options) {
+			Poll::Ready(Ok(id)) => id,
+			Poll::Ready(Err(err)) => panic!("open failed: {err}"),
+			Poll::Pending => panic!("stream limit"),
+		}
+	}
+
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId> {
+		match self.poll_accept(&kio::Waiter::noop(), dir) {
+			Poll::Ready(Ok(id)) => Some(id),
+			Poll::Ready(Err(err)) => panic!("accept failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
+/// Receiving datagrams without waiting
+pub(crate) trait DatagramsNow {
+	/// A datagram that arrived, or `None` while none did.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn recv_now(&mut self) -> Option<Bytes>;
+}
+
+impl DatagramsNow for kuic::connection::Datagrams<'_> {
+	fn recv_now(&mut self) -> Option<Bytes> {
+		match self.poll_recv(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(datagram)) => Some(datagram),
+			Poll::Ready(Err(err)) => panic!("receive failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
 /// Runs one woken task, forgetting it once it will not wait again.
 fn run(conn: &mut Connection, task: Task, sink: Sink, received: &mut Received, tasks: &mut Tasks) {
 	let done = match task {
@@ -362,37 +414,29 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 		}
 		return true;
 	}
-	// A stream already stopped, finished, or reset is gone.
-	let Ok(mut chunks) = stream.read() else {
-		return true;
-	};
-	let mut reset = false;
-	let done = loop {
-		match chunks.poll_next(waiter, usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => received.bytes += chunk.bytes.len() as u64,
-			Poll::Ready(Ok(None)) => {
-				received.finished += 1;
-				break true;
+	loop {
+		match stream.poll_lease(waiter, 1) {
+			Poll::Ready(Ok(mut lease)) => {
+				let len = lease.remaining();
+				let finished = lease.is_fin();
+				received.bytes += len as u64;
+				lease.advance(len);
+				stream.release(lease);
+				if finished {
+					received.finished += 1;
+					return true;
+				}
 			}
-			Poll::Pending => break false,
-			Poll::Ready(Err(recv::Error::Reset)) => {
+			Poll::Pending => return false,
+			Poll::Ready(Err(recv::Error::Closed)) => return true,
+			// A read that reaches the reset frees the stream.
+			Poll::Ready(Err(recv::Error::Reset(_))) => {
 				received.reset += 1;
-				reset = true;
-				break true;
+				return true;
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "unreachable today, but keeps the suite compiling against a rewrite's new variants"
-			)]
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
+			Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 		}
-	};
-	chunks.finalize();
-	// Asking for the reset's code frees the stream.
-	if reset {
-		let _ = stream.received_reset();
 	}
-	done
 }
 
 /// Leases one stream until it waits, releasing whatever it leased, and returns whether it is done
@@ -409,7 +453,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset => received.reset += 1,
+					recv::Error::Reset(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}
@@ -539,7 +583,7 @@ impl Pair {
 		assert_eq!(self.clients.len(), 1, "pair has more than one client");
 		let client = &mut self.clients[0];
 		let (&ch, conn) = client.conns.iter_mut().next().expect("client has a connection");
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), data.len());
 		client.tasks.start(Task::End(ch, id));
 		id

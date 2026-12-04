@@ -14,6 +14,7 @@ import { samePlaced } from "../demand.ts";
 import {
 	closeError,
 	error,
+	fromTransport,
 	NotFound,
 	ProtocolViolation,
 	reason,
@@ -48,7 +49,7 @@ import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { type Counted, Tail } from "../tail.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
-import { untilAborted } from "../util/abort.ts";
+import { raceAborted, untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
 import { Deadline } from "../util/deadline.ts";
@@ -3912,8 +3913,11 @@ export class Subscriber {
 				arriving = next;
 				counted.park();
 				const settled = arriving.settled;
-				let end = await race([settled, stream.closed, ...feed]);
-				if (end === undefined) end = await race([settled, ...feed]);
+				// Only a failure of this stream ends the wait; its clean end, as the cancel after a reset
+				// is, waits on nothing new, so nothing stays on the copy past this race. The reset is
+				// decoded as `stream.closed` decodes it.
+				const failed = stream.closed.then(() => new Promise<never>(() => {}));
+				const end = await raceAborted([settled, failed, ...feed], stream.resetSignal, fromTransport);
 				if (end === "ended") throw new StreamError(StreamCode.Cancel);
 			}
 			counted.resume();

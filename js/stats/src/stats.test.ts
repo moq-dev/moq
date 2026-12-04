@@ -4,6 +4,7 @@ import * as Json from "@moq/json";
 import { type Broadcast, Origin, Path, Time } from "@moq/net";
 import { defined } from "./defined.test-util.ts";
 import {
+	bucketTrack,
 	Consumer,
 	Nodes,
 	PresenceSchema,
@@ -14,6 +15,12 @@ import {
 	TrafficSchema,
 	UsageSchema,
 } from "./index.ts";
+
+test("rejects ambiguous epochs and invalid counters", () => {
+	for (const epoch of ["", "a/b"]) expect(() => bucketTrack("my-bucket", epoch)).toThrow();
+	expect(TrafficSchema.parse({ bytes: 2 ** 60 }).bytes).toBe(2 ** 60);
+	for (const bytes of [-1, 0.5, Infinity]) expect(TrafficSchema.safeParse({ bytes }).success).toBe(false);
+});
 
 // A scale-less snapshot write names the group it opens; keys only have to increase.
 let keys = 0n;

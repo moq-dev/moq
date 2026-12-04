@@ -30,6 +30,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove lite-07 per-range subscription, drop, and reset accounting or fix counterexamples](/quest/m2/lite07-wire-invariants/range-accounting.md) - pre-freeze wire accounting checks
+- Prove lite-07 per-range subscription, drop, and reset accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447)) - pre-freeze wire accounting checks, as `kio::model` searches in `rs/moq-net/src/lite/accounting_model.rs` and `rs/moq-net/src/lite/publisher/accounting_model.rs`
 - [Verus proves moq-net's subscription accounting](/quest/m5/verus-subscribe.md) - optional unbounded Verus proof on the same Rust code
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - touches the serving loop covered here

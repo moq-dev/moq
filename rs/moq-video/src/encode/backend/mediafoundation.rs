@@ -120,9 +120,9 @@ pub(crate) struct MediaFoundation {
 
 /// Where the MFT stands.
 enum Phase {
-	/// Not configured yet: that happens on the first frame, since the
-	/// Direct3D11 device to bind (for zero-copy texture input) comes from the
-	/// frame itself.
+	/// Codec settings and output type set at open, to check the size: the rest
+	/// happens on the first frame, since the Direct3D11 device to bind (for
+	/// zero-copy texture input) comes from the frame itself.
 	Unstarted,
 	Streaming(Stream),
 	/// The MFT failed to start, drain, or restart, so it takes no more frames.
@@ -174,15 +174,7 @@ impl MediaFoundation {
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
 		let rate = Rate::probe(&codec_api, config.qp)?;
 
-		tracing::info!(
-			encoder = NAME,
-			codec = format.label,
-			width = config.width,
-			height = config.height,
-			%rate,
-			"opened encoder"
-		);
-		Ok(Box::new(Self {
+		let encoder = Self {
 			transform,
 			events,
 			codec_api,
@@ -201,7 +193,26 @@ impl MediaFoundation {
 			ready: VecDeque::new(),
 			_manager: None,
 			_com: com,
-		}))
+		};
+		// Set the output type now so a size the MFT refuses (NVIDIA's refuses
+		// 144x144 and smaller) fails here, where `Backend::Auto` can still
+		// fall back, rather than at the first frame. `MFT_SET_TYPE_TEST_ONLY` is
+		// no substitute: NVIDIA's MFT passes the test and refuses the real call.
+		// The first frame sets both types again, after a texture binds its
+		// Direct3D11 device, which can change what the MFT takes. The codec
+		// settings go first: an MFT reads them when its output type is set.
+		encoder.configure_codec_api()?;
+		encoder.set_output_type()?;
+
+		tracing::info!(
+			encoder = NAME,
+			codec = format.label,
+			width = config.width,
+			height = config.height,
+			%rate,
+			"opened encoder"
+		);
+		Ok(Box::new(encoder))
 	}
 
 	/// One-time configuration, deferred to the first frame so a texture frame can
@@ -224,6 +235,8 @@ impl MediaFoundation {
 			self._manager = Some(manager);
 		}
 
+		// Again, since open: binding a device can reset an MFT's codec settings,
+		// and a bitrate set before the first frame waits for this.
 		self.configure_codec_api()?;
 		self.set_output_type()?;
 		self.set_input_type()?;
@@ -840,13 +853,6 @@ impl Backend for MediaFoundation {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = clamp_u32(bitrate);
 
-		// Before the first frame the MFT has no rate control mode yet, so the
-		// rate waits for `configure_codec_api` to set it with the rest.
-		if matches!(self.phase, Phase::Unstarted) {
-			self.bitrate = bitrate;
-			return Ok(());
-		}
-
 		// An MFT refusing a rate change means the control loop is talking to
 		// itself, and a peak left behind breaks the cap, so either is an error.
 		self.set_rate(bitrate, Some(self.bitrate))?;
@@ -866,8 +872,8 @@ impl Backend for MediaFoundation {
 	}
 
 	fn applied(&self) -> Applied {
-		// `set_codec` only logs a refused knob, and the MFT is configured lazily on
-		// the first frame, so nothing confirms low-latency mode took.
+		// `set_codec` only logs a refused knob, so nothing confirms low-latency
+		// mode took.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }
@@ -1252,6 +1258,51 @@ mod tests {
 				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
 			);
 		}
+	}
+
+	/// `Auto` encodes 64x48, falling back past an MFT that refuses it (NVIDIA's
+	/// does), which takes the MFT refusing it at open.
+	#[cfg(feature = "openh264")]
+	#[test]
+	fn auto_encodes_a_refused_size() {
+		let size = crate::Size::new(64, 48);
+		let config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
+		let mut encoded = encoder.encode_all(&frame).unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
+		let named = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..config
+		};
+		if crate::encode::Encoder::new(&named).is_err() {
+			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
+		}
+	}
+
+	/// A cut before the first frame reaches the MFT, which `open` already
+	/// configured, and the first frame still encodes. Skips without a hardware
+	/// MFT.
+	#[test]
+	fn cut_before_the_first_frame() {
+		let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let halved = encoder.bitrate().scaled(0.5);
+		encoder.set_bitrate(halved).unwrap();
+		assert_eq!(encoder.bitrate(), halved);
+		let size = crate::Size::new(640, 360);
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let mut encoded = encoder
+			.encode_all(&Frame::new(Timestamp::from_micros(0).unwrap(), surface))
+			.unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
 	}
 
 	/// Reports how many encode calls hand out their own frame's access unit,

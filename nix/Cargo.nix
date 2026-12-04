@@ -5012,10 +5012,10 @@ rec {
       };
       "clap" = rec {
         crateName = "clap";
-        version = "4.6.9";
+        version = "4.6.10";
         edition = "2024";
         crateBin = [ ];
-        sha256 = "0z1k2mq1fdh3vj2c0fafs8ql8i5644dwl32pinv2q6dycl5mqk44";
+        sha256 = "1cq4kgcrk7rxk74fknr0ys7llhhr5xsn2lz1gsashg41cslnq1jh";
         dependencies = [
           {
             name = "clap_builder";
@@ -5084,9 +5084,9 @@ rec {
       };
       "clap_builder" = rec {
         crateName = "clap_builder";
-        version = "4.6.7";
+        version = "4.6.10";
         edition = "2024";
-        sha256 = "0kbhai5rv1vj9r4np52g2b9fmhvy3y82digs9v40c57bgbxrf1zc";
+        sha256 = "141m6d4mgr6rn7bkiv146b6ffqs4vy4a77z0hk6b7vzldv4rgvd0";
         dependencies = [
           {
             name = "anstream";
@@ -10811,7 +10811,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -10951,7 +10951,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -12305,9 +12305,9 @@ rec {
       };
       "h2" = rec {
         crateName = "h2";
-        version = "0.4.20";
+        version = "0.4.21";
         edition = "2021";
-        sha256 = "0661bxispf05ik0idbjlyabwyqpngh9c2r6avaqkzann68104abx";
+        sha256 = "1a346ax19kz5x155yi9l940wdlvwf7jwnpp0lvk3y29494n34d5n";
         authors = [
           "Carl Lerche <me@carllerche.com>"
           "Sean McArthur <sean@seanmonstar.com>"
@@ -16138,13 +16138,11 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2024";
-        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        sha256 = "04chjz5p18blbkifhjwxqgyy7yl2wnpns98x5x055w2a1csj2pgv";
         libName = "kodecs_h264";
         authors = [
-          "The ChromiumOS Authors"
-          "Discord"
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
@@ -16157,9 +16155,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.1.0";
+        version = "0.2.2";
         edition = "2024";
-        sha256 = "19abck8riw00miyszql9d925d8bhh7m5dv6r9qhdg6w98pjsihjr";
+        sha256 = "0dpp4ns1jwr4v6jhdz3ryf8yr1gqg9439z5y8naxpqnjmgb9dj83";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16300,9 +16298,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2021";
-        sha256 = "0m865hcfk6cwr83pqh8x7dbdrbfy42lrlsa47s5fhmb9dzy3q1yc";
+        sha256 = "0wx941va3nazcvfdliashpzf1v3dmzn5vdcmbbvl97mrnp4n7g21";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -18798,7 +18796,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tracing";
@@ -19175,7 +19173,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tower-http";
@@ -20396,6 +20394,11 @@ rec {
               { target, features }: (("linux" == target."os" or null) && ("gnu" == target."env" or null));
           }
           {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21033,7 +21036,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tower-service";
@@ -21495,7 +21498,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         devDependencies = [
@@ -21902,7 +21905,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             optional = true;
           }
           {
@@ -22040,7 +22043,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "tracing-test";
@@ -38154,9 +38157,9 @@ rec {
       };
       "pin-project-lite" = rec {
         crateName = "pin-project-lite";
-        version = "0.2.17";
+        version = "0.2.19";
         edition = "2018";
-        sha256 = "1kfmwvs271si96zay4mm8887v5khw0c27jc9srw1a75ykvgj54x8";
+        sha256 = "1zhg936sbx39c5mxhs1y9b2xdg3wd2bfxmzzyb9and0v0bawh87i";
         libName = "pin_project_lite";
 
       };
@@ -40975,7 +40978,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -41100,7 +41103,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -48014,7 +48017,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             usesDefaultFeatures = false;
             features = [
               "parse"
@@ -48054,7 +48057,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
             usesDefaultFeatures = false;
             features = [
               "parse"
@@ -49611,11 +49614,11 @@ rec {
           "std"
         ];
       };
-      "toml 1.2.2+spec-1.1.0" = rec {
+      "toml 1.2.3+spec-1.1.0" = rec {
         crateName = "toml";
-        version = "1.2.2+spec-1.1.0";
+        version = "1.2.3+spec-1.1.0";
         edition = "2024";
-        sha256 = "0fyakff20ykdhx9d9d3ba3n2ix221fpa3hf5yq9xk426jqdwn9jl";
+        sha256 = "0wyhhdmlk1ynnja8azr2pd92x7pvyglpdzl9xr1zmhc5jipg5c96";
         dependencies = [
           {
             name = "indexmap";
@@ -51208,7 +51211,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
         ];
         features = {
@@ -59970,7 +59973,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "toml_datetime";
@@ -61460,7 +61463,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 1.2.3+spec-1.1.0";
           }
           {
             name = "toml_datetime";
@@ -63036,9 +63039,9 @@ rec {
       };
       "zerocopy" = rec {
         crateName = "zerocopy";
-        version = "0.8.65";
+        version = "0.8.66";
         edition = "2021";
-        sha256 = "1xdg4mymvj1fkszc4ks2fx6926qfiz1g7vbb7bjnzkbrz1sqmg1j";
+        sha256 = "0apldxqs5yj8qq99ldlsb8cbfjix9f2n1bq8qb38rz0lxrmaia6b";
         dependencies = [
           {
             name = "zerocopy-derive";
@@ -63077,9 +63080,9 @@ rec {
       };
       "zerocopy-derive" = rec {
         crateName = "zerocopy-derive";
-        version = "0.8.65";
+        version = "0.8.66";
         edition = "2021";
-        sha256 = "0sw1kyr3niwfdwl3gzmqyz1irbd8ibqry0lmrxh1ys519rjd5gxq";
+        sha256 = "152zqmh8f9dw9r8aifajs9q24i3pz4108ybj8p5wzcyfjqxwm6zq";
         procMacro = true;
         libName = "zerocopy_derive";
         dependencies = [

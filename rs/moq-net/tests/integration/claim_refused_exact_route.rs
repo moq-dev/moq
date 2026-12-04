@@ -61,16 +61,9 @@ async fn peer(a: &origin::Producer, b: &origin::Producer) -> MockPair {
 }
 
 /// Node `B`'s claim over `mesh/B`, which covers every path beneath it and answers none: each
-/// request it gets is refused. It names an identity, since a default claim lends its own to
-/// the exact route, which then answers the viewer through the claim.
+/// request it gets is refused.
 fn refusing_claim(node: &origin::Producer) -> Rc<origin::Claim> {
-	let claim = Rc::new(
-		node.claim(
-			"mesh/B",
-			origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0),
-		)
-		.unwrap(),
-	);
+	let claim = Rc::new(node.claim("mesh/B", origin::RouteOptions::default()).unwrap());
 	let handler = claim.clone();
 	drop(kio::clock::sim::spawn(async move {
 		while let Some(request) = handler.requested().await {

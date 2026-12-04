@@ -35,3 +35,7 @@ authentication Action is needed.
 ## Required
 
 - [crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md) - every published crate has the trusted publisher configured
+
+## Related
+
+- [Replace release-plz with rust2-release](/quest/m3/release-rust2.md) - replaces this quest once `kixel-ai/rust2` `m1/release` lands: whichever lands second carries the OIDC setup over (that quest deletes this one if it lands first)

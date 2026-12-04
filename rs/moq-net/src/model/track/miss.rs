@@ -3100,7 +3100,7 @@ mod tests {
 			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
-		assert!(state.lookup.get(&2).is_some_and(|slot| slot.is_aborted()));
+		assert!(!state.lookup.contains_key(&2), "the track reclaims it at once");
 		let asks = misses.judge(
 			&state,
 			(0, 0, None),

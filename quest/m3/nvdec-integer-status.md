@@ -8,7 +8,7 @@ Non-goals: changing `moq-video` public APIs or other NVDEC behavior.
 
 ## Plan
 
-Follow-up of `quest/m2/kodecs/README.md` and `moq-dev/kodecs#53`, tracked in [moq-dev/moq#10323](https://github.com/moq-dev/moq/issues/10323).
+Follow-up of [the kodecs epic](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md) and `moq-dev/kodecs#53`, tracked in [moq-dev/moq#10323](https://github.com/moq-dev/moq/issues/10323).
 
 Currently `Cargo.toml` pins `kodecs-nvenc = "0.1.0"` and `rs/moq-video/src/decode/backend/nvdec.rs` compares 6 cuvid calls against `cudarc::driver::sys::CUresult::CUDA_SUCCESS` (plus 3 ignored cleanup return values).
 

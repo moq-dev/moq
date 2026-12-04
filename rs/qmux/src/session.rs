@@ -15,7 +15,7 @@ use kuic::stream::{Dir, Id as StreamId};
 use kuic::{
 	Side, VarInt,
 	connection::{Error as ConnectionError, mux},
-	recv, send,
+	datagram, recv, send,
 };
 use moq_net::transport::{self as net, Address, poll};
 
@@ -381,10 +381,12 @@ impl poll::Session for Session {
 		}
 		match state.conn.datagrams().send(payload, to_quic(options)) {
 			Ok(()) => {}
-			Err(send::Error::TooLarge) => return Err(Error::DatagramTooLarge),
+			Err(datagram::Error::TooLarge) => return Err(Error::DatagramTooLarge),
 			// Closing: the close goes out, but nothing more may follow it.
-			Err(send::Error::ConnectionLost) => return Err(state.lost()),
-			Err(_) => return Err(Error::DatagramsUnsupported),
+			Err(datagram::Error::ConnectionLost) => return Err(state.lost()),
+			Err(datagram::Error::Unsupported) => return Err(Error::DatagramsUnsupported),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
 		Ok(())
 	}
@@ -442,7 +444,7 @@ impl poll::Session for Session {
 		let state = self.inner.lock();
 		Some(net::ReceiveWindow::new(
 			Some(state.conn.receive_window()),
-			state.conn.stream_receive_window(),
+			state.conn.stream_receive_window().get(),
 		))
 	}
 
@@ -623,17 +625,12 @@ impl poll::SendStream for SendStream {
 		let mut state = self.inner.lock();
 		// Takes only what the connection accepts, which for a `Bytes` source is no copy at all.
 		let mut stream = state.conn.send_stream(self.id);
-		let err = match ready!(stream.poll_write(waiter, buf)) {
-			Ok(n) => return Poll::Ready(Ok(n)),
-			Err(err) => err,
-		};
-		if let Ok(Some(code)) = stream.stopped() {
-			return Poll::Ready(Err(Error::StreamStop(code.into_inner())));
-		}
-		Poll::Ready(Err(match err {
-			send::Error::ConnectionLost => state.lost(),
-			_ => Error::StreamClosed,
-		}))
+		Poll::Ready(match ready!(stream.poll_write(waiter, buf)) {
+			Ok(n) => Ok(n),
+			Err(send::Error::Stopped(code)) => Err(Error::StreamStop(code.into_inner())),
+			Err(send::Error::ConnectionLost) => Err(state.lost()),
+			Err(_) => Err(Error::StreamClosed),
+		})
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -651,13 +648,10 @@ impl poll::SendStream for SendStream {
 			return Ok(());
 		}
 		let mut state = self.inner.lock();
-		let mut stream = state.conn.send_stream(self.id);
 		// A STOP_SENDING beat us here; carry its code like `poll_write` does. No FIN was queued,
 		// so the stream stays open for the drop to answer the stop with a reset. Any other
 		// failure means it was already finished or reset, so the FIN it wanted is out.
-		if stream.finish().is_err()
-			&& let Ok(Some(code)) = stream.stopped()
-		{
+		if let Err(send::Error::Stopped(code)) = state.conn.send_stream(self.id).finish() {
 			return Err(Error::StreamStop(code.into_inner()));
 		}
 		self.end = SendEnd::Finished;
@@ -735,10 +729,11 @@ pub struct RecvStream {
 /// How a [`RecvStream`] ended, once the connection no longer keeps its state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecvEnd {
+	Finished,
 	/// The connection keeps the stream, and answers for it.
 	Open,
-	/// The peer reset the stream with this code. Observing it frees the connection's stream
-	/// state, so later calls report it from here.
+	/// The peer reset the stream with this code. A read reaching it frees the connection's
+	/// stream state, so later calls report it from here.
 	Reset(u64),
 	/// We stopped the stream; it is gone.
 	Stopped,
@@ -748,7 +743,7 @@ impl RecvEnd {
 	/// What every call reports once the stream ended.
 	fn error(self) -> Option<Error> {
 		match self {
-			Self::Open => None,
+			Self::Open | Self::Finished => None,
 			Self::Reset(code) => Some(Error::StreamReset(code)),
 			Self::Stopped => Some(Error::StreamClosed),
 		}
@@ -766,7 +761,10 @@ impl RecvStream {
 
 	/// Take the connection's lease, which [`RecvLease`] wraps once this returns: the borrow of
 	/// `self` it holds cannot start inside a poll that may return `Pending`.
-	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<kuic::recv::Lease, Error>> {
+	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Option<kuic::recv::Lease>, Error>> {
+		if self.end == RecvEnd::Finished {
+			return Poll::Ready(Ok(None));
+		}
 		if let Some(err) = self.end.error() {
 			return Poll::Ready(Err(err));
 		}
@@ -774,21 +772,22 @@ impl RecvStream {
 		// kuic wakes the driver for any credit the lease frees, and the reader of any stream
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
-		match ready!(result) {
-			Ok(lease) => return Poll::Ready(Ok(lease)),
+		let code = match ready!(result) {
+			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(recv::Error::Evicted) => return Poll::Ready(Err(Error::Evicted)),
 			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
-			Err(_) => {}
+			Err(recv::Error::Reset(code)) => code.into_inner(),
+			// The connection was lost, once everything that arrived before it was taken. The
+			// stream being gone means the same, since only a lost connection does that to one
+			// we hold.
+			Err(_) => return Poll::Ready(Err(state.lost())),
+		};
+		// A read with nothing left before the reset freed the stream, while one wanting more
+		// than is left keeps it for a smaller read.
+		if state.conn.recv_stream(self.id).received_reset().is_err() {
+			self.end = RecvEnd::Reset(code);
 		}
-		// Asking for the reset's code frees the stream and the credit its lease withheld; only
-		// then may later calls skip it.
-		if let Ok(Some(code)) = state.conn.recv_stream(self.id).received_reset() {
-			self.end = RecvEnd::Reset(code.into_inner());
-			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
-		}
-		// The connection was lost, once everything that arrived before it was taken. The stream
-		// being gone means the same, since only a lost connection does that to one we hold.
-		Poll::Ready(Err(state.lost()))
+		Poll::Ready(Err(Error::StreamReset(code)))
 	}
 }
 
@@ -798,10 +797,7 @@ impl poll::RecvStream for RecvStream {
 
 	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<RecvLease<'_>, Error>> {
 		let lease = ready!(self.poll_take(waiter, want))?;
-		Poll::Ready(Ok(RecvLease {
-			stream: self,
-			lease: Some(lease),
-		}))
+		Poll::Ready(Ok(RecvLease { stream: self, lease }))
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -829,21 +825,19 @@ impl poll::RecvStream for RecvStream {
 	}
 
 	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		if self.end == RecvEnd::Finished {
+			return Poll::Pending;
+		}
 		if let Some(err) = self.end.error() {
 			return Poll::Ready(err);
 		}
 		let mut state = self.inner.lock();
+		// Observing the reset discards nothing: the bytes before it stay readable until a read
+		// reaches it or the stream is stopped or dropped.
 		match ready!(state.conn.recv_stream(self.id).poll_received_reset(waiter)) {
-			Ok(code) => {
-				// Observing it freed the stream, and kuic wakes the driver for any credit
-				// that owes the peer.
-				self.end = RecvEnd::Reset(code.into_inner());
-				Poll::Ready(Error::StreamReset(code.into_inner()))
-			}
-			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
+			Ok(code) => Poll::Ready(Error::StreamReset(code.into_inner())),
 			Err(recv::Error::Evicted) => Poll::Ready(Error::Evicted),
 			Err(recv::Error::ConnectionLost) => Poll::Ready(state.lost()),
-			// Every byte arrived, so nothing is left to reset.
 			Err(_) => Poll::Pending,
 		}
 	}
@@ -855,8 +849,7 @@ impl Drop for RecvStream {
 			return;
 		}
 		let mut state = self.inner.lock();
-		// A leased stream keeps its state until stopped, even once it ended; Err means it is
-		// already gone.
+		// Discard unread bytes when the handle is dropped early.
 		let _ = state.conn.recv_stream(self.id).stop(VarInt::from_u32(0));
 	}
 }
@@ -878,52 +871,57 @@ pub struct RecvLease<'a> {
 	lease: Option<kuic::recv::Lease>,
 }
 
-impl RecvLease<'_> {
-	fn lease(&self) -> &kuic::recv::Lease {
-		self.lease.as_ref().expect("only taken to hand it back")
-	}
-
-	fn lease_mut(&mut self) -> &mut kuic::recv::Lease {
-		self.lease.as_mut().expect("only taken to hand it back")
-	}
-}
-
 impl Buf for RecvLease<'_> {
 	fn remaining(&self) -> usize {
-		self.lease().remaining()
+		self.lease.as_ref().map_or(0, Buf::remaining)
 	}
 
 	fn chunk(&self) -> &[u8] {
-		self.lease().chunk()
+		self.lease.as_ref().map_or(&[], Buf::chunk)
 	}
 
 	fn advance(&mut self, n: usize) {
-		self.lease_mut().advance(n);
+		if let Some(lease) = &mut self.lease {
+			lease.advance(n)
+		} else {
+			assert_eq!(n, 0);
+		}
 	}
 
 	fn copy_to_bytes(&mut self, n: usize) -> Bytes {
-		self.lease_mut().copy_to_bytes(n)
+		if let Some(lease) = &mut self.lease {
+			lease.copy_to_bytes(n)
+		} else {
+			assert_eq!(n, 0);
+			Bytes::new()
+		}
 	}
 }
 
 impl poll::Lease for RecvLease<'_> {
 	fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.lease().chunks()
+		self.lease.iter().flat_map(kuic::recv::Lease::chunks)
 	}
 
 	fn is_fin(&self) -> bool {
-		self.lease().is_fin()
+		self.lease.as_ref().is_none_or(kuic::recv::Lease::is_fin)
 	}
 
 	fn set_window(&mut self, window: u64) {
-		self.lease_mut().set_window(window);
+		if let Some(lease) = &mut self.lease {
+			lease.set_window(window)
+		}
 	}
 
 	fn release(mut self) {
-		let lease = self.lease.take().expect("only taken to hand it back");
+		let Some(lease) = self.lease.take() else { return };
+		let finished = lease.is_fin() && !lease.has_remaining();
 		let mut state = self.stream.inner.lock();
 		// kuic wakes the driver for the credit this returns.
 		state.conn.recv_stream(self.stream.id).release(lease);
+		if finished {
+			self.stream.end = RecvEnd::Finished;
+		}
 	}
 }
 

@@ -7,7 +7,7 @@
 
 import * as Moq from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
-import { KIND, type Kind, parse } from "./path.ts";
+import { type Kind, parse } from "./path.ts";
 import { Remote } from "./remote.ts";
 
 // The announced broadcasts Room feeds one Remote.
@@ -62,14 +62,20 @@ export class Room {
 		this.#signals.run((effect) => {
 			if (!effect.get(this.enabled)) return;
 
-			effect.get(this.identity);
 			const origin = effect.get(this.connection.origin);
 			if (!origin) return;
 			const prefix = effect.get(this.prefix) ?? Moq.Path.empty();
 			const announced = origin.announced(prefix);
 			effect.cleanup(() => announced.close());
 
-			effect.spawn(this.#run.bind(this, announced, prefix, effect));
+			let local = this.identity.peek();
+			effect.subscribe(this.identity, (next) => {
+				const previous = local;
+				local = next;
+				if (previous) this.#reconcile(previous, next);
+				if (next) this.#reconcile(next, next);
+			});
+			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
 			effect.cleanup(() => {
 				for (const remote of this.#remotes.peek().values()) remote.close();
 				this.#remotes.set(new Map());
@@ -83,7 +89,12 @@ export class Room {
 		return this.#remotes;
 	}
 
-	async #run(announced: Moq.Announce.Consumer, prefix: Moq.Path.Valid, effect: Effect): Promise<void> {
+	async #run(
+		announced: Moq.Announce.Consumer,
+		prefix: Moq.Path.Valid,
+		local: () => Moq.Path.Valid | undefined,
+		effect: Effect,
+	): Promise<void> {
 		for (;;) {
 			const update = await effect.race(announced.next());
 			if (!update) break;
@@ -94,44 +105,30 @@ export class Room {
 			const parsed = parse(suffix);
 			if (!parsed) continue;
 
-			const local = this.identity.peek();
-			if (local && parsed.identity === local) continue;
-
-			if (update.kind === "present") {
-				this.#add(parsed.identity, parsed.kind, update.prefix);
-			} else {
-				this.#remove(parsed.identity, parsed.kind);
+			let slots = this.#slots.get(parsed.identity);
+			if (!slots) {
+				if (update.kind !== "present") continue;
+				slots = {
+					camera: new Signal<Moq.Path.Valid | undefined>(undefined),
+					screen: new Signal<Moq.Path.Valid | undefined>(undefined),
+				};
+				this.#slots.set(parsed.identity, slots);
 			}
+			slots[parsed.kind].set(update.kind === "present" ? update.prefix : undefined);
+			if (!slots.camera.peek() && !slots.screen.peek()) this.#slots.delete(parsed.identity);
+			this.#reconcile(parsed.identity, local());
 		}
 	}
 
-	#add(identity: Moq.Path.Valid, kind: Kind, path: Moq.Path.Valid): void {
-		let slots = this.#slots.get(identity);
-		if (!slots) {
-			const created: Slots = {
-				[KIND.camera]: new Signal<Moq.Path.Valid | undefined>(undefined),
-				[KIND.screen]: new Signal<Moq.Path.Valid | undefined>(undefined),
-			};
-			const remote = new Remote({
-				identity,
-				connection: this.connection,
-				camera: created.camera,
-				screen: created.screen,
-			});
-			this.#slots.set(identity, created);
-			this.#remotes.mutate((remotes) => remotes.set(identity, remote));
-			slots = created;
-		}
-		slots[kind].set(path);
-	}
-
-	#remove(identity: Moq.Path.Valid, kind: Kind): void {
+	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
 		const slots = this.#slots.get(identity);
-		if (!slots) return;
-		slots[kind].set(undefined);
-		if (slots.camera.peek() === undefined && slots.screen.peek() === undefined) {
-			this.#remotes.peek().get(identity)?.close();
-			this.#slots.delete(identity);
+		const remote = this.#remotes.peek().get(identity);
+		if (slots && identity !== local) {
+			if (remote) return;
+			const created = new Remote({ identity, connection: this.connection, ...slots });
+			this.#remotes.mutate((remotes) => remotes.set(identity, created));
+		} else if (remote) {
+			remote.close();
 			this.#remotes.mutate((remotes) => remotes.delete(identity));
 		}
 	}

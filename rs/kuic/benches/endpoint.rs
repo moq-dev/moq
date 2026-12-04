@@ -16,7 +16,7 @@ use kuic::endpoint::{DatagramEvent, Received};
 )]
 mod common;
 
-use common::{Pair, Setup, ThreadCpu, WriteNow};
+use common::{Pair, Setup, StreamsNow, ThreadCpu, WriteNow};
 
 /// Datagrams dispatched per iteration, drawn across every CID the server issued.
 const BATCH: usize = 1024;
@@ -162,10 +162,7 @@ fn bench_tls(c: &mut Criterion<ThreadCpu>) {
 fn stream(pair: &mut Pair, data: &bytes::Bytes) {
 	let target = pair.server.received.finished + 1;
 	let conn = pair.client();
-	let id = conn
-		.streams()
-		.open(kuic::stream::Dir::Uni, Default::default())
-		.expect("stream limit");
+	let id = conn.streams().open_now(kuic::stream::Dir::Uni, Default::default());
 	let mut stream = conn.send_stream(id);
 	assert_eq!(stream.write_now(&mut data.clone()), data.len());
 	stream.finish().unwrap();

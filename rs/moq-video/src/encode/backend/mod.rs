@@ -756,23 +756,23 @@ pub(crate) mod test_util {
 			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
 			let nal = &annexb[start..end];
 			match nal.first()? & 0x1f {
-				7 => kodecs_h264::Sps::parse(nal).ok(),
+				7 => kodecs_h264::Sps::parse(nal, usize::MAX).ok(),
 				_ => None,
 			}
 		})?;
 
-		let vui = &sps.vui_parameters;
-		if !(sps.vui_parameters_present_flag
-			&& vui.video_signal_type_present_flag
-			&& vui.colour_description_present_flag)
-		{
+		let signal = sps.vui?.video_signal?;
+		let colour = signal.colour?;
+		// Code point 2 means "unspecified": a flagged description of 2s still
+		// leaves the decoder guessing, so it describes nothing.
+		if [colour.primaries, colour.transfer, colour.matrix].contains(&2) {
 			return None;
 		}
 		Some(Described {
-			primaries: vui.colour_primaries,
-			transfer: vui.transfer_characteristics,
-			matrix: vui.matrix_coefficients,
-			full_range: vui.video_full_range_flag,
+			primaries: colour.primaries,
+			transfer: colour.transfer,
+			matrix: colour.matrix,
+			full_range: signal.full_range,
 		})
 	}
 }

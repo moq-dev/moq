@@ -114,14 +114,14 @@ as before.
 
 - **One stream, one identity.** Every broadcast mints a random identity and
   keeps it across reconnects. Replicas of the same content announce that same
-  identity. A prefix claim is its own stream: its worker answers each requested
-  path by announcing that exact path under the claim's identity, so on
-  moq-lite 07 a viewer resolved through the claim keeps playing (a claim that
-  names a stable identity gives each output a fresh one instead). When that
-  output ends, the claim takes a fresh identity, so a restarted output is a
-  new stream every hop sees, and a viewer returning within a relay's cache
-  window never gets the old output's groups. A different worker has its own
-  identity, so it never inherits those viewers.
+  identity. A prefix claim is its own stream, and keeps its identity: its worker
+  answers each requested path by announcing that exact path under an identity
+  of the output's own, so a viewer resolved through the claim restarts onto the
+  output once its announcement arrives. When that output ends, only its path
+  ends: a restarted output is a new stream every hop sees, and a viewer
+  returning within a relay's cache window never gets the old output's groups,
+  while the claim and its other outputs carry on untouched. A different worker
+  has its own identity, so it never inherits those viewers.
 - **Most specific, then highest epoch, then rank.** The most specific prefix
   wins. Within one identity only its highest epoch is eligible, ahead of cost.
   Among identities the order is link priority, cost, a broadcast published

@@ -12,7 +12,8 @@ pub struct Config {
 	/// Where the scaled pixels live.
 	///
 	/// [`Output::Native`] scales a GPU surface on its own device, downloading
-	/// and scaling on the CPU only when the device refuses. [`Output::Cpu`]
+	/// and scaling on the CPU only when the device refuses or can't scale that
+	/// shape correctly, as [`Surface::resize`](crate::Surface::resize) lists. [`Output::Cpu`]
 	/// downloads first and always scales on the CPU. [`Output::Render`] is
 	/// `Native` for a surface `render::Renderer` imports and `Cpu` otherwise.
 	pub output: Output,

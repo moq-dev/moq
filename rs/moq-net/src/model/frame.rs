@@ -1567,6 +1567,14 @@ impl std::ops::Deref for Consumer {
 }
 
 impl Consumer {
+	pub(crate) fn header(&self) -> Header {
+		Header {
+			info: self.info,
+			fields: self.fields.clone(),
+			inflated: self.inflated,
+		}
+	}
+
 	pub(super) fn new(state: kio::Consumer<GroupState>, header: impl Into<Header>, source: Source) -> Self {
 		let header = header.into();
 		Self {

@@ -8,6 +8,7 @@ export interface FakeOptions {
 	password?: string;
 	obsVersion?: string;
 	plugin?: boolean;
+	sourceToken?: boolean;
 	encoder?: string;
 	// How the socket fails before it opens: nothing listening, or the constructor refusing.
 	refuse?: "unreachable" | "throw";
@@ -123,6 +124,8 @@ export class FakeObs {
 		switch (type) {
 			case "GetVersion":
 				return { obsVersion: this.options.obsVersion ?? "32.2.2", obsWebSocketVersion: "5.7.4", rpcVersion: 1 };
+			case "GetInputDefaultSettings":
+				return { defaultInputSettings: this.options.sourceToken === false ? {} : { bearer_token: "" } };
 			case "GetInputKindList":
 				return { inputKinds: ["ffmpeg_source", ...(this.options.plugin === false ? [] : ["moq_source"])] };
 			case "GetStreamStatus":

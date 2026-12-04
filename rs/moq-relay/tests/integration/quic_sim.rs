@@ -191,7 +191,7 @@ async fn peered(
 	// And no governor, whose timer would never let the simulation settle.
 	cache.headroom = Some("0".to_string());
 	let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-	options.sim = Some(network.host(b.ip()));
+	options.sim = Some(moq_tokio::client::Sim::Host(network.host(b.ip())));
 	// A fixed port, which the static peer dials share, so the test can impair that path.
 	let peer = SocketAddr::new(b.ip(), CLIENT_PORT);
 	let mut connect = moq_tokio::connect::Config::default();
@@ -397,7 +397,7 @@ fn client_with(
 	connect.tls.fingerprint = relay.fingerprints.clone();
 	let mut config = moq_tokio::client::Config::default();
 	config.connect = connect;
-	config.sim = Some(network.host(ip));
+	config.sim = Some(moq_tokio::client::Sim::Host(network.host(ip)));
 	config.init().expect("init client")
 }
 
@@ -462,8 +462,8 @@ fn many_groups_carry_their_highest_priorities_losslessly() {
 /// How many bulk transfers share one connection in
 /// [`concurrent_groups_carry_bulk_transfers_losslessly`]: past the two that pause when each
 /// paused stream holds its whole stream window, which evicts one. Each costs the same CPU to
-/// simulate, so more is left to [`MANY`].
-const SESSIONS: usize = 4;
+/// simulate, about 8 MiB per hop before its ingest pauses, so more is left to [`MANY`].
+const SESSIONS: usize = 3;
 
 /// How many share one in [`many_groups_carry_their_highest_priorities_losslessly`]. Past a
 /// couple of hundred, the frames in flight at once each hold credit until they seal, and that
