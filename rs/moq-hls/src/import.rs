@@ -692,7 +692,9 @@ impl TrackState {
 
 		// The old generation must finish before retiring its catalog entries, so a subscriber
 		// draining its final group sees a clean end instead of a dropped producer.
-		if let Some(previous) = self.generation.take() {
+		// A text cue the old init held has no next fragment to end it: drop it, as a gap does.
+		if let Some(mut previous) = self.generation.take() {
+			previous.importer.rejoin()?;
 			drop(previous.importer.finish()?);
 		}
 		self.generation = Some(Generation {

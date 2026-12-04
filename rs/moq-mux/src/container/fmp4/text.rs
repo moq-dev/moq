@@ -169,12 +169,14 @@ impl Track {
 		}
 	}
 
-	/// Publish the held sample a validated fragment ended.
+	/// Publish the held sample a validated fragment ended, keeping it until it publishes so a
+	/// refused one still fails the track when it finishes.
 	pub fn flush(&mut self) -> crate::Result<()> {
-		match self.ended.take() {
-			Some((sample, duration, data)) => self.publish(&sample, duration, &data),
-			None => Ok(()),
+		if let Some((sample, duration, data)) = self.ended.clone() {
+			self.publish(&sample, duration, &data)?;
+			self.ended = None;
 		}
+		Ok(())
 	}
 
 	/// Drop the held sample, whose end a rejoin lost.

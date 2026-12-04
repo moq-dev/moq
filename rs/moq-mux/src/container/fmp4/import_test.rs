@@ -4059,6 +4059,36 @@ async fn unended_text_samples_are_refused() {
 	);
 	let _finished = importer.finish().unwrap();
 
+	// A dropped importer fails the track the same way.
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	input.extend(webvtt_fragment(0, std::slice::from_ref(&doc), 0));
+	importer.decode(&input).unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	drop(importer);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	assert!(reader.read_frame().await.is_err());
+
+	// An ended cue that fails to publish is not lost silently either.
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 1000))
+		.unwrap();
+	importer
+		.decode(&webvtt_fragment(500, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	let result = importer.decode(&webvtt_fragment(900, std::slice::from_ref(&doc), 1000));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+		"{result:?}"
+	);
+	unended(importer.finish().map(drop));
+
 	// A moof that ends the held cue but refuses a later track never publishes it, so finishing
 	// fails the track rather than ending it cleanly without the cue.
 	let fragment = webvtt_fragment(1000, std::slice::from_ref(&doc), 1000);

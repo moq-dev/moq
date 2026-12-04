@@ -2172,7 +2172,7 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 			mdat.abort();
 		}
 		for track in self.text.values_mut() {
-			if let Err(err) = track.producer.end() {
+			if let Err(err) = track.finish() {
 				tracing::warn!(%err, "failed to end a dropped fMP4 text track");
 			}
 		}
