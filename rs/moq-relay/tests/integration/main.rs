@@ -50,6 +50,8 @@ mod stack;
 #[cfg(feature = "test-support")]
 mod stats_cache;
 mod tenant_matrix;
+#[cfg(feature = "test-support")]
+mod transport_peer_history;
 mod upstream_links;
 mod wire_stats;
 

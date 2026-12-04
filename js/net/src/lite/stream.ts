@@ -2,7 +2,6 @@ export const StreamId = {
 	Session: 0,
 	Announce: 1,
 	Subscribe: 2,
-	Fetch: 3,
 	Probe: 4,
 	Goaway: 5,
 	Track: 6,

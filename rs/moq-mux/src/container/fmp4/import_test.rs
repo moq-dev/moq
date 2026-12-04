@@ -2131,11 +2131,11 @@ fn aac_rate_and_channels_come_from_the_esds() {
 }
 
 /// A synthesized sample entry refuses a zero rate or channel count, or one past its 16 bits,
-/// rather than wrapping it, and an Opus track without a head refuses more than stereo.
+/// rather than wrapping it.
 #[test]
 fn synthesized_audio_refuses_what_its_sample_entry_cannot_hold() {
 	let opus = |rate, channels| hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, rate, channels);
-	for config in [opus(0, 2), opus(48_000, 0), opus(48_000, 65_538), opus(48_000, 6)] {
+	for config in [opus(0, 2), opus(48_000, 0), opus(48_000, 65_538)] {
 		assert!(super::synthesize_audio_trak(1, 48_000, &config).is_err(), "{config:?}");
 	}
 }

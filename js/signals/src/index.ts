@@ -390,15 +390,16 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 
 	#resolve(result: Settled): void {
 		this.#result = result;
-		const listeners = [...this.#listeners];
-		this.#listeners.clear();
-		for (const listener of listeners) {
+		// Settlement prevents new listeners from joining, and the live set skips disposals
+		// made by earlier callbacks.
+		for (const listener of this.#listeners) {
 			try {
 				listener(result);
 			} catch (error) {
 				console.error("signal changed error", error);
 			}
 		}
+		this.#listeners.clear();
 	}
 
 	#stop(): void {

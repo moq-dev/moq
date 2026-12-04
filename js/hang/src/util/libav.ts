@@ -2,27 +2,35 @@ import { objectType } from "./aac.ts";
 
 let loading: Promise<boolean> | undefined;
 
+// The browser's own AudioDecoder, read when the first load starts: a load that fails partway can
+// leave the polyfill's globals installed, which a retry must not mistake for native support.
+let attempted: { decoder?: typeof AudioDecoder } | undefined;
+
 /**
  * Load the libav WebCodecs polyfill (Opus, plus AAC decoding) if AudioEncoder/AudioDecoder are missing. Resolves true once available.
  *
  * Its worker and wasm load from `base`, the calling package's hosted directory, or from beside libav's own module when undefined.
- * The first call's `base` wins, since the page shares one polyfill.
+ * The first successful load's `base` wins, since the page shares one polyfill.
  */
 export async function polyfill(base?: URL): Promise<boolean> {
 	// The library installs its own globals before its load resolves, so once loading, every caller
 	// waits for it rather than seeing those globals and using an AudioDecoder that refuses AAC.
 	if (loading !== undefined) return await loading;
-	if (globalThis.AudioEncoder && globalThis.AudioDecoder) {
+	if (!attempted && globalThis.AudioEncoder && globalThis.AudioDecoder) {
 		return true;
 	}
 
-	loading = load(base);
-	return await loading;
+	// A failed load (say, a dropped network fetch) leaves the next call free to try again.
+	attempted ??= { decoder: globalThis.AudioDecoder };
+	const attempt = load(base, attempted.decoder).catch((err: unknown) => {
+		if (loading === attempt) loading = undefined;
+		throw err;
+	});
+	loading = attempt;
+	return await attempt;
 }
 
-async function load(base: URL | undefined): Promise<boolean> {
-	// Whether the browser decodes natively, read before the imports yield to anything that installs one.
-	const native = globalThis.AudioDecoder;
+async function load(base: URL | undefined, native: typeof AudioDecoder | undefined): Promise<boolean> {
 	console.warn("using libav WebCodecs polyfill; performance may be degraded");
 
 	// @moq/libav is libav.js's opus-af variant plus the AAC decoder, which no published variant has.
@@ -32,8 +40,8 @@ async function load(base: URL | undefined): Promise<boolean> {
 		import("@kixelated/libavjs-webcodecs-polyfill"),
 	]);
 	// libav.js otherwise loads its worker and wasm beside its own module, a path consumer bundlers move.
-	// It joins `base` and the file name with "/", so drop the trailing one.
-	const libavOptions = base ? { base: base.href.slice(0, -1) } : {};
+	// It joins `base` and the file name with "/", so drop any trailing one.
+	const libavOptions = base ? { base: base.href.replace(/\/+$/, "") } : {};
 	await libav.load({ LibAV, polyfill: true, libavOptions });
 	if (native) return true;
 

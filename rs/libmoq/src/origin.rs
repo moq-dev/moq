@@ -160,10 +160,10 @@ struct ClaimEntry {
 }
 
 impl Origin {
-	pub fn create(&mut self) -> Result<Id, Error> {
+	pub fn create(&mut self, config: moq_net::origin::Config) -> Result<Id, Error> {
 		// Every FFI entry point runs inside `RUNTIME.enter()`, so the driver
 		// lands on the dedicated libmoq runtime.
-		let (producer, driver) = moq_net::origin::Producer::new(Default::default());
+		let (producer, driver) = moq_net::origin::Producer::new(config);
 		self.active.insert(Producer {
 			producer,
 			driver: crate::ffi::Background::driver(driver),
@@ -637,7 +637,7 @@ mod supervision_tests {
 			state.origin.route_with(route, |route| route.announce()),
 			Err(Error::Panic)
 		));
-		let healthy = state.origin.create().unwrap();
+		let healthy = state.origin.create(Default::default()).unwrap();
 		let healthy = state.origin.route(healthy, "healthy", RouteOptions::hidden()).unwrap();
 		let route = state.exact_route(healthy, false).unwrap();
 		state.origin.route_with(route, |route| route.announce()).unwrap();

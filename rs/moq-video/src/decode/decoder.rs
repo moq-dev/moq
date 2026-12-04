@@ -187,6 +187,10 @@ pub struct Decoder {
 impl Decoder {
 	/// Build a decoder for the catalog's video config.
 	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
 	/// A codec or description this build cannot decode is
 	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
 	/// refused because its device cannot decode it. When any of them failed to open

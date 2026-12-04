@@ -989,6 +989,51 @@ fn synthesize_opus_trak_refuses_mapping_family_three() {
 	));
 }
 
+/// Without a description, surround writes the family 1 Vorbis mapping the TS importer
+/// assumes, since family 0 covers only mono and stereo. Past family 1's 8 channels, or a
+/// declared layout such as ambisonics, is refused rather than mapped to speakers.
+#[test]
+fn synthesize_opus_trak_without_a_head_maps_surround_in_vorbis_order() {
+	use hang::catalog::{AudioCodec, AudioConfig};
+
+	for channels in 1..=8u8 {
+		let config = AudioConfig::new(AudioCodec::Opus, 48_000, channels as u32);
+		let trak = super::synthesize_audio_trak(1, 48_000, &config).expect("synthesize Opus trak");
+		let opus = match &trak.mdia.minf.stbl.stsd.codecs[0] {
+			mp4_atom::Codec::Opus(opus) => opus,
+			other => panic!("expected Opus sample entry, got {other:?}"),
+		};
+		assert_eq!(opus.dops.output_channel_count, channels);
+		let expected = (channels > 2).then(|| {
+			let mapping = crate::codec::opus::Mapping::vorbis(channels).unwrap();
+			mp4_atom::OpusChannelMapping {
+				family: 1,
+				stream_count: mapping.streams(),
+				coupled_count: mapping.coupled(),
+				channel_mapping: mapping.table().to_vec(),
+			}
+		});
+		assert_eq!(opus.dops.channel_mapping, expected, "{channels} channels");
+	}
+
+	let ambisonic = |channels| {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, channels);
+		config.layout = Some(hang::catalog::AudioLayout::Ambisonic);
+		config
+	};
+	for (channels, config) in [
+		(9, AudioConfig::new(AudioCodec::Opus, 48_000, 9)),
+		(256, AudioConfig::new(AudioCodec::Opus, 48_000, 256)),
+		(4, ambisonic(4)),
+	] {
+		let err = super::synthesize_audio_trak(1, 48_000, &config).unwrap_err();
+		assert!(
+			matches!(err, super::Error::Opus(crate::codec::opus::Error::UnsupportedChannelCount(c)) if c == channels),
+			"{config:?}"
+		);
+	}
+}
+
 /// A legacy FLAC rendition (no init segment) synthesizes a `fLaC` sample entry
 /// whose `dfLa` STREAMINFO is rebuilt from the catalog description.
 #[test]
@@ -1472,6 +1517,22 @@ fn samples_per_track(fragments: &[crate::container::fmp4::Fragment]) -> std::col
 	samples
 }
 
+/// [`Export::stats`](crate::container::fmp4::Export::stats) counts each track's samples as the
+/// fragments handed out carry them.
+fn assert_stats_match<S: crate::catalog::Stream>(
+	exporter: &crate::container::fmp4::Export<S>,
+	fragments: &[crate::container::fmp4::Fragment],
+) -> crate::container::fmp4::stats::Export {
+	let stats = exporter.stats();
+	let counted: std::collections::BTreeMap<u32, usize> = stats
+		.tracks
+		.iter()
+		.map(|(id, track)| (*id, track.samples as usize))
+		.collect();
+	assert_eq!(counted, samples_per_track(fragments), "{stats:?}");
+	stats
+}
+
 /// The first error the exporter returns, skipping any chunks before it.
 async fn error_now(exporter: &mut crate::container::fmp4::Export<crate::catalog::Consumer>) -> crate::Error {
 	loop {
@@ -1525,6 +1586,8 @@ async fn audio_before_the_first_keyframe_is_kept() {
 		100,
 		"every closed audio group is written"
 	);
+	// The audio cut while the init waited counts once it is handed out, not before.
+	assert_stats_match(&exporter, &fragments);
 }
 
 /// A rendition that leaves the catalog after the init and returns with the same sample
@@ -1663,6 +1726,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			.renditions
 			.remove(&failed);
 		live.track.write(video_frame(1_200_000, true)).unwrap();
+		let replacement_name = replacement.name().to_string();
 		let _finished = replacement.finish().unwrap();
 		fragments.extend(drain_now(&mut exporter).await);
 
@@ -1674,6 +1738,8 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		);
 		assert!(samples[&ids.0] >= 3, "the video played on: {samples:?}");
 		assert_eq!(samples.len(), 2, "no track beyond the init's: {samples:?}");
+		let stats = assert_stats_match(&exporter, &fragments);
+		assert_eq!(stats.tracks[&ids.1].rendition, replacement_name, "{stats:?}");
 	}
 }
 
@@ -3150,5 +3216,33 @@ async fn reordered_video_cut_inside_a_gop_keeps_decode_times_increasing() {
 			file.extend_from_slice(&fragment.data);
 		}
 		assert_eq!(ffprobe_warnings(file), "", "{cap:?}");
+	}
+}
+
+/// A recorder may fall a long way behind without losing anything, yet starts at the live edge:
+/// [`Delay::min`](crate::container::Delay::min) places the start and
+/// [`Delay::max`](crate::container::Delay::max) only bounds the skips. Leaving the min unstated
+/// starts as far back as the max reaches.
+#[tokio::test(start_paused = true)]
+async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
+	for (min, expected) in [(Some(std::time::Duration::ZERO), 3), (None, 30)] {
+		let mut live = Live::avc3();
+		for i in 0..30u64 {
+			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
+		}
+		live.track.end_with(None).unwrap();
+
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(
+				crate::container::Delay::default()
+					.with_min(min)
+					.with_max(RECORDING_MAX_DELAY),
+			);
+		chunk_now(&mut exporter).await.init().expect("init");
+		assert!(exporter.stats().tracks.is_empty(), "the init writes no samples");
+		let fragments = drain_now(&mut exporter).await;
+		let samples: usize = samples_per_track(&fragments).values().sum();
+		assert_eq!(samples, expected, "min {min:?}");
+		assert_stats_match(&exporter, &fragments);
 	}
 }

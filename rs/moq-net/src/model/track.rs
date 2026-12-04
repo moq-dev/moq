@@ -562,9 +562,6 @@ impl TailState {
 struct End {
 	/// The exclusive end: no frame at or past it exists.
 	at: Position,
-	/// The error the track ended with at `at`, if it did not end cleanly: a reader reaching
-	/// the end gets it instead of the end of stream, while everything below stays readable.
-	error: Option<Error>,
 	/// On a received copy, whether its readers are still waiting out the tail for group streams
 	/// below the end that QUIC may deliver in any order, or the subscription already settled it.
 	/// `Local` on a local track, which owes no tail.
@@ -4890,16 +4887,16 @@ impl TrackState {
 	/// Record the exclusive end, rejecting a second end, one that would orphan
 	/// already-produced groups, or one inside a group that already holds a frame past it.
 	/// A mid-group end caps that group, so no later write can land past it either.
-	fn set_end(&mut self, end: Position, error: Option<Error>) -> Result<()> {
+	fn set_end(&mut self, end: Position) -> Result<()> {
 		if !matches!(self.outcome, Outcome::Open) {
 			return Err(Error::Closed);
 		}
-		self.declare(end, error, TailState::Local, false)
+		self.declare(end, TailState::Local, false)
 	}
 
 	/// Declare `end` on an open track, or one whose declared end it refines (the declared end
 	/// already taken out of `outcome`), carrying over that end's `tail` and settling.
-	fn declare(&mut self, end: Position, error: Option<Error>, tail: TailState, settled: bool) -> Result<()> {
+	fn declare(&mut self, end: Position, tail: TailState, settled: bool) -> Result<()> {
 		let fin = end.final_key().ok_or(coding::BoundsExceeded)?;
 		if let Some(max) = self.max_key
 			&& fin <= max
@@ -4921,7 +4918,6 @@ impl TrackState {
 		}
 		self.outcome = Outcome::Ending(End {
 			at: end,
-			error,
 			tail,
 			settled: AtomicBool::new(settled),
 		});
@@ -4933,22 +4929,6 @@ impl TrackState {
 	/// The declared end's position.
 	fn declared(&self) -> Option<Position> {
 		self.outcome.end().map(|end| end.at)
-	}
-
-	/// What a reader past the end gets: the end of stream, or the error the track ended with.
-	fn ended<T>(&self) -> Result<Option<T>> {
-		match self.outcome.end().and_then(|end| end.error.as_ref()) {
-			Some(err) => Err(err.clone()),
-			None => Ok(None),
-		}
-	}
-
-	/// The final key and the error the track ended with, once a reader can reach it.
-	fn end_error(&self) -> Option<(u64, Error)> {
-		if !self.is_complete() {
-			return None;
-		}
-		Some((self.final_key()?, self.outcome.end()?.error.clone()?))
 	}
 
 	/// The first group the end excludes whole: one past the last group that may exist.
@@ -5461,14 +5441,13 @@ impl TrackState {
 	}
 
 	/// The track's outcome once final: `Ok` once its declared end is reached with every
-	/// cached group below it finished, which a later abort keeps, or the abort error. An
-	/// end declared with an error reports that error instead of `Ok`.
+	/// cached group below it finished, which a later abort keeps, or the abort error.
 	///
 	/// A clean outcome latches once reported: a received copy's tail grace is judged when
 	/// polled, and a later subscription asking for a longer one must not reopen it.
 	fn poll_outcome(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		if self.outcome.end().is_some_and(End::settled) {
-			return Poll::Ready(self.ended().map(|_: Option<()>| ()));
+			return Poll::Ready(Ok(()));
 		}
 		if self.is_complete() {
 			// An abort after the end settled keeps the clean end; until then a group below it
@@ -5503,7 +5482,7 @@ impl TrackState {
 			if let Some(end) = self.outcome.end() {
 				end.settled.store(true, Ordering::Relaxed);
 			}
-			Poll::Ready(self.ended().map(|_: Option<()>| ()))
+			Poll::Ready(Ok(()))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
 		} else {
@@ -5517,7 +5496,7 @@ impl TrackState {
 	fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, Self>>>) -> Poll<Result<()>> {
 		Poll::Ready(match ready!(poll) {
 			Ok(outcome) => outcome,
-			Err(closed) if closed.is_complete() => closed.ended().map(|_: Option<()>| ()),
+			Err(closed) if closed.is_complete() => Ok(()),
 			Err(closed) => Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped)),
 		})
 	}
@@ -6750,8 +6729,8 @@ impl Producer {
 	/// groups still in flight.
 	///
 	/// On a received copy whose end was already declared, this settles the wait for its tail:
-	/// the session has every group stream it will get, preserving the declared boundary and
-	/// error even when trailing keys were skipped, dropped, or never asked.
+	/// the session has every group stream it will get, preserving the declared boundary even
+	/// when trailing keys were skipped, dropped, or never asked.
 	pub(crate) fn finish_shared(&self) -> Result<()> {
 		// A session settles its copy as soon as its tail does, and again as it finishes.
 		if let Outcome::Ending(declared) = &self.state.read().outcome
@@ -6772,21 +6751,7 @@ impl Producer {
 			}
 			return Ok(());
 		}
-		state.set_end(end, None)
-	}
-
-	/// End the track with `err` after its highest group, returning the [`Finished`] track: the
-	/// errored counterpart of [`Self::finish`].
-	///
-	/// Unlike [`Self::abort`], the track keeps its history: readers and fills still get every
-	/// group below the end, and a reader reaching the end gets `err` instead of the end of
-	/// stream. Fails as [`Self::finish`] does.
-	pub fn fail(self, err: Error) -> Result<Finished> {
-		let mut state = self.modify()?;
-		let end = Position::group(state.next_key());
-		state.set_end(end, Some(err))?;
-		drop(state);
-		Ok(Finished { producer: self })
+		state.set_end(end)
 	}
 
 	/// Declare the track's exclusive end, possibly ahead of the live edge.
@@ -6811,29 +6776,15 @@ impl Producer {
 	/// On a copy a session received, groups below the end may still be in flight:
 	/// readers wait for a missing one until a grace passes, the subscription's max delay
 	/// or one second without one, before ending at the boundary.
-	///
-	/// The end is clean; [`Self::fail`] ends the track with an error.
 	pub fn finish_at(&mut self, end: Position) -> Result<()> {
-		self.end_at(end, None)
-	}
-
-	/// [`Self::finish_at`], ending with `error` when there is one, as [`Self::fail`] does: how
-	/// a session forwards the end its publisher declared, which may lie ahead of the live edge.
-	/// A repeated or refined end must carry the same error code.
-	pub(crate) fn end_at(&mut self, end: Position, error: Option<Error>) -> Result<()> {
 		let mut state = self.modify()?;
-		let code = |err: Option<&Error>| err.map(|err| StreamError::from(err).to_code());
 		// A received copy's readers wait out a grace for groups still in flight below its end.
 		let tail = match state.anchors.received() {
 			true => TailState::Pending(state.cache.pool().now_wall()),
 			false => TailState::Local,
 		};
 		match std::mem::take(&mut state.outcome) {
-			Outcome::Open => state.declare(end, error, tail, false),
-			Outcome::Ending(declared) if code(declared.error.as_ref()) != code(error.as_ref()) => {
-				state.outcome = Outcome::Ending(declared);
-				Err(Error::ProtocolViolation)
-			}
+			Outcome::Open => state.declare(end, tail, false),
 			Outcome::Ending(declared) if declared.at == end => {
 				state.outcome = Outcome::Ending(declared);
 				Ok(())
@@ -6845,7 +6796,7 @@ impl Producer {
 					TailState::Local => tail,
 					other => other,
 				};
-				let refined = state.declare(end, error, keep, declared.settled());
+				let refined = state.declare(end, keep, declared.settled());
 				if refined.is_err() {
 					state.outcome = Outcome::Ending(declared);
 				}
@@ -7473,8 +7424,8 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Resolves once the track's outcome is final: `Ok` once its declared end is reached
-	/// (its error, if declared with one), or the abort error. Every producer leaving without
+	/// Resolves once the track's outcome is final: `Ok` once its declared end is reached, or the
+	/// abort error. Every producer leaving without
 	/// either ends it cleanly at its live edge while nobody wants it, and with
 	/// [`Error::Dropped`] while a reader does and no broadcast asks for it again.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -7726,8 +7677,8 @@ impl Finished {
 
 	/// Abort the track with the given error; see [`Producer::abort`].
 	///
-	/// Once every group below the end finished, readers still get the end the track declared: the
-	/// clean end after [`Producer::finish`], or the error [`Producer::fail`] gave.
+	/// Once every group below the end finished, readers still get the clean end
+	/// [`Producer::finish`] declared.
 	pub fn abort(self, err: Error) -> Result<()> {
 		self.producer.abort(err)
 	}
@@ -8127,7 +8078,7 @@ impl Alive {
 			Outcome::Open => {
 				let (resume, open) = state.tear_down(Error::Stream(StreamError::Cancel));
 				let end = Position::group(state.next_key());
-				state.outcome = match state.declare(end, None, TailState::Local, true) {
+				state.outcome = match state.declare(end, TailState::Local, true) {
 					Ok(()) => match std::mem::take(&mut state.outcome) {
 						Outcome::Ending(end) => Outcome::Sealed(end),
 						_ => unreachable!("declare sets the end"),
@@ -8945,12 +8896,6 @@ impl Consumer {
 	/// An already declared end, without resolving a pending subscription or registering a wake.
 	pub(super) fn declared_end(&self) -> Option<Position> {
 		self.with_state(|state| state?.read().declared())
-	}
-
-	/// The error the declared end carries, reached or not.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn declared_error(&self) -> Option<Error> {
-		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
@@ -14801,7 +14746,7 @@ impl Subscriber {
 		// What the peek skipped for age counts even when nothing is handed out.
 		self.count_stale(&self.stats.meter());
 		match res {
-			Poll::Ready(Ok(None)) => Poll::Ready(self.ended()),
+			Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
 			// Refused: it stays unread. Picked first, so nothing it stays ahead of is admitted
 			// either: by rank for a ranked read, or in the subscription's order.
 			Poll::Ready(Ok(Some(_))) => Poll::Pending,
@@ -15017,42 +14962,6 @@ impl Subscriber {
 		}
 		self.count_stale(&meter);
 		res.map(|group| group.with_meter(meter))
-	}
-
-	/// The error the track's declared end carries, if it does not end cleanly.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn end_error(&self) -> Option<Error> {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().outcome.end().and_then(|end| end.error.clone()),
-			Inner::Resume(resume, _) => resume.declared_error(),
-		}
-	}
-
-	/// Whether this reader ran out at an end declared with an error, rather than an abort.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn ended_with_error(&self) -> bool {
-		self.ended::<()>().is_err()
-	}
-
-	/// What a reader that ran out of groups gets: the end of stream, or the error the track
-	/// ended with once this reader's range reaches that end.
-	fn ended<T>(&self) -> Result<Option<T>> {
-		let end = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().end_error(),
-			Inner::Resume(resume, _) => resume.end_error(),
-		};
-		match end {
-			Some((fin, err)) if self.reaches(fin) => Err(err),
-			_ => Ok(None),
-		}
-	}
-
-	/// Whether this reader's range reaches an end at the exclusive final key `fin`: a
-	/// range that stops short of it, past the cap or past every range as resolved, whatever
-	/// its anchors, never reaches the end.
-	pub(crate) fn reaches(&self, fin: u64) -> bool {
-		self.bounds().end.is_none_or(|cap| cap >= fin)
-			&& fin.checked_sub(1).is_none_or(|last| self.next_in_range(last).is_some())
 	}
 
 	/// How many groups this read's track cached so far, fetched ones included; see
@@ -27215,79 +27124,6 @@ mod test {
 		assert!(done.is_none(), "track completes once the boundary is reached");
 	}
 
-	/// An end declared with an error keeps the history below it: every reader gets the groups
-	/// first, then the error, and a fetch still reads them. A range short of the end ends
-	/// cleanly, since it never reaches the error.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn an_errored_end_keeps_its_history() {
-		let mut producer = track_producer("test", Info::timed());
-		for key in 0..2 {
-			producer
-				.create_empty(group::Info { start: key })
-				.unwrap()
-				.finish()
-				.unwrap();
-		}
-		producer.end_at(Position::group(2), Some(Error::App(7))).unwrap();
-		// A repeat must carry the same error.
-		producer.end_at(Position::group(2), Some(Error::App(7))).unwrap();
-		assert!(matches!(
-			producer.finish_at(Position::group(2)),
-			Err(Error::ProtocolViolation)
-		));
-
-		let mut arrival = producer.subscribe(replay().with_range(0..));
-		let mut ordered = producer.subscribe(replay().with_range(0..)).ordered();
-		for (newest_first, key) in [(1, 0), (0, 1)] {
-			assert_eq!(arrival.assert_group().start, newest_first);
-			assert_eq!(ordered.next_group().await.unwrap().unwrap().start, key);
-		}
-		assert!(matches!(arrival.recv_group().await, Err(Error::App(7))));
-		assert!(matches!(ordered.next_group().await, Err(Error::App(7))));
-		assert!(matches!(producer.closed().await, Err(Error::App(7))));
-
-		let mut capped = producer.subscribe(replay().with_range(0..)).with_range(..1);
-		assert_eq!(capped.assert_group().start, 0);
-		assert!(capped.recv_group().await.unwrap().is_none());
-		// So does a range whose end excludes the last group.
-		let mut ended = producer.subscribe(replay().with_ranges([Range {
-			start: crate::track::Start::Time(0),
-			end: Some(0),
-			..Default::default()
-		}]));
-		assert_eq!(ended.assert_group().start, 0);
-		assert!(ended.recv_group().await.unwrap().is_none());
-
-		// Unlike an abort, the history stays: a later reader and a fetch still get it.
-		producer.clone().abort(Error::Timeout).unwrap();
-		let mut late = producer.subscribe(replay().with_range(0..));
-		assert_eq!(late.assert_group().start, 1);
-		assert_eq!(late.assert_group().start, 0);
-		assert!(matches!(late.recv_group().await, Err(Error::App(7))));
-		producer.consume().fetch_group(1, None).await.unwrap();
-	}
-
-	/// `fail` ends the track in error at its live edge: a reader gets every group below it, then
-	/// the error, and the track takes no second end.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_failed_track_serves_its_groups_then_the_error() {
-		let producer = track_producer("test", Info::default().with_max_age(None));
-		for _ in 0..3 {
-			producer.append_next().unwrap().finish().unwrap();
-		}
-		let mut reader = producer.subscribe(replay().with_range(0..)).ordered();
-		let _finished = producer.clone().fail(Error::App(7)).unwrap();
-		for key in 0..3 {
-			assert_eq!(reader.next_group().await.unwrap().unwrap().start, key);
-		}
-		assert!(matches!(reader.next_group().await, Err(Error::App(7))));
-		assert!(matches!(producer.append_next(), Err(Error::Closed)));
-		assert!(matches!(producer.clone().finish(), Err(Error::Closed)));
-		assert!(matches!(producer.clone().fail(Error::App(7)), Err(Error::Closed)));
-	}
-
 	/// A start is a timestamp: a timed track converts it into its timescale, an untimed track
 	/// takes the key as an unscaled one, and a start that doesn't match its track is refused
 	/// before any group exists.
@@ -30794,9 +30630,9 @@ mod test {
 		let second = consumer.fetch_group(5, None);
 
 		drop(first);
-		assert!(req.poll_unwanted(&kio::Waiter::noop()).is_pending());
+		assert!(req.is_wanted());
 		drop(second);
-		assert!(req.poll_unwanted(&kio::Waiter::noop()).is_ready());
+		assert!(!req.is_wanted());
 
 		let retry = consumer.fetch_group(5, None);
 		let fresh = dynamic
@@ -30805,7 +30641,7 @@ mod test {
 			.expect("the retry queues a fresh request")
 			.unwrap();
 		drop(req);
-		assert!(fresh.poll_unwanted(&kio::Waiter::noop()).is_pending());
+		assert!(fresh.is_wanted());
 		fresh
 			.accept(Info::timed())
 			.unwrap()
@@ -45349,39 +45185,32 @@ mod test {
 
 	/// A proven received copy (lite-07) ends only once its session settles the tail, whatever it
 	/// holds: only the session knows what its ranges asked, so neither an unasked gap between two
-	/// disjoint ranges nor every asked group arriving decides it. Settling ends readers cleanly or
-	/// with the declared error.
+	/// disjoint ranges nor every asked group arriving decides it. Settling ends readers cleanly.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_proven_copy_ends_once_its_session_settles_its_tail() {
-		for err in [None, Some(Error::App(7))] {
-			let (mut producer, _pool) = pooled_producer(1 << 40);
-			producer.received();
-			producer.proven();
-			let mut sub = producer.subscribe(
-				Subscription::default()
-					.with_ranges([Range::groups(0..2), Range::groups(10..12)])
-					.ordered(Order::Ascending),
-			);
-			producer.start_at(0).unwrap();
-			for key in [0u64, 1, 10, 11] {
-				producer.create_empty(key.into()).unwrap().finish().unwrap();
-			}
-			producer.end_at(Position::group(12), err.clone()).unwrap();
-			for expected in [0, 1, 10, 11] {
-				assert_eq!(read_now(&mut sub, false), Some(Some(expected)));
-			}
-			assert!(!producer.modify().unwrap().is_complete(), "not settled yet");
-			producer.finish_shared().unwrap();
-			let end = sub
-				.poll_recv_group(&kio::Waiter::noop())
-				.map(|res| res.map(|opt| opt.map(|group| group.start)));
-			match &err {
-				None => assert!(matches!(end, Poll::Ready(Ok(None))), "clean end: {end:?}"),
-				Some(Error::App(7)) => assert!(matches!(end, Poll::Ready(Err(Error::App(7)))), "err end: {end:?}"),
-				_ => unreachable!(),
-			}
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		producer.proven();
+		let mut sub = producer.subscribe(
+			Subscription::default()
+				.with_ranges([Range::groups(0..2), Range::groups(10..12)])
+				.ordered(Order::Ascending),
+		);
+		producer.start_at(0).unwrap();
+		for key in [0u64, 1, 10, 11] {
+			producer.create_empty(key.into()).unwrap().finish().unwrap();
 		}
+		producer.finish_at(Position::group(12)).unwrap();
+		for expected in [0, 1, 10, 11] {
+			assert_eq!(read_now(&mut sub, false), Some(Some(expected)));
+		}
+		assert!(!producer.modify().unwrap().is_complete(), "not settled yet");
+		producer.finish_shared().unwrap();
+		let end = sub
+			.poll_recv_group(&kio::Waiter::noop())
+			.map(|res| res.map(|opt| opt.map(|group| group.start)));
+		assert!(matches!(end, Poll::Ready(Ok(None))), "clean end: {end:?}");
 	}
 
 	/// A lite-07 copy holding a whole burst for a live join still waiting on its upstream,

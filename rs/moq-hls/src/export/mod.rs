@@ -4678,6 +4678,42 @@ mod tests {
 		assert_eq!(bytes[0], bytes[1]);
 	}
 
+	// A publisher giving its track up mid-playlist with NotFound, as a retired transcode rung
+	// does, leaves each listed segment served or missing (a 404), never failed (a 500).
+	#[tokio::test(start_paused = true)]
+	async fn a_track_given_up_mid_playlist_answers_its_listed_segments_as_missing() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		for sequence in 0..2 {
+			video0.gop(sequence);
+		}
+		// Segment 2's group is still being written as segment 3 starts and lists it.
+		let open = video0.open(4_000);
+		let _next = video0.open(6_000);
+		let listed = numbers(&test.listed("video0", 2).await);
+		assert_eq!(listed, [0, 1, 2]);
+
+		let rendition = test.rendition("video0");
+		let id = |segment| segments::Id {
+			generation: None,
+			tag: rendition.tag().to_string(),
+			at: segments::At::Sequence(segment),
+		};
+		video0
+			.track
+			.clone()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+			.unwrap();
+		drop(open);
+		for segment in listed {
+			let got = rendition.segment(&id(segment)).await;
+			match segment {
+				2 => assert!(matches!(got, Ok(None)), "segment 2 is missing: {got:?}"),
+				_ => assert!(matches!(got, Ok(Some(_))), "segment {segment} is held: {got:?}"),
+			}
+		}
+	}
+
 	// A peek picks the segment `next` yields: if its media is lost in between, `next` fails rather
 	// than yield a later segment than the caller reserved for.
 	#[tokio::test(start_paused = true)]
@@ -5187,6 +5223,28 @@ mod tests {
 		);
 		let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
 		assert_eq!(breaks, [false, false, false, true, false]);
+	}
+
+	// A final group off the grid that resizes in band still ends its content where its GROUP_END
+	// says, though the resize keeps that end from completing its segment early.
+	#[tokio::test(start_paused = true)]
+	async fn a_resizing_final_group_ends_at_its_group_end() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut media = test.publish("video0");
+		for sequence in 0..3 {
+			media.gop(sequence);
+		}
+		test.listed("video0", 1).await;
+		media.sized_until(6_900, (640, 480), Some(7_000));
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		media.finish();
+		let rendition = test.rendition("video0");
+		test.listed("video0", 3).await;
+		assert_eq!(
+			rendition.rows().last().and_then(|row| row.content),
+			Some(Duration::from_millis(7_000)),
+			"its content stops at the declared end"
+		);
 	}
 
 	// Mid-segment, the retiring identity lists its part of the segment, ending where the resize's

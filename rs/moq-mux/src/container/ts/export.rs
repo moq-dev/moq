@@ -429,6 +429,8 @@ struct Track {
 	timing: Timing,
 	/// The receiver's buffers for an audio or verbatim track; video's come from [`Timing`].
 	buffer: Option<Buffer>,
+	/// The tables lead a multiplex rate, so the schedule times each packet exactly ([`Self::fit`]).
+	padded: bool,
 	/// The audio frames muxed into a PES that has yet to go out.
 	pack: Option<Pack>,
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
@@ -488,6 +490,7 @@ impl Track {
 			keyframe: None,
 			timing: Timing::default(),
 			buffer: None,
+			padded: false,
 			pack: None,
 			released: None,
 		}
@@ -735,14 +738,25 @@ impl Track {
 		}
 	}
 
-	/// The bytes a PES of the track has for its frames, and how many frames of `len` bytes
-	/// that holds: B holds the PES header with the frames (ISO 13818-1 2.4.2.3).
-	fn fit(&self, len: usize) -> (usize, u128) {
+	/// The bytes a PES of the track has for its frames, and how many frames of `len` bytes, each
+	/// `frame` nanoseconds long, that holds: B holds the PES header with the frames (ISO 13818-1
+	/// 2.4.2.3), unpadded beside the frames of the PES before it that decode after its slot opens.
+	///
+	/// An unpadded schedule times a slot's packets only to the slot, and a PES goes out in the
+	/// slot its last byte is due by, which opens up to two slots and the drain ahead of its first
+	/// frame's decode; a PES filling B whole could only go out within one frame of it. Padded, the
+	/// schedule times each packet and sends it in that frame.
+	fn fit(&self, len: usize, frame: u128) -> (usize, u128) {
+		let behind = match self.padded {
+			true => 0,
+			false => (2 * PCR_INTERVAL + self.drain()).as_nanos() / frame.max(1),
+		};
 		let size = self
 			.buffer()
 			.and_then(|buffer| buffer.size)
 			.unwrap_or(0)
 			.saturating_sub(PES_PREFIX_LEN + PES_OPTIONAL_LEN)
+			.saturating_sub(usize::try_from(behind).unwrap_or(usize::MAX).saturating_mul(len))
 			.min(usize::from(u16::MAX) - PES_OPTIONAL_LEN);
 		(size, (size / len.max(1)).max(1) as u128)
 	}
@@ -767,8 +781,8 @@ impl Track {
 			_ => payload.len(),
 		};
 		let place = place(timestamp, samples, rate);
-		let behind = place % self.fit(len).1;
 		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
+		let behind = place % self.fit(len, frame).1;
 		let spans = (delay / 2).as_nanos() / frame.max(1) + 1;
 		Some((place - behind % spans, self.psi_slot(timestamp)))
 	}
@@ -1626,6 +1640,15 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
+	/// Lead the tables with `rate`, which the schedule pads to once they go out, and pack each
+	/// track's PESs for it ([`Track::fit`]). Returns whether it changed.
+	fn lead_rate(&mut self, rate: Option<u64>) -> bool {
+		for track in self.tracks.values_mut() {
+			track.padded = rate.is_some();
+		}
+		std::mem::replace(&mut self.led_rate, rate) != rate
+	}
+
 	fn new(mut source: crate::Source, catalog: S, delay: Duration) -> Self {
 		source.isolate();
 		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
@@ -1751,7 +1774,7 @@ where
 		}
 		self.program.mux_rate_override = Some(mux_rate);
 		self.program.mux_rate = sanitize_mux_rate(mux_rate);
-		self.program.led_rate = self.program.mux_rate;
+		self.program.lead_rate(self.program.mux_rate);
 		self.program.schedule.set_rate(self.program.mux_rate);
 		self
 	}
@@ -2476,7 +2499,7 @@ where
 			self.program.revised = true;
 		}
 		if self.program.psi.is_none() {
-			self.program.led_rate = self.program.mux_rate;
+			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
 		}
 
@@ -2767,6 +2790,8 @@ where
 			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
 		for (name, track) in self.program.tracks.iter_mut() {
+			// A new track packs for the rate the tables lead, as the others do.
+			track.padded = self.program.led_rate.is_some();
 			if let Some(buffer) = track
 				.buffer
 				.as_mut()
@@ -3754,7 +3779,7 @@ where
 				self.program.mux_rate
 			}
 		};
-		if std::mem::replace(&mut self.program.led_rate, rate) != rate {
+		if self.program.lead_rate(rate) {
 			let buffers: Vec<_> = self
 				.program
 				.tracks
@@ -4026,7 +4051,8 @@ where
 	) -> Result<()> {
 		let budget = self.budget().as_nanos();
 		let track = self.program.tracks.get(name).context("missing track")?;
-		let (size, fit) = track.fit(payload.len());
+		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
+		let (size, fit) = track.fit(payload.len(), frame);
 		let place = place(unit.timestamp, samples, rate);
 		// A PTS is a whole 90 kHz tick, so the frames run on within one of where they end.
 		let joins = start.is_some()

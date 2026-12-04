@@ -746,7 +746,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -758,7 +758,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -837,7 +837,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -849,7 +849,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -879,10 +879,11 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		reads: FrameRead[],
 	): Promise<boolean> {
 		for (const read of reads) {
-			if (!(await this.#apply(effect, decoder, config, order, read))) return false;
+			if (!(await this.#apply(effect, decoder, config, order, ordered, read))) return false;
 			if (!order.admit(read)) continue;
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
@@ -900,13 +901,14 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		read: Container.Read,
 	): Promise<boolean> {
 		if (this.#terminal.ends(read) && decoder.state === "configured") {
 			await decoder.flush();
 			if (effect.abort.aborted) return false;
 		}
-		if (this.#onRead(read)) this.#reprime(decoder, config, order);
+		if (this.#onRead(read, ordered)) this.#reprime(decoder, config, order);
 		return true;
 	}
 
@@ -1233,11 +1235,11 @@ export class Decoder {
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
 	// gap, or a later group after a declared end. The ring learns where a declared silence starts and
 	// that the next utterance follows it; the timeline and the shared clock carry on through both.
-	#onRead(read: Container.Read): boolean {
+	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
 		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
-		if (!this.#terminal.update(read)) return false;
+		if (!this.#terminal.update(read, ordered)) return false;
 		if (read.kind === "frame") {
 			this.#ring.peek()?.next();
 			this.#handover.declared(undefined);
