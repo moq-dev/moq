@@ -3502,13 +3502,18 @@ export class Producer {
 		this.#declareEnd(end, cutoff, "local");
 	}
 
-	// This track's own publisher gave up a group at or past `end`, so the end contradicts it. A
-	// copy instead forgets a wire verdict there (see `#declareEnd`), since refusing it would fail the
-	// session every broadcast on it shares. Mirrors the Rust `declare` on a local track.
+	// This track's own publisher gave up a group at or past `end` with `Requests.dropGroups`, so
+	// the end contradicts it. Every other drop there is forgotten instead (see `#declareEnd`): a
+	// copy's wire verdict, since refusing it would fail the session every broadcast on it shares,
+	// and a fill's miss, which answers a reader that asked past what the source had. The
+	// publisher's own drops at or past an end above the newest group are in `#produced` (see
+	// `#keepSettled`), while a fill's are not. Mirrors the Rust `refuse_dropped_past`.
 	#refuseDropsPast(end: Position): void {
 		if (this.#copy) return;
 		const final = finalKey(end);
-		if (this.#state.drops.overlapping(final, UNBOUNDED).some((run) => run.reason !== "skip")) {
+		const own = (start: bigint, end: bigint) => this.#produced.some((run) => run.start < end && start < run.end);
+		const past = this.#state.drops.overlapping(final, UNBOUNDED);
+		if (past.some((run) => run.reason !== "skip" && own(max(run.start, final), run.end))) {
 			throw new ProtocolViolation(`track end ${end.group}/${end.frame} is below a group the publisher dropped`);
 		}
 	}

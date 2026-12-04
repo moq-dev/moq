@@ -875,7 +875,7 @@ export interface ResumeSource {
 	 * ranges stays open or without a serving copy.
 	 */
 	servingEnd(): bigint | undefined;
-	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	/** The first group the logical track's declared end or cutoff excludes whole, undefined while it is open ended. */
 	finalKey(): bigint | undefined;
 	/** Where the logical track was cut off, once no route continued past a copy's cutoff. */
 	cutoff(): Cutoff | undefined;

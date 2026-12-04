@@ -4955,16 +4955,21 @@ impl TrackState {
 		self.declare(end, None, TailState::Local, false)
 	}
 
-	/// Refuse an end this track's own publisher declares at or below a group it gave up: it
-	/// contradicts itself. A copy forgets a wire verdict there instead (see [`Self::declare`]),
-	/// since refusing it would fail the session every broadcast on it shares, and a teardown
-	/// ending a track nobody wants forgets it too.
+	/// Refuse an end this track's own publisher declares at or below a group it gave up with
+	/// [`Requests::drop_groups`]: it contradicts itself. Every other drop there is forgotten
+	/// instead (see [`Self::declare`]): a copy's wire verdict, since refusing it would fail the
+	/// session every broadcast on it shares, a fill's miss, which answers a reader that asked
+	/// past what the source had, and anything a teardown ending a track nobody wants finds.
 	fn refuse_dropped_past(&self, end: Position) -> Result<()> {
 		let fin = end.final_key().ok_or(coding::BoundsExceeded)?;
-		if !self.anchors.received()
-			&& fin < u64::MAX
-			&& (self.drops.overlapping(&(fin..u64::MAX))).any(|(_, hole)| *hole != Hole::Skip)
-		{
+		if self.anchors.received() || fin == u64::MAX {
+			return Ok(());
+		}
+		// The publisher's own drops at or above `appended` are in `produced` (see
+		// `record_settled`), which holds every key at or past an end above the newest group, while
+		// a fill's are not. A group created there is refused by `declare` already.
+		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(fin)..run.end));
+		if (self.drops.overlapping(&(fin..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
 			return Err(Error::ProtocolViolation);
 		}
 		Ok(())
@@ -16160,11 +16165,13 @@ impl Subscriber {
 		Self::clip(runs, end)
 	}
 
-	/// The first group the track's declared end excludes whole, `None` while it is open ended.
+	/// The first group the track's declared end or cutoff excludes whole, `None` while it is
+	/// open ended. A resumed track's copies name only a clean end, since a copy's cutoff leaves
+	/// the track to another route; the logical track holds the cutoff once none continued it.
 	fn final_key(&self) -> Option<u64> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().final_key(),
-			Inner::Resume(resume, _) => resume.final_key(),
+			Inner::Resume(resume, logical) => resume.final_key().or_else(|| logical.state.read().final_key()),
 		}
 	}
 
@@ -29893,6 +29900,16 @@ mod test {
 		producer.abort_at(Position::group(2), Error::Expired).unwrap();
 		assert_eq!(producer.state.read().final_key(), Some(2));
 		assert!(matches!(requests.drop_groups(2..3), Err(Error::Expired)));
+
+		// A fill's miss past the newest group answers a reader that asked past what the source
+		// had, not the publisher: the end forgets it rather than refusing.
+		let producer = track_producer("test", None);
+		let _requests = producer.requests();
+		let mut ordered = producer.subscribe(replay()).ordered();
+		put(&producer, 0, None);
+		producer.give_up(3..4, Hole::Drop);
+		let _producer = producer.finish().unwrap();
+		assert_eq!(items(&mut ordered), ["group 0"], "the miss is no gap past the end");
 	}
 
 	/// A gap returned is final: a group the publisher creates there afterwards, whether the

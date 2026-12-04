@@ -2940,10 +2940,13 @@ class Reader implements ResumeSource {
 		return serving && hooks.servingEnd(serving.sub);
 	}
 
-	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	/**
+	 * The first group the logical track's declared end or cutoff excludes whole, undefined while
+	 * it is open ended. A copy's cutoff counts only once no route continued past it.
+	 */
 	finalKey(): bigint | undefined {
 		this.sync();
-		const end = this.#learnEnd();
+		const end = this.#learnEnd() ?? this.#cutoff?.at;
 		return end && finalKey(end);
 	}
 

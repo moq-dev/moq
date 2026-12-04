@@ -235,6 +235,16 @@ test("a publisher's own drop and bound never cross, and a refused one records no
 	cut.abortAt({ group: 2n, frame: 0 }, error);
 	expect(() => cutRequests.dropGroups(2n, 3n)).toThrow(error);
 	expect(() => cut.abortAt({ group: 2n, frame: 0 }, error)).toThrow();
+
+	// A fill's miss past the newest group answers a reader that asked past what the source had,
+	// not the publisher: the end forgets it rather than refusing.
+	const missed = new TrackProducer("test");
+	missed.requests();
+	const missedRead = missed.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(missed, 0n);
+	drop(missed, 3n, 4n);
+	missed.finish();
+	expect(items(missedRead)).toEqual(["group 0"]);
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {
