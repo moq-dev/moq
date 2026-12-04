@@ -10,10 +10,11 @@
 //! numbers what it does send exactly as its partner does.
 //!
 //! The place comes from the PCRs, so the packetizer sends only what they confirm. It anchors on
-//! eight consecutive PCRs that agree, then holds each packet until the next PCR shows that
-//! no packet was lost or added before it. A datagram it cannot fill with packets it is sure of,
-//! at a join, a loss, or a clock break, is withheld rather than padded, so a receiver merging
-//! the pair takes the partner's intact copy. A PCR off its anchored place by less than a packet
+//! eight consecutive PCRs that agree, then holds each packet until the next PCR, placed on its
+//! own, puts it where the anchor does: no packet was lost or added before it, and no leg
+//! anchoring on that PCR could number it apart. A datagram it cannot fill with packets it is
+//! sure of, at a join, a loss, a clock break or a phase crossing a packet boundary, is
+//! withheld rather than padded, so a receiver merging the pair takes the partner's intact copy. A PCR off its anchored place by less than a packet
 //! means the multiplex does not run at `rate`, and fails the export: numbering it would split
 //! the pair silently.
 //!
@@ -312,13 +313,16 @@ impl Packetizer {
 			}
 			State::Anchored(anchor) => {
 				let mark = anchor.last.next(offset, pcr);
-				match Self::judge(mark.residual(rate) - anchor.residual) {
-					Judged::On => {
+				let residual = mark.residual(rate);
+				match Self::judge(residual - anchor.residual) {
+					Judged::On if place(residual) == anchor.base => {
 						anchor.last = mark;
 						anchor.confirmed = offset + 1;
 					}
 					Judged::Off(deviation) => return Err(self.off_rate(deviation)),
-					Judged::Moved => {
+					// Packets lost or added, or a PCR within its jitter of the anchor that places its
+					// packet one over: a leg anchoring on it would number the stream apart.
+					Judged::On | Judged::Moved => {
 						self.cut();
 						self.withhold_before(offset);
 						self.state = State::Acquiring(Vec::new());
@@ -339,11 +343,11 @@ impl Packetizer {
 		});
 		let residual = residuals.sum::<i128>().div_euclid(marks.len() as i128);
 		let spread = high - low;
-		let place = |residual: i128| (residual + PACKET / 2).div_euclid(PACKET);
 		if place(low - spread) != place(high + spread) {
 			return Err(unsupported!(
 				"MPEG-TS PCRs sit too near the boundary between two packets at --rtp-rate for legs to agree \
-				 which packet each is on; a jitter-free constant-rate clock keeps them clear of it"
+				 which packet each is on: the multiplex does not run at --rtp-rate, or its PCRs jitter more \
+				 than a constant-rate clock's"
 			)
 			.into());
 		}
@@ -394,6 +398,11 @@ impl Packetizer {
 			});
 		}
 	}
+}
+
+/// The stream index of the packet at offset 0 that a PCR's `residual` puts it at.
+fn place(residual: i128) -> i128 {
+	(residual + PACKET / 2).div_euclid(PACKET)
 }
 
 /// The sequence number of the datagram starting at stream packet `index`.

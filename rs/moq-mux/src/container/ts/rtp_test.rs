@@ -256,6 +256,23 @@ async fn a_half_packet_phase_with_jitter_is_refused() {
 	assert!(leg.sent.is_empty());
 }
 
+/// A PCR phase that steps across a packet boundary, by less than the quarter packet a PCR may
+/// stray, re-anchors the leg that anchored before it, so it numbers the stream as a leg
+/// anchoring after it does rather than a packet apart.
+#[kio::test]
+async fn a_phase_crossing_a_packet_boundary_re_anchors_alike() {
+	let mut cbr = Cbr::new(27_072_000);
+	cbr.phase = PACKET / 2;
+	cbr.start = WRAPS * u128::from(WRAP) / 1_500 * 1_500;
+	cbr.jitter = |n| if n < 40 { -100 } else { 100 };
+	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	a.read(0..60_000, 61).unwrap();
+	let mut b = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	b.read(25_000..60_000, 61).unwrap();
+	assert_agree(&a, &b, 4_000);
+	assert_eq!((a.packetizer.anchors(), b.packetizer.anchors()), (2, 1));
+}
+
 /// A leg started before the 33-bit PCR wraps and one started after it count the wraps from
 /// the wall clock, so they number every datagram alike: a pacer counting the wraps it saw
 /// would leave them 40,813 sequence numbers apart at 26 Mb/s.
@@ -322,12 +339,14 @@ async fn a_flagged_clock_break_re_anchors_alike() {
 }
 
 /// A multiplex 4 ppm off the rate given fails once its PCRs drift a quarter packet off their
-/// places, 0.01 % off while anchoring, and 0.4 % off, every PCR packets off the last, once
-/// eight in a row have moved.
+/// places, or sooner, across a packet boundary, where they could not anchor again; 0.01 % off
+/// while anchoring; and 0.4 % off, every PCR packets off the last, once eight in a row have
+/// moved.
 #[kio::test]
 async fn a_multiplex_off_the_rate_given_fails() {
 	let cbr = Cbr::new(26_000_000);
 	for (rate, packets, anchored) in [
+		(25_999_900, 200_000, true),
 		(26_000_100, 200_000, true),
 		(26_002_600, 10_000, false),
 		(26_100_000, 10_000, false),

@@ -435,8 +435,8 @@ impl Unsent {
 	/// Send a datagram now with `send`, or count it lost: a full send queue or a route briefly
 	/// down loses that datagram, as the network would, not the stream, and the export never
 	/// waits on the socket. A receiver not listening yet answers with ICMP, which a connected
-	/// socket reports on its next send in place of sending it, so that send is tried again, and
-	/// a refusal is not counted.
+	/// socket reports on its next send in place of sending it, so that send is tried once more.
+	/// The retry sends, into the void until the receiver starts, and so is not counted lost.
 	fn send(&mut self, mut send: impl FnMut() -> std::io::Result<usize>) {
 		let refused = |result: &std::io::Result<usize>| {
 			result
@@ -447,12 +447,9 @@ impl Unsent {
 		if refused(&result) {
 			result = send();
 		}
-		match result {
-			Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => {
-				self.count += 1;
-				self.last = Some(err);
-			}
-			_ => {}
+		if let Err(err) = result {
+			self.count += 1;
+			self.last = Some(err);
 		}
 	}
 
@@ -842,7 +839,8 @@ mod tests {
 	use super::*;
 
 	/// The send that reports a receiver's earlier ICMP refusal sends nothing, so it is tried
-	/// again: a receiver that started since still gets the datagram, and neither try is lost.
+	/// again: a receiver that started since still gets the datagram, which is not counted lost,
+	/// and one refused again is.
 	#[test]
 	fn a_refused_send_is_tried_again() {
 		let mut unsent = Unsent::default();
@@ -863,11 +861,11 @@ mod tests {
 		});
 		assert_eq!(
 			(tries, unsent.count),
-			(2, 0),
-			"a receiver still down is tried once more"
+			(2, 1),
+			"a retry refused again sends nothing either"
 		);
 
 		unsent.send(|| Err(std::io::ErrorKind::WouldBlock.into()));
-		assert_eq!(unsent.count, 1, "a full send queue loses the datagram");
+		assert_eq!(unsent.count, 2, "a full send queue loses the datagram");
 	}
 }
