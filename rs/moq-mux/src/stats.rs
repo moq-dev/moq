@@ -411,6 +411,10 @@ mod tests {
 		let mut unset = hang::echo::Rendition::default();
 		unset.arrival = Some(hang::echo::Arrival::new(first, Wall::UNIX_EPOCH));
 		folded.add(&unset);
-		assert_eq!(folded.stats(), counted.stats(), "an arrival before the MoQ epoch is dropped");
+		assert_eq!(
+			folded.stats(),
+			counted.stats(),
+			"an arrival before the MoQ epoch is dropped"
+		);
 	}
 }

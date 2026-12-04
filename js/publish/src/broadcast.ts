@@ -430,7 +430,10 @@ export class Broadcast {
 			const stats = rendition.stats.peek();
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
-		return { transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()), renditions };
+		return {
+			transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	// The names outside a publication's own that a replacement must avoid: every registered ID, and

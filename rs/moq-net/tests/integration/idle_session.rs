@@ -142,7 +142,10 @@ async fn stats_stamp_their_sample() {
 		kio::clock::sleep(Duration::from_secs(3)).await;
 		let second = pair.client.stats().at;
 		let age = kio::clock::Instant::now().duration_since(second);
-		assert!(second >= first, "{version}: a later read never goes back: {first:?} then {second:?}");
+		assert!(
+			second >= first,
+			"{version}: a later read never goes back: {first:?} then {second:?}"
+		);
 		assert!(
 			age >= Duration::from_secs(2),
 			"{version}: a sample nobody refreshed keeps its stamp as the clock moves: {age:?}"

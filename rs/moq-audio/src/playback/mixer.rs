@@ -941,9 +941,7 @@ mod tests {
 		let capacity = harness.mixer.entries.capacity();
 		assert_eq!(capacity, MAX_SINKS);
 
-		let _prods: Vec<_> = (0..MAX_SINKS)
-			.map(|_| harness.add(Arc::new(Gain::new())).1)
-			.collect();
+		let _prods: Vec<_> = (0..MAX_SINKS).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
 		harness.fill(&mut out);
 
 		assert_eq!(harness.mixer.entries.len(), MAX_SINKS);
