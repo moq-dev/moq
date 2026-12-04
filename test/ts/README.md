@@ -743,7 +743,9 @@ be in the capture and end within half a frame of the source's. Each stream of a
 generated clip keeps one frame step, so it reads the capture's timestamps against
 the source's, independently of what the exporter reports. Either way a stream may
 start up to 3 s late: the subscriber joins at the relay's latest group once the
-catalog is out, which skips the first 1-2 s on a clean path. Omitting MoQ content
+catalog is out, which skips the first 1-2 s on a clean path. The export starts every
+stream on its first video keyframe, so the 3 s count from the video's start, and a
+stream may start on its first frame from there. Omitting MoQ content
 on purpose is graded on a paused clock in
 `rs/moq-mux/src/container/ts/recovery_test.rs`: each arm republishes a generated
 clip under a fault schedule (a group skipped or cut, a track or the video held
