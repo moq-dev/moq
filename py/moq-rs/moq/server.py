@@ -108,7 +108,7 @@ class Server:
 
     With no origin provided, each accepted session gets its own isolated origin, so
     sessions don't see each other's broadcasts. Pass an origin to serve broadcasts to
-    every session, or to share what sessions publish::
+    every session::
 
         origin = OriginProducer()
         async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
@@ -128,8 +128,8 @@ class Server:
     connection, and releases the listening socket so the address can be bound
     again immediately.
 
-    Pass the same origin as ``publish`` and ``consume`` to relay what one session
-    publishes to every other.
+    Pass the same ``OriginProducer(proxy=True)`` as ``publish`` and ``consume`` to
+    relay what one session publishes to every other.
 
     ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
     """
