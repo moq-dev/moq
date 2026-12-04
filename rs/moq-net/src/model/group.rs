@@ -6640,7 +6640,7 @@ mod test {
 			} else {
 				group.write_frame(Frame::new(at, Bytes::from_static(b"x"))).unwrap();
 			}
-			if seed % 3 != 0 {
+			if !seed.is_multiple_of(3) {
 				assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}");
 			}
 		}
