@@ -14,9 +14,8 @@ lost prefix or tail leaves no step behind, so each source stream must also be in
 its PID, ending where the source's does: the export keeps the source's timestamps. It may start
 later, by up to JOIN: the subscriber joins at the relay's latest group once the catalog is out,
 which skips the first second or two of a generated clip on a clean path. The export starts every
-stream on the first video keyframe it keeps, dropping what comes before, so the join is counted
-from the video's start (or a stream's own, when the source starts it later), and a stream may
-start on its first frame from there. The compliance checks
+stream on the first video keyframe it keeps, dropping what comes before, so a stream may also start
+on its first frame from where the capture's video starts. The compliance checks
 grade only the access units that arrived, so a capture missing most of its video still passes
 them.
 
@@ -55,7 +54,7 @@ from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 
-# How much later than its program a stream may start, in seconds: the clean-path join plus a group.
+# How much later than its source a stream may start, in seconds: the clean-path join plus a group.
 JOIN = Fraction(3)
 
 
@@ -109,17 +108,23 @@ def shed(pts: list[int], sync: list[bool], kept: list[int]) -> Shed:
 Span = tuple[Fraction, Fraction, Fraction]
 
 
-def latest_starts(source: dict[str, "Stream"], join: Fraction) -> dict[str, Fraction]:
-    """The latest each stream's capture may start, in seconds, by PID: on the stream's first frame
-    `join` past where its program starts. The export starts every stream on the first video
-    keyframe it keeps, so a stream joins with the video, or from its own start when the source
-    starts it later."""
-    videos = [src.span[0] for src in source.values() if src.info.get("codec_type") == "video"]
+def latest_starts(source: dict[str, "Stream"], captured: dict[str, Fraction], join: Fraction) -> dict[str, Fraction]:
+    """The latest each stream's capture may start, in seconds, by PID: `join` past its source's
+    start, or its first frame from where the capture's video starts, if later. The export starts
+    every stream on the first video keyframe it keeps, so a stream joins with the video; the video
+    counts no later than its own join. `captured` maps PIDs to the capture's first PTS."""
+    videos = [
+        min(captured[pid], src.span[0] + join)
+        for pid, src in source.items()
+        if src.info.get("codec_type") == "video" and pid in captured
+    ]
     latest = {}
     for pid, src in source.items():
-        by = max(src.span[0], min(videos, default=src.span[0])) + join
-        base = Fraction(src.info["time_base"])
-        latest[pid] = min((t * base for t in src.pts if t * base >= by), default=by)
+        latest[pid] = src.span[0] + join
+        if videos:
+            base = Fraction(src.info["time_base"])
+            joined = [t * base for t in src.pts if t * base >= min(videos)]
+            latest[pid] = max([latest[pid], *joined[:1]])
     return latest
 
 
@@ -321,7 +326,7 @@ def main() -> None:
     early = starts(source, capture, args.join) if args.program is not None else {}
     if not source:
         sys.exit(f"error: {args.source} has no audio or video stream")
-    latest = latest_starts(source, join)
+    latest = latest_starts(source, {pid: got.span[0] for pid, got in capture.items()}, join)
 
     print("### media holes (capture timestamps against the source" + (", whole groups shed" if args.shed else "") + ")")
     for pid, src in sorted(source.items()):

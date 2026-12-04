@@ -176,8 +176,8 @@ class LatestStarts(unittest.TestCase):
     def late(self, video: Fraction, audio: Fraction) -> dict[str, list[str]]:
         """The reasons for a capture whose video starts at `video` seconds and audio at `audio`."""
         source = {"0x100": self.stream("video", self.VIDEO), "0x101": self.stream("audio", self.AUDIO)}
-        latest = holes.latest_starts(source, holes.JOIN)
         capture = {"0x100": (video, Fraction(0), Fraction(0)), "0x101": (audio, Fraction(0), Fraction(0))}
+        latest = holes.latest_starts(source, {pid: span[0] for pid, span in capture.items()}, holes.JOIN)
         found = {pid: holes.late(source[pid].span, capture[pid], latest[pid]) for pid in source}
         return {pid: reasons for pid, reasons in found.items() if reasons}
 
@@ -189,6 +189,10 @@ class LatestStarts(unittest.TestCase):
     def test_a_join_past_its_group_fails(self):
         self.assertEqual(set(self.late(Fraction(552, 100), Fraction(5502, 1000))), {"0x100", "0x101"})
 
+    def test_audio_a_second_after_the_video_fails(self):
+        # Video joined at 3.48 s, so audio from 4.494 s would leave a second of video without it.
+        self.assertEqual(set(self.late(Fraction(348, 100), Fraction(4494, 1000))), {"0x101"})
+
     def test_audio_a_frame_after_the_video_join_fails(self):
         self.assertEqual(set(self.late(Fraction(448, 100), Fraction(4518, 1000))), {"0x101"})
 
@@ -197,8 +201,8 @@ class LatestStarts(unittest.TestCase):
             "0x100": self.stream("video", self.VIDEO),
             "0x101": self.stream("audio", [t + 3 * 90_000 for t in self.AUDIO]),
         }
-        latest = holes.latest_starts(source, holes.JOIN)
-        self.assertEqual(latest["0x101"], Fraction(132_300 + 3 * 90_000 + 125 * 2160, 90_000))
+        latest = holes.latest_starts(source, {"0x100": Fraction(448, 100)}, holes.JOIN)
+        self.assertEqual(latest["0x101"], Fraction(132_300 + 3 * 90_000, 90_000) + holes.JOIN)
 
 
 class LegacyTimestamps(unittest.TestCase):
