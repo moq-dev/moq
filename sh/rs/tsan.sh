@@ -14,9 +14,9 @@ if command -v mbx >/dev/null 2>&1; then
 fi
 
 # An explicit --target keeps the sanitizer off build scripts and proc macros, and
-# -Zbuild-std instruments std, so its locks and atomics are modeled rather than
-# invisible. Its own target dir: no artifact is shared with the stable builds.
+# -Zbuild-std instruments std so TSan sees its locks and atomics. Use the
+# equivalent environment setting because mbx bypasses Cargo's -Z flags.
 # Optimize the instrumented tests so exhaustive model checks fit nextest's timeouts.
-CARGO_PROFILE_TEST_OPT_LEVEL=1 RUSTFLAGS="-Zsanitizer=thread" \
+CARGO_UNSTABLE_BUILD_STD='' CARGO_PROFILE_TEST_OPT_LEVEL=1 RUSTFLAGS="-Zsanitizer=thread" \
     "$cargo_cmd" nextest run --locked -p kio -p moq-net --lib --all-features \
-    -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan"
+    --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan"
