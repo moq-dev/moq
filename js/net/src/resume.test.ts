@@ -9198,7 +9198,7 @@ for (const { name, claim, lost, delivered } of [
 		}
 
 		const unroutable = expect.objectContaining({ code: StreamCode.Unroutable });
-		first.producer.abort(new StreamError(StreamCode.Unroutable));
+		first.producer.halt(new StreamError(StreamCode.Unroutable));
 		await settle();
 		if (lost === "before" && ends) {
 			// The loss already learned, the refusal stands at once.
