@@ -39,16 +39,37 @@ pub(super) struct Track {
 	pub timescale: Timescale,
 	/// The edit list, applied to every cue's presentation time.
 	pub edit: Edit,
-	/// The exclusive decode end of the previous fragment; the next one may not start before it.
+	/// The exclusive decode end of the previous fragment, or none after a discontinuity.
 	pub end_decode_time: Option<u64>,
+	/// The exclusive decode end of the last published sample; the next one may not start before it.
+	pub published_end: Option<u64>,
 	pub discontinuity: bool,
+	/// A final sample with no duration, held until the track's next `tfdt` ends it.
+	pub held: Option<Held>,
+	/// The held sample a later fragment ended, published once that fragment is validated.
+	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
 }
 
+/// The largest text sample held across fragments for its duration: one per track stays within
+/// [`MAX_HELD_BYTES`](super::MAX_HELD_BYTES) whatever the track count.
+const MAX_UNENDED_BYTES: usize = super::MAX_HELD_BYTES / super::MAX_TRACKS;
+
+#[derive(Clone)]
 pub(super) struct Sample {
 	pub range: std::ops::Range<usize>,
+	/// Its decode time.
+	dts: u64,
 	source: Timestamp,
 	timestamp: Timestamp,
-	duration: Timestamp,
+	/// Unknown for a final sample that the next fragment ends.
+	duration: Option<Timestamp>,
+}
+
+pub(super) enum Held {
+	/// Planned in the current moof, before its bytes arrive.
+	Planned,
+	/// Its bytes arrived, waiting for the track's next `tfdt` to end it.
+	Arrived { sample: Sample, data: bytes::Bytes },
 }
 
 impl Track {
@@ -59,8 +80,29 @@ impl Track {
 		timebase: &mut crate::catalog::Timebase<E>,
 	) -> crate::Result<Vec<Sample>> {
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
-		if self.end_decode_time.is_some_and(|end| dts < end) {
-			return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into());
+		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
+		// A refused successor leaves the sample held, so finishing still fails its track.
+		let mut ended = None;
+		match &self.held {
+			None => {}
+			Some(Held::Planned) => {
+				return Err(
+					Error::InvalidSubtitle("subtitle fragment follows a durationless sample in the same moof").into(),
+				);
+			}
+			// A discontinuity forgot the end, so this `tfdt` is on another timeline.
+			Some(Held::Arrived { .. }) if self.end_decode_time.is_none() => {
+				return Err(Error::UnendedTextSample.into());
+			}
+			Some(Held::Arrived { sample, .. }) => match dts.checked_sub(sample.dts) {
+				None => return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into()),
+				Some(span) => ended = Some(Timestamp::new(span, self.timescale)?),
+			},
+		}
+		if let Some(duration) = ended
+			&& let Some(Held::Arrived { sample, data }) = self.held.take()
+		{
+			self.ended = Some((sample, duration, data));
 		}
 		let mut samples = Vec::with_capacity(sample::count(traf) as usize);
 		for resolved in resolver.resolve(traf, self.defaults)? {
@@ -69,37 +111,131 @@ impl Track {
 			if range.len() > super::MAX_HELD_BYTES {
 				return Err(Error::TextSampleTooLarge(range.len()).into());
 			}
-			let duration = sample.duration.ok_or(Error::MissingSampleDuration)?;
+			// The resolver refuses a durationless sample that isn't final.
+			let duration = sample
+				.duration
+				.map(|duration| Timestamp::new(duration as u64, self.timescale))
+				.transpose()?;
 			let pts = dts.checked_add_signed(cts).ok_or(Error::PtsOverflow)?;
-			let duration = Timestamp::new(duration as u64, self.timescale)?;
-			dts = dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?;
+			let start = dts;
+			if let Some(duration) = duration {
+				dts = dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?;
+			}
 			let Some(presented) = self.edit.present(pts)? else {
 				continue;
 			};
-			samples.push(Sample {
+			let sample = Sample {
 				range,
+				dts: start,
 				source: Timestamp::new(pts, self.timescale)?,
 				timestamp: timebase.shift(Timestamp::new(presented, self.timescale)?)?,
 				duration,
-			});
+			};
+			if duration.is_none() {
+				if sample.range.len() > MAX_UNENDED_BYTES {
+					return Err(Error::UnendedTextSampleTooLarge(sample.range.len()).into());
+				}
+				self.held = Some(Held::Planned);
+			}
+			samples.push(sample);
 		}
 		self.end_decode_time = Some(dts);
 		Ok(samples)
 	}
 
+	/// Publish a sample whose bytes have arrived, or hold an unended one until it is ended.
+	///
+	/// A sample without cues is dropped: ffmpeg writes empty documents that overlap the next cue.
 	pub fn write(&mut self, sample: &Sample, data: &[u8]) -> crate::Result<()> {
+		let cues = match self.format {
+			Format::Vtt { .. } => vtt_cues(data),
+			Format::Ttml => ttml::cues(data),
+		};
+		if !cues {
+			// Rendered over no time only to refuse one that is malformed.
+			self.render(sample, sample.timestamp, data)?;
+			if sample.duration.is_none() {
+				self.held = None;
+			}
+			return Ok(());
+		}
+		match sample.duration {
+			Some(duration) => self.publish(sample, duration, data),
+			None => {
+				self.held = Some(Held::Arrived {
+					sample: sample.clone(),
+					data: bytes::Bytes::copy_from_slice(data),
+				});
+				Ok(())
+			}
+		}
+	}
+
+	/// Publish the held sample a validated fragment ended, keeping it until it publishes so a
+	/// refused one still fails the track when it finishes.
+	///
+	/// One ended where it starts is shown for no time, so it is dropped like a sample without
+	/// cues, once validated: ffmpeg writes a cue starting and ending on one video frame this way.
+	pub fn flush(&mut self) -> crate::Result<()> {
+		if let Some((sample, duration, data)) = self.ended.clone() {
+			match duration.value() {
+				0 => drop(self.render(&sample, sample.timestamp, &data)?),
+				_ => self.publish(&sample, duration, &data)?,
+			}
+			self.ended = None;
+		}
+		Ok(())
+	}
+
+	/// Drop the held sample, whose end a rejoin lost.
+	pub fn rejoin(&mut self) {
+		self.held = None;
+		self.ended = None;
+	}
+
+	/// End the track, or fail only this track with [`Error::UnendedTextSample`] if a cue never
+	/// published: one is still held with nothing to end it, or a refused moof ended it before it
+	/// could flush. Returns whether it failed.
+	///
+	/// One only planned never arrived, so the input's own refusal or truncation reports it.
+	pub fn finish(&mut self) -> crate::Result<bool> {
+		let unpublished = self.ended.take().is_some();
+		let held = matches!(self.held.take(), Some(Held::Arrived { .. }));
+		if unpublished || held {
+			let err: crate::Error = Error::UnendedTextSample.into();
+			self.producer.end_with(Some(err.reason()))?;
+			return Ok(true);
+		}
+		self.producer.end()?;
+		Ok(false)
+	}
+
+	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {
+		if self.published_end.is_some_and(|end| sample.dts < end) {
+			return Err(Error::InvalidSubtitle("subtitle sample overlaps the previous one").into());
+		}
 		if self.discontinuity {
 			self.producer.discontinuity()?;
 			self.discontinuity = false;
 		}
-		let Sample {
-			source,
-			timestamp,
-			duration,
-			..
-		} = *sample;
-		let end = timestamp.checked_add(duration)?;
-		let payload = match &self.format {
+		let end = sample.timestamp.checked_add(duration)?;
+		let payload = self.render(sample, end, data)?;
+		self.producer.write(crate::container::Frame {
+			timestamp: sample.timestamp,
+			decode: None,
+			duration: Some(duration),
+			keyframe: true,
+			payload,
+		})?;
+		self.producer.cut(None)?;
+		self.published_end = Some(sample.dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?);
+		Ok(())
+	}
+
+	/// Serialize a sample presenting until `end` on the catalog clock.
+	fn render(&self, sample: &Sample, end: Timestamp, data: &[u8]) -> crate::Result<bytes::Bytes> {
+		let Sample { source, timestamp, .. } = *sample;
+		Ok(match &self.format {
 			Format::Vtt { header } => vtt(header, data, timestamp, end)?,
 			Format::Ttml => ttml::rewrite(
 				data,
@@ -108,17 +244,22 @@ impl Track {
 			)
 			.map_err(Error::InvalidSubtitle)?
 			.into(),
-		};
-		self.producer.write(crate::container::Frame {
-			timestamp,
-			decode: None,
-			duration: Some(duration),
-			keyframe: true,
-			payload,
-		})?;
-		self.producer.cut(None)?;
-		Ok(())
+		})
 	}
+}
+
+/// Whether a WebVTT sample holds a cue: one of only `vtte` and `vtta` boxes presents nothing.
+fn vtt_cues(mut data: &[u8]) -> bool {
+	if data.is_empty() {
+		return true;
+	}
+	while !data.is_empty() {
+		match Any::decode_maybe(&mut data) {
+			Ok(Some(Any::Unknown(kind, _))) if matches!(kind.as_ref(), b"vtte" | b"vtta") => {}
+			_ => return true,
+		}
+	}
+	false
 }
 
 fn vtt(header: &str, mut data: &[u8], start: Timestamp, end: Timestamp) -> crate::Result<bytes::Bytes> {
