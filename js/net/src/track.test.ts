@@ -5049,7 +5049,6 @@ test("a drop below the window is reported once the window lowers to it", () => {
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 3n, reason: "drop" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5124,7 +5123,6 @@ test("a received stale drop settles only the readers it covers", () => {
 	// A wider budget waits, a capped range may judge otherwise, and a range above the run lacks it.
 	for (const subscriber of [wider, capped, above]) expect(dropped(subscriber)).toEqual([[3n, 4n, true]]);
 	for (const subscriber of [covering, narrower, wider, capped, above]) subscriber.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5152,7 +5150,6 @@ test("a received stale drop settles a reader capped where the upstream judged it
 	// A wider budget still asks, and a cap apart from the verdict's may see other groups above it.
 	for (const subscriber of [wider, lower, higher]) expect(dropped(subscriber)).toEqual([]);
 	for (const subscriber of [same, narrower, wider, lower, higher]) subscriber.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5204,7 +5201,6 @@ test("a wide drop is held and reported as one run", () => {
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5220,7 +5216,6 @@ test("adjacent drops with the same reason merge into one run", () => {
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 

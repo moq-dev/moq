@@ -4561,14 +4561,14 @@ mod tests {
 			moq_net::fuzz::evict(lost);
 			let drop = || requests.drop_groups(0..1);
 			if !mid_read {
-				drop();
+				drop().unwrap();
 			}
 			let mut cursor = test.rendition("video0").segments();
 			let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
 			if mid_read {
 				kio::clock::sleep(Duration::from_millis(10)).await;
 				assert!(!next.is_finished(), "the read waits on the evicted group");
-				drop();
+				drop().unwrap();
 			}
 			let got = next.await.unwrap();
 			assert!(matches!(got, Ok(Some(1))), "mid_read={mid_read}: {got:?}");
