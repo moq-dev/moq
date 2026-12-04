@@ -26,9 +26,12 @@ Decided 2026-11-12 (maintainer, /quest-audit): a first pass on `main` as it
 stood, then this delta pass, interim now and re-checked after m2. Like the [API shape
 review](/quest/m3/release/api-review.md), it changes no code: it proposes
 each change with a recommendation and files each approved change as a quest
-that lands before the cut (in m2 for the `0.22.0` cut; after `0.22.0`, in m1
-internal, m2 additive public API, or m3 breaking API/wire by kind per
-[quest/README.md](/quest/README.md)).
+(in m2 before the `0.22.0` cut; after `0.22.0`, filed by kind in m1 internal,
+m2 additive public API, or m3 breaking API/wire per
+[quest/README.md](/quest/README.md)), making it a prerequisite of the first cut
+whose phase permits it to land (so during an optional mid-cycle API cut, a
+wire-changing or combined API+wire change defers to the wire/cycle cut unless
+the maintainer converts the planned cut to a wire/cycle cut).
 
 What the first pass ([moq-dev/moq#8765](https://github.com/moq-dev/moq/pull/8765))
 judged, so this pass reads only the difference:

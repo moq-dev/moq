@@ -121,12 +121,18 @@ remaining publication and adoption quests to m1's release epic and sort m3's
 other quests by kind into m1 (internal / no public API or wire impact), m2
 (additive public API; no wire changes) and m3 (breaking API and all wire
 changes). Then apply the prerequisite clamp to every sorted quest (publication
-and adoption follow-ups included, such as C publication requiring the breaking
-FFI exporter switch) so no quest lands earlier than its latest `Required`
-prerequisite, preserving the rule that no quest requires one in a later
-milestone. Give each wire-only or combined API+wire quest in m3 a `## Waiting`
-item for `Maintainer: version.json phase = "wire"` so wire work cannot land
-during `phase = "api"`. m4 stays as the later-cycle bucket, m5 stays as the
+and adoption follow-ups included) so no quest lands earlier than its latest
+`Required` prerequisite, preserving the rule that no quest requires one in a
+later milestone, with one exception: any post-publication install or archive
+proof (and its dependents, such as C publication requiring the breaking FFI
+exporter switch) that needs artifacts published by a cut must not sit in m3
+(which `/quest/m4/cycle-cut.md` requires whole). Keep pre-publication binding
+checks in m3, and place post-publication artifact proofs in m4 gated on
+publication of the artifacts they verify (requiring `/quest/m4/cycle-cut.md`
+unless an earlier on-demand API cut ships them) so they never block the cut
+that ships their artifact. Give each wire-only or combined API+wire quest in
+m3 a `## Waiting` item for `Maintainer: version.json phase = "wire"` so wire
+work cannot land during `phase = "api"`. m4 stays as the later-cycle bucket, m5 stays as the
 deferred bucket with its `Required` repointed to `/quest/m4/cycle-cut.md` (no
 m6 is created), the root [quest/README.md](/quest/README.md) and each
 milestone README's Goal and current Plan rule are rewritten for their active
@@ -194,11 +200,14 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
   `main`, and shift the milestones: default remaining publication and adoption
   quests to m1's release epic, sort m4's quests other than
   `/quest/m4/cycle-cut.md` by kind into m1 (internal), m2 (additive public API)
-  and m3 (breaking API and all wire changes), clamp every sorted quest
-  (publication and adoption follow-ups included) so none lands earlier than its
-  latest `Required` prerequisite, give every wire-only or combined API+wire
-  quest in m3 a `## Waiting` item for `version.json` `phase = "wire"`, leave m4
-  empty for the next later cycle, and keep m5 as the deferred bucket. Rewrite
+  and m3 (breaking API and all wire changes), clamp every sorted quest so none
+  lands earlier than its latest `Required` prerequisite (keeping
+  post-publication artifact proofs whose prerequisites sit in m3 out of m3 and
+  in m4 gated on the cut that publishes their artifact), give every wire-only
+  or combined API+wire quest in m3 a `## Waiting` item for `version.json`
+  `phase = "wire"`, leave m4 empty for the next later cycle (apart from
+  `/quest/m4/cycle-cut.md` and any post-cut artifact proofs gated on it), and
+  keep m5 as the deferred bucket. Rewrite
   the root [quest/README.md](/quest/README.md) and the Goal and current Plan
   rule of each milestone it updates to match, so no README keeps a rule from an
   older split.
