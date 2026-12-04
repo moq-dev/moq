@@ -3456,7 +3456,6 @@ fn malformed_webvtt_samples_are_refused() {
 		(subtitle_box(b"vttc", &[]), 1250),
 		(subtitle_box(b"vttc", &duplicate), 1250),
 		(subtitle_box(b"vttc", &subtitle_box(b"payl", b"\xff")), 1250),
-		(subtitle_box(b"vttc", &payl), 0),
 		// Inline timestamps need `ctim` to anchor them.
 		(subtitle_box(b"vttc", &subtitle_box(b"payl", b"a <00:01.000>b")), 1250),
 	] {
@@ -3868,6 +3867,115 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	assert!(
 		payload.contains(r#"<body begin="00:01:40.000011" end="00:01:44.000011">"#),
 		"{payload}"
+	);
+}
+
+const EMPTY_TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div></div></body></tt>"#;
+
+/// ffmpeg's live TTML writes each fragment's sample with no duration, and repeats an empty document
+/// at the same decode time for each fragment that passes no subtitle time. Each sample ends at its
+/// track's next `tfdt`, and a sample that ends where it starts is never shown.
+#[tokio::test(start_paused = true)]
+async fn durationless_ttml_samples_end_at_the_next_fragment() {
+	let doc = || TTML.as_bytes().to_vec();
+	let empty = || EMPTY_TTML.as_bytes().to_vec();
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	for (decode_time, sample, duration) in [
+		(100_000, doc(), 0),
+		(101_500, empty(), 0),
+		(101_500, empty(), 0),
+		(101_500, doc(), 0),
+		(102_000, doc(), 250),
+	] {
+		input.extend(webvtt_fragment(decode_time, &[sample], duration));
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let name = snapshot.text.renditions.keys().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut spans = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		let start = frame.timestamp.as_millis().unwrap();
+		let payload = std::str::from_utf8(&frame.payload).unwrap();
+		let body = payload
+			.split("<body ")
+			.nth(1)
+			.unwrap()
+			.split('>')
+			.next()
+			.unwrap()
+			.to_string();
+		spans.push((start, body));
+	}
+	assert_eq!(
+		spans,
+		[
+			(100_000, r#"begin="00:01:40" end="00:01:41.5""#.to_string()),
+			(101_500, r#"begin="00:01:41.5" end="00:01:42""#.to_string()),
+			(102_000, r#"begin="00:01:42" end="00:01:42.25""#.to_string()),
+		]
+	);
+}
+
+/// A durationless text sample that no later fragment on its timeline ends, or one too large to
+/// hold until one does, fails with its own error.
+#[test]
+fn unended_text_samples_are_refused() {
+	let doc = TTML.as_bytes().to_vec();
+	let import = || {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		(importer, catalog)
+	};
+	let unended = |result: crate::Result<()>| {
+		assert!(
+			matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSample))),
+			"{result:?}"
+		);
+	};
+
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	unended(importer.finish().map(drop));
+
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	importer.discontinuity().unwrap();
+	unended(importer.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000)));
+
+	// A rejoin lost what came between, so the held sample is dropped rather than stretched.
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	importer.rejoin().unwrap();
+	importer
+		.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let size = super::MAX_HELD_BYTES / super::MAX_TRACKS + 1;
+	let (mut importer, _catalog) = import();
+	let result = importer.decode(&webvtt_fragment(0, &[vec![b' '; size]], 0));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSampleTooLarge(len))) if len == size),
+		"{result:?}"
 	);
 }
 

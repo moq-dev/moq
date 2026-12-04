@@ -417,7 +417,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Media samples stream into their frames as bytes arrive. What must be held whole is
 	/// bounded: a `moov` or `moof` body larger than 2 MiB, or a text sample larger than the
 	/// transport's 32 MiB frame bound, is
-	/// refused before it is held. A `moof` declaring more than 131,072 samples, or more than its
+	/// refused before it is held. A fragment's final text sample with no duration is held until
+	/// its track's next fragment ends it, so it is refused above 128 KiB. A `moof` declaring more than 131,072 samples, or more than its
 	/// size accepts, is refused before they are planned, and a `moov` declaring more than 256
 	/// tracks before any is created.
 	///
@@ -767,6 +768,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				edit,
 				end_decode_time: None,
 				discontinuity: false,
+				unended: None,
+				ended: None,
 			},
 		);
 		Ok(true)
@@ -1286,6 +1289,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				writer: None,
 				opened: false,
 			});
+		}
+		// Every track validated, so a text sample this moof ended may publish.
+		for track in self.text.values_mut() {
+			track.flush()?;
 		}
 		mdat.chunks
 			.make_contiguous()
@@ -1980,7 +1987,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// End every track even on refusal, keeping the first error. A track whose finish fails
 		// aborts with the cause, so none is left open.
 		for track in self.text.values_mut() {
-			result = result.and(track.producer.end());
+			result = result.and(track.finish());
 		}
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
@@ -2040,6 +2047,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	fn apply_rejoin(&mut self) -> Result<()> {
 		self.reset_audio();
 		for track in self.text.values_mut() {
+			track.rejoin();
 			track.producer.cut(None)?;
 		}
 		for track in self.tracks.values_mut() {

@@ -42,13 +42,31 @@ pub(super) struct Track {
 	/// The exclusive decode end of the previous fragment; the next one may not start before it.
 	pub end_decode_time: Option<u64>,
 	pub discontinuity: bool,
+	/// A final sample with no duration, held until the track's next `tfdt` ends it.
+	pub unended: Option<Unended>,
+	/// The held sample a later fragment ended, published once that fragment is validated.
+	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
 }
 
+/// The largest text sample held across fragments for its duration: one per track stays within
+/// [`MAX_HELD_BYTES`](super::MAX_HELD_BYTES) whatever the track count.
+const MAX_UNENDED_BYTES: usize = super::MAX_HELD_BYTES / super::MAX_TRACKS;
+
+#[derive(Clone)]
 pub(super) struct Sample {
 	pub range: std::ops::Range<usize>,
 	source: Timestamp,
 	timestamp: Timestamp,
-	duration: Timestamp,
+	/// Unknown for a final sample that the next fragment ends.
+	duration: Option<Timestamp>,
+}
+
+pub(super) struct Unended {
+	sample: Sample,
+	/// Its decode time, which the next fragment's `tfdt` ends.
+	dts: u64,
+	/// Set once its bytes arrive.
+	data: Option<bytes::Bytes>,
 }
 
 impl Track {
@@ -62,6 +80,17 @@ impl Track {
 		if self.end_decode_time.is_some_and(|end| dts < end) {
 			return Err(Error::InvalidSubtitle("subtitle fragment overlaps the previous one").into());
 		}
+		if let Some(unended) = self.unended.take() {
+			// A discontinuity forgot the end, so this `tfdt` is on another timeline.
+			if self.end_decode_time.is_none() {
+				return Err(Error::UnendedTextSample.into());
+			}
+			let data = unended.data.ok_or(Error::InvalidSubtitle(
+				"subtitle fragment follows a durationless sample in the same moof",
+			))?;
+			let duration = Timestamp::new(dts - unended.dts, self.timescale)?;
+			self.ended = Some((unended.sample, duration, data));
+		}
 		let mut samples = Vec::with_capacity(sample::count(traf) as usize);
 		for resolved in resolver.resolve(traf, self.defaults)? {
 			let sample::Resolved { sample, cts, range } = resolved?;
@@ -69,35 +98,83 @@ impl Track {
 			if range.len() > super::MAX_HELD_BYTES {
 				return Err(Error::TextSampleTooLarge(range.len()).into());
 			}
-			let duration = sample.duration.ok_or(Error::MissingSampleDuration)?;
+			// The resolver refuses a durationless sample that isn't final.
+			let duration = sample
+				.duration
+				.map(|duration| Timestamp::new(duration as u64, self.timescale))
+				.transpose()?;
 			let pts = dts.checked_add_signed(cts).ok_or(Error::PtsOverflow)?;
-			let duration = Timestamp::new(duration as u64, self.timescale)?;
-			dts = dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?;
+			let start = dts;
+			if let Some(duration) = duration {
+				dts = dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?;
+			}
 			let Some(presented) = self.edit.present(pts)? else {
 				continue;
 			};
-			samples.push(Sample {
+			let sample = Sample {
 				range,
 				source: Timestamp::new(pts, self.timescale)?,
 				timestamp: timebase.shift(Timestamp::new(presented, self.timescale)?)?,
 				duration,
-			});
+			};
+			if duration.is_none() {
+				if sample.range.len() > MAX_UNENDED_BYTES {
+					return Err(Error::UnendedTextSampleTooLarge(sample.range.len()).into());
+				}
+				self.unended = Some(Unended {
+					sample: sample.clone(),
+					dts: start,
+					data: None,
+				});
+			}
+			samples.push(sample);
 		}
 		self.end_decode_time = Some(dts);
 		Ok(samples)
 	}
 
+	/// Publish a sample whose bytes have arrived, or hold an unended one until it is ended.
 	pub fn write(&mut self, sample: &Sample, data: &[u8]) -> crate::Result<()> {
+		match sample.duration {
+			Some(duration) => self.publish(sample, duration, data),
+			None => {
+				let unended = self.unended.as_mut().expect("planned unended sample");
+				unended.data = Some(bytes::Bytes::copy_from_slice(data));
+				Ok(())
+			}
+		}
+	}
+
+	/// Publish the held sample a validated fragment ended.
+	pub fn flush(&mut self) -> crate::Result<()> {
+		match self.ended.take() {
+			// ffmpeg flushes an empty document for each fragment that passes no subtitle time.
+			Some((_, duration, _)) if duration.is_zero() => Ok(()),
+			Some((sample, duration, data)) => self.publish(&sample, duration, &data),
+			None => Ok(()),
+		}
+	}
+
+	/// Drop the held sample, whose end a rejoin lost.
+	pub fn rejoin(&mut self) {
+		self.unended = None;
+	}
+
+	/// End the track, failing if a sample is still held: nothing follows to end it.
+	pub fn finish(&mut self) -> crate::Result<()> {
+		let ended = self.producer.end();
+		if self.unended.take().is_some() {
+			return Err(Error::UnendedTextSample.into());
+		}
+		ended
+	}
+
+	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {
 		if self.discontinuity {
 			self.producer.discontinuity()?;
 			self.discontinuity = false;
 		}
-		let Sample {
-			source,
-			timestamp,
-			duration,
-			..
-		} = *sample;
+		let Sample { source, timestamp, .. } = *sample;
 		let end = timestamp.checked_add(duration)?;
 		let payload = match &self.format {
 			Format::Vtt { header } => vtt(header, data, timestamp, end)?,
