@@ -296,6 +296,8 @@ const LITE_KINDS: u8 = 32;
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
 
+const IETF_SETUP_KIND: u8 = 26;
+
 /// Decode a `T`, then check that our own encoding of it reads back as itself.
 ///
 /// Returns whether the input decoded.
@@ -1367,7 +1369,7 @@ pub fn ietf_wire(data: &[u8]) -> bool {
 		23 => roundtrip::<ietf::PublishNamespaceUpdate, _>(rest, &mut Vec::new(), version),
 		24 => roundtrip::<ietf::ObjectDatagram, _>(rest, &mut Vec::new(), version),
 		25 => roundtrip::<ietf::SubscribeTracks, _>(rest, &mut Vec::new(), version),
-		26 => setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters),
+		IETF_SETUP_KIND => setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters),
 		_ => unreachable!("kind is taken modulo IETF_KINDS"),
 	}
 }
@@ -1944,16 +1946,13 @@ pub fn seeds() -> Vec<Seed> {
 	for (selector, version) in ietf_versions() {
 		let outer = crate::Version::ietf(version);
 		let parameters = ietf::Parameters::default().encode_bytes(version).unwrap();
-		let messages = vec![(26, crate::setup::Setup { parameters }.encode_bytes(outer).unwrap())];
-		for (kind, message) in messages {
-			let mut data = vec![selector, kind];
-			data.extend(message);
-			seeds.push(Seed {
-				target: "ietf",
-				kind,
-				data,
-			});
-		}
+		let mut data = vec![selector, IETF_SETUP_KIND];
+		data.extend(crate::setup::Setup { parameters }.encode_bytes(outer).unwrap());
+		seeds.push(Seed {
+			target: "ietf",
+			kind: IETF_SETUP_KIND,
+			data,
+		});
 	}
 
 	// The `moql` SETUP pair, framed as lite-01/02, also has its own type prefix.
@@ -2136,13 +2135,21 @@ pub fn seeds() -> Vec<Seed> {
 		}
 	}
 	for (selector, version) in ietf_versions() {
-		let cap = ietf::message::MAX_CONTROL_MESSAGE_SIZE as u64;
-		// Only a varint can declare a length past the cap.
-		let lengths = [cap, cap + 1];
-		let lengths = &lengths[..if version.varint_length() { 2 } else { 1 }];
 		for kind in 0..IETF_KINDS {
+			let mut prefix = vec![selector, kind];
+			let cap = if kind == IETF_SETUP_KIND {
+				Encoder::new(&mut prefix, version.into())
+					.varint(crate::setup::SETUP)
+					.unwrap();
+				crate::setup::MAX_SETUP_SIZE as u64
+			} else {
+				ietf::message::MAX_CONTROL_MESSAGE_SIZE as u64
+			};
+			// Only a varint can declare a length past the cap.
+			let lengths = [cap, cap + 1];
+			let lengths = &lengths[..if version.varint_length() { 2 } else { 1 }];
 			for &length in lengths {
-				let mut data = vec![selector, kind];
+				let mut data = prefix.clone();
 				ietf_seed_length(&mut data, version, length);
 				data.extend_from_slice(&[0; 4]);
 				seeds.push(Seed {
@@ -2532,7 +2539,7 @@ mod tests {
 			expected.insert((seed.target, seed.kind));
 			if target(seed.target)(&seed.data) {
 				decoded.insert((seed.target, seed.kind));
-				draft23_setup |= seed.target == "ietf" && seed.data.starts_with(&[23, 26]);
+				draft23_setup |= seed.target == "ietf" && seed.data.starts_with(&[23, IETF_SETUP_KIND]);
 			}
 		}
 

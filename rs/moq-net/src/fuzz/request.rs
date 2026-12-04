@@ -106,7 +106,7 @@ fn body(framed: &ietf::Framed, prefixed: &[u8], version: ietf::Version) {
 	// as its own decode needs, not for one lifetime every message shares.
 	macro_rules! agree {
 		($($ty:ty),* $(,)?) => {$(
-			if *id == <$ty>::ID {
+			if *id == <$ty>::wire_id(version) {
 				let framed = body.message::<$ty>(version);
 				// The control stream's reading takes the same length-prefixed body.
 				let control = <$ty>::decode_slice(prefixed, version).map(|(msg, used)| {
@@ -165,7 +165,8 @@ fn body(framed: &ietf::Framed, prefixed: &[u8], version: ietf::Version) {
 pub(super) fn seeds() -> Vec<super::Seed> {
 	let mut seeds = Vec::new();
 	for (selector, version) in super::ietf_versions() {
-		let messages: Vec<(u64, Vec<u8>)> = vec![
+		let largest = ietf::Location { group: 2, object: 3 };
+		let messages = [
 			encode(
 				&ietf::RequestOk {
 					active: None,
@@ -184,7 +185,16 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 			encode(
 				&ietf::SubscribeOk {
 					track_alias: 1,
-					largest: Some(ietf::Location { group: 2, object: 3 }),
+					largest: Some(largest),
+					properties: Default::default(),
+				},
+				version,
+			),
+			encode(
+				&ietf::FetchOk {
+					end_of_track: false,
+					end_location: largest,
+					largest: Some(largest),
 					properties: Default::default(),
 				},
 				version,
@@ -197,10 +207,7 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 				},
 				version,
 			),
-		]
-		.into_iter()
-		.flatten()
-		.collect();
+		];
 
 		let goaway = encode(
 			&ietf::GoAway {
@@ -211,18 +218,18 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 			version,
 		);
 
-		for (_, message) in &messages {
+		for message in messages.into_iter().flatten() {
 			let mut data = vec![selector];
-			data.extend_from_slice(message);
+			data.extend_from_slice(&message);
 			seeds.push(super::Seed {
 				target: "request",
 				kind: 0,
 				data: data.clone(),
 			});
-			if let Some((_, goaway)) = &goaway {
+			if let Some(goaway) = &goaway {
 				let mut data = vec![selector];
 				data.extend_from_slice(goaway);
-				data.extend_from_slice(message);
+				data.extend_from_slice(&message);
 				seeds.push(super::Seed {
 					target: "request",
 					kind: 0,
@@ -235,10 +242,10 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 }
 
 /// `msg` framed as a request stream carries it, or `None` if this draft cannot.
-fn encode<'a, M: Message<'a>>(msg: &M, version: ietf::Version) -> Option<(u64, Vec<u8>)> {
+fn encode<'a, M: Message<'a>>(msg: &M, version: ietf::Version) -> Option<Vec<u8>> {
 	let mut out = Vec::new();
 	let mut w = Encoder::new(&mut out, version.into());
-	w.varint(M::ID).ok()?;
+	w.varint(M::wire_id(version)).ok()?;
 	crate::coding::Encode::encode(msg, &mut w, version).ok()?;
-	Some((M::ID, out))
+	Some(out)
 }
