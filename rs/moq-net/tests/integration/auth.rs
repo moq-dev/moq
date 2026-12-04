@@ -1,7 +1,7 @@
 #![cfg(feature = "async")]
 
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
-//! tokens union, and a publication outside the grant fails loud, on moq-lite-07-wip.
+//! tokens union, and a publication outside the grant fails loud, on moq-lite-07.
 //! moq-transport carries tokens only on the requests that name them.
 
 use crate::WithMax as _;
@@ -28,7 +28,7 @@ fn timed() -> moq_net::track::Info {
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The first lite version with the Auth Stream, still work-in-progress.
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 /// The newest published lite version, which has no Auth Stream.
 const LITE_06: &str = "moq-lite-06";
 /// The lite Auth Stream's type byte.

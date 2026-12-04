@@ -66,7 +66,7 @@ async function active(origin: Origin.Producer, path: Path.Valid): Promise<Broadc
 // rather than its group's key, as moq-transport before draft-23 does. Neither is authenticated,
 // so the frames open either way.
 const transports = [
-	["moq-lite-07", "moq-lite-07-wip", true, true],
+	["moq-lite-07", "moq-lite-07", true, true],
 	["moq-lite-05", "moq-lite-05", false, true],
 	["moq-transport-18", "moqt-18", false, false],
 	["moq-transport-23", "moqt-23", false, true],
@@ -133,7 +133,7 @@ for (const [name, protocol, routed, perFrame] of transports) {
 }
 
 for (const [name, protocol, routed] of [
-	["moq-lite-07", "moq-lite-07-wip", true],
+	["moq-lite-07", "moq-lite-07", true],
 	["moq-lite-05", "moq-lite-05", false],
 ] as const)
 	test(`${name}: datagrams roundtrip encrypted`, async () => {

@@ -32,7 +32,7 @@ fn carried(link: &MockPair) -> Vec<u64> {
 
 #[kio::test]
 async fn a_switch_mid_group_sends_each_frame_over_one_route() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = produce_origin(1);
 	let relay_a = produce_origin(2);
 	let relay_b = produce_origin(3);

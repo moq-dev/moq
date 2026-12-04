@@ -173,7 +173,7 @@ fn node(id: u64) -> NodeId {
 
 /// Versions whose peers declare their node in different places: lite-06 in its
 /// AnnounceOk, lite-07 in its SETUP, and moq-transport through the Cluster extension.
-const DECLARING: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"];
+const DECLARING: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-18"];
 
 /// A route reads the id the dialer pinned for the session, never the node the edge
 /// declares, and the same id on every version.

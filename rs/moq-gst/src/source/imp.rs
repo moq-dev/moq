@@ -5701,7 +5701,11 @@ mod session_tests {
 	impl Relay {
 		fn new() -> Self {
 			super::RUNTIME.block_on(async {
-				let origin = moq_tokio::origin::spawn();
+				// A relay carries what one session publishes to another, which lite-07 does only
+				// from a proxying origin.
+				let mut origin_config = moq_net::origin::Config::default();
+				origin_config.proxy = true;
+				let origin = moq_tokio::origin::spawn_config(origin_config);
 				let mut config = moq_tokio::listen::Config::default();
 				config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 				let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();

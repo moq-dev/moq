@@ -1855,7 +1855,7 @@ impl Cluster {
 		};
 		// A cluster peer (a `peer` grant, which the LAN credential also gets) discovers
 		// hidden routes whether or not it asks. A peer that predates the hidden opt-in
-		// (below moq-lite-07-wip, or moq-transport without MoQ Hidden) would otherwise
+		// (below moq-lite-07, or moq-transport without MoQ Hidden) would otherwise
 		// lose every dot path during a rolling upgrade. A client certificate alone is a
 		// fact for the auth server, never this exemption.
 		// TODO: drop the exemption once deployed peers all opt in.
@@ -4867,7 +4867,7 @@ mod tests {
 	#[cfg(feature = "test-support")]
 	#[test]
 	fn a_rotated_peer_token_renews_in_band_on_lite_07() {
-		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07-wip", Some("new"), 0));
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", Some("new"), 0));
 		let presented = |attached, token: &str| Presented {
 			attached,
 			token: token.to_string(),
@@ -4909,7 +4909,7 @@ mod tests {
 	#[cfg(feature = "test-support")]
 	#[test]
 	fn a_removed_peer_token_replaces_the_session() {
-		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07-wip", None, 0));
+		let (seen, accepted, ended) = run_sim(|| rotate_over("moq-lite-07", None, 0));
 		let tokens: Vec<_> = seen.iter().map(|seen| (seen.attached, seen.token.as_str())).collect();
 		assert_eq!(tokens, [(false, "old"), (false, "")]);
 		assert_eq!(accepted, 2);
@@ -5218,7 +5218,7 @@ mod tests {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		server.listen.tls.generate = vec!["localhost".into()];
-		server.listen.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		server.listen.version = vec!["moq-lite-07".parse().unwrap()];
 		let server = server.init().expect("server");
 		let fingerprint = server
 			.certificates()
@@ -5250,7 +5250,7 @@ mod tests {
 
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.tls.insecure = Some(true);
-		connect.version = vec!["moq-lite-07-wip".parse().unwrap()];
+		connect.version = vec!["moq-lite-07".parse().unwrap()];
 		connect.tokens = vec!["template-setup".parse().unwrap(), "template-auth".parse().unwrap()];
 
 		let config = Config {

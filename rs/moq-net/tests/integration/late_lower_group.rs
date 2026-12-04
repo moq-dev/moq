@@ -26,7 +26,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 const FOREVER: Duration = Duration::from_millis((1 << 53) - 1);
 
 /// Lite-05/06 copies refuse a range naming a key, which their upstream numbers by sequence.
-const LITE: &[&str] = &["moq-lite-07-wip"];
+const LITE: &[&str] = &["moq-lite-07"];
 
 const TRANSPORT: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
