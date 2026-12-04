@@ -33,6 +33,8 @@ If [the swole bench-harness conversion](/quest/m5/bench-harness.md) ([moq-dev/mo
    - For flagged Nightly targets missing from `origin/release` (such as `relay_session_*` and `container-export-idle/*`), pair the original pre-regression Nightly baseline (`628ff8199d` / `b29b90be29`) against `#9854`'s pre-conversion parent under Criterion (same fixture and timing harness on both revisions).
    - Then pair `#9854`'s merge commit against the final cut candidate under `swole`, and confirm with instruction counts (`just rs instructions`) across `#9854` that the harness conversion itself hides no regression.
 
+`origin/release` has no kuic, so compare kuic's `receive` and `streams` instruction-count rows against `708a56dd79`, before [moq-dev/moq#10378](https://github.com/moq-dev/moq/pull/10378) rewrote kuic's receive path, with `sh/rs/instructions.sh compare 708a56dd79` (decided 2026-12-03, maintainer, [moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)).
+
 Record `/proc/loadavg`, re-run every slower or larger case in alternating rounds with instruction counts (or heap profiles for RSS), fix accidental regressions, record accepted costs with the feature and PR each pays for in `.github/release-perf.md`, and confirm the Nightly paired regressions above are resolved or explained.
 
 Public API: none. Wire: none.
@@ -40,4 +42,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - run on the final m2 candidate so the baseline does not go stale again before the cut
-- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - every session's PING moves to the cwnd-bypassing probe before the baseline

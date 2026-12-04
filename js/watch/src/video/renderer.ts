@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
-import type { Decoder } from "./decoder";
+import type { Decoder } from "./decoder.ts";
 
 // Fraction of the canvas that must intersect the viewport before it counts as visible.
 const INTERSECTION_THRESHOLD = 0.01;

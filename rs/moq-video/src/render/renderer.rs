@@ -1108,7 +1108,7 @@ mod tests {
 	/// asked for CPU frames and drawn through the upload path, and the two
 	/// pictures have to agree.
 	///
-	/// Through `decode::backend` rather than `moq_vaapi` directly, so what this
+	/// Through `decode::backend` rather than `kodecs_vaapi` directly, so what this
 	/// covers is the path `Output::Native` actually turns on rather than an
 	/// arrangement only the test knows how to build.
 	///

@@ -112,7 +112,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 [quic]
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it; "none" never does. Default.
+# idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
@@ -133,18 +133,26 @@ its permissions. `SSLKEYLOGFILE` does not configure native relay logging.
 
 `idle_timeout` is how long a peer that vanished without a close keeps its
 sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
-QUIC uses the smaller of the two endpoints' values, so this also bounds the
-other end.
+Both ends use the smaller of their values, so this also bounds the other end.
+A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
+`unix://`); unset, those keep 30s rather than QUIC's 10s, since their probes
+wait behind TCP's retransmit backoff.
 
-Leave `ping_interval` unset to derive it from the effective idle timeout: the
-one both ends settle on, but never less than three probe timeouts. It is 3/10
-of that, so 3s against the 10s default, and shorter against a peer that
-advertises a shorter `max_idle_timeout`, down to about one probe timeout.
-Changing `idle_timeout` then needs no matching change here. If neither end sets
-an idle timeout, pings still run every 9s. Set it only for a NAT binding that
-expires sooner than the idle timeout. A value no shorter than the effective idle
-timeout could never keep the connection up, so it is capped at the derived
-interval.
+`ping_interval` is how long a peer may go unheard before a PING probes it, on
+QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
+it unset to derive it from the effective idle timeout (the one both ends settle on,
+floored as below): 3/10 of it, so
+3s against the 10s default, and shorter against a peer that advertises a
+shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
+timeout counts as no less than three) and 300ms on QMux. Changing
+`idle_timeout` then needs no matching change here. If both ends turn the idle
+timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing
+unless either end sets `ping_interval`, so
+behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
+proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
+sooner than the idle timeout, or to learn sooner that a peer went quiet. A
+value no shorter than the effective idle timeout could never keep the
+connection up, so the derived interval runs instead.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB
@@ -185,10 +193,11 @@ live_edges = 0                       # No bound.
 max_streams = 100000                 # Concurrent QUIC streams per direction.
 receive_window = 67108864            # Connection-wide receive window (64 MiB).
 send_window = 67108864               # Unacknowledged outgoing data (64 MiB).
+# ping_interval = "500ms"            # Probe peer links faster than [quic]'s; unset by default.
 ```
 
-`[limits.peer.quic]` takes only `max_streams`, `receive_window`, and `send_window`;
-any other `[quic]` key is refused. They replace the `[quic]` values for a
+`[limits.peer.quic]` takes only `max_streams`, `receive_window`, `send_window`, and
+`ping_interval`; any other `[quic]` key is refused. They replace the `[quic]` values for a
 peer's connection once its grant is known, before the SETUP reply, over QUIC,
 WebSocket, or TCP alike. Links the relay dials get them from the handshake on.
 A link carrying a whole cluster is then not throttled by `[quic]` limits sized
@@ -200,6 +209,15 @@ retained groups are bounded separately by its `live_edges` (no bound by
 default), and data sent to it but not yet acknowledged by `send_window`. Peers take the `[quic]` `stream_receive_window`
 like every other connection, so one group stream carries at most about 4 MiB per
 round trip.
+
+`ping_interval` replaces `[quic]`'s for peer links only, so a cluster can notice a
+quiet link sooner without probing every viewer that often. A peer link unheard for
+twice the effective interval counts as stale: the relay ranks the routes it learned
+there as draining, so subscribers prefer another live path, and restores them once
+the peer is heard again. The session stays open until its idle timeout. Every link
+that can probe demotes this way, at the derived interval when this is unset. A
+qmux-00 link has no PING and never demotes, nor does a QMux link whose idle timeout
+both ends turned off with no `ping_interval`, since it sends no probes.
 
 These are the defaults. Each subscription and FETCH holds a stream, as does each
 PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`
@@ -349,7 +367,7 @@ replacement is up and it carries no subscription or fetch.
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
-duration = "30s"                     # Reclaim groups idle this long, and cap every track's max age at it.
+duration = "30s"                     # Set the cache idle window and cap every track's max age.
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
@@ -362,11 +380,14 @@ cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
-(30s by default) bounds memory by age, and sweeps on a timer, so a publisher
-that stalls but stays connected still has its idle groups reclaimed. Set
-explicitly, it also caps how long a superseded group stays fresh, whatever max
-age the publisher declared; unset, each track keeps its own max age. The latest
-group of every track is kept past `capacity`: whole once it finished, so a new
+(30s by default) sets the cache idle window. The cache rounds whole milliseconds
+up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
+stay cached for up to twice that window after its last read or write (60s by
+default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+Idle expiry spares the latest group of a live track and groups reserved for
+waiting readers within the byte budget. Setting `duration` also caps how long
+a superseded group stays fresh. When it is unset, each track keeps its own max
+age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. When the latest groups
 alone exceed the target, every older group goes but no viewer is ended for them,

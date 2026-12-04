@@ -29,8 +29,10 @@ The shared schemas are `hang::{stats, echo}::Snapshot` and
 Container-specific sections can sit beside `transport` and `renditions`.
 Counters are cumulative; readers derive rates over an interval and treat a
 replacement or decrease as a reset. Bitrate, latency, RTT, estimated rate,
-and sample age are gauges. Loss is cumulative lost bytes and packets,
-with unavailable transport measurements absent. Missing rendition counters
+and sample age are gauges. Loss is cumulative lost bytes and packets, and
+`sentBytes` is the bytes the connection sent across every broadcast it
+carries, `uptime` is the reporter's monotonic clock in milliseconds, with
+unavailable transport measurements absent. Missing rendition counters
 mean zero, and JavaScript preserves omission. A known-zero gauge or transport
 measurement stays explicit, so it remains distinct from unavailable.
 
@@ -41,8 +43,10 @@ bytes it writes to each rendition, and video keyframes; an export counts what
 it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
-received, decoded, and played, with only the PROBE round-trip time as its
-transport. See the
+received, decoded, and played. Both reporters include uptime, PROBE RTT when
+available, and the loss counters their browser’s WebTransport implementation
+exposes. A publisher's `rate` is its transport's send estimate, beside its sent
+bytes; a viewer's is the peer's PROBE estimate of what it receives. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -128,7 +132,10 @@ consecutive reports: `publisher` takes a pair of `stats` snapshots, `viewer` a
 pair of `.echo` snapshots. Each report names the broadcast it was read from
 (its path and identity), which observed every number in it; the caller states the
 interval between the two and how long ago the newer one arrived, as a `Duration`
-in both languages. Both languages compute the same result from the shared
+in both languages. `Sample::with_uptime` and `withUptime` take the interval from the
+two reports' `transport.uptime`s instead, which the time between arrivals cannot
+replace: a congested report arrives late and in a burst. A report without an
+uptime, or one that did not advance, has nothing to diff against. Both languages compute the same result from the shared
 fixtures in `rs/hang/fixtures/health.json`.
 
 The result holds the deltas over the interval (frames, bytes, and bitrate per
@@ -147,8 +154,8 @@ Container sections such as `mpegts` are not read.
 | Input | Role | Value | Degraded | Unhealthy |
 | --- | --- | --- | --- | --- |
 | `rtt` | both | Round-trip time, ms. | 300 | 800 |
-| `loss` | publisher | Transport bytes lost per media byte sent. | 0.02 | 0.1 |
-| `headroom` | publisher | Estimated `rate` over the media bitrate sent. | below 1.5 | below 1 |
+| `loss` | publisher | Transport bytes lost per byte the connection sent. | 0.02 | 0.1 |
+| `headroom` | publisher | Estimated `rate` over the bitrate the connection sent. | below 1.5 | below 1 |
 | `skipped` | publisher | Frames skipped, as a share of frames sent or skipped. | 0.01 | 0.05 |
 | `late` | viewer | Late frames per frame received. | 0.01 | 0.05 |
 | `errors` | viewer | Decode errors per frame received. | 0.01 | 0.05 |
@@ -156,12 +163,20 @@ Container sections such as `mpegts` are not read.
 
 These are defaults the caller can override, as is the five-second stale limit.
 A viewer's loss counters describe its own uplink, so they are reported but not
-graded. Loss and headroom divide the connection's transport counters by the
-report's own media, so they hold when the broadcast is the only one its
-connection publishes. The transport limits were measured on one paced TS feed
-through a shaped link over five-second intervals. The rendition limits are not
-measured against real traffic, and no CLI viewer reports `late`, `errors`, or
-`stalled`.
+graded. Loss and headroom divide the connection's loss and rate by the change in its
+`sentBytes`, so they hold however many broadcasts it carries; a report without
+`sentBytes`, or one whose previous transport sample is stale, leaves both
+`unknown`. The counters span the interval between the two reports, widened by
+the earlier report's transport `age` and narrowed by the later's: native QUIC
+counters are cached samples that the session refreshes after a read, so a reader
+polling once a second reads samples about a second old, which `age` reports.
+Native QUIC counts overhead and retransmissions in `sentBytes` and a
+browser's WebTransport does not. The transport limits were measured on one paced TS feed
+through a shaped link over five-second intervals, dividing by media bytes. In a browser test with 30 fps video targeting 1.5 Mb/s,
+a 1 Mb/s uplink with 40 ms one-way delay and a 100 ms queue yielded 17% and
+3% late frames in successive five-second windows. On loopback both
+intervals had zero late frames. The CLI viewer does not report `late`,
+`errors`, or `stalled`.
 
 A publisher whose link falls below its media rate sends no report at all,
 since its report track sits below every media track. Its health goes stale

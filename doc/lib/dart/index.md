@@ -12,7 +12,14 @@ description: Futures and streams for Flutter via the moq package
 The [`moq`](https://pub.dev/packages/moq) package on pub.dev wraps the
 generated [`moq_ffi`](https://pub.dev/packages/moq_ffi) bindings in Dart
 futures and streams. A Native Assets hook supplies the Rust core for Android
-(API 26+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
+(API 26+), iOS (16+), Linux, macOS, and Windows. On Apple platforms it ships
+arm64 only: there is no library for Intel Macs or an `x86_64` iOS simulator,
+and the build hook fails any build that includes `x86_64`. A Flutter macOS
+release build is universal by default, so set `EXCLUDED_ARCHS = x86_64` on the
+macOS Runner target (in `macos/Runner/Configs/Release.xcconfig` and
+`Debug.xcconfig`). For iOS simulator builds, build only the active arch or set
+`EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`.
+Flutter web is not supported,
 since it can't load a native library. The iOS library ships but has not yet
 been run in an iOS app, so treat iOS as untested.
 
@@ -102,7 +109,6 @@ final encoder = await video.Producer.open(
     ),
     output: video.EncoderOutput(
       codec: video.Codec.h264(),
-      backend: video.AutoEncoder(),
     ),
     track: 'camera',
   ),
@@ -159,7 +165,7 @@ one to one; the API reference has the names, and [Layers](/lib/layers)
 shows which module holds each.
 
 - **Names.** Types drop the `Moq` prefix (`Session`, `BroadcastProducer`, `RouteOptions`) as aliases, so the generated names still work. `MoqContainer`, `MoqRoute`, and the exceptions keep it, since Flutter owns those names.
-- **Routes.** `route(path)` publishes a broadcast, returning a `MoqRoute` whose `broadcast()` you fill, and `claim(prefix)` answers requests beneath a prefix, returning a `Claim` whose `requested()` yields each one. Hold either: cancelling or disposing it retracts it, while a broadcast handle alone does not keep a route announced. A `route(path)` keeps its identity across `withdraw()` and `announce()`, so a new run is a new route. Unless one is named, a request's own route (`request.route(options: ...)`) takes its claim's identity (on moq-lite 07; older wires mint another, restarting readers resolved through the claim), and the claim moves to a fresh one each time such a route holding its current one ends.
+- **Routes.** `route(path)` publishes a broadcast, returning a `MoqRoute` whose `broadcast()` you fill, and `claim(prefix)` answers requests beneath a prefix, returning a `Claim` whose `requested()` yields each one. Hold either: cancelling or disposing it retracts it, while a broadcast handle alone does not keep a route announced. A `route(path)` keeps its identity across `withdraw()` and `announce()`, so a new run is a new route. A request's own route (`request.route(options: ...)`) mints its own identity unless named, so readers resolved through the claim restart onto it, and the claim keeps its identity whatever its jobs do.
 - **Audio groups by time.** Video groups at its keyframes; audio closes a group on the frame that brings it to about 100 ms, so a relay keeps one stream (group) per 100 ms rather than one per packet. Frames forward as they are written either way. `cut()` closes a group early, such as at a segment boundary.
 - **Timeline breaks.** On a seek or pause, call `discontinuity()`, then keep timestamps moving forward and resume video on a keyframe.
 - **Media reads.** `media.TrackConsumer`, `audio.Consumer`, and `video.Consumer` return a `Read` in order: a `ReadFrame`, a `ReadGap` where media was lost, or a `ReadEnd` where the publisher stopped its encoder. A gap breaks continuity. An encoder end is not stream EOF: following frames before its endpoint are the old encoder's drain; the first at or past it starts fresh. A decoder reads everything the track still holds unless a live player sets `start: media.DecodeStart.latest` in its decoder output, which joins at the newest group and skips the cached backlog.

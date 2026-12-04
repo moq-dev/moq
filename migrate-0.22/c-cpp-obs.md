@@ -35,7 +35,7 @@ Baseline: the `origin/release` source of `rs/libmoq` (0.6.27) against HEAD, plus
   > - `moq_origin_dynamic(origin, prefix, prefix_len, &route, on_request, user_data)` is `moq_origin_claim(origin, prefix, prefix_len, &options, on_request, user_data)`. `moq_origin_dynamic_update(dynamic, &route)` is `moq_claim_set_cost(claim, cost)`, and `moq_origin_dynamic_cancel` is `moq_claim_free`. `moq_claim_announce` and `moq_claim_withdraw` show and hide it.
   > - `moq_broadcast_request_accept(request, broadcast)` is `moq_broadcast_request_route(request, &options)`, which returns a route owning a new broadcast for that exact path: create it hidden to fill the catalog first, then `moq_route_announce`. To answer with a broadcast consumer you already hold, `moq_broadcast_request_serve(request, consumer)` serves it without announcing an exact route; the consumer stays yours to free.
   >
-  > The `moq_route` struct is gone. Pass a `moq_route_options` (`cost`, `identity`, `epoch`, `hidden`) to `moq_origin_route`, `moq_origin_claim`, and `moq_broadcast_request_route`; zeroed or NULL is visible at once, cost 0, under a fresh identity. `hops`, `cold`, and `has_cold` have no replacement: the origin builds the hop chain, and a route has one cost. `identity` is an identity handle (`moq_identity_parse`, or one a route or announcement reported) for a publisher that continues its group starts across restarts, with `epoch` raised on each; leave it 0 otherwise. `moq_route_identity(route)` returns the route's identity as a new handle the caller frees with `moq_identity_free`.
+  > The `moq_route` struct is gone. Pass a `moq_route_options` (`cost`, `identity`, `hidden`) to `moq_origin_route`, `moq_origin_claim`, and `moq_broadcast_request_route`; zeroed or NULL is visible at once, cost 0, under a fresh identity. `hops`, `cold`, and `has_cold` have no replacement: the origin builds the hop chain, and a route has one cost. `identity` points to a `moq_stable_identity { id, epoch }` for a publisher that continues its group starts across restarts. Borrow the identity handle and record for the call and raise the epoch on each restart. Leave the pointer NULL for a fresh identity. `moq_route_identity(route)` returns the route's identity as a new handle the caller frees with `moq_identity_free`.
 - "Separate datagram tracks": names `moq_publish_datagrams_append` and `moq_publish_datagrams_insert`, which [#9965](https://github.com/moq-dev/moq/pull/9965) replaced with `moq_publish_datagrams_write` before any release, and omits the `moq_datagram` changes. Replace the heading and body with:
   > ### Separate datagram tracks ([#7847](https://github.com/moq-dev/moq/pull/7847), [#9965](https://github.com/moq-dev/moq/pull/9965))
   >
@@ -189,6 +189,10 @@ A catalog subscription whose track is lost now ends with `MOQ_ERROR_MOQ` (or `MO
 
 `moq_client_config.quic_keep_alive_us` / `has_quic_keep_alive` are `quic_ping_interval_us` / `has_quic_ping_interval`; `moq_server_config` gains the same pair. Zero or absent now derives the interval from the idle timeout both ends negotiate, so `moq_client_defaults()` leaves it absent instead of reporting 3 s, and a connection with idle expiry off still pings.
 
+#### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+`moq_client_defaults()` now clears `has_quic_idle_timeout` and returns `quic_idle_timeout_us = 0`. Display `quic_us` and `qmux_us` from `moq_idle_timeout_defaults()` and set `has_quic_idle_timeout` only for a user override. C++ callers using `moq::client_defaults()` get an empty `quic.idle_timeout` and can display the `quic` and `qmux` fields from `moq::idle_timeout_defaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets.
+
 #### Congestion control is chosen by algorithm name ([#8944](https://github.com/moq-dev/moq/pull/8944))
 
 `quic_congestion_control` takes `bbr`, `cubic`, or `unlimited` instead of `delay` and `loss`, which now fail the dial. Use `bbr` for `delay` and `cubic` for `loss`. NULL is BBR v3.
@@ -279,7 +283,11 @@ The advanced **Congestion control** setting (`quic_congestion_control`) stores `
 
 #### The keep-alive interval is the PING interval, and 0 is automatic ([#7449](https://github.com/moq-dev/moq/pull/7449), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. 0 no longer disables pings: it derives the interval from the negotiated idle timeout, and it is the new default instead of 3000. Pings can no longer be turned off; set a positive value for a fixed cadence.
+The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. The new default is 0, which derives the interval from the effective idle timeout. QUIC also derives the cadence when the configured interval is at least as long as the effective idle timeout. Over the WebSocket fallback, select **Custom** for **Idle timeout** and set both **Custom idle timeout (ms)** and **PING interval (ms)** to 0. The connection then sends no pings if the relay also has no idle timeout and leaves `quic.ping_interval` unset.
+
+#### The idle timeout is per transport unless set to Custom ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+The advanced **Idle timeout** is a menu: **Per transport**, the default, keeps 10 s over QUIC and 30 s over the WebSocket fallback, and **Custom** applies **Custom idle timeout (ms)** (stored as `quic_idle_timeout_ms`) to both. A value of 0 disables the local idle timeout. The relay can still enforce its own limit. A saved `quic_idle_timeout_ms` of 10000, the old default, becomes **Per transport**. Any other saved value, including 0, becomes **Custom** with that value.
 
 #### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 

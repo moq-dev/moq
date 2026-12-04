@@ -10,11 +10,11 @@ import { key } from "../../json/src/key.test-util.ts";
 import { accept, connect } from "../../net/src/connection/index.ts";
 import * as Lite from "../../net/src/lite/index.ts";
 import { createMockTransportPair, waitFor } from "../../net/src/mock.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import type MoqWatch from "./element";
-import { offlineIndicator } from "./ui/components/offline-indicator";
-import { refusedIndicator } from "./ui/components/refused-indicator";
+import type MoqWatch from "./element.ts";
+import { offlineIndicator } from "./ui/components/offline-indicator.ts";
+import { refusedIndicator } from "./ui/components/refused-indicator.ts";
 
 const url = new URL("https://relay.example/room");
 
@@ -115,7 +115,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 	// `@moq/ui` defines a custom element at import, so give it a base class first.
 	const element = globalThis.HTMLElement;
 	globalThis.HTMLElement ??= class {} as unknown as typeof HTMLElement;
-	const { liveBadge } = await import("./ui/components/live-badge");
+	const { liveBadge } = await import("./ui/components/live-badge.ts");
 
 	const effect = new Effect();
 	type Made = (typeof made)[number];

@@ -124,6 +124,7 @@ impl Speaker for Recorder {
 			// A real sink's ring starts out holding its latency in silence, which is
 			// why the first sample written sounds that much later.
 			end: Instant::now().saturating_add(input.latency),
+			underruns: 0,
 		})
 	}
 }
@@ -157,6 +158,8 @@ pub(super) struct FakeSink {
 	queued: Duration,
 	/// When everything written so far has played.
 	end: Instant,
+	/// What [`Sink::stats`] reports as underruns, which a test sets.
+	pub(super) underruns: u64,
 }
 
 impl Sink for FakeSink {
@@ -248,6 +251,12 @@ impl Sink for FakeSink {
 	/// A device that has not reported its latency, as before its first callback.
 	fn output_latency(&self) -> Option<Duration> {
 		None
+	}
+
+	fn stats(&self) -> moq_audio::playback::Stats {
+		let mut stats = moq_audio::playback::Stats::default();
+		stats.underruns = self.underruns;
+		stats
 	}
 
 	fn buffered(&self) -> Duration {

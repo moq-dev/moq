@@ -24,15 +24,12 @@ Guidance, for the implementer to confirm against the tree:
 - **Selection format.** `--benchmarks` takes full benchmark names (`rs/<pkg>/benches/<target>.rs::...`), not target names, and fails when none match. So either add a target selector to `sh/rs/instructions.sh` or expand targets to names. An empty selection skips the call.
 - **Counting and bisecting.** `just rs instructions compare <base>` counts both ends from one worktree under `~/.cache/swole`, so paths and fingerprints match. `swole bisect <base> <head> --benchmarks <regressed>` names the first bad commit; map it to its PR from the squash commit's subject. swole's bisect fails on a regression spread over several commits. Report that as is, naming the commits it counted, rather than picking one.
 - **Pin.** Bisect, base-result reuse, and the moved-function table need a swole newer than moq's pin, which was 266 commits behind swole's `main` on 2026-12-01. Bump it here; swole's harness and runner versions must match ([kixel-ai/swole#67](https://github.com/kixel-ai/swole/pull/67)), so bump `Cargo.lock`'s swole too if [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has landed.
-- **Artifact name.** Upload as its own `kixel-metrics-<suffix>`, as #10094's nightly-batch quest asks, so it never overwrites Nightly's.
+- **Artifact name.** Upload as its own `kixel-metrics-<suffix>`, as [nightly-batch](/quest/m3/ci/nightly-batch.md) asks, so it never overwrites Nightly's.
 - **Verification.** On the real surface, check three cases: a batch whose range touches no counted package skips the count; a range with a scratch regression names its PR; and a red run's range counts as tested, so the next batch counts only what landed after it.
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094)'s `quest/m0/nightly-batch.md` has landed, so Nightly is batched and hands each suite its range. Check that the quest is deleted on `main`.
-
 ## Required
 
+- [Nightly batches](/quest/m3/ci/nightly-batch.md) - batches Nightly and hands each suite its range
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - a count that moves between runs of the same code would file false regressions

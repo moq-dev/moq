@@ -10,6 +10,11 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Ingest {
+	/// Sessions publish cumulative stats when this handle receives a transport sample.
+	pub report: Option<crate::report::Reports>,
+	/// Relative path at which each session solicits viewer feedback.
+	pub echo: Option<hang::catalog::Echo>,
+
 	/// How long a superseded group of an ingested media track stays fresh, or `None` for no
 	/// publisher limit. Defaults to [`MAX_AGE`](hang::container::MAX_AGE); see
 	/// [`catalog::Config::with_max_age`](crate::catalog::Config::with_max_age).
@@ -36,15 +41,20 @@ pub struct Ingest {
 impl Ingest {
 	/// The catalog config the ingested tracks are minted under.
 	pub fn catalog(&self) -> crate::catalog::Config {
-		crate::catalog::Config::default()
+		let mut config = crate::catalog::Config::default()
 			.with_max_age(self.max_age)
-			.with_bandwidth(self.bandwidth.clone())
+			.with_bandwidth(self.bandwidth.clone());
+		config.report = self.report.clone();
+		config.echo = self.echo.clone();
+		config
 	}
 }
 
 impl Default for Ingest {
 	fn default() -> Self {
 		Self {
+			report: None,
+			echo: None,
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			linger: crate::Linger::DEFAULT,

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Terminal } from "./terminal";
+import { Terminal } from "./terminal.ts";
 
 const frame = (group: bigint, timestamp: number) => ({
 	kind: "frame" as const,

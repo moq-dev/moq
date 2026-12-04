@@ -1030,7 +1030,7 @@ struct BroadcastState {
 	// Each live advertisement of the namespace with the route it describes, oldest first.
 	// A publisher replacing its identity withdraws one advertisement and makes another, on
 	// separate streams that can arrive in either order: the newest stands until it goes,
-	// and an update to an older one changes nothing.
+	// and an update to an older one changes nothing. Session draining lives on the active route.
 	adverts: Vec<(u64, crate::origin::RouteInfo)>,
 
 	// The served route: dropping it (and the serve task's clone) retracts the
@@ -1203,11 +1203,11 @@ pub(super) struct Subscriber {
 	state: Lock<State>,
 	tasks: Tasks,
 	version: Version,
-	// Set once the peer sends a GOAWAY; this session's routes then rank below every
-	// available route (draining), so a replacement session outranks it. Requests keep opening,
-	// deliberately past draft-22 section 9.2's SHOULD NOT: refusing them would
-	// fail requests that land before the replacement is up.
-	going_away: crate::goaway::GoingAway,
+	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
+	// rank below every available route (draining), so a replacement session outranks it.
+	// Requests keep opening, deliberately past draft-22 section 9.2's SHOULD NOT: refusing
+	// them would fail requests that land before the replacement is up.
+	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
 	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
@@ -1305,6 +1305,7 @@ impl Subscriber {
 		tasks: Tasks,
 		going_away: crate::goaway::GoingAway,
 	) -> Self {
+		let draining = crate::goaway::Draining::new(going_away, session.liveness());
 		Self {
 			runtime,
 			session,
@@ -1318,7 +1319,7 @@ impl Subscriber {
 			state: Default::default(),
 			tasks,
 			version,
-			going_away,
+			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
 			listings: Default::default(),
@@ -2981,8 +2982,10 @@ impl Subscriber {
 			return Ok(None);
 		}
 		let mut route = entry.route.clone();
-		route.draining |= self.going_away.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route)?);
+		route.draining = self.draining.is_set();
+		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		// Stored as forwarded, so `drain_route` compares against what readers see.
+		entry.route = route;
 		entry.generation += 1;
 		tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace authorized again");
 		Ok(Some(entry.generation))
@@ -3021,10 +3024,6 @@ impl Subscriber {
 	) -> Result<(), Error> {
 		let Advertised { mut route } = advert;
 
-		// A namespace published after the peer's GOAWAY starts out draining, so
-		// a late arrival on a dying connection can't take over as primary.
-		route.draining = self.going_away.is_set();
-
 		match state.broadcasts.entry(path.clone()) {
 			Entry::Occupied(entry) => {
 				let entry = entry.into_mut();
@@ -3040,6 +3039,7 @@ impl Subscriber {
 				let (newest, route) = entry.adverts.last().expect("just recorded");
 				if *newest == id {
 					entry.route = route.clone();
+					entry.route.draining = self.draining.is_set();
 					if let Some(dynamic) = &entry.dynamic {
 						dynamic.update(entry.route.clone())?;
 					}
@@ -3050,6 +3050,9 @@ impl Subscriber {
 				// moq-transport carries no identity, so each namespace the peer advertises anew
 				// is a stream of its own, even one it advertised before on this session.
 				route.identity = Some(crate::Identity::minted());
+				let adverts = vec![(id, route.clone())];
+				// A late arrival on a dying connection can't take over as primary.
+				route.draining = self.draining.is_set();
 				// A peer past its limits loses the session, not just this namespace.
 				let slot = match slot {
 					Some(slot) => slot,
@@ -3063,7 +3066,7 @@ impl Subscriber {
 					tracing::debug!(route = %crate::path::Rooted(self.origin.root(), &path), "withholding announce outside the limit");
 					entry.insert(BroadcastState {
 						route: route.clone(),
-						adverts: vec![(id, route)],
+						adverts,
 						dynamic: None,
 						generation: 0,
 						tokens: usize::from(token),
@@ -3077,7 +3080,7 @@ impl Subscriber {
 
 				entry.insert(BroadcastState {
 					route: route.clone(),
-					adverts: vec![(id, route)],
+					adverts,
 					dynamic: Some(dynamic),
 					generation: 0,
 					tokens: usize::from(token),
@@ -3127,12 +3130,16 @@ impl Subscriber {
 					}
 					return Ok(());
 				}
-				// The newest went while an older one stands: that one is what remains.
-				let (_, newest) = state.adverts.last().expect("not empty");
-				if *newest != state.route {
-					state.route = newest.clone();
-					if let Some(dynamic) = &state.dynamic {
-						dynamic.update(state.route.clone())?;
+				if index == state.adverts.len() {
+					// An older advert takes over at the route's current liveness.
+					let (_, newest) = state.adverts.last().expect("not empty");
+					let mut restored = newest.clone();
+					restored.draining = state.route.draining;
+					if restored != state.route {
+						state.route = restored;
+						if let Some(dynamic) = &state.dynamic {
+							dynamic.update(state.route.clone())?;
+						}
 					}
 				}
 				if state.tokens == 0
@@ -3162,21 +3169,18 @@ impl Subscriber {
 		tasks.poll(waiter)
 	}
 
-	/// Rank one attached route last (the peer sent a GOAWAY): every other candidate
-	/// outranks it while it stays selectable as the last path, at its real cost.
-	/// Idempotent, since the signal stays set.
-	fn drain_route(&self, path: &Path) {
+	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it was
+	/// heard again): every other candidate outranks a draining one while it stays
+	/// selectable as the last path, at its real cost.
+	fn drain_route(&self, path: &Path, draining: bool) {
 		let mut state = self.state.lock();
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return;
 		};
-		if entry.route.draining {
+		if entry.route.draining == draining {
 			return;
 		}
-		entry.route.draining = true;
-		for (_, route) in &mut entry.adverts {
-			route.draining = true;
-		}
+		entry.route.draining = draining;
 		if let Some(dynamic) = &entry.dynamic {
 			let _ = dynamic.update(entry.route.clone());
 		}
@@ -3191,7 +3195,8 @@ impl Subscriber {
 		broadcast: broadcast::Requests,
 		route: Option<kio::Consumer<()>>,
 	) {
-		let mut run = RunBroadcast::new(self.clone(), path, source, broadcast, route);
+		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast);
+		let mut run = RunBroadcast::new(self.clone(), path, source, handlers, route);
 		kio::wait(|waiter| kio::Task::poll(&mut run, waiter)).await
 	}
 
@@ -3269,6 +3274,9 @@ struct RunRoute {
 	/// Retracted or torn down: no request will ever arrive again, but the broadcasts
 	/// already served keep their tracks in flight.
 	draining: bool,
+	/// Whether the route last ranked as draining, or `None` before the first pass, which
+	/// sets it from the signal: it may have moved since the route attached.
+	demoted: Option<bool>,
 }
 
 impl RunRoute {
@@ -3280,6 +3288,7 @@ impl RunRoute {
 			broadcasts: TaskSet::owned(),
 			epoch: 0,
 			draining: false,
+			demoted: None,
 		}
 	}
 
@@ -3291,13 +3300,17 @@ impl RunRoute {
 		if this.session.poll_closed(waiter).is_ready() {
 			return Poll::Ready(None);
 		}
-		// A draining peer usually stops publishing namespaces, so react
-		// to the GOAWAY itself; waiting for another message would leave
-		// the route primary until the session finally closed.
-		// Idempotent, since the signal stays set.
-		if this.going_away.poll(waiter).is_ready() {
-			this.drain_route(path);
+		// A draining peer usually stops publishing namespaces, and a stale one says
+		// nothing at all, so react to the signal itself; waiting for another message would
+		// leave the route primary until the session finally closed.
+		let mut last = self.demoted.unwrap_or_else(|| !this.draining.is_set());
+		while let Poll::Ready(draining) = this.draining.poll_changed(waiter, last) {
+			last = draining;
 		}
+		// Every pass, not only on an observed change: a namespace attached since the last one
+		// sampled the signal itself, possibly mid-flip.
+		this.drain_route(path, last);
+		self.demoted = Some(last);
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
 		// own gates, with `Unauthorized`.
@@ -3381,9 +3394,10 @@ impl kio::Task for RunRoute {
 				this.origin.create_source(requested.clone(), validity),
 				false,
 			);
-			// The handler exists before the requester sees the source, so a track it asks
-			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
-			let dynamic = source.requests();
+			// The handlers exist before the requester sees the source, so what it asks
+			// for before `RunBroadcast` first polls queues instead of failing `NotFound`,
+			// and its listing waits for the peer's.
+			let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 			request.serve(&*source);
 
 			// The namespace's token closes the source as it is retracted. If it was
@@ -3401,9 +3415,9 @@ impl kio::Task for RunRoute {
 			}
 
 			let mut this = this.clone();
-			this.validity = dynamic.validity().clone();
+			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, dynamic, route));
+				.push(RunBroadcast::new(this, requested, source, handlers, route));
 		}
 	}
 }
@@ -3431,20 +3445,16 @@ impl RunBroadcast {
 		this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
-		broadcast: broadcast::Requests,
+		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
-		let lister = std::sync::Arc::new(
-			broadcast
-				.lister()
-				.expect("only the source answers its broadcast's listings"),
-		);
+		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
 			path,
 			source,
-			datagrams: broadcast.datagrams(),
-			broadcast,
+			datagrams: handlers.datagrams,
+			broadcast: handlers.tracks,
 			route,
 			subscribes: TaskSet::owned(),
 			lister,
@@ -11318,6 +11328,99 @@ mod tests {
 		subscriber.stop_announce(a.clone(), first, false, true).unwrap();
 		subscriber.stop_announce(a, repeat, false, true).unwrap();
 		subscriber.start_announce(b, last, Admit::Session(None)).unwrap();
+	}
+
+	/// Changing liveness touches only the active route, and withdrawing a newer advert
+	/// restores the older one at the current liveness.
+	#[kio::test]
+	async fn a_restored_advert_takes_the_routes_current_liveness() {
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		subscriber
+			.start_announce(a.clone(), advert(&subscriber), Admit::Session(None))
+			.unwrap();
+		let original = subscriber.state.lock().broadcasts[&a].adverts.clone();
+		subscriber.drain_route(&a, true);
+		assert_eq!(subscriber.state.lock().broadcasts[&a].adverts, original);
+		for draining in [true, false] {
+			let mut newer = advert(&subscriber);
+			newer.route.cost = crate::origin::Cost::new(10);
+			let newer = subscriber
+				.start_announce(a.clone(), newer, Admit::Session(None))
+				.unwrap();
+			subscriber.drain_route(&a, draining);
+			subscriber.stop_announce(a.clone(), newer, false, false).unwrap();
+
+			let state = subscriber.state.lock();
+			assert_eq!(state.broadcasts[&a].route.cost, original[0].1.cost);
+			assert_eq!(state.broadcasts[&a].route.draining, draining);
+		}
+	}
+
+	/// A namespace advertised while the peer was stale, which is heard again before the
+	/// route's run next looks, is undrained by that pass though the run saw no change.
+	#[kio::test]
+	async fn an_advert_attached_mid_flip_follows_the_signal() {
+		use crate::transport::Liveness;
+
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let liveness = kio::Producer::new(Liveness::Live);
+		subscriber.draining = crate::goaway::Draining::new(Default::default(), Some(liveness.consume()));
+		let set = |now: Liveness| *liveness.write().ok().expect("a consumer") = now;
+
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		let generation = subscriber.state.lock().broadcasts[&a].generation;
+		let mut run = RunRoute::new(subscriber.clone(), a.clone(), generation);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		set(Liveness::Stale);
+		subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		assert!(subscriber.state.lock().broadcasts[&a].route.draining);
+		set(Liveness::Live);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		assert!(
+			!subscriber.state.lock().broadcasts[&a].route.draining,
+			"the advert kept the drain it sampled"
+		);
 	}
 
 	/// moq-transport carries no hop ids, so a peer's broadcasts are marked

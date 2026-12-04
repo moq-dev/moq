@@ -645,9 +645,11 @@ mod tests {
 	fn peer_quic_table_merges_with_flags() {
 		if !test_env::Env::without(&[
 			"MOQ_QUIC_MAX_STREAMS",
+			"MOQ_QUIC_PING_INTERVAL",
 			"MOQ_LIMITS_PEER_QUIC_MAX_STREAMS",
 			"MOQ_LIMITS_PEER_QUIC_RECEIVE_WINDOW",
 			"MOQ_LIMITS_PEER_QUIC_SEND_WINDOW",
+			"MOQ_LIMITS_PEER_QUIC_PING_INTERVAL",
 		])
 		.isolate()
 		{
@@ -657,7 +659,7 @@ mod tests {
 		let path = dir.path().join("peer-quic.toml");
 		std::fs::write(
 			&path,
-			"[quic]\nmax_streams = 4\n[limits.peer.quic]\nmax_streams = 64\nsend_window = 1000\n",
+			"[quic]\nmax_streams = 4\n[limits.peer.quic]\nmax_streams = 64\nsend_window = 1000\nping_interval = \"500ms\"\n",
 		)
 		.unwrap();
 		let config = Config::parse([
@@ -670,6 +672,11 @@ mod tests {
 		assert_eq!(config.limits.peer.quic.max_streams.get(), 64);
 		assert_eq!(config.limits.peer.quic.receive_window.get(), 2000);
 		assert_eq!(config.limits.peer.quic.send_window.get(), 1000);
+		assert_eq!(config.quic.ping_interval, None);
+		assert_eq!(
+			config.limits.peer.quic.ping_interval,
+			Some(std::time::Duration::from_millis(500).into())
+		);
 
 		assert!(toml::from_str::<Config>("[limits.peer]\nmax_streams = 64\n").is_err());
 	}

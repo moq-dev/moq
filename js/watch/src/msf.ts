@@ -3,7 +3,7 @@ import { u53 } from "@moq/hang/catalog";
 import * as Util from "@moq/hang/util";
 import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
-import { base64ToBytes } from "./base64";
+import { base64ToBytes } from "./base64.ts";
 
 const DEFAULT_SAMPLE_RATE = 48000;
 const DEFAULT_NUMBER_OF_CHANNELS = 2;
@@ -149,7 +149,7 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
  * Convert an MSF catalog to a hang catalog, as the player reads it.
  *
  * A track's `role` picks its kind: `video` and `audio` are renditions, and `caption`, `subtitle`,
- * or any other role with a text codec (`vtt`, `ttml`, `utf8`) is text, except `audiodescription`
+ * or any other role with a text codec (`vtt`, `ttml`, `utf8`, `transcript`) is text, except `audiodescription`
  * and `signlanguage`. A track without a role, an `audiodescription` track, and a timeline are
  * dropped, as is a track whose packaging is unusable. A later track with a repeated name removes
  * the earlier one, whatever its namespace or role, even when the later track is itself dropped.
@@ -202,7 +202,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 			(track.role &&
 				track.role !== "audiodescription" &&
 				track.role !== "signlanguage" &&
-				["vtt", "ttml", "utf8"].includes(track.codec ?? ""))
+				["vtt", "ttml", "utf8", "transcript"].includes(track.codec ?? ""))
 		) {
 			const info = toContainer(track);
 			// A player selects usable renditions; an optional unsupported track cannot invalidate A/V.
@@ -215,7 +215,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 				lang: track.lang,
 				label: track.label,
 				container: info.container,
-				jitter: track.jitter != null ? delayMillis(track.jitter) : undefined,
+				jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 				delay: track.delay != null ? delayMillis(track.delay) : undefined,
 			};
 		}

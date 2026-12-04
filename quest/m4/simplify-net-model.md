@@ -30,7 +30,6 @@ Public API: none in this quest (breaking candidates become follow-up quests). Wi
 
 ## Related
 
-- [Replace per-group error codes with permanent skip and retryable abort](/quest/m2/group-skip-and-drop/README.md) - pre-0.22 removal of per-group error tombstones and drop-reason error codes
 - [Consolidate QMux and kuic state machines and verify them](/quest/m4/qmux-consolidation/README.md) - complementary transport simplification
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - complementary `lite`/`ietf` wire-layer deduplication
 - [Prune and consolidate rs/moq-net unit and integration tests](/quest/m4/prune-tests/moq-net.md) - complementary test-side reduction

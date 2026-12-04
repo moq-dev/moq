@@ -15,7 +15,7 @@ Non-goals:
 Decided 2026-12-01 (maintainer, `/quest-plan` of "how useful is swole, and can it identify regressions more easily"):
 
 - ✅ Count in Nightly and block deploys, not merges (rejected: counting in the merge queue, first in the required `build` job and then as a separate queue job, since a count is "not worth blocking a merge to main, but it is worth blocking a deploy"; a post-merge job on a hosted runner, which builds cold; scoping this to kuic in [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021); dropping it).
-- ✅ The count is a `batch`-tier suite of [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094)'s 6-hour Nightly batches. It bisects inside its range to name the landing (rejected: the weekly tier #10094 planned, whose week-long range needs a long bisect). This supersedes #10094's placement of Instructions under `weekly`.
+- ✅ The count is a `batch`-tier suite of the 6-hour [Nightly batches](/quest/m3/ci/nightly-batch.md), first planned in [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094). It bisects inside its range to name the landing (rejected: the weekly tier #10094 planned, whose week-long range needs a long bisect). This supersedes #10094's placement of Instructions under `weekly`.
 - ✅ The release checks also run the count suite, over its range up to the candidate (rejected: batch only, which can ship the last six hours' landings uncounted).
 - ✅ A quest is filed when any exact row rises more than 1%, or a sampled row rises beyond its spread (rejected: any increase, since most hot-path landings would file a quest only to accept it; per-crate bounds in a config file nobody keeps current).
 - ✅ A count that fails (a bench that won't build, a swole error) fails the suite like any other suite failure.
@@ -39,11 +39,8 @@ This README's own work, after the children:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/quest: a failing Nightly batch suite opens an m0 quest PR naming its range and its summary (here, the bisected PR and moved rows), and `kixel.quest release` fails a candidate while `main`'s `quest/m0/` holds any quest. Check that kixel-ai/quest's quest tree has both planned or shipped (planned from moq-dev/moq's `quest/m3/landing-counts/` follow-ups).
-
 ## Related
 
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper

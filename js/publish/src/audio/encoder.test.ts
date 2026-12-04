@@ -6,10 +6,10 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast";
-import { Estimator, Order } from "../order";
-import type { AudioFrame, Format } from "./capture";
-import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder";
+import { Broadcast } from "../broadcast.ts";
+import { Estimator, Order } from "../order.ts";
+import type { AudioFrame, Format } from "./capture.ts";
+import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
 
 /** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
@@ -23,7 +23,7 @@ function manualAt(ms: number) {
 // Bun does not load Vite's worklet URL imports from the public audio entrypoint.
 mock.module("./capture-worklet.ts?worklet", () => ({ default: async () => "blob:fake-capture" }));
 
-const Audio = await import("./index");
+const Audio = await import("./index.ts");
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({

@@ -10,9 +10,17 @@ function decodeJson(raw: Uint8Array): Record<string, unknown> {
 	return JSON.parse(new TextDecoder().decode(raw));
 }
 
+test("preserves explicit catalog metadata and rejects negative timing", () => {
+	const catalog = { tracks: [], generatedAt: 0, isComplete: false };
+	expect(decode(encode(catalog))).toEqual(catalog);
+	for (const field of ["jitter", "delay"]) {
+		expect(() => encode({ tracks: [{ name: "v", packaging: "loc", [field]: -1 }] })).toThrow();
+	}
+});
+
 test("decodes a draft-00 catalog with a numeric version", () => {
 	// Example 1 from draft-ietf-moq-msf-00, trimmed. Numeric version plus unmodeled
-	// fields (targetLatency, generatedAt) which must be ignored.
+	// fields such as targetLatency which must be ignored.
 	const catalog = decode(
 		encodeJson({
 			version: 1,
@@ -272,8 +280,7 @@ test("carries extension root members through decode and encode", () => {
 	const wire = decodeJson(encode(catalog));
 	expect(wire.mpegts).toEqual({ program: { transportStreamId: 4660, programNumber: 1, pmtPid: 100 } });
 	expect(wire.somethingElse).toEqual([1, 2, 3]);
-	// `generatedAt` is MSF's own field, not an extension section, so it is not smuggled back.
-	expect(wire.generatedAt).toBeUndefined();
+	expect(wire.generatedAt).toBe(1746104606044);
 });
 
 test("refuses an extension section named after a reserved root field", () => {

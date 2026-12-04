@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Duration } from "@moq/clock";
 import { NO_MAX_DELAY } from "./internal.ts";
 import type { Live, Range } from "./track.ts";
@@ -793,7 +797,25 @@ describe("ranges", () => {
 		const sub = { start: { live: { min: Duration.micros(1500), max: Duration.ZERO } } };
 		expect(rangeKey(sub)).toBe(rangeKey(live(2)));
 	});
+
+	test("a lag from another copy of @moq/clock is accepted like one from this copy", async () => {
+		const Other = await otherClock();
+		const sub = { start: { live: { min: Other.Duration.micros(1500), max: Other.Duration.ZERO } } };
+		expect(rangesOf([sub])).toEqual(rangesOf([live(2)]));
+	});
 });
+
+// A second loaded copy of `@moq/clock`, as a bundle or two installed versions would give.
+async function otherClock(): Promise<typeof import("@moq/clock")> {
+	const src = dirname(fileURLToPath(import.meta.resolve("@moq/clock")));
+	const dir = mkdtempSync(join(tmpdir(), "moq-clock-"));
+	try {
+		cpSync(src, dir, { recursive: true, filter: (file) => !file.includes(".test") });
+		return await import(join(dir, "index.ts"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
 
 /** {@link Keys} keeping its unplaced times to itself, so a window tries every start on each change. */
 function blind(keys: Keys): Holdings {

@@ -114,14 +114,14 @@ as before.
 
 - **One stream, one identity.** Every broadcast mints a random identity and
   keeps it across reconnects. Replicas of the same content announce that same
-  identity. A prefix claim is its own stream: its worker answers each requested
-  path by announcing that exact path under the claim's identity, so on
-  moq-lite 07 a viewer resolved through the claim keeps playing (a claim that
-  names a stable identity gives each output a fresh one instead). When that
-  output ends, the claim takes a fresh identity, so a restarted output is a
-  new stream every hop sees, and a viewer returning within a relay's cache
-  window never gets the old output's groups. A different worker has its own
-  identity, so it never inherits those viewers.
+  identity. A prefix claim is its own stream, and keeps its identity: its worker
+  answers each requested path by announcing that exact path under an identity
+  of the output's own, so a viewer resolved through the claim restarts onto the
+  output once its announcement arrives. When that output ends, only its path
+  ends: a restarted output is a new stream every hop sees, and a viewer
+  returning within a relay's cache window never gets the old output's groups,
+  while the claim and its other outputs carry on untouched. A different worker
+  has its own identity, so it never inherits those viewers.
 - **Most specific, then highest epoch, then rank.** The most specific prefix
   wins. Within one identity only its highest epoch is eligible, ahead of cost.
   Among identities the order is link priority, cost, a broadcast published
@@ -323,18 +323,19 @@ copy's feed starts.
 Over older moq-lite and moq-transport, a relay places the join from the groups
 it holds instead.
 
-A join never starts at a group its max expired, so a max below its lag starts
-past the oldest groups the lag reaches, and a relay copy reuses an answer only
-for readers no wider than the max it was asked under. A group several ranges cover takes the largest max, and none if
-a history range covers it. Over moq-lite 07 an update changes a join's max in
-place, keeping where it started. Older moq-lite and moq-transport carry one
+Over moq-lite 07 a join's max never moves where it starts: the groups the lag
+reaches that the max already expired are reported stale, so an update widening
+the max in place, which keeps where the join started, still gets every group
+inside the wider max. A relay copy reuses an answer only for readers no wider
+than the max it was asked under. A group several ranges cover takes the largest
+max, and none if a history range covers it. Older moq-lite and moq-transport carry one
 subscriber max age instead, so a subscription sends its widest, or none while it
 asks for history.
 
 On moq-lite 05 and later, a publisher explicitly reports groups that will not arrive.
 This lets a finished subscription settle without waiting for missing groups.
-A reader of a reported group, including one still arriving, ends with the publisher's error, such as `OLD` or `NOT_FOUND`.
-Before moq-lite 07 that code is application-specific, so every reported group ends with `OLD`.
+On moq-lite 07 a report says why: the publisher skipped the group, so readers pass over it; judged it stale under a max age, so a reader no wider ends with `OLD`; or dropped it from this subscription alone, so a relay asks for it again on a request of its own and a reader nothing delivers it to ends with `NOT_FOUND`.
+Before moq-lite 07 every reported group, including one still arriving, ends with `OLD`.
 Datagram delivery stays best effort.
 
 A peer that grants fewer streams than its subscriptions have groups in flight, as a

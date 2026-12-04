@@ -105,15 +105,10 @@ fn id(raw: i32) -> u32 {
 	raw as u32
 }
 
-/// Create a route at `path` on `origin`, returning its route and broadcast fill handles. Frees
-/// the identity handle `options` names, which the call only borrows.
+/// Create a route at `path` on `origin`, returning its route and broadcast fill handles.
 fn create_route(origin: u32, path: &[u8], options: Option<&moq_route_options>) -> (u32, u32) {
-	let identity = options.map_or(0, |options| options.identity);
 	let options = options.map_or(std::ptr::null(), |options| options as *const _);
 	let route = id(unsafe { moq_origin_route(origin, path.as_ptr() as *const c_char, path.len(), options) });
-	if identity != 0 {
-		assert_eq!(moq_identity_free(identity), 0);
-	}
 	(route, id(moq_route_broadcast(route)))
 }
 
@@ -124,23 +119,28 @@ fn publish_broadcast(origin: u32, path: &[u8]) -> u32 {
 	create_route(origin, path, None).1
 }
 
-/// Route options at `cost` under the stable `identity`, or a fresh one when empty.
-fn route_options(cost: u64, identity: &str, hidden: bool) -> moq_route_options {
-	moq_route_options {
+/// Create a visible route under a borrowed stable identity.
+fn stable_route(origin: u32, path: &[u8], cost: u64, name: &str, epoch: u64) -> (u32, u32) {
+	let stable = moq_stable_identity {
+		id: parse_identity(name),
+		epoch,
+	};
+	let options = moq_route_options {
 		cost,
-		identity: if identity.is_empty() {
-			0
-		} else {
-			parse_identity(identity)
-		},
-		epoch: 0,
-		hidden,
-	}
+		identity: &stable,
+		hidden: false,
+	};
+	let route = create_route(origin, path, Some(&options));
+	assert_eq!(moq_identity_free(stable.id), 0);
+	route
 }
 
 /// Default route options, created hidden.
 fn hidden() -> moq_route_options {
-	route_options(0, "", true)
+	moq_route_options {
+		hidden: true,
+		..Default::default()
+	}
 }
 
 /// A caller-owned handle naming `text`.
@@ -4714,7 +4714,7 @@ fn route_options_carry_cost_and_identity() {
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
 
 	let identity = fresh_identity();
-	let (route, broadcast) = create_route(origin, b"routed", Some(&route_options(7, &identity, false)));
+	let (route, broadcast) = stable_route(origin, b"routed", 7, &identity, 3);
 	assert_eq!(identity_of(route), identity);
 
 	let (announced, info) = cb.recv_route();
@@ -4722,6 +4722,9 @@ fn route_options_carry_cost_and_identity() {
 	assert_eq!(info.route.cost, 7);
 	assert_eq!(route_identity(&info.route).as_ref(), Some(&identity));
 	assert_eq!(moq_origin_announced_free(announced), 0);
+
+	// A cheaper publisher from an older epoch cannot displace the current run.
+	let (older, older_broadcast) = stable_route(origin, b"routed", 0, &identity, 2);
 
 	// Re-pricing changes the route in place: the listing never reports it, but a fresh
 	// listing reads the new price under the same identity.
@@ -4738,7 +4741,7 @@ fn route_options_carry_cost_and_identity() {
 	assert_eq!(repriced_cb.recv_announce_terminal(), 0);
 
 	// Zeroed options are the default: visible at once, cost 0, under a freshly minted identity.
-	let zeroed = route_options(0, "", false);
+	let zeroed = moq_route_options::default();
 	let (plain, broadcast2) = create_route(origin, b"plain", Some(&zeroed));
 	let (announced, info) = cb.recv_route();
 	assert_eq!(info.route.cost, 0);
@@ -4751,6 +4754,8 @@ fn route_options_carry_cost_and_identity() {
 	assert_eq!(cb.recv_announce_terminal(), 0);
 	assert_eq!(moq_route_free(route), 0);
 	assert_eq!(moq_route_free(plain), 0);
+	assert_eq!(moq_route_free(older), 0);
+	assert_eq!(moq_publish_close(older_broadcast), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_publish_close(broadcast2), 0);
 	assert_eq!(moq_origin_close(origin), 0);
@@ -4777,7 +4782,7 @@ fn a_new_route_at_a_path_restarts() {
 	});
 
 	let first = fresh_identity();
-	let (first_route, first_broadcast) = create_route(origin, b"restarted", Some(&route_options(0, &first, false)));
+	let (first_route, first_broadcast) = stable_route(origin, b"restarted", 0, &first, 0);
 	let (announced, info) = cb.recv_route();
 	assert_eq!(info.kind, moq_announce_kind::MOQ_ANNOUNCE_KIND_PRESENT);
 	assert_eq!(route_identity(&info.route), Some(first));
@@ -4785,7 +4790,7 @@ fn a_new_route_at_a_path_restarts() {
 	let old = id(follow_cb.recv());
 
 	let second = fresh_identity();
-	let (second_route, second_broadcast) = create_route(origin, b"restarted", Some(&route_options(0, &second, false)));
+	let (second_route, second_broadcast) = stable_route(origin, b"restarted", 0, &second, 0);
 	let new = id(follow_cb.recv());
 	assert_ne!(old, new);
 
@@ -4848,8 +4853,9 @@ fn dynamic_serves_a_request_under_a_prefix() {
 	// Options naming a freed identity leave the request to answer.
 	let freed = parse_identity("freed");
 	assert_eq!(moq_identity_free(freed), 0);
+	let stale = moq_stable_identity { id: freed, epoch: 0 };
 	let unreadable = moq_route_options {
-		identity: freed,
+		identity: &stale,
 		..hidden()
 	};
 	assert_eq!(
@@ -4857,22 +4863,21 @@ fn dynamic_serves_a_request_under_a_prefix() {
 		crate::error::MOQ_ERROR_NOT_FOUND
 	);
 
-	// A hidden job route answers nobody until it announces, under the identity its claim
-	// lends.
+	// A hidden job route answers nobody until it announces, under its own identity.
 	let job = id(unsafe { moq_broadcast_request_route(request, &hidden()) });
 	assert!(
 		unsafe { moq_broadcast_request_route(request, std::ptr::null()) } < 0,
 		"request is consumed"
 	);
-	let lent = claim_identity_of(dynamic);
-	assert_eq!(identity_of(job), lent);
+	let routing = claim_identity_of(dynamic);
+	assert_ne!(identity_of(job), routing);
 	let served = id(moq_route_broadcast(job));
 	assert_eq!(moq_route_announce(job), 0);
 	assert!(req_cb.recv() > 0);
 	req_cb.recv_terminal();
-	// The answer's route is the job's to withdraw, which moves the claim on.
+	// The answer's route is the job's to withdraw, which leaves the claim as it is.
 	assert_eq!(moq_route_withdraw(job), 0);
-	assert_ne!(claim_identity_of(dynamic), lent);
+	assert_eq!(claim_identity_of(dynamic), routing);
 	assert_eq!(moq_route_free(job), 0);
 
 	assert_eq!(moq_claim_free(dynamic), 0);
@@ -6241,7 +6246,7 @@ fn follow_local() {
 /// in `a/pub`'s catalog as a sibling reference, returning (source, media, broadcast).
 fn publish_sibling_audio(origin: u32, source_identity: &str) -> (u32, u32, u32) {
 	// Only the sibling serves the track; the catalog broadcast just describes it.
-	let source = create_route(origin, b"a/source", Some(&route_options(0, source_identity, false))).1;
+	let source = stable_route(origin, b"a/source", 0, source_identity, 0).1;
 	let init = opus_head();
 	let media = id(publish_audio(
 		source,
@@ -6381,7 +6386,7 @@ fn decoders_cancel_while_resolving_a_sibling() {
 		width: 0,
 		height: 0,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	let video_cb = Callback::new();
 	let video = id(unsafe { moq_decode_video(catalog_id, 0, &video_output, Some(channel_callback), video_cb.ptr) });
@@ -6413,7 +6418,7 @@ fn decoders_cancel_while_resolving_a_sibling() {
 fn decode_audio_follows_a_sibling_broadcast_reference() {
 	let origin = id(moq_origin_create());
 	let identity = fresh_identity();
-	let source = create_route(origin, b"d/source", Some(&route_options(0, &identity, false))).1;
+	let source = stable_route(origin, b"d/source", 0, &identity, 0).1;
 	let input = moq_audio_encoder_input {
 		format: moq_audio_sample_format::MOQ_AUDIO_SAMPLE_FORMAT_F32 as u32,
 		sample_rate: 48_000,
@@ -7198,7 +7203,7 @@ fn video_raw_publish_consume() {
 		width: 0,
 		height: 0,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
@@ -7267,7 +7272,7 @@ fn video_raw_decode_output_rejected() {
 		width: 0,
 		height: 0,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	assert_eq!(
 		unsafe { moq_decode_video(1, 0, &bad_format, Some(ignore_callback), std::ptr::null_mut()) },
@@ -7280,7 +7285,7 @@ fn video_raw_decode_output_rejected() {
 		width: 0,
 		height: 0,
 		start: moq_decode_start::MOQ_DECODE_START_LATEST as u32 + 1,
-		surface: false,
+		..Default::default()
 	};
 	assert_eq!(
 		unsafe { moq_decode_video(1, 0, &bad_start, Some(ignore_callback), std::ptr::null_mut()) },
@@ -7294,7 +7299,7 @@ fn video_raw_decode_output_rejected() {
 			width,
 			height,
 			start: 0,
-			surface: false,
+			..Default::default()
 		};
 		assert_eq!(
 			unsafe { moq_decode_video(1, 0, &bad_size, Some(ignore_callback), std::ptr::null_mut()) },
@@ -7314,7 +7319,7 @@ fn video_raw_decode_output_rejected() {
 		width: 160,
 		height: 120,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	assert_eq!(
 		unsafe { moq_decode_video(u32::MAX / 2, 0, &valid, Some(ignore_callback), std::ptr::null_mut(),) },
@@ -7418,7 +7423,7 @@ fn video_raw_decode_rgba() {
 		width: 0,
 		height: 0,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	assert_eq!(decode_first_frame(&output), (320, 240, 320 * 240 * 4));
 }
@@ -7436,7 +7441,7 @@ fn video_raw_decode_resize() {
 		width: 160,
 		height: 120,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	assert_eq!(decode_first_frame(&output), (160, 120, 160 * 120 * 3 / 2));
 }
@@ -7853,7 +7858,7 @@ fn video_raw_decode() {
 		width: 0,
 		height: 0,
 		start: 0,
-		surface: false,
+		..Default::default()
 	};
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &output, Some(channel_callback), frame_cb.ptr) });
@@ -8336,11 +8341,18 @@ fn defaults_report_what_a_zeroed_config_dials() {
 
 	assert!(config.has_quic_max_streams);
 	assert_eq!(config.quic_max_streams, quic.max_streams);
-	assert!(config.has_quic_idle_timeout);
+	// Absent, so passing it back leaves each transport at its own idle timeout, which
+	// `moq_idle_timeout_defaults` reports.
+	assert!(!config.has_quic_idle_timeout);
+	assert_eq!(config.quic_idle_timeout_us, 0);
+	let idle = moq_idle_timeout_defaults();
+	let back = parsed(&config).quic;
+	assert_eq!(back.idle_timeout, None);
 	assert_eq!(
-		config.quic_idle_timeout_us,
-		quic.idle_timeout.unwrap_or_default().as_micros() as u64
+		back.resolve().idle_timeout.map(|d| d.as_micros() as u64),
+		Some(idle.quic_us)
 	);
+	assert_eq!(idle.qmux_us, 30_000_000);
 	assert_eq!(
 		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
 		quic.ping_interval.map(|d| d.as_micros() as u64)
@@ -9114,7 +9126,14 @@ fn announce_route_crosses_a_relay_session() {
 
 	let announced_cb = Callback::new();
 	let task = id(unsafe { moq_origin_announced(sink, std::ptr::null(), Some(channel_callback), announced_cb.ptr) });
-	let (route, broadcast) = create_route(source, b"relayed", Some(&route_options(7, "", false)));
+	let (route, broadcast) = create_route(
+		source,
+		b"relayed",
+		Some(&moq_route_options {
+			cost: 7,
+			..Default::default()
+		}),
+	);
 	let (announced, info) = announced_cb.recv_route();
 	assert_eq!(info.kind, moq_announce_kind::MOQ_ANNOUNCE_KIND_PRESENT);
 	assert_eq!(
@@ -9187,7 +9206,7 @@ fn a_minted_identity_pins_request_and_follow() {
 
 	let announced_cb = Callback::new();
 	let task = id(unsafe { moq_origin_announced(sink, std::ptr::null(), Some(channel_callback), announced_cb.ptr) });
-	let (route, broadcast) = create_route(source, b"live", Some(&route_options(0, "", false)));
+	let (route, broadcast) = create_route(source, b"live", Some(&moq_route_options::default()));
 	let (announced, info) = announced_cb.recv_route();
 	let minted = info.route.identity;
 	assert_eq!(moq_identity_minted(minted), 1, "lite-06 carries no identity");
@@ -9351,6 +9370,13 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the held group ended the track with {code}");
 		assert_eq!(raw_gap(code as u32).0, 0..1, "{version}");
+		// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+		// with a drop, which reads as superseded: a gap before the group above it.
+		if version == "moq-lite-06" {
+			let code = frame_cb.recv();
+			assert!(code > 0, "{version}: the track ended after the gap with {code}");
+			assert_eq!(raw_gap(code as u32).0, 1..100, "{version}");
+		}
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the track ended after the gap with {code}");
 		assert_eq!(payload(code as u32), b"next", "{version}");

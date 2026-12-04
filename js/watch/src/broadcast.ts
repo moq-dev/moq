@@ -5,7 +5,7 @@ import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
-import { toHang } from "./msf";
+import { toHang } from "./msf.ts";
 
 type ReferencedRendition = {
 	broadcast?: Path.Relative;

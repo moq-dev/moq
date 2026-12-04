@@ -75,7 +75,8 @@ impl Frame {
 
 	/// A copy of this frame scaled to exactly `size` (both dimensions even and
 	/// non-zero), preserving the timestamp. GPU-backed surfaces scale on the GPU
-	/// and stay there unless `config` says otherwise. The exact-size operation;
+	/// and stay there unless `config` says otherwise or the device can't, as
+	/// [`Surface::resize`] lists. The exact-size operation;
 	/// [`decode::Config::scale_hint`](crate::decode::Config::scale_hint) is the
 	/// best-effort request that lets a decoder with a hardware scaler skip it.
 	pub fn resize(&self, size: Size, config: &crate::resize::Config) -> Result<Frame, Error> {
@@ -571,13 +572,15 @@ impl Surface {
 		)?))
 	}
 
-	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU. The pixel
-	/// half of [`Frame::resize`],
+	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU, except as
+	/// below. The pixel half of [`Frame::resize`],
 	/// which is what you usually want since it carries the timestamp across too.
 	///
 	/// A GPU scaler that a driver refuses falls back to downloading and scaling
-	/// on the CPU where the surface permits readback. External Vulkan surfaces fail
-	/// instead because their contract forbids CPU pixel access.
+	/// on the CPU where the surface permits readback. A Direct3D 11 texture
+	/// resized along one axis only, such as 1920x1080 to 640x1080, also scales on
+	/// the CPU, because the video processor can corrupt that shape. External
+	/// Vulkan surfaces fail instead because their contract forbids CPU pixel access.
 	///
 	/// The result keeps the source's [`color`](Self::color). An unlabelled source
 	/// means what [`Color::infer`] guesses for its own size, so the result is
@@ -628,6 +631,12 @@ impl Surface {
 			}
 			#[cfg(target_os = "windows")]
 			Surface::Texture(texture) if output == crate::Output::Cpu => Surface::I420(texture.download_i420()?.resize(size)?),
+			// The video processor can corrupt a resize along one axis, so that
+			// shape always scales on the CPU, without the warning below.
+			#[cfg(target_os = "windows")]
+			Surface::Texture(texture) if processor::Plan::one_axis(Size::new(texture.width, texture.height), size) => {
+				Surface::I420(texture.download_i420()?.resize(size)?)
+			}
 			#[cfg(target_os = "windows")]
 			Surface::Texture(texture) => match texture.resize(size.width, size.height) {
 				Ok(scaled) => Surface::Texture(scaled),
@@ -2256,11 +2265,64 @@ pub mod d3d11 {
 			})
 		}
 
-		/// Convert a BGRA surface someone else recycles (a WGC frame, an exported
+		/// Converts a BGRA surface someone else recycles (a WGC frame, an exported
 		/// render target) to an owned, even-sized NV12 texture.
+		///
+		/// With `scaled` set, the texture has that size instead, so that a
+		/// capture that wants a small picture of a large screen never converts
+		/// it at full size. The conversion scales each axis by at most a half,
+		/// and the NV12 scaler does the rest, on both axes or not at all
+		/// ([`Plan::capture_stage`]). A driver
+		/// that refuses the NV12 pass gets one conversion straight to `scaled`.
+		/// Either way the frame has the color [`Color::infer`] gives its output
+		/// size.
 		#[cfg(any(feature = "capture", feature = "render"))]
-		pub(crate) fn capture(device: &ID3D11Device, source: &ID3D11Texture2D, size: Size) -> Result<Self, Error> {
-			let plan = Plan::capture(size)?;
+		pub(crate) fn capture(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			scaled: Option<Size>,
+		) -> Result<Self, Error> {
+			// Validates the size the caller asked for, and evens it.
+			let direct = Plan::capture(size, scaled)?;
+			let target = direct.target;
+			// The color of the output size, not of the stage, so that a source
+			// does not change its color when its size crosses a halving.
+			let color = Color::infer(target);
+			let stage = Plan::capture_stage(direct.picture, target);
+			if stage == target {
+				return Self::convert(device, source, size, direct, color);
+			}
+			// A driver that refused the NV12 pass refuses it again, so skip the
+			// stage it would throw away. A transient failure is not remembered,
+			// so the next frame tries both passes again.
+			if refused(device, Plan::resize(stage, target, Some(color))?) {
+				return Self::convert(device, source, size, direct, color);
+			}
+			let plan = Plan::capture(size, Some(stage))?.with_color(color)?;
+			match Self::convert(device, source, size, plan, color)?.resize(target.width, target.height) {
+				Ok(scaled) => Ok(scaled),
+				// E.g. no video-processor input view over NV12. One BGRA pass
+				// can alias where the two passes would not, but it keeps the
+				// capture running, as `Surface::resize` does.
+				Err(err) => {
+					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+					WARN_ONCE.call_once(|| tracing::warn!(%err, "NV12 scale failed; converting in one pass"));
+					Self::convert(device, source, size, direct, color)
+				}
+			}
+		}
+
+		/// Converts `source` to NV12 in one video-processor pass, as `plan` says,
+		/// into `color`, which `plan` converts to.
+		#[cfg(any(feature = "capture", feature = "render"))]
+		fn convert(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			plan: Plan,
+			color: Color,
+		) -> Result<Self, Error> {
 			let mut desc = D3D11_TEXTURE2D_DESC::default();
 			unsafe { source.GetDesc(&mut desc) };
 			if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < size.width || desc.Height < size.height {
@@ -2273,7 +2335,7 @@ pub mod d3d11 {
 				texture: process(device, source, plan)?,
 				width: plan.target.width,
 				height: plan.target.height,
-				color: Some(Color::infer(plan.target)),
+				color: Some(color),
 			})
 		}
 
@@ -2393,7 +2455,9 @@ pub mod d3d11 {
 		/// driver can refuse: rendering to NV12 at all (no output view, so no
 		/// scale), and an input view over a texture bound only for shader
 		/// sampling. [`bind_flags`] asks for render-target and video-encoder
-		/// support up front, so both come down to what the driver granted.
+		/// support up front, so both come down to what the driver granted. It
+		/// also refuses a resize that keeps one axis, which a video processor
+		/// can corrupt ([`Plan::resize`]).
 		pub(crate) fn resize(&self, width: u32, height: u32) -> Result<Self, Error> {
 			let source = Size::new(self.width, self.height);
 			let target = Size::new(width, height);
@@ -2449,6 +2513,26 @@ pub mod d3d11 {
 			scalers.prune();
 		}
 		Ok(texture)
+	}
+
+	/// Whether `device` has refused `plan` before, as [`process`] remembers a
+	/// capability failure. Looks without building a processor.
+	#[cfg(any(feature = "capture", feature = "render"))]
+	fn refused(device: &ID3D11Device, plan: Plan) -> bool {
+		let key = ScalerKey {
+			device: device.as_raw() as usize,
+			plan,
+		};
+		let Some(scaler) = SCALERS
+			.lock()
+			.ok()
+			.and_then(|scalers| scalers.values.get(&key).cloned())
+		else {
+			return false;
+		};
+		scaler
+			.lock()
+			.is_ok_and(|state| matches!(*state, ScalerState::Unsupported { .. }))
 	}
 
 	/// Enough reusable video processors for a large rendition ladder without
@@ -2843,7 +2927,7 @@ pub mod d3d11 {
 					}
 				}
 				let source = upload_bgra(&device, size, &pixels);
-				let output = Texture::capture(&device, &source, size).expect("BGRA to NV12");
+				let output = Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
 				let expected_size = Size::new(size.width & !1, size.height & !1);
 				let color = Color::infer(expected_size);
 				assert_eq!(Size::new(output.width, output.height), expected_size);
@@ -2872,14 +2956,89 @@ pub mod d3d11 {
 			}
 		}
 
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn wgc_conversion_scales_to_the_asked_size() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let size = Size::new(3072, 1920);
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			// Two passes halving both axes, two passes halving one, one pass for
+			// an axis kept at the picture size, and one pass for less than a
+			// halving.
+			for scaled in [
+				Size::new(641, 360),
+				Size::new(640, 960),
+				Size::new(640, 1500),
+				Size::new(640, 1920),
+				Size::new(2000, 1500),
+			] {
+				let output = Texture::capture(&device, &source, size, Some(scaled)).expect("BGRA to NV12");
+				let expected = Size::new(scaled.width & !1, scaled.height & !1);
+				let color = Color::infer(expected);
+				assert_eq!(Size::new(output.width, output.height), expected);
+				assert_eq!(output.color, Some(color));
+				assert_red(&output.download_i420().unwrap(), color);
+			}
+		}
+
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn a_refused_nv12_pass_skips_the_stage() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let key = |plan| ScalerKey {
+				device: device.as_raw() as usize,
+				plan,
+			};
+			let (size, target) = (Size::new(2562, 1442), Size::new(640, 360));
+			let stage = Plan::capture_stage(size, target);
+			assert_ne!(stage, target, "the test needs a two-pass capture");
+			let color = Color::infer(target);
+			// What `process` remembers when the driver refuses the NV12 pass.
+			SCALERS
+				.lock()
+				.unwrap()
+				.get_or_insert_with(key(Plan::resize(stage, target, Some(color)).unwrap()), || {
+					Ok::<_, std::convert::Infallible>(ScalerState::Unsupported {
+						_device: device.clone(),
+						reason: "refused in a test".into(),
+					})
+				})
+				.unwrap();
+
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			let output = Texture::capture(&device, &source, size, Some(target)).expect("one-pass fallback");
+			assert_eq!(Size::new(output.width, output.height), target);
+			assert_red(&output.download_i420().unwrap(), color);
+			let staged = key(Plan::capture(size, Some(stage)).unwrap().with_color(color).unwrap());
+			assert!(
+				!SCALERS.lock().unwrap().values.contains_key(&staged),
+				"converted to the stage anyway"
+			);
+		}
+
 		fn assert_red(frame: &I420, color: Color) {
 			assert_eq!(frame.color(), Some(color));
 			let expected = color.coefficients().apply([255, 0, 0]);
-			for (plane, value) in [frame.y(), frame.u(), frame.v()].into_iter().zip(expected) {
-				assert!(
-					plane.iter().all(|sample| sample.abs_diff(value) <= 3),
-					"{color:?}: expected {value}"
-				);
+			let width = frame.width();
+			let planes = [
+				("Y", frame.y(), width),
+				("U", frame.u(), width / 2),
+				("V", frame.v(), width / 2),
+			];
+			for ((name, plane, stride), value) in planes.into_iter().zip(expected) {
+				let off = |sample: &u8| sample.abs_diff(value) > 3;
+				if let Some(index) = plane.iter().position(off) {
+					panic!(
+						"{}x{} {color:?}: {name} expected {value}, saw {} at ({}, {}), {} of {} samples off",
+						width,
+						frame.height(),
+						plane[index],
+						index as u32 % stride,
+						index as u32 / stride,
+						plane.iter().filter(|sample| off(sample)).count(),
+						plane.len(),
+					);
+				}
 			}
 		}
 
@@ -2895,14 +3054,14 @@ pub mod d3d11 {
 			for size in [Size::new(640, 480), Size::new(1280, 720), Size::new(1920, 1080)] {
 				let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 				let source = upload_bgra(&device, size, &pixels);
-				Texture::capture(&device, &source, size)
+				Texture::capture(&device, &source, size, None)
 					.unwrap()
 					.download_i420()
 					.unwrap();
 				let start = std::time::Instant::now();
 				let mut output = None;
 				for _ in 0..32 {
-					output = Some(Texture::capture(&device, &source, size).unwrap());
+					output = Some(Texture::capture(&device, &source, size, None).unwrap());
 				}
 				let submitted = start.elapsed();
 				// Mapping the final result fences the preceding ordered GPU blits.
@@ -3496,6 +3655,81 @@ mod tests {
 		assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 		assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+	}
+
+	/// A Direct3D11 resize matches an explicit CPU resize row by row, whether it
+	/// changes one axis (which the video processor can corrupt, so it takes the
+	/// CPU) or both (which stays on the GPU). Luma steps 9 levels a row, so a
+	/// doubled or shifted row shows; a solid picture would hide it.
+	#[cfg(target_os = "windows")]
+	#[test]
+	#[ignore = "explicit D3D11 GPU probe; VideoProcessorBlt can hang on affected drivers"]
+	fn d3d11_resize_along_one_axis_keeps_every_row() {
+		let device = super::d3d11::create_device(None).expect("D3D11 hardware device");
+		let source = banded_i420(1920, 1080);
+		let texture = super::d3d11::upload_i420(&device, &source).expect("NV12 texture");
+		assert!(
+			super::d3d11::supports_nv12_render_target(&device),
+			"driver cannot render to NV12"
+		);
+		let surface = Surface::Texture(texture);
+		let cpu_config = crate::resize::Config {
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		for (target, gpu) in [
+			(crate::Size::new(640, 1080), false),
+			(crate::Size::new(1920, 360), false),
+			(crate::Size::new(640, 360), true),
+		] {
+			let native = surface.resize(target, &crate::resize::Config::default()).unwrap();
+			assert_eq!(matches!(native, Surface::Texture(_)), gpu, "{target:?}");
+			let cpu = surface.resize(target, &cpu_config).unwrap();
+			let (native, cpu) = (native.to_i420().unwrap(), cpu.to_i420().unwrap());
+			assert_eq!((native.width, native.height), (target.width, target.height));
+			let planes = [
+				("Y", native.y(), cpu.y(), target.width),
+				("U", native.u(), cpu.u(), target.width / 2),
+				("V", native.v(), cpu.v(), target.width / 2),
+			];
+			for (name, native, cpu, width) in planes {
+				let rows = native.chunks(width as usize).zip(cpu.chunks(width as usize));
+				for (row, (native, cpu)) in rows.enumerate() {
+					assert!(
+						mae(native, cpu) < 4,
+						"{target:?}: {name} row {row} differs from the CPU"
+					);
+				}
+			}
+		}
+	}
+
+	/// Luma in a triangle wave down the rows, 9 levels a row with a 48-row
+	/// period, and smooth chroma ramps across each axis.
+	#[cfg(target_os = "windows")]
+	fn banded_i420(width: u32, height: u32) -> I420 {
+		let (w, h) = (width as usize, height as usize);
+		let (cw, ch) = (w / 2, h / 2);
+		let mut data = vec![0u8; I420::len(Size::new(width, height)).unwrap()];
+		let (y, chroma) = data.split_at_mut(w * h);
+		let (u, v) = chroma.split_at_mut(cw * ch);
+		for row in 0..h {
+			let phase = row % 48;
+			let level = 16 + 9 * phase.min(48 - phase);
+			y[row * w..(row + 1) * w].fill(level as u8);
+		}
+		for row in 0..ch {
+			for col in 0..cw {
+				u[row * cw + col] = (16 + (col * 224) / cw) as u8;
+				v[row * cw + col] = (16 + (row * 224) / ch) as u8;
+			}
+		}
+		I420 {
+			width,
+			height,
+			data,
+			color: None,
+		}
 	}
 
 	/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a

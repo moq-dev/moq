@@ -471,7 +471,7 @@ async def test_following_restarts_on_a_new_identity():
     # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
-    second = origin.route("identity", identity=cam, epoch=1)
+    second = origin.route("identity", identity=moq.StableIdentity(id=cam, epoch=1))
     assert second.identity == cam
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
     first.withdraw()
@@ -1061,9 +1061,9 @@ async def test_dynamic_broadcast_request():
     assert request is not None
     assert request.path == "dynamic/broadcast"
 
-    # A hidden job route answers once it announces, under the identity its claim lends.
+    # A hidden job route answers once it announces, under its own identity.
     served = request.route(hidden=True)
-    assert served.identity == dynamic.identity
+    assert served.identity != dynamic.identity
     track = served.broadcast.publish_track("status", moq.TrackInfo(timescale=1_000_000))
     served.announce()
     with pytest.raises(Exception):
@@ -1789,11 +1789,9 @@ def test_audio_encoder_frame_init_and_bitrate():
 def test_video_namespace_names_its_configuration_types():
     """``moq.video`` names every type its records take."""
     codec = moq.video.Codec.h264()
-    output = moq.video.EncoderOutput(
-        codec=codec,
-        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.AUTO()),
-    )
+    output = moq.video.EncoderOutput(codec=codec)
     assert output.codec is codec
+    assert output.backend is None
     assert isinstance(codec, moq.video.Codec)
     assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
     assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")
@@ -1909,7 +1907,10 @@ async def test_decode_video_frame():
     track_name = next(iter(catalog.video))
     rendition = catalog.video[track_name]
 
-    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition)
+    delay = moq.Delay(max=None)
+    backend = cast(moq.video.DecoderBackend, moq.video.DecoderBackend.SOFTWARE())
+    output = moq.video.DecoderOutput(delay=delay, backend=backend)
+    decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
@@ -1969,7 +1970,7 @@ async def test_an_identity_pins_request_and_follow():
     consumer = origin.consume()
     cam = moq.Identity.parse("cam")
     other = moq.Identity.parse("other")
-    route = origin.route("live", identity=cam)
+    route = origin.route("live", identity=moq.StableIdentity(id=cam, epoch=0))
 
     # Only a session mints an identity: callers name one, and never an empty one.
     assert str(cam) == cam.text() == "cam" and not cam.is_minted()
@@ -1986,7 +1987,7 @@ async def test_an_identity_pins_request_and_follow():
     async with consumer.follow("live", identity=cam) as following:
         assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
         # Another identity taking the path over ends the pinned stream.
-        taken = origin.route("live", identity=other)
+        taken = origin.route("live", identity=moq.StableIdentity(id=other, epoch=0))
         assert await asyncio.wait_for(following.available(), timeout=5.0) is None
     taken.broadcast.close()
     route.broadcast.close()

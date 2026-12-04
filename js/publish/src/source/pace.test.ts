@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { Duration, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { pace, type Sample, SEEK_BEHIND, type Sink } from "./pace";
-import { Timeline } from "./timeline";
+import { pace, type Sample, SEEK_BEHIND, type Sink } from "./pace.ts";
+import { Timeline } from "./timeline.ts";
 
 // A ten-second file with a sample every 100ms.
 const DURATION = 10;
@@ -70,6 +70,7 @@ function setup(opts?: { samples?: number; convert?: (sample: FakeSample) => Conv
 	const zero = 1_000_000;
 	const abort = new AbortController();
 	const converted: Converted[] = [];
+	const errors: unknown[] = [];
 	const convert = opts?.convert ?? ((sample: FakeSample) => new Converted(sample));
 	const reader = pace(
 		sink,
@@ -80,6 +81,7 @@ function setup(opts?: { samples?: number; convert?: (sample: FakeSample) => Conv
 			return value;
 		},
 		abort.signal,
+		(error) => errors.push(error),
 	).getReader();
 
 	const read = async () => (await clock.drive(reader.read())).value?.at;
@@ -89,7 +91,7 @@ function setup(opts?: { samples?: number; convert?: (sample: FakeSample) => Conv
 		await reader.cancel().catch(() => {});
 		installed.close();
 	};
-	return { clock, zero, reader, read, starts, decoded, converted, close };
+	return { clock, zero, reader, read, starts, decoded, converted, errors, close };
 }
 
 test("a reader returning after a long gap seeks to the present on the shared timeline", async () => {
@@ -143,13 +145,14 @@ test("a looping file's empty track ends instead of restarting forever", async ()
 });
 
 test("a sample whose conversion fails is still closed", async () => {
-	const { reader, decoded, close } = setup({
+	const { reader, decoded, errors, close } = setup({
 		convert: () => {
 			throw new Error("convert failed");
 		},
 	});
 	try {
 		await expect(reader.read()).rejects.toThrow("convert failed");
+		expect(errors).toEqual([new Error("convert failed")]);
 		expect(decoded.map((sample) => sample.closed)).toEqual([true]);
 	} finally {
 		await close();

@@ -16,14 +16,8 @@ pub(crate) fn nonce(group: u64, frame: u64) -> Result<[u8; 12]> {
 
 /// Encrypt `plaintext` under AES-128-GCM with empty AAD, appending the tag.
 ///
-/// Stateless: the caller accounts for reuse and exhaustion.
-pub(crate) fn protect(
-	key: &aead::Key,
-	group: u64,
-	frame: u64,
-	plaintext: &[u8],
-	payload_limit: usize,
-) -> Result<Bytes> {
+/// Stateless: the caller accounts for reuse.
+pub(crate) fn seal(key: &aead::Key, group: u64, frame: u64, plaintext: &[u8], payload_limit: usize) -> Result<Bytes> {
 	let nonce = nonce(group, frame)?;
 	if plaintext.len().saturating_add(TAG_LEN) > payload_limit {
 		return Err(Error::Oversize);
@@ -37,7 +31,7 @@ pub(crate) fn protect(
 
 /// Decrypt `payload` (ciphertext concatenated with the 16-byte tag).
 ///
-/// Stateless: the caller accounts for exhaustion and duplicates.
+/// Stateless: the caller accounts for duplicates.
 pub(crate) fn open(key: &aead::Key, group: u64, frame: u64, payload: &[u8], payload_limit: usize) -> Result<Bytes> {
 	let nonce = nonce(group, frame)?;
 	if payload.len() < TAG_LEN || payload.len() > payload_limit {

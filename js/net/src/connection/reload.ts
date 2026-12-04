@@ -8,7 +8,7 @@ import { ConnectTimeout, error, reason } from "../error.ts";
 import type { Cost } from "../hop.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { Follow } from "../util/observed.ts";
+import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { webTransportDialed } from "./browser.ts";
@@ -26,9 +26,8 @@ import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
-import { check as checkKeepAlive, type KeepAlive } from "./keep_alive.ts";
 import type { Session } from "./session.ts";
-import { estimates, type Probe } from "./stats.ts";
+import { estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, Verdict } from "./tokens.ts";
 
@@ -320,9 +319,6 @@ export class Reload {
 	/** WebTransport options applied to each connection attempt (not reactive). */
 	webtransport?: WebTransportProps;
 
-	/** The keep-alive each connection runs (not reactive); see {@link ConnectProps.keepAlive}. */
-	readonly keepAlive?: KeepAlive;
-
 	/** WebSocket fallback options applied to each connection attempt (not reactive). */
 	websocket: WebSocketProps | undefined;
 
@@ -369,6 +365,9 @@ export class Reload {
 	#signals = new Effect();
 
 	// Sampled from the live session; undefined while disconnected or the transport has none.
+	readonly #sample = new Observed<Sample | undefined>(undefined);
+	/** The latest transport sample while a reporter or bandwidth reservation needs it. */
+	readonly sample: Getter<Sample | undefined> = this.#sample;
 	#estimate = new Signal<number | undefined>(undefined);
 
 	/**
@@ -452,8 +451,6 @@ export class Reload {
 		this.urlAuth = props?.urlAuth;
 		this.webtransport = props?.webtransport;
 		this.websocket = props?.websocket;
-		checkKeepAlive({ keepAlive: props?.keepAlive, webtransport: props?.webtransport });
-		this.keepAlive = props?.keepAlive;
 		// Validated here, like the versions, rather than by every attempt.
 		this.timeout = connectTimeout(props?.timeout);
 		checkCost(props?.cost);
@@ -513,15 +510,12 @@ export class Reload {
 		this.viewers = new Viewers(new Derived([this.probe], (probe) => probe?.estimatedRecvRate));
 		this.#signals.cleanup(() => this.viewers.close());
 
-		// The transport has no event for the send-rate estimate, so sample on our
-		// own schedule and skip a tick while the previous snapshot is outstanding.
-		// Only while a reservation reads it: a receive-only or lingering connection
-		// would otherwise snapshot the transport ten times a second for nobody. The
-		// estimate clears with the last reservation, so the next one never reads a
-		// stale figure. A transport that can never report one is not sampled at all.
+		// Share the allocator's poll with report readers. Skip an overlapping request, and
+		// clear the sample when the session changes or the last consumer leaves.
 		this.#signals.run((effect) => {
 			effect.set(this.#estimate, undefined);
-			if (!effect.get(reserved(this.allocator))) return;
+			effect.set(this.#sample, undefined);
+			if (!effect.get(reserved(this.allocator)) && !effect.get(this.#sample.wanted)) return;
 			const connection = effect.get(this.established);
 			if (!connection || !estimates(connection)) return;
 
@@ -530,8 +524,12 @@ export class Reload {
 				if (pending) return;
 				pending = true;
 				try {
+					const at = now();
 					const stats = await effect.race(connection.stats());
-					if (stats) this.#estimate.set(stats.estimatedSendRate);
+					if (stats) {
+						this.#sample.set({ ...stats, at });
+						this.#estimate.set(stats.estimatedSendRate);
+					}
 				} finally {
 					pending = false;
 				}
@@ -682,7 +680,6 @@ export class Reload {
 									: this.websocket,
 								versions: this.versions,
 								webtransport: this.webtransport,
-								keepAlive: this.keepAlive,
 								timeout,
 								publish: this.publish,
 								consume: this.consume,

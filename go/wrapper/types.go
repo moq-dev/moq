@@ -22,6 +22,9 @@ type (
 	OriginConfig = ffi.MoqOriginConfig
 	// RouteInfo is the read-only facts on a received route: the Identity of the stream it serves (routes with one identity are one continuous stream), its static production and link cost (lower wins), and whether a usable path reaches it (Available).
 	RouteInfo = ffi.MoqRouteInfo
+	// StableIdentity pairs a continuous stream with its publisher epoch. Build one with
+	// NewStableIdentity rather than a struct literal, which can leave Id nil.
+	StableIdentity = ffi.MoqStableIdentity
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
 	Identity = ffi.MoqIdentity
@@ -56,6 +59,8 @@ type (
 	Compression = ffi.MoqCompression
 	// Position is a location within a track: a group start and a frame index in it.
 	Position = ffi.MoqPosition
+	// IdleTimeouts is the idle timeout each transport uses while QUICConfig.IdleTimeout is nil.
+	IdleTimeouts = ffi.MoqIdleTimeouts
 )
 
 // Order values: which group comes first, as the publisher sends them and RecvGroup returns
@@ -92,10 +97,24 @@ func ParseIdentity(text string) (*Identity, error) {
 	return ffi.MoqIdentityParse(text)
 }
 
+// NewStableIdentity pairs the stream id with the publisher's epoch, which the caller raises on each restart. It panics if id is nil.
+func NewStableIdentity(id *Identity, epoch uint64) StableIdentity {
+	if id == nil {
+		panic("moq: NewStableIdentity with a nil identity")
+	}
+	return StableIdentity{Id: id, Epoch: epoch}
+}
+
 // Versions lists the protocol versions offered by default, most preferred
 // first, spelled the way ClientConfig.Versions takes them.
 func Versions() []string {
 	return ffi.MoqVersions()
+}
+
+// IdleTimeoutDefaults reports the default idle timeouts for QUIC and QMux
+// (including WebSocket), for display while QUICConfig.IdleTimeout is nil.
+func IdleTimeoutDefaults() IdleTimeouts {
+	return ffi.MoqIdleTimeoutDefaults()
 }
 
 // LogLevel configures the native tracing log level (e.g. "info", "debug").

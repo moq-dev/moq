@@ -2,7 +2,6 @@ import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode } from "./error.ts";
 import { randomHop } from "./hop.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { NativeSession } from "./ietf/session.ts";
@@ -126,9 +125,12 @@ for (const protocol of protocols) {
 				if (protocol.kind === "lite") {
 					for (;;) {
 						const response = await decodeSubscribeResponse(client.reader, protocol.version);
-						if (!("drop" in response) || response.drop.start !== 0n) continue;
-						const cause = mode === "expires" ? StreamCode.Old : StreamCode.TooFarBehind;
-						expect(response.drop.error).toBe(protocol.version === Lite.DRAFT_07 ? cause : 0);
+						const given = "drop" in response ? response.drop : "old" in response ? response.old : undefined;
+						if (given?.start !== 0n) continue;
+						// Lite-07 names an expiry under the reader's budget stale, and a group too far
+						// behind dropped; earlier versions drop either.
+						const stale = protocol.version === Lite.DRAFT_07 && mode === "expires";
+						expect(Object.keys(response)).toEqual([stale ? "old" : "drop"]);
 						break;
 					}
 				}

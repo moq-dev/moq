@@ -2,13 +2,14 @@
 
 ## Goal
 
-`moq-srt` depends on neither `srt-protocol` nor `srt-tokio`. The parts it
-uses are forked into `kodecs-srt`, a crate in moq-dev/kodecs published on crates.io,
-keeping the Apache-2.0 notice: listener, caller, stream id, latency,
-live-mode ARQ, TSBPD, too-late drop, and statistics. Unused parts are
-deleted. `moq-srt` depends on `kodecs-srt` by crates.io version, its public API and
-behaviour are unchanged, and its existing tests and interop with real
-encoders still pass.
+`kodecs-srt`, the crate in moq-dev/kodecs that
+[SRT handshake panics](/quest/m1/srt-handshake-panics.md) forks from
+srt-protocol, and the srt-tokio driver that quest copies into `moq-srt`, hold
+only the parts `moq-srt` uses: listener, caller, stream id, encryption,
+latency, live-mode ARQ, TSBPD, too-late drop, and statistics. Unused parts
+are deleted. `moq-srt` depends on `kodecs-srt` by crates.io version, its
+public API and behaviour are unchanged, and its existing tests and interop
+with real encoders still pass.
 
 ## Plan
 
@@ -29,21 +30,28 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   in parallel with this repository's. The `kodecs-` prefix puts "srt" in the
   name, where crates.io search and answer engines weight it most.
 - ✅ Trim it to what `moq-srt` calls (rejected: vendoring the full feature
-  set). Delete encryption, rendezvous, and unused socket options; git
-  history keeps them. That leaves less hostile-input surface to own.
-  `moq-srt` never sets a passphrase today.
+  set). Delete rendezvous and unused socket options; git history keeps them.
+  That leaves less hostile-input surface to own.
+- Decided 2026-12-01 (maintainer, /quest-import of
+  [#10148](https://github.com/moq-dev/moq/issues/10148)): ✅ keep encryption
+  in the fork: the key wrap and per-connection key settings
+  (rejected: deleting it, as the trim above first said). That trim assumed
+  `moq-srt` never sets a passphrase; [SRT passphrase](/quest/m3/srt-passphrase.md)
+  now encrypts a connection with one its embedder picks per connection.
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ fix the handshake panics
+  any caller can reach before this trim, in
+  [SRT handshake panics](/quest/m1/srt-handshake-panics.md) in m1 (rejected:
+  leaving them here). They can't be fixed without owning the code, so that
+  quest makes the fork, copied from srt-rs with only those fixes, and this
+  quest trims what it copies.
 - m3: [link health](/quest/m3/srt-link-health.md),
   [SRT on the shared socket](/quest/m3/one-port/srt-demux.md), and the
   [rate handle](/quest/m3/srt-rate-handle.md) build on it.
 
 Guidance:
 
-- Follow the [kodecs](/quest/m2/kodecs/README.md) move pattern: `kodecs-srt`
-  publishes by token first, then adds its crates.io trusted publisher; it
-  keeps its own version line from `0.1.0`; and a change spanning both
-  repositories lands in kodecs first, developed locally with a
-  `[patch.crates-io]` override that never lands. Since the fork starts from
-  srt-rs rather than from code here, there is no history to carry.
+- A change spanning both repositories lands in kodecs first and reaches
+  `moq-srt` through a version bump once published.
 - `kodecs-srt` ships only the sans-io state machines; the small `tokio`
   driver below stays in `moq-srt`, so
   [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) points it at
@@ -63,8 +71,13 @@ Guidance:
   against `srt-live-transmit` or `ffmpeg` (libsrt) as both caller and
   listener.
 
-Public API: a new crate, `kodecs-srt`; `moq-srt`'s API is unchanged. Wire: none.
+Public API: none, `moq-srt`'s API is unchanged. Wire: none.
+
+## Required
+
+- [SRT handshake panics](/quest/m1/srt-handshake-panics.md) - forks the stack this trims
 
 ## Related
 
+- [SRT passphrase](/quest/m3/srt-passphrase.md) - the encryption the trim keeps
 - [SRT link health](/quest/m3/srt-link-health.md) - fills the statistics this fork makes ours

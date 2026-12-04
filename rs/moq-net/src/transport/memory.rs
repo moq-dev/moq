@@ -863,9 +863,8 @@ impl poll::Chunks for Chunks {
 		if let Poll::Ready(err) = poll_close(&self.close, waiter) {
 			return Poll::Ready(err);
 		}
-		// A reset that still delivers bytes fails only once they were read, as QUIC's does.
 		let channel = ready!(self.channel.poll(waiter, |channel| match channel.end {
-			Some(End::Reset(_)) if channel.messages.is_empty() => Poll::Ready(()),
+			Some(End::Reset(_)) => Poll::Ready(()),
 			_ => Poll::Pending,
 		}));
 		let Some(End::Reset(code)) = channel.end else {
@@ -1118,7 +1117,10 @@ mod tests {
 		send.reset_at(&6, 7);
 		let at = 6;
 		assert!(send.poll_acked(&noop(), &at).is_pending(), "the prefix is still owed");
-		assert!(poll::RecvStream::poll_reset(&mut recv, &noop()).is_pending());
+		assert!(matches!(
+			poll::RecvStream::poll_reset(&mut recv, &noop()),
+			Poll::Ready(Error::Reset(7))
+		));
 		assert_eq!(ready(read(&mut recv, 4)).unwrap().unwrap(), "head");
 		assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap().unwrap(), "er");
 		assert!(ready(send.poll_acked(&noop(), &at)).is_ok());

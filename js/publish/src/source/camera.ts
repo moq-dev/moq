@@ -1,8 +1,8 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type * as Video from "../video";
-import { captureDevice, Device, type DeviceProps } from "./device";
-import { Retry } from "./retry";
-import type { Media } from "./types";
+import type * as Video from "../video/index.ts";
+import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { Retry } from "./retry.ts";
+import type { Media } from "./types.ts";
 
 /** Signals the camera reads. */
 export type CameraInput = {

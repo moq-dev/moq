@@ -32,6 +32,7 @@ import {
 	finalKey,
 	type Hole,
 	hiddenBelow,
+	holeOf,
 	hooks,
 	insertRun,
 	NO_MAX_DELAY,
@@ -70,6 +71,7 @@ import {
 	type Edge,
 	ExactRanges,
 	encodeSubscribeResponse,
+	givenUp,
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
@@ -318,6 +320,12 @@ interface RunGroup {
 	 * starts inside its span: the reset may cut the GROUP_END, so they are named again.
 	 */
 	cut?: (start: bigint, end: bigint) => void;
+
+	/**
+	 * Lite-07: called as the stream resets, before waiting on whether the reset accounts for the
+	 * group, so a failure names the budget it had then rather than one an update widened meanwhile.
+	 */
+	resetting?: () => void;
 }
 
 /**
@@ -512,12 +520,6 @@ class SubscriptionControls {
 		return this.#live.get(id);
 	}
 
-	/** The staleness budget in milliseconds of Range ID `id` when it is live and a live join. */
-	joinBudget(id: bigint): number | undefined {
-		const range = this.#live.get(id);
-		return range && joinBudget(range);
-	}
-
 	/** Whether {@link take} has a control to answer with now. */
 	pending(): boolean {
 		return this.#update !== undefined || (this.#peerFin && !this.#finTaken) || this.#end !== undefined;
@@ -653,7 +655,7 @@ class Requested {
 		let narrowest: number | undefined;
 		for (const range of this.#ranges.values()) {
 			const max = range.start?.live?.max ?? range.start?.joined?.max;
-			if (typeof max === "number") narrowest = Math.min(narrowest ?? max, max);
+			if (typeof max === "number" && max < NO_MAX_DELAY) narrowest = Math.min(narrowest ?? max, max);
 		}
 		return narrowest;
 	}
@@ -755,13 +757,6 @@ function framed(range: WireRange): boolean {
 	return start?.absolute !== undefined && !!start.frame;
 }
 
-// A live join's staleness budget in milliseconds, undefined for any other range, one already placed
-// included: it answers no join. Mirrors the Rust `join_budget`.
-function joinBudget(range: WireRange): number | undefined {
-	const live = range.start?.live;
-	return live && (live.max ?? NO_MAX_DELAY);
-}
-
 // `entry`, a range this subscription already held, resolved as it was: a range resolves once, so
 // an update that leaves it live never looks a time start up again in newer holdings. A live join
 // stays as asked (see `due`). A start reaching back to the oldest group held stays as it was, since
@@ -788,17 +783,22 @@ function retunedRange(current: WireRange, asked: WireRange): WireRange {
 
 /** A lite-07 range still waiting for its SUBSCRIBE_START, as it was asked. Mirrors the Rust `Unstarted`. */
 interface Asked {
-	/** Its staleness budget in milliseconds when it starts with a live join not yet placed, which starts past the groups that budget expired. */
-	joins: number | undefined;
+	/**
+	 * It starts with a live join not yet placed, which starts at the history this hop vouches for
+	 * from where it is placed, whatever its max: delivery names the groups the max expired as old.
+	 */
+	joins: boolean;
 	/** It follows the live edge, starting with a live join or ending at none, so its answer waits until this hop knows the largest position. */
 	live: boolean;
 	/** It starts at the oldest group, which places it at group 0 on a track with none yet. */
 	oldest: boolean;
+	/** The time from which a time range names its misses. */
+	time: bigint | undefined;
 }
 
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
-	return { joins: joinBudget(range), live, oldest: range.start === undefined };
+	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time: range.start?.time };
 }
 
 /**
@@ -824,36 +824,28 @@ function narrower(a: number | undefined, b: number | undefined): number | undefi
 	return Math.min(a, b);
 }
 
-/**
- * A run given up before delivery resolved, held to name once it does: a group stream that failed
- * names its `reset`'s delivery code. Mirrors the Rust publisher's `Failed`.
- */
-interface HeldRun extends DropRun {
-	reset?: Error;
-}
-
-/** Whether two held runs name the same: the same hole, and the same delivery code if any. */
-function sameHeld(a: HeldRun, b: HeldRun): boolean {
-	const code = (reset?: Error) => (reset === undefined ? undefined : toStreamCode(reset));
-	return sameHole(a, b) && code(a.reset) === code(b.reset);
-}
+// A stream reset before the first START borrows the budget of the held drops.
+type QueuedHole = Hole | { reason: "held-old" };
+type QueuedDrop = Run & QueuedHole;
 
 type StartAnswer =
 	| { kind: "legacy" }
 	| {
 			kind: "waiting";
 			first?: { group: group.Consumer; largest: track.Position | undefined };
-			skipped: Runs<HeldRun>;
+			skipped: Runs<QueuedDrop>;
 	  }
 	| { kind: "started"; from: bigint }
-	| { kind: "unresolved"; served?: bigint; skipped: Runs<HeldRun> }
-	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole, Error | undefined][] }
+	| { kind: "unresolved"; served?: bigint; skipped: Runs<QueuedDrop> }
+	| { kind: "withheld"; from: bigint; held: [bigint, bigint, QueuedHole][] }
 	| { kind: "answered"; from: bigint };
 
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
-	const skipped = new Runs<HeldRun>(sameHeld);
+	const skipped = new Runs<QueuedDrop>((a, b) =>
+		a.reason === "held-old" || b.reason === "held-old" ? a.reason === b.reason : sameHole(a, b),
+	);
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
 }
 
@@ -1106,10 +1098,12 @@ export class Publisher {
 		// What the peer decodes for a route: pre-lite-06 wires carry no cost, so a re-price
 		// there must not restart.
 		// moq-lite carries no per-request auth, so a swap alone sends nothing.
+		// A drain is this node's ranking, never an announcement: the peer hears the route as it is.
 		const onWire = (route: WireRoute): WireRoute => ({
 			...route,
 			cost: hasRouteCost(this.version) ? route.cost : Cost.zero,
 			auth: undefined,
+			draining: undefined,
 		});
 
 		// Another identity is another stream, which these versions announce as an end and a start.
@@ -1934,14 +1928,32 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
-		// Lite-07: the narrowest max age asked while drops given up were held, for delivery to resolve
-		// or for the first SUBSCRIBE_START, undefined with none held. An unjudged OLD among them names
-		// no wider, since a widening since never judged it. Mirrors the Rust `Ranges::held_narrowest`.
+		// Lite-07: the narrowest Max Age as each outcome was given up before the first START. A held
+		// OLD keeps it even once queued behind the START write; any other unjudged OLD is capped by it
+		// only until the held drops go out (`pendingNarrowest`), as the Rust `Ranges::held_narrowest`.
 		let heldNarrowest: number | undefined;
+		let pendingNarrowest: number | undefined;
+		const holdMaxAge = (maxAge: number | undefined) => {
+			heldNarrowest = narrower(heldNarrowest, maxAge);
+			pendingNarrowest = narrower(pendingNarrowest, maxAge);
+		};
+		// Use the budget when the outcome is accepted (`asked`, if captured earlier), before a control
+		// update can retune it. Every outcome held before the first START contributes to its shared minimum.
+		const snapshotHole = (hole: Hole, asked?: { maxAge: number | undefined }): QueuedHole => {
+			if (!hasRanges(this.version)) return hole;
+			const held = answer.kind === "unresolved" || answer.kind === "withheld";
+			const unjudged = hole.reason === "old" && hole.maxAge === undefined;
+			if (!held && !unjudged) return hole;
+			const maxAge = asked ? asked.maxAge : requested.narrowest();
+			if (held) holdMaxAge(maxAge);
+			if (!unjudged) return hole;
+			if (maxAge === undefined) return dropHole();
+			return held ? { reason: "held-old" } : staleHole(maxAge);
+		};
 		// Hold `[start, end)` given up before delivery resolved, which the start names. Mirrors the Rust
 		// `TrackRun::hold_hole`.
-		const holdSkipped = (skipped: Runs<HeldRun>, start: bigint, end: bigint, run: HeldRun) => {
-			if (hasRanges(this.version)) heldNarrowest = narrower(heldNarrowest, requested.narrowest());
+		const holdSkipped = (skipped: Runs<QueuedDrop>, start: bigint, end: bigint, run: QueuedDrop) => {
+			if (hasRanges(this.version)) holdMaxAge(requested.narrowest());
 			skipped.set(start, end, run);
 		};
 		// Send a range's SUBSCRIBE_START, then whatever was withheld for the first one.
@@ -1952,26 +1964,23 @@ export class Publisher {
 			answer = { kind: "answered", from };
 			// Empty while delivery resolves, whose own held drops go out after its starts.
 			if (held.length === 0) return true;
-			for (const [low, high, hole, failed] of held) {
-				const msg = holeMessage(low, high, hole, failed);
+			for (const [low, high, hole] of held) {
+				const msg = holeMessage(low, high, hole);
 				if (!(await controls.response(encodeSubscribeResponse(stream, msg, this.version)))) return false;
 			}
-			heldNarrowest = undefined;
+			pendingNarrowest = undefined;
 			return true;
 		};
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
 		// SUBSCRIBE_START: one given up before delivery resolved, such as a group served meanwhile whose
-		// stream failed, is named once it does. A stream that `failed` names its delivery code.
-		const sendHole = (start: bigint, end: bigint, hole: Hole, failed?: Error): Promise<boolean> => {
-			if (answer.kind === "unresolved")
-				holdSkipped(answer.skipped, start, end, { ...hole, start, end, reset: failed });
+		// stream failed, is named once it does.
+		const sendHole = (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
+			if (answer.kind === "unresolved") holdSkipped(answer.skipped, start, end, { ...hole, start, end });
 			else if (answer.kind === "withheld") {
-				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
-				answer.held.push([start, end, hole, failed]);
+				holdMaxAge(requested.narrowest());
+				answer.held.push([start, end, hole]);
 			} else
-				return controls.response(
-					encodeSubscribeResponse(stream, holeMessage(start, end, hole, failed), this.version),
-				);
+				return controls.response(encodeSubscribeResponse(stream, holeMessage(start, end, hole), this.version));
 			return Promise.resolve(true);
 		};
 		// Lite-07: whether the track is a relay's copy that places each range only where its upstream
@@ -1979,6 +1988,25 @@ export class Publisher {
 		// on no other. A copy that places ranges from whatever groups it holds, or a local track,
 		// waits for where its whole feed starts. Mirrors the Rust `TrackRun::per_range`.
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
+
+		// A time range reaching back before the first group held names drops from its time: start
+		// there when a drop is recorded at the time or between it and that group, so the subscriber
+		// does not pass over it. Mirrors the Rust `TrackState::source_start`.
+		const historyStart = (ask: Asked | undefined, range: Resolved, from: bigint): bigint => {
+			const start = max(range.start, from);
+			const time = ask?.time;
+			if (time !== undefined && !range.floored && !perRange() && (range.end === undefined || time < range.end)) {
+				const reach = max(start, time + 1n);
+				const until = range.end === undefined ? reach : min(reach, range.end);
+				for (let at = time; at < until; ) {
+					const run = hooks.nextSettledDrop(track, at, until);
+					if (!run || run === "pending") break;
+					if (run.reason !== "skip") return time;
+					at = run.end;
+				}
+			}
+			return start;
+		};
 
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
 		// above it while it was held back. Before lite-07 the one start answers the subscription. On
@@ -2007,14 +2035,16 @@ export class Publisher {
 				const range = resolution[index];
 				// An update taken while an earlier start went out may have retired it.
 				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
-				// A live join starts where it was placed, past the groups its max expired, which may be
-				// below where delivery starts: a relay serves first the groups it holds, before those the
-				// join is owed arrive. It moves delivery down to it. Any other range starts no earlier
-				// than delivery.
-				const budget = unstarted.get(id)?.joins;
-				if (budget === undefined && reaches && !range.floored) continue;
-				const start =
-					budget !== undefined ? hooks.joinStart(track, range.start, budget) : max(range.start, from);
+				// A live join starts at the history this hop vouches for from where it was placed, whatever
+				// its max, which may be below where delivery starts: a relay serves first the groups it
+				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
+				// range starts no earlier than delivery.
+				const ask = unstarted.get(id);
+				const joins = ask?.joins === true;
+				if (!joins && reaches && !range.floored) continue;
+				const start = joins
+					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
+					: historyStart(ask, range, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
@@ -2026,7 +2056,7 @@ export class Publisher {
 			const resolved = answerFrom(answer);
 			if (resolved !== undefined && !(await nameSkipped(resolved, skipped))) return false;
 			// Sent now unless still withheld for the first START, which releases them then.
-			if (answer.kind !== "withheld" || answer.held.length === 0) heldNarrowest = undefined;
+			if (answer.kind !== "withheld" || answer.held.length === 0) pendingNarrowest = undefined;
 			return true;
 		};
 
@@ -2042,7 +2072,7 @@ export class Publisher {
 		// wait on it forever. Earlier drafts name a drop with no range, which a capped read could still
 		// serve, so they stop there. Mirrors the Rust `TrackRun::name_skipped`, whose bound also takes in
 		// the hop's cache ceiling, which a TypeScript publisher does not have.
-		const nameSkipped = async (start: bigint, skipped: Runs<HeldRun>): Promise<boolean> => {
+		const nameSkipped = async (start: bigint, skipped: Runs<QueuedDrop>): Promise<boolean> => {
 			if (skipped.size === 0) return true;
 			const bound = hasRanges(this.version) ? serving.maxAge : undefined;
 			const finalStale = (stale: number) => bound !== undefined && stale >= bound;
@@ -2050,7 +2080,11 @@ export class Publisher {
 			for (let i = skipped.size - 1; i >= 0; i--) {
 				const range = skipped.all[i];
 				if (range.start >= reach) continue;
-				if (range.end < reach || (range.maxAge !== undefined && !finalStale(range.maxAge))) break;
+				if (
+					range.end < reach ||
+					(range.reason !== "held-old" && range.maxAge !== undefined && !finalStale(range.maxAge))
+				)
+					break;
 				reach = range.start;
 			}
 			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
@@ -2073,7 +2107,7 @@ export class Publisher {
 				for (const part of send) {
 					const from = max(part.start, range.start);
 					const to = min(part.end, range.end);
-					if (from < to && !(await forward(from, to, range, range.reset))) return false;
+					if (from < to && !(await forward(from, to, range))) return false;
 				}
 			}
 			return true;
@@ -2157,18 +2191,19 @@ export class Publisher {
 				let start: bigint | undefined;
 				if (range) {
 					// A live join placed behind where delivery started, further from the live edge than
-					// the first ranges, starts where it was placed, past the groups its max expired: the
-					// subscriber reads its answer as the join's start, so its groups from there are owed,
-					// and delivery now starts there too. So does a range naming a group on a copy that
-					// places it as its upstream answered. One reaching back there starts where the copy's
+					// the first ranges, starts at the history this hop vouches for from where it was
+					// placed, even past groups its max expired, which delivery names as old, so a wider max
+					// reads them later: the subscriber reads its answer as the join's start, so its groups
+					// from there are owed, and delivery now starts there too. So does a range naming a
+					// group on a copy that places it as its upstream answered. One reaching back there starts where the copy's
 					// feed does, once the copy knows. Any other range starts no earlier than delivery.
-					if (ask?.joins !== undefined) start = hooks.joinStart(track, range.start, ask.joins);
+					if (ask?.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
 					else if (per && range.floored) start = range.start;
 					else if (per) {
 						const source = hooks.sourceStart(track);
 						if (source === "pending" && !finished) continue;
 						start = max(range.start, source === "pending" ? from : (source ?? from));
-					} else start = max(range.start, from);
+					} else start = historyStart(ask, range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
 					else lowerFrom(start);
 				}
@@ -2204,20 +2239,13 @@ export class Publisher {
 			answer = { kind: "answered", from: 0n };
 		};
 
-		// The message naming `[start, end)` given up as `hole`: lite-07 skips what was never produced
-		// with `SKIP`, and earlier versions drop it as not found. An OLD drop with no verdict of its own
-		// names the narrowest max age the live ranges ask, and asked while it was held
-		// (`heldNarrowest`), so only a reader no wider settles on it. Mirrors the Rust `TrackRun::hole`.
-		const holeMessage = (start: bigint, end: bigint, hole: Hole, failed?: Error): SubscribeResponse => ({
-			drop: SubscribeDrop.hole(
-				start,
-				end,
-				hole,
-				narrower(requested.narrowest(), heldNarrowest),
-				this.version,
-				failed,
-			),
-		});
+		// An unjudged OLD names the narrowest live budget, capped while drops are held. A held OLD had a
+		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
+		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
+			if (hole.reason !== "held-old")
+				return givenUp(start, end, hole, narrower(requested.narrowest(), pendingNarrowest), this.version);
+			return givenUp(start, end, { reason: "old" }, narrower(heldNarrowest, requested.narrowest()), this.version);
+		};
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
 		// subscriber accounts for the starts inside it too: no other group starts there. The
@@ -2248,11 +2276,11 @@ export class Publisher {
 
 		// Forward a verdict the reader reached on `[start, end)`, which its record already took in, so
 		// nothing went out over it. A drop of a group held whole names its span.
-		const forward = async (start: bigint, end: bigint, hole: Hole, failed?: Error): Promise<boolean> => {
+		const forward = async (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (!record || start >= end) return true;
 			if (hole.reason !== "skip") end = reach(end);
 			record.tell(start, end);
-			return sendHole(start, end, hole, failed);
+			return sendHole(start, end, hole);
 		};
 
 		// The track's exclusive final boundary. A Rust subscriber feeds SUBSCRIBE_END
@@ -2368,7 +2396,7 @@ export class Publisher {
 		const drops = new Signal(0);
 		// Groups whose stream failed, with why, for the control stream to name, as runs: a group held
 		// whole names its span.
-		const pendingDrops: { start: bigint; end: bigint; hole: Hole; failed?: Error }[] = [];
+		const pendingDrops: { start: bigint; end: bigint; hole: QueuedHole }[] = [];
 		// Lite-07: the starts inside whole groups' spans whose GROUP_END a reset may have cut, to name
 		// again as a skip. Mirrors the Rust `GroupOutcomes::cut`.
 		const pendingCuts: Run[] = [];
@@ -2399,10 +2427,10 @@ export class Publisher {
 					if (!(await sendHole(start, end, skipHole()))) return false;
 				}
 				if (pendingDrops.length > 0) {
-					for (const { start, end, hole, failed } of pendingDrops.splice(0)) {
+					for (const { start, end, hole } of pendingDrops.splice(0)) {
 						// The rest of the span is told with it; the served start keeps its record.
 						for (const gap of record?.untold(start, end) ?? []) record?.tell(gap.start, gap.end);
-						if (!(await sendHole(start, end, hole, failed))) return false;
+						if (!(await sendHole(start, end, hole))) return false;
 					}
 				}
 				// While a range waits for its START, the wait below is armed before `reportStarted` reads
@@ -2581,9 +2609,10 @@ export class Publisher {
 							start = min(floor, recv.end);
 						}
 						if (start >= recv.end) continue;
+						const hole = snapshotHole(recv);
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
-							holdSkipped(answer.skipped, start, recv.end, recv);
-						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, recv))) return false;
+							holdSkipped(answer.skipped, start, recv.end, { ...hole, start, end: recv.end });
+						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, hole))) return false;
 						continue;
 					}
 					case "idle":
@@ -2779,6 +2808,7 @@ export class Publisher {
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 
+				let atReset: { maxAge: number | undefined } | undefined;
 				const options: RunGroup = {
 					sub,
 					group,
@@ -2798,8 +2828,13 @@ export class Publisher {
 						if (end > group.start + 1n) record?.tell(group.start + 1n, end);
 					},
 					cut: (start, end) => {
+						if (answer.kind === "unresolved" || answer.kind === "withheld")
+							holdMaxAge(requested.narrowest());
 						pendingCuts.push({ start, end });
 						drops.update((revision) => revision + 1);
+					},
+					resetting: () => {
+						atReset ??= { maxAge: requested.narrowest() };
 					},
 				};
 				// The FIN waits for every stream to finish or reset, including one that has not opened yet.
@@ -2817,17 +2852,10 @@ export class Publisher {
 					if (failed && emitRange) {
 						const end = max(group.end ?? group.start, group.start + 1n);
 						// A group that went stale names the budget it was judged under, a superseded or skipped
-						// one says so, and any other failure names the reset's delivery code for this
-						// subscription alone.
+						// one says so, and any other failure is dropped for this subscription alone.
 						const budget = group.staleUnder;
-						const code = toStreamCode(failed);
-						if (budget !== undefined)
-							pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
-						else if (code === StreamCode.Old)
-							pendingDrops.push({ start: group.start, end, hole: { reason: "old" } });
-						else if (code === StreamCode.Skip)
-							pendingDrops.push({ start: group.start, end, hole: skipHole() });
-						else pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
+						const hole = snapshotHole(budget === undefined ? holeOf(failed) : staleHole(budget), atReset);
+						pendingDrops.push({ start: group.start, end, hole });
 						drops.update((revision) => revision + 1);
 					}
 				})();
@@ -3173,7 +3201,7 @@ export class Publisher {
 			const settled = sent.settle(0n);
 			if (settled.span) {
 				const [from, to] = settled.span;
-				const drop = SubscribeDrop.hole(from, to, dropHole(), undefined, this.version);
+				const drop = new SubscribeDrop({ start: from, end: to });
 				await encodeSubscribeResponse(stream.writer, { drop }, this.version);
 			}
 			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(settled.end) }, this.version);
@@ -3524,6 +3552,7 @@ export class Publisher {
 			return undefined;
 		} catch (err: unknown) {
 			const e = servedError(error(err));
+			options.resetting?.();
 			stream.reset(e);
 			hooks.releaseGroupReader(group, e);
 			if (hasReliableReset(this.version) && (await accounts(stream, held))) {

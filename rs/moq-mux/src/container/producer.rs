@@ -355,7 +355,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	}
 }
 
-trait Rendition<R>: Send {
+trait Rendition<R>: Send + Sync {
 	fn name(&self) -> &str;
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp>;
 	fn set(&mut self, config: R) -> crate::Result<()>;

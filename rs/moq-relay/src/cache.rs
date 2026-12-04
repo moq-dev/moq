@@ -20,9 +20,8 @@ const GOVERNOR_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Configuration for the relay's group cache.
 ///
-/// Non-latest groups stay cached until they sit unaccessed past the wall-clock
-/// LRU window (`duration`, 30s by default) or the pool runs out of room,
-/// whichever comes first (the latest group of every track is always retained).
+/// The relay reclaims groups after a wall-clock idle window (`duration`, 30s
+/// by default) or under byte pressure.
 /// With none of the knobs set the pool targets 10% of system memory free
 /// (`DEFAULT_HEADROOM`); `headroom = "0"` with no `capacity` leaves it unbounded in
 /// bytes, so only the LRU window bounds memory.
@@ -55,22 +54,18 @@ pub struct Config {
 	#[usage(long = "cache-headroom", env = "MOQ_CACHE_HEADROOM", setting = "cache.headroom")]
 	pub headroom: Option<String>,
 
-	/// Maximum age of a non-latest cached group, e.g. "30s" or "500ms".
+	/// Idle window for cached groups, e.g. "30s" or "500ms".
 	///
-	/// Sets two separate bounds. The pool's wall-clock LRU window becomes this: a
-	/// group nobody has read or written for this long is reclaimed, so actively-read
-	/// history stays cached. Each track's max age, how long a superseded group stays
-	/// fresh, is also clamped down to this, so a publisher advertising a longer max
-	/// age can't promise more history than the relay serves. The LRU window bounds
-	/// memory by age where `capacity` bounds it by bytes. When unset, the LRU window
-	/// keeps its 30 second default and each track keeps its own max age.
+	/// The cache rounds whole milliseconds up to 100 ms ticks, with a 100 ms
+	/// minimum. With sweeps on schedule, idle groups can stay cached for up to
+	/// twice that window (60s by default), or 250 ms at the 100 ms minimum.
+	/// Delayed sweeps can extend retention. Idle expiry spares the latest group
+	/// of a live track and groups reserved for waiting readers within the byte
+	/// budget.
 	///
-	/// One caveat: the latest group of every track is always retained, since it is
-	/// the live edge. This window otherwise holds whether or not a publisher is
-	/// still writing, since the relay sweeps every cached track on a wall-clock
-	/// cadence. The `capacity` budget is the one that depends on writes: a
-	/// publisher that stops writing pays none of it down, so under memory pressure
-	/// it is repaid by the tracks that are still writing.
+	/// When set, this value also caps every track's max age, which determines how
+	/// long a superseded group stays fresh. When unset, the cache uses a 30s idle
+	/// window and tracks keep their advertised max age.
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
