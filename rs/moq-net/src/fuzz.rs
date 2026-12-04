@@ -656,8 +656,8 @@ fn route_clock() -> kio::clock::Deadlines {
 }
 
 /// The forwarding node of the relay `relay`.
-fn route_id(relay: u64) -> crate::route::NodeId {
-	crate::route::NodeId { relay, marked: false }
+fn route_id(relay: u64) -> crate::route::NodeName {
+	crate::route::NodeName { relay, marked: false }
 }
 
 /// A link to a neighbour in `role`.

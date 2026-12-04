@@ -41,9 +41,10 @@ pub(super) struct SubscriberConfig {
 	/// Shared slot for the peer's SETUP (lite-05+). Written when the peer's Setup
 	/// stream is read; the probe stream waits on it before opening.
 	pub peer_setup: super::PeerSetup,
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<crate::Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 	/// Local policy for what pulling from this peer costs, overriding whatever it
 	/// declared in its SETUP. `None` charges the peer's declared price.
 	pub cost: Option<u64>,
@@ -97,15 +98,14 @@ pub(super) struct Shared {
 	// carry real hop ids on the wire (Lite01/02/03), and for a peer that reports
 	// 0 in AnnounceOk. Lite03 placeholders stay 0 and count as anonymous.
 	//
-	// This is the peer's assigned identity (`peer_node`): a fresh id per dialed or
-	// accepted session, so its routes are distinguishable from another session's,
-	// unless the caller pinned a stable one with `with_peer_node`. Without one it is
-	// `Hop::UNKNOWN` (0), the reserved "no identity" value. The assigned id stays
-	// local and is never written into a hop chain.
+	// This is the peer's assigned node id: a fresh id per dialed or accepted session, so
+	// its routes are distinguishable from another session's, unless the caller pinned a
+	// stable one with `with_peer_node`. It stays local and is never written into a hop
+	// chain.
 	//
 	// Every route this session lands is attributed to it (`RouteInfo::peer_node`),
 	// whatever the peer declares, so the answer is the same on every version.
-	session_origin: crate::Hop,
+	peer_node: crate::NodeId,
 	subscribes: Lock<HashMap<u64, TrackEntry>>,
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
 	/// read.
@@ -693,7 +693,7 @@ impl Subscriber {
 			origin: config.origin,
 			recv_bandwidth: config.recv_bandwidth,
 			self_origin,
-			session_origin: config.peer_node.unwrap_or(crate::Hop::UNKNOWN),
+			peer_node: config.peer_node,
 			subscribes: Default::default(),
 			datagrams: Default::default(),
 			legacy_datagrams: Default::default(),
@@ -927,7 +927,7 @@ impl Subscriber {
 		.with_hops(hops)
 		.with_cost(cost.charged(link_cost))
 		.with_via(self.via(responder))
-		.with_session(self.session_origin);
+		.with_peer_node(self.peer_node);
 
 		route.draining = announced.draining;
 		route
@@ -940,7 +940,7 @@ impl Subscriber {
 	fn via(&self, responder: Option<crate::Hop>) -> crate::Hop {
 		responder
 			.filter(|hop| *hop != crate::Hop::UNKNOWN)
-			.unwrap_or(self.session_origin)
+			.unwrap_or(self.peer_node.into())
 	}
 
 	/// Handle an ANNOUNCE_UPDATE (an explicit update status, or a duplicate ANNOUNCE on
@@ -2822,7 +2822,7 @@ struct MintedSource {
 	/// The identity the route announced, asked for on every request.
 	identity: Option<crate::Identity>,
 	/// The node every request names (lite-07), or none to let the peer select.
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's track handler, registered before its requester could ask for a track.
 	dynamic: crate::broadcast::Requests,
@@ -2840,7 +2840,7 @@ struct SourceServe {
 	subscriber: Subscriber,
 	path: Path,
 	identity: Option<crate::Identity>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	dynamic: crate::broadcast::Requests,
 	route: kio::Consumer<()>,
@@ -3174,7 +3174,7 @@ struct DatagramServe {
 	subscriber: Subscriber,
 	path: Path,
 	identity: Option<crate::Identity>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	validity: crate::model::broadcast::RequestValidity,
 	// A dedicated close-watch handle.
 	closed: Transport,
@@ -3237,7 +3237,7 @@ impl DatagramServe {
 	fn new(
 		subscriber: Subscriber,
 		path: Path,
-		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeId>),
+		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeName>),
 		validity: crate::model::broadcast::RequestValidity,
 		source: crate::broadcast::Consumer,
 		request: datagram::Request,
@@ -5156,7 +5156,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5191,7 +5191,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5229,7 +5229,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5293,7 +5293,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5380,7 +5380,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -5456,7 +5456,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: peer_setup.clone(),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -5564,7 +5564,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5624,7 +5624,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5757,7 +5757,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6048,7 +6048,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6203,7 +6203,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6275,7 +6275,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6367,7 +6367,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6501,7 +6501,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6576,7 +6576,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6717,7 +6717,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6834,7 +6834,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6932,7 +6932,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -7348,7 +7348,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -7921,7 +7921,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8023,7 +8023,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8118,7 +8118,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: auth.clone(),
@@ -8202,7 +8202,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8279,7 +8279,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8398,7 +8398,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8472,7 +8472,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8569,7 +8569,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8641,7 +8641,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8699,7 +8699,7 @@ mod tests {
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 				cost: Some(1),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
@@ -8742,7 +8742,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -8794,7 +8794,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -8870,7 +8870,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: VERSION,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8927,7 +8927,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -9568,7 +9568,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth,
@@ -9715,7 +9715,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth,
@@ -9779,7 +9779,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -9851,7 +9851,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: auth.clone(),
@@ -9923,7 +9923,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: Version::Lite07,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10025,7 +10025,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -10094,7 +10094,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: Version::Lite07,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10215,7 +10215,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10303,7 +10303,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10380,7 +10380,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10459,7 +10459,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10556,7 +10556,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -10681,7 +10681,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -10753,7 +10753,7 @@ mod tests {
 				recv_bandwidth: Some(producer),
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10820,7 +10820,7 @@ mod tests {
 			recv_bandwidth: Some(producer),
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -11217,7 +11217,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11312,7 +11312,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11368,7 +11368,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11439,7 +11439,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11497,7 +11497,7 @@ mod tests {
 			version: Version::Lite03,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11558,7 +11558,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11619,7 +11619,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11695,7 +11695,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11758,7 +11758,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -11808,7 +11808,7 @@ mod tests {
 			version: Version::Lite03,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11895,7 +11895,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11923,7 +11923,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12028,7 +12028,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12169,7 +12169,7 @@ mod tests {
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12317,7 +12317,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12569,7 +12569,7 @@ mod tests {
 	/// its label as a close for its role.
 	#[kio::test]
 	async fn a_route_from_a_peer_without_a_node_counts_its_close() {
-		let node = crate::route::NodeId::new(7);
+		let node = crate::route::NodeName::new(7);
 		let offer = crate::route::relay::Offer {
 			path: vec![crate::route::relay::Hop { node, session: 0 }].into(),
 			draining: false,
@@ -12682,8 +12682,8 @@ mod tests {
 	/// route, its end, a floor, a dead hop, or a drain closes the session.
 	#[kio::test]
 	async fn a_peer_that_declared_no_node_sends_no_routes() {
-		use crate::route::relay::{Hop, NodeId, Offer};
-		let node = NodeId {
+		use crate::route::relay::{Hop, NodeName, Offer};
+		let node = NodeName {
 			relay: 7,
 			marked: false,
 		};
@@ -12823,7 +12823,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12862,7 +12862,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -13924,7 +13924,7 @@ impl Announced {
 fn mint_sources<K: Clone + Send + Sync + 'static>(
 	subscriber: &Subscriber,
 	entry: &mut AnnouncedRoute<K>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 ) {
 	let root = subscriber.origin.root();
 	// Cleared before polling, so a request landing mid-pass queues the route again.
@@ -14049,7 +14049,7 @@ struct TrackServe {
 	/// The identity to ask for; the peer refuses a request for another.
 	identity: Option<crate::Identity>,
 	/// The node to ask for (lite-07), or none to let the peer select.
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	name: String,
 	/// Whether this serves the track's metadata copy, asking with a metadata subscription
 	/// (lite-07 `Meta`) for each frame's header alone.

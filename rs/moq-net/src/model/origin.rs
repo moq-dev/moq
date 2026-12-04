@@ -188,7 +188,7 @@ pub(super) mod lite06_churn {
 	/// whose withdrawals hunt through stale paths: the only routes these mitigations
 	/// hold. A moq-lite-07 route names the node claiming it, whose withdrawal is final,
 	/// and one published here crossed no hop.
-	pub(super) fn hunts(hops: &super::Hops, node: Option<crate::route::NodeId>) -> bool {
+	pub(super) fn hunts(hops: &super::Hops, node: Option<crate::route::NodeName>) -> bool {
 		node.is_none() && !hops.is_empty()
 	}
 
@@ -575,20 +575,15 @@ pub struct RouteInfo {
 	/// session withheld an identity (hop 0). Never forwarded.
 	pub(crate) via: Hop,
 
-	/// The id this end assigned the session the route arrived on: never one the peer
-	/// declared, so it reads the same on every version. 0 for a route a handle announced
-	/// in-process. Never forwarded.
-	pub(crate) session: Hop,
-
-	/// The session the route entered this origin through, as [`Self::peer_node`] reports
-	/// it: [`Self::session`] for a route a peer or upstream handle landed. Never forwarded.
+	/// The id this end assigned the session the route arrived on, or `None` for a route
+	/// no session landed; see [`Self::peer_node`]. Never forwarded.
 	pub(crate) peer_node: Option<crate::NodeId>,
 
 	/// The forwarding node whose claim the route follows, for a route the lite-07 route
 	/// layer serves: a request resolved through it reaches that node's claim. `None`
 	/// for a route this node serves itself, published here or learned over an older
 	/// version.
-	pub(crate) node: Option<crate::route::NodeId>,
+	pub(crate) node: Option<crate::route::NodeName>,
 
 	/// How the route layer ranks the route among those of its claim; see [`Lane`].
 	pub(crate) lane: Lane,
@@ -617,7 +612,6 @@ impl RouteInfo {
 			cost: Cost::default(),
 			auth: None,
 			via: Hop::UNKNOWN,
-			session: Hop::UNKNOWN,
 			peer_node: None,
 			node: None,
 			lane: Lane::default(),
@@ -738,17 +732,17 @@ impl RouteInfo {
 		self
 	}
 
-	/// Attribute the route to the session it arrived on, by the id this end assigned it;
-	/// see [`Self::peer_node`].
+	/// Attribute the route to the session it arrived on, by the id this end assigned the
+	/// peer; see [`Self::peer_node`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn with_session(mut self, session: Hop) -> Self {
-		self.session = session;
+	pub(crate) fn with_peer_node(mut self, node: crate::NodeId) -> Self {
+		self.peer_node = Some(node);
 		self
 	}
 
 	/// The forwarding node whose claim a route-layer route follows.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn with_node(mut self, node: Option<crate::route::NodeId>) -> Self {
+	pub(crate) fn with_node(mut self, node: Option<crate::route::NodeName>) -> Self {
 		self.node = node;
 		self
 	}
@@ -1038,7 +1032,7 @@ type RouteMeta = (
 	Identity,
 	u64,
 	Option<crate::auth::Credential>,
-	Option<crate::route::NodeId>,
+	Option<crate::route::NodeName>,
 	bool,
 	u8,
 	Standing,
@@ -1513,7 +1507,6 @@ impl OriginConsumerState {
 				hops: meta.0,
 				cost: meta.1,
 				via: Hop::UNKNOWN,
-				session: Hop::UNKNOWN,
 				peer_node: meta.2,
 				identity: Some(meta.3),
 				epoch: meta.4,
@@ -1568,8 +1561,8 @@ struct RouteEntry {
 	/// matches this as well as [`Self::hops`], so an anonymous hop 0 still
 	/// cannot echo back to the session it came from.
 	via: Hop,
-	/// The id this end assigned the announcing session; see [`RouteInfo::session`].
-	session: Hop,
+	/// The id this end assigned the announcing session; see [`RouteInfo::peer_node`].
+	peer_node: Option<crate::NodeId>,
 	/// Whether this is a broadcast published on this origin, which wins a cost tie and
 	/// keeps its own cache.
 	local: bool,
@@ -1578,7 +1571,7 @@ struct RouteEntry {
 	/// The route crossed a marked link before it; see [`RouteInfo::marked`].
 	marked: bool,
 	/// The forwarding node whose claim the route follows; see [`RouteInfo::node`].
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	/// The route layer's route it follows; see [`RouteInfo::lane`].
 	lane: Lane,
 	/// Whether the route ranks below every other available one; see [`RouteInfo::draining`].
@@ -1657,10 +1650,10 @@ impl RouteEntry {
 	/// Origin bookkeeping, not a chain fact: the hop chain cannot say it, since a client
 	/// and a peer relay each append one hop. The origin reads it from the handle that
 	/// announced the route; see [`Producer::with_link`].
-	fn peer_node(&self) -> Option<crate::NodeId> {
+	fn entered(&self) -> Option<crate::NodeId> {
 		match self.link {
 			Link::Local => None,
-			Link::Peer | Link::Upstream => crate::NodeId::new(self.session.id()),
+			Link::Peer | Link::Upstream => self.peer_node,
 		}
 	}
 
@@ -1670,7 +1663,7 @@ impl RouteEntry {
 		(
 			self.hops.clone(),
 			self.cost,
-			self.peer_node(),
+			self.entered(),
 			self.identity.clone(),
 			self.epoch,
 			self.auth.clone(),
@@ -1691,7 +1684,7 @@ impl RouteEntry {
 		let (hops, cost, peer_node, identity, epoch, auth, node, available, above, standing) = meta;
 		*hops == self.hops
 			&& *cost == self.cost
-			&& *peer_node == self.peer_node()
+			&& *peer_node == self.entered()
 			&& *identity == self.identity
 			&& *epoch == self.epoch
 			&& *auth == self.auth
@@ -1835,11 +1828,11 @@ pub(crate) enum NodeFilter {
 		not(feature = "async"),
 		allow(dead_code, reason = "only the async session names a node")
 	)]
-	Route { node: crate::route::NodeId },
+	Route { node: crate::route::NodeName },
 }
 
 impl NodeFilter {
-	fn admits(self, node: Option<crate::route::NodeId>) -> bool {
+	fn admits(self, node: Option<crate::route::NodeName>) -> bool {
 		match self {
 			Self::Any => true,
 			Self::Own => node.is_none(),
@@ -3204,7 +3197,7 @@ impl Announcing {
 				auth: route.auth.clone(),
 				priority: self.priority,
 				via,
-				session: route.session,
+				peer_node: route.peer_node,
 				local: self.local,
 				link: self.link,
 				marked: route.marked,
@@ -3856,7 +3849,7 @@ impl AnnounceProducer {
 			entry.cost = route.cost;
 			entry.auth = route.auth.clone();
 			entry.via = route.via;
-			entry.session = route.session;
+			entry.peer_node = route.peer_node;
 			entry.node = route.node;
 			entry.lane = Lane {
 				above: route.lane.above.saturating_add(entry.below),
@@ -3931,8 +3924,7 @@ impl AnnounceProducer {
 			cost: entry.cost,
 			auth: entry.auth.clone(),
 			via: entry.via,
-			session: entry.session,
-			peer_node: entry.peer_node(),
+			peer_node: entry.peer_node,
 			node: entry.node,
 			lane: Lane {
 				above: entry.lane.above.saturating_sub(entry.below),
@@ -7948,7 +7940,7 @@ impl Consumer {
 	/// confines the peer to part of the tree. `None` for every other session, which
 	/// exchanges claims and no routes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeId> {
+	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeName> {
 		let whole = |root: &Path, scope: &OriginScope| {
 			root.is_empty() && scope.allowed.matches("") && scope.excluded.is_empty() && scope.mounts.is_empty()
 		};
@@ -9422,6 +9414,10 @@ mod tests {
 		Hop::new(id).unwrap()
 	}
 
+	fn node(id: u64) -> crate::NodeId {
+		crate::NodeId::new(id).unwrap()
+	}
+
 	/// One publisher identity, shared by every route in a test that resumes across them.
 	fn identity() -> crate::Identity {
 		"01900000-0000-7000-8000-000000000001".parse().unwrap()
@@ -9460,8 +9456,8 @@ mod tests {
 	}
 
 	/// The forwarding node of the relay `relay`.
-	fn node_id(relay: u64) -> crate::route::NodeId {
-		crate::route::NodeId { relay, marked: false }
+	fn node_id(relay: u64) -> crate::route::NodeName {
+		crate::route::NodeName { relay, marked: false }
 	}
 
 	fn hops(ids: &[u64]) -> Hops {
@@ -14128,7 +14124,7 @@ mod tests {
 				RouteInfo::new()
 					.with_hops(hops(&[5]))
 					.with_via(origin(5))
-					.with_session(origin(6)),
+					.with_peer_node(node(6)),
 			)
 			.unwrap();
 		let _gateway = producer.route("gateway", RouteOptions::default()).unwrap();
@@ -14138,7 +14134,7 @@ mod tests {
 				RouteInfo::new()
 					.with_hops(hops(&[5, 7]))
 					.with_via(origin(7))
-					.with_session(origin(9)),
+					.with_peer_node(node(9)),
 			)
 			.unwrap();
 		let _upstream = upstream
@@ -14147,7 +14143,7 @@ mod tests {
 				RouteInfo::new()
 					.with_hops(hops(&[8]))
 					.with_via(origin(8))
-					.with_session(origin(8)),
+					.with_peer_node(node(8)),
 			)
 			.unwrap();
 		let _unnamed = peer.route("unnamed", RouteOptions::default()).unwrap();
@@ -14166,7 +14162,7 @@ mod tests {
 
 		// The mark survives narrowing the handle.
 		let scoped = peer.scope("room", &Prefixes::all()).unwrap();
-		let _nested = scoped.forward("x", RouteInfo::new().with_session(origin(8))).unwrap();
+		let _nested = scoped.forward("x", RouteInfo::new().with_peer_node(node(8))).unwrap();
 		assert_eq!(
 			announced.expect_next_active("room/x").await.peer_node(),
 			crate::NodeId::new(8)
@@ -14611,7 +14607,7 @@ mod tests {
 			.with_identity(identity(), 0)
 			.with_hops(hops(&[7]))
 			.with_via(origin(7))
-			.with_session(origin(7));
+			.with_peer_node(node(7));
 		let _forwarded = peer.forward("room", route.clone()).unwrap();
 		assert_eq!(
 			announced.expect_next_active("room").await.peer_node(),
@@ -14694,7 +14690,7 @@ mod tests {
 		let mut everyone = producer.consume().routes();
 
 		let _core = core
-			.forward("core", RouteInfo::new().with_hops(hops(&[7])).with_session(origin(7)))
+			.forward("core", RouteInfo::new().with_hops(hops(&[7])).with_peer_node(node(7)))
 			.unwrap();
 		assert_eq!(
 			everyone.expect_next_active("core").await.peer_node(),
@@ -14703,7 +14699,7 @@ mod tests {
 		toward_core.assert_next_wait();
 
 		let _mesh = peer
-			.forward("mesh", RouteInfo::new().with_hops(hops(&[8])).with_session(origin(8)))
+			.forward("mesh", RouteInfo::new().with_hops(hops(&[8])).with_peer_node(node(8)))
 			.unwrap();
 		assert_eq!(
 			toward_core.expect_next_active("mesh").await.peer_node(),
@@ -14720,7 +14716,7 @@ mod tests {
 				"both",
 				RouteInfo::new()
 					.with_hops(hops(&[8]))
-					.with_session(origin(8))
+					.with_peer_node(node(8))
 					.with_cost(9),
 			)
 			.unwrap();

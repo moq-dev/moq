@@ -20,7 +20,7 @@ pub struct Subscribe<'a> {
 	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	pub track: Cow<'a, str>,
 	pub priority: i8,
 	/// The subscriber's `Subscriber Max Age` before lite-07, or `None` for no limit beyond the
@@ -1929,13 +1929,13 @@ mod test {
 	#[test]
 	fn node_roundtrips_only_on_lite07() {
 		let mut msg = subscribe_sample();
-		msg.node = Some(crate::route::NodeId {
+		msg.node = Some(crate::route::NodeName {
 			relay: 0x7a3f,
 			marked: false,
 		});
 		assert_eq!(
 			roundtrip(&msg, Version::Lite07).node,
-			Some(crate::route::NodeId {
+			Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			})

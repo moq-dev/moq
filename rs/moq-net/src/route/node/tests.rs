@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
-fn id(relay: u64) -> NodeId {
-	NodeId { relay, marked: false }
+fn id(relay: u64) -> NodeName {
+	NodeName { relay, marked: false }
 }
 
 fn node() -> (Node, Deadlines) {

@@ -625,16 +625,16 @@ let track = broadcast.create_track("video", info)?;
 let track = broadcast.create_track("video", info).ok_or(Error::Duplicate)?;
 ```
 
-#### Origin links, roles, the route hold, and a route's source ([#6470](https://github.com/moq-dev/moq/pull/6470), [#9053](https://github.com/moq-dev/moq/pull/9053))
+#### Origin links, roles, the route hold, and a route's source ([#6470](https://github.com/moq-dev/moq/pull/6470), [#9053](https://github.com/moq-dev/moq/pull/9053), [#9477](https://github.com/moq-dev/moq/pull/9477))
 
 `origin::Producer::peer()` is `with_link(origin::Link::Peer)`, and `upstream()` is `with_link(origin::Link::Upstream)`. The last call wins, so a `Peer` link no longer leaves an upstream handle upstream.
 `moq_net::Role` is `moq_net::setup::Role`.
 `origin::Config::update_hold` and `origin::DEFAULT_UPDATE_HOLD` are no longer public: the hold stays 300 ms, and only a route that arrived over a hop chain (moq-lite 03 to 06, moq-transport) waits it out. Drop any assignment to the field.
-`origin::Source` and `Route::source()` are gone, so a reader can no longer tell whether a route entered from a peer. An embedder that handles each broadcast once, on the node that ingests it, reads `origin::Consumer::local()`, which hides every route a peer or upstream announced.
+`origin::Source` and `Route::source()` are gone: `origin::RouteInfo::peer_node()` replaces them. It returns the `NodeId` of the session a route entered through, the id that session assigned its peer (what `Session::peer_node()` reports), or `None` for a route that entered here, so `source() == Source::Local` becomes `peer_node().is_none()`. Only a session landing routes on a `Link::Peer` or `Link::Upstream` origin attributes them. An embedder that handles each broadcast once, on the node that ingests it, reads `origin::Consumer::local()`, which hides every route a peer or upstream announced.
 
-#### An origin has a Node ID, not a `Hop` ([#8007](https://github.com/moq-dev/moq/pull/8007), [#8959](https://github.com/moq-dev/moq/pull/8959), [#9467](https://github.com/moq-dev/moq/pull/9467))
+#### An origin has a Node ID, not a `Hop` ([#8007](https://github.com/moq-dev/moq/pull/8007), [#8959](https://github.com/moq-dev/moq/pull/8959), [#9467](https://github.com/moq-dev/moq/pull/9467), [#9477](https://github.com/moq-dev/moq/pull/9477))
 
-`Hop`, `Hops`, `InvalidHop`, and `origin::HopLimit` are gone. An origin's Node ID is a `NonZeroU64`, random for each run.
+`Hop`, `Hops`, `InvalidHop`, and `origin::HopLimit` are gone. Every node id is a `moq_net::NodeId`, which is never 0 (`NodeId::new(u64) -> Option<NodeId>`, `NodeId::get()`, and `From` both ways with `NonZeroU64`). An origin's is random for each run.
 
 | Before | After |
 | --- | --- |
@@ -642,8 +642,9 @@ let track = broadcast.create_track("video", info).ok_or(Error::Duplicate)?;
 | `config.hop` | none: a Node ID kept across runs would merge them on moq-lite-07 |
 | `config.max_hops = HopLimit::new(n)?` | `config.max_hops = NonZeroUsize::new(n).context(..)?`; above 32 acts as 32 |
 | `origin.hop().id()` (`Producer` or `Consumer`) | `origin.node().get()` |
-| `Client::with_peer_hop(hop)`, `server::Handshake::with_peer_hop(hop)` | `with_peer_node(NonZeroU64)` |
-| `server::Handshake::peer_hop()` (`Option<Hop>`) | `peer_node()` (`Option<NonZeroU64>`) |
+| `Client::with_peer_hop(hop)`, `server::Handshake::with_peer_hop(hop)` | `with_peer_node(NodeId)` |
+| `server::Handshake::peer_hop()` (`Option<Hop>`) | `declared_node()` (`Option<NodeId>`): the id the peer declared for itself |
+| none | `Session::peer_node()` (`NodeId`): the id this end assigned the peer, pinned by `with_peer_node` or random per session |
 
 A route's hop chain is no longer readable (see `origin::RouteInfo`).
 

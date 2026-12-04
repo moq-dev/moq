@@ -4626,9 +4626,13 @@ mod tests {
 
 		node.set_lan_credential("listener-proof");
 		let accept = node.clone();
+		// The id the acceptor's session assigns the dialer, pinned so the route it lands
+		// can be matched against it.
+		let accepted_node = moq_net::NodeId::random();
 		tokio::spawn(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
+				let request = request.with_peer_node(accepted_node);
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
 				tokio::spawn(async move {
 					conn.run().await;
@@ -4681,13 +4685,13 @@ mod tests {
 				.expect("timed out waiting for from-fingerprint")
 				.expect("origin closed");
 			if update.prefix.as_str() == "from-fingerprint" {
-				// The acceptor marks a LAN peer the same way, by the random id its session
-				// assigned the peer (never 0, which `NodeId` cannot hold) rather than the
-				// node the dialer declares.
+				// The acceptor marks a LAN peer the same way, by the id its session assigned
+				// the peer rather than the node the dialer declares.
 				let entered = update
 					.route
 					.peer_node()
 					.expect("a peer's route counted as entering here");
+				assert_eq!(entered, accepted_node);
 				assert_ne!(entered, fingerprint.origin.node());
 				break;
 			}

@@ -27,10 +27,22 @@ fn produce(hop: NonZeroU64) -> origin::Producer {
 	producer
 }
 
+/// [`produce`], forwarding like a relay, so a moq-lite-07 session on it declares its
+/// node in SETUP as older versions always do.
+fn produce_declaring(hop: NonZeroU64) -> origin::Producer {
+	let mut config = origin::Config::new(hop);
+	config.proxy = true;
+	let (producer, driver) = origin::Producer::new(config);
+	spawn(driver);
+	producer
+}
+
 /// One dial from `dialer` to `edge`, held open for the test.
 struct Link {
 	client: Session,
 	server: Session,
+	/// The node the dialer declared, as the edge's handshake read it.
+	declared: Option<NodeId>,
 	/// Stats on the accepted session, so an announce or subscribe that arrives
 	/// there is visible without reading the wire.
 	registry: stats::Registry,
@@ -89,17 +101,19 @@ async fn dial_pinned(version: Version, dialer: &origin::Producer, edge: &origin:
 			.handshake(now(), server_transport)
 			.await
 			.expect("server handshake failed");
+		let declared = handshake.declared_node();
 		if let Some(node) = pins.edge {
 			handshake = handshake.with_peer_node(node);
 		}
 		let (session, driver) = handshake.ok().await.expect("server handshake failed");
 		spawn(driver);
-		session
+		(session, declared)
 	};
-	let (client, server) = futures::join!(client, server);
+	let (client, (server, declared)) = futures::join!(client, server);
 	Link {
 		client,
 		server,
+		declared,
 		registry,
 	}
 }
@@ -161,19 +175,22 @@ fn node(id: u64) -> NodeId {
 /// AnnounceOk, lite-07 in its SETUP, and moq-transport through the Cluster extension.
 const DECLARING: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"];
 
-/// A route reads the id the dialer pinned for the session, never the hop the edge
+/// A route reads the id the dialer pinned for the session, never the node the edge
 /// declares, and the same id on every version.
 #[kio::test]
 async fn peer_node_is_the_dialer_pinned_id_on_every_version() {
 	for version in DECLARING {
 		let version: Version = version.parse().unwrap();
-		let dialer = produce(hop(1));
-		let edge = produce(hop(2));
+		let dialer = produce_declaring(hop(1));
+		let edge = produce_declaring(hop(2));
 		let pins = Pins {
 			dialer: Some(node(9)),
 			..Pins::default()
 		};
 		let link = dial_pinned(version, &dialer, &edge, pins).await;
+		// Both ends share one setup, so the dialer's declaration seen at the edge shows
+		// the edge declares its own node 2 too: a declared id that won would read 2.
+		assert_eq!(link.declared, Some(node(1)), "{version:?}: no node declared");
 		assert_eq!(link.client.peer_node(), node(9), "{version:?}");
 
 		let _room = edge.route("room", moq_net::origin::RouteOptions::default()).unwrap();
@@ -187,14 +204,15 @@ async fn peer_node_is_the_dialer_pinned_id_on_every_version() {
 async fn peer_node_is_the_acceptor_pinned_id_on_every_version() {
 	for version in DECLARING {
 		let version: Version = version.parse().unwrap();
-		let edge = produce(hop(2));
-		let acceptor = produce(hop(1));
+		let edge = produce_declaring(hop(2));
+		let acceptor = produce_declaring(hop(1));
 		let pins = Pins {
 			edge: Some(node(9)),
 			..Pins::default()
 		};
-		// The edge dials and declares hop 2; the acceptor assigns it 9.
+		// The edge dials and declares node 2; the acceptor assigns it 9.
 		let link = dial_pinned(version, &edge, &acceptor, pins).await;
+		assert_eq!(link.declared, Some(node(2)), "{version:?}: no node declared");
 		assert_eq!(link.server.peer_node(), node(9), "{version:?}");
 
 		let _room = edge.route("room", moq_net::origin::RouteOptions::default()).unwrap();
@@ -208,9 +226,10 @@ async fn peer_node_is_the_acceptor_pinned_id_on_every_version() {
 async fn peer_node_matches_the_unpinned_session() {
 	for version in DECLARING {
 		let version: Version = version.parse().unwrap();
-		let dialer = produce(hop(1));
-		let edge = produce(hop(2));
+		let dialer = produce_declaring(hop(1));
+		let edge = produce_declaring(hop(2));
 		let link = dial(version, &dialer, &edge).await;
+		assert_eq!(link.declared, Some(node(1)), "{version:?}: no node declared");
 
 		let _from_edge = edge
 			.route("from-edge", moq_net::origin::RouteOptions::default())
@@ -218,11 +237,6 @@ async fn peer_node_matches_the_unpinned_session() {
 		let _from_dialer = dialer
 			.route("from-dialer", moq_net::origin::RouteOptions::default())
 			.unwrap();
-		assert_ne!(
-			link.client.peer_node(),
-			node(2),
-			"{version:?}: the declared hop leaked in"
-		);
 		assert_eq!(
 			learned_node(&dialer, "from-edge").await,
 			link.client.peer_node(),

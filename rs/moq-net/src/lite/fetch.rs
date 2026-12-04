@@ -18,7 +18,7 @@ pub struct Fetch<'a> {
 	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	pub track: Cow<'a, str>,
 	pub priority: i8,
 	pub group: u64,
@@ -142,13 +142,13 @@ mod test {
 	#[test]
 	fn fetch_node_roundtrips_only_on_lite07() {
 		let mut msg = fetch_sample();
-		msg.node = Some(crate::route::NodeId {
+		msg.node = Some(crate::route::NodeName {
 			relay: 0x7a3f,
 			marked: false,
 		});
 		assert_eq!(
 			fetch_roundtrip(Version::Lite07, &msg).node,
-			Some(crate::route::NodeId {
+			Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			})
