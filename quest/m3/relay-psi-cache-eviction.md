@@ -24,7 +24,4 @@ Public API: none. Wire: none.
 
 - [Cache capacity under subscriber rejoins with stats enabled](https://github.com/moq-dev/moq/pull/10369) - regression coverage for `0.22.0`
 - [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy
-
-## Closes
-
-- [#10371](https://github.com/moq-dev/moq/issues/10371)
+- [Cluster pin](/quest/m3/cluster-pin.md) - carries a pin to the relay that origin-serves the broadcast; owns [#10371](https://github.com/moq-dev/moq/issues/10371)
