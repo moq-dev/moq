@@ -39,6 +39,10 @@ extern "C" {
 #include "moq-worker.h"
 #include "logger.h"
 
+// The furthest a Latest join reaches back, in nanoseconds: the longest playout delay plus the
+// longest warmup, each capped at moq-mux's DELAY_MAX of 10 s.
+static constexpr uint64_t kResumeReach = 20'000'000'000;
+
 // Map a catalog video codec string to an FFmpeg codec ID
 static AVCodecID codec_string_to_id(const char *codec, size_t len)
 {
@@ -183,6 +187,8 @@ struct Connection {
 	std::shared_ptr<Track> audio;
 	std::shared_ptr<Track> pending_video;
 	std::shared_ptr<Track> pending_audio;
+	// Where the audio output so far ends, in OBS nanoseconds, which a replacement resumes at.
+	uint64_t audio_end = 0;
 };
 
 struct moq_source {
@@ -876,14 +882,30 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 		moq_source_stop_audio(conn, track);
 		return false;
 	}
+	const uint64_t frames = plane / sizeof(float);
+	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
+	const uint64_t timestamp = moq_source_nanoseconds(frame.timestamp);
+	// A replacement's Latest join reaches back over audio the rendition it replaces already
+	// output, so it resumes where that ended. A frame further back than any join reaches is on
+	// a timeline that does not continue the old one, so it plays whole.
+	uint64_t skip = 0;
+	if (track == conn->pending_audio && conn->audio && timestamp < conn->audio_end &&
+	    conn->audio_end - timestamp <= kResumeReach) {
+		skip = std::min(frames,
+				((conn->audio_end - timestamp) * layout.sample_rate + 500'000'000) / 1'000'000'000);
+		if (skip == frames) {
+			moq_source_read_audio(ctx, conn, track);
+			return false;
+		}
+	}
 	for (uint32_t i = 0; i < layout.channels; i++)
-		audio.data[i] = frame.data.data() + i * plane;
-	audio.frames = static_cast<uint32_t>(plane / sizeof(float));
+		audio.data[i] = frame.data.data() + i * plane + skip * sizeof(float);
+	audio.frames = static_cast<uint32_t>(frames - skip);
 	audio.speakers = layout.speakers;
 	audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	audio.samples_per_sec = layout.sample_rate;
-	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
-	audio.timestamp = moq_source_nanoseconds(frame.timestamp);
+	audio.timestamp = timestamp + skip * 1'000'000'000 / layout.sample_rate;
+	conn->audio_end = audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate;
 
 	if (track == conn->pending_audio)
 		conn->audio = std::move(conn->pending_audio);
@@ -1119,7 +1141,9 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		output.format = moq::AudioSampleFormat::kF32Planar;
 		output.sample_rate = layout->sample_rate;
 		output.channels = layout->channels;
-		// A live player joins at the newest group instead of replaying the track's backlog.
+		// A live player joins the playout delay plus the warmup behind the live edge instead of
+		// replaying the track's backlog. A switch's replacement reaches back over audio the
+		// rendition it replaces already output, which it drops (see moq_source_on_audio_frame).
 		output.start = moq::DecodeStart::kLatest;
 		// Follows the rendition's broadcast and track itself, like moq_source_subscribe_track.
 		track->call =

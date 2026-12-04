@@ -85,6 +85,10 @@ std::vector<uint64_t> g_video_timestamps;
 // PCM buffers the audio decode path handed to OBS.
 std::atomic<int> g_output_audio{0};
 std::atomic<uint64_t> g_last_audio_timestamp{0};
+// Where the audio handed to OBS so far ends, and whether a buffer ever started more than a
+// sample before it, overlapping audio OBS already holds.
+std::atomic<uint64_t> g_audio_end{0};
+std::atomic<bool> g_audio_rewound{false};
 
 // The last buffer OBS was handed, copied out: its shape, the first sample of each
 // plane, and the loudest sample in it.
@@ -263,6 +267,10 @@ void obs_source_output_audio(obs_source_t *, const struct obs_source_audio *audi
 		g_last_audio = out;
 	}
 	g_last_audio_timestamp = audio->timestamp;
+	const uint64_t sample = 1'000'000'000 / audio->samples_per_sec;
+	if (audio->timestamp + sample < g_audio_end)
+		g_audio_rewound = true;
+	g_audio_end = audio->timestamp + uint64_t(audio->frames) * 1'000'000'000 / audio->samples_per_sec;
 	g_output_audio++;
 }
 
@@ -519,6 +527,8 @@ void reset(std::string url, std::string broadcast = "obs/test")
 		g_video_timestamps.clear();
 	}
 	g_last_audio_timestamp = 0;
+	g_audio_end = 0;
+	g_audio_rewound = false;
 	{
 		std::lock_guard<std::mutex> lock(g_audio_mutex);
 		g_last_audio = AudioOut{};
@@ -1098,6 +1108,52 @@ int main()
 		       : channels == 4 ? "pcm quad upmixed to obs 5.1"
 				       : "pcm with no obs layout refused");
 	}
+
+	// A replacement audio rendition's live join reaches back over audio the one it replaces
+	// already handed OBS, so it resumes where that ended instead of rewinding.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// The replacement holds the old rendition's timeline from half a second back, one
+		// timed group a frame, and keeps pace with it.
+		uint64_t timestamp_us = g_audio_end / 1000 - 500'000;
+		auto write = [&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+		};
+		while (timestamp_us < g_audio_end / 1000 + 20'000)
+			write();
+		auto *ctx = static_cast<moq_source *>(source);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+			CHECK(ctx->connection->pending_audio != nullptr);
+		}
+		CHECK(publisher.WriteUntil([&] {
+			write();
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		CHECK(!g_audio_rewound);
+		destroySource(source);
+	}
+	report("replacement audio resumes where the old ended");
 
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{

@@ -130,7 +130,7 @@ final decoder = await video.Consumer.subscribe(
   broadcast: remote,
   id: 'camera',
   catalogVideo: (await renditions.next())!.video['camera']!,
-  // A live player joins at the newest group; a recorder keeps the default oldest.
+  // A live player joins near the live edge; a recorder keeps the default oldest.
   output: video.DecoderOutput(start: media.DecodeStart.latest),
 );
 // A read is a frame, a gap where media was lost, or an end where the publisher stopped its encoder.

@@ -57,6 +57,9 @@ const AUDIO_SILENCE: usize = 960;
 /// hanging on the way out.
 const AUDIO_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// The furthest a Latest join reaches back: the longest playout delay plus the longest warmup.
+const RESUME_REACH: Duration = moq_mux::container::DELAY_MAX.saturating_mul(2);
+
 /// Everything the media task needs to fill the window and the speaker.
 #[derive(Clone)]
 pub(super) struct Media<O: Output> {
@@ -245,12 +248,12 @@ impl<O: Output> Media<O> {
 									// video's decoder and window are asleep on.
 									self.drained.notify_one();
 									self.output.send(Event::Wake);
+									resume = None;
 								}
 								// The retired sink still holds a delay of audio, and a replacement
 								// holds its own before its first sample sounds. Played one after
 								// the other, a rendition switch costs that delay in silence, so the
 								// tail plays out while the replacement fills.
-								resume = None;
 								if let Some(Tail { sink, end }) = tail {
 									resume = end;
 									tails.spawn(drain(sink));
@@ -585,6 +588,8 @@ impl<O: Output> Media<O> {
 
 			// The last sink went quiet.
 			if !audio.playing() && tails.is_empty() && speaker.take().is_some() {
+				// Nothing it could replay still sounds, and a later rendition may be on another timeline.
+				resume = None;
 				self.playhead.clear();
 				self.drained.notify_one();
 			}
@@ -1504,15 +1509,23 @@ async fn play_audio<O: Output>(
 				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => return Err(err.into()),
 				event => event,
 			};
+			// The reach-back's ends and losses before the switch belong to media the retired
+			// rendition already played, so they go with its frames.
 			let event = match (event, resume) {
 				(Ok(Some(moq_audio::decode::Read::Frame(frame))), Some(at)) => {
-					match resumed(frame, at, max_delay, sample_rate, stride)? {
+					match resumed(frame, at, sample_rate, stride)? {
 						Some(frame) => {
 							resume = None;
 							Ok(Some(moq_audio::decode::Read::Frame(frame)))
 						}
 						None => continue,
 					}
+				}
+				(Ok(Some(moq_audio::decode::Read::Gap { .. })), Some(_)) => continue,
+				(Ok(Some(moq_audio::decode::Read::End { end, .. })), Some(at))
+					if (at.saturating_sub(RESUME_REACH)..=at).contains(&Duration::try_from(end)?) =>
+				{
+					continue;
 				}
 				(event, _) => event,
 			};
@@ -1811,17 +1824,16 @@ async fn play_audio<O: Output>(
 }
 
 /// `frame` with whatever starts before `at` cut off, or `None` if all of it does. A frame
-/// starting more than `reach` before `at` is on a timeline that does not continue the one `at`
-/// is on, so it plays whole: no join reaches back that far.
+/// starting more than [`RESUME_REACH`] before `at` is on a timeline that does not continue the
+/// one `at` is on, so it plays whole.
 fn resumed(
 	mut frame: moq_audio::Frame,
 	at: Duration,
-	reach: Duration,
 	sample_rate: u32,
 	stride: usize,
 ) -> anyhow::Result<Option<moq_audio::Frame>> {
 	let start = Duration::try_from(frame.timestamp)?;
-	if start >= at || start + reach < at {
+	if start >= at || start + RESUME_REACH < at {
 		return Ok(Some(frame));
 	}
 	let length = frame.data.len() / stride;
@@ -2030,18 +2042,17 @@ mod tests {
 				Bytes::from(vec![0u8; 960 * stride]),
 			)
 		};
-		let at = Duration::from_millis(2_000);
-		let reach = Duration::from_millis(500);
-		let resume = |ms| resumed(frame(ms), at, reach, SAMPLE_RATE, stride).unwrap();
+		let at = Duration::from_millis(30_000);
+		let resume = |ms| resumed(frame(ms), at, SAMPLE_RATE, stride).unwrap();
 
-		assert!(resume(1_600).is_none(), "a replayed frame played");
-		assert!(resume(1_980).is_none(), "a frame ending at the switch played");
-		let cut = resume(1_990).expect("its tail is past the switch");
+		assert!(resume(29_600).is_none(), "a replayed frame played");
+		assert!(resume(29_980).is_none(), "a frame ending at the switch played");
+		let cut = resume(29_990).expect("its tail is past the switch");
 		assert_eq!(Duration::try_from(cut.timestamp).unwrap(), at);
 		assert_eq!(cut.data.len(), 480 * stride);
-		assert_eq!(resume(2_000).unwrap().data.len(), 960 * stride);
+		assert_eq!(resume(30_000).unwrap().data.len(), 960 * stride);
 		// Further back than any join reaches: another timeline, not a replay.
-		assert_eq!(resume(1_000).unwrap().data.len(), 960 * stride);
+		assert_eq!(resume(9_000).unwrap().data.len(), 960 * stride);
 	}
 
 	#[test]
