@@ -1282,8 +1282,10 @@ async fn benchmark_receive_windows() {
 		("loopback", None, BENCH_BYTES),
 		("bufferbloat", Some(bufferbloat(BENCH_BLOAT.0)), BENCH_BLOAT.1),
 	];
+	// `reader` names how tracks are read, so a change to it starts a new nightly series rather
+	// than reading as a transport regression.
 	println!(
-		"path,axis,streams,frame,window_mib,stream_window,peak_bytes,mib_per_s,p50_ms,p99_ms,delivered_frames,evicted_streams,overflowed_packets"
+		"path,axis,streams,frame,window_mib,stream_window,reader,peak_bytes,mib_per_s,p50_ms,p99_ms,delivered_frames,evicted_streams,overflowed_packets"
 	);
 	for (cell, (path, profile, bytes)) in cells
 		.into_iter()
@@ -1310,7 +1312,7 @@ async fn benchmark_receive_windows() {
 		let evicted = median(runs.iter().map(|run| run.evicted as f64).collect());
 		let overflowed = median(runs.iter().map(|run| run.overflowed as f64).collect());
 		println!(
-			"{path},{},{},{},{},{},{peak:.0},{:.0},{:.2},{:.2},{delivered},{evicted},{overflowed}",
+			"{path},{},{},{},{},{},ordered,{peak:.0},{:.0},{:.2},{:.2},{delivered},{evicted},{overflowed}",
 			cell.axis,
 			cell.streams,
 			cell.frame,
