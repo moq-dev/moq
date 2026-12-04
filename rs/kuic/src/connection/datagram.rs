@@ -134,9 +134,8 @@ impl Datagrams<'_> {
 }
 
 /// Why a datagram could not be sent
-///
-/// Exhaustive, so a driver mapping it into its own error has to name each reason.
 #[derive(Debug, ThisError, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
 	/// The datagram is larger than the path, the peer's limit, or the send buffer allows
 	#[error("datagram too large")]

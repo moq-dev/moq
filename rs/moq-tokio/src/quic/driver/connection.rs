@@ -497,6 +497,8 @@ impl Connection {
 			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
 			Err(kuic::datagram::Error::Unsupported) => Err(datagram::Error::Unsupported),
 			Err(kuic::datagram::Error::ConnectionLost) => Err(datagram::Error::Connection(conn.lost())),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
 	}
 

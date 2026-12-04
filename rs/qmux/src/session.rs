@@ -385,6 +385,8 @@ impl poll::Session for Session {
 			// Closing: the close goes out, but nothing more may follow it.
 			Err(datagram::Error::ConnectionLost) => return Err(state.lost()),
 			Err(datagram::Error::Unsupported) => return Err(Error::DatagramsUnsupported),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
 		Ok(())
 	}
