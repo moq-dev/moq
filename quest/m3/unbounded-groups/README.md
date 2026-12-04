@@ -52,8 +52,9 @@ flights:
   riding flights, with no whole-group buffer. A FETCH of a live group is
   refused unless its range ends below the live edge, and a failure after
   FETCH_OK resets the stream. FETCH stays single-group. (The live-group refusal
-  was superseded 2026-12-04 by [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md),
-  which caps live-group FETCHes at Largest Object per spec.)
+  was partially superseded 2026-12-04 by [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md),
+  which caps live-group FETCHes at Largest Object on drafts 18 and 23 and for
+  implicit-Largest filters on drafts 20 and 22.)
 
 Decided 2026-10-28 (maintainer, after an audit of the plan and
 [moq-dev/moq#6993](https://github.com/moq-dev/moq/pull/6993)):
