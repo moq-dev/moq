@@ -407,7 +407,7 @@ int main()
 	auto stable = ok(moq::Identity::parse("probe"), "parse probe identity");
 	hidden.identity = moq::StableIdentity{stable, 1};
 	auto route = ok(origin->route("probe", hidden), "route");
-	CHECK(route->identity() && route->identity()->eq(stable));
+	CHECK(route->identity()->eq(stable));
 	auto broadcast = route->broadcast();
 	moq::TrackInfo info;
 	info.max_age = std::chrono::nanoseconds::zero();

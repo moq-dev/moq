@@ -483,7 +483,7 @@ async fn route_options_reach_the_announced_route() {
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&announced).await.route;
 	assert_eq!(info.cost, 9);
-	assert_eq!(Some(info.identity), route.identity());
+	assert_eq!(info.identity, route.identity());
 
 	// Re-pricing changes the route in place: the listing never reports it, but a fresh
 	// listing reads the new price under the same identity.
@@ -491,7 +491,7 @@ async fn route_options_reach_the_announced_route() {
 	let repriced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&repriced).await.route;
 	assert_eq!(info.cost, 4);
-	assert_eq!(Some(info.identity), route.identity());
+	assert_eq!(info.identity, route.identity());
 
 	route.broadcast().close().unwrap();
 }
@@ -515,7 +515,7 @@ async fn route_options_name_an_identity_or_refuse() {
 			},
 		)
 		.unwrap();
-	let served = route.identity().unwrap();
+	let served = route.identity();
 	assert_eq!(served.text(), "cam");
 	assert!(!served.is_minted());
 	assert_eq!(next_announced(&announced).await.route.identity, served);
@@ -553,7 +553,7 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 	let following = consumer.follow("identity-route".into(), None).unwrap();
 	let first = origin.route("identity-route".into(), Default::default()).unwrap();
 	let announce = next_announced(&announced).await;
-	assert_eq!(Some(announce.route.identity), first.identity());
+	assert_eq!(announce.route.identity, first.identity());
 	following.available().await.unwrap().unwrap();
 
 	// A new run of the same publisher is a new route with its own identity: followers
@@ -571,7 +571,7 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(announce.route.identity, first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 
@@ -1497,7 +1497,20 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		audio_init(MoqAudioFormat::opus(), opus_head()),
 	)
 	.unwrap();
-	let track = subscribe(&broadcast, "mic").await;
+	// No lateness limit: the default skips a finished newest group once the FFI runtime's real
+	// clock passes its 100 ms span, which a reader slowed by load can reach before it reads.
+	let track = broadcast
+		.consume()
+		.unwrap()
+		.subscribe_track(
+			"mic".into(),
+			Some(MoqSubscription {
+				delay: MoqDelay { min: None, max: None },
+				ranges: None,
+			}),
+		)
+		.await
+		.unwrap();
 
 	// TOC config 1, code 0: one 20 ms SILK frame.
 	let packet = vec![1 << 3, 0, 0];
@@ -2424,7 +2437,7 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			backend: crate::video::MoqVideoEncoderBackend::Software,
+			backend: Some(crate::video::MoqVideoEncoderBackend::Software),
 		},
 		track,
 		bandwidth: None,
@@ -4609,7 +4622,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 			}
 		}
 	}
-	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
+	assert_eq!(wait_live(&announced, true).await.route.identity, route.identity());
 
 	route.withdraw().unwrap();
 	wait_live(&announced, false).await;
@@ -4622,7 +4635,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 
 	// Announcing again brings the same stream back.
 	route.announce().unwrap();
-	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
+	assert_eq!(wait_live(&announced, true).await.route.identity, route.identity());
 	kio::clock::timeout(TIMEOUT, consumer.request("live".into(), None))
 		.await
 		.expect("timed out requesting the reannounced broadcast")
@@ -4890,7 +4903,7 @@ async fn video_raw_publish_consume() {
 				join: None,
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5019,7 +5032,7 @@ async fn video_decode_frame_ownership() {
 				bitrate: None,
 				join: None,
 				// Software so the encode is deterministic everywhere.
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5173,7 +5186,7 @@ async fn video_decode_start() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5299,7 +5312,7 @@ async fn video_raw_publish_from_many_threads() {
 				// encoder opened at, which openh264 requires.
 				bitrate: Some(1_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: None,
 			bandwidth: None,
@@ -5382,7 +5395,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
-		backend: MoqVideoEncoderBackend::Software,
+		backend: Some(MoqVideoEncoderBackend::Software),
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -5952,12 +5965,14 @@ async fn dynamic_broadcast_request() {
 	let job = request.route(hidden()).unwrap();
 	let served = job.broadcast();
 	let track = served.publish_track("status".into(), Some(timed_info())).unwrap();
-	// Only announce answers the requester, under the claim's identity and after admission.
-	let identity = job.identity().unwrap();
+	// Only announce answers the requester, under the job's own identity and after admission.
+	let identity = job.identity();
+	let routing = dynamic.identity();
+	assert_ne!(identity, routing, "the job took the claim's identity");
 	job.announce().unwrap();
 	// A re-price keeps the identity the answer was announced under.
 	job.set_cost(7).unwrap();
-	assert_eq!(job.identity(), Some(identity.clone()));
+	assert_eq!(job.identity(), identity);
 	assert!(matches!(request.path(), Err(MoqError::AlreadyResponded)));
 
 	let broadcast = kio::clock::timeout(TIMEOUT, requesting)
@@ -5983,12 +5998,12 @@ async fn dynamic_broadcast_request() {
 	assert_eq!(frame.payload, payload);
 	assert_eq!(micros(frame.timestamp), 20_000);
 
-	// The job carried the claim's identity, and its end moves the claim on.
-	assert_eq!(dynamic.identity(), identity);
+	// The job's end leaves the claim's identity as it is.
 	track.finish().unwrap();
 	served.close().unwrap();
 	job.cancel();
-	assert_ne!(dynamic.identity(), identity);
+	assert_eq!(job.identity(), identity);
+	assert_eq!(dynamic.identity(), routing);
 }
 
 /// A prefix serves requests beneath it; cancelling the handle
@@ -8714,7 +8729,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoEncoderBackend::Software),
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -8775,7 +8790,7 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoEncoderBackend::Software),
 		},
 	)
 }
@@ -11279,15 +11294,11 @@ async fn subscribe_meta_reads_headers() {
 		.unwrap()
 		.expect("a group");
 	assert_eq!(read.start(), 0);
-	assert_eq!(read.index(), 0);
 	let mut headers = Vec::new();
 	while let Some(header) = kio::clock::timeout(TIMEOUT, read.next_header()).await.unwrap().unwrap() {
 		headers.push((header.size, micros(header.timestamp)));
-		assert_eq!(read.index(), headers.len() as u64);
 	}
 	assert_eq!(headers, [(3, 0), (0, 1)]);
-	read.cancel();
-	assert_eq!(read.index(), 2);
 
 	track.finish().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();

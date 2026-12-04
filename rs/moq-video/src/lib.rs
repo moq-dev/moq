@@ -103,6 +103,9 @@ mod worker;
 #[cfg(target_os = "windows")]
 mod mf;
 
+#[cfg(apple)]
+mod vt;
+
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 mod v4l2;
 

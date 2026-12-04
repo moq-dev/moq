@@ -12,7 +12,8 @@ no wildcard, so `foo/**`, `**`, and `cam-*` are refused. Tokens, a parsed key's
 scope, `Key.public`, and `GrantSchema`'s output spell each prefix as the subtree
 pattern releases before 0.22 read, `foo/**` or `**`, and read that spelling back. A role is an `Access`:
 its prefixes, or `{"path": [...], "rate": bps}` with a bitrate cap, read and
-written as it is.
+written as it is. A grant's `publish` is a `Publish`, whose object form may also name
+`exclude_hidden` prefixes beneath which the session publishes no hidden path.
 
 ## Installation
 
@@ -55,10 +56,10 @@ or as a CLI, which writes base64url-encoded JSON with a random `kid`, as `moq au
 moq-auth generate --out key.jwk
 ```
 
-The default is HS256, you can choose other algorithms with `--algorithm`:
+The default is HS256, you can choose other algorithms with `--algorithm`. Prefer `ES384` for asymmetric keys, since `ES256` and `EdDSA` rely on 256-bit curves:
 
 ```bash
-moq-auth generate --out key.jwk --algorithm ES256
+moq-auth generate --out key.jwk --algorithm ES384
 ```
 
 ### Signing

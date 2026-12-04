@@ -33943,35 +33943,44 @@ mod test {
 		drop((group, next, producer));
 	}
 
+	#[cfg(feature = "async")]
+	const FETCH_REFRESH_PAYLOAD: usize = 3_000;
+	// Hold three complete groups so pressure starts on the append after the fetch.
+	#[cfg(feature = "async")]
+	const FETCH_REFRESH_CAPACITY: u64 = 3 * (cache::ENTRY_OVERHEAD + FETCH_REFRESH_PAYLOAD as u64);
+
 	/// A FETCH cache hit refreshes the group's access time: anything accessed more
 	/// recently than the pool-wide average is protected, so the eviction walk skips
 	/// it and evicts a never-read group instead, even one that arrived later.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn fetch_refresh_survives_eviction() {
-		let (mut producer, _pool) = pooled_producer(11_000);
+		let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
 		let consumer = producer.consume();
 
-		finished_group(&mut producer, 3_000); // seq 0
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 0
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 1
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 1
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 2
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 2
 		elapse(&producer, Duration::from_millis(500));
 
 		// FETCH seq 0: the cache hit lifts its access time above the average.
 		let mut fetched = consumer.fetch_group(0, None).await.unwrap();
-		assert_eq!(fetched.read_frame().await.unwrap().unwrap().payload.len(), 3_000);
 		elapse(&producer, Duration::from_millis(500));
 
 		// Pressure: seq 0 is first in eviction order but freshly accessed, so it
 		// rotates to the back and the never-read seq 1 dies instead.
-		finished_group(&mut producer, 3_000); // seq 3
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 3
 		elapse(&producer, Duration::from_secs(1));
-		finished_group(&mut producer, 3_000); // seq 4
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 4
 
 		assert!(consumer.peek_group(0).is_some(), "refreshed group survives");
 		assert!(consumer.peek_group(1).is_none(), "unread group is evicted instead");
+		assert_eq!(
+			fetched.read_frame().await.unwrap().unwrap().payload.len(),
+			FETCH_REFRESH_PAYLOAD
+		);
 	}
 
 	/// A consumer holding an evicted group surfaces the eviction, not a hang or a
@@ -34673,22 +34682,22 @@ mod test {
 	}
 
 	/// A FETCH hit within the same coarse clock tick still protects the group: the
-	/// refresh stamps one tick ahead, so it reads strictly newer than the mean.
+	/// read outranks the writes at that tick, so it reads strictly newer than the mean.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn same_tick_fetch_protects() {
 		// No time advances at all: every timestamp lands in the same tick.
-		let (mut producer, _pool) = pooled_producer(11_000);
+		let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
 		let consumer = producer.consume();
 
-		finished_group(&mut producer, 3_000); // seq 0
-		finished_group(&mut producer, 3_000); // seq 1
-		finished_group(&mut producer, 3_000); // seq 2
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 0
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 1
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 2
 
 		consumer.fetch_group(0, None).await.unwrap();
 
-		finished_group(&mut producer, 3_000); // seq 3
-		finished_group(&mut producer, 3_000); // seq 4
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 3
+		finished_group(&mut producer, FETCH_REFRESH_PAYLOAD); // seq 4
 
 		assert!(consumer.peek_group(0).is_some(), "same-tick refresh protects");
 		assert!(consumer.peek_group(1).is_none(), "the unread group dies instead");

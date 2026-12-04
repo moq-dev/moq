@@ -3195,7 +3195,8 @@ impl Subscriber {
 		broadcast: broadcast::Requests,
 		route: Option<kio::Consumer<()>>,
 	) {
-		let mut run = RunBroadcast::new(self.clone(), path, source, broadcast, route);
+		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast);
+		let mut run = RunBroadcast::new(self.clone(), path, source, handlers, route);
 		kio::wait(|waiter| kio::Task::poll(&mut run, waiter)).await
 	}
 
@@ -3393,9 +3394,10 @@ impl kio::Task for RunRoute {
 				this.origin.create_source(requested.clone(), validity),
 				false,
 			);
-			// The handler exists before the requester sees the source, so a track it asks
-			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
-			let dynamic = source.requests();
+			// The handlers exist before the requester sees the source, so what it asks
+			// for before `RunBroadcast` first polls queues instead of failing `NotFound`,
+			// and its listing waits for the peer's.
+			let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 			request.serve(&*source);
 
 			// The namespace's token closes the source as it is retracted. If it was
@@ -3413,9 +3415,9 @@ impl kio::Task for RunRoute {
 			}
 
 			let mut this = this.clone();
-			this.validity = dynamic.validity().clone();
+			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, dynamic, route));
+				.push(RunBroadcast::new(this, requested, source, handlers, route));
 		}
 	}
 }
@@ -3443,20 +3445,16 @@ impl RunBroadcast {
 		this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
-		broadcast: broadcast::Requests,
+		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
-		let lister = std::sync::Arc::new(
-			broadcast
-				.lister()
-				.expect("only the source answers its broadcast's listings"),
-		);
+		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
 			path,
 			source,
-			datagrams: broadcast.datagrams(),
-			broadcast,
+			datagrams: handlers.datagrams,
+			broadcast: handlers.tracks,
 			route,
 			subscribes: TaskSet::owned(),
 			lister,

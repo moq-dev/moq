@@ -1651,10 +1651,12 @@ int main()
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, true);
-		void *source = createSource();
+		// Before createSource, since the catalog may blank before it returns.
 		const int blanks = g_blank_calls;
+		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
-		CHECK(g_blank_calls > blanks);
+		// One blank for dialing, at least one for the missing video.
+		CHECK(g_blank_calls >= blanks + 2);
 		CHECK(g_output_frames == 0);
 		destroySource(source);
 	}
@@ -1817,9 +1819,17 @@ int main()
 	// A connect that fails blanks the source and leaves nothing pending.
 	{
 		reset(BAD_URL);
-		void *source = createSource();
 		const int blanks = g_blank_calls;
-		CHECK(WaitFor([&] { return g_blank_calls > blanks; }));
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		// The failure may land before createSource returns, so wait on its effect: it
+		// drops the connection and blanks under the same lock.
+		CHECK(WaitFor([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return !ctx->connection;
+		}));
+		// One blank for dialing, one for the failure.
+		CHECK(g_blank_calls == blanks + 2);
 		destroySource(source);
 	}
 	report("connect failure");

@@ -872,10 +872,12 @@ impl RouteOptions {
 		self
 	}
 
-	/// The route metadata these options advertise, under `identity` at `epoch`.
-	/// The price and credential to advertise, naming no identity.
+	/// The route metadata these options advertise: the price, the credential, and the
+	/// identity they name, if any.
 	fn info(&self) -> RouteInfo {
 		RouteInfo {
+			identity: self.identity.as_ref().map(|(identity, _)| identity.clone()),
+			epoch: self.identity.as_ref().map_or(0, |(_, epoch)| *epoch),
 			cost: self.cost,
 			auth: self.auth.clone(),
 			..RouteInfo::new()
@@ -1553,9 +1555,6 @@ struct RouteEntry {
 	/// How many segments [`Self::prefix`] lies beneath the prefix it was announced at,
 	/// which [`Lane::above`] already counts: what an update adds to the route it is given.
 	below: u8,
-	/// Every prefix the announcement is filed at, this one included: one claim, whose
-	/// identity moves to a fresh one at each together (see [`OriginState::advance`]).
-	filed: Arc<[Path]>,
 	/// The absolute subtrees the announcing producer may not serve, even beneath
 	/// a covering prefix.
 	excluded: Arc<[Path]>,
@@ -1590,6 +1589,9 @@ struct RouteEntry {
 	/// serves content on demand (a [`Claim`]). `None` for an advertise-only
 	/// announcement ([`Producer::announce`]) and for a local broadcast.
 	server: Option<kio::Shared<ServeState>>,
+	/// The queue of the claim whose request this exact route answers, when it is a job's
+	/// ([`Request::route`]). See [`AnnounceProducer::inverts`].
+	job: Option<kio::Shared<ServeState>>,
 	/// The broadcast published on this origin at exactly `prefix`, when the
 	/// entry is one: requests resolve to it directly, and the newest one at a
 	/// path wins through [`route_order`].
@@ -1605,12 +1607,6 @@ struct RouteEntry {
 	/// The route layer let go of the claim this entry follows through another of its
 	/// copies, whose own retraction is on its way. See [`Claim::retire`].
 	retired: bool,
-	/// Whether the job routes answering this prefix route take its identity, which it
-	/// minted rather than was given: their readers continue on the job's route. It moves
-	/// to a fresh one as each job carrying it stops serving; see [`OriginState::advance`].
-	lends: bool,
-	/// The prefix route, by prefix and id, whose identity this job's route took.
-	lent: Option<(Path, u64)>,
 }
 
 impl RouteEntry {
@@ -1782,6 +1778,11 @@ pub(super) struct ServeState {
 	// Set when the announcement is retracted or the origin tears down: new requests
 	// fail immediately and the handler observes the end instead of parking forever.
 	closed: bool,
+
+	// Whether an application handles the requests, which may answer one with a broadcast
+	// published on this origin under that broadcast's own identity: such a claim never asks
+	// its handler while one of those wins the path. See [`Claim::poll_requested`].
+	publishing: bool,
 }
 
 /// Key of a remotely-served front: the absolute path and the requester's
@@ -2712,30 +2713,20 @@ impl Producer {
 			edges: self.edges.clone(),
 		};
 		let source = info.produce().with_stats(ingress);
-		// A job's route naming no identity takes its prefix route's, held in the table
-		// until it first announces; see [`Request::route`].
-		let lender = request
-			.as_ref()
-			.filter(|_| options.identity.is_none())
-			.map(|request| request.home.clone());
-		let identity = match (&options.identity, &lender) {
-			(None, None) => Some((Identity::random(), 0)),
-			(named, _) => named.clone(),
-		};
 		let entry = announcing.announce(
-			RouteInfo {
-				identity: identity.as_ref().map(|(identity, _)| identity.clone()),
-				epoch: identity.as_ref().map_or(0, |(_, epoch)| *epoch),
-				..options.info()
-			},
+			options.info(),
 			Serving {
 				server: None,
+				job: request.as_ref().map(|request| request.home.clone()),
 				source: Some(source.consume()),
 				advertised: false,
-				lends: false,
 			},
-			lender.as_ref(),
 		)?;
+		// A job priced above its claim at the claim's own path would lose that path to it;
+		// refused here, the request drops and its requesters are refused.
+		if request.is_some() {
+			entry.priced(options.cost)?;
+		}
 		let hidden = options.hidden;
 		let control = RouteControl::new(options, &entry, request);
 		let route = Route {
@@ -2807,11 +2798,10 @@ impl Producer {
 			route,
 			Serving {
 				server: None,
+				job: None,
 				source: None,
 				advertised: true,
-				lends: false,
 			},
-			None,
 		)
 	}
 
@@ -2897,13 +2887,10 @@ impl Producer {
 	/// knows its broadcasts creates each one's exact route with [`Self::route`]
 	/// instead, so subscribers can enumerate them.
 	///
-	/// Unless `options` names an identity, the route lends the one it mints to the exact
-	/// routes answering its requests, so a reader that resolved a path through it
-	/// continues on that path's answer rather than restarting. Once an exact route holding
-	/// the lent identity stops serving it (withdrawn, closed, or renamed), this route moves
-	/// to a fresh identity, as a restarted job's keys are another stream: see
-	/// [`Claim::identity`]. A claim naming a stable identity lends nothing, and its
-	/// answers each mint their own.
+	/// The claim keeps its identity, minted unless `options` names one, for as long as it
+	/// lives: the exact routes answering its requests each carry their own, so a job that
+	/// ends and restarts is a new stream at its path without touching the claim or its
+	/// other paths. See [`Request::route`].
 	///
 	/// The claim is priced, credentialed and shown like an exact route. It is visible
 	/// for as long as the returned [`Claim`] (and every clone) lives, unless withdrawn.
@@ -2911,16 +2898,8 @@ impl Producer {
 	/// The prefix must overlap this producer's scope. Individual requests remain
 	/// authoritative and are refused when the scope does not cover them.
 	pub fn claim(&self, prefix: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Claim, Error> {
-		// A minted identity lives in the table, which moves it on as its jobs end; see
-		// [`OriginState::advance`].
-		let info = RouteInfo {
-			identity: options.identity.as_ref().map(|(identity, _)| identity.clone()),
-			epoch: options.identity.as_ref().map_or(0, |(_, epoch)| *epoch),
-			..options.info()
-		};
 		let advertised = !options.hidden;
-		let lends = options.identity.is_none();
-		self.serving_route(prefix, info, Some(self.clone()), advertised, lends, options)
+		self.serving_route(prefix, options.info(), Some(self.clone()), advertised, options)
 	}
 
 	/// Land a peer's route with its wire metadata.
@@ -2938,7 +2917,7 @@ impl Producer {
 			auth: info.auth.clone(),
 			identity: Some((identity, info.epoch)),
 		};
-		self.serving_route(prefix, info, None, true, false, options)
+		self.serving_route(prefix, info, None, true, options)
 	}
 
 	fn serving_route(
@@ -2947,21 +2926,29 @@ impl Producer {
 		info: RouteInfo,
 		publisher: Option<Producer>,
 		advertised: bool,
-		lends: bool,
 		options: RouteOptions,
 	) -> Result<Claim, Error> {
-		let announcing = Announcing::new(self, prefix)?;
+		let mut announcing = Announcing::new(self, prefix)?;
+		// A handle's priority ranks the link a session lands its routes through, never a claim
+		// created here: that would outrank the jobs answering it, which an exact route never
+		// takes, and keep winning their paths.
+		if publisher.is_some() {
+			announcing.priority = Priority::default();
+		}
 		let serve = kio::Shared::<ServeState>::default();
-		serve.lock().requests.add_handler();
+		{
+			let mut state = serve.lock();
+			state.requests.add_handler();
+			state.publishing = publisher.is_some();
+		}
 		let announcement = announcing.announce(
 			info,
 			Serving {
 				server: Some(serve.clone()),
+				job: None,
 				source: None,
 				advertised,
-				lends,
 			},
-			None,
 		)?;
 		let control = RouteControl::new(options, &announcement, None);
 		// A session's route outlives nothing it was given: dropping it means the session lost it.
@@ -3176,14 +3163,8 @@ impl Announcing {
 		})
 	}
 
-	/// Insert the route. A job's route naming no identity reads as its `lender`'s, the
-	/// prefix route its request came through, until it binds one as it announces.
-	fn announce(
-		&self,
-		route: RouteInfo,
-		serving: Serving,
-		lender: Option<&kio::Shared<ServeState>>,
-	) -> Result<AnnounceProducer, Error> {
+	/// Insert the route.
+	fn announce(&self, route: RouteInfo, serving: Serving) -> Result<AnnounceProducer, Error> {
 		debug_assert!(
 			!route.hops.contains(&self.hop),
 			"announce called with a looping hop chain",
@@ -3198,25 +3179,19 @@ impl Announcing {
 
 		// A handle that names no identity serves one of its own.
 		let minted = route.identity.clone().unwrap_or_else(Identity::random);
-		let filed: Arc<[Path]> = self.prefixes.iter().map(|(prefix, ..)| prefix.clone()).collect();
 		let mut entries = Vec::with_capacity(self.prefixes.len());
 		for (prefix, below) in &self.prefixes {
 			shared.reannounced(prefix, &route.hops);
 			let id = shared.next_route;
 			shared.next_route += 1;
 			let stale = shared.withdrawn_through(prefix, &route.hops);
-			let (identity, epoch) = match lender.and_then(|server| shared.lender(prefix, server)) {
-				Some(lent) => (lent.identity, lent.epoch),
-				None => (minted.clone(), route.epoch),
-			};
 			shared.routes.insert(RouteEntry {
 				id,
 				since: id,
-				identity,
-				epoch,
+				identity: minted.clone(),
+				epoch: route.epoch,
 				prefix: prefix.clone(),
 				below: *below,
-				filed: filed.clone(),
 				excluded: self.excluded.clone(),
 				hidden: self.hidden.clone(),
 				hops: route.hops.clone(),
@@ -3235,12 +3210,11 @@ impl Announcing {
 				draining: route.draining,
 				available: route.available,
 				server: serving.server.clone(),
+				job: serving.job.clone(),
 				source: serving.source.clone(),
 				advertised: serving.advertised,
 				stale,
 				retired: false,
-				lends: serving.lends,
-				lent: None,
 			});
 			shared.sync_route(prefix, Gone::End);
 			entries.push((prefix.clone(), id));
@@ -3263,10 +3237,9 @@ impl Announcing {
 /// What a route entry serves and whether cursors see it.
 struct Serving {
 	server: Option<kio::Shared<ServeState>>,
+	job: Option<kio::Shared<ServeState>>,
 	source: Option<broadcast::Consumer>,
 	advertised: bool,
-	/// Whether the job routes answering it take its identity; see [`RouteEntry::lends`].
-	lends: bool,
 }
 
 /// An exact route on an origin: one path, owning the broadcast published there.
@@ -3341,31 +3314,18 @@ struct RouteState {
 /// announces, withdrawals and re-prices land in order.
 struct RouteControl {
 	options: RouteOptions,
-	/// The identity and epoch the route advertises, as last seen when [`Self::held`].
+	/// The identity and epoch the route advertises.
 	identity: (Identity, u64),
-	/// Whether the table entry holds the identity: a prefix route that lends its own, which
-	/// moves on as its jobs end (see [`OriginState::advance`]), or a job's route taking one
-	/// from it. An update then names none, leaving the entry's as it is.
-	held: bool,
-	/// Whether a job's route read its identity before it first announced: it then announces
-	/// under that one or not at all, so whatever was built from it, such as a signer, stays
-	/// valid.
-	bound: bool,
-	/// The request a job's route answers when it first announces.
+	/// The request a job's route releases when it first announces.
 	request: Option<Request>,
 }
 
 impl RouteControl {
 	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<Request>) -> Self {
-		let held = options.identity.is_none();
-		let identity = announcement
-			.identity(None)
-			.expect("a route just inserted has its entries");
+		let identity = announcement.identity().expect("a route just inserted has its entries");
 		Self {
 			options,
 			identity,
-			held,
-			bound: false,
 			request,
 		}
 	}
@@ -3374,7 +3334,7 @@ impl RouteControl {
 	fn info(&self) -> RouteInfo {
 		let (identity, epoch) = &self.identity;
 		RouteInfo {
-			identity: (!self.held).then(|| identity.clone()),
+			identity: Some(identity.clone()),
 			epoch: *epoch,
 			..self.options.info()
 		}
@@ -3399,15 +3359,7 @@ impl RouteState {
 impl RouteState {
 	/// See [`Route::identity`] and [`Claim::identity`].
 	fn identity(&self) -> Identity {
-		let mut control = self.control.lock();
-		if control.held && !control.bound {
-			let lender = control.request.as_ref().map(|request| &request.home);
-			if let Some(current) = self.announcement.identity(lender) {
-				control.identity = current;
-			}
-			control.bound = control.request.is_some();
-		}
-		control.identity.0.clone()
+		self.control.lock().identity.0.clone()
 	}
 
 	/// See [`Route::withdraw`] and [`Claim::withdraw`].
@@ -3429,7 +3381,8 @@ impl RouteState {
 		update(&mut control.options);
 		// One rollback for both failures: closed before the check, or between it and the update.
 		let result = match self.announcement.is_live() {
-			Ok(true) => self.announcement.update_if(control.info(), None, |_| true).map(drop),
+			Ok(true) => self.announcement.update_if(control.info(), |_| true).map(drop),
+			Ok(false) if control.options.cost != previous.cost => self.announcement.priced(control.options.cost),
 			Ok(false) => Ok(()),
 			Err(err) => Err(err),
 		};
@@ -3447,12 +3400,7 @@ impl Route {
 	}
 
 	/// The stream this route serves, minted when it was created unless
-	/// [`RouteOptions::with_identity`] named one.
-	///
-	/// A job's route ([`Request::route`]) naming none takes its claim's current one when it
-	/// first announces, or when this reads it first. Read before announcing, it is the one
-	/// the job announces under, and [`Self::announce`] fails with [`Error::Unroutable`] once
-	/// the claim has moved past it.
+	/// [`RouteOptions::with_identity`] named one, and fixed for the route's life.
 	pub fn identity(&self) -> Identity {
 		self.state.identity()
 	}
@@ -3460,31 +3408,23 @@ impl Route {
 	/// Make the route visible, or keep it so. Idempotent.
 	///
 	/// Visible to local consumers before it returns. A job's route ([`Request::route`])
-	/// also answers the requesters waiting on its path.
+	/// also releases the requesters waiting on its path through the claim, which resolve
+	/// it afresh: onto this route, under its own identity, unless pinned to the claim's.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
 	/// [`Driver`] was dropped, and with [`Error::Unroutable`], announcing nothing, when a
-	/// job's request was released or its claim retracted meanwhile, or when the job read
-	/// its [`identity`](Self::identity) and its claim has moved past it since: that route
-	/// can never announce. In that last case the request goes back to the claim's handler,
-	/// its requesters still waiting.
+	/// job's request was released or its claim retracted meanwhile: that route can never
+	/// announce. A job's route priced above its visible claim at the claim's own path (see
+	/// [`Request::route`]) fails the same way, and its first announce can never be retried.
 	pub fn announce(&self) -> Result<(), Error> {
 		let mut control = self.state.control.lock();
 		let info = control.info();
-		let Some(mut request) = control.request.take() else {
-			return self.state.announcement.update_if(info, None, |_| true).map(|_| ());
+		let Some(request) = control.request.take() else {
+			return self.state.announcement.update_if(info, |_| true).map(|_| ());
 		};
-		let bound = std::mem::take(&mut control.bound).then(|| control.identity.0.clone());
-		let mut moved = false;
-		let answer = self.broadcast.consume();
-		let mut resolved = None;
-		// Answered under the table lock that every release takes first, so the route
-		// lands only for a request still pending and no release can slip in between.
-		// A job's route naming no identity takes its claim's current one as it lands, so
-		// whatever resolved through the claim for the path continues on it rather than
-		// restarting.
-		let lender = control.held.then_some(&request.home);
-		let admitted = self.state.announcement.update_if(info, lender, |table| {
+		// Taken under the table lock that every release takes first, so the route lands
+		// only for a request still pending and no release can slip in between.
+		let admitted = self.state.announcement.update_if(info, |table| {
 			// The claim's entries leave the table before its retraction releases the
 			// request, so one gone from it no longer answers, even before that release.
 			let home = table.routes.covering(&request.path).any(|entry| {
@@ -3493,44 +3433,25 @@ impl Route {
 					.as_ref()
 					.is_some_and(|server| server.is_clone(&request.home))
 			});
-			if !home {
-				return false;
-			}
-			// A job that read its identity announces under it or not at all. A claim that
-			// lends nothing never moves, and one no longer serving released the request.
-			if let Some(bound) = &bound
-				&& table
-					.lender(&request.path, &request.home)
-					.is_some_and(|lent| lent.identity != *bound)
-			{
-				moved = true;
-				return false;
-			}
-			// The exact route owns this answer's availability. Caching it under the
-			// claim would keep serving it after this route is withdrawn.
-			resolved = request
-				.home
-				.lock()
-				.take(&request.path, &request.producer)
-				.map(|()| Ok(answer));
-			resolved.is_some()
+			home && request.home.lock().take(&request.path, &request.producer).is_some()
 		});
-		let Some(resolved) = resolved.filter(|_| matches!(admitted, Ok(true))) else {
+		if !matches!(admitted, Ok(true)) {
 			// A failed answer can never announce. Retracted under the control lock, as
 			// `ended` does, so a clone's racing announce finds the entries gone rather than
 			// advertising through the ordinary branch now that the request is taken.
 			self.state.announcement.retract(Retract::Ended);
 			drop(control);
-			// The claim moved past the identity the job read: its requesters wait on for
-			// the handler to prepare the job again under the new one.
-			request.requeue = moved;
 			drop(request);
 			return Err(admitted.err().unwrap_or(Error::Unroutable));
-		};
+		}
 		drop(control);
-		// Woken outside every lock: a front re-entering the table must not find it held.
+		// The claim's identity is not this route's, so the claim never answers with it: that
+		// would hand its requesters another stream than the one they resolved. Released
+		// instead, and outside every lock, since a front re-entering the table must not find
+		// it held: an unpinned front no longer finds the claim winning the path, so it asks
+		// this route, while one pinned to the claim's identity ends.
 		if let Ok(mut pending) = request.producer.write() {
-			pending.resolved.get_or_insert(resolved);
+			pending.resolved.get_or_insert(Err(Error::Unroutable));
 		}
 		Ok(())
 	}
@@ -3553,7 +3474,9 @@ impl Route {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped.
+	/// [`Driver`] was dropped, and with [`Error::Unroutable`], keeping the old price, when a
+	/// job's route would cost more than its visible claim at the claim's own path (see
+	/// [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
 		self.state.change(|options| options.cost = cost)
@@ -3582,7 +3505,6 @@ impl Route {
 		match &info.identity {
 			Some(identity) => {
 				control.identity = (identity.clone(), info.epoch);
-				control.held = false;
 			}
 			None => {
 				info.identity = Some(control.identity.0.clone());
@@ -3591,16 +3513,13 @@ impl Route {
 		}
 		control.options.cost = info.cost;
 		control.options.auth = info.auth.clone();
-		self.state.announcement.update_if(info, None, |_| true).map(|_| ())
+		self.state.announcement.update_if(info, |_| true).map(|_| ())
 	}
 }
 
 impl Claim {
 	/// The stream this claim serves, minted when it was created unless
-	/// [`RouteOptions::with_identity`] named one.
-	///
-	/// Unnamed, it can change: the claim moves to a fresh identity each time an answer
-	/// holding its current one ends. See [`Producer::claim`].
+	/// [`RouteOptions::with_identity`] named one. A session's claim follows its peer's.
 	pub fn identity(&self) -> Identity {
 		self.state.identity()
 	}
@@ -3608,13 +3527,12 @@ impl Claim {
 	/// Make the claim visible, or keep it so. Idempotent. Visible to local consumers
 	/// before it returns.
 	///
-	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped.
+	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
+	/// [`Error::Unroutable`], staying hidden, when it would cost less than a visible job's
+	/// route at the claim's own path (see [`Request::route`]).
 	pub fn announce(&self) -> Result<(), Error> {
 		let control = self.state.control.lock();
-		self.state
-			.announcement
-			.update_if(control.info(), None, |_| true)
-			.map(|_| ())
+		self.state.announcement.update_if(control.info(), |_| true).map(|_| ())
 	}
 
 	/// Hide the claim from everyone, local and remote alike, keeping its identity:
@@ -3633,7 +3551,9 @@ impl Claim {
 	/// A visible claim changes in place, as an update to its readers; a hidden one
 	/// keeps the price for when it next announces.
 	///
-	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped.
+	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
+	/// [`Error::Unroutable`], keeping the old price, when the claim would cost less than a
+	/// visible job's route at the claim's own path (see [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
 		self.state.change(|options| options.cost = cost)
@@ -3654,33 +3574,50 @@ impl Claim {
 	/// claim is retracted or the origin's [`Driver`] was dropped, so handler loops end.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_requested(&self, waiter: &kio::Waiter) -> Poll<Option<Request>> {
-		let mut state = ready!(self.server.poll(waiter, |state| {
-			if state.closed || state.requests.has_queued() {
-				Poll::Ready(())
-			} else {
-				Poll::Pending
+		loop {
+			let mut state = ready!(self.server.poll(waiter, |state| {
+				if state.closed || state.requests.has_queued() {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			}));
+
+			// The teardown already drained the queue, so there is nothing left to pop.
+			if state.closed {
+				return Poll::Ready(None);
 			}
-		}));
 
-		// The teardown already drained the queue, so there is nothing left to pop.
-		if state.closed {
-			return Poll::Ready(None);
+			let path = state.requests.pop().expect("predicate guaranteed a request");
+			// The popped request stays pending, so a repeat request in the window between
+			// hand-off and answer coalesces onto it instead of re-invoking the handler. The
+			// producer is a shared clone; answering or dropping the `Request` removes the
+			// entry. This mirrors how `poll_requested_track` keeps a served track
+			// discoverable via the weak cache across the same window.
+			let producer = state.requests.get(&path).expect("popped key must be pending").clone();
+			drop(state);
+			let request = Request {
+				path,
+				producer,
+				home: self.server.clone(),
+				publisher: self.publisher.clone(),
+			};
+			if self.publisher.is_some() && self.publishes(&request.path) {
+				// Only a request pinned to this claim's identity reaches it while a broadcast
+				// this origin publishes wins the path, such as the job answering it: that
+				// stream is not the claim's, so the claim refuses rather than start another.
+				request.reject(Error::Unroutable);
+				continue;
+			}
+			return Poll::Ready(Some(request));
 		}
+	}
 
-		let path = state.requests.pop().expect("predicate guaranteed a request");
-		// The popped request stays pending, so a repeat request in the window between
-		// hand-off and answer coalesces onto it instead of re-invoking the handler. The
-		// producer is a shared clone; answering or dropping the `Request` removes the
-		// entry. This mirrors how `poll_requested_track` keeps a served track
-		// discoverable via the weak cache across the same window.
-		let producer = state.requests.get(&path).expect("popped key must be pending").clone();
-		Poll::Ready(Some(Request {
-			path,
-			producer,
-			home: self.server.clone(),
-			publisher: self.publisher.clone(),
-			requeue: false,
-		}))
+	/// Whether a broadcast this origin publishes under another identity wins `path`. Read
+	/// without the queue's lock, which the table's is never taken under.
+	fn publishes(&self, path: &Path) -> bool {
+		let identity = self.state.identity();
+		publishes(&self.state.announcement.shared.read(), path, &identity)
 	}
 
 	/// The claim metadata as advertised, or `None` while hidden.
@@ -3713,7 +3650,6 @@ impl Claim {
 		let mut control = self.state.control.lock();
 		if let Some(identity) = &info.identity {
 			control.identity = (identity.clone(), info.epoch);
-			control.held = false;
 		}
 		control.options.cost = info.cost;
 		control.options.auth = info.auth.clone();
@@ -3796,21 +3732,13 @@ impl AnnounceProducer {
 	/// [`Error::Closed`] once the origin's [`Driver`] has been dropped.
 	#[cfg(any(feature = "async", test))]
 	pub fn update(&self, route: RouteInfo) -> Result<(), Error> {
-		self.update_if(route, None, |_| true).map(|_| ())
+		self.update_if(route, |_| true).map(|_| ())
 	}
 
 	/// [`Self::update`] once `admit` agrees, returning whether it did. `admit` runs
 	/// under the table lock, so nothing ordered after that lock (a release, a
 	/// retraction, the teardown) can change its answer before the route lands.
-	///
-	/// A job's route answering its request through `lender`, a prefix route that lends
-	/// its identity, takes that route's identity and epoch as of now.
-	fn update_if(
-		&self,
-		route: RouteInfo,
-		lender: Option<&kio::Shared<ServeState>>,
-		admit: impl FnOnce(&OriginState) -> bool,
-	) -> Result<bool, Error> {
+	fn update_if(&self, route: RouteInfo, admit: impl FnOnce(&OriginState) -> bool) -> Result<bool, Error> {
 		let mut shared = self.shared.lock();
 		if shared.closed {
 			return Err(Error::Closed);
@@ -3822,6 +3750,9 @@ impl AnnounceProducer {
 		{
 			return Err(Error::Closed);
 		}
+		if self.inverts(&shared, route.cost) {
+			return Err(Error::Unroutable);
+		}
 		if !admit(&shared) {
 			return Ok(false);
 		}
@@ -3831,7 +3762,6 @@ impl AnnounceProducer {
 		for (prefix, id) in &self.entries {
 			shared.reannounced(prefix, &route.hops);
 			let stale = shared.withdrawn_through(prefix, &route.hops);
-			let lent = lender.and_then(|server| shared.lender(prefix, server));
 			let stamp = shared.next_route;
 			shared.next_route += 1;
 			// Each entry keeps its advertised prefix; only the metadata moves.
@@ -3845,30 +3775,17 @@ impl AnnounceProducer {
 				entry.identity.clone(),
 				entry.epoch,
 			);
-			let next = match &lent {
-				Some(lent) => Some((lent.identity.clone(), lent.epoch)),
-				None => route.identity.clone().map(|identity| (identity, route.epoch)),
-			};
-			let mut spent = None;
-			if let Some((identity, epoch)) = next {
-				if identity != entry.identity {
-					// Another stream: what its server was asked, or answered, for the old one
-					// is not its own. Under the table lock, so no front sees the new identity
-					// while an old answer can still land. A higher epoch of the same one
-					// continues it.
-					if let Some(server) = &entry.server {
-						released.extend(server.lock().renew());
-					}
-					// The identity it took stops serving here.
-					if entry.advertised {
-						spent = entry.lent.take().map(|lender| (lender, entry.identity.clone()));
-					}
+			if let Some(identity) = &route.identity {
+				// Another stream: what its server was asked, or answered, for the old one is
+				// not its own. Under the table lock, so no front sees the new identity while
+				// an old answer can still land. A higher epoch of the same one continues it.
+				if *identity != entry.identity
+					&& let Some(server) = &entry.server
+				{
+					released.extend(server.lock().renew());
 				}
-				entry.identity = identity;
-				entry.epoch = epoch;
-			}
-			if let Some(lent) = lent {
-				entry.lent = Some((lent.prefix, lent.id));
+				entry.identity = identity.clone();
+				entry.epoch = route.epoch;
 			}
 			entry.hops = route.hops.clone();
 			entry.stale = stale;
@@ -3895,9 +3812,6 @@ impl AnnounceProducer {
 				entry.since = stamp;
 			}
 			shared.sync_route(prefix, Gone::End);
-			if let Some(((lender, lender_id), identity)) = spent {
-				shared.advance(&lender, lender_id, &identity);
-			}
 			shared.prune_withdrawn(prefix);
 		}
 		// Under the table lock, as withdrawing and retracting clear it, so a racing one
@@ -3912,15 +3826,50 @@ impl AnnounceProducer {
 		Ok(true)
 	}
 
-	/// The identity and epoch the entries carry, or `None` once they are gone. A job's
-	/// route not yet announced reads its `lender`'s current one, which it would bind now.
-	fn identity(&self, lender: Option<&kio::Shared<ServeState>>) -> Option<(Identity, u64)> {
+	/// Whether advertising `cost` would price a job's route above its claim at the claim's
+	/// own path, or the claim below one of its live jobs there. Both rank in one tier, where
+	/// cost comes before a broadcast published here, so the claim would keep winning the path
+	/// its job answers and ask its handler for another job, on this origin and at every relay.
+	/// A job beneath a broader claim is more specific and wins whatever it costs.
+	fn inverts(&self, table: &OriginState, cost: Cost) -> bool {
+		self.entries.iter().any(|(prefix, id)| {
+			let Some(entry) = table.routes.entry(prefix, *id) else {
+				return false;
+			};
+			let depth = prefix.parts().count();
+			let mut at = table.routes.at(prefix).filter(|other| other.id != *id && other.live());
+			match (&entry.job, &entry.server) {
+				(Some(claim), _) => at.any(|other| {
+					other.server.as_ref().is_some_and(|server| server.is_clone(claim))
+						&& other.specificity() == depth
+						&& cost > other.cost
+				}),
+				(None, Some(server)) if entry.specificity() == depth => {
+					at.any(|other| other.job.as_ref().is_some_and(|claim| claim.is_clone(server)) && other.cost > cost)
+				}
+				_ => false,
+			}
+		})
+	}
+
+	/// Refuse `cost` with [`Error::Unroutable`] where it [inverts](Self::inverts) a job and its
+	/// claim, for a hidden route that keeps the price until it next announces, which checks again.
+	fn priced(&self, cost: Cost) -> Result<(), Error> {
+		let shared = self.shared.lock();
+		if shared.closed {
+			return Err(Error::Closed);
+		}
+		match self.inverts(&shared, cost) {
+			true => Err(Error::Unroutable),
+			false => Ok(()),
+		}
+	}
+
+	/// The identity and epoch the entries carry, or `None` once they are gone.
+	fn identity(&self) -> Option<(Identity, u64)> {
 		let shared = self.shared.lock();
 		let (prefix, id) = self.entries.first()?;
 		let entry = shared.routes.entry(prefix, *id)?;
-		if let Some(lent) = lender.and_then(|server| shared.lender(prefix, server)) {
-			return Some((lent.identity, lent.epoch));
-		}
 		Some((entry.identity.clone(), entry.epoch))
 	}
 
@@ -3983,11 +3932,7 @@ impl AnnounceProducer {
 			if let Some(server) = &entry.server {
 				released.extend(server.lock().renew());
 			}
-			let spent = entry.lent.take().map(|lender| (lender, entry.identity.clone()));
 			shared.sync_route(prefix, Gone::End);
-			if let Some(((lender, lender_id), identity)) = spent {
-				shared.advance(&lender, lender_id, &identity);
-			}
 		}
 		drop(shared);
 		drop(guard);
@@ -4039,11 +3984,6 @@ impl AnnounceProducer {
 				Retract::Ended | Retract::Withdrawn | Retract::Retired { ended: true } => Gone::End,
 			};
 			shared.sync_route(&entry.prefix, gone);
-			if entry.advertised
-				&& let Some((lender, lender_id)) = &entry.lent
-			{
-				shared.advance(lender, *lender_id, &entry.identity);
-			}
 			shared.prune_withdrawn(&entry.prefix);
 		}
 		drop(shared);
@@ -4823,6 +4763,15 @@ impl kio::Task for FrontServeRun {
 	}
 }
 
+/// Whether a broadcast published on this origin under another identity than `identity` wins
+/// `path`: a claim of `identity` is then asked only by a request pinned to it, which it cannot
+/// answer without starting a second stream there.
+fn publishes(table: &OriginState, path: &Path, identity: &Identity) -> bool {
+	table
+		.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+		.is_some_and(|winner| winner.local && winner.identity != *identity)
+}
+
 /// The route a front may serve from. `resolved` is the identity the front first
 /// resolved, once it has. Its routes serve one continuous key space, so any of them
 /// at its newest epoch may take over. The front stays until those routes go, even once
@@ -5295,16 +5244,20 @@ impl kio::Task for FrontServe {
 						}
 						Action::Request { route } => {
 							// The entry and what it serves.
-							let found = {
+							let (found, published) = {
 								let table = self.shared.read();
-								table
+								let found = table
 									.routes
 									.covering(&self.path)
 									.find(|entry| entry.id == route && entry.live())
 									.map(|entry| {
 										let identity = (entry.identity.clone(), entry.epoch);
 										(entry.source.clone(), entry.server.clone(), identity)
-									})
+									});
+								let published = found
+									.as_ref()
+									.is_some_and(|(_, _, (identity, _))| publishes(&table, &self.path, identity));
+								(found, published)
 							};
 							let Some((source, server, identity)) = found else {
 								self.events.push_back(Event::Resolved {
@@ -5335,11 +5288,13 @@ impl kio::Task for FrontServe {
 								continue;
 							};
 							let mut serve = server.lock();
-							if serve.closed {
-								// Retracted under us, or its handler dropped while the
-								// announcement stands: it cannot serve. A retraction
-								// leaves the table before it closes the server, so the
-								// table tells the two apart.
+							// Retracted under us, its handler dropped while the announcement
+							// stands, or an application claim asked while a broadcast this
+							// origin publishes wins the path (see [`Claim::poll_requested`]): it
+							// cannot serve.
+							if serve.closed || (serve.publishing && published) {
+								// A retraction leaves the table before it closes the
+								// server, so the table tells it apart.
 								drop(serve);
 								self.events.push_back(Event::Resolved {
 									route,
@@ -7174,62 +7129,6 @@ impl OriginState {
 		self.routes.best_route(path, horizon, excluded, only)
 	}
 
-	/// The prefix route `server` answers through for `path`, when it lends its identity to
-	/// the job routes answering its requests and its scope authorizes `path`.
-	fn lender(&self, path: &Path, server: &kio::Shared<ServeState>) -> Option<Lent> {
-		self.routes
-			.covering(path)
-			.find(|entry| {
-				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.is_clone(server))
-			})
-			.filter(|entry| entry.authorizes(path))
-			.map(|entry| Lent {
-				prefix: entry.prefix.clone(),
-				id: entry.id,
-				identity: entry.identity.clone(),
-				epoch: entry.epoch,
-			})
-	}
-
-	/// A job's route carrying `spent`, the identity it took from the prefix route `id` at
-	/// `prefix`, stopped serving it: that prefix route moves to a fresh identity.
-	///
-	/// One identity is one stream at each path, and the job's keys end with it. Were the
-	/// prefix route to keep the identity, its next answer for the path, a restarted job,
-	/// would splice a new key space into everything that holds the old one, and nothing
-	/// short of remembering every path it ever answered could tell. Under the table's lock,
-	/// with the job's retraction, so no request resolves the path through the old identity
-	/// in between. A prefix route already past `spent` has nothing to do.
-	///
-	/// A claim filed at several prefixes is one claim, so its route at each moves to the
-	/// same fresh identity.
-	fn advance(&mut self, prefix: &Path, id: u64, spent: &Identity) {
-		let Some(entry) = self.routes.entry(prefix, id) else {
-			return;
-		};
-		let Some(server) = entry.server.clone().filter(|_| entry.identity == *spent) else {
-			return;
-		};
-		let filed = entry.filed.clone();
-		let identity = Identity::random();
-		for at in filed.iter() {
-			let mut moved = false;
-			for entry in self.routes.at_mut(at) {
-				let same = entry.lends
-					&& entry.identity == *spent
-					&& (entry.server.as_ref()).is_some_and(|other| other.is_clone(&server));
-				if same {
-					entry.identity = identity.clone();
-					entry.epoch = 0;
-					moved = true;
-				}
-			}
-			if moved {
-				self.sync_route(at, Gone::End);
-			}
-		}
-	}
-
 	/// Whether `identity` still serves `path` as a request would resolve it now: the winning
 	/// route carries it, or, for a request `pinned` to it, a route of its own remains. The
 	/// rule [`Consumer::lookup`] resolves by.
@@ -7245,14 +7144,6 @@ impl OriginState {
 				.best_route(path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
 				.is_some()
 	}
-}
-
-/// A prefix route lending its identity, as [`OriginState::lender`] found it.
-struct Lent {
-	prefix: Path,
-	id: u64,
-	identity: Identity,
-	epoch: u64,
 }
 
 /// One-shot result of a dynamic broadcast request.
@@ -7429,18 +7320,6 @@ impl ServeState {
 	fn forget(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
 		shared.lock().requests.remove_if(path, |p| p.is_clone(producer));
 	}
-
-	/// Queue the still-pending entry again for the next handler, its requesters still waiting,
-	/// or drop it as [`Self::forget`] does when no handler is left to take it.
-	fn requeue(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
-		let mut state = shared.lock();
-		if !state.requests.get(path).is_some_and(|p| p.is_clone(producer)) {
-			return;
-		}
-		if !state.requests.requeue(path.clone()) {
-			state.requests.remove_if(path, |p| p.is_clone(producer));
-		}
-	}
 }
 
 /// A pending request for a broadcast to be served on demand.
@@ -7448,8 +7327,7 @@ impl ServeState {
 /// Yielded by [`Claim::poll_requested`]. The requester is awaiting inside
 /// [`Consumer::request`]. Answer it one of three ways: [`serve`](Self::serve) a
 /// broadcast already held, under the prefix route's identity; create the path's own
-/// exact route with [`route`](Self::route), which continues the identity the prefix route
-/// lends until it ends; or
+/// exact route with [`route`](Self::route), a stream of its own; or
 /// [`reject`](Self::reject) it with an error. Dropping it rejects it.
 ///
 /// Serve a held broadcast without announcing an exact route:
@@ -7474,10 +7352,6 @@ pub struct Request {
 	// Applications can create routes in this origin; a session-forwarded request
 	// can only serve its peer's already-routed broadcast.
 	publisher: Option<Producer>,
-
-	// Dropped back onto its queue rather than refused: its job read an identity the prefix
-	// route has since moved past, so the handler answers it again.
-	requeue: bool,
 }
 
 impl Request {
@@ -7488,21 +7362,27 @@ impl Request {
 
 	/// Answer with the path's own exact route, owning a new broadcast.
 	///
-	/// Unless `options` names an identity, the route takes the one its prefix route lends
-	/// when it first announces or [`Route::identity`] first reads it, so whatever resolved the path through the prefix route
-	/// continues on this answer; a prefix route that lends nothing has the route mint its
-	/// own. Ending the route withdraws only this path, and moves a prefix route that lent
-	/// its identity to a fresh one, so a job that ends and restarts beneath the same prefix
-	/// is a new stream for its restarted keys. The prefix route keeps answering later
-	/// requests. Created visible, the route announces now and answers the requesters
-	/// waiting on its path. Created [`RouteOptions::hidden`], they wait until
+	/// The route mints its own identity unless `options` names one, as [`Producer::route`]
+	/// does: the job is its own stream, so a job that ends and restarts beneath the same
+	/// prefix is a new stream at its path, and the prefix route keeps its identity and
+	/// keeps answering later requests. A reader that resolved the path through the prefix
+	/// route moves to the job's identity as a new stream: a follower is handed the job's
+	/// broadcast, and a request pinned to the prefix route's identity is refused. Created
+	/// visible, the route announces now and releases the requesters waiting on its path,
+	/// which resolve it afresh. Created [`RouteOptions::hidden`], they wait until
 	/// [`Route::announce`], so the job can fill its catalog first; dropping the route
 	/// before then refuses them.
 	///
+	/// At the prefix route's own path, the job may cost no more than the prefix route: both
+	/// rank in one tier, where cost comes first, so a pricier job would lose its path to the
+	/// prefix route, which would ask for another job. Neither may be re-priced past the other
+	/// while both are visible.
+	///
 	/// Fails with [`Error::Unroutable`] on a request a session forwarded, which can only
-	/// [`serve`](Self::serve) its peer's broadcast, and, announcing nothing, once the
-	/// request was released or its prefix route retracted. Otherwise it fails as
-	/// [`Producer::route`] does.
+	/// [`serve`](Self::serve) its peer's broadcast, when `options` price the job above its
+	/// prefix route at that route's own path, refusing the requesters, and, announcing
+	/// nothing, once the request was released or its prefix route retracted. Otherwise it
+	/// fails as [`Producer::route`] does.
 	pub fn route(self, options: RouteOptions) -> Result<Route, Error> {
 		let publisher = self.publisher.clone().ok_or(Error::Unroutable)?;
 		let path = self.path.clone();
@@ -7514,7 +7394,7 @@ impl Request {
 	/// The answer belongs to the prefix route's identity at this path: every answer for
 	/// that path must continue the same key space and bytes. Start a new prefix
 	/// route to serve different content there. For a job that may restart independently,
-	/// use [`Self::route`]: its end moves the prefix route to another identity.
+	/// use [`Self::route`], whose route carries its own identity.
 	pub fn serve(self, broadcast: impl Consume<broadcast::Consumer>) {
 		let broadcast = broadcast.consume();
 		let _ = ServeState::resolve(&self.home, &self.path, &self.producer, Ok(broadcast));
@@ -7538,12 +7418,6 @@ impl Request {
 
 impl Drop for Request {
 	fn drop(&mut self) {
-		// Requeued in the same lock as the removal it replaces, so no handler pops it while
-		// this one still holds it.
-		if self.requeue {
-			ServeState::requeue(&self.home, &self.path, &self.producer);
-			return;
-		}
 		// Handed off but neither accepted nor rejected: drop the still-pending entry so its
 		// producer clone (plus this one) closes the channel, resolving coalesced requesters to
 		// `Unroutable` rather than hanging.
@@ -7575,6 +7449,9 @@ enum RequestState {
 	// Unroutable at request time: resolves immediately with this error. Baked in so
 	// `request` itself stays infallible.
 	Failed(Error),
+	// The selected claim refused at request time: resolves immediately with
+	// [`Error::Unroutable`], final as a front's refusal is.
+	Refused,
 	// Joined a front: resolves with the front's broadcast once its verdict is in, held
 	// from the moment of joining so the front cannot retire under the requester.
 	Pending {
@@ -7586,6 +7463,10 @@ enum RequestState {
 impl Lookup {
 	fn failed(error: Error) -> Self {
 		Self::new(RequestState::Failed(error))
+	}
+
+	fn refused() -> Self {
+		Self::new(RequestState::Refused)
 	}
 
 	fn queued(front: kio::Consumer<PendingFront>, broadcast: broadcast::Consumer) -> Self {
@@ -7631,6 +7512,7 @@ impl Lookup {
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<broadcast::Consumer, Error>> {
 		match &self.inner {
 			RequestState::Failed(error) => Poll::Ready(Err(error.clone())),
+			RequestState::Refused => Poll::Ready(Err(Error::Unroutable)),
 			RequestState::Pending { front, broadcast } => Poll::Ready(
 				match ready!(front.poll(waiter, |state| match &state.resolved {
 					Some(result) => Poll::Ready(result.clone()),
@@ -7718,6 +7600,7 @@ impl Requesting {
 						// unrelated changes a prepared answer makes to the table.
 						let refused = match &request.inner {
 							RequestState::Pending { front, .. } => front.read().refused,
+							RequestState::Refused => true,
 							RequestState::Failed(_) => false,
 						};
 						if refused {
@@ -8589,8 +8472,13 @@ impl Consumer {
 	/// Another identity winning the path leaves the broadcast to its readers until its
 	/// routes go, while the next request resolves the winner on a fresh broadcast.
 	/// [`Consumer::routes`] reports that as [`RouteKind::Restart`], and
-	/// [`Self::follow`] yields the next broadcast. A job's exact route answering a
-	/// claim's request continues the claim's identity, so it is no restart.
+	/// [`Self::follow`] yields the next broadcast.
+	///
+	/// A job's exact route ([`Request::route`]) carries its own identity. On this origin, a
+	/// request waiting on the job's claim resolves onto the job once its route announces.
+	/// Through a peer's claim, the request resolves the claim's broadcast instead, which is
+	/// reset once the job's route announces: read an on-demand job across a session with
+	/// [`Self::follow`].
 	///
 	/// Pass an owned [`Identity`] to refuse a different stream, both when requesting
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
@@ -8683,6 +8571,16 @@ impl Consumer {
 		let (best, epoch) = match &pin {
 			None => (winner, winning),
 			Some(pin) => match state.best_route(&absolute, horizon, &HashSet::new(), |entry| entry.identity == *pin) {
+				// An application claim refuses a pin to it while a broadcast this origin publishes
+				// wins the path origin-wide, whatever this consumer's horizon shows (see
+				// [`Claim::poll_requested`]), so the request joins no front still holding an answer
+				// the claim gave before. That refusal is the claim's verdict, not a route miss.
+				Some(entry)
+					if entry.server.as_ref().is_some_and(|server| server.lock().publishing)
+						&& publishes(&state, &absolute, pin) =>
+				{
+					return kio::Pending::new(Lookup::refused());
+				}
 				Some(entry) => (pin.clone(), entry.epoch),
 				None => return kio::Pending::new(Lookup::failed(Error::Unroutable)),
 			},
@@ -14832,7 +14730,7 @@ mod tests {
 
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn claim_answer_is_hidden_until_published_under_the_claims_identity() {
+	async fn claim_answer_is_hidden_until_published() {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
 		let claim = producer.claim("room", RouteOptions::default()).unwrap();
@@ -14849,10 +14747,10 @@ mod tests {
 		prepared.announce().unwrap();
 		let resolved = pending.await.unwrap();
 		assert_eq!(resolved.info().identity, prepared.route().unwrap().identity);
-		assert_eq!(
+		assert_ne!(
 			resolved.info().identity,
 			claim.route().unwrap().identity,
-			"the job continues the claim's stream at its path"
+			"the job is a stream of its own"
 		);
 		assert!(resolved.track("video").is_ok());
 	}
@@ -14872,7 +14770,7 @@ mod tests {
 
 		prepared.announce().unwrap();
 		let identity = prepared.route().and_then(|route| route.identity);
-		assert_eq!(identity, claim.route().unwrap().identity, "the claim's identity");
+		assert_eq!(identity, Some(prepared.identity()), "the job's own identity");
 		match announced.expect_next().await {
 			RouteEvent {
 				kind: RouteKind::Start,
@@ -15176,191 +15074,275 @@ mod tests {
 		drop(held);
 	}
 
-	/// A job withdrawn while it carries the claim's identity ends that stream at its path, so
-	/// the claim moves to a fresh identity with it: the next job, at that path or another,
-	/// starts a new stream rather than splicing into the old one.
+	/// A job's route carries its own identity, and its end leaves the claim's as it is: the
+	/// claim announces nothing new, and its sibling jobs and later answers are untouched.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_withdrawn_job_moves_the_claim_to_a_fresh_identity() {
+	async fn a_jobs_end_leaves_the_claims_identity() {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
 		let mut announced = consumer.routes();
 		let claim = producer.claim("room", RouteOptions::default()).unwrap();
 		announced.assert_next_active("room");
-		let first = claim.identity();
+		let routing = claim.identity();
 
 		let answer = async |path: &str| {
 			let pending = consumer.request(path, None);
 			let published = queued(&claim).await.route(RouteOptions::default()).unwrap();
-			pending.await.unwrap();
+			let resolved = pending.await.unwrap();
+			assert_eq!(
+				resolved.info().identity,
+				Some(published.identity()),
+				"{path}: resolved the job"
+			);
 			published
 		};
 
 		let alice = answer("room/alice").await;
-		assert_eq!(alice.identity(), first, "the job takes the claim's identity");
+		assert_ne!(alice.identity(), routing, "the job took the claim's identity");
 		announced.assert_next_active("room/alice");
-
 		let bob = answer("room/bob").await;
-		assert_eq!(bob.identity(), first, "jobs at sibling paths share it");
+		assert_ne!(bob.identity(), alice.identity(), "sibling jobs share a stream");
 		announced.assert_next_active("room/bob");
 
 		alice.withdraw();
-		let second = claim.identity();
-		assert_ne!(second, first, "the claim moved on");
-		match announced.expect_next().await {
-			RouteEvent {
-				kind: RouteKind::End,
-				announce,
-			} => assert_eq!(announce.prefix.as_str(), "room/alice"),
-			other => panic!("should end the job: got {other:?}"),
-		}
-		match announced.expect_next().await {
-			RouteEvent {
-				kind: RouteKind::Restart,
-				announce,
-			} => {
-				assert_eq!(announce.prefix.as_str(), "room");
-				assert_eq!(announce.route.identity, Some(second.clone()));
-			}
-			other => panic!("should restart the claim: got {other:?}"),
-		}
-		// The sibling keeps the stream it holds.
-		assert_eq!(bob.identity(), first);
+		announced.assert_next_ended("room/alice");
+		drop(alice);
+		announced.assert_next_wait();
+		assert_eq!(claim.identity(), routing, "a job's end moved the claim");
 
-		let carol = answer("room/carol").await;
-		assert_eq!(carol.identity(), second, "a later job takes the claim's new identity");
-		// Bob ending now spends nothing the claim still lends.
+		// The restarted job is a new stream; the sibling keeps its own.
+		let restarted = answer("room/alice").await;
+		assert_ne!(restarted.identity(), routing);
 		drop(bob);
-		assert_eq!(claim.identity(), second);
-		drop(carol);
-		assert_ne!(claim.identity(), second);
+		assert_eq!(claim.identity(), routing);
+		drop(restarted);
 	}
 
-	/// A claim filed at several grant prefixes is one claim: a job withdrawn under any of them
-	/// moves every filing to the same fresh identity, which the claim reports and each later
-	/// job takes.
+	/// A request pinned to the claim's identity, such as a peer's on moq-lite 07 that resolved
+	/// the path through the claim, is answered for a sibling path whatever other jobs beneath the
+	/// claim have ended meanwhile: their ends never move the claim off the identity it pinned.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_withdrawn_job_moves_every_filing_of_the_claim() {
-		let producer = origin(1).produce();
-		let consumer = producer.consume();
-		let scoped = producer.scope("", &scopes(&["room/a", "room/b"])).unwrap();
-		let claim = scoped.claim("room", RouteOptions::default()).unwrap();
-		let first = claim.identity();
-
-		let answer = async |path: &str| {
-			let pending = consumer.request(path, None);
-			let published = queued(&claim).await.route(RouteOptions::default()).unwrap();
-			pending.await.unwrap();
-			published
-		};
-
-		let a = answer("room/a/x").await;
-		let b = answer("room/b/x").await;
-		assert_eq!(a.identity(), first, "each filing lends the claim's identity");
-		assert_eq!(b.identity(), first, "each filing lends the claim's identity");
-		b.withdraw();
-		let second = claim.identity();
-		assert_ne!(second, first, "the claim moved on");
-		// Held, since a job that ends moves the claim on again.
-		let mut held = vec![a];
-		for path in ["room/a/y", "room/b/y"] {
-			let job = answer(path).await;
-			assert_eq!(
-				job.identity(),
-				second,
-				"{path}: every filing moved to the claim's new identity"
-			);
-			held.push(job);
-		}
-	}
-
-	/// A job's route takes the identity its claim lends when it announces, not when it was
-	/// created: a hidden job that never read its identity outlives a sibling's end and joins
-	/// the claim's next stream.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_hidden_job_takes_the_claims_identity_when_it_announces() {
+	async fn a_request_pinned_to_the_claim_survives_a_sibling_jobs_end() {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
 		let claim = producer.claim("room", RouteOptions::default()).unwrap();
-
-		let alice = consumer.request("room/alice", None);
-		let prepared = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
-		let bob = consumer.request("room/bob", None);
-		let sibling = queued(&claim).await.route(RouteOptions::default()).unwrap();
-		bob.await.unwrap();
-		let first = claim.identity();
-		assert_eq!(sibling.identity(), first);
-
-		drop(sibling);
-		let second = claim.identity();
-		assert_ne!(second, first);
-
-		prepared.announce().unwrap();
-		assert_eq!(prepared.identity(), second);
-		assert_eq!(alice.await.unwrap().info().identity, Some(second));
-	}
-
-	/// A hidden job that read its identity, as a signer does, announces under it or not at
-	/// all: once a sibling's end moves the claim past it, the announce is refused and its
-	/// request goes back to the worker, which prepares the job under the new identity. Every
-	/// requester waits on, including one that joined after the claim moved.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_job_that_read_its_identity_is_refused_once_the_claim_moves() {
-		let producer = origin(1).produce();
-		let consumer = producer.consume();
-		let claim = producer.claim("room", RouteOptions::default()).unwrap();
-
-		let alice = consumer.request("room/alice", None);
-		let prepared = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
-		let bob = consumer.request("room/bob", None);
-		let sibling = queued(&claim).await.route(RouteOptions::default()).unwrap();
-		bob.await.unwrap();
-		let first = prepared.identity();
-		assert_eq!(first, claim.identity());
-
-		drop(sibling);
-		let second = claim.identity();
-		assert_ne!(second, first);
-		assert_eq!(prepared.identity(), first, "a read identity moved");
-		let late = consumer.request("room/alice", None);
-		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
-
-		let again = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
-		assert_eq!(again.identity(), second);
-		again.announce().unwrap();
-		assert_eq!(alice.await.unwrap().info().identity, Some(second.clone()));
-		assert_eq!(late.await.unwrap().info().identity, Some(second));
-	}
-
-	/// A request pinned to the claim's identity resolves through its job's route even when a
-	/// sibling job ending moved the claim on before the request looked again.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_pinned_request_reaches_its_job_after_a_sibling_moves_the_claim() {
-		let producer = origin(1).produce();
-		let consumer = producer.consume();
-		let claim = producer.claim("room", RouteOptions::default()).unwrap();
-		let lent = claim.identity();
+		let routing = claim.identity();
 
 		let reader = consumer.request("room/alice", None);
 		let alice = queued(&claim).await.route(RouteOptions::default()).unwrap();
-		let held = reader.await.unwrap();
+		reader.await.unwrap();
 
-		let pinned = consumer.request("room/bob", lent.clone());
-		let bob = queued(&claim).await.route(RouteOptions::default()).unwrap();
+		let pinned = consumer.request("room/bob", routing.clone());
+		let request = queued(&claim).await;
+		alice.broadcast().close();
 		drop(alice);
-		assert_ne!(claim.identity(), lent);
-		assert_eq!(bob.identity(), lent);
-		let resolved = pinned.await.expect("the job still serves the pinned identity");
-		assert_eq!(resolved.info().identity, Some(lent));
-		drop(held);
+		let broadcast = broadcast::Info::default().produce();
+		request.serve(broadcast.consume());
+		let resolved = pinned.await.expect("the claim still serves its identity");
+		assert_eq!(resolved.info().identity, Some(routing));
+	}
+
+	/// A job announcing releases the requesters waiting on its path through the claim rather
+	/// than answering them under the claim's identity: an unpinned one resolves the job's own
+	/// identity, while one pinned to the claim's is refused, and a later one pinned to it is
+	/// refused without asking the claim's handler for a second job.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_request_pinned_to_the_claim_is_refused_once_its_job_announces() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let routing = claim.identity();
+
+		let pinned = consumer.request("room/alice", routing.clone());
+		let unpinned = consumer.request("room/alice", None);
+		let job = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
+		let identity = job.identity();
+		job.announce().unwrap();
+		assert_eq!(job.identity(), identity, "announcing changed the job's identity");
+		assert!(matches!(pinned.await, Err(Error::Unroutable)));
+		assert_eq!(unpinned.await.unwrap().info().identity, Some(identity));
+
+		let again = consumer.request("room/alice", routing).await;
+		assert!(matches!(again, Err(Error::Unroutable)));
+		assert!(
+			claim.poll_requested(&kio::Waiter::noop()).is_pending(),
+			"the claim's handler was asked for a second job"
+		);
+	}
+
+	/// A claim's held answer belongs to the claim's identity, but once this origin publishes the
+	/// path under another identity, the claim refuses a request pinned to it rather than hand
+	/// that answer out again, as it refuses before ever answering.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_claims_held_answer_is_refused_once_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let routing = claim.identity();
+
+		let first = consumer.request("room/alice", None);
+		let held = broadcast::Info::default().produce();
+		queued(&claim).await.serve(held.consume());
+		let first = first.await.unwrap();
+		assert_eq!(first.info().identity, Some(routing.clone()));
+
+		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
+		let pinned = consumer.request("room/alice", routing).await;
+		assert!(matches!(pinned, Err(Error::Unroutable)));
+	}
+
+	/// The same for a fresh pin to a broader claim that a narrower one outranks, while an
+	/// earlier pin still holds the broader claim's answer.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fresh_pin_to_a_broader_claim_is_refused_once_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let broad = producer.claim("room", RouteOptions::default()).unwrap();
+		let _narrow = producer.claim("room/alice", RouteOptions::default()).unwrap();
+		let routing = broad.identity();
+
+		let first = consumer.request("room/alice", routing.clone());
+		let held = broadcast::Info::default().produce();
+		queued(&broad).await.serve(held.consume());
+		let first = first.await.unwrap();
+		assert_eq!(first.info().identity, Some(routing.clone()));
+
+		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
+		let pinned = consumer.request("room/alice", routing).await;
+		assert!(matches!(pinned, Err(Error::Unroutable)));
+	}
+
+	/// A pin to an application claim is refused only while a broadcast this origin publishes
+	/// wins the path origin-wide, as the claim's handler judges it: a local view that hides a
+	/// cheaper peer route still asks the claim, which answers.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_local_pin_to_a_claim_is_asked_while_a_peer_route_wins_origin_wide() {
+		let producer = origin(1).produce();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let routing = claim.identity();
+		let _published = producer
+			.route("room/alice", RouteOptions::default().with_cost(5))
+			.unwrap();
+		let _peer = producer
+			.clone()
+			.with_link(Link::Peer)
+			.forward(
+				"room/alice",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[7]))
+					.with_via(origin(7)),
+			)
+			.unwrap();
+
+		let pinned = producer.consume().local().request("room/alice", routing.clone());
+		let held = broadcast::Info::default().produce();
+		queued(&claim).await.serve(held.consume());
+		let resolved = pinned.await.expect("the claim answers its pin");
+		assert_eq!(resolved.info().identity, Some(routing));
+	}
+
+	/// A pin to an application claim refused because this origin publishes the path is the
+	/// claim's verdict: a pinned follower gets it at once rather than wait for the routes to move.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_pinned_follower_is_refused_at_once_while_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let _published = producer.route("room/alice", RouteOptions::default()).unwrap();
+
+		let mut following = producer.consume().follow("room/alice", claim.identity()).unwrap();
+		let first = kio::clock::timeout(Duration::from_secs(1), following.available())
+			.await
+			.expect("the refusal waited for a route change");
+		assert!(matches!(first, Err(Error::Unroutable)), "got {:?}", first.err());
+	}
+
+	/// A job at its claim's own path ranks in the claim's tier, where cost comes first, so it
+	/// may never cost more than the claim: a pricier one would lose its path to the claim,
+	/// which would ask its handler for another. Creating one is refused, along with its
+	/// requesters, and so is re-pricing either past the other. A job beneath a broader claim
+	/// is more specific and costs what it likes.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_job_never_costs_more_than_its_claim_at_the_claims_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let claim = producer
+			.claim("room/alice", RouteOptions::default().with_cost(5))
+			.unwrap();
+
+		let pending = consumer.request("room/alice", None);
+		let refused = queued(&claim).await.route(RouteOptions::default().with_cost(6));
+		assert!(matches!(refused, Err(Error::Unroutable)), "a pricier job was created");
+		assert!(matches!(pending.await, Err(Error::Unroutable)));
+
+		let pending = consumer.request("room/alice", None);
+		let refused = queued(&claim).await.route(RouteOptions::hidden().with_cost(6));
+		assert!(
+			matches!(refused, Err(Error::Unroutable)),
+			"a pricier hidden job was created"
+		);
+		assert!(matches!(pending.await, Err(Error::Unroutable)));
+
+		let pending = consumer.request("room/alice", None);
+		let job = queued(&claim)
+			.await
+			.route(RouteOptions::default().with_cost(5))
+			.unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(job.identity()));
+		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		assert_eq!(job.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
+		assert!(matches!(claim.set_cost(4), Err(Error::Unroutable)));
+		assert_eq!(claim.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
+
+		// Hidden, the job keeps a price for its next announce, which checks it again.
+		job.withdraw();
+		claim.set_cost(4).unwrap();
+		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		job.set_cost(4).unwrap();
+		job.announce().unwrap();
+		// So does a hidden claim, and a job priced up meanwhile keeps it from announcing, though
+		// a change that keeps its price stands.
+		claim.withdraw();
+		assert!(matches!(claim.set_cost(3), Err(Error::Unroutable)));
+		job.set_cost(6).unwrap();
+		claim.set_auth(None).unwrap();
+		assert!(matches!(claim.announce(), Err(Error::Unroutable)));
+		assert!(claim.route().is_none(), "the claim announced below its job");
+		claim.set_cost(6).unwrap();
+		claim.announce().unwrap();
+
+		// A handle's link priority never ranks a claim created here above its job.
+		let carol = producer
+			.clone()
+			.with_priority(Priority::new(1))
+			.claim("room/carol", RouteOptions::default())
+			.unwrap();
+		let pending = consumer.request("room/carol", None);
+		let job = queued(&carol).await.route(RouteOptions::default()).unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(job.identity()));
+		drop(job);
+
+		// Under a broader claim, the job is more specific and wins whatever it costs.
+		let broad = producer.claim("room", RouteOptions::default()).unwrap();
+		let pending = consumer.request("room/bob", None);
+		let bob = queued(&broad)
+			.await
+			.route(RouteOptions::default().with_cost(9))
+			.unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(bob.identity()));
+		bob.set_cost(10).unwrap();
 	}
 
 	/// Once a job ends, a request pinned to its identity is refused without asking the
-	/// claim, which serves another stream now, while an unpinned one starts the next job.
+	/// claim, which serves another stream, while an unpinned one starts the next job.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_request_pinned_to_an_ended_job_is_refused() {
@@ -15390,7 +15372,7 @@ mod tests {
 	}
 
 	/// A claim and its job end independently: a job outliving its claim keeps its stream,
-	/// and a claim outliving its job moves on.
+	/// and the claim's end touches nothing the job serves.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_claim_and_its_job_end_independently() {
@@ -15400,21 +15382,20 @@ mod tests {
 		let pending = consumer.request("room/alice", None);
 		let job = queued(&claim).await.route(RouteOptions::default()).unwrap();
 		let held = pending.await.unwrap();
-		let lent = claim.identity();
+		let identity = job.identity();
 
 		drop(claim);
-		assert_eq!(job.identity(), lent);
-		let again = consumer.request("room/alice", lent.clone()).await.unwrap();
+		assert_eq!(job.identity(), identity);
+		let again = consumer.request("room/alice", identity.clone()).await.unwrap();
 		assert!(again.is_clone(&held), "the job's stream ended with its claim");
 		drop(job);
-		assert!(consumer.request("room/alice", lent).await.is_err());
+		assert!(consumer.request("room/alice", identity).await.is_err());
 	}
 
-	/// A claim naming a stable identity lends nothing: its answers mint their own, and their
-	/// end leaves the claim's identity as it is. A job naming its identity keeps it too.
+	/// Named identities stay as named: a claim's, whatever its jobs do, and a job's.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn named_identities_are_neither_lent_nor_moved() {
+	async fn named_identities_stay_named() {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
 		let stable = identity();
@@ -15422,25 +15403,16 @@ mod tests {
 			.claim("room", RouteOptions::default().with_identity(stable.clone(), 0))
 			.unwrap();
 
-		let pending = consumer.request("room/alice", None);
-		let minted = queued(&claim).await.route(RouteOptions::default()).unwrap();
-		pending.await.unwrap();
-		assert_ne!(minted.identity(), stable, "a stable claim lent its identity");
-		drop(minted);
-		assert_eq!(claim.identity(), stable);
-
-		let lending = producer.claim("lent", RouteOptions::default()).unwrap();
-		let lent = lending.identity();
 		let named = identity();
-		let pending = consumer.request("lent/bob", None);
-		let job = queued(&lending)
+		let pending = consumer.request("room/alice", None);
+		let job = queued(&claim)
 			.await
 			.route(RouteOptions::default().with_identity(named.clone(), 0))
 			.unwrap();
-		pending.await.unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(named.clone()));
 		assert_eq!(job.identity(), named);
 		drop(job);
-		assert_eq!(lending.identity(), lent, "a named job's end moved the claim");
+		assert_eq!(claim.identity(), stable);
 	}
 
 	/// A request pinned to an identity resolves only through the answer published under

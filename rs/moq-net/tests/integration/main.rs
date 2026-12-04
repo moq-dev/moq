@@ -16,7 +16,7 @@ mod broadcast_close;
 mod catalog_acquisition;
 mod catalog_churn;
 mod catalog_handover;
-mod claim_continues;
+mod claim_jobs;
 mod claim_reach;
 mod claim_refused_exact_route;
 mod compress;

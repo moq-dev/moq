@@ -71,10 +71,10 @@ async fn first_subscribe(version: &str, publish: bool) {
 		}
 	};
 	let (result, _route) = futures::join!(read, handler);
-	if publish && version != "moq-lite-07-wip".parse().unwrap() {
+	if publish {
 		assert!(
 			result.is_err(),
-			"{version}: publishing an exact route still resets the first subscribe"
+			"{version}: an exact route of its own identity did not reset the first subscribe"
 		);
 	} else {
 		assert_eq!(result.unwrap().as_ref(), b"held", "{version}");

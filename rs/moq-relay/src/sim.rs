@@ -176,7 +176,7 @@ impl Net {
 			..Default::default()
 		};
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.network = Some(self.network(from));
+		options.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
 		options
 	}
 
@@ -184,7 +184,7 @@ impl Net {
 	pub fn client(&self, from: &str, config: moq_tokio::connect::Config) -> moq_tokio::Client {
 		let mut client = moq_tokio::client::Config::default();
 		client.connect = config;
-		client.network = Some(self.network(from));
+		client.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
 		client.init().expect("client init")
 	}
 

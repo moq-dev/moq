@@ -52,6 +52,7 @@
 //! waiter, while `Future` and runtime I/O traits bridge their `Context` through `kio::Park`.
 
 pub mod connection;
+pub mod datagram;
 pub mod endpoint;
 mod events;
 pub(crate) mod forward;

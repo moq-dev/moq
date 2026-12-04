@@ -178,16 +178,15 @@ async fn relayed(version: &str) {
 }
 
 /// `W -> R -> V`: `W`'s worker claims `tenant-a`, which covers the mount's target, and
-/// answers a request for `tenant-a/public/cam` with that exact path under the claim's
+/// answers a request for `tenant-a/public/cam` with that exact path, a job of its own
 /// identity. `V` reads `R` through tenant B's mounted handle, or plain when `mounted` is
 /// false, and asks for the camera by the name its handle gives it.
 ///
 /// Proves the answer arrives beneath the mount point exactly as it does unmounted, as
-/// `claim_continues::chain` pins it: the claim starts at the mount point, the answer
-/// starts beneath it under the lent identity, and the first subscription continues on
-/// lite-07 while an older wire's resets once.
+/// `claim_jobs::chain` pins it: the claim starts at the mount point, the answer
+/// starts beneath it under the job's identity, and the first subscription resets once.
 async fn claimed(version: &str, mounted: bool) {
-	use crate::claim_continues::{Worker, drain, kinds, settle, watch};
+	use crate::claim_jobs::{Worker, drain, kinds, settle, watch};
 
 	let version: Version = version.parse().unwrap();
 	let worker = Worker::new(1, "tenant-a", "w");
@@ -208,14 +207,13 @@ async fn claimed(version: &str, mounted: bool) {
 		"{version}"
 	);
 
-	let continues = version.to_string() == "moq-lite-07-wip";
-	assert_eq!(watch(continues, &viewer, answer).await, "w0", "{version}");
+	assert_eq!(watch(false, &viewer, answer).await, "w0", "{version}");
 	assert_eq!(worker.served(), 1, "{version}");
 
 	let events = drain(&mut routes).await;
 	assert_eq!(kinds(&events), [("start", answer.to_string())], "{version}");
-	if continues {
-		assert_eq!(events[0].2, worker.claim.identity(), "{version}");
+	if version.to_string() == "moq-lite-07-wip" {
+		assert_eq!(events[0].2, worker.job(), "{version}");
 	}
 
 	// A late snapshot starts what stands.
@@ -237,7 +235,7 @@ async fn claimed(version: &str, mounted: bool) {
 /// never resolves a path beneath the mount through.
 #[kio::test]
 async fn a_claim_above_the_target_outranks_a_claim_above_the_mount_point() {
-	use crate::claim_continues::{Worker, settle, watch};
+	use crate::claim_jobs::{Worker, settle, watch};
 
 	let version: Version = "moq-lite-07-wip".parse().unwrap();
 	let root = Worker::new(1, "", "root");
@@ -255,7 +253,7 @@ async fn a_claim_above_the_target_outranks_a_claim_above_the_mount_point() {
 	let _downstream = link(version, handle, &viewer).await;
 	settle().await;
 
-	assert_eq!(watch(true, &viewer, "tenant-b/x/shared/cam").await, "root0");
+	assert_eq!(watch(false, &viewer, "tenant-b/x/shared/cam").await, "root0");
 	assert_eq!(rival.served(), 0, "the claim above the mount point was asked");
 }
 

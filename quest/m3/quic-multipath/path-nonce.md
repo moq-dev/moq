@@ -1,45 +1,42 @@
-# [M] moq-crypto's packet keys seal per path
+# [S] moq's default provider seals QUIC packets per path
 
 ## Goal
 
-moq-crypto's default provider seals and opens QUIC packets with RFC 10069
-section 2.4's per-path nonce: path 0's nonce is RFC 9001's, so every
-connection sends the same bytes as today, and any other path ID mixes into
-the nonce. `moq_crypto::provider::per_path` applies the same wrapper to a
-rind-based provider an application installs itself.
+moq depends on a rind-rustls release whose QUIC packet keys implement
+rustls's per-path methods with RFC 10069 section 2.4's nonce, so kuic's
+`multipath()` reports true for the provider
+`moq_crypto::provider::provider()` installs when the process has none.
+Path 0 sends the same bytes as today, and moq-crypto adds no public API.
 
 ## Plan
 
-Split out of [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
-(see [the epic](/quest/m3/quic-multipath/README.md)), whose Impact section
-already settles `per_path` as public API. Lift from its head `540565525`:
-`rs/moq-crypto/src/multipath.rs` (the per-suite cache, the three TLS 1.3
-suites with RFC 9001 section 6.6's confidentiality and integrity limits,
-`Algorithm`, `PacketKey`, and the tests `rfc10069_nonce`,
-`seals_per_path`, and `builds_each_suite_once`), `provider()` installing
-`per_path(rind_rustls::default_provider())`, and `per_path` in
-`provider.rs`.
+✅ Decided 2026-12-03
+([maintainer](https://github.com/moq-dev/moq/pull/10465#issuecomment-7379505687)):
+the nonce lives in rind-rustls behind
+rustls's standard `quic::PacketKey::encrypt_in_place_for_path` and
+`decrypt_in_place_for_path`, which
+[packet-keys](/quest/m3/quic-multipath/packet-keys.md) dispatches to.
+Rejected: PR 9897's `rs/moq-crypto/src/multipath.rs` wrapper and public
+`moq_crypto::provider::per_path`, which
+[moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465) built and
+now drops. That PR is this quest's and is reworked into the steps below.
 
-This changes the packet keys of every QUIC connection on the default
-provider, kuic or not, so it is not a refactor:
-
-- Show path 0 is byte-identical to rind-rustls's own keys across all three
-  suites, and run `just test interop --all`.
-- Count `endpoint_tls/*` against the merge-base: at most 1% over. Confirm
-  the rows run the wrapped keys (a profile of the head shows
-  `moq_crypto::multipath::PacketKey`), so the gate measures this change.
-- Decide what `per_path` does with a provider that isn't rind-based. Today
-  it swaps that provider's packet keys for rind's while keeping its header
-  protection; refusing such a provider loudly is the likely answer.
-
-The outside review should look hardest at the nonce construction, the
-limits, the fixed 16-byte tag, and the process-wide cache (its lock and
-what it is keyed on).
+- Bump `rind-rustls` to the release carrying the per-path methods.
+- Show `multipath()` is true for `rind_rustls::default_provider()`, path 0
+  is byte-identical across all three suites, and a non-zero path
+  round-trips through kuic.
+- Run `just test interop --all`, since every QUIC connection on the default
+  provider gets the new keys.
+- Count `endpoint_tls/*` against the merge-base: at most 1% over.
 
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
-## Related
+## Waiting
 
-- moq-dev/rind: implementing the per-path nonce in rind-rustls lets moq-crypto drop this module, as PR 9897's follow-ups list
+- kixel-ai/rind: a rind-rustls release with the per-path methods ([kixel-ai/rind#1278](https://github.com/kixel-ai/rind/pull/1278) merged, then its release PR); check that the newest release's `src/quic.rs` defines `encrypt_in_place_for_path`, since a version number alone can predate the merge
+
+## Required
+
+- [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the dispatch and `multipath()` probe this turns true
