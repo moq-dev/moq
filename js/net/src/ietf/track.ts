@@ -87,7 +87,7 @@ export class TrackStatusOk {
 		await params.encode(w, version);
 
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(w, this.properties, version);
+		await Properties.encode(w, this.properties);
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -100,7 +100,7 @@ export class TrackStatusOk {
 
 	static async #decode(r: Reader, version: IetfVersion): Promise<TrackStatusOk> {
 		const params = await Parameters.decode(r, version, "subscribe-ok");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 		return new TrackStatusOk({ largest: params.largest, properties });
 	}
 }

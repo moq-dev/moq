@@ -30,6 +30,8 @@ import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 const VERSION = Version.DRAFT_18;
+/** Every draft, for behavior that must not depend on the draft. */
+const VERSIONS = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23] as const;
 
 /** Accept the next stream the subscriber opens. */
 async function nextStream(transport: WebTransport, version: IetfVersion = VERSION): Promise<Stream> {
@@ -853,68 +855,68 @@ test("a track without TIMESCALE arrives untimed, even if an object carries a Tim
 	track.close();
 });
 
-test("a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	expect((await track.info()).timescale).toBe(Timescale.MICRO);
+test.each(VERSIONS)(
+	"%p: a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		expect((await track.info()).timescale).toBe(Timescale.MICRO);
 
-	// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
-	// and object 1 (no properties) gets 7 + 1 = 8.
-	const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
-	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, Version.DRAFT_23));
-	const group = await track.ordered().nextGroup();
-	for (let i = 0; i < 2; i++) {
-		const frame = await group?.readFrame();
-		expect(frame?.payload).toEqual(new Uint8Array([42]));
-		expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
-	}
-	expect(track.closed.peek()).toBeUndefined();
-	track.close();
-});
+		// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
+		// and object 1 (no properties) gets 7 + 1 = 8.
+		const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
+		await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		for (let i = 0; i < 2; i++) {
+			const frame = await group?.readFrame();
+			expect(frame?.payload).toEqual(new Uint8Array([42]));
+			expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
+		}
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
 
-test("a draft-23 group whose first object misses its Group ID is refused, not the track", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
-	const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), Version.DRAFT_23);
-	const stop = spyOn(reader, "stop");
-	await subscriber.handleGroup(stampedGroup(7n), reader);
+test.each(VERSIONS)(
+	"%p: a timed group whose first object misses its Group ID is refused, not the track",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
+		const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), version);
+		const stop = spyOn(reader, "stop");
+		await subscriber.handleGroup(stampedGroup(7n), reader);
 
-	expect(stop).toHaveBeenCalledTimes(1);
-	expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
-	expect(track.closed.peek()).toBeUndefined();
-	stop.mockRestore();
-	track.close();
-});
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	},
+);
 
-test("a compact subgroup stream's later objects carry sparse timestamp ID deltas", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
-	const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
-	const header = new GroupMessage({
-		trackAlias: ALIAS,
-		groupId: 7n,
-		subGroupId: 0n,
-		publisherPriority: 0,
-		flags: { ...groupFlags(true), hasSubgroupObject: true },
-	});
-	await subscriber.handleGroup(header, new Reader(undefined, objects, Version.DRAFT_23));
-	const group = await track.ordered().nextGroup();
-	const first = await group?.readFrame();
-	expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
-	const second = await group?.readFrame();
-	expect(second?.payload).toEqual(new Uint8Array([43]));
-	expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
-	expect(track.closed.peek()).toBeUndefined();
-	track.close();
-});
+test.each(VERSIONS)(
+	"%p: a compact subgroup stream's later objects carry sparse timestamp ID deltas",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
+		const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
+		const header = new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 7n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: { ...groupFlags(true), hasSubgroupObject: true },
+		});
+		await subscriber.handleGroup(header, new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		const first = await group?.readFrame();
+		expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
+		const second = await group?.readFrame();
+		expect(second?.payload).toEqual(new Uint8Array([43]));
+		expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
 
 test("a group whose key no timestamp holds is refused, not the track", async () => {
 	for (const properties of [{ timescale: Timescale.MICRO }, {}]) {

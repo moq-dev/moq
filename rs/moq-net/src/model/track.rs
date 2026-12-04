@@ -393,14 +393,6 @@ impl Info {
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.properties.as_ref().map(|properties| properties.version)
 	}
-
-	/// Whether the upstream moq-transport publisher's Object IDs encode timestamps (a timed
-	/// track from draft-23), or `None` for a native moq-lite track.
-	pub(crate) fn timestamp_ids(&self) -> Option<bool> {
-		self.properties
-			.as_ref()
-			.map(|properties| self.timescale.is_some() && properties.version.timestamp_object_ids())
-	}
 }
 
 #[cfg(any(test, feature = "fuzz"))]
@@ -9184,22 +9176,6 @@ impl Consumer {
 			Ok(start) => Poll::Ready(start),
 			Err(state) => Poll::Ready(state.start.key()),
 		}
-	}
-
-	/// The track's [`Info`] when already resolved, without waiting.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn peek_info(&self) -> Option<Info> {
-		if let Some(serving) = self.serving() {
-			return serving.peek_info();
-		}
-		self.with_state(|state| {
-			let state = state?.read();
-			state
-				.info
-				.as_ref()
-				.filter(|_| state.publication != Publication::Staged)
-				.cloned()
-		})
 	}
 
 	/// The narrowest budget an upstream subscription feeding this copy asked (see
@@ -19584,14 +19560,16 @@ mod test {
 		}
 	}
 
-	/// A copy held from mid-group whose Object IDs skip is sparse on a timed track whose IDs are
-	/// ordinals (draft-18..22); only timestamp Object IDs (draft-23) skip the ticks between frames.
+	/// A timed copy held from mid-group whose timestamp Object IDs skip the ticks between frames
+	/// is not sparse on any draft: its IDs are the ones its timestamps derive.
 	#[cfg(feature = "async")]
 	#[test]
-	fn a_mid_group_copy_is_sparse_when_its_ordinal_ids_skip() {
-		for (version, sparse) in [
-			(crate::ietf::Version::Draft22, true),
-			(crate::ietf::Version::Draft23, false),
+	fn a_mid_group_timed_copy_is_not_sparse_when_its_ids_skip() {
+		for version in [
+			crate::ietf::Version::Draft18,
+			crate::ietf::Version::Draft20,
+			crate::ietf::Version::Draft22,
+			crate::ietf::Version::Draft23,
 		] {
 			let mut info = Info::timed().with_max_age(None);
 			info.properties = Some(Arc::new(crate::model::object::TrackProperties {
@@ -19629,7 +19607,7 @@ mod test {
 				frame.write(&b"x"[..]).unwrap();
 				group = frame.finish().unwrap();
 			}
-			assert_eq!(group.wire().unwrap().sparse, sparse, "{version:?}");
+			assert!(!group.wire().unwrap().sparse, "{version:?}");
 		}
 	}
 

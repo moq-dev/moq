@@ -299,27 +299,26 @@ impl Drop for State {
 /// How a received track's wire Object IDs map to frame timestamps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectTiming {
-	/// The track's declared timescale (`ID_TIMESCALE` or legacy `0x08`), `None` for untimed.
+	/// The track's declared `ID_TIMESCALE`, `None` for untimed. A timed track's Object IDs
+	/// encode `DTS - Group ID` (sparse IDs + `TIMESTAMP_TIE`).
 	pub(crate) timescale: Option<Timescale>,
-	/// Whether Object IDs encode `DTS - Group ID` (`ID_TIMESCALE`, sparse IDs + `TIMESTAMP_TIE`).
-	/// False before draft-23, whose timed tracks carry dense ordinal IDs at `Group ID`.
-	pub(crate) timestamp_ids: bool,
 }
 
 impl ObjectTiming {
-	fn from_properties(properties: &ietf::Properties, version: Version) -> Self {
+	fn from_properties(properties: &ietf::Properties) -> Self {
 		Self {
 			timescale: properties.timescale,
-			timestamp_ids: properties.timescale.is_some() && version.timestamp_object_ids(),
 		}
+	}
+
+	/// Whether Object IDs encode timestamps.
+	pub(crate) fn timestamp_ids(&self) -> bool {
+		self.timescale.is_some()
 	}
 
 	#[cfg(test)]
 	fn timed(timescale: Option<Timescale>) -> Self {
-		Self {
-			timescale,
-			timestamp_ids: timescale.is_some(),
-		}
+		Self { timescale }
 	}
 }
 
@@ -563,7 +562,7 @@ struct RangeWriter {
 	/// The group being written, with its producer unless its objects are read past.
 	current: Option<(u64, Option<crate::recv::Group>)>,
 	/// Leading objects in the current group to skip before writing into `producer`, used when
-	/// a `Draft23` timed FETCH starts at wire Object ID 0 for a non-zero model frame ordinal.
+	/// a timed FETCH starts at wire Object ID 0 for a non-zero model frame ordinal.
 	skip_frames: u64,
 	/// The current group skipped frames, so its first written object's ID is where its copy starts.
 	rebase: bool,
@@ -4615,7 +4614,7 @@ impl SubscribeOnce {
 			}
 			_ => properties,
 		};
-		let timing = ObjectTiming::from_properties(&properties, this.version);
+		let timing = ObjectTiming::from_properties(&properties);
 		let info = accepted_info(&properties, this.version);
 		let resuming = resumed.is_some().then(|| {
 			largest.map(|largest| track::Position {
@@ -5356,7 +5355,7 @@ impl Linger {
 						broadcast_path.clone(),
 						track_name.to_owned(),
 						fill,
-						Later::Known(ObjectTiming::from_properties(&idle.properties, this.version)),
+						Later::Known(ObjectTiming::from_properties(&idle.properties)),
 						None,
 						None,
 					));
@@ -5796,8 +5795,7 @@ impl TrackStatus {
 				StatusStep::Learn(learn) => {
 					match ready!(learn.poll(waiter, this, broadcast_path, track_name, group_fetches, gate)) {
 						Ok(idle) => {
-							self.timing
-								.resolve(Ok(ObjectTiming::from_properties(&idle.properties, this.version)));
+							self.timing.resolve(Ok(ObjectTiming::from_properties(&idle.properties)));
 							return Poll::Ready(Some(idle));
 						}
 						Err(err) => {
@@ -6432,7 +6430,7 @@ impl RecvGroup {
 		// Otherwise dropping the local subscriber cannot end this handler.
 		let passthrough: bool = !fill.read().outstanding();
 		let mut opening: track::Producer = track.clone();
-		let mut open: OpenGroup = OpenGroup::new(headless, timing.timestamp_ids);
+		let mut open: OpenGroup = OpenGroup::new(headless, timing.timestamp_ids());
 		let opened = wait!(Open => match track.poll_aborted(waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => open.poll(waiter, stream, opening, fill, group, reading),
@@ -6457,7 +6455,7 @@ impl RecvGroup {
 			Opened::Group(producer, start) => (producer, start),
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
-				let end = if timing.timestamp_ids && object > 0 {
+				let end = if timing.timestamp_ids() && object > 0 {
 					match track.consume().peek_group(group.group_id) {
 						Some(existing) if existing.is_finished() => track::Position {
 							group: group.group_id,
@@ -6550,7 +6548,7 @@ impl RecvGroup {
 			}
 			// No object past this group's last one exists, so the track ends after it.
 			Ok(Ended::Track { object, properties }) => {
-				let frame = match timing.timestamp_ids {
+				let frame = match timing.timestamp_ids() {
 					true => producer.frame_count() as u64,
 					false => object,
 				};
@@ -6881,10 +6879,7 @@ impl GroupIngest {
 			track: None,
 			has_extensions: group.flags.has_extensions,
 			first_object: group.flags.first_object,
-			timing: ObjectTiming {
-				timescale,
-				timestamp_ids: timescale.is_some() && version.timestamp_object_ids(),
-			},
+			timing: ObjectTiming { timescale },
 			version,
 			prior_object: None,
 			expected_first: None,
@@ -6924,10 +6919,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 		multiple: bool,
 	) -> Result<Fill, Error> {
-		let timing = ObjectTiming {
-			timescale,
-			timestamp_ids: timescale.is_some() && self.version.timestamp_object_ids(),
-		};
+		let timing = ObjectTiming { timescale };
 		let mut fill = RunFill::new(self.version, timing, multiple);
 		kio::wait(|waiter| fill.poll(waiter, stream, track)).await
 	}
@@ -7294,7 +7286,7 @@ impl RunFill {
 		if id < expected {
 			return Err(Error::ProtocolViolation);
 		}
-		if !self.timing.timestamp_ids && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
+		if !self.timing.timestamp_ids() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
 			return Err(Error::Unsupported);
 		}
 		let current = self
@@ -7356,10 +7348,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 	) {
 		let run = fill.start().group..fill.end();
-		let timing = ObjectTiming {
-			timescale,
-			timestamp_ids: timescale.is_some() && self.version.timestamp_object_ids(),
-		};
+		let timing = ObjectTiming { timescale };
 		let mut fetch = FetchRun::new(
 			self,
 			broadcast,
@@ -7604,11 +7593,10 @@ impl FetchRun {
 	) -> Self {
 		// On timed tracks with moq-timestamp Object IDs, `fill.frame_start` is a frame ordinal,
 		// not a wire Object ID, so fetch from Object ID 0 and let the group position by ordinal.
-		let start =
-			match this.version.timestamp_object_ids() && !matches!(timing.peek(), Some(Ok(t)) if !t.timestamp_ids) {
-				true => 0,
-				false => fill.frame_start(run.start),
-			};
+		let start = match !matches!(timing.peek(), Some(Ok(t)) if t.timescale.is_none()) {
+			true => 0,
+			false => fill.frame_start(run.start),
+		};
 		Self {
 			validity: this.validity.start(),
 			last: run.end - 1,
@@ -8341,7 +8329,7 @@ impl GroupFetchObjects {
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
-			if !timing.timestamp_ids && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
+			if !timing.timestamp_ids() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
 				return Poll::Ready(Err(Error::Unsupported));
 			}
 			let payload = if writer.skip_frames > 0 {
@@ -8462,7 +8450,7 @@ impl FetchPayloadRecv {
 		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
 		// A draft-23 group starts at its first object's time, so that object sits at the Group ID.
-		if timing.timestamp_ids && first && timestamp.value() != producer.key {
+		if timing.timestamp_ids() && first && timestamp.value() != producer.key {
 			return Poll::Ready(Err(Error::TimestampMismatch));
 		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
@@ -8701,18 +8689,14 @@ fn first_piece(run: std::ops::Range<u64>, group: u64, order: track::Order) -> st
 }
 
 /// A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
-/// when `timestamp_ids` is set (per draft-lcurley-moq-timestamp), `Group ID` in `timescale`
-/// for legacy draft-18..22 `0x08`, else unscaled `Group ID`.
+/// (per draft-lcurley-moq-timestamp), else unscaled `Group ID`.
 fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Result<crate::Timestamp, Error> {
 	match timing.timescale {
 		Some(timescale) => {
-			let dts = match timing.timestamp_ids {
-				true => key
-					.checked_add(object_id)
-					.and_then(|sum| sum.checked_sub(tie))
-					.ok_or(Error::MalformedTrack)?,
-				false => key,
-			};
+			let dts = key
+				.checked_add(object_id)
+				.and_then(|sum| sum.checked_sub(tie))
+				.ok_or(Error::MalformedTrack)?;
 			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Unsupported)
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
@@ -8720,11 +8704,11 @@ fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Resu
 }
 
 impl GroupIngest {
-	/// A draft-23 group starts at its frame 0's time, so the Group ID is where its first
+	/// A timed group starts at its frame 0's time, so the Group ID is where its first
 	/// object sits: one this stream carries, by FIRST_OBJECT or at Object ID 0, must sit there.
 	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
 		let first = group.frame_count() == 0 && (self.first_object || id == 0);
-		match self.timing.timestamp_ids && first && timestamp.value() != group.start {
+		match self.timing.timestamp_ids() && first && timestamp.value() != group.start {
 			true => Err(Error::TimestampMismatch),
 			false => Ok(()),
 		}
@@ -8797,7 +8781,7 @@ impl GroupIngest {
 						return Poll::Ready(Ok(Ended::Group));
 					};
 					let id = next_object_id(self.prior_object, id_delta)?;
-					let bad_first = match self.timing.timestamp_ids {
+					let bad_first = match self.timing.timestamp_ids() {
 						true => self.expected_first.is_some_and(|expected| id < expected),
 						false => self.expected_first.is_some_and(|expected| expected != id),
 					};
@@ -15778,10 +15762,7 @@ mod stitch_tests {
 			let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
 			let timing = match &fill {
 				Fill::Serving(timing) => *timing,
-				_ => ObjectTiming {
-					timescale,
-					timestamp_ids: timescale.is_some() && VERSION.timestamp_object_ids(),
-				},
+				_ => ObjectTiming { timescale },
 			};
 			let fill = kio::Producer::new(fill);
 
@@ -17148,13 +17129,15 @@ mod stitch_tests {
 		assert!(consumer.recv_group().await.unwrap().is_none(), "then the track ends");
 	}
 
+	/// On an untimed track, whose Object IDs are ordinals, a standalone END_OF_TRACK names the
+	/// frame the track ends before.
 	#[kio::test]
 	async fn a_standalone_end_of_track_preserves_a_nonzero_object() {
 		let mut marker = tail_stream(5, 5, &[]);
 		for value in [5u64, 0, 0, END_OF_TRACK] {
 			Encoder::new(&mut marker, VERSION.into()).varint(value).unwrap();
 		}
-		let h = Harness::new(Fill::Done, vec![marker]);
+		let h = Harness::with_timescale(Fill::Done, vec![marker], None);
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
 		assert_eq!(h.track.finished(), Some(track::Position { group: 5, frame: 5 }));
@@ -17378,11 +17361,12 @@ mod stitch_tests {
 		));
 	}
 
-	/// A stream for a headless group that claims FIRST_OBJECT is whole even though its first
-	/// Object ID is past zero, so it is delivered rather than dropped as a cut tail.
+	/// A stream for a headless group of an untimed track that claims FIRST_OBJECT is whole even
+	/// though its first Object ID is past zero, so it is delivered rather than dropped as a cut
+	/// tail. A timed track's first object sits at its Group ID instead.
 	#[kio::test]
 	async fn a_headless_group_claiming_its_first_object_is_delivered() {
-		let h = Harness::new(Fill::Done, vec![draft18_subgroup(KEY, true, 6, &[b"six"])]);
+		let h = Harness::with_timescale(Fill::Done, vec![draft18_subgroup(KEY, true, 6, &[b"six"])], None);
 		h.subscriber
 			.state
 			.lock()
@@ -17815,7 +17799,7 @@ mod stitch_tests {
 		assert!(matches!(*h.fill.read(), Fill::Done), "the head was claimed");
 	}
 
-	/// A draft-23 group starts at its frame 0's time, its Group ID, so a stream claiming its
+	/// A timed group starts at its frame 0's time, its Group ID, so a stream claiming its
 	/// first object past it is refused, and the track lives on.
 	#[kio::test]
 	async fn a_timed_group_whose_first_object_misses_its_group_id_is_refused() {
@@ -18394,10 +18378,7 @@ mod stitch_tests {
 		assert_eq!(fill.first_alone(0..3), Some(1));
 
 		let fill = std::sync::Arc::new(fill);
-		let timing = Later::Known(ObjectTiming {
-			timescale: None,
-			timestamp_ids: false,
-		});
+		let timing = Later::Known(ObjectTiming { timescale: None });
 		let mut fetch = FetchRun::new(
 			run.subscriber.clone(),
 			Path::from_static("broadcast"),
@@ -18604,7 +18585,7 @@ mod stitch_tests {
 		assert!(run.recv_objects().await.is_err(), "draft-22 has no End of Group");
 	}
 
-	/// A draft-23 timed group recovered from frame 2 asks from Object ID 0 and drops the
+	/// A timed group recovered from frame 2 asks from Object ID 0 and drops the
 	/// frames before it, so its copy starts at the first ID it kept, not at 0: a FETCH from
 	/// below that ID must not be served from it.
 	#[kio::test]
@@ -21533,7 +21514,7 @@ mod compression_negotiation_tests {
 		assert!(info.properties.unwrap().values.is_empty());
 	}
 
-	/// An inline `END_OF_TRACK` on a `Draft23` timed track carries a sparse wire Object ID
+	/// An inline `END_OF_TRACK` on a timed track carries a sparse wire Object ID
 	/// (`34` after objects `0` and `33`), which the subscriber translates to the model's frame
 	/// ordinal (`2`) rather than storing `34` as a frame count cap.
 	#[kio::test]

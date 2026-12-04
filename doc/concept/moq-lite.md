@@ -415,7 +415,7 @@ across its subscribers.
 A track is timed or untimed: it declares a timescale or none, and a frame that
 doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
-moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
+moq-transport without an `ID_TIMESCALE`, arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
 out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
 without a timescale, each frame at its group's start.
@@ -429,10 +429,9 @@ moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
 groups by sequence and carry no trusted media time, since an older publisher
 stamps an untimed track there with send times. A copy received over them keys
 each group by its sequence and drops the frame timestamps, so the track arrives
-untimed and its groups age by when they arrived. On moq-transport draft-23 and later, a timed frame's
+untimed and its groups age by when they arrived. On every moq-transport draft, a timed frame's
 timestamp is `Group ID + Object ID - TIMESTAMP_TIE` in the track's `ID_TIMESCALE`,
-and a group whose first object misses its Group ID is refused;
-earlier drafts use `TIMESCALE`, with every frame at its Group ID.
+and a group whose first object misses its Group ID is refused.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one

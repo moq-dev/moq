@@ -80,7 +80,7 @@ import {
 } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, type TrackStatusRequest } from "./track.ts";
-import { hasTimestampObjectIds, type IetfVersion, isDraft23 } from "./version.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /** First wait before re-offering a namespace the peer refused or we couldn't open for. */
 const RETRY_BASE = 100;
@@ -786,8 +786,9 @@ export class Publisher {
 			// The filter and any fill are relative to the live edge, so snapshot it once: the
 			// fill ends exactly where a Next Object subscription begins, which is what lets
 			// the draft's current-group join (Next Object plus a StartGroup=1 fill) cover the
-			// group with no gap and no overlap.
-			const timescale = idTimescale(info, version);
+			// group with no gap and no overlap. A timed track's Object IDs are timestamp offsets
+			// whether or not the request asked for track properties, so an Object ID names one frame.
+			const timescale = info.timescale ?? undefined;
 			const edge = liveEdge(track, timescale);
 			const fill =
 				msg.fill && msg.forward && Filter.isDraft20(version)
@@ -2405,7 +2406,7 @@ export class Publisher {
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
 				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const timescale = idTimescale(info, version);
+				const timescale = info.timescale ?? undefined;
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
 					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
@@ -2747,16 +2748,6 @@ type FillServe =
 	  }
 	/** Range Filters require object properties this publisher cannot select. */
 	| { kind: "unsupported" };
-
-/** Snapshot the live edge of a track. */
-/**
- * The timescale a subscription's moq-timestamp Object IDs count in: a timed track's, on a draft-23+
- * session, whether or not the request asked for track properties, so an Object ID names one frame.
- * Undefined means dense frame ordinals.
- */
-function idTimescale(info: Info, version: IetfVersion): Timescale | undefined {
-	return hasTimestampObjectIds(version) ? (info.timescale ?? undefined) : undefined;
-}
 
 /**
  * Assigns moq-timestamp Object IDs to a group's frames as one stream reads them in order from frame

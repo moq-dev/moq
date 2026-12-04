@@ -427,10 +427,10 @@ What the other side sees:
 
 A 0.22 publisher keys each group by its first frame's timestamp in the track's timescale (or a growing number on an untimed track) and puts that key on the wire as the group sequence on moq-lite-01 to 06 and as the Group ID on moq-transport. Group IDs are therefore sparse, not consecutive. The keys between two groups are reported as dropped on lite-05/06 (`SUBSCRIBE_DROP`), carried as a Prior Group ID Gap (`0x3c`) on object 0 over moq-transport, and not reported on lite-01 to 04. A peer must not count groups by subtracting IDs; a released `@moq/hang` player logs the gaps as drops until it upgrades.
 
-Over moq-transport drafts 18 to 22, time rides the Group ID alone: a 0.22 node no longer writes the per-object Timestamp property (`0x10`) and no longer reads it, so on a track declaring `TIMESCALE` (`0x08`) every object is timed at its group's ID. Between our own releases over moq-transport:
+Over every moq-transport draft (18, 20, 22, and 23), time rides the IDs per [moq-timestamp](/draft/moq-timestamp) ([#9794](https://github.com/moq-dev/moq/pull/9794), [#10632](https://github.com/moq-dev/moq/pull/10632)): a timed track declares `ID_TIMESCALE` (`0x40B70`), and each object's time is `Group ID + Object ID - TIMESTAMP_TIE` (`0x40B72`), so Object IDs are sparse. A 0.22 node no longer writes or reads the per-object Timestamp property (`0x10`) or `TIMESCALE` (`0x08`), which pass through opaquely as LOC's. Between our own releases over moq-transport:
 
 - A released subscriber receives no Timestamp property and stamps the 0.22 publisher's objects with their arrival time.
-- A 0.22 subscriber times a released publisher's objects by their Group IDs, which that release numbered consecutively, so their media times are wrong.
+- A 0.22 subscriber reads a released publisher's `TIMESCALE` (`0x08`) as opaque, so its tracks arrive untimed.
 
 Link our own nodes over moq-lite, or upgrade both ends of a moq-transport link together.
 

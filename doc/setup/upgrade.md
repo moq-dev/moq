@@ -74,6 +74,15 @@ These land with the next breaking release.
   dropped drafts to draft 18, 20, or 22, or a moq-lite version, so they can
   still connect.
 
+- **Timed tracks carry timestamps in their Object IDs on every moq-transport
+  draft.** A timed track declares `ID_TIMESCALE` (`0x40B70`) and numbers its
+  objects by [moq-timestamp](/draft/moq-timestamp) on drafts 18, 20, and 22 as
+  well as 23, and `TIMESCALE` (`0x08`) passes through opaquely as LOC's. A
+  0.3.24 peer still declares `0x08` with consecutive Object IDs on those drafts,
+  so its timed tracks arrive untimed at a 0.22 node and a 0.22 node's arrive
+  untimed at it. Relays interconnect over moq-lite, so upgrade moq-transport
+  publishers and subscribers together with the relays they use.
+
 - **Refused tokens close with their own codes** (#6612). A relay closes a
   session whose token expired with `EXPIRED_AUTH_TOKEN` (`0x18`) and one it
   cannot parse with `MALFORMED_AUTH_TOKEN` (`0x16`), instead of `UNAUTHORIZED`
@@ -128,7 +137,7 @@ These land with the next breaking release.
 
 - **A track is timed or untimed, and nothing fills in a timestamp on
   receive.** Tracks from moq-lite before 05, and moq-transport tracks without
-  `TIMESCALE` arrive untimed instead of
+  `ID_TIMESCALE` arrive untimed instead of
   stamped with their arrival time. moq-lite 05 and 06 can't encode absence, so
   an untimed track goes out there declared in milliseconds with every frame stamped 0,
   and their receivers drop every timestamp: a track received over moq-lite 05
