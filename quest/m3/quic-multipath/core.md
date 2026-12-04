@@ -100,9 +100,9 @@ Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
 its test providers in `per_path`.
 No piece rebuilds them, since kuic calls rustls's standard per-path methods
-and rind-rustls implements them
-([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), so merging `main`
-leaves them in place without a conflict.
+and rind-rustls implements them (per-path packet protection, [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551), takes
+the rind-rustls release that does), so merging `main` leaves them in place
+without a conflict.
 
 What stays here, already built on the PR and reviewed there:
 
@@ -204,9 +204,8 @@ Recommended:
   packet from a new address to the connection's owner.
 - Path-aware packet protection: packet numbers repeat across paths under
   one key, so the nonce includes the path ID. kuic calls rustls's standard
-  per-path methods, and rind-rustls implements them
-  ([path-nonce](/quest/m3/quic-multipath/path-nonce.md) bumps to that
-  release).
+  per-path methods, and rind-rustls implements them (per-path packet
+  protection, [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551), takes that release).
 
 Verify it two ways:
 
@@ -251,8 +250,7 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others except path-nonce
-- [Per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which carries the keys every non-zero path seals with and waits on a rind-rustls release
 
 ## Related
 

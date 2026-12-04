@@ -258,11 +258,18 @@ API that PR 9897 does not already settle, and sends the same bytes as
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
+Decided 2026-12-04 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551#issuecomment-7406366936)):
+✅ per-path packet protection absorbs path-nonce, the piece that was to bump
+rind-rustls to its per-path release. [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551) stays a draft on a temporary pin
+of rind-rustls until that release, then takes the release, recounts, and
+runs `just test interop --all`. Per-path state, and so the protocol, wait on
+it (rejected: a separate bump PR,
+[moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465), now closed).
+
 The remaining children, in merge order (their `Required` links say what
-waits for what; path-nonce also waits on a rind-rustls release and can land
-any time before the protocol):
+waits for what):
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
-[per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
