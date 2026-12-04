@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, ready};
 
 use kio::clock::Instant;
@@ -711,6 +711,38 @@ impl<F: Container> Consumer<F> {
 			};
 			return Poll::Ready(Ok(Some(read)));
 		}
+	}
+
+	/// Whether the track ended and only its end is left to read, judged from the groups held now without waiting.
+	pub fn drained(&mut self) -> bool {
+		/// Records a wake of the poll that called it.
+		struct Woken(AtomicBool);
+
+		impl std::task::Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::Release);
+			}
+		}
+
+		let woken = Arc::new(Woken(AtomicBool::new(false)));
+		let waiter = kio::Waiter::new(woken.clone().into());
+		// Each held group ends with at most one group end or cut after its stop marker, and the
+		// track's end follows them. A group that arrives during the check is past all of it.
+		let mut budget = 2 * self.pending.len() + 1;
+		let mut marked = false;
+		while let Some(left) = budget.checked_sub(1) {
+			budget = left;
+			match self.poll_item(&waiter) {
+				Poll::Ready(Ok(None)) => return true,
+				Poll::Ready(Ok(Some(Item::FrameEnd(_) | Item::GroupEnd | Item::Cut { .. }))) => {}
+				// The final stop marker, which a track's end follows.
+				Poll::Ready(Ok(Some(Item::End { .. }))) if !std::mem::replace(&mut marked, true) => {}
+				Poll::Ready(_) => return false,
+				Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
+				Poll::Pending => return false,
+			}
+		}
+		false
 	}
 
 	/// The next frame, passing over gaps and ends.
@@ -4489,6 +4521,54 @@ mod tests {
 		let frames = read_all(&mut consumer).await.unwrap();
 		let micros: Vec<u128> = frames.iter().map(|f| f.timestamp.as_micros().unwrap()).collect();
 		assert_eq!(micros, vec![0, 100_000], "markers skipped, next group reached");
+	}
+
+	/// A publisher streaming groups that read as nothing (a data track's marker before any frame has
+	/// no end to report, so it reads as a group end alone) never keeps a stopped reader's last look
+	/// going, as it would a loop of reads that skips them.
+	#[kio::test]
+	async fn drained_ignores_the_groups_arriving_while_it_looks() {
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let subscription =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let mut consumer = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Data));
+		assert!(consumer.poll_read(&kio::Waiter::noop()).is_pending());
+
+		const GROUPS: usize = 256;
+		for i in 0..GROUPS as u64 {
+			let mut group = Lazy::new(&track);
+			group.write_frame(ts(i * 1_000), Bytes::new()).unwrap();
+			group.finish().unwrap();
+		}
+
+		assert!(!consumer.drained(), "the track has not ended");
+		assert!(
+			consumer.pending.len() > GROUPS / 2,
+			"the check read through {} of {GROUPS} groups",
+			GROUPS - consumer.pending.len()
+		);
+	}
+
+	/// A track that finished and was read to its end is drained, whether or not its stop marker was read.
+	#[kio::test]
+	async fn drained_is_the_end_already_reached() {
+		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let subscription =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let mut consumer = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
+		assert!(!consumer.drained(), "the track is live");
+
+		write_marker_group(&mut track, ts(1_000));
+		assert!(!consumer.drained(), "the track is live");
+		let track = track.finish().unwrap();
+		assert!(consumer.drained(), "only the stop marker and the end are left");
+
+		let mut read = Consumer::new(
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
+			Wire::legacy(crate::container::Kind::Audio),
+		);
+		while read.read().await.unwrap().is_some() {}
+		assert!(read.drained());
 	}
 
 	/// LOC video consumers skip an empty payload: it is the duration marker, not media.
