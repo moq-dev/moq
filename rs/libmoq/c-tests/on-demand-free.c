@@ -281,7 +281,7 @@ static void video_name(uint32_t consume, char *name, size_t size) {
 int main(void) {
     memset(gray_rgba, 0x80, sizeof(gray_rgba));
 
-    int32_t origin = moq_origin_create();
+    int32_t origin = moq_origin_create(NULL);
     CHECK(origin > 0);
     const char *path = "on-demand-free";
     int32_t route = moq_origin_route((uint32_t)origin, path, strlen(path), NULL);

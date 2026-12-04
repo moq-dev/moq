@@ -105,6 +105,11 @@ fn id(raw: i32) -> u32 {
 	raw as u32
 }
 
+/// [moq_origin_create] with the default config.
+fn origin_create() -> i32 {
+	unsafe { moq_origin_create(std::ptr::null()) }
+}
+
 /// Create a route at `path` on `origin`, returning its route and broadcast fill handles.
 fn create_route(origin: u32, path: &[u8], options: Option<&moq_route_options>) -> (u32, u32) {
 	let options = options.map_or(std::ptr::null(), |options| options as *const _);
@@ -767,7 +772,7 @@ fn last_error_protocol_captures_session_known_app_and_unknown() {
 
 #[test]
 fn publish_media_rejects_a_null_config() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"publish-media-null-config");
 
 	assert!(unsafe { moq_publish_audio(broadcast, std::ptr::null()) } < 0);
@@ -780,7 +785,7 @@ fn publish_media_rejects_a_null_config() {
 /// other's calls. That is what stops a container from being handed a frame timestamp it would drop.
 #[test]
 fn container_and_media_handles_are_not_interchangeable() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"publish-container-handles");
 
 	let container = id(publish_container(
@@ -827,7 +832,7 @@ fn borrowed_string(ptr: *const c_char, len: usize) -> Option<String> {
 /// Duplicate labels remain valid because the transport identifiers stay unique.
 #[test]
 fn publish_media_labels_config_without_naming_track() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"labeled-track";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -974,7 +979,7 @@ fn publish_catalog_config_invalid_broadcast() {
 /// importer and deleted when the media handle finished, silently taking the caller's entry with it.
 #[test]
 fn publish_media_owns_its_rendition_before_the_first_keyframe() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"media-owns-its-rendition");
 
 	// Annex-B with an empty init, so the parameter sets arrive in band and the importer publishes
@@ -1038,7 +1043,7 @@ fn publish_media_owns_its_rendition_before_the_first_keyframe() {
 /// failing, and removing one actually retires it.
 #[test]
 fn publish_video_config_replaces_its_own_rendition() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"catalog-config-replace");
 
 	let name = "authored";
@@ -1088,7 +1093,7 @@ fn publish_video_config_replaces_its_own_rendition() {
 /// Manual catalog metadata cannot redefine the decoder identity of an existing raw track.
 #[test]
 fn manual_video_identity_change_is_refused() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"catalog-identity-refusal");
 	let name = "authored";
 	let codec = "vp8";
@@ -1126,7 +1131,7 @@ fn manual_video_identity_change_is_refused() {
 /// a live field such as the label still updates in place.
 #[test]
 fn manual_audio_identity_change_is_refused() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"catalog-audio-identity-refusal");
 	let name = "authored";
 	let codec = "opus";
@@ -1167,7 +1172,7 @@ fn manual_audio_identity_change_is_refused() {
 
 #[test]
 fn publish_catalog_config_null_pointer() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"publish-catalog-config-null-pointer");
 	assert_eq!(
 		unsafe { moq_publish_video_config(broadcast, std::ptr::null()) },
@@ -1191,7 +1196,7 @@ fn publish_catalog_config_null_pointer() {
 /// consume it.
 #[test]
 fn audio_enabled_follows_each_snapshot() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"audio-enabled";
 	let broadcast = publish_broadcast(origin, path);
 	let media = id(publish_audio(
@@ -1305,7 +1310,7 @@ fn audio_enabled_follows_each_snapshot() {
 
 #[test]
 fn publish_catalog_roundtrip() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"catalog-producer";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -1555,7 +1560,7 @@ fn publish_catalog_roundtrip() {
 /// them behind one presence flag would invent a zero for the missing half.
 #[test]
 fn a_half_specified_coded_size_round_trips() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"half-coded-size";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -1643,7 +1648,7 @@ fn a_half_specified_coded_size_round_trips() {
 
 #[test]
 fn raw_loc_video_uses_the_declared_catalog_container() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-loc-video";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -1754,7 +1759,7 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 
 #[test]
 fn cmaf_catalog_container_carries_its_init_segment() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"cmaf-container";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -1834,7 +1839,7 @@ fn cmaf_catalog_container_carries_its_init_segment() {
 
 #[test]
 fn unpublishable_catalog_containers_are_rejected() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"container-reject");
 
 	let name = "video";
@@ -1910,7 +1915,7 @@ fn unpublishable_catalog_containers_are_rejected() {
 
 #[test]
 fn catalog_section_roundtrip() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"catalog-sections";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -2100,7 +2105,7 @@ fn publish_track_invalid_broadcast() {
 
 #[test]
 fn publish_track_with_info_rejects_invalid_timescale() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"publish-track-with-info-rejects-invalid-timescale");
 	let name = b"data";
 	let info = moq_track_info {
@@ -2189,7 +2194,7 @@ fn track_info_max_age() {
 /// key. The JSON producer comes from moq-net.
 #[test]
 fn timestamps_round_trip_exactly() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"exact-timestamps";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -2337,7 +2342,7 @@ fn timestamps_round_trip_exactly() {
 /// unscaled one on a timed track.
 #[test]
 fn timestamp_writes_refuse_out_of_range_and_mismatch() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"timestamp-refusals");
 	let name = b"data";
 	let track =
@@ -2382,7 +2387,7 @@ fn timestamp_writes_refuse_out_of_range_and_mismatch() {
 
 #[test]
 fn raw_track_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-track";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -2514,7 +2519,7 @@ fn wait_datagram_reader(track: u32) {
 /// A datagram-only reader reaches its own handler and aggregate priority demand.
 #[test]
 fn a_datagram_reader_is_demand_and_requests_its_track() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"datagram-demand");
 	let request_cb = Callback::new();
 	let dynamic = id(unsafe { moq_publish_datagrams_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -2657,7 +2662,7 @@ fn a_datagram_only_track_is_read() {
 
 #[test]
 fn raw_track_datagram_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-datagram";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -2720,7 +2725,7 @@ fn raw_track_datagram_publish_consume() {
 
 #[test]
 fn raw_track_sparse_groups_and_known_end() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-track-sparse-groups-and-known-end");
 	let name = b"sparse";
 	let track =
@@ -2738,7 +2743,7 @@ fn raw_track_sparse_groups_and_known_end() {
 
 #[test]
 fn raw_group_finish_at_sets_end_and_rejects_below_start() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-group-finish-at");
 	let name = b"span";
 	let track =
@@ -2757,7 +2762,7 @@ fn raw_group_finish_at_sets_end_and_rejects_below_start() {
 
 #[test]
 fn raw_track_skips_are_final() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-track-skips-are-final");
 	let name = b"skipped";
 	let track =
@@ -2790,7 +2795,7 @@ fn raw_track_skips_are_final() {
 /// none, and unlike a skip it is not final: a request handler may create a dropped group again.
 #[test]
 fn raw_track_drops_are_not_found_gaps() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-track-drops-are-not-found-gaps");
 	let consume = consume_local(broadcast);
 	// From the oldest group, so a reader waits on the groups below the head.
@@ -2879,7 +2884,7 @@ fn raw_track_drops_are_not_found_gaps() {
 
 #[test]
 fn raw_track_and_group_abort_consume_their_handles() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-track-and-group-abort-consume-their-handles");
 	let name = b"aborted";
 	let track =
@@ -2896,7 +2901,7 @@ fn raw_track_and_group_abort_consume_their_handles() {
 /// is told which group and why, then reads on until the track itself ends.
 #[test]
 fn raw_track_reads_past_an_aborted_group() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"raw-track-reads-past-an-aborted-group");
 	let name = b"cut";
 	let track =
@@ -2983,7 +2988,7 @@ fn consume_meta(consume: u32, name: &[u8]) -> (u32, mpsc::Receiver<MetaEvent>, *
 /// empty frame as size 0, then ends cleanly with the track on a NULL read.
 #[test]
 fn meta_reads_headers() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"meta-reads-headers");
 	let name = b"video";
 	let track =
@@ -3013,7 +3018,7 @@ fn meta_reads_headers() {
 /// A group aborted partway through a metadata read is that group's gap, and the read goes on.
 #[test]
 fn meta_reads_past_an_aborted_group() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"meta-reads-past-an-aborted-group");
 	let name = b"video";
 	let track =
@@ -3050,7 +3055,7 @@ fn meta_reads_past_an_aborted_group() {
 /// on them), so a slow suite cannot age group `one` out before the read reaches it.
 #[test]
 fn raw_track_subscription_options_and_update() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-track-options";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3165,7 +3170,7 @@ fn raw_track_subscription_options_and_update() {
 /// track's timescale. No budget runs on the wall clock, so a slow suite can't age `one` out.
 #[test]
 fn raw_track_time_start() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-track-time";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3246,7 +3251,7 @@ fn raw_track_time_start() {
 /// when its maximum delay reaches back to the oldest one.
 #[test]
 fn raw_track_joins_the_latest_group_without_a_stated_min() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-track-latest";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3380,7 +3385,7 @@ fn subscription_ranges_parse() {
 /// against.
 #[test]
 fn raw_track_update_refuses_a_scaled_range_time() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"raw-track-untimed";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3458,7 +3463,7 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 
 #[test]
 fn json_snapshot_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"json-snapshot";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3535,7 +3540,7 @@ fn json_snapshot_publish_consume() {
 
 #[test]
 fn json_stream_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"json-stream";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3684,7 +3689,7 @@ fn window_consume(consume: u32, name: &[u8], cb: &Callback) -> u32 {
 fn json_window_publish_consume() {
 	use moq_json_window_kind::*;
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"json-window";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -3758,7 +3763,7 @@ fn json_window_publish_consume() {
 fn json_window_caller_timestamps() {
 	use moq_json_window_kind::*;
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"json-window-timestamps";
 	let broadcast = publish_broadcast(origin, path);
 	let name = b"log";
@@ -3851,7 +3856,7 @@ fn json_window_caller_timestamps() {
 fn json_window_refreshes_a_bounded_checkpoint() {
 	use moq_json_window_kind::*;
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"json-window-refresh";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -4006,7 +4011,7 @@ const NAMED_CONSUMERS: [NamedConsumer; 5] = [
 /// terminal callback.
 #[test]
 fn named_consumers_cancel_while_subscribing() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"cancel-subscribing");
 	// Unknown tracks become requests, which leave each subscribe pending until answered.
 	let request_cb = Callback::new();
@@ -4152,7 +4157,7 @@ fn a_holding_reader_reads_every_update_within_its_delay() {
 
 #[test]
 fn media_consumers_cancel_while_subscribing() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"media-cancel-subscribing");
 
 	// Catalog renditions with no track behind them, so each media subscribe becomes a request.
@@ -4249,7 +4254,7 @@ fn close_invalid_or_zero_ids() {
 /// handles were freed, until it closes.
 #[test]
 fn publish_finish_serves_finished_tracks_until_closed() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"finish/serve";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -4332,7 +4337,7 @@ fn publish_finish_serves_finished_tracks_until_closed() {
 
 #[test]
 fn publish_close_releases_the_handle() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"close/twice");
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert!(moq_publish_close(broadcast) < 0, "a closed handle is released");
@@ -4341,7 +4346,7 @@ fn publish_close_releases_the_handle() {
 
 #[test]
 fn announced_free_lifecycle() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"announced-free";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -4372,11 +4377,11 @@ fn announced_free_lifecycle() {
 
 #[test]
 fn double_close_all_resource_types() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	assert_eq!(moq_origin_close(origin), 0);
 	assert!(moq_origin_close(origin) < 0);
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"double-close-all-resource-types");
 	let init = opus_head();
 	let format = moq_audio_format::MOQ_AUDIO_FORMAT_OPUS;
@@ -4386,7 +4391,7 @@ fn double_close_all_resource_types() {
 	assert!(moq_publish_media_finish(media) < 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"double-close-test";
 	let broadcast = publish_broadcast(origin, path);
 	let init = opus_head();
@@ -4431,7 +4436,7 @@ fn double_close_all_resource_types() {
 /// `moq_publish_media_cut` closes an audio group early, here one per packet.
 #[test]
 fn media_cut_bounds_audio_groups() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"media-cut");
 	let init = opus_head();
 	let format = moq_audio_format::MOQ_AUDIO_FORMAT_OPUS;
@@ -4459,7 +4464,7 @@ fn media_cut_bounds_audio_groups() {
 
 #[test]
 fn unknown_format() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"unknown-format");
 	let _guard = Guard(Some(|| {
 		moq_publish_close(broadcast);
@@ -4481,7 +4486,7 @@ fn unknown_format() {
 
 #[test]
 fn local_announce() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 
 	let cb = Callback::new();
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
@@ -4506,7 +4511,7 @@ fn local_announce() {
 /// A prefix lists itself and what lies beneath it, and refuses a wildcard.
 #[test]
 fn announced_lists_a_prefix_and_refuses_a_wildcard() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let prefix = b"room/alice";
 	let config = moq_announce_config {
@@ -4544,7 +4549,7 @@ fn announced_lists_a_prefix_and_refuses_a_wildcard() {
 /// A `.`-named broadcast is listed only when `hidden` opts in or the prefix names it.
 #[test]
 fn announced_hides_dot_paths_unless_asked() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let stats = publish_broadcast(origin, b".stats/node");
 	let cam = publish_broadcast(origin, b"cam");
 
@@ -4579,7 +4584,7 @@ fn announced_hides_dot_paths_unless_asked() {
 
 #[test]
 fn announced_deactivation() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
 
@@ -4623,7 +4628,7 @@ fn announced_deactivation() {
 /// counter wraps.
 #[test]
 fn route_broadcast_survives_id_reuse() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let (route, broadcast) = create_route(origin, b"stale", None);
 	assert_eq!(moq_publish_close(broadcast), 0);
 
@@ -4647,7 +4652,7 @@ fn route_broadcast_survives_id_reuse() {
 /// Freeing the route retracts it, though its broadcast handle stays the caller's to close.
 #[test]
 fn freeing_a_route_retracts_it() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"freed";
 	let (route, broadcast) = create_route(origin, path, None);
 	let _ = request_broadcast(origin, path);
@@ -4665,7 +4670,7 @@ fn freeing_a_route_retracts_it() {
 /// replaced it at the same path.
 #[test]
 fn a_closed_route_leaves_its_replacement_alone() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"replaced";
 	let (stale, broadcast) = create_route(origin, path, None);
 	assert_eq!(moq_publish_close(broadcast), 0);
@@ -4684,7 +4689,7 @@ fn a_closed_route_leaves_its_replacement_alone() {
 
 #[test]
 fn a_hidden_route_is_unroutable_until_announced() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
 
@@ -4709,7 +4714,7 @@ fn a_hidden_route_is_unroutable_until_announced() {
 /// A locally announced route carries its cost and identity.
 #[test]
 fn route_options_carry_cost_and_identity() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
 
@@ -4765,7 +4770,7 @@ fn route_options_carry_cost_and_identity() {
 /// handed the new route's broadcast.
 #[test]
 fn a_new_route_at_a_path_restarts() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let announced_task = id(unsafe { moq_origin_announced(origin, std::ptr::null(), Some(channel_callback), cb.ptr) });
 	let follow_cb = Callback::new();
@@ -4824,7 +4829,7 @@ fn claim(origin: u32, prefix: &[u8], cb: &Callback) -> u32 {
 
 #[test]
 fn dynamic_serves_a_request_under_a_prefix() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let dynamic = claim(origin, b"live", &cb);
 
@@ -4889,7 +4894,7 @@ fn dynamic_serves_a_request_under_a_prefix() {
 
 #[test]
 fn dynamic_serves_a_held_consumer_without_taking_its_handle() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"source");
 	let held = consume_local(broadcast);
 	let cb = Callback::new();
@@ -4920,7 +4925,7 @@ fn dynamic_serves_a_held_consumer_without_taking_its_handle() {
 
 #[test]
 fn dynamic_refuses_a_missing_callback() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let prefix = b"live";
 	let code = unsafe {
 		moq_origin_claim(
@@ -5007,7 +5012,7 @@ fn consume_track(consume: u32, name: &[u8], cb: &Callback) -> u32 {
 
 #[test]
 fn track_demand_follows_subscribers() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-demand");
 	let name = b"data";
 	let track =
@@ -5078,7 +5083,7 @@ fn cancel_track(consumer: u32, cb: &Callback) {
 
 #[test]
 fn track_demand_reports_wanted_and_refresh() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-demand-wanted");
 	let name = b"data";
 	let info = moq_track_info {
@@ -5153,7 +5158,7 @@ fn track_demand_reports_wanted_and_refresh() {
 /// `0` instead.
 #[test]
 fn track_refresh_fires_once_sent() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-refresh");
 	let name = b"data";
 	let info = moq_track_info {
@@ -5212,7 +5217,7 @@ fn track_refresh_fires_once_sent() {
 /// drives the watcher's loop directly with the close already pending.
 #[test]
 fn track_demand_reports_current_state_before_close() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-demand-close");
 	let name = b"data";
 	let track =
@@ -5240,7 +5245,7 @@ fn track_demand_reports_current_state_before_close() {
 
 #[test]
 fn track_demand_reports_an_abort() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-demand-abort");
 	let name = b"data";
 	let track =
@@ -5263,7 +5268,7 @@ fn track_demand_reports_an_abort() {
 
 #[test]
 fn media_demand_refuses_a_container() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"media-demand");
 
 	let container = id(publish_container(
@@ -5326,7 +5331,7 @@ fn free_ends_on_demand(
 	watch: unsafe extern "C" fn(u32, ffi::moq_status_callback, *mut c_void) -> i32,
 	free: extern "C" fn(u32) -> i32,
 ) {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, path);
 	let request_cb = Callback::new();
 	let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -5427,7 +5432,7 @@ fn media_free_ends_on_demand() {
 /// A container handle is not a media handle, so freeing one as media is refused, as demand is.
 #[test]
 fn media_free_refuses_a_container() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"media-free-container");
 	let container = id(publish_container(
 		broadcast,
@@ -5511,7 +5516,7 @@ fn video_free_ends_on_demand() {
 
 #[test]
 fn dynamic_serves_track_requests() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"dynamic-tracks");
 
 	assert!(
@@ -5614,7 +5619,7 @@ fn dynamic_serves_track_requests() {
 
 #[test]
 fn dynamic_track_request_publishes_media() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"dynamic-media");
 	let request_cb = Callback::new();
 	let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -5663,7 +5668,7 @@ fn dynamic_track_request_publishes_media() {
 /// publisher leave instead of a track that outlives the broadcast.
 #[test]
 fn track_request_accepted_after_the_broadcast_closes_is_refused() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"dynamic-closed");
 	let request_cb = Callback::new();
 	let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -5716,7 +5721,7 @@ fn fetch_group(
 
 #[test]
 fn track_dynamic_serves_a_fetch_miss() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-dynamic");
 	let name = b"data";
 	let track =
@@ -5771,7 +5776,7 @@ fn track_dynamic_serves_a_fetch_miss() {
 /// still owes is requested without waiting for an answer.
 #[test]
 fn a_group_request_nobody_reads_is_withdrawn() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-dynamic-narrowed");
 	let name = b"data";
 	// No publisher age limit, so the requested groups behind the live one stay fresh.
@@ -5844,7 +5849,7 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 		(5, &[4, 10][..], Some(4)),
 		(7, &[10][..], None),
 	] {
-		let origin = id(moq_origin_create());
+		let origin = id(origin_create());
 		let broadcast = publish_broadcast(origin, b"track-dynamic-time-start");
 		let name = b"data";
 		// Timed in milliseconds, with no publisher age limit, so the groups behind the live one
@@ -5964,7 +5969,7 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 /// dropped, so a later subscriber asks again.
 #[test]
 fn a_rejected_group_request_binds_only_its_readers() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"track-dynamic-refused");
 	let name = b"data";
 	let track =
@@ -6032,7 +6037,7 @@ fn a_rejected_group_request_binds_only_its_readers() {
 
 #[test]
 fn track_request_dynamic_survives_accept() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"request-dynamic");
 	let request_cb = Callback::new();
 	let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -6067,7 +6072,7 @@ fn track_request_dynamic_survives_accept() {
 
 #[test]
 fn local_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"live";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -6177,7 +6182,7 @@ fn local_publish_consume() {
 
 #[test]
 fn follow_local() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 
 	// Start waiting before the broadcast exists: the announcement arrives afterwards.
 	let cb = Callback::new();
@@ -6302,7 +6307,7 @@ fn publish_sibling_audio(origin: u32, source_identity: &str) -> (u32, u32, u32) 
 /// catalog's own broadcast: `NotFound`, or a same-named local track with mismatched metadata.
 #[test]
 fn consume_audio_follows_a_sibling_broadcast_reference() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let (source, media, broadcast) = publish_sibling_audio(origin, &fresh_identity());
 
 	let consume = request_broadcast(origin, b"a/pub");
@@ -6350,7 +6355,7 @@ fn consume_audio_follows_a_sibling_broadcast_reference() {
 /// forever, so a cancel during that wait must still end the task with a terminal `0`.
 #[test]
 fn decoders_cancel_while_resolving_a_sibling() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"r/pub");
 	{
 		let mut state = State::lock();
@@ -6416,7 +6421,7 @@ fn decoders_cancel_while_resolving_a_sibling() {
 /// sibling's track rather than looking for it on the catalog's own broadcast.
 #[test]
 fn decode_audio_follows_a_sibling_broadcast_reference() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let identity = fresh_identity();
 	let source = stable_route(origin, b"d/source", 0, &identity, 0).1;
 	let input = moq_audio_encoder_input {
@@ -6502,7 +6507,7 @@ fn decode_audio_follows_a_sibling_broadcast_reference() {
 
 #[test]
 fn follow_close_cancels() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 
 	// Wait for a broadcast that never arrives, then cancel it.
 	let cb = Callback::new();
@@ -6540,7 +6545,7 @@ fn publish_run(origin: u32, path: &str) -> moq_net::origin::Route {
 /// Another publisher identity taking the path delivers a fresh handle on the same wait.
 #[test]
 fn follow_delivers_a_restart() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let cb = Callback::new();
 	let path = b"live";
 	let task = id(unsafe {
@@ -6574,7 +6579,7 @@ fn follow_delivers_a_restart() {
 /// origin holds that restart. The hold runs on the runtime's clock, so moq-net's follow tests
 /// prove on a simulated clock that the held restart never delivers it again.
 fn follow_delivers_a_takeover_once(dynamic_at: &str) {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let dynamic = {
 		let _runtime = crate::ffi::RUNTIME.enter();
 		let origin = crate::Id::try_from(origin).unwrap();
@@ -6646,7 +6651,7 @@ fn resolve_pinned(call: Resolve, origin: u32, identity: &str, cb: &Callback) -> 
 /// follower never delivers another one taking over but delivers its own once it serves again.
 #[test]
 fn an_identity_pins_request_and_follow() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let identity = moq_net::Identity::random();
 	let first = publish(
 		origin,
@@ -6747,7 +6752,7 @@ extern "C" fn gated_callback(user_data: *mut c_void, code: i32) {
 /// delivered again, though the caller still holds a handle to it.
 #[test]
 fn follow_delivers_the_identity_again_after_an_end() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let (tx, rx) = mpsc::channel();
 	let (release, hold) = mpsc::channel();
 	let gate = Box::new(Gate {
@@ -6795,7 +6800,7 @@ fn follow_delivers_the_identity_again_after_an_end() {
 /// takeover is never delivered again.
 #[test]
 fn follow_waits_for_another_identity_after_a_freed_takeover() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let dynamic = serve_dynamic(origin, "live");
 	let cb = Callback::new();
 	let task = follow(origin, b"live", &cb);
@@ -6814,7 +6819,7 @@ fn follow_waits_for_another_identity_after_a_freed_takeover() {
 
 #[test]
 fn video_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"video-test";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -6930,7 +6935,7 @@ fn video_publish_consume() {
 /// owns, including that a finished handle is gone.
 #[test]
 fn audio_raw_publish() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"audio-raw-publish-test");
 
 	let name = b"audio";
@@ -6985,7 +6990,7 @@ fn audio_raw_publish() {
 /// default, and a duration Opus does not code is refused.
 #[test]
 fn audio_raw_publish_frame_durations() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"audio-frame-duration-test");
 
 	let input = moq_audio_encoder_input {
@@ -7052,7 +7057,7 @@ fn audio_raw_decode_reads_the_encoder_end() {
 	// from the track's first packet, only the codec's pre-skip is dropped.
 	const SAMPLES: usize = 860;
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"audio-raw-end-test";
 	let broadcast = publish_broadcast(origin, path);
 	let input = moq_audio_encoder_input {
@@ -7147,7 +7152,7 @@ fn audio_raw_decode_reads_the_encoder_end() {
 /// `moq_decode_video`, so the encode and decode halves meet on the wire.
 #[test]
 fn video_raw_publish_consume() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"video-raw-publish-test";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -7335,7 +7340,7 @@ fn video_raw_decode_output_rejected() {
 /// keyframe has been encoded, so publish before subscribing, then keep feeding
 /// the encoder so the subscriber has frames whatever boundary it landed on.
 fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"video-raw-output-test";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -7455,7 +7460,7 @@ fn video_raw_decode_resize() {
 /// the drain on finish.
 #[test]
 fn video_raw_publish_from_many_threads() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"video-raw-threads-test");
 
 	let input = moq_video_encoder_input {
@@ -7529,7 +7534,7 @@ fn publish_gray(producer: u32, rgba: &[u8]) -> i32 {
 /// point of view that is the same wait.
 #[test]
 fn a_stalled_encode_does_not_block_unrelated_calls() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"video-raw-stall-test");
 
 	let input = moq_video_encoder_input {
@@ -7577,7 +7582,7 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 	let unrelated = {
 		let rgba = rgba.clone();
 		std::thread::spawn(move || {
-			let _ = tx.send((moq_origin_create(), publish_gray(other, &rgba)));
+			let _ = tx.send((origin_create(), publish_gray(other, &rgba)));
 		})
 	};
 	let (created, published) = rx
@@ -7608,7 +7613,7 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 /// global lock, so unrelated calls go on meanwhile.
 #[test]
 fn closing_a_broadcast_does_not_block_unrelated_calls_behind_its_encoder() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"video-close-stall-test");
 
 	let input = moq_video_encoder_input {
@@ -7643,7 +7648,7 @@ fn closing_a_broadcast_does_not_block_unrelated_calls_behind_its_encoder() {
 		while State::lock().publish.catalog_snapshot(broadcast).is_ok() {
 			std::thread::yield_now();
 		}
-		let _ = tx.send(moq_origin_create());
+		let _ = tx.send(origin_create());
 	});
 	let created = rx
 		.recv_timeout(TIMEOUT)
@@ -7662,7 +7667,7 @@ fn closing_a_broadcast_does_not_block_unrelated_calls_behind_its_encoder() {
 /// configured resolution, rather than reinterpreting it.
 #[test]
 fn video_raw_publish_rejects_frame_size_mismatch() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"video-raw-mismatch-test");
 
 	let input = moq_video_encoder_input {
@@ -7703,7 +7708,7 @@ fn video_raw_publish_rejects_frame_size_mismatch() {
 /// reaching moq-video.
 #[test]
 fn video_raw_publish_rejects_invalid_config() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"video-raw-invalid-test");
 
 	let valid_input = moq_video_encoder_input {
@@ -7833,7 +7838,7 @@ fn video_raw_decode() {
 	}
 	assert!(!frames.is_empty(), "encoder produced no frames");
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"video-raw-test";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -7919,7 +7924,7 @@ fn video_raw_decode() {
 
 #[test]
 fn multiple_frames_ordering() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"ordering-test";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -7983,7 +7988,7 @@ fn multiple_frames_ordering() {
 
 #[test]
 fn catalog_update_on_new_track() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"catalog-update";
 	let broadcast = publish_broadcast(origin, path);
 
@@ -8728,7 +8733,7 @@ fn subscribe_named_track(consume: u32, name: &[u8]) -> (u32, Callback) {
 #[test]
 fn bandwidth_reservations_split_the_estimate() {
 	let (bandwidth, estimate) = test_allocator();
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"bandwidth-split";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -8830,7 +8835,7 @@ fn bandwidth_handles_share_the_registry() {
 		(first, second)
 	};
 
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"bandwidth-shared";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -8862,7 +8867,7 @@ fn bandwidth_handles_share_the_registry() {
 #[test]
 fn encode_video_bitrate_caps_the_reservation() {
 	let (bandwidth, estimate) = test_allocator();
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"bitrate-cap";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -8925,7 +8930,7 @@ fn encode_finish_releases_a_reservation_the_caller_keeps() {
 	estimate
 		.set(Some(moq_net::bandwidth::Rate::from_bps(4_000_000)))
 		.unwrap();
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let path = b"finish-releases";
 	let broadcast = publish_broadcast(origin, path);
 	let consume = request_broadcast(origin, path);
@@ -9012,7 +9017,7 @@ fn encode_finish_releases_a_reservation_the_caller_keeps() {
 #[test]
 fn encode_video_rung_needs_a_grant_and_a_band() {
 	let (bandwidth, _estimate) = test_allocator();
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"rung");
 
 	let input = moq_video_encoder_input {
@@ -9047,13 +9052,21 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 
 /// Listen on an ephemeral loopback port with a generated certificate.
 fn listen(cb: &Callback) -> (u32, String, String) {
+	listen_versions(cb, &[])
+}
+
+/// [listen], accepting only `versions`, or every default version when empty.
+fn listen_versions(cb: &Callback, versions: &[&str]) -> (u32, String, String) {
 	let bind = "127.0.0.1:0";
 	let generate = [moq_str("localhost")];
+	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config: moq_server_config = unsafe { std::mem::zeroed() };
 	config.bind = bind.as_ptr() as *const c_char;
 	config.bind_len = bind.len();
 	config.tls_generate = generate.as_ptr();
 	config.tls_generate_len = generate.len();
+	config.versions = versions.as_ptr();
+	config.versions_len = versions.len();
 	let server = id(unsafe { moq_server_listen(&config, Some(channel_callback), cb.ptr) });
 
 	let mut addr = moq_str("");
@@ -9075,8 +9088,23 @@ fn listen(cb: &Callback) -> (u32, String, String) {
 /// Dial `url`, pinning `fingerprint`, announcing `publish` to the peer and with `consume`
 /// receiving the peer's broadcasts.
 fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_data: *mut c_void) -> u32 {
+	dial_pinned_versions(url, fingerprint, &[], publish, consume, user_data)
+}
+
+/// [dial_pinned], offering only `versions`, or every default version when empty.
+fn dial_pinned_versions(
+	url: &str,
+	fingerprint: &str,
+	versions: &[&str],
+	publish: u32,
+	consume: u32,
+	user_data: *mut c_void,
+) -> u32 {
 	let fingerprints = [moq_str(fingerprint)];
+	let versions: Vec<_> = versions.iter().map(|version| moq_str(version)).collect();
 	let mut config = client_config();
+	config.versions = versions.as_ptr();
+	config.versions_len = versions.len();
 	config.tls_fingerprints = fingerprints.as_ptr();
 	config.tls_fingerprints_len = fingerprints.len();
 	config.tls_host_name = "localhost".as_ptr() as *const c_char;
@@ -9101,21 +9129,32 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 /// a session forwarding the relay's origin downstream is not.
 #[test]
 fn announce_route_crosses_a_relay_session() {
-	let source = id(moq_origin_create());
-	let relay = id(moq_origin_create());
-	let sink = id(moq_origin_create());
+	announce_route_crosses_a_relay(&[]);
+}
+
+/// [announce_route_crosses_a_relay_session] over moq-lite-07, which forwards another
+/// session's broadcast only from a `proxy` origin.
+#[test]
+fn announce_route_crosses_a_relay_session_lite_07() {
+	announce_route_crosses_a_relay(&["moq-lite-07-wip"]);
+}
+
+fn announce_route_crosses_a_relay(versions: &[&str]) {
+	let source = id(origin_create());
+	let relay = id(unsafe { moq_origin_create(&moq_origin_config { proxy: true }) });
+	let sink = id(origin_create());
 	let server_cb = Callback::new();
-	let (server, addr, fingerprint) = listen(&server_cb);
+	let (server, addr, fingerprint) = listen_versions(&server_cb, versions);
 	let url = format!("https://{addr}/");
 
 	let upstream_client_cb = States::new();
-	let upstream_client = dial_pinned(&url, &fingerprint, source, 0, upstream_client_cb.ptr);
+	let upstream_client = dial_pinned_versions(&url, &fingerprint, versions, source, 0, upstream_client_cb.ptr);
 	let upstream_cb = States::new();
 	let upstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), 0, relay, Some(state_callback), upstream_cb.ptr)
 	});
 	let downstream_client_cb = States::new();
-	let downstream_client = dial_pinned(&url, &fingerprint, 0, sink, downstream_client_cb.ptr);
+	let downstream_client = dial_pinned_versions(&url, &fingerprint, versions, 0, sink, downstream_client_cb.ptr);
 	let downstream_cb = States::new();
 	let downstream = id(unsafe {
 		moq_session_request_accept(id(server_cb.recv()), relay, 0, Some(state_callback), downstream_cb.ptr)
@@ -9170,8 +9209,8 @@ fn announce_route_crosses_a_relay_session() {
 /// not its text, pins a request or a follower to that stream.
 #[test]
 fn a_minted_identity_pins_request_and_follow() {
-	let source = id(moq_origin_create());
-	let sink = id(moq_origin_create());
+	let source = id(origin_create());
+	let sink = id(origin_create());
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
 	let url = format!("https://{addr}/");
@@ -9297,8 +9336,8 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 	};
 
 	for version in ["moq-lite-06", "moq-transport-22"] {
-		let source = id(moq_origin_create());
-		let sink = id(moq_origin_create());
+		let source = id(origin_create());
+		let sink = id(origin_create());
 		// Announced before the session syncs discovery, so the request below finds it.
 		let route = publish(source, "live", moq_net::origin::RouteOptions::default());
 		let mut requests = route.broadcast().requests();
@@ -9402,13 +9441,13 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 
 #[test]
 fn server_accepts_a_session() {
-	let served = id(moq_origin_create());
+	let served = id(origin_create());
 	let broadcast = publish_broadcast(served, b"demo");
 
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
 
-	let received = id(moq_origin_create());
+	let received = id(origin_create());
 	let client_cb = States::new();
 	let client = dial_pinned(
 		&format!("https://{addr}/room?jwt=abc"),
@@ -9613,7 +9652,7 @@ fn published_catalog(broadcast: u32) -> moq_mux::catalog::hang::Catalog<moq_mux:
 
 #[test]
 fn json_tracks_are_advertised_in_the_catalog() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"json-catalog");
 
 	let status = b"status";
@@ -9654,7 +9693,7 @@ fn json_tracks_are_advertised_in_the_catalog() {
 /// media no `delay`: a media frame trails no data write.
 #[test]
 fn a_shared_epoch_gives_media_no_delay() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"shared-epoch");
 	let before: Vec<String> = published_catalog(broadcast).audio.renditions.keys().cloned().collect();
 	let media = id(publish_audio(
@@ -9705,7 +9744,7 @@ fn a_shared_epoch_gives_media_no_delay() {
 
 #[test]
 fn data_track_names_cannot_collide() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"data-collide");
 
 	let name = b"state";
@@ -9755,7 +9794,7 @@ fn data_track_names_cannot_collide() {
 async fn a_background_panic_reaches_the_terminal_callback_and_keeps_another_origin_working() {
 	let callback = Callback::new();
 	let status = unsafe { crate::ffi::OnStatus::new(callback.ptr, Some(channel_callback)) }.unwrap();
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let task = crate::ffi::RUNTIME.spawn(async move {
 		let result = crate::ffi::run(async {
 			panic!("injected background panic");
@@ -9816,7 +9855,7 @@ fn write_opus(media: u32, start_us: u64, count: u64, size: usize) {
 /// different one leave the rendition unchanged, while an unhinted track still measures its own.
 #[test]
 fn audio_hint_is_authoritative() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"audio-hint");
 	let init = opus_head();
 
@@ -9872,7 +9911,7 @@ fn audio_hint_is_authoritative() {
 /// A zeroed audio hint behaves as before: the bitrate is measured.
 #[test]
 fn zeroed_audio_hint_measures() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"audio-hint-zeroed");
 	let media = id(publish_audio(
 		broadcast,
@@ -9900,7 +9939,7 @@ fn zeroed_audio_hint_measures() {
 /// Hints reach a track published for a request, as for moq_publish_audio and moq_publish_video.
 #[test]
 fn track_request_media_carries_hints() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"dynamic-hints");
 	let request_cb = Callback::new();
 	let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
@@ -9968,7 +10007,7 @@ fn track_request_media_carries_hints() {
 /// JavaScript reader, is an invalid config rather than a second encoding of "absent".
 #[test]
 fn invalid_hints_are_refused() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"invalid-hints");
 	let opus = opus_head();
 	let h264 = h264_init();
@@ -10050,7 +10089,7 @@ fn invalid_hints_are_refused() {
 /// rather than the shorter groups it measured.
 #[test]
 fn join_hint_declares_the_join_interval() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"group-duration");
 	let init = opus_head();
 	let config = moq_audio_init {
@@ -10098,7 +10137,7 @@ fn join_hint_declares_the_join_interval() {
 
 #[test]
 fn preencoded_rungs_and_rate_control() {
-	let origin = id(moq_origin_create());
+	let origin = id(origin_create());
 	let broadcast = publish_broadcast(origin, b"preencoded-rungs");
 	let init = h264_init();
 	let config = |lower| moq_video_init {
@@ -10394,9 +10433,9 @@ impl AuthServer {
 #[test]
 fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
 	for version in ["moq-transport-18", "moq-transport-22"] {
-		let sink = id(moq_origin_create());
+		let sink = id(origin_create());
 		let (addr, seen) = base_moqt_server(version, sink);
-		let source = id(moq_origin_create());
+		let source = id(origin_create());
 		let (client, states) = dial_once(&addr, version, source);
 
 		let (route, broadcast) = create_route(source, b"room/x", Some(&hidden()));
@@ -10439,9 +10478,9 @@ fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
 /// A claim's credential rides its announcement too, and zero takes it off again.
 #[test]
 fn a_claim_credential_rides_the_moq_transport_announce() {
-	let sink = id(moq_origin_create());
+	let sink = id(origin_create());
 	let (addr, seen) = base_moqt_server("moq-transport-18", sink);
-	let source = id(moq_origin_create());
+	let source = id(origin_create());
 	let (client, states) = dial_once(&addr, "moq-transport-18", source);
 
 	let claim_cb = Callback::new();

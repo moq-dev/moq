@@ -128,8 +128,8 @@ class Server:
     connection, and releases the listening socket so the address can be bound
     again immediately.
 
-    Pass the same origin as ``publish`` and ``consume`` to relay what one session
-    publishes to every other.
+    Pass the same ``OriginProducer(proxy=True)`` as ``publish`` and ``consume`` to
+    relay what one session publishes to every other.
 
     ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
     """
