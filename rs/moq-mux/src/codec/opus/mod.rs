@@ -354,6 +354,21 @@ mod tests {
 		}
 	}
 
+	/// A family 3 head holds a demixing matrix where the table goes; reading it as a
+	/// table would import projected ambisonics as plain channels.
+	#[test]
+	fn parse_refuses_mapping_family_three() {
+		// A whole matrix's leading bytes, and one cut short.
+		for tail in [&[2, 2, 0, 1, 2, 3][..], &[2, 2, 0]] {
+			let mut bytes = head(1, 4, 0, 3);
+			bytes.extend_from_slice(tail);
+			assert!(matches!(
+				Config::parse(&mut bytes.as_slice()),
+				Err(Error::UnsupportedMappingFamily(3))
+			));
+		}
+	}
+
 	#[test]
 	fn parse_rejects_a_bad_mapping_table() {
 		// Family 1 promising a table that is not there, or only half of it.

@@ -1172,12 +1172,15 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 					head
 				}
 				// Without a head, surround is assumed to be the family 1 Vorbis layout a
-				// surround encoder writes, as the TS importer does; family 0 covers only mono and stereo.
+				// surround encoder writes, as the TS importer does; family 0 covers only mono and
+				// stereo. A declared layout such as ambisonics names no speakers to map, so it is refused.
 				None => {
 					let mut head = crate::codec::opus::Config::new(config.sample_rate, config.channel_count);
 					if channel_count > 2 {
 						let channels = u8::try_from(channel_count)
-							.map_err(|_| crate::codec::opus::Error::UnsupportedChannelCount(config.channel_count))?;
+							.ok()
+							.filter(|_| config.layout.is_none())
+							.ok_or(crate::codec::opus::Error::UnsupportedChannelCount(config.channel_count))?;
 						head.mapping = Some(crate::codec::opus::Mapping::vorbis(channels)?);
 					}
 					head

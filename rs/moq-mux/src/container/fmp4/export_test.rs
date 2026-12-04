@@ -989,6 +989,51 @@ fn synthesize_opus_trak_refuses_mapping_family_three() {
 	));
 }
 
+/// Without a description, surround writes the family 1 Vorbis mapping the TS importer
+/// assumes, since family 0 covers only mono and stereo. Past family 1's 8 channels, or a
+/// declared layout such as ambisonics, is refused rather than mapped to speakers.
+#[test]
+fn synthesize_opus_trak_without_a_head_maps_surround_in_vorbis_order() {
+	use hang::catalog::{AudioCodec, AudioConfig};
+
+	for channels in 1..=8u8 {
+		let config = AudioConfig::new(AudioCodec::Opus, 48_000, channels as u32);
+		let trak = super::synthesize_audio_trak(1, 48_000, &config).expect("synthesize Opus trak");
+		let opus = match &trak.mdia.minf.stbl.stsd.codecs[0] {
+			mp4_atom::Codec::Opus(opus) => opus,
+			other => panic!("expected Opus sample entry, got {other:?}"),
+		};
+		assert_eq!(opus.dops.output_channel_count, channels);
+		let expected = (channels > 2).then(|| {
+			let mapping = crate::codec::opus::Mapping::vorbis(channels).unwrap();
+			mp4_atom::OpusChannelMapping {
+				family: 1,
+				stream_count: mapping.streams(),
+				coupled_count: mapping.coupled(),
+				channel_mapping: mapping.table().to_vec(),
+			}
+		});
+		assert_eq!(opus.dops.channel_mapping, expected, "{channels} channels");
+	}
+
+	let ambisonic = |channels| {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, channels);
+		config.layout = Some(hang::catalog::AudioLayout::Ambisonic);
+		config
+	};
+	for (channels, config) in [
+		(9, AudioConfig::new(AudioCodec::Opus, 48_000, 9)),
+		(256, AudioConfig::new(AudioCodec::Opus, 48_000, 256)),
+		(4, ambisonic(4)),
+	] {
+		let err = super::synthesize_audio_trak(1, 48_000, &config).unwrap_err();
+		assert!(
+			matches!(err, super::Error::Opus(crate::codec::opus::Error::UnsupportedChannelCount(c)) if c == channels),
+			"{config:?}"
+		);
+	}
+}
+
 /// A legacy FLAC rendition (no init segment) synthesizes a `fLaC` sample entry
 /// whose `dfLa` STREAMINFO is rebuilt from the catalog description.
 #[test]

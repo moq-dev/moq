@@ -4,7 +4,8 @@ use bytes::Buf;
 
 use super::{Error, Result};
 
-/// An OpusHead channel mapping table (RFC 7845 §5.1.1), present for every family but 0.
+/// An OpusHead channel mapping table (RFC 7845 §5.1.1), present for every family but 0 and
+/// refused for family 3, whose head carries a demixing matrix instead.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Mapping {
 	family: u8,
@@ -18,7 +19,7 @@ pub struct Mapping {
 /// The fields of a channel mapping table, checked into a [`Mapping`] by [`Mapping::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config<'a> {
-	/// The channel mapping family; 0 has no table and is refused.
+	/// The channel mapping family; 0 has no table and 3 has a demixing matrix, so both are refused.
 	pub family: u8,
 	/// Number of Opus streams in each packet.
 	pub streams: u8,
@@ -108,6 +109,10 @@ impl Mapping {
 	}
 
 	pub(super) fn parse<T: Buf>(buf: &mut T, family: u8, channels: u8) -> Result<Self> {
+		// Refused before reading, so a short demixing matrix isn't reported as a short table.
+		if family == 3 {
+			return Err(Error::UnsupportedMappingFamily(3));
+		}
 		if buf.remaining() < 2 + channels as usize {
 			return Err(Error::MappingTableTooShort);
 		}
