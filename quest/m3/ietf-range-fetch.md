@@ -4,10 +4,10 @@
 
 A relay answers a downstream `FETCH` spanning more than one group, in any
 protocol (a moq-transport Standalone `FETCH` or draft 20+ fill, or a lite-07
-range), as well as a single-group open live implicit-`Largest` `FETCH`
-(`Relative(1)`, `Absolute { end: None }`, `Unfiltered` on drafts 20/22/23) on a
-`moq-transport` upstream, with exactly what its upstream would answer. How
-depends on the upstream source the track comes from, decided inside moq-net:
+range), as well as a single-group implicit-`Largest` `FETCH` (`Relative(1)`,
+`Absolute { end: None }`, `Unfiltered` on drafts 20/22/23) on a `moq-transport`
+upstream, with exactly what its upstream would answer. How depends on the
+upstream source the track comes from, decided inside moq-net:
 
 - **lite-07 upstream:** answer from the cache plus an upstream lite-07 fill
   for the groups the cache cannot prove.
@@ -61,20 +61,37 @@ one-group refusal.
   groups marked unknown.
 - The source choice lives in moq-net behind its API; code outside it never
   branches on the negotiated version.
-- Every one-group refusal (and `moq-transport`-upstream open live
-  `largest_filter` refusal) in `rs/moq-net/src/ietf/publisher.rs` gives way
-  to this: `FetchOpen::admitted` (Standalone `FETCH`), `PrepareFetch::judge`
-  (draft 20+ `FETCH` forms), `poll_settle` (single-group open live
-  `largest_filter` `FETCH`es on a `moq-transport` upstream), and
-  `fill_range`/`RunFill` (draft 20+ `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
-  `ietf/subscriber.rs` to accept `FetchObject::EndOfRange`, which it now
-  refuses. An answer built from the cache follows
-  [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s live-group rule:
-  implicit-`Largest` filters cap at `Largest Object` on origin and `lite`
-  upstreams, explicit whole-group or past-edge ranges stop before an open live
-  final group or refuse it rather than capping it in place, a `moq-transport`
-  upstream proxies the `FETCH` upstream as-is instead of guessing a live edge
-  from cache, and a start past `Largest Object` stays `INVALID_RANGE`. Groups go
+- Every one-group refusal (and `moq-transport`-upstream implicit-`Largest`
+  refusal) in `rs/moq-net/src/ietf/publisher.rs` gives way to this:
+  `FetchOpen::admitted` (Standalone `FETCH`), `PrepareFetch::judge` (draft 20+
+  `FETCH` forms, routing implicit-`Largest` filters on a `moq-transport`
+  upstream before resolving against the local cache edge so a finished cached
+  group `G` one group behind upstream's `G+1` is never served in place of
+  `G+1`), `poll_settle` (open live `largest_filter` refusal on a
+  `moq-transport` upstream), and `fill_range`/`RunFill` (draft 20+
+  `SUBSCRIBE`/`REQUEST_UPDATE` fills).
+- Mixed-draft `moq-transport` upstream translation: on a draft-20/22/23
+  upstream, forward `FetchType::Filtered` (`Relative(1)`, `Absolute`,
+  `Unfiltered`) directly. A draft-18 upstream cannot encode
+  `FetchType::Filtered`, so only ranges with a wire-equivalent draft-18
+  `Standalone` request translate cleanly: explicit bounded ranges (`Absolute`
+  with an explicit end, or `lite-07` bounded group ranges, converting inclusive
+  object ends to draft-18 exclusive `object + 1` and whole-group ends to
+  object `0`), or implicit-`Largest` filters on a finished track whose final
+  group is proven (translated to exact `Standalone` bounds). An
+  implicit-`Largest` filter (`Relative(1)`, `Absolute { end: None }`,
+  `Unfiltered`) on a live draft-18 upstream has no wire-equivalent standalone
+  request (translating to whole-group `Standalone` fails on an open live group
+  or resolves a stale local edge), so refuse it cleanly with `NOT_SUPPORTED`.
+- Proxying a range also needs `ietf/subscriber.rs` to accept
+  `FetchObject::EndOfRange`, which it now refuses. An answer built from the
+  cache follows [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s
+  live-group rule: implicit-`Largest` filters cap at `Largest Object` on origin
+  and `lite` upstreams, explicit whole-group or past-edge ranges stop before an
+  open live final group or refuse it rather than capping it in place, a
+  `moq-transport` upstream proxies the `FETCH` upstream before resolving the
+  local edge instead of guessing a live edge from cache, and a start past
+  `Largest Object` stays `INVALID_RANGE`. Groups go
   out in order on the one fetch stream, the next group fetched only when the
   stream has room, stopping when the requester cancels; a moq-transport
   downstream marks proven holes with End of Non-Existent Range (`0x8C`).
@@ -97,11 +114,16 @@ holes is answered in order; a lite-07 upstream fills unknown groups rather
 than refusing; a moq-transport upstream sees the same range it was asked;
 a lite-05/06 upstream refuses any uncached group; an upstream that reports G
 stale for a narrow subscriber while still holding G gets G or a refusal for
-a wider `FETCH` covering G, never a hole; a relay with a `moq-transport`
-upstream proxies a downstream draft-20/22/23 `Relative(1)` `FETCH` on an open
-live group upstream rather than returning `NOT_SUPPORTED` or capping at a
-lagging local cache edge; and a chain of two moq-net relays over moq-transport
-replays a multi-group run. Run the interop suite with `--all`.
+a wider `FETCH` covering G, never a hole; a relay with a draft-20/22/23
+`moq-transport` upstream proxies a downstream draft-20/22/23 `Relative(1)`
+`FETCH` upstream before local edge resolution both when the live group is open
+and when the relay's newest cached group `G` is finished while upstream has
+already published objects in `G+1` (returning `G+1`, never stale `G`); on a
+mixed-draft path with a draft-18 upstream and a draft-22 downstream, an
+explicit bounded `Absolute` range translates to draft-18 `Standalone` and
+succeeds while a live `Relative(1)` refuses cleanly with `NOT_SUPPORTED`; and a
+chain of two moq-net relays over moq-transport replays a multi-group run. Run
+the interop suite with `--all`.
 
 Public API: none. Wire: none (existing messages only).
 
