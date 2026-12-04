@@ -4092,13 +4092,8 @@ export class Front {
 		// settle it on a failure recovery could still continue, releasing the route, or ending
 		// the budget's watch, while it is read.
 		void hooks.groupClosed(fetched.group).then(() => current.release());
-		// The budget is watched for as long as the group is read, or until released while a held
-		// reply awaits its acknowledgement, as the fetch's own subscription is.
-		void (
-			(options as broadcast.FetchFrom | undefined)?.held
-				? hooks.groupReleased(fetched.group)
-				: hooks.groupDone(fetched.group)
-		).then(() => judge.close());
+		// The budget is watched for as long as the group is read, as the fetch's own subscription is.
+		void hooks.groupDone(fetched.group).then(() => judge.close());
 		return fetched.group;
 	}
 

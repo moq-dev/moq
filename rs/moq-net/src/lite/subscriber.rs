@@ -3779,6 +3779,36 @@ mod tests {
 		assert!(fetches.held.is_empty(), "released once abandoned");
 	}
 
+	/// Two fills owing the same group from different frames, as readers of one evicted
+	/// group at different positions ask, are both held until the feed settles it.
+	#[kio::test]
+	async fn feed_fetches_of_one_group_from_different_frames_are_both_held() {
+		let start = crate::clock::Instant::now();
+		let clock = crate::clock::Deadlines::new(start);
+		let tail = kio::Producer::new(Tail::default());
+		let sub = feed_sub(&tail).await;
+		let (track, _whole, first) = feed_fetch(100);
+		let dynamic = track.requests();
+		let _partial = track.consume().fetch_group(
+			100,
+			group::Fetch {
+				frame_start: 1,
+				..Default::default()
+			},
+		);
+		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+
+		let mut fetches = FeedFetches::new(&clock);
+		fetches.push(first, &track.consume());
+		fetches.push(second, &track.consume());
+		fetches.poll(&sub, start, &kio::Waiter::noop());
+		assert_eq!(fetches.held[&100].len(), 2, "each fill waits on group 100");
+
+		arrive(&track, &tail, 100, start);
+		fetches.poll(&sub, start, &kio::Waiter::noop());
+		assert!(fetches.held.is_empty(), "the group landing settles both");
+	}
+
 	/// A bounded feed goes live at its answer alone only when its resolved ranges stop short
 	/// of Largest. One that serves Largest waits for it, so a finite read judges an old
 	/// cached group against that edge rather than against itself.
@@ -4549,7 +4579,7 @@ mod tests {
 			/// it or ends before it, or once its ledger settles it without the group (dropped, or
 			/// still missing a grace after a later group arrived). A newer group alone settles
 			/// nothing, since QUIC does not order streams. A fetch nobody waits on any more is
-			/// dropped, as [`FetchServeRun`] does, so a far-future one isn't held forever.
+			/// dropped, so a far-future one isn't held forever.
 			fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
 				let Sub::Active(active) = sub else {
 					for (req, _) in self.held.drain(..) {
@@ -7376,7 +7406,15 @@ mod tests {
 	}
 
 	fn recovering(session: crate::lite::test_transport::ScriptedSession, missing: Missing) -> Recovering {
-		let version = Version::Lite06;
+		recovering_on(Version::Lite06, session, missing)
+	}
+
+	/// [`recovering`] over `version`.
+	fn recovering_on(
+		version: Version,
+		session: crate::lite::test_transport::ScriptedSession,
+		missing: Missing,
+	) -> Recovering {
 		let serve = serve_over(session.clone(), version);
 		let waiter = kio::Waiter::noop();
 		let copy = crate::track::Producer::new(
@@ -7555,10 +7593,7 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the stalled recovery ended");
-		assert!(
-			fills.is_empty(),
-			"the fill owing 2..4 was answered, not handed to FETCH"
-		);
+		assert!(fills.is_empty(), "the fill owing 2..4 was answered");
 	}
 
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
@@ -7595,6 +7630,42 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the drained recovery gave up group 2");
+	}
+
+	/// Lite-05 specified an inclusive SUBSCRIBE_END, which `@moq/net` 0.1.3 to 0.1.9 sent, so a
+	/// recovery there keeps owing the end group, which may still be in flight.
+	#[kio::test]
+	async fn a_lite05_recovery_keeps_owing_its_inclusive_end_group() {
+		let version = Version::Lite05;
+		let responses = encode_responses(
+			version,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: Some(3),
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 3, error: None }),
+			],
+		);
+		let Recovering {
+			serve,
+			copy,
+			mut fills,
+			held: _held,
+		} = recovering_on(
+			version,
+			crate::lite::test_transport::ScriptedSession::eof(responses),
+			Missing {
+				written: (0..6).collect(),
+				evicted: 3..4,
+				read: 3..4,
+			},
+		);
+		let waiter = kio::Waiter::noop();
+
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		assert!(fills.recovering(), "group 3 may still land");
 	}
 
 	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
@@ -8811,136 +8882,6 @@ mod tests {
 			session.grant_credit();
 			let _ = driver.poll(&kio::Waiter::noop());
 			assert_eq!(log.bi_opens(), 1, "{version}: interest opens once credit returns");
-		}
-	}
-
-	/// A lite-05/06 FETCH stream the transport evicts here is this side's cache policy, so the
-	/// copy it was writing frees its frames, while a peer's reset leaves them lent on to a
-	/// reader that could resume the group elsewhere, even when it cuts a frame short.
-	#[kio::test]
-	async fn only_a_local_eviction_frees_a_fetched_copy() {
-		for version in [Version::Lite05, Version::Lite06] {
-			for evicted in [false, true] {
-				// Frame 0 of group 4, stamped 0 as a scale-less track's are, then part of frame 1's
-				// payload, so the stream ends mid-frame.
-				let mut script = Vec::new();
-				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
-				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
-				encoder.bytes(b"x").unwrap();
-				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
-				encoder.varint(4).unwrap();
-				script.push(b'y');
-				let session = crate::lite::test_transport::ScriptedSession::new(script);
-				let subscriber = Subscriber::new(SubscriberConfig {
-					runtime: crate::clock::sim(),
-					session: crate::driver::Transport::new(session.clone()),
-					origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-					recv_bandwidth: None,
-					version,
-					peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
-					cost: None,
-					going_away: Default::default(),
-					auth: crate::auth::Link::new(false),
-					announces: Default::default(),
-					viewers: Default::default(),
-				});
-				let serve = TrackServe {
-					validity: Default::default(),
-					route: None,
-					source: None,
-					subscriber,
-					path: Path::from_static("room"),
-					identity: None,
-					node: None,
-					name: "video".into(),
-					meta: false,
-				};
-				let info = track::Info::default().with_timescale(None).with_max_age(None);
-				let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
-				let dynamic = track.requests();
-				let fetch = track.consume().fetch_group(4, None);
-				let request = dynamic.requested_fill_group().await.unwrap();
-				let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
-				let waiter = kio::Waiter::noop();
-				let mut fetch = std::pin::pin!(fetch);
-				assert!(futures::poll!(&mut fetch).is_pending());
-				assert!(kio::Task::poll(&mut run, &waiter).is_pending());
-				let lends = fetch.await.expect("the fetch is answered").lends();
-
-				session.close(match evicted {
-					true => crate::lite::test_transport::Close::Evicted,
-					false => crate::lite::test_transport::Close::ResetStream(crate::StreamError::Evicted.to_code()),
-				});
-				assert!(kio::Task::poll(&mut run, &waiter).is_ready());
-				assert_eq!(lends(), !evicted, "{version} evicted={evicted}");
-			}
-		}
-	}
-
-	#[kio::test]
-	async fn a_claimed_fetch_waits_only_while_wanted() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			for end in ["credit", "unused", "retired"] {
-				let session = crate::lite::test_transport::ScriptedSession::new(Vec::new()).without_credit();
-				let subscriber = Subscriber::new(SubscriberConfig {
-					runtime: crate::clock::sim(),
-					session: crate::driver::Transport::new(session.clone()),
-					origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-					recv_bandwidth: None,
-					version,
-					peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
-					cost: None,
-					going_away: Default::default(),
-					auth: crate::auth::Link::new(false),
-					announces: Default::default(),
-					viewers: Default::default(),
-				});
-				let route = kio::Producer::new(());
-				let serve = TrackServe {
-					validity: crate::model::broadcast::RequestValidity::token(Some(route.consume())),
-					route: None,
-					source: None,
-					subscriber,
-					path: Path::from_static("room"),
-					identity: None,
-					node: None,
-					name: "video".into(),
-					meta: false,
-				};
-				let info = track::Info::default().with_timescale(None);
-				let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
-				let dynamic = track.requests();
-				let fetch = track.consume().fetch_group(4, None);
-				let request = dynamic.requested_fill_group().await.unwrap();
-				let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
-				let waiter = kio::Waiter::noop();
-				assert!(kio::Task::poll(&mut run, &waiter).is_pending(), "{version}: {end}");
-				assert_eq!(session.log.bi_opens(), 0);
-				if end == "credit" {
-					session.grant_credit();
-					assert!(kio::Task::poll(&mut run, &waiter).is_pending());
-					assert_eq!(session.log.bi_opens(), 1, "credit releases the FETCH");
-				}
-				if end == "retired" {
-					drop(route);
-					assert!(kio::Task::poll(&mut run, &waiter).is_ready());
-					assert!(matches!(fetch.await, Err(Error::Unroutable)));
-				} else {
-					drop(fetch);
-					assert!(kio::Task::poll(&mut run, &waiter).is_ready(), "{version}: {end}");
-				}
-				drop(run);
-				// An abandoned FETCH says so on both halves, so the publisher serving it reads a
-				// cancellation rather than a fault.
-				let cancelled = match end {
-					"credit" => vec![crate::StreamError::Cancel.to_code()],
-					_ => Vec::new(),
-				};
-				assert_eq!(session.log.resets(), cancelled, "{version}: {end}");
-				assert_eq!(session.log.stops(), cancelled, "{version}: {end}");
-			}
 		}
 	}
 
@@ -15256,24 +15197,20 @@ impl FinishedServe {
 		Ok(())
 	}
 
-	/// On lite-07, whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`) and
-	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). On lite-05/06,
-	/// fills spanning groups use `RangeFills` and single groups / slices use FETCH.
+	/// Whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`). On lite-07, frame
+	/// slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE); an older wire has no
+	/// request for part of a group, so it refuses them.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
-		let ranged = serve.subscriber.version.has_ranges();
-		let use_range_fills = match ranged {
-			true => whole_groups(&fill),
-			false => spans_groups(&fill),
-		};
-		match use_range_fills {
-			true => self.range_fills.push(fill),
-			false => {
-				let info = FetchInfo::Known(serving.info().clone());
-				self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
-			}
+		if whole_groups(&fill) {
+			self.range_fills.push(fill);
+		} else if serve.subscriber.version.has_ranges() {
+			let info = FetchInfo::Known(serving.info().clone());
+			self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
+		} else {
+			fill.refuse(Error::Unsupported);
 		}
 	}
 
@@ -15421,8 +15358,7 @@ impl Drop for SharedDatagrams {
 )]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
-	/// TRACK stream. The timescale then flows into every FETCH without a
-	/// per-response header. A SUBSCRIBE and any fetches go out alongside, rather
+	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather
 	/// than a round trip later: they need the info only to read what they receive.
 	Info {
 		request: Option<track::Request>,
@@ -15431,8 +15367,9 @@ enum TrackRunState {
 		pipelined: Option<Pipelined>,
 		dynamic: track::Requests,
 		fetches: kio::Tasks<FillServeRun>,
-		/// Lite-07: whole-group fills that arrived while a pipelined SUBSCRIBE is already
-		/// opening; held until TRACK_INFO lands so they deduplicate onto that SUBSCRIBE.
+		/// Fills held until TRACK_INFO lands and the copy routes them: on lite-07, whole-group
+		/// fills a pipelined SUBSCRIBE may absorb; before it, every fill, since an older wire
+		/// asks them only on subscriptions of their own.
 		pending_fills: Vec<track::FillGroups>,
 		known: crate::util::Learning<track::Info>,
 		/// Holds the session busy while the request waits on its TRACK_INFO.
@@ -15664,15 +15601,14 @@ impl TrackServeRun {
 					{
 						started = self.serve.pipeline(pref).map(|subscribing| *pipelined = subscribing);
 					}
-					// A fetch needs nothing from TRACK_INFO to go out, only to read its answer.
-					// On lite-07, hold whole-group multi-group fills (so they go out as one bounded
+					// A lite-07 fill needs nothing from TRACK_INFO to go out, only to read its answer.
+					// It holds whole-group multi-group fills (so they go out as one bounded
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
+					// An older wire's fills wait for the copy, which routes each.
 					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
-						if self.serve.subscriber.version.has_ranges()
-							&& whole_groups(&fill)
-							&& (spans_groups(&fill) || pipelined.is_some())
-						{
+						let ranged = self.serve.subscriber.version.has_ranges();
+						if !ranged || (whole_groups(&fill) && (spans_groups(&fill) || pipelined.is_some())) {
 							pending_fills.push(fill);
 						} else {
 							fetches.push(FillServeRun::new(self.serve.clone(), fill, known.later()));
@@ -16093,7 +16029,6 @@ struct ServeLoop {
 	// SUBSCRIBE_UPDATE only exists on Lite03+, so older peers can't carry a
 	// preference change to an established subscription.
 	supports_update: bool,
-	supports_fetch: bool,
 	mode: ServeMode,
 	/// Armed while nobody holds the copy: it stays, cache and all, for a returning
 	/// reader until this fires.
@@ -16139,8 +16074,8 @@ enum ServeMode {
 	},
 }
 
-/// Fills a pre-lite-05 upstream has no FETCH for, held while the live subscription may
-/// still deliver their groups. A group the feed delivers lands in the cache, where the fill
+/// Fills nothing on the wire asks of the upstream (any fill before lite-05, and part of a
+/// group on lite-05/06), held while the live subscription may still deliver their groups. A group the feed delivers lands in the cache, where the fill
 /// answers it.
 ///
 /// A fill waits on one group at a time, the next it still owes. Each verdict on that group
@@ -16152,8 +16087,9 @@ enum ServeMode {
 /// own their demand. The last reader leaving wakes `poll` to release the fill, so holding
 /// it adds state proportional to existing demand, not another allowance on this upstream.
 struct FeedFetches {
-	/// Each fill, by the group it waits on.
-	held: BTreeMap<u64, HeldFetch>,
+	/// Each fill, by the group it waits on. Fills from different frames of one group, as
+	/// readers at different positions in it ask, wait on that group together.
+	held: BTreeMap<u64, Vec<HeldFetch>>,
 	ready: kio::Shared<BTreeSet<u64>>,
 	arrivals: Option<track::Arrivals>,
 	/// Only gaps containing a held group arm the earliest fold.
@@ -16211,30 +16147,23 @@ impl FeedFetches {
 
 	/// Wait on the next group `fill` still owes, if any.
 	fn hold(&mut self, fill: track::FillGroups, fresh: bool) {
-		let mut next = Some((fill, fresh));
-		while let Some((fill, fresh)) = next.take() {
-			let Some(key) = fill.wanted() else {
-				continue;
-			};
-			// A replacement attempt may arrive before the poll that would see the held one's
-			// readers leave this group: that one moves on to the next group it owes, if any.
-			if let Some(previous) = self.held.remove(&key)
-				&& previous.fill.wanted().is_some()
-			{
-				next = Some((previous.fill, false));
-			}
-			let waiter = kio::Waiter::new(std::task::Waker::from(Arc::new(FetchWake {
-				key,
-				ready: self.ready.clone(),
-			})));
-			self.held.insert(key, HeldFetch { fill, waiter, fresh });
-			self.ready.lock().insert(key);
-		}
+		let Some(key) = fill.wanted() else {
+			return;
+		};
+		let waiter = kio::Waiter::new(std::task::Waker::from(Arc::new(FetchWake {
+			key,
+			ready: self.ready.clone(),
+		})));
+		self.held
+			.entry(key)
+			.or_default()
+			.push(HeldFetch { fill, waiter, fresh });
+		self.ready.lock().insert(key);
 	}
 
 	fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
 		let Sub::Active(_) = sub else {
-			for (_, held) in std::mem::take(&mut self.held) {
+			for held in std::mem::take(&mut self.held).into_values().flatten() {
 				held.fill.drop_groups(held.fill.start().group..held.fill.end());
 			}
 			let mut ready = self.ready.lock();
@@ -16277,34 +16206,40 @@ impl FeedFetches {
 		let mut unused = Vec::new();
 		let mut settled = Vec::new();
 		for key in ready {
-			let Some(mut held) = self.held.remove(&key) else {
+			let Some(group) = self.held.remove(&key) else {
 				continue;
 			};
-			#[cfg(test)]
-			{
-				self.polled += 1;
+			let mut waiting = Vec::new();
+			for mut held in group {
+				#[cfg(test)]
+				{
+					self.polled += 1;
+				}
+				if held.fill.poll_withdrawn(&held.waiter).is_ready() {
+					unused.push(held.fill);
+					continue;
+				}
+				let verdict = arrivals.poll_group(key, now, &held.waiter);
+				if verdict.is_pending() && !held.fresh {
+					waiting.push(held);
+					continue;
+				}
+				let gone = arrivals.given_up(held.fill.start().group..held.fill.end(), now);
+				if verdict.is_pending() && gone.is_empty() {
+					held.fresh = false;
+					waiting.push(held);
+					continue;
+				}
+				// Never coming is a miss; a group given up keeps the error it was given up with.
+				let decided = match verdict {
+					Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::Stream(crate::StreamError::NotFound)))),
+					Poll::Pending => None,
+				};
+				settled.push((held.fill, decided, gone));
 			}
-			if held.fill.poll_withdrawn(&held.waiter).is_ready() {
-				unused.push(held.fill);
-				continue;
+			if !waiting.is_empty() {
+				self.held.insert(key, waiting);
 			}
-			let verdict = arrivals.poll_group(key, now, &held.waiter);
-			if verdict.is_pending() && !held.fresh {
-				self.held.insert(key, held);
-				continue;
-			}
-			let gone = arrivals.given_up(held.fill.start().group..held.fill.end(), now);
-			if verdict.is_pending() && gone.is_empty() {
-				held.fresh = false;
-				self.held.insert(key, held);
-				continue;
-			}
-			// Never coming is a miss; a group given up keeps the error it was given up with.
-			let decided = match verdict {
-				Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::Stream(crate::StreamError::NotFound)))),
-				Poll::Pending => None,
-			};
-			settled.push((held.fill, decided, gone));
 		}
 		let fold = arrivals
 			.folds()
@@ -16338,7 +16273,8 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: multi-group fills use `range_fills`, single groups / slices use FETCH.
+	/// - On lite-05/06: whole-group fills ride a subscription of their own via `range_fills`;
+	///   frame slices and flights wait on the live feed, as there is no FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		if serve.subscriber.version.has_ranges() {
@@ -16353,14 +16289,11 @@ impl ServeLoop {
 				let info = FetchInfo::Known(self.serving.info().clone());
 				self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 			}
-		} else if serve.subscriber.version.has_track_stream() && spans_groups(&fill) {
+		} else if serve.subscriber.version.has_track_stream() && whole_groups(&fill) {
 			self.range_fills.push(fill);
-		} else if self.supports_fetch {
-			let info = FetchInfo::Known(self.serving.info().clone());
-			self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 		} else {
-			// No FETCH on the wire: wait for the live feed, which a subscription arriving
-			// alongside may still be opening.
+			// Nothing on the wire asks for part of a group: wait for the live feed, which a
+			// subscription arriving alongside may still be opening.
 			self.feed_fetches.push(fill, &self.serving.consume());
 		}
 	}
@@ -16391,25 +16324,18 @@ impl ServeLoop {
 		// nor reads the live edge from what lands before the upstream says where it is.
 		let serving = request.stage(info);
 		serving.received();
-		match serve.subscriber.version.has_ranges() {
-			true => serving.await_edge(),
-			false => serving.edge_from_groups(),
-		}
-		if serve.subscriber.version.resolves_anchors() {
-			serving.anchored();
-		}
-		// Lite-07 names every start, so the copy waits for its wire rather than a grace.
-		if serve.subscriber.version.has_skip() {
-			serving.proven();
-		}
-		// A wire whose ranges carry each live join answers where each starts, which alone
-		// places a reader's.
 		if serve.subscriber.version.has_ranges() {
+			serving.await_edge();
+			serving.anchored();
+			// Lite-07 names every start, so the copy waits for its wire rather than a grace.
+			serving.proven();
+			// Its ranges carry each live join and answer where each starts, which alone places
+			// a reader's.
 			serving.answers_joins();
-		}
-		// A wire without ranges starts a time anchor at the first group at or after it, so
-		// its readers do too, rather than at an earlier group the copy happens to hold.
-		if !serve.subscriber.version.has_ranges() {
+		} else {
+			serving.edge_from_groups();
+			// The wire's publisher starts a time at the first group at or after it, so its
+			// readers do too, rather than at an earlier group the copy happens to hold.
 			serving.starts_at_keys();
 		}
 		if serve.subscriber.version.fills_from_start() {
@@ -16428,7 +16354,6 @@ impl ServeLoop {
 			range_fills: RangeFills::new(serve.subscriber.version),
 			closed: serve.subscriber.session.clone(),
 			supports_update: !matches!(serve.subscriber.version, Version::Lite01 | Version::Lite02),
-			supports_fetch: serve.subscriber.version.has_fetch(),
 			mode: ServeMode::Select,
 			linger: crate::clock::Deadline::new(&serve.subscriber.runtime),
 			held: None,
@@ -17371,56 +17296,26 @@ fn info_failed(info: &FetchInfo) -> Option<Error> {
 	info.peek()?.err()
 }
 
-/// Whether `fill` asks for more than one whole group, which a pre-lite-07 subscription
-/// carries rather than FETCH.
+/// Whether `fill` asks for more than one whole group.
 fn spans_groups(fill: &track::FillGroups) -> bool {
 	let last = fill.end().saturating_sub(1);
 	!fill.is_flight() && fill.start().frame == 0 && fill.start().group < last && fill.group(last).frame_end().is_none()
 }
 
-/// Lite-07: whether `fill` asks for one or more whole groups (not a flight, frame slice, or
-/// mid-group start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
+/// Whether `fill` asks for one or more whole groups (not a flight, frame slice, or mid-group
+/// start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
 fn whole_groups(fill: &track::FillGroups) -> bool {
 	let last = fill.end().saturating_sub(1);
 	!fill.is_flight() && fill.start().frame == 0 && fill.group(last).frame_end().is_none()
 }
 
-/// Serves one group of a fill: wire `FETCH` on lite-05/06, or one-shot `SUBSCRIBE` + FIN on
-/// lite-07.
-#[allow(clippy::large_enum_variant, reason = "one transient instance per active group fill")]
-enum GroupFillRun {
-	Fetch(FetchServeRun),
-	Subscribe(SubFillRun),
-}
-
-impl GroupFillRun {
-	fn new(serve: TrackServe, request: track::GroupFill, info: FetchInfo) -> Self {
-		if serve.subscriber.version.has_fetch() {
-			Self::Fetch(FetchServeRun::new(serve, request, info))
-		} else {
-			Self::Subscribe(SubFillRun::new(serve, request, info))
-		}
-	}
-}
-
-impl kio::Task for GroupFillRun {
-	type Output = ();
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		match self {
-			Self::Fetch(run) => run.poll(waiter),
-			Self::Subscribe(run) => run.poll(waiter),
-		}
-	}
-}
-
 /// Serves one fill a group at a time, newest first for a descending reader, each with its
-/// own [`GroupFillRun`], until it is answered or nobody waits on it.
+/// own [`SubFillRun`], until it is answered or nobody waits on it.
 struct FillServeRun {
 	serve: TrackServe,
 	fill: track::FillGroups,
 	info: FetchInfo,
-	run: Option<(u64, GroupFillRun)>,
+	run: Option<(u64, SubFillRun)>,
 	/// The group the last run answered.
 	last: Option<u64>,
 }
@@ -17437,6 +17332,10 @@ impl Drop for FillServeRun {
 
 impl FillServeRun {
 	fn new(serve: TrackServe, fill: track::FillGroups, info: FetchInfo) -> Self {
+		debug_assert!(
+			serve.subscriber.version.has_ranges(),
+			"only lite-07 asks part of a group"
+		);
 		Self {
 			serve,
 			fill,
@@ -17453,7 +17352,7 @@ impl kio::Task for FillServeRun {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			if let Some((key, run)) = &mut self.run {
-				ready!(run.poll(waiter));
+				ready!(kio::Task::poll(run, waiter));
 				self.last = Some(*key);
 				self.run = None;
 			}
@@ -17475,434 +17374,14 @@ impl kio::Task for FillServeRun {
 				debug_assert!(false, "fill group {key} left unanswered");
 				return Poll::Ready(());
 			}
-			let run = GroupFillRun::new(self.serve.clone(), self.fill.group(key), self.info.clone());
+			let run = SubFillRun::new(self.serve.clone(), self.fill.group(key), self.info.clone());
 			self.run = Some((key, run));
 		}
 	}
 }
 
-/// Serves one downstream fetch end-to-end on its own bidi stream: send FETCH,
-/// then fill the group from the bare FRAME messages that follow. The track's
-/// info comes from its TRACK_INFO, which the response waits for unread if it
-/// is still in flight, and the group key is implicit from the request.
-struct FetchServeRun {
-	/// Its place in line for the peer's stream credit while its stream opens.
-	open: crate::transport::open::Open,
-	validity: crate::model::broadcast::RequestValidity,
-	gate: crate::auth::Gate,
-	serve: TrackServe,
-	session: Transport,
-	info: FetchInfo,
-	group: u64,
-	state: FetchRunState,
-	/// Holds the session busy until the fetch ends.
-	_working: crate::session::Working,
-}
-
-enum FetchRunState {
-	Open {
-		request: Option<track::GroupFill>,
-	},
-	Send {
-		request: Option<track::GroupFill>,
-		stream: Stream<Transport, Version>,
-		frame_start: u64,
-		frame_end: Option<u64>,
-	},
-	/// Flushed; waiting for the publisher to answer before accepting.
-	Answer {
-		request: Option<track::GroupFill>,
-		stream: Stream<Transport, Version>,
-		frame_start: u64,
-		frame_end: Option<u64>,
-	},
-	Ingest {
-		stream: Stream<Transport, Version>,
-		// Boxed, as is the ingest, so the other states stay small.
-		producer: Box<crate::recv::Group>,
-		// The accepted group's readers that have not yet picked it up from the cache.
-		readers: track::FillReaders,
-		ingest: Box<FrameIngest>,
-	},
-	Done,
-}
-
-impl FetchRunState {
-	/// The downstream request, while it waits on the publisher's answer.
-	fn request(&self) -> Option<&track::GroupFill> {
-		match self {
-			Self::Open { request } | Self::Send { request, .. } | Self::Answer { request, .. } => request.as_ref(),
-			Self::Ingest { .. } | Self::Done => None,
-		}
-	}
-}
-
-impl FetchServeRun {
-	fn new(serve: TrackServe, request: track::GroupFill, info: FetchInfo) -> Self {
-		let session = serve.subscriber.session.clone();
-		let group = request.key();
-		Self {
-			open: Default::default(),
-			validity: serve.validity.start(),
-			gate: serve.gate(),
-			serve,
-			_working: session.work().start(),
-			session,
-			info,
-			group,
-			state: FetchRunState::Open { request: Some(request) },
-		}
-	}
-}
-
-impl Drop for FetchServeRun {
-	fn drop(&mut self) {
-		// Dropped because the session stopped allowing the broadcast, or because the
-		// TRACK_INFO sent alongside failed: reset with that reason, so neither the publisher
-		// nor the waiting reader reads a routine cancel. Any other drop keeps the default
-		// cancel.
-		if matches!(self.state, FetchRunState::Done) {
-			return;
-		}
-		let err = match self
-			.serve
-			.subscriber
-			.auth
-			.allows(crate::auth::Direction::Subscribe, self.serve.path.as_str())
-		{
-			false => Error::Stream(crate::StreamError::Unauthorized),
-			true => match info_failed(&self.info) {
-				Some(err) => err,
-				None => return,
-			},
-		};
-		match std::mem::replace(&mut self.state, FetchRunState::Done) {
-			FetchRunState::Open { request } => {
-				if let Some(request) = request {
-					request.reject(err);
-				}
-			}
-			FetchRunState::Send { request, stream, .. } | FetchRunState::Answer { request, stream, .. } => {
-				stream.writer.abort(&err);
-				if let Some(request) = request {
-					request.reject(err);
-				}
-			}
-			FetchRunState::Ingest {
-				mut stream,
-				producer,
-				ingest: _ingest,
-				..
-			} => {
-				stream.reader.abort(&err);
-				stream.writer.abort(&err);
-				let _ = producer.abort(err);
-			}
-			FetchRunState::Done => {}
-		}
-	}
-}
-
-/// End a FETCH we no longer want, on both halves. A dropped read half stops with the
-/// transport's code 0, which the publisher reads as INTERNAL_ERROR and reports as a fault.
-fn cancel(mut stream: Stream<Transport, Version>) {
-	stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
-	stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
-}
-
-impl kio::Task for FetchServeRun {
-	type Output = ();
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		if self.state.request().is_some()
-			&& let Err(err) = self.validity.check(waiter)
-		{
-			match std::mem::replace(&mut self.state, FetchRunState::Done) {
-				FetchRunState::Open { request } => request.expect("request pending").reject(err),
-				FetchRunState::Send { request, stream, .. } | FetchRunState::Answer { request, stream, .. } => {
-					stream.writer.abort(&err);
-					request.expect("request pending").reject(err);
-				}
-				_ => unreachable!(),
-			}
-			return Poll::Ready(());
-		}
-		loop {
-			// A fetch nobody waits on any more is cancelled upstream, so the publisher stops
-			// serving it (and a relay there releases its own FETCH). Ingest has its own check.
-			if let Some(request) = self.state.request()
-				&& request.poll_unwanted(waiter).is_ready()
-			{
-				tracing::debug!(track = %self.serve.name, group = self.group, "fetch abandoned");
-				if let FetchRunState::Send { stream, .. } | FetchRunState::Answer { stream, .. } =
-					std::mem::replace(&mut self.state, FetchRunState::Done)
-				{
-					cancel(stream);
-				}
-				return Poll::Ready(());
-			}
-
-			match &mut self.state {
-				FetchRunState::Open { request } => {
-					ready!(self.gate.poll_ready(waiter));
-					// The fill already has readers holding its demand. Backpressure keeps their
-					// owned request alive; abandoning it above releases this wait too.
-					let mut stream = match ready!(Stream::poll_open(
-						&self.session,
-						&mut self.open,
-						self.serve.subscriber.version,
-						waiter
-					)) {
-						Ok(stream) => stream,
-						Err(err) => {
-							tracing::warn!(track = %self.serve.name, %err, "fetch stream open failed");
-							request.take().expect("request pending").reject(err);
-							self.state = FetchRunState::Done;
-							return Poll::Ready(());
-						}
-					};
-
-					// Only once the stream opens: credit and its header can wait, and
-					// re-polls this state, so logging before it repeats per poll.
-					tracing::debug!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, group = self.group, "fetch started");
-
-					let request = request.take().expect("request pending");
-
-					// A peer that predates lite-06 addresses whole groups only, so ask for
-					// the whole group and number the response from 0. The wider group still
-					// covers what the caller asked for (`fetch_group` positions their own
-					// consumer), and is more reusable in the cache than the tail would have
-					// been. Asking for the offset anyway would fail to encode and reject a
-					// fetch we can serve.
-					// Until TRACK_INFO says, the group may be compressed, which only a whole
-					// group decodes: ask for all of it.
-					let plain = matches!(self.info.peek(), Some(Ok(info)) if !info.compressed());
-					let frame_start = match self.serve.subscriber.version.has_frame_bounds() {
-						true if plain => request.frame_start(),
-						true => 0,
-						false => 0,
-					};
-
-					let frame_end = if self.serve.subscriber.version.has_frame_bounds() && plain {
-						request.frame_end()
-					} else {
-						None
-					};
-
-					let msg = lite::Fetch {
-						identity: self.serve.identity.clone(),
-						node: self.serve.node,
-						broadcast: self.serve.path.clone(),
-						track: self.serve.name.as_str().into(),
-						priority: request.priority(),
-						group: self.group,
-						start_frame: frame_start,
-						// A bounded plain copy keeps this provenance in the cache; older wires
-						// and compressed groups widen to a complete representation.
-						end_frame: frame_end.and_then(|end| end.checked_sub(1)),
-					};
-					stream = stream.with_stats(self.serve.subscriber.origin.stats());
-					let buffered = stream
-						.writer
-						.buffer(&lite::ControlType::Fetch)
-						.and_then(|()| stream.writer.buffer(&msg));
-					if let Err(err) = buffered {
-						stream.writer.abort(&err);
-						request.reject(err);
-						self.state = FetchRunState::Done;
-						return Poll::Ready(());
-					}
-					self.state = FetchRunState::Send {
-						request: Some(request),
-						stream,
-						frame_start,
-						frame_end,
-					};
-				}
-				FetchRunState::Send { stream, .. } => {
-					if let Err(err) = ready!(stream.writer.poll_flush(waiter)) {
-						let FetchRunState::Send { request, stream, .. } =
-							std::mem::replace(&mut self.state, FetchRunState::Done)
-						else {
-							unreachable!()
-						};
-						stream.writer.abort(&err);
-						request.expect("request pending").reject(err);
-						return Poll::Ready(());
-					}
-					let FetchRunState::Send {
-						request,
-						mut stream,
-						frame_start,
-						frame_end,
-					} = std::mem::replace(&mut self.state, FetchRunState::Done)
-					else {
-						unreachable!()
-					};
-					// The answer may wait unread on the TRACK_INFO sent alongside, so a full
-					// window stops it before that TRACK_INFO.
-					stream.reader.set_priority(crate::priority::RECV_PARKED);
-					self.state = FetchRunState::Answer {
-						request,
-						stream,
-						frame_start,
-						frame_end,
-					};
-				}
-				FetchRunState::Answer { stream, .. } => {
-					// The answer is framed in the track's units: it stays unread in the stream
-					// until the TRACK_INFO sent alongside lands, watched meanwhile so a reset or
-					// an eviction still ends it.
-					let info = match self.info.poll(waiter) {
-						Poll::Ready(info) => info,
-						Poll::Pending => Err(ready!(stream.reader.poll_reset(waiter))),
-					};
-					let info = match info {
-						Ok(info) => info,
-						Err(err) => {
-							let FetchRunState::Answer {
-								request, mut stream, ..
-							} = std::mem::replace(&mut self.state, FetchRunState::Done)
-							else {
-								unreachable!()
-							};
-							stream.writer.abort(&err);
-							stream.reader.abort(&err);
-							request.expect("request pending").reject(err);
-							return Poll::Ready(());
-						}
-					};
-					let ietf = ready!(self.serve.subscriber.peer_setup.poll_ietf(waiter));
-					// Lite has no FETCH_OK: a publisher without the group resets the
-					// stream instead. Accepting before the first byte (or a FIN, for an
-					// empty group) would resolve every joined `fetch_group` to a group
-					// that only fails on its first read, so wait for the answer.
-					let answered = ready!(stream.reader.poll_has_more(waiter));
-					let FetchRunState::Answer {
-						request,
-						mut stream,
-						frame_start,
-						frame_end,
-					} = std::mem::replace(&mut self.state, FetchRunState::Done)
-					else {
-						unreachable!()
-					};
-					let request = request.expect("request pending");
-					// Read now, so ranked as the group it fills.
-					stream.reader.set_priority(crate::priority::recv_group(
-						request.priority(),
-						self.group,
-						Default::default(),
-					));
-					if let Err(err) = answered {
-						tracing::debug!(track = %self.serve.name, group = self.group, %err, "fetch refused");
-						stream.writer.abort(&err);
-						request.reject(err);
-						return Poll::Ready(());
-					}
-
-					// Make the group available (resolving the downstream fetch) and fill
-					// it. The track::Info only takes effect if the track isn't accepted yet
-					// (a fetch with no live subscription); otherwise the group inherits the
-					// accepted info.
-					let group_info = info.clone();
-					// The group's readers pick it up from the cache only when next polled,
-					// so their demand outlives the request until then.
-					let readers = request.readers();
-					let producer = match request.accept_from(
-						group_info,
-						group::Bounds {
-							start: frame_start,
-							end: frame_end,
-						},
-					) {
-						Ok(Some(producer)) => producer,
-						// Already served, as by a concurrent fetch.
-						Ok(None) => {
-							tracing::debug!(track = %self.serve.name, group = self.group, "fetch already served");
-							cancel(stream);
-							return Poll::Ready(());
-						}
-						Err(err) => {
-							// The track closed. Nothing failed upstream: we only stopped wanting the answer.
-							tracing::debug!(track = %self.serve.name, group = self.group, %err, "fetch not served");
-							cancel(stream);
-							return Poll::Ready(());
-						}
-					};
-
-					self.state = FetchRunState::Ingest {
-						stream,
-						producer: Box::new(crate::recv::Group::new(producer)),
-						readers,
-						ingest: Box::new({
-							let version = self.serve.subscriber.version;
-							let framing = lite::Framing::new(&info, version);
-							let clock = lite::Clock::new(version, self.group, frame_start);
-							FrameIngest::new(framing, ietf && framing.ietf.is_some(), frame_start, clock)
-						}),
-					};
-				}
-				FetchRunState::Ingest {
-					stream,
-					producer,
-					readers,
-					ingest,
-				} => {
-					let Poll::Ready(res) = ingest.poll(&mut stream.reader, producer, waiter) else {
-						// Still short of its end, so completion always wins. Once nobody
-						// wants the rest (no reader left to pick it up, none reading it),
-						// cancel upstream and abort the truncated group, never caching it
-						// as complete. The abort is atomic with a new reader arriving.
-						if readers.poll_unwanted(waiter).is_pending()
-							|| producer.handle().poll_unwanted(waiter).is_pending()
-						{
-							return Poll::Pending;
-						}
-						if !producer
-							.handle()
-							.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
-						{
-							continue;
-						}
-						tracing::debug!(track = %self.serve.name, group = self.group, "fetch abandoned");
-						let FetchRunState::Ingest { stream, .. } =
-							std::mem::replace(&mut self.state, FetchRunState::Done)
-						else {
-							unreachable!()
-						};
-						cancel(stream);
-						return Poll::Ready(());
-					};
-					let FetchRunState::Ingest { producer, stream, .. } =
-						std::mem::replace(&mut self.state, FetchRunState::Done)
-					else {
-						unreachable!()
-					};
-					match res {
-						// Whole at a GROUP_END's end, else closed; an end the group refuses aborts it.
-						Ok(end) => {
-							let _ = producer.end(end);
-						}
-						// The transport evicting the stream here is this side's cache policy,
-						// not the peer's reset.
-						Err(err) if stream.reader.evicted() => {
-							let _ = producer.abort_local(err);
-						}
-						Err(err) => {
-							let _ = producer.abort(err);
-						}
-					}
-					return Poll::Ready(());
-				}
-				FetchRunState::Done => return Poll::Ready(()),
-			}
-		}
-	}
-}
-
-/// Lite-07: serves one group fill (frame slice, head fill, mid-group start, shed-frame flight,
-/// or standalone pre-TRACK_INFO fetch) over a one-shot bounded `SUBSCRIBE` + immediate `FIN`.
+/// Serves one group fill (frame slice, head fill, mid-group start, shed-frame flight, or
+/// standalone pre-TRACK_INFO fetch) over a lite-07 one-shot bounded `SUBSCRIBE` + immediate `FIN`.
 struct SubFillRun {
 	open: crate::transport::open::Open,
 	validity: crate::model::broadcast::RequestValidity,

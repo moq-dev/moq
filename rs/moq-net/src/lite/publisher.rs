@@ -408,7 +408,6 @@ enum ControlState {
 	},
 	Announce(AnnounceServe),
 	Subscribe(RequestServe<SubscribeServe>),
-	Fetch(RequestServe<FetchServe>),
 	TrackInfo(RequestServe<TrackInfoServe>),
 	Tracks(RequestServe<TracksServe>),
 	Datagrams(RequestServe<DatagramServe>),
@@ -450,14 +449,13 @@ impl Control {
 						Err(err) => return Poll::Ready(Err(err)),
 					};
 					let version = self.shared.version;
-					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, FETCH lite-05/06 only,
-					// and the Auth and Tracks Streams lite-07+.
+					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, and the Auth and
+					// Tracks Streams lite-07+.
 					let kind = kind.filter(|kind| match kind {
 						// Lite-07 says everything about routing on a unidirectional stream.
 						lite::ControlType::Announce => !version.has_routes(),
 						lite::ControlType::Probe => !matches!(version, Version::Lite01 | Version::Lite02),
 						lite::ControlType::Goaway => version.has_goaway(),
-						lite::ControlType::Fetch => version.has_fetch(),
 						lite::ControlType::Track => version.has_track_stream(),
 						lite::ControlType::Auth => version.has_auth(),
 						lite::ControlType::Tracks => version.has_tracks(),
@@ -481,7 +479,6 @@ impl Control {
 						lite::ControlType::Subscribe => {
 							ControlState::Subscribe(RequestServe::new(self.shared.clone(), stream))
 						}
-						lite::ControlType::Fetch => ControlState::Fetch(RequestServe::new(self.shared.clone(), stream)),
 						lite::ControlType::Track => {
 							ControlState::TrackInfo(RequestServe::new(self.shared.clone(), stream))
 						}
@@ -501,7 +498,6 @@ impl Control {
 				}
 				ControlState::Announce(serve) => return serve.poll(waiter),
 				ControlState::Subscribe(serve) => return serve.poll(waiter),
-				ControlState::Fetch(serve) => return serve.poll(waiter),
 				ControlState::TrackInfo(serve) => return serve.poll(waiter),
 				ControlState::Tracks(serve) => return serve.poll(waiter),
 				ControlState::Datagrams(serve) => return serve.poll(waiter),
@@ -2600,10 +2596,7 @@ impl Request for SubscribeServe {
 							.max(track.latest_key())
 							.max(track.peek_largest().map(|largest| largest.group)),
 					};
-					// A legacy start serves from the first group at or after it, so the cursor
-					// never hands out the one before it: dropped here, it would stay consumed
-					// when an update lowers the floor to reach it.
-					let floor = cursor_floor(shared.version, bounds.groups().start(), latest).max(bounds.frames.floor);
+					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, steer_tx);
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
 					if let Some(update) = update {
@@ -3214,256 +3207,8 @@ impl SubscribeServe {
 	}
 }
 
-/// Answers a FETCH stream: a single cached group, streamed in order.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
-)]
-enum FetchServe {
-	/// Waiting for the fetched group.
-	Fetch {
-		msg: lite::Fetch<'static>,
-		fetching: track::Fetching,
-	},
-	/// Streaming the group's frames in order, their times counted from the group's start on
-	/// lite-07, as the FETCH names it, and from 0 before.
-	Serve {
-		group: group::Consumer,
-		stamp: Option<Stamp>,
-		clock: lite::Clock,
-		frame: Option<frame::Consumer>,
-		chunk: Option<crate::frame::Payload>,
-		batch: Box<Objects>,
-		batch_pos: usize,
-		/// The `ietf` extension's object records, when negotiated and the track carries them.
-		records: Option<lite::ietf::Records>,
-	},
-}
-
 /// A batch of frames read for egress, each with what the wire needs beside it.
 type Objects = arrayvec::ArrayVec<frame::Object, 8>;
-
-impl Request for FetchServe {
-	const KIND: &'static str = "fetch";
-	// The response carries no header, so a run cut short would read as whole.
-	const GRACEFUL: bool = false;
-	const DATA: bool = true;
-	const HOLDS: bool = false;
-	type Message = lite::Fetch<'static>;
-	type Update = NoUpdate;
-
-	fn decode(r: &mut Decoder<'_>, version: Version) -> Result<Self::Message, DecodeError> {
-		lite::Fetch::decode(r, version).map(lite::Fetch::into_owned)
-	}
-
-	fn target(msg: &Self::Message) -> (&crate::Path, &str) {
-		(&msg.broadcast, &msg.track)
-	}
-
-	fn take_track(msg: &mut Self::Message) -> Cow<'static, str> {
-		std::mem::take(&mut msg.track)
-	}
-
-	fn identity(msg: &Self::Message) -> Option<&crate::Identity> {
-		msg.identity.as_ref()
-	}
-
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
-		msg.node
-	}
-
-	fn start(
-		_: &Shared,
-		msg: Self::Message,
-		track: &str,
-		broadcast: crate::broadcast::Consumer,
-	) -> Result<Self, Error> {
-		let fetching = broadcast
-			.track(track)?
-			.fetch_range(
-				msg.group,
-				track::FetchOptions {
-					options: group::Fetch {
-						priority: msg.priority,
-						frame_start: msg.start_frame,
-					},
-					end: msg.end_frame.and_then(|end| end.checked_add(1)),
-				},
-			)
-			.into_inner();
-		Ok(Self::Fetch { msg, fetching })
-	}
-
-	fn update(&mut self, update: NoUpdate) {
-		match update {}
-	}
-
-	fn stale(self) -> Option<group::Consumer> {
-		match self {
-			Self::Fetch { .. } => None,
-			Self::Serve { group, .. } => Some(group),
-		}
-	}
-
-	fn poll(
-		&mut self,
-		shared: &Shared,
-		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-		waiter: &kio::Waiter,
-	) -> Poll<Result<ControlFlow<()>, Error>> {
-		loop {
-			match self {
-				Self::Fetch { msg, fetching } => {
-					// Before the group: a fetched group polled while this waited would be lost.
-					let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
-					let group = ready!(kio::Task::poll(fetching, waiter))?.with_range(msg.start_frame..);
-
-					// The response carries no header, so a short run is indistinguishable
-					// from one that started elsewhere: only serve a range we can cover
-					// exactly. `fetch_group` already positions the consumer, so this is a
-					// belt-and-braces check on a promise the wire can't restate.
-					if group.index() != msg.start_frame {
-						return Poll::Ready(Err(Error::Lagged));
-					}
-					// The end is a serving cap only: the cached group runs to the end of
-					// the group so it stays usable for anyone else (see
-					// `group::Fetch::frame_start`). Only the end, so the start stays where
-					// the check above found it.
-					let mut group = group.with_end(msg.end_frame.and_then(|end| end.checked_add(1)));
-
-					// Matches the timescale TRACK_INFO declared for the track.
-					let stamp = Stamp::new(shared.version, group.timescale());
-					// And its compression, which a lite-07 peer receives as stored.
-					if shared.version.has_compression() {
-						group = group.compressed();
-					}
-					writer.bill(group.delegate());
-					let capped = msg.end_frame.is_some();
-					// Only a track a moq-transport publisher made carries records.
-					let records = (ietf && group.ietf().is_some()).then(|| lite::ietf::Records::new(capped));
-
-					let clock = lite::Clock::new(shared.version, group.start, msg.start_frame);
-					*self = Self::Serve {
-						group,
-						stamp,
-						clock,
-						frame: None,
-						chunk: None,
-						batch: Box::default(),
-						batch_pos: 0,
-						records,
-					};
-				}
-				Self::Serve {
-					group,
-					stamp,
-					clock,
-					frame,
-					chunk,
-					batch,
-					batch_pos,
-					records,
-				} => loop {
-					// Parked on the transport, the group's budget still applies, as it does to
-					// a subscription's Group Stream: flow control must not pin a stale reply.
-					let Poll::Ready(flushed) = writer.poll_flush(waiter) else {
-						return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
-					};
-					flushed?;
-					if let Some(records) = records {
-						ready!(records.poll_state(writer, group, waiter))?;
-					}
-					if let Some(pending) = chunk {
-						let Poll::Ready(written) = writer.poll_write(waiter, pending) else {
-							return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
-						};
-						written?;
-						if !bytes::Buf::has_remaining(pending) {
-							*chunk = None;
-						}
-					} else if let Some(pending) = frame {
-						match ready!(pending.poll_read_chunk(waiter))? {
-							Some(next) => *chunk = Some(next.into()),
-							None => *frame = None,
-						}
-					} else if *batch_pos < batch.len() {
-						let index = group.index() - batch.len() as u64 + *batch_pos as u64;
-						let batched = &mut batch[*batch_pos];
-						if let Some(records) = records {
-							records.frame(writer, index, batched.fields.as_deref())?;
-						}
-						buffer_frame_info(
-							writer,
-							shared.version,
-							batched.frame.timestamp,
-							Body::Payload {
-								size: batched.frame.payload.len() as u64,
-								inflated: batched.inflated,
-							},
-							*stamp,
-							clock,
-						)?;
-						let payload = std::mem::take(&mut batched.frame.payload);
-						if !payload.is_empty() {
-							*chunk = Some(payload);
-						}
-						*batch_pos += 1;
-						group.keep_alive();
-					} else {
-						match group.poll_read_objects(waiter, batch) {
-							Poll::Ready(Ok(count)) if count > 0 => {
-								*batch_pos = 0;
-								return Poll::Ready(Ok(ControlFlow::Continue(())));
-							}
-							Poll::Ready(Ok(_)) => {
-								// A finished group's end closes the response, which the FIN follows.
-								match records {
-									Some(records) => records.end(writer, group)?,
-									None => {
-										buffer_group_end(writer, shared.version, false, group, clock)?;
-									}
-								}
-								return Poll::Ready(Ok(ControlFlow::Break(())));
-							}
-							Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-							Poll::Pending => {}
-						}
-						match ready!(group.poll_next_frame(waiter))? {
-							Some(next) => {
-								if let Some(records) = records {
-									records.frame(writer, group.index() - 1, next.fields.as_deref())?;
-								}
-								buffer_frame_info(
-									writer,
-									shared.version,
-									next.timestamp,
-									Body::Payload {
-										size: next.size,
-										inflated: next.inflated,
-									},
-									*stamp,
-									clock,
-								)?;
-								*frame = Some(next);
-								return Poll::Ready(Ok(ControlFlow::Continue(())));
-							}
-							None => {
-								// A finished group's end closes the response, which the FIN follows.
-								match records {
-									Some(records) => records.end(writer, group)?,
-									None => {
-										buffer_group_end(writer, shared.version, false, group, clock)?;
-									}
-								}
-								return Poll::Ready(Ok(ControlFlow::Break(())));
-							}
-						}
-					}
-				},
-			}
-		}
-	}
-}
 
 #[cfg(test)]
 mod test {
@@ -4946,7 +4691,7 @@ fn position_group(group: group::Consumer, frames: &Frames, capped: bool) -> Opti
 
 /// Whether [`position_group`] can serve `group` at all.
 fn servable(group: &group::Consumer, frames: &Frames) -> bool {
-	group.start >= frames.floor && group.fetches_from(frames.start(group.start))
+	group.fetches_from(frames.start(group.start))
 }
 
 /// The frame bounds of a subscription, which the model leaves to the publisher: it reads
@@ -4960,9 +4705,6 @@ struct Frames {
 	first: Vec<(u64, u64)>,
 	/// Each group a range ends partway through, and the frame it stops before, by group.
 	stops: Vec<(u64, u64)>,
-	/// The lowest group a legacy wire's start serves: its start names the first group at or
-	/// after it, where the model's time start includes the group containing it.
-	floor: u64,
 }
 
 impl Frames {
@@ -5002,10 +4744,8 @@ impl Bounds {
 	/// time anchor both name a start. Lite-07 carries times, both ends inclusive, and a start
 	/// partway through a group as an absolute one.
 	///
-	/// A `legacy` wire (one without ranges) means its start as the first group starting at
-	/// or after it, never one before it that contains it, so the frames narrow to that
-	/// floor (see [`Frames::floor`]); and its range with no start takes the start
-	/// [`Self::legacy`] gives.
+	/// A `legacy` wire (one without ranges) carries only absolute anchors, and its range with
+	/// no start takes the start [`Self::legacy`] gives.
 	fn new(ranges: &[lite::Range], legacy: Option<crate::track::Start>) -> Self {
 		use crate::track::{Range, Start};
 
@@ -5050,23 +4790,17 @@ impl Bounds {
 					max,
 				},
 			};
-			if legacy.is_some()
-				&& let Some(lite::Anchor::Absolute(start)) = range.start
-			{
-				bounds.frames.floor = bounds.frames.floor.max(start.group);
-			}
 			let position = match range.start {
 				Some(lite::Anchor::Absolute(start) | lite::Anchor::Joined { at: start, .. }) if start.frame != 0 => {
 					Some((start.group, start.frame))
 				}
 				_ => None,
 			};
+			// A position matches the exact group, never falling back to an earlier group whose span
+			// contains it, so place it directly: a legacy start names the first group at or after
+			// it alike.
 			let joined = match range.start {
-				Some(lite::Anchor::Joined { at, .. }) => Some(at.group),
-				// Lite-07 Position matches the exact group (never falling back to an earlier group
-				// whose span contains it), so place it directly. Pre-lite-07 named starts without a
-				// max age are history floors, not exact placements.
-				Some(lite::Anchor::Absolute(at)) if legacy.is_none() || legacy_max.is_some() => Some(at.group),
+				Some(lite::Anchor::Joined { at, .. } | lite::Anchor::Absolute(at)) => Some(at.group),
 				_ => None,
 			};
 			let mut stop = None;
@@ -9048,30 +8782,20 @@ mod serve_group_test {
 		assert_eq!(joined(0).frames, Frames::default());
 	}
 
-	/// A wire without ranges means its start as the first group at or after it, so the
-	/// frames floor there; lite-07 names the group containing it, with no floor.
+	/// A wire without ranges means its start as the first group at or after it, which is
+	/// where a lite-07 Position places its range: never at an earlier group containing it.
 	#[test]
-	fn a_legacy_start_floors_at_its_group() {
+	fn a_legacy_start_is_placed_at_its_group() {
 		let start = [lite::Range {
 			start: Some(lite::Anchor::Absolute(track::Position { group: 5, frame: 0 })),
 			end: None,
 			..lite::Range::OPEN
 		}];
 		let legacy = Bounds::new(&start, Some(crate::track::Start::Oldest));
-		assert_eq!(legacy.ranges[0].start, crate::track::Start::Time(5));
-		assert_eq!(legacy.frames.floor, 5);
-		assert_eq!(Bounds::new(&start, None).frames.floor, 0);
-
-		// Sparse starts 4 and 7 with a legacy start of 5 serve 7, never 4 which contains 5.
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info::timed(),
-		);
-		let four = track.append_empty(Timestamp::from_millis(4).unwrap()).unwrap();
-		let seven = track.append_empty(Timestamp::from_millis(7).unwrap()).unwrap();
-		assert!(position_group(four.consume(), &legacy.frames, true).is_none());
-		assert!(position_group(seven.consume(), &legacy.frames, true).is_some());
+		let ranged = Bounds::new(&start, None);
+		assert_eq!(legacy.ranges, ranged.ranges);
+		assert_eq!(legacy.placed, [(0, 5)].into());
+		assert_eq!(legacy.placed, ranged.placed);
 	}
 
 	/// Before lite-07, one max age bounds a named start too, so the start is a live join placed
@@ -9098,7 +8822,6 @@ mod serve_group_test {
 		);
 		assert_eq!(legacy.ranges, joined.ranges);
 		assert_eq!(legacy.placed, joined.placed);
-		assert_eq!(legacy.frames.floor, 5);
 	}
 
 	/// A range inside one group keeps both of its bounds there.
@@ -17016,16 +16739,18 @@ mod tests {
 	#[kio::test]
 	async fn unknown_control_types_reset_only_their_stream() {
 		use kio::Task;
-		// An unassigned type everywhere, then types a version predates: PROBE before lite-03,
-		// GOAWAY before lite-04, FETCH and TRACK before lite-05, AUTH, TRACKS, and DATAGRAMS
-		// before lite-07.
+		// An unassigned type everywhere, FETCH's 3 included, then types a version predates:
+		// PROBE before lite-03, GOAWAY before lite-04, TRACK before lite-05, AUTH, TRACKS, and
+		// DATAGRAMS before lite-07.
 		let cases = [
 			(Version::Lite06, 10),
 			(Version::Lite07, 10),
+			(Version::Lite04, 3),
+			(Version::Lite05, 3),
+			(Version::Lite06, 3),
+			(Version::Lite07, 3),
 			(Version::Lite02, lite::ControlType::Probe as u8),
 			(Version::Lite03, lite::ControlType::Goaway as u8),
-			(Version::Lite04, lite::ControlType::Fetch as u8),
-			(Version::Lite07, lite::ControlType::Fetch as u8),
 			(Version::Lite04, lite::ControlType::Track as u8),
 			(Version::Lite06, lite::ControlType::Auth as u8),
 			(Version::Lite06, lite::ControlType::Tracks as u8),
@@ -17047,7 +16772,11 @@ mod tests {
 			};
 			assert!(control.poll(&kio::Waiter::noop()).is_ready());
 			assert!(log.closes().is_empty(), "{version} type {kind}: session closed");
-			assert!(!log.resets().is_empty(), "{version} type {kind}: stream not refused");
+			assert_eq!(
+				log.resets(),
+				vec![crate::StreamError::NotSupported.to_code()],
+				"{version} type {kind}: stream not refused"
+			);
 		}
 	}
 
@@ -17390,20 +17119,6 @@ mod tests {
 					// deliver what was requested", so only Reset cancels a waiting SUBSCRIBE.
 					if !(version.keeps_subscribe_open() && matches!(close, Close::Fin)) {
 						leave_request::<SubscribeServe>(version, &subscribe, wait, close).await;
-					}
-
-					if version.has_fetch() {
-						let fetch = lite::Fetch {
-							identity: None,
-							node: None,
-							broadcast: broadcast.clone(),
-							track: "video".into(),
-							priority: 0,
-							group: 0,
-							start_frame: 0,
-							end_frame: None,
-						};
-						leave_request::<FetchServe>(version, &fetch, wait, close).await;
 					}
 				}
 			}
@@ -18584,238 +18299,6 @@ mod tests {
 		for fin in [Fin::Resolving, Fin::Running] {
 			assert_eq!(bounded_subscribe(fin).await, with, "{fin:?}");
 		}
-	}
-
-	/// A cold relay fills a bounded request from the group's head, so its cache does not
-	/// store an undecodable tail merely because that was the downstream reader's floor.
-	#[kio::test]
-	async fn a_cold_bounded_fetch_requests_the_prefix() {
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track("video", track::Info::timed())
-			.unwrap();
-		let dynamic = track.requests();
-		let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
-		peer_setup.set(crate::lite::Setup::default()).unwrap();
-		let (_, goaway) = crate::goaway::Handle::new(true);
-		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::clock::sim(),
-			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
-			origin: origin.consume(),
-			version: Version::Lite07,
-			peer_setup,
-			goaway,
-			peer_node: None,
-			auth: crate::auth::Link::new(false),
-			peer_grant: Default::default(),
-			client: false,
-			subscriptions: Default::default(),
-			estimate: kio::Producer::default().passive(),
-		});
-		let run = FetchServe::start(
-			&publisher.shared,
-			lite::Fetch {
-				identity: None,
-				node: None,
-				broadcast: crate::Path::new("room").unwrap(),
-				track: Default::default(),
-				priority: 0,
-				group: 0,
-				start_frame: 2,
-				end_frame: Some(3),
-			},
-			"video",
-			broadcast.broadcast().consume(),
-		)
-		.unwrap();
-		let request = dynamic.requested_fill_group().await.unwrap();
-		assert_eq!(request.frame_start(), 0, "a cold relay keeps the prefix");
-		drop(run);
-	}
-
-	/// A FETCH served from cache never stalls, so it bills what was delivered each time its
-	/// loop yields rather than only at its end, when it would bill a whole transfer at once.
-	#[kio::test]
-	async fn a_fetch_that_never_stalls_bills_as_it_yields() {
-		const VERSION: Version = Version::Lite06;
-		const FRAMES: usize = 1024;
-		let registry = crate::stats::Registry::new(crate::stats::Config::new());
-		let billed = || {
-			registry
-				.snapshot()
-				.traffic()
-				.into_iter()
-				.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
-				.map(|(_, _, traffic)| traffic.frames)
-				.sum::<u64>()
-		};
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track("video", track::Info::timed())
-			.unwrap();
-		broadcast.announce().unwrap();
-		let mut group = track.append_empty(crate::Timestamp::from_millis(0).unwrap()).unwrap();
-		for _ in 0..FRAMES {
-			group
-				.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".to_vec()))
-				.unwrap();
-		}
-		group.finish().unwrap();
-
-		let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
-		peer_setup.set(crate::lite::Setup::default()).unwrap();
-		let (_, goaway) = crate::goaway::Handle::new(true);
-		let session = registry
-			.tier(crate::stats::Tier::default())
-			.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer")));
-		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::clock::sim(),
-			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
-			origin: origin.consume().with_stats(session),
-			version: VERSION,
-			peer_setup,
-			goaway,
-			peer_node: None,
-			auth: crate::auth::Link::new(false),
-			peer_grant: Default::default(),
-			client: false,
-			subscriptions: Default::default(),
-			estimate: kio::Producer::default().passive(),
-		});
-		let mut script = Vec::new();
-		lite::Fetch {
-			identity: None,
-			node: None,
-			broadcast: crate::Path::from_static("room"),
-			track: "video".into(),
-			priority: 0,
-			group: 0,
-			start_frame: 0,
-			end_frame: None,
-		}
-		.encode(&mut crate::coding::Encoder::new(&mut script, VERSION.into()), VERSION)
-		.unwrap();
-		let session = ScriptedSession::new(script);
-		let (send, recv) = kio::wait(|waiter| {
-			<ScriptedSession as crate::transport::poll::Session>::poll_open_bi(&session, waiter, Default::default())
-		})
-		.await
-		.unwrap();
-		let stream = Stream::<Transport, Version> {
-			writer: Writer::new(crate::transport::boxed::SendStream::new(send), VERSION),
-			reader: crate::coding::Reader::new(crate::transport::boxed::RecvStream::new(recv), VERSION),
-		};
-		let mut serve = RequestServe::<FetchServe>::new(publisher.shared.clone(), stream);
-
-		// The most frames billed while the fetch was parked, before its end.
-		let mut parked = 0;
-		let served = kio::clock::timeout(
-			Duration::from_millis(1),
-			kio::wait(|waiter| {
-				let step = serve.poll(waiter);
-				if step.is_pending() {
-					parked = parked.max(billed());
-				}
-				step
-			}),
-		)
-		.await;
-		assert!(served.is_ok(), "the fetch never finished");
-		assert_eq!(billed(), FRAMES as u64, "the whole group, once served");
-		assert!(parked > 0, "nothing billed before the end");
-	}
-
-	/// A FETCH whose group the publisher's max age gives up on partway resets as too old: a FIN
-	/// would tell the requester the prefix it got is the whole group. One sent whole whose
-	/// FIN the requester has yet to acknowledge resets too, so stale bytes stop holding the
-	/// connection.
-	#[kio::test]
-	async fn an_expired_fetch_resets_rather_than_finishing() {
-		for whole in [false, true] {
-			expired_fetch_resets(whole).await;
-		}
-	}
-
-	async fn expired_fetch_resets(whole: bool) {
-		const VERSION: Version = Version::Lite07;
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track("video", track::Info::timed().with_max_age(Duration::from_millis(500)))
-			.unwrap();
-		broadcast.announce().unwrap();
-		let mut open = track.append_next().unwrap();
-		open.write_frame(Frame::new(open.key_time(), b"a".to_vec())).unwrap();
-		if whole {
-			open.finish().unwrap();
-		}
-
-		let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
-		peer_setup.set(crate::lite::Setup::default()).unwrap();
-		let (_, goaway) = crate::goaway::Handle::new(true);
-		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::clock::sim(),
-			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
-			origin: origin.consume(),
-			version: VERSION,
-			peer_setup,
-			goaway,
-			peer_node: None,
-			auth: crate::auth::Link::new(false),
-			peer_grant: Default::default(),
-			client: false,
-			subscriptions: Default::default(),
-			estimate: kio::Producer::default().passive(),
-		});
-		let mut script = Vec::new();
-		lite::Fetch {
-			identity: None,
-			node: None,
-			broadcast: crate::Path::from_static("room"),
-			track: "video".into(),
-			priority: 0,
-			group: 0,
-			start_frame: 0,
-			end_frame: None,
-		}
-		.encode(&mut crate::coding::Encoder::new(&mut script, VERSION.into()), VERSION)
-		.unwrap();
-		let session = match whole {
-			true => ScriptedSession::new(script).with_unacked_fin(),
-			false => ScriptedSession::new(script),
-		};
-		let (send, recv) = kio::wait(|waiter| {
-			<ScriptedSession as crate::transport::poll::Session>::poll_open_bi(&session, waiter, Default::default())
-		})
-		.await
-		.unwrap();
-		let stream = Stream::<Transport, Version> {
-			writer: Writer::new(crate::transport::boxed::SendStream::new(send), VERSION),
-			reader: crate::coding::Reader::new(crate::transport::boxed::RecvStream::new(recv), VERSION),
-		};
-		let mut serve = RequestServe::<FetchServe>::new(publisher.shared.clone(), stream);
-		assert!(!drive(&mut serve).await, "whole={whole}: the response is held");
-		assert!(session.log.resets().is_empty(), "whole={whole}");
-
-		// The track runs a full second past the group's successor.
-		for ms in [1000, 2000] {
-			let mut group = track.append_next().unwrap();
-			group
-				.write_frame(Frame::new(crate::Timestamp::from_millis(ms).unwrap(), b"x".to_vec()))
-				.unwrap();
-			group.finish().unwrap();
-		}
-		assert!(drive(&mut serve).await, "whole={whole}: the max age ends the response");
-		assert_eq!(
-			session.log.resets(),
-			vec![crate::StreamError::Old.to_code()],
-			"whole={whole}"
-		);
 	}
 
 	#[kio::test]

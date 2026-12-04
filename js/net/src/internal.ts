@@ -1586,8 +1586,8 @@ export const hooks: {
 	) => Subscriber;
 	/** Wake once a subscriber's group cursor may read differently, including when the track declares its end; assigned by `track.ts`. */
 	groupChanged: (subscriber: Subscriber, fn: () => void) => Dispose;
-	/** Read one group for a FETCH, bounded by the publisher's max age alone, from the frame it asks from. */
-	fetchFrom: (subscriber: Subscriber, frameStart?: number) => void;
+	/** Read one group for a fetch, bounded by the publisher's max age alone. */
+	asFetch: (subscriber: Subscriber) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
 	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
@@ -2227,7 +2227,7 @@ export const hooks: {
 	requested: () => {
 		throw new Error("track.ts not loaded");
 	},
-	fetchFrom: () => {
+	asFetch: () => {
 		throw new Error("track.ts not loaded");
 	},
 	askFetch: () => {
