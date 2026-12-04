@@ -2492,8 +2492,10 @@ mod tests {
 				);
 
 				// The drain runs on the codec thread, which nothing above waits for: the rendition
-				// takes the next frame only once it finishes, so wait for it to open its fresh encoder
-				// on this frame before pushing the one after, which it would take instead.
+				// takes the newest frame only once it finishes, so wait for it to open its fresh
+				// encoder before pushing the frame after, which it would otherwise take instead,
+				// leaving the encoder nothing to publish its first frame with. Finishing after this
+				// viewer subscribed, it opens on 10 s, then watched, rather than on 12 s.
 				let opens = probe::pipelined_opens();
 				let mut viewer = watch(&consumer, "video/sd").await;
 				push(&camera, &run, 12_000_000).await;
@@ -2504,7 +2506,7 @@ mod tests {
 				.await;
 				camera.push_native(surface(), us(14_000_000));
 				// The live backlog replays the group written before the drain; the first after it
-				// must be the fresh encoder's, not the lost frame or an unwatched one.
+				// must be the fresh encoder's, neither the lost frame nor the unwatched 8 s one.
 				let mut before = Vec::new();
 				let start = loop {
 					let start = viewer.recv_group().await.unwrap().expect("a group").start;
@@ -2513,7 +2515,10 @@ mod tests {
 					}
 					before.push(start);
 				};
-				assert_eq!(start, first + 12_000_000, "after the backlog {before:?}");
+				assert!(
+					(first + 10_000_000..=first + 12_000_000).contains(&start),
+					"group {start} after the backlog {before:?}"
+				);
 
 				assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
 				run.abort();
