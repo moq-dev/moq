@@ -33,8 +33,7 @@ import {
 	decodeSubscribeResponse,
 	decodeSubscribeResponseMaybe,
 	Subscribe,
-	SubscribeAbort,
-	SubscribeEnd,
+	type SubscribeEnd,
 	type SubscribeResponse,
 	SubscribeUpdate,
 	type WireRange,
@@ -219,13 +218,9 @@ test.each([Version.DRAFT_06])("a republish restarts the advertisement (version %
 	pair.server.close();
 });
 
-// Delivers `sequences` in the given order, finishes the track (or cuts it off there with `error`,
-// if given), and returns the SUBSCRIBE_END or SUBSCRIBE_ABORT the publisher put on the wire.
-async function subscribeEnd(
-	keys: number[],
-	version: Version = Version.DRAFT_05,
-	error?: Error,
-): Promise<SubscribeEnd | SubscribeAbort> {
+// Delivers `sequences` in the given order, finishes the track (with `error`, if given), and
+// returns the SUBSCRIBE_END the publisher put on the wire.
+async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05, error?: Error): Promise<SubscribeEnd> {
 	using clock = manual();
 	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_05);
 	const origin = new OriginProducer();
@@ -253,7 +248,7 @@ async function subscribeEnd(
 		// arrives late opens no stream at all, so there is nothing firmer to wait on.
 		await clock.advance(Duration.ZERO);
 	}
-	if (error) track.abortAt({ group: BigInt(Math.max(-1, ...keys) + 1), frame: 0 }, error);
+	if (error) track.fail(error);
 	else track.finish();
 	track.close();
 
@@ -261,7 +256,6 @@ async function subscribeEnd(
 		for (;;) {
 			const resp = await decodeSubscribeResponse(client.reader, version);
 			if ("end" in resp) return resp.end;
-			if ("abort" in resp) return resp.abort;
 		}
 	} finally {
 		publisher.close();
@@ -3696,13 +3690,11 @@ test("lite draft-05: subscribe end is 0 when no groups were produced", async () 
 	expect((await subscribeEnd([])).group).toBe(0n);
 });
 
-// Lite-07 forwards a cutoff as SUBSCRIBE_ABORT with its error, so the subscriber keeps the history,
-// and a clean end as SUBSCRIBE_END.
-test("lite draft-07: a cutoff goes out as SUBSCRIBE_ABORT", async () => {
-	const abort = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
-	expect(abort).toBeInstanceOf(SubscribeAbort);
-	expect([abort.group, (abort as SubscribeAbort).error]).toEqual([2n, 71]);
-	expect(await subscribeEnd([0, 1], Version.DRAFT_07)).toBeInstanceOf(SubscribeEnd);
+// Lite-07 forwards an errored end's error with its boundary, so the subscriber keeps the history.
+test("lite draft-07: subscribe end carries the track's error", async () => {
+	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
+	expect([end.group, end.error]).toEqual([2n, 71]);
+	expect((await subscribeEnd([0, 1], Version.DRAFT_07)).error).toBeUndefined();
 });
 
 // The boundary clears every produced group even when a sequence was skipped.
@@ -3759,11 +3751,9 @@ test("lite draft-07: subscribe end precedes groups below a declared finish", asy
 	}
 });
 
-// Before lite-07 a cutoff goes out only as the reset reaching it: a clean SUBSCRIBE_END sent early
-// could let the subscriber settle before the reset arrives. A local cutoff is reached at once, so
-// the reset needs no group below it. Mirrors the Rust
-// `recv_next_resets_at_a_cutoff_without_subscribe_abort`.
-test("lite draft-06: a cutoff resets rather than going out as an end", async () => {
+// Before lite-07 an errored end goes out only as the reset at that end: a clean SUBSCRIBE_END
+// sent early could let the subscriber settle before the reset arrives.
+test("lite draft-06: an errored end is not declared early", async () => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN_06);
 	const origin = new OriginProducer();
@@ -3783,12 +3773,18 @@ test("lite draft-06: a cutoff resets rather than going out as an end", async () 
 		const first = hooks.createEmpty(track, 0n);
 		first.writeFrame(textFrame("hello", Timestamp.fromMillis(0)));
 		first.finish();
-		track.abortAt({ group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
+		// An errored end past the live edge, which only a received copy forwards: group 1 is still
+		// to come below it.
+		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
 
 		const start = await decodeSubscribeResponse(client.reader, Version.DRAFT_06);
 		expect("start" in start).toBe(true);
 		const pending = decodeSubscribeResponse(client.reader, Version.DRAFT_06);
-		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(true);
+		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(false);
+
+		const second = hooks.createEmpty(track, 1n);
+		second.writeFrame(textFrame("hello", Timestamp.fromMillis(1)));
+		second.finish();
 		await expect(pending).rejects.toBeDefined();
 	} finally {
 		publisher.close();
@@ -3796,19 +3792,18 @@ test("lite draft-06: a cutoff resets rather than going out as an end", async () 
 	}
 });
 
-// Before lite-07 a subscription capped short of a cutoff gets no SUBSCRIBE_END there, which the
-// subscriber would keep as the track's end. It waits at its cap, as a bounded range on a live
-// track does.
-test("lite draft-06: a subscription capped short of a cutoff gets no end", async () => {
-	using clock = manual();
+// A subscription capped short of an errored end is owed no error, so its boundary still goes out.
+test("lite draft-06: a subscription capped short of an errored end gets its boundary", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
 	try {
 		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
-		sub.track.abortAt({ group: 4n, frame: 0 }, new StreamError(StreamCode.app(7)));
-		const start = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		expect("start" in start).toBe(true);
-		const pending = decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(false);
+		sub.track.fail(new StreamError(StreamCode.app(7)));
+		for (;;) {
+			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("end" in resp)) continue;
+			expect(resp.end.group).toBe(4n);
+			break;
+		}
 	} finally {
 		await sub.close();
 	}

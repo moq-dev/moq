@@ -4537,9 +4537,8 @@ impl TrackIo {
 
 	/// End the track: cleanly with `Ok`, or failed for good. Readers drain what the
 	/// serving copy still holds. A request still waiting is refused with `retry`, the Retry
-	/// Interval an upstream refusal asked for, when there is one. A failure at `cutoff` cuts the
-	/// track off there instead, so its readers keep its history across a hop.
-	fn end(&mut self, result: Result<(), Error>, retry: Option<Duration>, cutoff: Option<track::Position>) {
+	/// Interval an upstream refusal asked for, when there is one.
+	fn end(&mut self, result: Result<(), Error>, retry: Option<Duration>) {
 		self.ready.wake_by_ref();
 		self.query = None;
 		self.staged = None;
@@ -4555,14 +4554,11 @@ impl TrackIo {
 					None => request.reject(err),
 				}
 			}
-			Logical::Accepted(mut accepted) => {
-				let _ = match (&result, cutoff) {
-					(Ok(()), _) => accepted.finish().map(drop),
-					(Err(err), Some(at)) => accepted
-						.abort_at(at, err.clone())
-						.or_else(|_| accepted.abort(err.clone())),
+			Logical::Accepted(accepted) => {
+				let _ = match &result {
+					Ok(()) => accepted.finish().map(drop),
 					// A failed track refuses newcomers too, so they ask afresh.
-					(Err(err), None) => accepted.abort(err.clone()),
+					Err(err) => accepted.abort(err.clone()),
 				};
 				self.routes.end(result);
 			}
@@ -4798,7 +4794,7 @@ enum FrontStep {
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
-	Ended(track::Key, u64, Result<(), Error>, Option<u64>, Option<track::Position>),
+	Ended(track::Key, u64, Result<(), Error>, bool),
 	Demand(track::Key),
 	Holders,
 	/// The broadcast closed: nobody can hold it again.
@@ -5152,10 +5148,9 @@ impl FrontServe {
 				}
 				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
 				// Settled once the copy closes: a group still open below a declared end is
-				// owed until then, and a session closing first means it never came. Or once it
-				// reaches a cutoff its producer keeps open, past which another route may continue.
+				// owed until then, and a session closing first means it never came.
 				if let Some((source, copy, _)) = &io.copy
-					&& (copy.poll_closed(waiter).is_ready() || copy.poll_cut_off(waiter).is_ready())
+					&& copy.poll_closed(waiter).is_ready()
 				{
 					let result = match copy.poll_complete(&kio::Waiter::noop()) {
 						Poll::Ready(result) => result,
@@ -5165,14 +5160,8 @@ impl FrontServe {
 							Err(Error::Stream(crate::StreamError::Cancel))
 						}
 					};
-					let cutoff = copy.cutoff().filter(|_| result.is_err()).map(|(at, _)| at);
-					return Some(FrontStep::Ended(
-						name.clone(),
-						*source,
-						result,
-						copy.latest_key(),
-						cutoff,
-					));
+					let delivered = copy.latest_key().is_some();
+					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
 				// Only `Pending` parks, so an answer steps and the handler looks again,
@@ -5521,7 +5510,7 @@ impl kio::Task for FrontServe {
 						}
 						Action::Finish { track: name } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
-								io.end(Ok(()), None, None);
+								io.end(Ok(()), None);
 							}
 						}
 						Action::Abort {
@@ -5531,13 +5520,7 @@ impl kio::Task for FrontServe {
 						} => {
 							if let Some(io) = self.tracks.get_mut(&name) {
 								tracing::debug!(name = %name, %err, "aborting track");
-								io.end(Err(err), retry, None);
-							}
-						}
-						Action::Cut { track: name, at, err } => {
-							if let Some(io) = self.tracks.get_mut(&name) {
-								tracing::debug!(name = %name, %err, ?at, "cutting off track");
-								io.end(Err(err), None, Some(at));
+								io.end(Err(err), retry);
 							}
 						}
 						Action::Arm { at } => self.deadline.set(at),
@@ -5595,7 +5578,7 @@ impl kio::Task for FrontServe {
 										// A track that already ended keeps its copy, which subscribes
 										// nothing any more, so a fetch still reads what it cached.
 										let ended = io.routes.ended();
-										io.end(Err(err.clone()), None, None);
+										io.end(Err(err.clone()), None);
 										// An unread track the front has not parked yet still holds
 										// its copy, which would keep its source subscribed.
 										if !wanted && !ended {
@@ -5752,21 +5735,10 @@ impl kio::Task for FrontServe {
 					let retry = asked.query.retry();
 					// An aborted copy with history still splices, so its readers drain that
 					// history before the outcome, as local readers do. One that delivered
-					// nothing is a refusal, which leaves an incumbent that has not failed (still
-					// draining, or ended cleanly) as the track's. Unless it was cut off and
-					// nothing else serves: that is its publisher's word, so it splices and ends
-					// at its cutoff, as any copy reaching one does.
-					let incumbent = io.copy.as_ref().is_some_and(|(_, copy, _)| {
-						!matches!(copy.poll_complete(&kio::Waiter::noop()), Poll::Ready(Err(_)))
-					});
+					// nothing is a refusal, which leaves a draining incumbent serving.
 					let result = match result {
 						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(Err(err))
-								if asked.copy.latest_key().is_none()
-									&& (incumbent || asked.copy.cutoff().is_none()) =>
-							{
-								Err(err)
-							}
+							Poll::Ready(Err(err)) if asked.copy.latest_key().is_none() => Err(err),
 							_ => Ok(info),
 						},
 						Err(err) => Err(err),
@@ -5793,7 +5765,7 @@ impl kio::Task for FrontServe {
 						result,
 					}
 				}
-				FrontStep::Ended(name, source, result, latest, cutoff) => {
+				FrontStep::Ended(name, source, result, delivered) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
 					io.copy = None;
@@ -5810,8 +5782,7 @@ impl kio::Task for FrontServe {
 						source,
 						closing,
 						result,
-						delivered: latest.is_some(),
-						cutoff,
+						delivered,
 					}
 				}
 				FrontStep::Demand(name) => {
@@ -9516,7 +9487,7 @@ mod tests {
 				wanted: true,
 			};
 			let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
-			io.end(Ok(()), None, None);
+			io.end(Ok(()), None);
 
 			let mut group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 			assert_eq!(group.start, 7);
@@ -12902,38 +12873,6 @@ mod tests {
 		queued(&server).await.serve(&upstream);
 		let resolved = pending.await.expect("resolves");
 		(server, upstream, dynamic, resolved)
-	}
-
-	/// The source accepts a track and cuts it off before any group, all before the front
-	/// handles the answer: with no copy draining, that is the source's cutoff rather than a
-	/// refusal, so the reader gets its error instead of waiting for another route, whatever the
-	/// error.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_cutoff_before_the_info_cuts_the_track_off() {
-		for err in [Error::Unroutable, Error::Dropped, Error::App(7)] {
-			let (_server, _upstream, mut dynamic, resolved) = served_front().await;
-			let track = resolved.track("video").unwrap();
-			let subscribing = kio::clock::sim::spawn(async move { track.subscribe(None).await });
-			let request = kio::clock::timeout(Duration::from_secs(1), dynamic.requested_track())
-				.await
-				.expect("the front asked the source")
-				.expect("request");
-			request
-				.accept(crate::track::Info::timed())
-				.abort_at(crate::track::Position::group(0), err.clone())
-				.unwrap();
-			let read = kio::clock::timeout(Duration::from_secs(1), async move {
-				let mut subscription = subscribing.await.unwrap()?;
-				Ok(next_group(&mut subscription).await?.map(|group| group.start))
-			})
-			.await
-			.unwrap_or_else(|_| panic!("{err:?}: the reader waits for another route"));
-			assert!(
-				matches!(&read, Err(got) if crate::StreamError::from(got).to_code() == crate::StreamError::from(&err).to_code()),
-				"{err:?}: {read:?}"
-			);
-		}
 	}
 
 	/// A finished track stays readable from the front while it is read and for the
@@ -17747,64 +17686,45 @@ mod tests {
 		);
 	}
 
-	/// The newcomer answers "video" with matching metadata but aborts or cuts off before
-	/// delivering a group, all before the front polls the answer: while the incumbent still
-	/// serves, either is a refusal, so the incumbent keeps serving rather than the track ending
-	/// on the newcomer's error.
+	/// The newcomer answers "video" with matching metadata but aborts before delivering a
+	/// group, all before the front polls the answer: that is a refusal, so the incumbent
+	/// keeps serving rather than the track ending on the newcomer's error.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
-		// Aborted, cut off, or cut off after the incumbent already ended cleanly.
-		for (cut, ended_first) in [(false, false), (true, false), (true, true)] {
-			let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
 
-			let newcomer = producer
-				.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-				.unwrap();
-			let mut handler = newcomer.broadcast().requests();
-			newcomer.announce().unwrap();
-			let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-				.await
-				.expect("the front asked the newcomer")
-				.expect("request");
-			let mut group = old.append_next().unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-				.unwrap();
-			group.finish().unwrap();
-			let mut old = Some(old);
-			let mut _ended = None;
-			if ended_first {
-				_ended = Some(old.take().unwrap().finish().unwrap());
-				for _ in 0..10 {
-					kio::clock::sim::yield_now().await;
-				}
-			}
-			let mut accepted = request.accept(crate::track::Info::timed());
-			match cut {
-				true => accepted.abort_at(crate::track::Position::group(0), Error::App(7)),
-				false => accepted.abort(Error::App(7)),
-			}
+		let newcomer = producer
+			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
 			.unwrap();
-			for _ in 0..10 {
-				kio::clock::sim::yield_now().await;
-			}
-
-			let mut group = next_group(&mut subscription)
-				.await
-				.expect("the incumbent keeps serving")
-				.expect("track open");
-			assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-			// The incumbent's clean end is the track's, not the newcomer's error.
-			if let Some(old) = old {
-				_ended = Some(old.finish().unwrap());
-			}
-			assert!(
-				matches!(next_group(&mut subscription).await, Ok(None)),
-				"cut={cut} ended_first={ended_first}"
-			);
+		let mut handler = newcomer.broadcast().requests();
+		newcomer.announce().unwrap();
+		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
+			.await
+			.expect("the front asked the newcomer")
+			.expect("request");
+		request
+			.accept(crate::track::Info::timed())
+			.abort(Error::App(7))
+			.unwrap();
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
 		}
+
+		let mut group = old.append_next().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		let mut group = next_group(&mut subscription)
+			.await
+			.expect("the incumbent keeps serving")
+			.expect("track open");
+		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
+
+		// The incumbent's clean end is the track's, not the newcomer's error.
+		let _old = old.finish().unwrap();
+		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The serving route is withdrawn while its copy of the track is still open, and the

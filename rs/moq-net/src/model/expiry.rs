@@ -68,8 +68,6 @@ struct Parked {
 	/// Exact cache arrivals, independent of the live edge and neighbouring groups.
 	arrivals: BTreeMap<u64, kio::WaiterList>,
 	arrival_sweep: usize,
-	/// Waiting for the track to declare a cutoff ([`crate::track::Producer::abort_at`]).
-	cutoff: kio::WaiterList,
 	/// Reads by wall-clock deadline, released by the pool's driver.
 	wall: BTreeMap<crate::clock::Instant, kio::WaiterList>,
 	wall_sweep: usize,
@@ -246,17 +244,6 @@ impl Wakes {
 			parked.arrival_sweep = sweep_at(parked.arrivals.len());
 		}
 		parked.arrivals.entry(key).or_default().register(waiter);
-	}
-
-	/// Park until the track declares a cutoff, without waking on its other changes.
-	pub(super) fn watch_cutoff(&self, waiter: &kio::Waiter) {
-		self.parked.lock().cutoff.register(waiter);
-	}
-
-	/// The track declared a cutoff: wake [`Self::watch_cutoff`].
-	pub(super) fn cut_off(&self) {
-		let mut woken = std::mem::take(&mut self.parked.lock().cutoff);
-		woken.wake();
 	}
 
 	/// Wake only cache arrivals whose outcome this insertion or boundary changes.

@@ -58,14 +58,6 @@ export function datagramTrackInfo(info: datagram.Info): Info {
  */
 export type Ask = "join" | "refresh" | "shed";
 
-/** Where a track's publisher was cut off, and why: content may still exist past it elsewhere. */
-export interface Cutoff {
-	/** The exclusive bound: no frame at or past it arrives from this publisher. */
-	at: Position;
-	/** What a reader reaching it gets instead of the end of stream. */
-	error: Error;
-}
-
 /**
  * `value` rounded up to a whole millisecond, as the wire carries it: callers derive one from
  * measurements (a jitter estimate scaled off RTT), and a budget shortened by rounding skips a group
@@ -875,8 +867,8 @@ export interface ResumeSource {
 	 * ranges stays open or without a serving copy.
 	 */
 	servingEnd(): bigint | undefined;
-	/** Where the logical track was cut off, once no route continued past a copy's cutoff. */
-	cutoff(): Cutoff | undefined;
+	/** The error the logical track's end carries, if it does not end cleanly. */
+	endError(): Error | undefined;
 	/** Resolve with the logical track's exclusive end once known. */
 	finished(): Promise<Position>;
 	/** The serving copy's newest buffered frame, which a wire answer names as its edge. */
@@ -988,18 +980,16 @@ export const hooks: {
 	/** Another consumer at the same position that adds no demand, until its priority is set. */
 	observeDatagramConsumer: (consumer: datagram.Consumer) => datagram.Consumer;
 	/**
-	 * Declare the bound a wire subscription received: its clean end, or with `cutoff` where its
-	 * publisher was cut off. Repeating it is a no-op, and a mid-group bound may refine the group
-	 * boundary it falls just before. Throws `ProtocolViolation` on any other second bound, or one
-	 * of the other kind or error code. Readers then hold at a hole below it until the hole fills,
-	 * folds past the grace, or the track closes, since QUIC may deliver a lower group's stream
-	 * after a higher one. Mirrors the Rust `bound_at` on a `received()` copy; assigned by
-	 * `track.ts`.
+	 * Declare the end a wire subscription received: repeating it is a no-op, and a mid-group
+	 * end may refine the group boundary it falls just before. Throws `ProtocolViolation` on
+	 * any other second end. Readers then hold at a hole below it until the hole fills, folds
+	 * past the grace, or the track closes, since QUIC may deliver a lower group's stream after
+	 * a higher one. Mirrors the Rust `finish_at` on a `received()` copy; assigned by `track.ts`.
 	 */
-	endTrack: (producer: Producer, end: Position, cutoff?: Error) => void;
+	endTrack: (producer: Producer, end: Position, error?: Error) => void;
 	/**
 	 * Settle a received copy's pending tail once its subscription finishes cleanly, preserving the
-	 * declared bound. Mirrors the Rust `Producer::finish_shared` on a declared bound;
+	 * declared end and error. Mirrors the Rust `Producer::finish_shared` on a declared end;
 	 * assigned by `track.ts`.
 	 */
 	settleTail: (producer: Producer) => void;
@@ -1032,7 +1022,7 @@ export const hooks: {
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
-	/** Whether the producer declared the track's clean end, released or not. Assigned by `track.ts`. */
+	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
 	 * Call `listener` as the producer is released, before its track closes, with whether it
@@ -1113,23 +1103,12 @@ export const hooks: {
 
 	/** Re-evaluate a live-edge join at this subscriber's copy. */
 	/**
-	 * The track's clean exclusive end as this subscriber's copy knows it now, for a publisher
+	 * The track's exclusive end as this subscriber's copy knows it now, for a publisher
 	 * forwarding it. Readers await `finished()` instead. Assigned by `track.ts`.
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
-	/**
-	 * Where the track was cut off ({@link Producer.abortAt}), reached or not. A resumed reader's
-	 * logical track is cut off only once no route continued past a copy's cutoff. Assigned by
-	 * `track.ts`.
-	 */
-	subscriberCutoff: (subscriber: Subscriber) => Cutoff | undefined;
-	/**
-	 * The cutoff's error, once this subscriber ran out at it rather than at an end or an abort.
-	 * Mirrors the Rust `Subscriber::reached_cutoff`; assigned by `track.ts`.
-	 */
-	reachedCutoff: (subscriber: Subscriber) => Error | undefined;
-	/** The cutoff once the track settled at it, whatever this subscriber's range. Assigned by `track.ts`. */
-	settledCutoff: (subscriber: Subscriber) => Cutoff | undefined;
+	/** The error that end carries, if the track does not end cleanly. Assigned by `track.ts`. */
+	subscriberEndError: (subscriber: Subscriber) => Error | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**
@@ -1949,13 +1928,7 @@ export const hooks: {
 	subscriberEnd: () => {
 		throw new Error("track.ts not loaded");
 	},
-	subscriberCutoff: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reachedCutoff: () => {
-		throw new Error("track.ts not loaded");
-	},
-	settledCutoff: () => {
+	subscriberEndError: () => {
 		throw new Error("track.ts not loaded");
 	},
 	subscriberHoldings: () => {

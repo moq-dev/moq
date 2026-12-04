@@ -561,10 +561,10 @@ export function hasSkip(version: Version): boolean {
 }
 
 /**
- * Whether a subscription can be cut off with SUBSCRIBE_ABORT, so a cutoff keeps its history
- * across a hop. Added in lite-07; earlier versions can only reset.
+ * Whether SUBSCRIBE_END carries the error the track ended with, so an errored end keeps its
+ * history across a hop. Added in lite-07; earlier versions can only reset.
  */
-export function hasAbort(version: Version): boolean {
+export function hasEndError(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:

@@ -653,6 +653,7 @@ impl Consumer {
 				skips_queued: RangeSet::new(),
 				floor_skips: None,
 				declared: None,
+				declared_error: None,
 			})
 		});
 		// Subscribed to the serving copy at once, so groups it has now are the reader's
@@ -881,12 +882,6 @@ enum Below {
 }
 
 impl Copy {
-	/// Whether the copy's publisher was cut off ([`track::Producer::abort_at`]): past it, another
-	/// route may still continue the track.
-	fn cut_off(&self) -> bool {
-		self.track.cutoff().is_some()
-	}
-
 	/// The parts of `groups` under this copy's bound that its publisher declared skipped:
 	/// through its subscriber once ready, which for another front's track counts every route
 	/// that front holds.
@@ -1940,20 +1935,6 @@ impl Subscriber {
 		self.reader().set_range(start, end, delivered)
 	}
 
-	/// The final key of the serving copy's cutoff, once that copy drained at it: a read ending
-	/// there gets the cutoff's error only if its range reaches that key.
-	pub(super) fn cutoff_key(&self) -> Option<u64> {
-		let reader = self.reader();
-		let copy = reader
-			.copies
-			.last()
-			.filter(|copy| Some(copy.generation) == reader.generation)?;
-		if !matches!(copy.done, Some(Err(_))) {
-			return None;
-		}
-		copy.track.cutoff()?.0.final_key()
-	}
-
 	/// Whether any subscribed copy still has a group matching `unread`.
 	pub(super) fn has_unread_group(&self, unread: &track::Unread<'_>) -> bool {
 		self.reader().copies.iter().any(|copy| match &copy.sub {
@@ -1993,6 +1974,30 @@ impl Subscriber {
 	) -> Poll<Option<Position>> {
 		let route = self.reader().route.clone();
 		route.poll_largest(seen, bounds, waiter)
+	}
+
+	/// The final key and the error the logical track ended with, once the serving copy
+	/// completed and its groups drained to that end.
+	pub(super) fn end_error(&self) -> Option<(u64, Error)> {
+		let reader = self.reader();
+		let serving = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)?;
+		if !matches!(serving.done, Some(Ok(_)))
+			|| !matches!(serving.track.poll_complete(&kio::Waiter::noop()), Poll::Ready(Ok(())))
+		{
+			return None;
+		}
+		Some((reader.declared?.final_key()?, reader.declared_error.clone()?))
+	}
+
+	/// The error the logical track's declared end carries, reached or not.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn declared_error(&self) -> Option<Error> {
+		let mut reader = self.reader();
+		reader.learn_end(None);
+		reader.declared_error.clone()
 	}
 
 	/// The local group filter, as [`track::Subscriber::poll_largest`] reports within it.
@@ -2403,11 +2408,13 @@ fn keyed_resolution(keys: impl IntoIterator<Item = u64>, resolved: Vec<Option<Re
 
 /// A [`Subscriber`]'s state.
 struct Reader {
-	/// The first clean exclusive end any copy declared, refined by a matching mid-group end. A
-	/// copy declaring another breaks the track's identity, which hurts only its own broadcast, so
-	/// nothing checks that copies agree. A copy's cutoff is no end: another route may continue
-	/// past it.
+	/// The first exclusive end any copy declared, refined by a matching mid-group end. A copy
+	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
+	/// nothing checks that copies agree.
 	declared: Option<Position>,
+	/// The first error a copy's end carried, from a copy at the end [`Self::declared`] holds, kept
+	/// with the end so a route switch keeps it.
+	declared_error: Option<Error>,
 	this: Weak<Mutex<Reader>>,
 	route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
@@ -2972,8 +2979,7 @@ impl Reader {
 			.map(|(frames, head)| (Position::new(key, frames), head))
 	}
 
-	/// One logical track has one end, whichever route first reports it. Only a clean end counts:
-	/// a copy's cutoff leaves the track to fail over past it.
+	/// One logical track has one end, whichever route first reports it.
 	fn learn_end(&mut self, waiter: Option<&kio::Waiter>) {
 		for copy in &mut self.copies {
 			let end = match waiter {
@@ -2997,6 +3003,14 @@ impl Reader {
 					self.declared = Some(end);
 				}
 				Some(_) => {}
+			}
+			// A copy over a version with no end error declares the same end cleanly. Only a copy
+			// at the end that stands says how the track ended there.
+			let same = self
+				.declared
+				.is_some_and(|declared| declared == end || end.frame == 0 && end.final_key() == declared.final_key());
+			if same && self.declared_error.is_none() {
+				self.declared_error = copy.track.declared_error();
 			}
 		}
 	}
@@ -3620,19 +3634,11 @@ impl Reader {
 					// Drained: the track ended as the copy did, which is not cleanly when
 					// its session went away short of the declared end.
 					Poll::Ready(Ok(None)) => {
-						// A cutoff its session has yet to settle owes its error, not a clean end:
-						// the copy is done once it settles, which wakes this read.
-						let cut = copy.track.cutoff().is_some();
-						let settled = match cut {
-							true => copy.track.poll_complete(waiter),
-							false => copy.track.poll_complete(&kio::Waiter::noop()),
-						};
 						// Counted before the read, so a group landing during it is read again.
-						copy.done = match settled {
-							Poll::Ready(end) => Some(end.map(|()| arrivals)),
-							Poll::Pending if cut => None,
-							Poll::Pending => Some(Ok(arrivals)),
-						};
+						copy.done = Some(match copy.track.poll_complete(&kio::Waiter::noop()) {
+							Poll::Ready(end) => end.map(|()| arrivals),
+							Poll::Pending => Ok(arrivals),
+						});
 						if matches!(copy.done, Some(Ok(_))) && copy.track.poll_arrived(arrivals, waiter).is_ready() {
 							copy.done = None;
 							late = true;
@@ -3853,11 +3859,10 @@ impl Reader {
 			.last()
 			.filter(|copy| Some(copy.generation) == self.generation);
 		// A drained copy's clean end or content verdict ends the track. Only a delivery
-		// failure, or a cutoff another route may continue past, is the front's to replace.
-		// Mirrors the JS reader's `#end`.
-		match serving.and_then(|copy| Some((done(copy)?, copy))) {
-			Some((Ok(()), _)) => return Some(Poll::Ready(Ok(None))),
-			Some((Err(err), copy)) if !err.retryable() && !copy.cut_off() => return Some(Poll::Ready(Err(err))),
+		// failure is the front's to replace. Mirrors the JS reader's `#end`.
+		match serving.and_then(&done) {
+			Some(Ok(())) => return Some(Poll::Ready(Ok(None))),
+			Some(Err(err)) if !err.retryable() => return Some(Poll::Ready(Err(err))),
 			_ => {}
 		}
 		let end = self.route.end();
@@ -3914,11 +3919,8 @@ impl Reader {
 				match copy.poll_ready(groups, waiter) {
 					Poll::Ready(Ok(sub)) => match sub.poll_finished(waiter) {
 						Poll::Ready(Ok(fin)) => return Poll::Ready(Ok(fin)),
-						// Only a delivery failure, or a cutoff, waits for the front to replace its
-						// copy.
-						Poll::Ready(Err(err))
-							if (!err.retryable() && copy.track.cutoff().is_none()) || concluded.is_some() =>
-						{
+						// Only a delivery failure waits for the front to replace its copy.
+						Poll::Ready(Err(err)) if !err.retryable() || concluded.is_some() => {
 							return Poll::Ready(Err(err));
 						}
 						_ => {}
@@ -6026,105 +6028,33 @@ mod test {
 		);
 	}
 
-	/// A copy's cutoff is no end of the logical track: its reader reads the history below it,
-	/// then waits at the cutoff for the front, and a route switch continues past it.
+	/// A route switch keeps the error the logical end was declared with, even when the copy
+	/// serving at the end declares that end cleanly.
 	#[kio::test]
-	async fn a_copys_cutoff_continues_on_the_next_route() {
+	async fn an_errored_end_survives_a_route_switch() {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let mut a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
-		a.abort_at(Position::group(1), Error::App(7)).unwrap();
-		assert_eq!(recv(&mut sub).start, 0);
-		assert!(
-			sub.poll_recv_group(&kio::Waiter::noop()).is_pending(),
-			"waits for the front"
-		);
-		assert!(
-			sub.poll_finished(&kio::Waiter::noop()).is_pending(),
-			"a cutoff is no end"
-		);
-		let b = copy();
+		a.end_at(Position::group(1), Some(Error::App(7))).unwrap();
+		let mut b = copy();
 		routes.serve(b.consume());
-		for key in 0..3 {
-			write(&b, key);
-		}
-		let mut keys = drain(&mut sub, false);
-		keys.sort_unstable();
-		assert_eq!(keys, [1, 2]);
-	}
-
-	/// A copy's cutoff that no front moves past ends the reader with its error, once the front
-	/// fails the track.
-	#[kio::test]
-	async fn a_copys_cutoff_ends_the_read_once_the_front_gives_up() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let mut a = copy();
-		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, HOUR);
-		write(&a, 0);
-		a.abort_at(Position::group(1), Error::App(7)).unwrap();
+		write(&b, 0);
+		b.finish_at(Position::group(1)).unwrap();
+		assert_eq!(
+			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
+			Poll::Ready(Position::group(1))
+		);
+		assert!(matches!(sub.end_error(), Some(Error::App(7))));
+		assert!(!sub.ended_with_error(), "group 0 is still to read");
 		assert_eq!(recv(&mut sub).start, 0);
-		assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
-		routes.end(Err(Error::App(7)));
 		assert!(matches!(
 			sub.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::App(7)))
 		));
-	}
-
-	/// A received copy's cutoff whose tail its session has yet to settle is no clean end: a
-	/// reader that ran out below it waits, then gets the cutoff's error once the front gives up.
-	#[kio::test]
-	async fn a_received_cutoff_still_settling_is_no_clean_end() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let mut a = received_copy();
-		// A lite-07 copy whose feed starts at 0: its tail waits for the session, however much
-		// it holds.
-		a.proven();
-		a.start_at(0).unwrap();
-		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, HOUR);
-		write(&a, 0);
-		a.abort_at(Position::group(1), Error::App(7)).unwrap();
-		let Poll::Ready(Ok(Some(group))) = sub.poll_next_group(&kio::Waiter::noop()) else {
-			panic!("group 0")
-		};
-		assert_eq!(group.start, 0);
-		assert!(
-			sub.poll_next_group(&kio::Waiter::noop()).is_pending(),
-			"waits for the cutoff to settle"
-		);
-		routes.end(Err(Error::App(7)));
-		assert!(matches!(
-			sub.poll_next_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::App(7)))
-		));
-	}
-
-	/// An ordered read capped below a copy's cutoff ends cleanly once the front gives up: the
-	/// cutoff's error is only for a read that reaches it.
-	#[kio::test]
-	async fn a_read_capped_below_a_cutoff_ends_cleanly() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let mut a = copy();
-		routes.serve(a.consume());
-		let mut sub = history(&logical).ordered().with_range(..1);
-		write(&a, 0);
-		write(&a, 1);
-		a.abort_at(Position::group(2), Error::App(7)).unwrap();
-		let noop = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(group))) = sub.poll_next_group(&noop) else {
-			panic!("group 0")
-		};
-		assert_eq!(group.start, 0);
-		routes.end(Err(Error::App(7)));
-		assert!(matches!(sub.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		assert!(sub.ended_with_error());
 	}
 
 	/// The first end any copy declares stands, refined only by a mid-group end just before
@@ -6157,6 +6087,34 @@ mod test {
 				Poll::Ready(end),
 				"{first:?} then {next:?}"
 			);
+		}
+	}
+
+	/// A mid-group end carries the error its copy declared it with, as does a copy at that
+	/// end that can name only the group boundary just after it.
+	#[kio::test]
+	async fn a_mid_group_end_keeps_the_error_it_was_declared_with() {
+		let end = Position { group: 4, frame: 3 };
+		for boundary in [false, true] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let mut a = copy();
+			routes.serve(a.consume());
+			let mut sub = subscribe(&logical, HOUR);
+			match boundary {
+				false => a.end_at(end, Some(Error::App(7))).unwrap(),
+				true => {
+					a.finish_at(end).unwrap();
+					let mut b = copy();
+					b.end_at(Position::group(5), Some(Error::App(7))).unwrap();
+					routes.serve(b.consume());
+				}
+			}
+			assert_eq!(
+				sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
+				Poll::Ready(end)
+			);
+			assert!(matches!(sub.end_error(), Some(Error::App(7))), "boundary={boundary}");
 		}
 	}
 
@@ -6204,22 +6162,26 @@ mod test {
 		);
 	}
 
-	/// A copy's cutoff is no end: the end another copy declares stands.
+	/// Only a copy at the end that stands says how the track ended: another copy's end, with
+	/// its error, leaves the first end clean.
 	#[kio::test]
-	async fn a_cutoff_leaves_the_end_to_another_copy() {
+	async fn a_contradicting_copys_end_error_leaves_the_end_clean() {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let mut a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		a.abort_at(Position::group(5), Error::App(7)).unwrap();
+		write(&a, 4);
+		assert_eq!(recv(&mut sub).start, 4);
+		a.finish_at(Position::group(5)).unwrap();
 		let mut b = copy();
-		b.finish_at(Position::group(6)).unwrap();
+		b.end_at(Position::group(6), Some(Error::App(7))).unwrap();
 		routes.serve(b.consume());
 		assert_eq!(
 			sub.poll_finished(&kio::Waiter::noop()).map(Result::unwrap),
-			Poll::Ready(Position::group(6))
+			Poll::Ready(Position::group(5))
 		);
+		assert!(sub.end_error().is_none());
 	}
 
 	/// A copy holding a group past an end another copy declared never fails the reader.

@@ -402,16 +402,11 @@ impl Producer {
 		self.failed.clone().map_or(Ok(()), Err)
 	}
 
-	/// Cut the track off with an error past everything published, so subscribers stop waiting on
-	/// it while this producer is still held. Readers keep every packet published before it.
+	/// End the track with an error past everything published, so subscribers stop waiting on it
+	/// while this producer is still held. Readers keep every packet published before it.
 	fn fail_track(&mut self) {
 		let _ = self.track.cut(None);
-		let mut track = self.track.track().clone();
-		let at = track.next_key();
-		let _ = track.abort_at(
-			moq_net::track::Position::group(at),
-			moq_net::StreamError::Internal.into(),
-		);
+		let _ = self.track.track().clone().fail(moq_net::StreamError::Internal.into());
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.

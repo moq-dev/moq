@@ -846,7 +846,7 @@ impl<'a> Message<'a> for SubscribeStart {
 	}
 }
 
-/// SUBSCRIBE_END: the exclusive end of a Lite05+ subscription's track, for good.
+/// SUBSCRIBE_END: the exclusive end of a Lite05+ subscription's track.
 ///
 /// No group at or after `group` will be produced. Before lite-07 the publisher FINs the
 /// Subscribe Stream after it; lite-07 leaves the stream open for updates, so the
@@ -855,6 +855,8 @@ impl<'a> Message<'a> for SubscribeStart {
 #[derive(Clone, Debug)]
 pub struct SubscribeEnd {
 	pub group: u64,
+	/// The error the track ended with, if it did not end cleanly. Lite-07 and later.
+	pub error: Option<StreamError>,
 }
 
 impl<'a> Message<'a> for SubscribeEnd {
@@ -864,7 +866,13 @@ impl<'a> Message<'a> for SubscribeEnd {
 			return Err(DecodeError::Version);
 		}
 		let group = r.varint()?;
-		Ok(Self { group })
+		let error = match version.has_end_error() {
+			true => r
+				.varint_opt()?
+				.map(|code| u32::try_from(code).map_or(StreamError::Internal, |code| version.decode_stream_code(code))),
+			false => None,
+		};
+		Ok(Self { group, error })
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
@@ -872,39 +880,11 @@ impl<'a> Message<'a> for SubscribeEnd {
 			return Err(EncodeError::Version);
 		}
 		w.varint(self.group)?;
-		Ok(())
-	}
-}
-
-/// SUBSCRIBE_ABORT: where this subscription's publisher was cut off, with why. Lite-07 and later.
-///
-/// No group at or after `group` arrives on this subscription, but the track is not over:
-/// another route may continue past it. Lower groups stay deliverable and the stream stays open
-/// for updates until the subscriber closes it.
-#[derive(Clone, Debug)]
-pub struct SubscribeAbort {
-	pub group: u64,
-	pub error: StreamError,
-}
-
-impl<'a> Message<'a> for SubscribeAbort {
-	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Subscribe);
-	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
-		if !version.has_abort() {
-			return Err(DecodeError::Version);
+		match version.has_end_error() {
+			true => w.varint_opt(self.error.as_ref().map(|err| version.encode_stream_code(err).into()))?,
+			false if self.error.is_some() => return Err(EncodeError::Version),
+			false => {}
 		}
-		let group = r.varint()?;
-		let code = r.varint()?;
-		let error = u32::try_from(code).map_or(StreamError::Internal, |code| version.decode_stream_code(code));
-		Ok(Self { group, error })
-	}
-
-	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
-		if !version.has_abort() {
-			return Err(EncodeError::Version);
-		}
-		w.varint(self.group)?;
-		w.varint(version.encode_stream_code(&self.error).into())?;
 		Ok(())
 	}
 }
@@ -1553,13 +1533,12 @@ impl<'a> Message<'a> for SubscribeOld {
 /// - Lite05/06: `0x0` SUBSCRIBE_START, `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP
 ///   (SUBSCRIBE_OK was removed; acceptance is implicit).
 /// - Lite07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
-///   SUBSCRIBE_START (one per range), `0x5` SUBSCRIBE_OLD, and `0x6` SUBSCRIBE_ABORT.
+///   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD.
 #[derive(Clone, Debug)]
 pub enum SubscribeResponse {
 	Ok(SubscribeOk),
 	Start(SubscribeStart),
 	End(SubscribeEnd),
-	Abort(SubscribeAbort),
 	Drop(SubscribeDrop),
 	Skip(SubscribeSkip),
 	Old(SubscribeOld),
@@ -1597,8 +1576,7 @@ impl Encode<Version> for SubscribeResponse {
 				Self::Drop(drop) => encode_typed(w, 2, drop, version)?,
 				Self::Skip(skip) if version.has_skip() => encode_typed(w, 3, skip, version)?,
 				Self::Old(old) if version.has_skip() => encode_typed(w, 5, old, version)?,
-				Self::Abort(abort) if version.has_abort() => encode_typed(w, 6, abort, version)?,
-				Self::Ok(_) | Self::Skip(_) | Self::Old(_) | Self::Abort(_) => return Err(EncodeError::Version),
+				Self::Ok(_) | Self::Skip(_) | Self::Old(_) => return Err(EncodeError::Version),
 			},
 		}
 
@@ -1627,7 +1605,6 @@ impl<'a> Decode<'a, Version> for SubscribeResponse {
 					3 if version.has_skip() => Ok(Self::Skip(SubscribeSkip::decode(buf, version)?)),
 					4 if version.has_ranges() => Ok(Self::Start(SubscribeStart::decode(buf, version)?)),
 					5 if version.has_skip() => Ok(Self::Old(SubscribeOld::decode(buf, version)?)),
-					6 if version.has_abort() => Ok(Self::Abort(SubscribeAbort::decode(buf, version)?)),
 					_ => Err(DecodeError::InvalidMessage(typ)),
 				}
 			}
@@ -1812,7 +1789,7 @@ mod test {
 
 	#[test]
 	fn subscribe_end_roundtrips_on_lite05() {
-		let resp = SubscribeResponse::End(SubscribeEnd { group: 7 });
+		let resp = SubscribeResponse::End(SubscribeEnd { group: 7, error: None });
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
 			.unwrap();
@@ -1826,8 +1803,9 @@ mod test {
 	}
 
 	#[test]
-	fn subscribe_end_and_abort_on_lite07() {
-		let encode = |resp: SubscribeResponse| {
+	fn subscribe_end_carries_its_error_on_lite07() {
+		let encode = |error: Option<StreamError>| {
+			let resp = SubscribeResponse::End(SubscribeEnd { group: 7, error });
 			let mut buf = Vec::new();
 			resp.encode(&mut Encoder::new(&mut buf, Version::Lite07.into()), Version::Lite07)
 				.unwrap();
@@ -1835,36 +1813,27 @@ mod test {
 		};
 		let decode = |buf: &[u8]| {
 			let mut slice = buf;
-			crate::coding::decode_buf(&mut slice, Version::Lite07, |r, v| SubscribeResponse::decode(r, v)).unwrap()
+			match crate::coding::decode_buf(&mut slice, Version::Lite07, |r, v| SubscribeResponse::decode(r, v))
+				.unwrap()
+			{
+				SubscribeResponse::End(end) => (end.group, end.error),
+				other => panic!("expected End, got {other:?}"),
+			}
 		};
-		// Type, length, exclusive final group: an end is clean and final.
-		let end = encode(SubscribeResponse::End(SubscribeEnd { group: 7 }));
-		assert_eq!(end, [1, 1, 7]);
-		assert!(matches!(
-			decode(&end),
-			SubscribeResponse::End(SubscribeEnd { group: 7 })
-		));
-		// Type, length, the cutoff's group, then its error code.
-		let abort = encode(SubscribeResponse::Abort(SubscribeAbort {
-			group: 7,
-			error: StreamError::App(7),
-		}));
-		assert_eq!(abort, [6, 2, 7, 64 + 7]);
-		assert!(matches!(
-			decode(&abort),
-			SubscribeResponse::Abort(SubscribeAbort {
-				group: 7,
-				error: StreamError::App(7)
-			})
-		));
+		// Type, length, exclusive final group, then the error code plus one, 0 for a clean end.
+		let clean = encode(None);
+		assert_eq!(clean, [1, 2, 7, 0]);
+		assert_eq!(decode(&clean), (7, None));
+		let errored = encode(Some(StreamError::App(7)));
+		assert_eq!(errored, [1, 2, 7, 64 + 7 + 1]);
+		assert_eq!(decode(&errored), (7, Some(StreamError::App(7))));
 
-		// An older version has no such message.
-		let resp = SubscribeResponse::Abort(SubscribeAbort {
+		// An older version has nowhere to carry it.
+		let resp = SubscribeResponse::End(SubscribeEnd {
 			group: 7,
-			error: StreamError::App(7),
+			error: Some(StreamError::App(7)),
 		});
 		assert!(resp.encode_bytes(Version::Lite06).is_err());
-		assert!(SubscribeResponse::decode_slice(&[6, 2, 7, 71], Version::Lite06).is_err());
 	}
 
 	#[test]

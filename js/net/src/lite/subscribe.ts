@@ -21,7 +21,7 @@ import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
 import {
-	hasAbort,
+	hasEndError,
 	hasFrameBounds,
 	hasGroupOrder,
 	hasGroupSpan,
@@ -1672,62 +1672,44 @@ export class SubscribeStart {
 }
 
 /**
- * SUBSCRIBE_END: no group at or after `group` (exclusive upper bound) will ever be produced on a
- * Draft-05+ subscription: the track's permanent end. `0` means the track ended before producing
- * any groups.
+ * SUBSCRIBE_END: no group at or after `group` (exclusive upper bound) will be produced on a
+ * Draft-05+ subscription. `0` means the track ended before producing any groups.
  */
 export class SubscribeEnd {
 	/** The exclusive final group key: the first key that will never be produced. */
 	group: bigint;
+	/** The stream error code the track ended with, if it did not end cleanly. Draft-07+ only. */
+	error?: number;
 
-	constructor(group: bigint) {
-		this.group = group;
-	}
-
-	async encode(w: Writer, _version: Version): Promise<void> {
-		return Message.encode(w, (w) => w.u62(this.group));
-	}
-
-	static async decode(r: Reader, _version: Version): Promise<SubscribeEnd> {
-		return Message.decode(r, async (r) => new SubscribeEnd(await r.u62()));
-	}
-}
-
-/**
- * SUBSCRIBE_ABORT: where this subscription's publisher was cut off, with why. Lite-07 and later.
- *
- * No group at or after `group` arrives on this subscription, but the track is not over: another
- * route may continue past it. Lower groups stay deliverable and the stream stays open for updates
- * until the subscriber closes it.
- */
-export class SubscribeAbort {
-	/** The exclusive bound: the first group this publisher will not deliver. */
-	group: bigint;
-	/** The stream error code a reader reaching `group` gets. */
-	error: number;
-
-	constructor(group: bigint, error: number) {
+	constructor(group: bigint, error?: number) {
 		this.group = group;
 		this.error = error;
 	}
 
-	/** The error a reader reaching the cutoff gets. */
-	cause(): Error {
+	/** The error the track ended with, or `undefined` for a clean end. */
+	cause(): Error | undefined {
+		if (this.error === undefined) return undefined;
 		if (this.error > 0xffff_ffff)
-			return new StreamError(StreamCode.Internal, { message: `invalid abort code: ${this.error}` });
+			return new StreamError(StreamCode.Internal, { message: `invalid end code: ${this.error}` });
 		return fromTransport({ source: "stream", streamErrorCode: this.error });
 	}
 
 	async encode(w: Writer, version: Version): Promise<void> {
-		if (!hasAbort(version)) throw new Error("SUBSCRIBE_ABORT needs lite-07");
 		return Message.encode(w, async (w) => {
 			await w.u62(this.group);
-			await w.u53(this.error);
+			// The code + 1, so 0 is a clean end.
+			if (hasEndError(version)) await w.u53(this.error === undefined ? 0 : this.error + 1);
+			else if (this.error !== undefined) throw new Error("an errored end needs draft-07");
 		});
 	}
 
-	static async decode(r: Reader, _version: Version): Promise<SubscribeAbort> {
-		return Message.decode(r, async (r) => new SubscribeAbort(await r.u62(), await r.u53()));
+	static async decode(r: Reader, version: Version): Promise<SubscribeEnd> {
+		return Message.decode(r, async (r) => {
+			const group = await r.u62();
+			if (!hasEndError(version)) return new SubscribeEnd(group);
+			const code = await r.u53();
+			return new SubscribeEnd(group, code === 0 ? undefined : code - 1);
+		});
 	}
 }
 
@@ -1893,14 +1875,12 @@ export function givenUp(
  * - Draft-05/06: `0x0` SUBSCRIBE_START, `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (SUBSCRIBE_OK
  *   was removed; acceptance is implicit).
  * - Lite-07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
- *   SUBSCRIBE_START (one per range), `0x5` SUBSCRIBE_OLD, and `0x6` SUBSCRIBE_ABORT; `0x0` is
- *   unused.
+ *   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD; `0x0` is unused.
  */
 export type SubscribeResponse =
 	| { ok: SubscribeOk }
 	| { start: SubscribeStart }
 	| { end: SubscribeEnd }
-	| { abort: SubscribeAbort }
 	| { drop: SubscribeDrop }
 	| { skip: SubscribeSkip }
 	| { old: SubscribeOld };
@@ -1944,9 +1924,6 @@ export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse
 			} else if ("old" in resp && hasSkip(version)) {
 				await w.u53(0x5);
 				await resp.old.encode(w, version);
-			} else if ("abort" in resp && hasAbort(version)) {
-				await w.u53(0x6);
-				await resp.abort.encode(w, version);
 			} else {
 				throw new Error("subscribe response not supported for this version");
 			}
@@ -1990,9 +1967,6 @@ export async function decodeSubscribeResponse(r: Reader, version: Version): Prom
 				case 0x5:
 					if (!hasSkip(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 					return { old: await SubscribeOld.decode(r, version) };
-				case 0x6:
-					if (!hasAbort(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
-					return { abort: await SubscribeAbort.decode(r, version) };
 				default:
 					throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 			}

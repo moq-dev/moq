@@ -493,20 +493,16 @@ enum Publication {
 }
 
 /// How far a track got toward its end; each step replaces the last, and only an abort
-/// follows a seal, a sever, or a drop.
+/// follows a seal or a drop.
 #[derive(Debug, Default)]
 enum Outcome {
 	/// Producing, with no end declared.
 	#[default]
 	Open,
 	/// The end is declared and a producer remains: groups below it may still arrive.
-	Ending(Limit),
+	Ending(End),
 	/// The end is declared and the last producer dropped: nothing more arrives.
-	Sealed(Limit),
-	/// A cutoff is declared and a producer remains: groups below it may still arrive.
-	Severing(Cutoff),
-	/// A cutoff is declared and the last producer dropped: nothing more arrives here.
-	Severed(Cutoff),
+	Sealed(End),
 	/// The last producer dropped without declaring an end or aborting.
 	Dropped {
 		/// Where production stopped when the open groups went; see
@@ -516,10 +512,10 @@ enum Outcome {
 	/// Aborted, or refused before anyone published it.
 	Aborted {
 		err: Error,
-		/// The clean end declared before the abort. Readers reaching it get the clean end only if
-		/// it had settled first ([`Limit::settled`]); otherwise a group below it was still open,
-		/// and they get `err`. An abort after a cutoff keeps nothing: both are errors.
-		end: Option<Limit>,
+		/// The end declared before the abort. Readers reaching it get the clean end only if it
+		/// had settled first ([`End::settled`]); otherwise a group below it was still open, and
+		/// they get `err`.
+		end: Option<End>,
 		/// Where production stopped when the open groups went.
 		resume: Option<Position>,
 		/// How long the upstream refusing the request asked to wait before asking again, kept
@@ -529,7 +525,8 @@ enum Outcome {
 	},
 }
 
-/// How a declared bound waits on lower groups still in flight.
+/// A track's declared end.
+/// How a declared end waits on lower groups still in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TailState {
 	/// Local track: no wire tail; `reaches` waits for the live edge to reach `at`.
@@ -561,68 +558,43 @@ impl TailState {
 	}
 }
 
-/// A declared exclusive bound on what the track produces: its clean end, or a cutoff's position.
 #[derive(Debug)]
-struct Limit {
-	/// The exclusive bound: no frame at or past it exists here.
+struct End {
+	/// The exclusive end: no frame at or past it exists.
 	at: Position,
+	/// The error the track ended with at `at`, if it did not end cleanly: a reader reaching
+	/// the end gets it instead of the end of stream, while everything below stays readable.
+	error: Option<Error>,
 	/// On a received copy, whether its readers are still waiting out the tail for group streams
-	/// below the bound that QUIC may deliver in any order, or the subscription already settled it.
+	/// below the end that QUIC may deliver in any order, or the subscription already settled it.
 	/// `Local` on a local track, which owes no tail.
 	tail: TailState,
-	/// Whether the bound settled before a write that could reopen it or an abort, or
+	/// Whether the end settled before a write that could reopen it or an abort, or
 	/// `closed()` reported it: every group below it was produced and finished then, so the
-	/// outcome stands for good. Atomic so reporting it latches through a read guard; see
+	/// clean end stands for good. Atomic so reporting it latches through a read guard; see
 	/// [`TrackState::latch_settled`].
 	settled: AtomicBool,
 }
 
-impl Limit {
+impl End {
 	fn settled(&self) -> bool {
 		self.settled.load(Ordering::Relaxed)
 	}
 }
 
-/// Where the publisher was cut off ([`Producer::abort_at`]): a reader reaching the bound gets
-/// `err`, while everything below stays readable. Unlike an end it is not final for the logical
-/// track: another route of the same broadcast may hold content past it.
-#[derive(Debug)]
-struct Cutoff {
-	bound: Limit,
-	err: Error,
-}
-
 impl Outcome {
-	/// The declared bound, a clean end or a cutoff, which an abort keeps only for a clean end.
-	fn bound(&self) -> Option<&Limit> {
+	/// The declared end, which an abort keeps.
+	fn end(&self) -> Option<&End> {
 		match self {
 			Self::Ending(end) | Self::Sealed(end) | Self::Aborted { end: Some(end), .. } => Some(end),
-			Self::Severing(cut) | Self::Severed(cut) => Some(&cut.bound),
 			Self::Open | Self::Dropped { .. } | Self::Aborted { end: None, .. } => None,
 		}
 	}
 
-	fn bound_mut(&mut self) -> Option<&mut Limit> {
+	fn end_mut(&mut self) -> Option<&mut End> {
 		match self {
 			Self::Ending(end) | Self::Sealed(end) | Self::Aborted { end: Some(end), .. } => Some(end),
-			Self::Severing(cut) | Self::Severed(cut) => Some(&mut cut.bound),
 			Self::Open | Self::Dropped { .. } | Self::Aborted { end: None, .. } => None,
-		}
-	}
-
-	/// The declared clean end, which an abort keeps.
-	fn finish(&self) -> Option<&Limit> {
-		match self {
-			Self::Ending(end) | Self::Sealed(end) | Self::Aborted { end: Some(end), .. } => Some(end),
-			_ => None,
-		}
-	}
-
-	/// The declared cutoff.
-	fn cutoff(&self) -> Option<&Cutoff> {
-		match self {
-			Self::Severing(cut) | Self::Severed(cut) => Some(cut),
-			_ => None,
 		}
 	}
 
@@ -634,12 +606,10 @@ impl Outcome {
 		}
 	}
 
-	/// The error a reader gets once nothing more is in range: an abort's that cut the track off
-	/// before its declared bound settled. A declared cutoff is not one: only a read that reaches
-	/// it gets its error ([`Subscriber::ended`]), not one whose range stops short.
+	/// The abort's error, if it cut the track off before its declared end settled.
 	fn cut_off(&self) -> Option<&Error> {
 		match self {
-			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(Limit::settled) => Some(err),
+			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(err),
 			_ => None,
 		}
 	}
@@ -653,29 +623,16 @@ impl Outcome {
 		}
 	}
 
-	/// Whether nothing more can arrive: the track was sealed, severed, or aborted.
+	/// Whether nothing more can arrive: the track was sealed or aborted.
 	fn is_final(&self) -> bool {
-		matches!(self, Self::Sealed(_) | Self::Severed(_) | Self::Aborted { .. })
+		matches!(self, Self::Sealed(_) | Self::Aborted { .. })
 	}
 
-	/// Whether no producer remains (sealed, severed, dropped, or aborted), so nothing protects
-	/// the live edge any longer: the pool's idle expiry reclaims it like every other group, and a
+	/// Whether no producer remains (sealed, dropped, or aborted), so nothing protects the
+	/// live edge any longer: the pool's idle expiry reclaims it like every other group, and a
 	/// stale consumer cannot pin the cache.
 	fn is_released(&self) -> bool {
-		!matches!(self, Self::Open | Self::Ending(_) | Self::Severing(_))
-	}
-
-	/// The last producer dropped: a declared bound seals, and the outcome reports whether it did.
-	fn seal(&mut self) -> bool {
-		*self = match std::mem::take(self) {
-			Self::Ending(end) => Self::Sealed(end),
-			Self::Severing(cut) => Self::Severed(cut),
-			other => {
-				*self = other;
-				return false;
-			}
-		};
-		true
+		!matches!(self, Self::Open | Self::Ending(_))
 	}
 }
 
@@ -1786,8 +1743,8 @@ impl TrackState {
 		self.answers_joins
 			&& match &self.outcome {
 				Outcome::Open => true,
-				Outcome::Ending(_) | Outcome::Severing(_) => !self.is_complete(),
-				Outcome::Sealed(_) | Outcome::Severed(_) | Outcome::Dropped { .. } | Outcome::Aborted { .. } => false,
+				Outcome::Ending(_) => !self.is_complete(),
+				Outcome::Sealed(_) | Outcome::Dropped { .. } | Outcome::Aborted { .. } => false,
 			}
 	}
 
@@ -2777,7 +2734,7 @@ impl TrackState {
 		// the tail's, so an end already reached stays reached.
 		let since = self
 			.outcome
-			.bound()
+			.end()
 			.and_then(|end| end.tail.pending())
 			.map_or(now, |tail| tail.min(now));
 		for keys in under {
@@ -3735,13 +3692,9 @@ impl TrackState {
 			return Poll::Ready(Err(err.clone()));
 		}
 
-		// Past the final key: the group never exists here. Past a cutoff it may exist elsewhere,
-		// so the reader gets the cutoff's error rather than a verdict that it does not.
+		// Past the final key: the group can never exist.
 		if self.final_key().is_some_and(|fin| key >= fin) {
-			return Poll::Ready(Err(match self.outcome.cutoff() {
-				Some(cut) => cut.err.clone(),
-				None => Error::Stream(StreamError::NotFound),
-			}));
+			return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 		}
 
 		Poll::Pending
@@ -4929,25 +4882,24 @@ impl TrackState {
 
 	/// Restart a received copy's tail grace from `now`, once it is waiting one out.
 	fn refresh_tail(&mut self, now: crate::clock::Instant) {
-		if let Some(tail) = self.outcome.bound_mut().and_then(|end| end.tail.pending_mut()) {
+		if let Some(tail) = self.outcome.end_mut().and_then(|end| end.tail.pending_mut()) {
 			*tail = now;
 		}
 	}
 
-	/// Record the clean exclusive end, rejecting a second bound, one that would orphan
+	/// Record the exclusive end, rejecting a second end, one that would orphan
 	/// already-produced groups, or one inside a group that already holds a frame past it.
 	/// A mid-group end caps that group, so no later write can land past it either.
-	fn set_end(&mut self, end: Position) -> Result<()> {
+	fn set_end(&mut self, end: Position, error: Option<Error>) -> Result<()> {
 		if !matches!(self.outcome, Outcome::Open) {
 			return Err(Error::Closed);
 		}
-		self.declare(end, None, TailState::Local, false)
+		self.declare(end, error, TailState::Local, false)
 	}
 
-	/// Declare `end` on an open track, or one whose declared bound it refines (that bound
-	/// already taken out of `outcome`), carrying over its `tail` and settling: a clean end, or a
-	/// cutoff with `cut`.
-	fn declare(&mut self, end: Position, cut: Option<Error>, tail: TailState, settled: bool) -> Result<()> {
+	/// Declare `end` on an open track, or one whose declared end it refines (the declared end
+	/// already taken out of `outcome`), carrying over that end's `tail` and settling.
+	fn declare(&mut self, end: Position, error: Option<Error>, tail: TailState, settled: bool) -> Result<()> {
 		let fin = end.final_key().ok_or(coding::BoundsExceeded)?;
 		if let Some(max) = self.max_key
 			&& fin <= max
@@ -4967,66 +4919,39 @@ impl TrackState {
 				}
 			}
 		}
-		let bound = Limit {
+		self.outcome = Outcome::Ending(End {
 			at: end,
+			error,
 			tail,
 			settled: AtomicBool::new(settled),
-		};
-		let cut_off = cut.is_some();
-		self.outcome = match cut {
-			None => Outcome::Ending(bound),
-			Some(err) => Outcome::Severing(Cutoff { bound, err }),
-		};
+		});
 		self.cache.declare_end();
 		self.cache.wakes().arrived(fin..);
-		if cut_off {
-			self.cache.wakes().cut_off();
-		}
 		Ok(())
 	}
 
-	/// The declared bound's position: the clean end, or the cutoff.
+	/// The declared end's position.
 	fn declared(&self) -> Option<Position> {
-		self.outcome.bound().map(|end| end.at)
+		self.outcome.end().map(|end| end.at)
 	}
 
-	/// The declared clean end's position.
-	fn finished(&self) -> Option<Position> {
-		self.outcome.finish().map(|end| end.at)
-	}
-
-	/// The declared cutoff's position and error.
-	fn cutoff(&self) -> Option<(Position, Error)> {
-		self.outcome.cutoff().map(|cut| (cut.bound.at, cut.err.clone()))
-	}
-
-	/// What a reader past the bound gets: the end of stream, or the cutoff's error.
+	/// What a reader past the end gets: the end of stream, or the error the track ended with.
 	fn ended<T>(&self) -> Result<Option<T>> {
-		match self.outcome.cutoff() {
-			Some(cut) => Err(cut.err.clone()),
+		match self.outcome.end().and_then(|end| end.error.as_ref()) {
+			Some(err) => Err(err.clone()),
 			None => Ok(None),
 		}
 	}
 
-	/// The final key and the cutoff's error, once a reader can reach it.
-	fn cutoff_reached(&self) -> Option<(u64, Error)> {
+	/// The final key and the error the track ended with, once a reader can reach it.
+	fn end_error(&self) -> Option<(u64, Error)> {
 		if !self.is_complete() {
 			return None;
 		}
-		let cut = self.outcome.cutoff()?;
-		Some((cut.bound.at.final_key()?, cut.err.clone()))
+		Some((self.final_key()?, self.outcome.end()?.error.clone()?))
 	}
 
-	/// What a write at or past the bound fails with: [`Error::Closed`] past a clean end, the
-	/// cutoff's error past a cutoff.
-	fn past_bound(&self) -> Error {
-		match self.outcome.cutoff() {
-			Some(cut) => cut.err.clone(),
-			None => Error::Closed,
-		}
-	}
-
-	/// The first group the bound excludes whole: one past the last group that may exist.
+	/// The first group the end excludes whole: one past the last group that may exist.
 	fn final_key(&self) -> Option<u64> {
 		self.declared().and_then(Position::final_key)
 	}
@@ -5048,24 +4973,16 @@ impl TrackState {
 	///
 	/// An abort before the end settled wins over it: a group below the boundary was
 	/// still open, so the track was cut off rather than ended.
-	///
-	/// A local cutoff is reached at once: the publisher was cut off there, so nothing below it
-	/// is owed by the live edge, while fills still serve what it holds. A received copy's still
-	/// waits out its tail, as an end does.
 	fn is_complete(&self) -> bool {
 		match &self.outcome {
 			Outcome::Ending(end) => end
 				.at
 				.final_key()
 				.is_some_and(|fin| self.reaches(fin) && !self.awaits_tail(fin)),
-			Outcome::Severing(cut) => match cut.bound.tail {
-				TailState::Local => true,
-				_ => cut.bound.at.final_key().is_some_and(|fin| !self.awaits_tail(fin)),
-			},
-			// A declared bound the last producer dropped short of.
-			Outcome::Sealed(_) | Outcome::Severed(_) => true,
+			// A declared end the last producer dropped short of.
+			Outcome::Sealed(_) => true,
 			// An abort wins unless the end had already settled: a group below it was still open.
-			Outcome::Aborted { end, .. } => end.as_ref().is_some_and(Limit::settled),
+			Outcome::Aborted { end, .. } => end.as_ref().is_some_and(End::settled),
 			Outcome::Open | Outcome::Dropped { .. } => false,
 		}
 	}
@@ -5092,7 +5009,7 @@ impl TrackState {
 	fn reaches(&self, fin: u64) -> bool {
 		let edge = self.edge();
 		edge >= fin
-			|| self.outcome.bound().is_some_and(|end| end.tail.is_received())
+			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.drops.gaps(&(edge..fin)).next().is_none()
 	}
 
@@ -5141,7 +5058,7 @@ impl TrackState {
 	/// copy give anything up: no feed delivers, so nothing is late until the next one answers,
 	/// which restarts the grace.
 	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::clock::Instant>> {
-		let active = self.outcome.bound()?.tail.pending()?;
+		let active = self.outcome.end()?.tail.pending()?;
 		if self.proven {
 			return Some(None);
 		}
@@ -5205,12 +5122,7 @@ impl TrackState {
 		let Some(fin) = self.final_key() else {
 			return false;
 		};
-		let reached = match &self.outcome {
-			Outcome::Sealed(_) | Outcome::Severed(_) => true,
-			// A local cutoff owes nothing past what it holds; see `is_complete`.
-			Outcome::Severing(cut) if cut.bound.tail == TailState::Local => true,
-			_ => self.reaches(fin),
-		};
+		let reached = matches!(self.outcome, Outcome::Sealed(_)) || self.reaches(fin);
 		reached && self.cut_below(fin).is_none() && !self.owes(fin) && self.unsettled_below(fin).next().is_none()
 	}
 
@@ -5272,7 +5184,7 @@ impl TrackState {
 	/// then stands, and a later abort ends readers cleanly. A late group or a wider
 	/// subscription is still served; it just cannot turn the outcome into an error.
 	fn latch_settled(&mut self) {
-		if let Some(end) = self.outcome.bound()
+		if let Outcome::Ending(end) | Outcome::Sealed(end) = &self.outcome
 			&& !end.settled()
 			&& self.is_settled()
 		{
@@ -5354,7 +5266,7 @@ impl TrackState {
 			self.bill_arrivals();
 			// Only a pending tail is judged by the arrivals, so one the ended feed settled
 			// reopens: the next feed settles it again once the group is back.
-			if let Outcome::Ending(end) | Outcome::Severing(Cutoff { bound: end, .. }) = &mut self.outcome
+			if let Outcome::Ending(end) = &mut self.outcome
 				&& end.tail == TailState::Settled
 			{
 				end.tail = TailState::Pending(now);
@@ -5523,13 +5435,9 @@ impl TrackState {
 		})
 	}
 
-	/// Ready with the declared clean end, or with the cutoff's or abort's error: only a clean
-	/// end finishes a track.
 	fn poll_finished(&self) -> Poll<Result<Position>> {
-		if let Some(end) = self.finished() {
+		if let Some(end) = self.declared() {
 			Poll::Ready(Ok(end))
-		} else if let Some(cut) = self.outcome.cutoff() {
-			Poll::Ready(Err(cut.err.clone()))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
 		} else {
@@ -5553,13 +5461,13 @@ impl TrackState {
 	}
 
 	/// The track's outcome once final: `Ok` once its declared end is reached with every
-	/// cached group below it finished, which a later abort keeps, or the abort error. A
-	/// cutoff reports its error instead of `Ok`.
+	/// cached group below it finished, which a later abort keeps, or the abort error. An
+	/// end declared with an error reports that error instead of `Ok`.
 	///
 	/// A clean outcome latches once reported: a received copy's tail grace is judged when
 	/// polled, and a later subscription asking for a longer one must not reopen it.
 	fn poll_outcome(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		if self.outcome.bound().is_some_and(Limit::settled) {
+		if self.outcome.end().is_some_and(End::settled) {
 			return Poll::Ready(self.ended().map(|_: Option<()>| ()));
 		}
 		if self.is_complete() {
@@ -5592,7 +5500,7 @@ impl TrackState {
 					}
 				}
 			}
-			if let Some(end) = self.outcome.bound() {
+			if let Some(end) = self.outcome.end() {
 				end.settled.store(true, Ordering::Relaxed);
 			}
 			Poll::Ready(self.ended().map(|_: Option<()>| ()))
@@ -5678,7 +5586,7 @@ impl TrackState {
 		if let Some(fin) = self.final_key()
 			&& key >= fin
 		{
-			return Err(self.past_bound());
+			return Err(Error::Closed);
 		}
 		// Never produced, so no fill holds it either.
 		if self.skipped(key) {
@@ -6088,7 +5996,6 @@ fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<D
 	// slower reader has not pulled yet. The pool's idle expiry bounds how long they stay.
 	let released = state.outcome.is_released();
 	let (resume, open) = state.tear_down(err.clone());
-	// Only a clean end outlives the abort: past a cutoff, readers get an error either way.
 	let end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
 		_ => None,
@@ -6420,10 +6327,8 @@ impl Writer<'_> {
 		info: group::Info,
 		admit: Admit,
 	) -> Result<Option<(Received, Option<group::Adopted>)>> {
-		if matches!(state.outcome, Outcome::Sealed(_) | Outcome::Severed(_))
-			|| state.final_key().is_some_and(|fin| info.start >= fin)
-		{
-			return Err(state.past_bound());
+		if matches!(state.outcome, Outcome::Sealed(_)) || state.final_key().is_some_and(|fin| info.start >= fin) {
+			return Err(Error::Closed);
 		}
 		// A skip says the key will never be produced, so it is final. A drop is not: a
 		// publisher may re-create a group it cut or aborted.
@@ -6789,7 +6694,7 @@ impl Producer {
 		if let Some(fin) = state.final_key()
 			&& start >= fin
 		{
-			return Err(state.past_bound());
+			return Err(Error::Closed);
 		}
 		if state.skipped(start) {
 			return Err(Error::Skipped);
@@ -6849,15 +6754,14 @@ impl Producer {
 	/// error even when trailing keys were skipped, dropped, or never asked.
 	pub(crate) fn finish_shared(&self) -> Result<()> {
 		// A session settles its copy as soon as its tail does, and again as it finishes.
-		if let Outcome::Ending(declared) | Outcome::Severing(Cutoff { bound: declared, .. }) =
-			&self.state.read().outcome
+		if let Outcome::Ending(declared) = &self.state.read().outcome
 			&& declared.tail == TailState::Settled
 		{
 			return Ok(());
 		}
 		let mut state = self.modify()?;
 		let end = Position::group(state.next_key());
-		if let Outcome::Ending(declared) | Outcome::Severing(Cutoff { bound: declared, .. }) = &mut state.outcome
+		if let Outcome::Ending(declared) = &mut state.outcome
 			&& declared.tail.is_received()
 		{
 			declared.tail = TailState::Settled;
@@ -6868,7 +6772,21 @@ impl Producer {
 			}
 			return Ok(());
 		}
-		state.set_end(end)
+		state.set_end(end, None)
+	}
+
+	/// End the track with `err` after its highest group, returning the [`Finished`] track: the
+	/// errored counterpart of [`Self::finish`].
+	///
+	/// Unlike [`Self::abort`], the track keeps its history: readers and fills still get every
+	/// group below the end, and a reader reaching the end gets `err` instead of the end of
+	/// stream. Fails as [`Self::finish`] does.
+	pub fn fail(self, err: Error) -> Result<Finished> {
+		let mut state = self.modify()?;
+		let end = Position::group(state.next_key());
+		state.set_end(end, Some(err))?;
+		drop(state);
+		Ok(Finished { producer: self })
 	}
 
 	/// Declare the track's exclusive end, possibly ahead of the live edge.
@@ -6888,80 +6806,56 @@ impl Producer {
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
 	/// boundary it falls just before (a peer may name only the boundary first). Any other
-	/// second end, or an end after [`Self::abort_at`], is [`Error::ProtocolViolation`].
+	/// second end is [`Error::ProtocolViolation`].
 	///
 	/// On a copy a session received, groups below the end may still be in flight:
 	/// readers wait for a missing one until a grace passes, the subscription's max delay
 	/// or one second without one, before ending at the boundary.
 	///
-	/// The end is final; [`Self::abort_at`] marks where the publisher was cut off instead.
+	/// The end is clean; [`Self::fail`] ends the track with an error.
 	pub fn finish_at(&mut self, end: Position) -> Result<()> {
-		self.bound_at(end, None)
+		self.end_at(end, None)
 	}
 
-	/// Mark `at` as where this publisher was cut off with `err`, possibly ahead of the live edge:
-	/// a temporary position, past which content may still exist on another route of the same
-	/// broadcast.
-	///
-	/// Unlike [`Self::abort`], the track keeps its history: readers and fills still get every
-	/// group below `at`, and a reader reaching it gets `err` instead of the end of stream.
-	/// Unlike [`Self::finish_at`], it does not end the track for good: a relay reading this copy
-	/// fails over to another route for what lies past `at`, and the track is not listed as
-	/// finished.
-	///
-	/// Validated as [`Self::finish_at`] is, which it cannot follow nor be followed by: a group or
-	/// frame at or past `at` is refused with `err`. A repeated or refined cutoff must carry the
-	/// same error code. Write every group below `at` first: a local cutoff owes nothing past what
-	/// the track holds, so it ends a reader holding every group below it, even one ahead of the
-	/// live edge.
-	pub fn abort_at(&mut self, at: Position, err: Error) -> Result<()> {
-		self.bound_at(at, Some(err))
-	}
-
-	/// Declare a clean end, or a cutoff with `cut`: how [`Self::finish_at`] and [`Self::abort_at`]
-	/// work, and how a session forwards the bound its publisher declared.
-	pub(crate) fn bound_at(&mut self, end: Position, cut: Option<Error>) -> Result<()> {
+	/// [`Self::finish_at`], ending with `error` when there is one, as [`Self::fail`] does: how
+	/// a session forwards the end its publisher declared, which may lie ahead of the live edge.
+	/// A repeated or refined end must carry the same error code.
+	pub(crate) fn end_at(&mut self, end: Position, error: Option<Error>) -> Result<()> {
 		let mut state = self.modify()?;
+		let code = |err: Option<&Error>| err.map(|err| StreamError::from(err).to_code());
 		// A received copy's readers wait out a grace for groups still in flight below its end.
 		let tail = match state.anchors.received() {
 			true => TailState::Pending(state.cache.pool().now_wall()),
 			false => TailState::Local,
 		};
-		let code = |err: &Error| StreamError::from(err).to_code();
-		let (declared, err) = match std::mem::take(&mut state.outcome) {
-			Outcome::Open => return state.declare(end, cut, tail, false),
-			Outcome::Ending(declared) if cut.is_none() => (declared, None),
-			Outcome::Severing(Cutoff { bound, err }) if cut.as_ref().is_some_and(|cut| code(cut) == code(&err)) => {
-				(bound, Some(err))
+		match std::mem::take(&mut state.outcome) {
+			Outcome::Open => state.declare(end, error, tail, false),
+			Outcome::Ending(declared) if code(declared.error.as_ref()) != code(error.as_ref()) => {
+				state.outcome = Outcome::Ending(declared);
+				Err(Error::ProtocolViolation)
+			}
+			Outcome::Ending(declared) if declared.at == end => {
+				state.outcome = Outcome::Ending(declared);
+				Ok(())
+			}
+			Outcome::Ending(declared)
+				if declared.at.frame == 0 && end.frame != 0 && end.final_key() == Some(declared.at.group) =>
+			{
+				let keep = match declared.tail {
+					TailState::Local => tail,
+					other => other,
+				};
+				let refined = state.declare(end, error, keep, declared.settled());
+				if refined.is_err() {
+					state.outcome = Outcome::Ending(declared);
+				}
+				refined
 			}
 			outcome => {
 				state.outcome = outcome;
-				return Err(Error::ProtocolViolation);
+				Err(Error::ProtocolViolation)
 			}
-		};
-		let restore = |state: &mut TrackState, declared: Limit, err: Option<Error>| {
-			state.outcome = match err {
-				None => Outcome::Ending(declared),
-				Some(err) => Outcome::Severing(Cutoff { bound: declared, err }),
-			};
-		};
-		if declared.at == end {
-			restore(&mut state, declared, err);
-			return Ok(());
 		}
-		if declared.at.frame == 0 && end.frame != 0 && end.final_key() == Some(declared.at.group) {
-			let keep = match declared.tail {
-				TailState::Local => tail,
-				other => other,
-			};
-			let refined = state.declare(end, err.clone(), keep, declared.settled());
-			if refined.is_err() {
-				restore(&mut state, declared, err);
-			}
-			return refined;
-		}
-		restore(&mut state, declared, err);
-		Err(Error::ProtocolViolation)
 	}
 
 	/// Declare the first group the live feed serves (the wire's SUBSCRIBE_START,
@@ -7467,23 +7361,10 @@ impl Producer {
 
 	/// The exclusive end, once [`Self::finish`] or [`Self::finish_at`] declared one.
 	///
-	/// `None` while the track is still open ended, or cut off ([`Self::abort_at`]). Both
-	/// methods reject a second end, so callers that may have already declared one check here
-	/// first.
+	/// `None` while the track is still open ended. Both methods reject a second end, so
+	/// callers that may have already declared one check here first.
 	pub fn finished(&self) -> Option<Position> {
-		self.state.read().finished()
-	}
-
-	/// One past every key this track holds, aborted groups included, or 0 on an empty track: the
-	/// lowest group [`Self::finish_at`] or [`Self::abort_at`] accepts.
-	pub fn next_key(&self) -> u64 {
-		self.state.read().next_key()
-	}
-
-	/// Where [`Self::abort_at`] cut the track off, if it did: like [`Self::finished`], it
-	/// rejects a second bound, so callers that may have already declared one check here first.
-	pub fn cutoff(&self) -> Option<Position> {
-		self.state.read().cutoff().map(|(at, _)| at)
+		self.state.read().declared()
 	}
 
 	/// Abort the track with the given error.
@@ -7529,8 +7410,8 @@ impl Producer {
 	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
 	pub fn abandon(self) {
 		// Unlisted first, so the track leaves the listing before its name is free again. It
-		// finished if its producer declared its clean end; a cutoff is no finish.
-		let finished = self.state.read().outcome.finish().is_some();
+		// finished if its producer declared its end.
+		let finished = self.state.read().outcome.end().is_some();
 		self.alive.unlist(finished);
 		// Publishing ends either way, and a closed track can't release it later.
 		if let Ok(mut state) = self.state.write() {
@@ -7540,14 +7421,18 @@ impl Producer {
 			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
 			kio::Unwanted::Wanted => {
 				let Ok(mut state) = self.modify() else { return };
-				// As at a drop: groups still missing below the declared bound can no longer
-				// arrive, so a reader waiting on one ends as the bound says instead of with
-				// `Dropped`.
-				if state.outcome.seal() {
-					state.close_cache();
-					state.close();
-				} else {
-					commit_abort(state, Error::Dropped, None).abort();
+				match std::mem::take(&mut state.outcome) {
+					// As at a drop: groups still missing below the declared end can no longer
+					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
+					Outcome::Ending(end) => {
+						state.outcome = Outcome::Sealed(end);
+						state.close_cache();
+						state.close();
+					}
+					outcome => {
+						state.outcome = outcome;
+						commit_abort(state, Error::Dropped, None).abort();
+					}
 				}
 			}
 			kio::Unwanted::Closed => {}
@@ -7841,8 +7726,8 @@ impl Finished {
 
 	/// Abort the track with the given error; see [`Producer::abort`].
 	///
-	/// Once every group below the end finished, readers still get the clean end
-	/// [`Producer::finish`] declared.
+	/// Once every group below the end finished, readers still get the end the track declared: the
+	/// clean end after [`Producer::finish`], or the error [`Producer::fail`] gave.
 	pub fn abort(self, err: Error) -> Result<()> {
 		self.producer.abort(err)
 	}
@@ -8142,8 +8027,8 @@ impl Alive {
 impl Drop for Alive {
 	fn drop(&mut self) {
 		// Withdrawn before the state closes, so the track leaves the listing before a
-		// later one can take its name. It finished if its producer declared its clean end.
-		let finished = self.state.read().outcome.finish().is_some();
+		// later one can take its name. It finished if its producer declared its end.
+		let finished = self.state.read().outcome.end().is_some();
 		let listed = self.unlist(finished);
 		if let Ok(mut state) = self.state.write() {
 			state.release_ingress();
@@ -8178,13 +8063,19 @@ impl Drop for Alive {
 		};
 		// The last producer going away ends what it declared: nothing protects its live edge
 		// anymore, so the pool's idle expiry reclaims what a stale consumer would pin.
-		if !matches!(state.outcome, Outcome::Open) {
-			// Groups still missing below the bound can no longer arrive, so a reader waiting on
-			// one ends as the bound says instead of with `Dropped`.
-			if state.outcome.seal() {
+		match std::mem::take(&mut state.outcome) {
+			Outcome::Open => {}
+			// Groups still missing below the boundary can no longer arrive, so a reader
+			// waiting on one ends cleanly instead of with `Dropped`.
+			Outcome::Ending(end) => {
+				state.outcome = Outcome::Sealed(end);
 				state.close_cache();
+				return;
 			}
-			return;
+			outcome => {
+				state.outcome = outcome;
+				return;
+			}
 		}
 		// Each renewal spends the budget a reader joining refilled: a handler failing each time
 		// would otherwise loop for as long as the reader stays.
@@ -8245,15 +8136,15 @@ impl Alive {
 				};
 				Some(open)
 			}
-			// Only an abort, which closes the channel, leaves another outcome than a declared
-			// bound while a producer remains, and `write_unwanted` found it open.
-			mut outcome => {
-				let sealed = outcome.seal();
-				state.outcome = outcome;
-				if !sealed {
-					return;
-				}
+			Outcome::Ending(end) => {
+				state.outcome = Outcome::Sealed(end);
 				None
+			}
+			// Only an abort, which closes the channel, leaves another outcome while a producer
+			// remains, and `write_unwanted` found it open.
+			outcome => {
+				state.outcome = outcome;
+				return;
 			}
 		};
 		state.close_cache();
@@ -8574,9 +8465,9 @@ impl TrackWeak {
 		true
 	}
 
-	/// Whether its producer declared the track's clean end, which is how its listing ends too.
+	/// Whether its producer declared the track's end, which is how its listing ends too.
 	pub(super) fn is_finished(&self) -> bool {
-		self.state.read().outcome.finish().is_some()
+		self.state.read().outcome.end().is_some()
 	}
 
 	/// Whether anyone is consuming the track right now. A closed track doesn't
@@ -9051,15 +8942,15 @@ impl Consumer {
 		})
 	}
 
-	/// An already declared clean end, without resolving a pending subscription or registering a
-	/// wake.
+	/// An already declared end, without resolving a pending subscription or registering a wake.
 	pub(super) fn declared_end(&self) -> Option<Position> {
-		self.with_state(|state| state?.read().finished())
+		self.with_state(|state| state?.read().declared())
 	}
 
-	/// The declared cutoff ([`Producer::abort_at`]), reached or not.
-	pub(super) fn cutoff(&self) -> Option<(Position, Error)> {
-		self.with_state(|state| state?.read().cutoff())
+	/// The error the declared end carries, reached or not.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn declared_error(&self) -> Option<Error> {
+		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
@@ -9979,31 +9870,9 @@ impl Consumer {
 		self.with_state(|state| state.map_or(Poll::Ready(()), |state| state.poll_closed(waiter)))
 	}
 
-	/// Poll for the track reaching its cutoff ([`Producer::abort_at`]), which its producer may
-	/// keep open. Until one is declared, only the declaration wakes it, not every write.
-	pub(super) fn poll_cut_off(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let declared = self.with_state(|state| {
-			let Some(state) = state else { return false };
-			let state = state.read();
-			// Registered under the read lock, so a cutoff declared since is seen here instead.
-			if state.cutoff().is_none() {
-				state.cache.wakes().watch_cutoff(waiter);
-				return false;
-			}
-			true
-		});
-		match declared {
-			true => match self.poll_complete(waiter) {
-				Poll::Ready(Err(_)) => Poll::Ready(()),
-				_ => Poll::Pending,
-			},
-			false => Poll::Pending,
-		}
-	}
-
 	/// Poll for the track reaching a terminal state: `Ok(())` once it is complete
-	/// (the final group was produced), `Err` once it reached its cutoff, or closed or aborted
-	/// before completing. This tells a track that truly ended from one whose serving route
+	/// (the final group was produced), `Err` once it closed or aborted before
+	/// completing. This tells a track that truly ended from one whose serving route
 	/// died mid-stream.
 	pub(super) fn poll_complete(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		self.with_state(|state| {
@@ -10012,14 +9881,13 @@ impl Consumer {
 			};
 			match ready!(state.poll(waiter, |state| {
 				if state.is_complete() {
-					// A cutoff is reached, but no clean end.
-					Poll::Ready(state.ended().map(|_: Option<()>| ()))
+					Poll::Ready(())
 				} else {
 					state.watch_tail(waiter);
 					Poll::Pending
 				}
 			})) {
-				Ok(reached) => Poll::Ready(reached),
+				Ok(_) => Poll::Ready(Ok(())),
 				// Closed before completing. Read through the returned guard: it holds
 				// the lock, so re-locking the channel here would deadlock.
 				Err(closed) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
@@ -14934,13 +14802,6 @@ impl Subscriber {
 		self.count_stale(&self.stats.meter());
 		match res {
 			Poll::Ready(Ok(None)) => Poll::Ready(self.ended()),
-			// A front's read failing at a copy's cutoff ends cleanly when its range stops short.
-			Poll::Ready(Err(Failure::Ended(err))) => match &self.inner {
-				Inner::Resume(resume, _) if resume.cutoff_key().is_some_and(|fin| !self.reaches(fin)) => {
-					Poll::Ready(Ok(None))
-				}
-				_ => Poll::Ready(Err(err)),
-			},
 			// Refused: it stays unread. Picked first, so nothing it stays ahead of is admitted
 			// either: by rank for a ranked read, or in the subscription's order.
 			Poll::Ready(Ok(Some(_))) => Poll::Pending,
@@ -15158,28 +15019,27 @@ impl Subscriber {
 		res.map(|group| group.with_meter(meter))
 	}
 
-	/// The track's declared cutoff ([`Producer::abort_at`]), reached or not. A front's logical
-	/// track is cut off only once its front found no route continuing past a copy's cutoff.
+	/// The error the track's declared end carries, if it does not end cleanly.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn cutoff(&self) -> Option<(Position, Error)> {
+	pub(crate) fn end_error(&self) -> Option<Error> {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cutoff(),
-			Inner::Resume(_, logical) => logical.state.read().cutoff(),
+			Inner::Plain(cursor) => cursor.state.read().outcome.end().and_then(|end| end.error.clone()),
+			Inner::Resume(resume, _) => resume.declared_error(),
 		}
 	}
 
-	/// Whether this reader ran out at the track's cutoff, rather than an abort.
+	/// Whether this reader ran out at an end declared with an error, rather than an abort.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn reached_cutoff(&self) -> bool {
+	pub(crate) fn ended_with_error(&self) -> bool {
 		self.ended::<()>().is_err()
 	}
 
-	/// What a reader that ran out of groups gets: the end of stream, or the cutoff's error
-	/// once this reader's range reaches the cutoff.
+	/// What a reader that ran out of groups gets: the end of stream, or the error the track
+	/// ended with once this reader's range reaches that end.
 	fn ended<T>(&self) -> Result<Option<T>> {
 		let end = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cutoff_reached(),
-			Inner::Resume(_, logical) => logical.state.read().cutoff_reached(),
+			Inner::Plain(cursor) => cursor.state.read().end_error(),
+			Inner::Resume(resume, _) => resume.end_error(),
 		};
 		match end {
 			Some((fin, err)) if self.reaches(fin) => Err(err),
@@ -16270,7 +16130,7 @@ impl Subscriber {
 	pub(super) fn declared_end(&mut self) -> Option<Position> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => match cursor.cache.end_declared() {
-				true => cursor.state.read().finished(),
+				true => cursor.state.read().declared(),
 				false => None,
 			},
 			Inner::Resume(..) => match self.poll_finished(&kio::Waiter::noop()) {
@@ -27355,13 +27215,12 @@ mod test {
 		assert!(done.is_none(), "track completes once the boundary is reached");
 	}
 
-	/// A cutoff keeps the history below it: every reader gets the groups first, then the
-	/// error, and a fetch still reads them, while one past it gets the error rather than a
-	/// verdict that the group does not exist. A range short of the cutoff ends cleanly, since it
-	/// never reaches the error.
+	/// An end declared with an error keeps the history below it: every reader gets the groups
+	/// first, then the error, and a fetch still reads them. A range short of the end ends
+	/// cleanly, since it never reaches the error.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_cutoff_keeps_its_history() {
+	async fn an_errored_end_keeps_its_history() {
 		let mut producer = track_producer("test", Info::timed());
 		for key in 0..2 {
 			producer
@@ -27370,25 +27229,12 @@ mod test {
 				.finish()
 				.unwrap();
 		}
-		producer.abort_at(Position::group(2), Error::App(7)).unwrap();
-		// A repeat must carry the same error, and no end follows a cutoff.
-		producer.abort_at(Position::group(2), Error::App(7)).unwrap();
-		assert!(matches!(
-			producer.abort_at(Position::group(2), Error::App(8)),
-			Err(Error::ProtocolViolation)
-		));
+		producer.end_at(Position::group(2), Some(Error::App(7))).unwrap();
+		// A repeat must carry the same error.
+		producer.end_at(Position::group(2), Some(Error::App(7))).unwrap();
 		assert!(matches!(
 			producer.finish_at(Position::group(2)),
 			Err(Error::ProtocolViolation)
-		));
-		assert!(matches!(
-			producer.create_empty(group::Info { start: 2 }),
-			Err(Error::App(7))
-		));
-		assert!(producer.finished().is_none(), "a cutoff is no end");
-		assert!(matches!(
-			producer.consume().fetch_group(2, None).await,
-			Err(Error::App(7))
 		));
 
 		let mut arrival = producer.subscribe(replay().with_range(0..));
@@ -27404,10 +27250,6 @@ mod test {
 		let mut capped = producer.subscribe(replay().with_range(0..)).with_range(..1);
 		assert_eq!(capped.assert_group().start, 0);
 		assert!(capped.recv_group().await.unwrap().is_none());
-		// An ordered read stopping short of the cutoff ends cleanly too.
-		let mut capped = producer.subscribe(replay().with_range(0..)).with_range(..1).ordered();
-		assert_eq!(capped.next_group().await.unwrap().unwrap().start, 0);
-		assert!(capped.next_group().await.unwrap().is_none());
 		// So does a range whose end excludes the last group.
 		let mut ended = producer.subscribe(replay().with_ranges([Range {
 			start: crate::track::Start::Time(0),
@@ -27417,59 +27259,33 @@ mod test {
 		assert_eq!(ended.assert_group().start, 0);
 		assert!(ended.recv_group().await.unwrap().is_none());
 
-		// An abort tears it down at once: the history drains, then the abort's error.
+		// Unlike an abort, the history stays: a later reader and a fetch still get it.
 		producer.clone().abort(Error::Timeout).unwrap();
 		let mut late = producer.subscribe(replay().with_range(0..));
 		assert_eq!(late.assert_group().start, 1);
 		assert_eq!(late.assert_group().start, 0);
-		assert!(matches!(late.recv_group().await, Err(Error::Timeout)));
+		assert!(matches!(late.recv_group().await, Err(Error::App(7))));
 		producer.consume().fetch_group(1, None).await.unwrap();
 	}
 
-	/// A local cutoff past groups the live edge never produced settles once its open groups do:
-	/// nothing below it is owed, while a fill could still serve what it holds.
+	/// `fail` ends the track in error at its live edge: a reader gets every group below it, then
+	/// the error, and the track takes no second end.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_local_cutoff_settles_over_a_missing_tail() {
-		let mut producer = track_producer("test", Info::default().with_max_age(None));
-		let open = producer.create_empty(group::Info { start: 2 }).unwrap();
-		producer.abort_at(Position::group(5), Error::App(7)).unwrap();
-		assert!(producer.closed().now_or_never().is_none(), "group 2 is still open");
-		open.finish().unwrap();
-		assert!(matches!(producer.closed().await, Err(Error::App(7))));
-		assert!(matches!(
-			producer.create_empty(group::Info { start: 5 }),
-			Err(Error::App(7))
-		));
-		assert!(matches!(producer.clone().finish(), Err(Error::Closed)));
-	}
-
-	/// A wait for a cutoff wakes once one is declared, never on the track's other writes, so a
-	/// front watching every copy for one costs nothing per group.
-	#[test]
-	fn only_a_cutoff_wakes_a_wait_for_one() {
-		struct Flag(std::sync::atomic::AtomicBool);
-		impl std::task::Wake for Flag {
-			fn wake(self: Arc<Self>) {
-				self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
+	async fn a_failed_track_serves_its_groups_then_the_error() {
+		let producer = track_producer("test", Info::default().with_max_age(None));
+		for _ in 0..3 {
+			producer.append_next().unwrap().finish().unwrap();
 		}
-		let flag = Arc::new(Flag(Default::default()));
-		let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
-		let woken = || flag.0.swap(false, std::sync::atomic::Ordering::SeqCst);
-
-		let mut producer = track_producer("test", Info::default().with_max_age(None));
-		let consumer = producer.consume();
-		assert!(consumer.poll_cut_off(&waiter).is_pending());
-		producer
-			.create_empty(group::Info { start: 0 })
-			.unwrap()
-			.finish()
-			.unwrap();
-		assert!(!woken(), "a write wakes nothing");
-		producer.abort_at(Position::group(5), Error::App(7)).unwrap();
-		assert!(woken(), "the cutoff wakes it");
-		assert!(consumer.poll_cut_off(&waiter).is_ready());
+		let mut reader = producer.subscribe(replay().with_range(0..)).ordered();
+		let _finished = producer.clone().fail(Error::App(7)).unwrap();
+		for key in 0..3 {
+			assert_eq!(reader.next_group().await.unwrap().unwrap().start, key);
+		}
+		assert!(matches!(reader.next_group().await, Err(Error::App(7))));
+		assert!(matches!(producer.append_next(), Err(Error::Closed)));
+		assert!(matches!(producer.clone().finish(), Err(Error::Closed)));
+		assert!(matches!(producer.clone().fail(Error::App(7)), Err(Error::Closed)));
 	}
 
 	/// A start is a timestamp: a timed track converts it into its timescale, an untimed track
@@ -45551,7 +45367,7 @@ mod test {
 			for key in [0u64, 1, 10, 11] {
 				producer.create_empty(key.into()).unwrap().finish().unwrap();
 			}
-			producer.bound_at(Position::group(12), err.clone()).unwrap();
+			producer.end_at(Position::group(12), err.clone()).unwrap();
 			for expected in [0, 1, 10, 11] {
 				assert_eq!(read_now(&mut sub, false), Some(Some(expected)));
 			}

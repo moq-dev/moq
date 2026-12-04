@@ -151,17 +151,6 @@ test("fill: an empty group replays as empty, and a missing one fails the fetch w
 	broadcast.close();
 });
 
-// Past a cutoff the group may exist on another route, so a fetch gets the cutoff's error rather
-// than a verdict that it does not exist, while one below it is still read.
-test("fill: a fetch past a cutoff fails with the cutoff's error", async () => {
-	const { broadcast, track } = resumed(5n);
-	const cause = new StreamError(StreamCode.app(7));
-	track.abortAt({ group: 6n, frame: 0 }, cause);
-	await expect(wireOf(broadcast).fetchGroup("video", 6n)).rejects.toBe(cause);
-	expect(await frames(await wireOf(broadcast).fetchGroup("video", 5n))).toEqual(["live 5"]);
-	broadcast.close();
-});
-
 test("fill: without a handler, a fetch of an uncached group fails at once", async () => {
 	const { broadcast } = resumed(5n);
 	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
