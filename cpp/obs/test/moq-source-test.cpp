@@ -1318,6 +1318,81 @@ int main()
 	}
 	report("replacement audio resumes where a failed old one ended");
 
+	// A rendition served by a sibling broadcast plays whole after the sibling's publisher restarts
+	// while the catalog stays online: OBS cannot see that publisher, so the restarted one's fresh
+	// audio, stamped behind what OBS already holds, is never trimmed as a replay.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.broadcast = "./sibling";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
+		auto pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "pcm track");
+		uint64_t timestamp_us = g_audio_end / 1000;
+		auto write = [&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		};
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		CHECK(WaitFor([&] {
+			write();
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		const int output = g_output_audio;
+		CHECK(WaitFor([&] {
+			write();
+			return g_output_audio >= output + 3;
+		}));
+		// The sibling's publisher restarts on its own timeline, half a second behind what OBS holds.
+		g_audio_rewound = false;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, misaligned, audio));
+			CHECK(!conn->audio);
+		}
+		pcm.reset();
+		sibling.reset();
+		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
+		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
+		timestamp_us = g_audio_end / 1000 - 500'000;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		// Its audio plays from its first frame, behind the end of what OBS held.
+		CHECK(WaitFor([&] {
+			write();
+			return g_audio_rewound.load();
+		}));
+		destroySource(source);
+	}
+	report("restarted sibling rendition plays its audio whole");
+
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{
 		TestRelay relay;
