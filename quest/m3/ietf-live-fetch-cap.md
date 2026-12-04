@@ -10,31 +10,33 @@ Decided 2026-12-04 (maintainer, `/quest-plan` for IETF `FETCH` parity): ✅ cap 
 
 ### Root causes
 
-1. In `rs/moq-net/src/ietf/publisher.rs`, `PrepareFetch::judge` sets `range.end = Location { group: largest.group, object: 0 }` (unbounded whole group) for draft-20/22/23 filtered `FETCH`es with no explicit end (`Filter::Relative(1)`, `Filter::Absolute { end: None }`, `Filter::Unfiltered`), instead of bounding them at `Largest Object` (`object: largest.object + 1`, with overflow handled as `0`). On an unclosed live group, `poll_settle` then rejects them with `NOT_SUPPORTED ("FETCH of a live group must end below its live edge")`. Existing tests missed this because `publish_pairs` finishes every group before fetching.
-2. In `poll_settle` (`rs/moq-net/src/ietf/publisher.rs`), any non-joining `FETCH` on the live group (`track.is_live()` and `key >= latest`) whose requested end reaches past the group's current edge is refused with `NOT_SUPPORTED` rather than capped at `Largest Object`.
+1. In `rs/moq-net/src/ietf/publisher.rs`, `PrepareFetch::judge` leaves `range.end = Location { group: largest.group, object: 0 }` (whole group) for draft-20/22/23 filtered `FETCH`es with no explicit end (`Filter::Relative(1)`, `Filter::Absolute { end: None }`, `Filter::Unfiltered`), which `poll_settle` then rejects on an open live group with `NOT_SUPPORTED ("FETCH of a live group must end below its live edge")`. Existing tests missed this because `publish_pairs` finishes every group before fetching.
+2. In `poll_settle` (`rs/moq-net/src/ietf/publisher.rs`), any non-joining `FETCH` on the open live group (`track.is_live()` and `key >= latest`) whose requested end reaches past the group's current edge is refused with `NOT_SUPPORTED` rather than capped at `Largest Object`.
 
 ### Implementation
 
 - **Publisher (`rs/moq-net/src/ietf/publisher.rs`):**
-  - In `PrepareFetch::judge`, bound `largest_filter` ranges to `Largest Object` (`largest.object.checked_add(1).unwrap_or(0)` in `FetchRange`, and cap any explicit `end` on the live group that exceeds `largest.object` or asks for the whole open group `object == 0` down to `Largest Object`).
-  - When the fetched group is open and live (`track.is_live()`, `key == latest`), answer immediately up to the capped `Largest Object` with `end_of_track: false` and no draft-23 `EndOfGroup` marker:
-    - Draft-18: `FETCH_OK.end_location = { key, largest.object + 1 }` (exclusive).
+  - Keep the whole-group bound (`object: 0`) through `PrepareFetch::judge` for `largest_filter` and whole-group requests, and apply the `Largest Object` cap inside `poll_settle` **only** once `group.poll_closed` is `Pending` and the requested group is still the open live group (`track.is_live()` and `track.latest_key().is_none_or(|latest| key >= latest)`). This guarantees that an older group still holding `Largest Object` (after a newer group was created with no objects yet) waits to finish instead of being truncated mid-group.
+  - When `poll_settle` caps an open live group (whether from a `largest_filter` or an explicit end reaching past the live edge, including whole-group `object == 0` or `until > edge`), answer immediately up to the live group's current edge (`0..=largest.object`, respecting `proven_end` behind a hole) with `end_of_track: false` and no draft-23 `EndOfGroup` marker:
+    - Draft-18: `FETCH_OK.end_location = { key, edge }` (exclusive, i.e. `largest.object + 1`).
     - Draft-20/22: `FETCH_OK.end_location = { key, largest.object }` (inclusive).
-    - Draft-23: `REQUEST_OK` includes `LARGEST_OBJECT = { key, largest.object }`.
+    - Draft-23: `REQUEST_OK` includes `LARGEST_OBJECT = { key, largest.object }`, and the fetch stream omits `EndOfGroup`/`EndOfTrack`.
+  - Send `end_of_track: true` (draft-18..22) or `EndOfTrack` (draft-23) only when the response reaches the final object of a finished track (`!joined && complete && track.final_key() == key + 1`); send draft-23 `EndOfGroup` for other complete groups.
   - Keep existing behavior for:
     - `Start > Largest Object` (`INVALID_RANGE` when the group is held, `DOES_NOT_EXIST` when past every held group).
     - An older, non-live group still arriving (`key < latest`): wait for it to finish as `a_standalone_fetch_waits_for_an_older_group_to_finish` tests.
     - A fetch-only / idle copy with no known `Largest Object`: relative filters stay refused (`NOT_SUPPORTED`).
     - Draft-23 estimated `Largest Object` behind a hole: keep refusing a start or cap past the proven ID (`proven_end`).
 - **Subscriber (`rs/moq-net/src/ietf/subscriber.rs`):**
-  - Do not falsely mark a group finished when a whole-group `FETCH` was truncated at `Largest Object`:
-    - Draft-18: when requesting `{G, 0}..{G, 0}` and `FETCH_OK.end_location` has `object != 0` without `end_of_track`, the group is incomplete; abort/refuse rather than calling `producer.finish()`.
-    - Draft-23: when `REQUEST_OK` carries `LARGEST_OBJECT` for the group and the fetch stream ends without `EndOfGroup`/`EndOfTrack`, the group is incomplete; abort/refuse rather than calling `producer.finish()`.
-    - For a live group whose front was shed (flights over `moq-transport`), refuse live-group flight replay on the subscriber/fill side (or keep `flights.rs` refusing it without sending a whole-group `FETCH` that draft-20/22 cannot tell from a finished group), and update `rs/moq-net/tests/integration/flights.rs` and `rs/moq-net/src/session/tests.rs` to reflect the new rule.
+  - Never mark a whole-group `FETCH` reply for group `G` as a complete finished group in the cache unless completion is proved, preventing a live-capped prefix from entering the cache as complete history:
+    - **Draft-23:** `EndOfGroup` (`0x80`) or `EndOfTrack` (`0x81`) on the fetch stream proves `G` is complete. If `REQUEST_OK` carried `LARGEST_OBJECT` inside `G` and the stream ends without `EndOfGroup`/`EndOfTrack`, abort/refuse `G` instead of calling `producer.finish()`.
+    - **Draft-20 and draft-22:** `FETCH_OK.end_location` is always inclusive `{G, K}` with no `EndOfGroup` marker, so a capped live-group reply is wire-identical to a complete non-final group. Completion of `G` is proved only if `FETCH_OK.end_of_track` is true (at the final group) or a strictly later group `> G` is independently known on the track (from `SUBSCRIBE_OK.largest.group > G`, `TRACK_STATUS_OK.largest.group > G`, a higher group in the same multi-group `FETCH`, or an already-received group `> G`). When neither holds, abort/refuse `G` rather than calling `producer.finish()` (live readers obtain `G` via `SUBSCRIBE` + `FILL_PARAMETERS`).
+    - **Draft-18:** If `FETCH_OK.end_of_track` is false, no strictly later group `> G` is known on the track, and `FETCH_OK.end_location.object != 0`, abort/refuse `G` rather than calling `producer.finish()`. (When a strictly later group `> G` is known, a third-party publisher reporting `{G, last+1}` for a finished historical group still succeeds.)
+    - For a live group whose front was shed (flights over `moq-transport`), refuse live-group flight replay on the subscriber/fill side (never caching a truncated prefix as complete), and update `rs/moq-net/tests/integration/flights.rs` and `rs/moq-net/src/session/tests.rs` to match.
 - **Docs & tests:**
-  - Update `doc/concept/standard.md` ("History is served one group at a time") to state that a `FETCH` of an open live group is capped at `Largest Object` while an older arriving group waits to finish.
-  - Add unit tests in `rs/moq-net/src/ietf/publisher.rs` covering draft-18, 20, 22, and 23 `FETCH` of an open live group for `Relative(1)`, `Absolute { end: None }`, `Unfiltered` (group 0), whole-group `{G, 0}..{G, 0}`, and past-edge `{G, 0}..{G, 100}`, verifying exact `FETCH_OK`/`REQUEST_OK` bounds, absence of `EndOfGroup` on draft-23, and streamed objects `0..=Largest`.
-  - Add subscriber unit tests verifying draft-18 and draft-23 truncated whole-group `FETCH` responses do not mark the group finished.
+  - Update `doc/concept/standard.md` ("History is served one group at a time") to state that a `FETCH` of an open live group is capped at `Largest Object` while an older arriving group waits to finish, and that a draft-20/22 whole-group `FETCH` requires proof of completion (`end_of_track` or a later group) before caching as complete.
+  - Add unit tests in `rs/moq-net/src/ietf/publisher.rs` covering draft-18, 20, 22, and 23 `FETCH` of an open live group for `Relative(1)`, `Absolute { end: None }`, `Unfiltered` (group 0), whole-group `{G, 0}..{G, 0}`, and past-edge `{G, 0}..{G, 100}` (verifying exact `FETCH_OK`/`REQUEST_OK` bounds, absence of `EndOfGroup` on draft-23, and streamed objects `0..=Largest`), plus a regression test where group `G+1` exists with no objects yet while `G` is still open so `Relative(1)` waits for `G` to finish instead of truncating it.
+  - Add subscriber unit tests covering draft-18, 20, 22, and 23 verifying that an unproven/capped whole-group `FETCH` (including `fetch_group(0)` on an open live group over draft-22) is aborted/refused rather than cached as finished, while a group proved complete by `end_of_track`, a strictly later group, or draft-23 `EndOfGroup` succeeds.
   - Run `just test interop --all`.
 
 Public API: none. Wire: none (conforms to existing moq-transport drafts 18, 20, 22, and 23).
