@@ -443,6 +443,10 @@ pub struct Encoder {
 
 impl Encoder {
 	/// Open an encoder for `config`.
+	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
 	pub fn new(config: &Config) -> Result<Self, Error> {
 		// I420 chroma is subsampled 2x2, so the encoded resolution must be even.
 		let size = config.size();
