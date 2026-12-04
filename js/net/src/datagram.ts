@@ -36,9 +36,12 @@ export interface Info {
 	priority: number;
 }
 
-// One shared buffer bounds payload retention independently of the number of readers.
-const MAX_BUFFERED = 64;
-const MAX_BYTES = 64 * 1024;
+// One shared buffer holds what some consumer has yet to read, so it bounds a stalled reader,
+// not a burst: a writer may hand over a whole keyframe before the session sends any, and the
+// transport decides what the network loses. Each held datagram costs its payload plus
+// ENTRY_COST, so empty payloads are bounded too. Mirrors moq-net's model/datagram.rs.
+const MAX_BYTES = 1 << 20;
+const ENTRY_COST = 64;
 const MAX_PAYLOAD = 65535;
 
 function priority(value: number): number {
@@ -51,6 +54,12 @@ interface Stored {
 	datagram: Datagram;
 	/** A moq-lite 05/06 sequence or a moq-transport Group ID; `undefined` from a producer. */
 	wire?: bigint;
+	/** The consumers yet to read it: those live when it was written, plus clones since of one that had not. */
+	unread: number;
+}
+
+function cost(stored: Stored): number {
+	return stored.datagram.payload.byteLength + ENTRY_COST;
 }
 
 class State {
@@ -67,6 +76,26 @@ class State {
 		this.offset += BigInt(this.buffer.length);
 		this.buffer = [];
 		this.bytes = 0;
+	}
+
+	/** Drop the oldest datagrams every consumer has read, then the oldest over the budget, though never the newest. */
+	trim(): void {
+		let dropped = 0;
+		while (dropped < this.buffer.length) {
+			const oldest = this.buffer[dropped];
+			if (oldest.unread > 0 && (this.bytes <= MAX_BYTES || dropped === this.buffer.length - 1)) break;
+			this.bytes -= cost(oldest);
+			dropped++;
+		}
+		if (dropped === 0) return;
+		this.buffer.splice(0, dropped);
+		this.offset += BigInt(dropped);
+	}
+
+	/** Count a consumer at `cursor` in (`delta` 1) or out (-1) of the held datagrams it has yet to read. */
+	countUnread(cursor: bigint, delta: 1 | -1): void {
+		const start = cursor > this.offset ? Number(cursor - this.offset) : 0;
+		for (let index = start; index < this.buffer.length; index++) this.buffer[index].unread += delta;
 	}
 
 	/** Told as the track ends, before it closes, with whether it finished. */
@@ -136,15 +165,14 @@ export class Producer {
 			if (!properties) throw new Error("datagram track has not been accepted");
 			if (datagram.payload.byteLength > MAX_PAYLOAD) throw new Error("datagram payload too large");
 			const timestamp = rescale(properties, datagram.timestamp);
+			// Nobody to hold it for: a consumer joining later starts past it.
+			if (state.consumers.size === 0) return;
 			// A small view must not pin a peer's larger receive buffer.
 			const payload = new Uint8Array(datagram.payload);
-			state.bytes += payload.byteLength;
-			while (state.buffer.length >= MAX_BUFFERED || (state.buffer.length > 0 && state.bytes > MAX_BYTES)) {
-				state.bytes -= state.buffer[0].datagram.payload.byteLength;
-				state.buffer.shift();
-				state.offset++;
-			}
-			state.buffer.push({ datagram: { timestamp, payload }, wire });
+			const stored = { datagram: { timestamp, payload }, wire, unread: state.consumers.size };
+			state.bytes += cost(stored);
+			state.buffer.push(stored);
+			state.trim();
 			state.changed.update((revision) => revision + 1);
 		};
 		hooks.writeDatagramWire = (producer, datagram, wire) => push(producer.#state, datagram, wire);
@@ -270,6 +298,7 @@ export class Consumer {
 		this.#cursor = cursor ?? state.offset + BigInt(state.buffer.length);
 		this.#priority = new Signal(value ?? 0);
 		if (state.closed.peek() === undefined || cursor !== undefined) {
+			state.countUnread(this.#cursor, 1);
 			state.consumers.set(this, value ?? undefined);
 			state.updatePriority();
 		}
@@ -316,7 +345,7 @@ export class Consumer {
 		return (await this.#next())?.datagram;
 	}
 
-	async #next(): Promise<Stored | undefined> {
+	async #next(): Promise<Omit<Stored, "unread"> | undefined> {
 		for (;;) {
 			const local = this.#closed.peek();
 			if (local !== undefined) {
@@ -330,6 +359,10 @@ export class Consumer {
 			const stored = state.buffer[Number(this.#cursor - state.offset)];
 			if (stored) {
 				this.#cursor++;
+				if (state.consumers.has(this)) {
+					stored.unread--;
+					state.trim();
+				}
 				// The buffered entry is shared by every reader and charged to the byte bound, so
 				// each reader gets its own envelope and payload to change as it likes.
 				const { timestamp, payload } = stored.datagram;
@@ -344,7 +377,10 @@ export class Consumer {
 	close(error?: Error): void {
 		if (this.#closed.peek() !== undefined) return;
 		this.#closed.set(error ?? null);
-		this.#state.consumers.delete(this);
+		if (this.#state.consumers.delete(this)) {
+			this.#state.countUnread(this.#cursor, -1);
+			this.#state.trim();
+		}
 		this.#state.updatePriority();
 	}
 }

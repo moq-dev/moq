@@ -35,7 +35,10 @@
 
 use std::{
 	collections::VecDeque,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
 	task::{Poll, ready},
 };
 
@@ -51,16 +54,18 @@ use crate::{Error, Result, Timescale, Timestamp, broadcast, stats};
 /// of 1200 bytes (e.g. a single audio frame).
 pub(crate) const MAX_PAYLOAD: usize = u16::MAX as usize;
 
-/// How many datagrams a track holds for consumers that have not read them yet.
+/// How many bytes, by [`Stored::cost`], a track holds for consumers that have not read them
+/// yet, beyond which it drops the oldest, though never the newest. A consumer that fell
+/// further behind skips to the oldest one still held.
 ///
-/// A consumer more than this far behind skips to the oldest one still held, so a stalled
-/// reader costs the track at most this many payloads.
-const MAX_BUFFERED: usize = 64;
+/// A track holds only what some consumer has yet to read, so this bounds a stalled reader,
+/// not a burst: a writer may hand over a whole keyframe's datagrams before the session sends
+/// any, and the transport's send buffer, which drops by priority, decides what the network
+/// loses. Matches that buffer's usual size (kuic's default).
+const MAX_BUFFERED_BYTES: usize = 1 << 20;
 
-/// How many payload bytes a track holds for consumers that have not read them yet, beyond
-/// which it drops the oldest, though never the newest. Datagrams that fit a path are well
-/// under this; it bounds a local writer of large payloads.
-const MAX_BUFFERED_BYTES: usize = 64 * 1024;
+/// What each held datagram costs beyond its payload, so empty payloads are bounded too.
+const ENTRY_COST: usize = 64;
 
 /// The default subscriber priority of a [`Consumer`].
 const DEFAULT_PRIORITY: i8 = 0;
@@ -89,13 +94,23 @@ impl Datagram {
 }
 
 /// A buffered datagram with the key it arrived under on a hop that can't derive it.
-#[derive(Clone)]
 struct Stored {
 	datagram: Datagram,
 	/// The key the datagram carried on a legacy hop: a moq-lite 05/06 sequence, or a
 	/// moq-transport Group ID. A hop to the same kind of peer sends it again verbatim, since
 	/// two payloads at one timestamp stay distinct under it. `None` from a producer.
 	wire: Option<u64>,
+	/// How many consumers have yet to read it: those live when it was written, plus clones
+	/// since of one that had not read it. Only touched under the state's lock; atomic so a
+	/// read counts down without marking the state modified, which would wake every consumer.
+	unread: AtomicUsize,
+}
+
+impl Stored {
+	/// What holding it costs against [`MAX_BUFFERED_BYTES`].
+	fn cost(&self) -> usize {
+		self.datagram.payload.len() + ENTRY_COST
+	}
 }
 
 /// Publisher-side properties of a datagram track, fixed when it is created.
@@ -151,7 +166,7 @@ struct State {
 	// `None` while a request waits for a handler to accept it.
 	info: Option<Info>,
 	buffer: VecDeque<Stored>,
-	// The payload bytes `buffer` holds.
+	// What `buffer` holds, by [`Stored::cost`].
 	bytes: usize,
 	// The absolute index of `buffer[0]`, so consumers keep a cursor past what was dropped.
 	offset: u64,
@@ -174,14 +189,46 @@ impl State {
 		}
 	}
 
-	fn push(&mut self, stored: Stored) {
-		self.bytes += stored.datagram.payload.len();
-		while self.buffer.len() >= MAX_BUFFERED || (!self.buffer.is_empty() && self.bytes > MAX_BUFFERED_BYTES) {
+	/// Hold `datagram` for the live consumers. With none there is nobody to hold it for: a
+	/// consumer joining later starts past it.
+	fn push(&mut self, datagram: Datagram, wire: Option<u64>) {
+		let readers = self.priorities.len();
+		if readers == 0 {
+			return;
+		}
+		let stored = Stored {
+			datagram,
+			wire,
+			unread: AtomicUsize::new(readers),
+		};
+		self.bytes += stored.cost();
+		self.buffer.push_back(stored);
+		self.trim();
+	}
+
+	/// Drop the oldest datagrams every consumer has read, then the oldest over the budget,
+	/// though never the newest.
+	fn trim(&mut self) {
+		while let Some(oldest) = self.buffer.front() {
+			let read = oldest.unread.load(Ordering::Relaxed) == 0;
+			if !read && (self.bytes <= MAX_BUFFERED_BYTES || self.buffer.len() == 1) {
+				break;
+			}
 			let dropped = self.buffer.pop_front().expect("not empty");
-			self.bytes -= dropped.datagram.payload.len();
+			self.bytes -= dropped.cost();
 			self.offset += 1;
 		}
-		self.buffer.push_back(stored);
+	}
+
+	/// Count a consumer at `cursor` in (`add`) or out of the held datagrams it has yet to read.
+	fn count_unread(&self, cursor: u64, add: bool) {
+		let start = cursor.saturating_sub(self.offset) as usize;
+		for stored in self.buffer.iter().skip(start) {
+			match add {
+				true => stored.unread.fetch_add(1, Ordering::Relaxed),
+				false => stored.unread.fetch_sub(1, Ordering::Relaxed),
+			};
+		}
 	}
 
 	/// End the track, returning its listing to withdraw once this lock is released, since
@@ -334,7 +381,7 @@ impl Producer {
 		state.closed()?;
 		datagram.timestamp = self.info.rescale(datagram.timestamp)?;
 		self.stats.meter().datagram(datagram.payload.len() as u64);
-		state.push(Stored { datagram, wire });
+		state.push(datagram, wire);
 		Ok(())
 	}
 
@@ -628,7 +675,13 @@ impl Consumer {
 			return Poll::Ready(end.map(|()| None));
 		}
 		let index = self.cursor.max(state.offset);
-		let Stored { datagram, wire } = state.buffer[(index - state.offset) as usize].clone();
+		let stored = &state.buffer[(index - state.offset) as usize];
+		// Only a consumer with a slot counts in; the next mutation drops what nobody has left
+		// to read.
+		if self.slot.is_some() {
+			stored.unread.fetch_sub(1, Ordering::Relaxed);
+		}
+		let (datagram, wire) = (stored.datagram.clone(), stored.wire);
 		drop(state);
 		self.cursor = index + 1;
 		if !self.delegated {
@@ -654,7 +707,11 @@ impl Consumer {
 	/// Another consumer at the same position that adds no demand, until its priority is set.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn observe(&self) -> Self {
-		let slot = self.slot.map(|_| self.state.lock().priorities.insert(None));
+		let slot = self.slot.map(|_| {
+			let mut state = self.state.lock();
+			state.count_unread(self.cursor, true);
+			state.priorities.insert(None)
+		});
 		Self {
 			name: self.name.clone(),
 			state: self.state.clone(),
@@ -676,6 +733,7 @@ impl Clone for Consumer {
 	fn clone(&self) -> Self {
 		let slot = self.slot.map(|slot| {
 			let mut state = self.state.lock();
+			state.count_unread(self.cursor, true);
 			let priority = state.priorities[slot];
 			state.priorities.insert(priority)
 		});
@@ -695,6 +753,8 @@ impl Drop for Consumer {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();
 			state.priorities.remove(slot);
+			state.count_unread(self.cursor, false);
+			state.trim();
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
@@ -801,34 +861,68 @@ mod tests {
 	}
 
 	#[test]
-	fn a_slow_consumer_skips_to_the_oldest_held() {
+	fn a_keyframe_burst_is_held_whole() {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
-		for sequence in 0..MAX_BUFFERED as u64 + 5 {
-			producer.write(Datagram::new(seq(sequence), "x")).unwrap();
+		// A 600 KB keyframe in path-sized datagrams, written before the reader runs.
+		for sequence in 0..500 {
+			producer.write(Datagram::new(seq(sequence), vec![0; 1200])).unwrap();
 		}
-		assert_eq!(sequence(&mut consumer), 5);
+		for expected in 0..500 {
+			assert_eq!(sequence(&mut consumer), expected);
+		}
 	}
 
 	#[test]
-	fn a_slow_consumer_holds_a_bounded_number_of_bytes() {
-		let mut producer = Info::default().produce("dg");
-		let mut consumer = producer.consume();
-		let payload = Bytes::from(vec![0; MAX_BUFFERED_BYTES / 4]);
-		for sequence in 0..8 {
-			producer.write(Datagram::new(seq(sequence), payload.clone())).unwrap();
+	fn a_stalled_consumer_holds_a_bounded_number_of_bytes() {
+		for (size, written) in [(MAX_PAYLOAD, 40), (0, MAX_BUFFERED_BYTES / ENTRY_COST + 5)] {
+			let mut producer = Info::default().produce("dg");
+			let mut consumer = producer.consume();
+			for sequence in 0..written as u64 {
+				producer.write(Datagram::new(seq(sequence), vec![0; size])).unwrap();
+			}
+			// The newest that fit stayed; the stalled reader skips to the oldest of them.
+			let held = MAX_BUFFERED_BYTES / (size + ENTRY_COST);
+			assert_eq!(sequence(&mut consumer), (written - held) as u64, "{size}-byte payloads");
 		}
-		// Four fit, so the oldest four went.
-		assert_eq!(sequence(&mut consumer), 4);
-		// The newest is always held, even alone over the budget.
+	}
+
+	#[test]
+	fn a_track_holds_only_what_a_consumer_has_yet_to_read() {
+		let held = |producer: &Producer| producer.state.read().buffer.len();
+
+		// Nobody to read it.
 		let mut producer = Info::default().produce("dg");
-		let mut consumer = producer.consume();
-		for sequence in 0..2 {
-			producer
-				.write(Datagram::new(seq(sequence), vec![0; MAX_PAYLOAD]))
-				.unwrap();
+		producer.write(Datagram::new(seq(0), "x")).unwrap();
+		assert_eq!(held(&producer), 0);
+
+		// Read by every consumer, it goes with the next write.
+		let mut fast = producer.consume();
+		let mut slow = producer.consume();
+		for sequence in 0..3 {
+			producer.write(Datagram::new(seq(sequence), "x")).unwrap();
 		}
-		assert_eq!(sequence(&mut consumer), 1);
+		for _ in 0..3 {
+			sequence(&mut fast);
+		}
+		producer.write(Datagram::new(seq(3), "x")).unwrap();
+		assert_eq!(held(&producer), 4, "the slow reader has read none");
+		for expected in 0..4 {
+			assert_eq!(sequence(&mut slow), expected);
+		}
+		sequence(&mut fast);
+		producer.write(Datagram::new(seq(4), "x")).unwrap();
+		assert_eq!(held(&producer), 1);
+
+		// A clone counts in from its original's position, and leaving counts it out.
+		let mut copy = slow.clone();
+		let observer = slow.observe();
+		assert_eq!(sequence(&mut slow), 4);
+		assert_eq!(sequence(&mut fast), 4);
+		assert_eq!(held(&producer), 1, "the copy and the observer have yet to read it");
+		assert_eq!(sequence(&mut copy), 4);
+		drop(observer);
+		assert_eq!(held(&producer), 0);
 	}
 
 	#[test]

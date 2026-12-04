@@ -42,21 +42,57 @@ test("datagram readers start live, clone their cursor, and drain only an existin
 	cloned.close();
 });
 
-test("a shared datagram buffer bounds both count and bytes for stalled readers", async () => {
-	for (const size of [1, 16384, 65535]) {
+test("a keyframe burst written before any read is held whole", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	for (let i = 0; i < 500; i++) track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(1200) });
+	for (let i = 0; i < 500; i++) expect((await reader.recv())?.timestamp.value).toBe(i);
+	track.finish();
+	reader.close();
+});
+
+test("a shared datagram buffer bounds the bytes a stalled reader holds", async () => {
+	const budget = 1 << 20;
+	const entry = 64;
+	for (const [size, written] of [
+		[65535, 40],
+		[0, budget / entry + 5],
+	]) {
 		const track = new Datagram.Producer("test", {});
 		const slow = track.consume();
 		const fast = track.consume();
-		for (let i = 0; i < 70; i++) {
+		for (let i = 0; i < written; i++) {
 			track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(size) });
 			expect((await fast.recv())?.timestamp.value).toBe(i);
 		}
 		track.finish();
-		const kept = Math.min(64, Math.floor(65536 / size));
-		expect((await slow.recv())?.timestamp.value).toBe(70 - kept);
+		const kept = Math.floor(budget / (size + entry));
+		expect((await slow.recv())?.timestamp.value).toBe(written - kept);
 		slow.close();
 		fast.close();
 	}
+});
+
+test("a datagram track holds only what a consumer has yet to read", async () => {
+	const track = new Datagram.Producer("test", {});
+	// Holding nothing for nobody, a late reader starts at the next write either way.
+	track.write({ timestamp: seq(0n), payload: new Uint8Array([0]) });
+	const fast = track.consume();
+	const slow = track.consume();
+	for (let i = 1; i <= 3; i++) track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(65535) });
+	for (let i = 1; i <= 3; i++) expect((await fast.recv())?.timestamp.value).toBe(i);
+	// The slow reader still reads them all; a copy of it starts where it is.
+	expect((await slow.recv())?.timestamp.value).toBe(1);
+	const copy = slow.clone();
+	slow.close();
+	expect((await copy.recv())?.timestamp.value).toBe(2);
+	expect((await copy.recv())?.timestamp.value).toBe(3);
+	// With everything read, a reader joining now waits for the next write.
+	const late = track.consume();
+	track.write({ timestamp: seq(4n), payload: new Uint8Array([4]) });
+	expect((await late.recv())?.timestamp.value).toBe(4);
+	for (const reader of [fast, copy, late]) reader.close();
+	track.finish();
 });
 
 test("datagram writes preserve repeats and reordering, whatever their key", async () => {
