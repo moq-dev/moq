@@ -813,32 +813,31 @@ impl Table {
 			allowance.take(u64::from(count))?;
 		}
 		let chunks: Vec<u64> = match (&stbl.stco, &mut stbl.co64) {
-			_ if count == 0 => Vec::new(),
 			(Some(stco), _) => stco.entries.iter().copied().map(u64::from).collect(),
 			(None, Some(co64)) => std::mem::take(&mut co64.entries),
+			// A fragmented track's empty tables may leave the offsets out.
+			(None, None) if count == 0 => Vec::new(),
 			(None, None) => return Err(Error::InvalidSampleTable("samples without chunk offsets").into()),
 		};
 		let stsc = std::mem::take(&mut stbl.stsc.entries);
-		if count > 0 {
-			if stsc
+		if count > 0
+			&& stsc
 				.iter()
 				.any(|entry| !first_description(entry.sample_description_index))
-			{
-				return Err(
-					Error::InvalidSampleTable("a chunk names a sample description other than the first").into(),
-				);
-			}
-			let mut entry = 0;
-			let mapped: u64 = (0..chunks.len())
-				.map(|chunk| u64::from(samples_in_chunk(&stsc, &mut entry, chunk)))
-				.sum();
-			if mapped != u64::from(count) {
-				return Err(Error::InvalidSampleTable(match mapped < u64::from(count) {
-					true => "the chunks hold fewer samples than the sizes list",
-					false => "the chunks hold more samples than the sizes list",
-				})
-				.into());
-			}
+		{
+			return Err(Error::InvalidSampleTable("a chunk names a sample description other than the first").into());
+		}
+		// Checked without samples too, where a fragmented track's chunks map none.
+		let mut entry = 0;
+		let mapped: u64 = (0..chunks.len())
+			.map(|chunk| u64::from(samples_in_chunk(&stsc, &mut entry, chunk)))
+			.sum();
+		if mapped != u64::from(count) {
+			return Err(Error::InvalidSampleTable(match mapped < u64::from(count) {
+				true => "the chunks hold fewer samples than the sizes list",
+				false => "the chunks hold more samples than the sizes list",
+			})
+			.into());
 		}
 
 		// The durations must cover exactly the samples listed, as ISO/IEC 14496-12 requires.
@@ -1988,12 +1987,23 @@ pub(super) mod tests {
 			count: 100_000,
 			size: 1,
 		};
-		for (tables, samples) in [(one_chunk, 2), (later_chunk, 2), (huge, 10_000)] {
+		// A chunk mapping a sample when the sizes list none.
+		let mut no_sizes = stbl(0);
+		no_sizes.stsc.entries[0].samples_per_chunk = 1;
+		for (tables, samples) in [(one_chunk, 2), (later_chunk, 2), (huge, 10_000), (no_sizes, 1)] {
 			let result = index_plain(samples, &moov(tables, Vec::new()));
 			assert!(
 				matches!(result, Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))),
 				"{result:?}"
 			);
+		}
+
+		// A fragmented track's empty tables pass, with or without chunk offsets.
+		let mut unlisted = stbl(0);
+		unlisted.stsc.entries.clear();
+		unlisted.stco = None;
+		for mut tables in [stbl(0), unlisted] {
+			assert!(Table::new(&mut tables, &mut Allowance(0), false, true).is_ok());
 		}
 	}
 
