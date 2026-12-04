@@ -126,11 +126,11 @@ async fn timestamps_survive_a_relay_between_any_two_drafts() {
 #[kio::test]
 async fn timestamps_survive_mixed_relay_chains() {
 	for hops in [
-		["moq-transport-18", "moq-lite-07-wip", "moq-transport-23"],
-		["moq-transport-23", "moq-lite-07-wip", "moq-transport-18"],
-		["moq-transport-20", "moq-lite-07-wip", "moq-transport-22"],
+		["moq-transport-18", "moq-lite-07", "moq-transport-23"],
+		["moq-transport-23", "moq-lite-07", "moq-transport-18"],
+		["moq-transport-20", "moq-lite-07", "moq-transport-22"],
 		["moq-transport-22", "moq-transport-23", "moq-transport-18"],
-		["moq-lite-07-wip", "moq-transport-20", "moq-lite-07-wip"],
+		["moq-lite-07", "moq-transport-20", "moq-lite-07"],
 	] {
 		for head in [1, 4] {
 			let read = kio::clock::timeout(TIMEOUT, through(&hops, head))

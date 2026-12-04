@@ -65,7 +65,7 @@ async function active(origin: Origin.Producer, path: Path.Valid): Promise<Broadc
 // Whether the wire carries the route's identity, which is not authenticated, so the frames open
 // either way.
 const transports = [
-	["moq-lite-07", "moq-lite-07-wip", true],
+	["moq-lite-07", "moq-lite-07", true],
 	["moq-lite-05", "moq-lite-05", false],
 	["moq-transport-18", "moqt-18", false],
 	["moq-transport-20", "moqt-20", false],
@@ -134,7 +134,7 @@ for (const [name, protocol, routed] of transports) {
 }
 
 for (const [name, protocol, routed] of [
-	["moq-lite-07", "moq-lite-07-wip", true],
+	["moq-lite-07", "moq-lite-07", true],
 	["moq-lite-05", "moq-lite-05", false],
 ] as const)
 	test(`${name}: datagrams roundtrip encrypted`, async () => {

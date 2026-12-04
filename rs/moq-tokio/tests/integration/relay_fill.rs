@@ -241,7 +241,7 @@ impl Running {
 
 /// The wire the relay's copy fills over. A moq-lite-05/06 copy serves live media alone and refuses
 /// every fill and FETCH, so there is nothing below its start to test.
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 async fn relay() -> anyhow::Result<()> {
 	let version: Version = VERSION.parse().map_err(anyhow::Error::msg)?;

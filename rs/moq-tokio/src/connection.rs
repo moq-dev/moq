@@ -2547,7 +2547,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_token_is_presented_on_every_session() {
 		const WAIT: Duration = Duration::from_secs(10);
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 
 		let mut config = crate::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -3456,7 +3456,7 @@ mod tests {
 	}
 
 	fn fallback_version() -> moq_net::Version {
-		"moq-lite-07-wip".parse().unwrap()
+		"moq-lite-07".parse().unwrap()
 	}
 
 	/// A client offering only [`fallback_version`], dialing over in-memory qmux sessions to a
@@ -3732,7 +3732,7 @@ mod tests {
 	/// answer instead of closing the session against the connection credential's grant.
 	#[tokio::test(start_paused = true)]
 	async fn a_publication_waits_for_a_configured_token() {
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let publish = crate::origin::spawn();
 		let _route = publish.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let server_origin = crate::origin::spawn();
@@ -3828,7 +3828,7 @@ mod tests {
 	/// the dials it took. Connecting again with fresh dials, as an app retries, reaches the peer.
 	#[tokio::test(start_paused = true)]
 	async fn dials_fail_fast_until_established() {
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let config = crate::connect::Config {
 			version: vec![version],
 			..Default::default()

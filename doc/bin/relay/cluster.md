@@ -16,7 +16,7 @@ same way so the cluster converges instead of flapping. Both wire protocols
 carry it: natively on moq-lite up to moq-lite-06, and via the
 [cluster extension](/draft/moq-cluster) on moq-transport.
 
-moq-lite-07-wip carries the list once per relay instead of once per
+moq-lite-07 carries the list once per relay instead of once per
 broadcast. Each relay declares a random [Node ID](#identity) and announces its
 publishers' broadcasts as its own claims, and other relays keep one route to
 each node, which all of that node's claims share. The route names each relay it
@@ -35,25 +35,12 @@ its origin node. A relay drops a route whose hop list names it, by its hop or
 its Node ID, since that is one of its claims coming back, so a
 rolling upgrade's mix of versions ends a withdrawn broadcast everywhere.
 
-moq-lite-07-wip is opt-in, and `listen.version` replaces the default list
-rather than adding to it. That list serves clients and peers alike, the cluster
-port included, so enable moq-lite-07-wip by listing every default too, or older
-clients and relays are refused. Dialing a peer offers `connect.version`, so
-give it the same list, or this relay's own dials never negotiate moq-lite-07-wip:
-
-```toml
-[listen]
-version = [
-  "moq-lite-07-wip", "moq-lite-06", "moq-lite-05", "moq-lite-04", "moq-lite-03",
-  "moq-lite-02", "moq-lite-01", "moq-transport-22", "moq-transport-20", "moq-transport-18",
-]
-
-[connect]
-version = [
-  "moq-lite-07-wip", "moq-lite-06", "moq-lite-05", "moq-lite-04", "moq-lite-03",
-  "moq-lite-02", "moq-lite-01", "moq-transport-22", "moq-transport-20", "moq-transport-18",
-]
-```
+Relays negotiate moq-lite-07 by default, falling back to older versions with
+peers that predate it. `listen.version` and `connect.version` replace the
+default list rather than adding to it, so a relay that sets either keeps
+moq-lite-07 only by listing it. A list that names the retired
+`moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
+`moq-lite-06` while older relays remain.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
@@ -122,9 +109,9 @@ pair on both sides opens a redundant second session.
 `cluster.max_hops` is a legacy setting: it bounds the hop path that
 moq-lite-03 through moq-lite-06 carry, and moq-transport drafts 18 through 22
 when the MoQ Cluster extension is negotiated, and it leaves with moq-lite-06.
-A moq-lite-07-wip route crosses at most 32 nodes whatever this is set to: it
+A moq-lite-07 route crosses at most 32 nodes whatever this is set to: it
 does not hunt for paths, so a lower cap would only hide a short path behind a
-cheaper long one. In a mesh that mixes the two, a moq-lite-07-wip route that
+cheaper long one. In a mesh that mixes the two, a moq-lite-07 route that
 crossed in from moq-lite-06 still carries the moq-lite-06 chain: a relay drops
 the route when that chain plus the route's publisher is longer than
 `max_hops`.
@@ -212,14 +199,14 @@ over one holding an anonymous hop (0), then the lowest cost, then the shortest
 hop list. Remaining ties hash the requested path with the publisher's
 identity, so equal-cost advertisers of one prefix, such as a transcode pool,
 split its paths, and every relay picks the same one for a given path. Relays
-agree on that hash only where moq-lite-07-wip carries the identity. A route
-learned over an older version, and held as no moq-lite-07-wip claim, is not
+agree on that hash only where moq-lite-07 carries the identity. A route
+learned over an older version, and held as no moq-lite-07 claim, is not
 hashed, since the relay minted its identity on receipt: the route already in
 use keeps the tie. A publisher connected straight to the
 relay is not hashed at its own path: its newest session wins, so a publisher
 that restarts takes over from its lingering old session at once.
 
-moq-lite-07-wip keeps its hop list on the route to a relay, not on each
+moq-lite-07 keeps its hop list on the route to a relay, not on each
 broadcast, so both hop-list steps drop out: the first relay ranks the claims
 covering a path the same way otherwise, and breaks remaining ties with the
 draft's [Rendezvous Hash](/draft/moq-lite#resolution) of the path and the
@@ -324,7 +311,7 @@ decides which relays receive the cluster token.
 
 Each relay has an identity that it uses for loop detection and routing, and
 declares in SETUP on moq-lite-05 and later: a Hop ID added to each route's hop
-list, or on the opt-in `moq-lite-07-wip` a Node ID naming the route's origin,
+list, or on `moq-lite-07` a Node ID naming the route's origin,
 which it also adds to the hops of each route it forwards. It is random on every start, so a
 restarted relay is a new node to the rest of the mesh, and there is no setting
 to pin it: a moq-lite-07 Relay ID names one run of a relay.
@@ -333,7 +320,7 @@ A relay never dials its own `cluster.node`, so every relay can share one
 `cluster.connect` list or API response. Peer URLs that differ only in query,
 userinfo, fragment, or slashes name one peer and get one link. A relay
 refuses a session that declares its own identity (its Hop ID, or on
-`moq-lite-07-wip` its Node ID), which means a peer URL reaches the relay itself
+`moq-lite-07` its Node ID), which means a peer URL reaches the relay itself
 under another name, such as an IP for its hostname.
 
 ## Failure detection
@@ -375,7 +362,7 @@ needs an auth server that grants the cluster CA, such as
 accepted peer counts as a cluster peer only when its grant sets a `link`,
 as `--mtls-link peer` does; otherwise what it announces counts as ingest here, like
 a client's, and it lists [hidden](/concept/moq-lite#hidden-broadcasts) routes
-only by asking, which a relay below moq-lite-07-wip, or on moq-transport
+only by asking, which a relay below moq-lite-07, or on moq-transport
 without the hidden extension, cannot. Dials retry forever with jittered backoff
 capped at 30s, so a rejected peer is loud in the logs rather than fatal. See
 [Authentication](/bin/relay/auth#mtls).

@@ -65,7 +65,7 @@ async fn connect(
 /// run as dropped, so only the packets' codec durations show nothing was lost.
 #[tokio::test(start_paused = true)]
 async fn one_packet_opus_groups_read_on_without_a_gap() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let (publisher, subscriber, _sessions) = connect(version.parse().unwrap()).await;
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		let route = publisher.route("live", Default::default()).expect("route");
@@ -125,7 +125,7 @@ async fn one_packet_opus_groups_read_on_without_a_gap() {
 /// contiguous timeline a loss.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_run_waits_for_the_next_groups_first_packet() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let (publisher, subscriber, _sessions) = connect(version.parse().unwrap()).await;
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		let container = Wire::try_from(&config).unwrap();

@@ -32,7 +32,7 @@ const WIRES: Wire[] = [
 	{ name: "lite-04", protocol: Lite.ALPN_04, declares: false },
 	{ name: "lite-05", protocol: Lite.ALPN_05, declares: false },
 	{ name: "lite-06", protocol: Lite.ALPN_06, declares: false },
-	{ name: "lite-07-wip", protocol: Lite.ALPN_07_WIP, declares: true },
+	{ name: "lite-07", protocol: Lite.ALPN_07, declares: true },
 	{ name: "ietf-18", protocol: Ietf.ALPN.DRAFT_18, declares: true },
 	{ name: "ietf-20", protocol: Ietf.ALPN.DRAFT_20, declares: true },
 	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22, declares: true },
@@ -179,7 +179,7 @@ for (const wire of WIRES) {
 	// Lite-07 stamps each scale-less frame with its group's start as a bare number, which the
 	// subscriber checks against the GROUP, so a start past 0 tells it apart from no stamp, or a
 	// clock, at all. Lite-05/06 drop the stamp, and the receiver supplies the same key.
-	if (wire.name === "lite-07-wip" || wire.name === "lite-05" || wire.name === "lite-06") {
+	if (wire.name === "lite-07" || wire.name === "lite-05" || wire.name === "lite-06") {
 		test(`${wire.name}: an untimed group past 0 arrives stamped with its start`, async () => {
 			const key = Timestamp.unscaled(9n);
 			const { frames } = await roundTrip(wire, undefined, [key, key], 9n);

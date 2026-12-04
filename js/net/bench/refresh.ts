@@ -5,7 +5,7 @@ import { accept } from "../src/connection/accept.ts";
 import { connect } from "../src/connection/connect.ts";
 import { defined } from "../src/defined.test-util.ts";
 import { hooks } from "../src/internal.ts";
-import { ALPN_07_WIP } from "../src/lite/version.ts";
+import { ALPN_07 } from "../src/lite/version.ts";
 import { createMockTransportPair } from "../src/mock.ts";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
@@ -25,7 +25,7 @@ for (const retained of [1, 64, 1024])
 			const producers = Array.from({ length: tracks }, (_, i) =>
 				defined(broadcast.createTrack(`data${i}`, { refresh: { ratio: 1 } })),
 			);
-			const pair = createMockTransportPair(ALPN_07_WIP);
+			const pair = createMockTransportPair(ALPN_07);
 			const url = new URL("https://localhost/refresh");
 			const peers = await Promise.all([
 				connect({ url, transport: pair.client, consume: destination }),

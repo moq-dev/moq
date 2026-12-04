@@ -1986,7 +1986,7 @@ pub(crate) mod tests {
 		let input = [lead, &second].concat();
 
 		moq_tokio::crypto::install_default();
-		for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
+		for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18"] {
 			let fixture = moq_relay::test_relay().await.unwrap();
 			let ready = fixture.relay.ready();
 			tokio::spawn(fixture.relay.run());
@@ -2158,7 +2158,7 @@ pub(crate) mod tests {
 		// starts with a flagged jump, still within the recorder's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
-		let version = "moq-lite-07-wip".parse().unwrap();
+		let version = "moq-lite-07".parse().unwrap();
 		let publisher = moq_tokio::origin::spawn();
 		let mut config = moq_net::origin::Config::default();
 		config.proxy = true;

@@ -23,12 +23,10 @@ pub(crate) const NEGOTIATED: [Version; 7] = [
 /// ALPN strings for supported versions, most-preferred first. `ALPNS[0]` is the
 /// newest moq-lite ALPN that both sides converge on.
 ///
-/// `ALPN_23` is absent for the same reason as lite-07: the draft-23 port is a spike, so it
-/// is only offered by a caller that names `moq-transport-23`.
-/// `ALPN_LITE_07_WIP` is deliberately absent: lite-07's wire format is still
-/// work-in-progress, so it is never advertised or negotiated by default. It is only
-/// reachable when both peers explicitly opt in (e.g. `--version moq-lite-07-wip`).
+/// `ALPN_23` is absent: the draft-23 port is a spike, so it is only offered by a caller
+/// that names `moq-transport-23`.
 pub const ALPNS: &[&str] = &[
+	ALPN_LITE_07,
 	ALPN_LITE_06,
 	ALPN_LITE_05,
 	ALPN_LITE_04,
@@ -45,7 +43,7 @@ pub(crate) const ALPN_LITE_03: &str = "moq-lite-03";
 pub(crate) const ALPN_LITE_04: &str = "moq-lite-04";
 pub(crate) const ALPN_LITE_05: &str = "moq-lite-05";
 pub(crate) const ALPN_LITE_06: &str = "moq-lite-06";
-pub(crate) const ALPN_LITE_07_WIP: &str = "moq-lite-07-wip";
+pub(crate) const ALPN_LITE_07: &str = "moq-lite-07";
 pub(crate) const ALPN_18: &str = "moqt-18";
 pub(crate) const ALPN_20: &str = "moqt-20";
 pub(crate) const ALPN_22: &str = "moqt-22";
@@ -90,8 +88,8 @@ impl Version {
 		Self(Draft::Ietf(version))
 	}
 
-	/// Every version this crate speaks, newest first, including the opt-in `-wip` drafts
-	/// that [`Versions::default`] leaves out.
+	/// Every version this crate speaks, newest first, including the opt-in drafts that
+	/// [`Versions::default`] leaves out.
 	pub const ALL: &'static [Version] = &ALL;
 
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -131,7 +129,7 @@ impl Version {
 			Draft::Lite(lite::Version::Lite04) => "moq-lite-04",
 			Draft::Lite(lite::Version::Lite05) => "moq-lite-05",
 			Draft::Lite(lite::Version::Lite06) => "moq-lite-06",
-			Draft::Lite(lite::Version::Lite07) => "moq-lite-07-wip",
+			Draft::Lite(lite::Version::Lite07) => "moq-lite-07",
 			Draft::Ietf(ietf::Version::Draft18) => "moq-transport-18",
 			Draft::Ietf(ietf::Version::Draft20) => "moq-transport-20",
 			Draft::Ietf(ietf::Version::Draft22) => "moq-transport-22",
@@ -177,7 +175,7 @@ impl Version {
 	/// Returns the ALPN string for this version.
 	pub fn alpn(&self) -> &'static str {
 		match self.0 {
-			Draft::Lite(lite::Version::Lite07) => ALPN_LITE_07_WIP,
+			Draft::Lite(lite::Version::Lite07) => ALPN_LITE_07,
 			Draft::Lite(lite::Version::Lite06) => ALPN_LITE_06,
 			Draft::Lite(lite::Version::Lite05) => ALPN_LITE_05,
 			Draft::Lite(lite::Version::Lite04) => ALPN_LITE_04,
@@ -314,21 +312,13 @@ impl Versions {
 
 /// The stable versions, newest first.
 ///
-/// `Lite07` is intentionally excluded: its wire format is still work-in-progress,
-/// so it is not advertised until a caller opts in explicitly (e.g. a pinned
-/// `version = ["moq-lite-07-wip"]`). An opt-in set that includes it negotiates normally.
-/// `Draft23` is excluded the same way while its port is incomplete. [`Version::ALL`]
-/// includes both.
+/// `Draft23` is excluded while its port is incomplete, so it is offered only when a
+/// caller names it; [`Version::ALL`] includes it.
 impl Default for Versions {
 	fn default() -> Self {
 		Self(
 			ALL.iter()
-				.filter(|version| {
-					!matches!(
-						version.0,
-						Draft::Lite(lite::Version::Lite07) | Draft::Ietf(ietf::Version::Draft23)
-					)
-				})
+				.filter(|version| !matches!(version.0, Draft::Ietf(ietf::Version::Draft23)))
 				.copied()
 				.collect(),
 		)
@@ -365,25 +355,23 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn default_versions_prefer_lite_06() {
-		let newest = Version::lite(lite::Version::Lite06);
-		assert_eq!(newest.alpn(), "moq-lite-06");
-		assert!("moq-lite-06-wip".parse::<Version>().is_err());
+	fn default_versions_prefer_lite_07() {
+		let newest = Version::lite(lite::Version::Lite07);
+		assert_eq!(newest.alpn(), "moq-lite-07");
+		assert_eq!(newest.to_string(), "moq-lite-07");
+		assert_eq!("moq-lite-07".parse::<Version>(), Ok(newest));
 		assert_eq!(Versions::default().iter().next(), Some(&newest));
 		assert_eq!(Versions::default().alpns().first(), Some(&newest.alpn()));
 		assert_eq!(ALPNS.first(), Some(&newest.alpn()));
+
+		// Older versions remain the fallback.
+		assert!(Versions::default().contains(&Version::lite(lite::Version::Lite06)));
 	}
 
 	#[test]
-	fn lite_07_wip_is_opt_in_only() {
-		let wip = Version::lite(lite::Version::Lite07);
-		assert_eq!(wip.alpn(), "moq-lite-07-wip");
-		assert_eq!(wip.to_string(), "moq-lite-07-wip");
-		assert_eq!("moq-lite-07-wip".parse::<Version>(), Ok(wip));
-		assert!("moq-lite-07".parse::<Version>().is_err());
-
-		assert!(!Versions::default().contains(&wip));
-		assert!(!ALPNS.contains(&wip.alpn()));
-		assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
+	fn wip_identifiers_are_unknown() {
+		assert!("moq-lite-07-wip".parse::<Version>().is_err());
+		assert!("moq-lite-06-wip".parse::<Version>().is_err());
+		assert!(!ALPNS.contains(&"moq-lite-07-wip"));
 	}
 }

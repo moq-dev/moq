@@ -108,7 +108,7 @@ async fn relay() -> Relay {
 	Relay { url, origin }
 }
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
 	let mut command =

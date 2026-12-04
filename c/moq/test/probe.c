@@ -415,7 +415,7 @@ int main(void)
 	ok(moq_route_announce(route), "announce");
 
 	const char *generate[] = {"localhost"};
-	const char *versions[] = {"moq-lite-07-wip"};
+	const char *versions[] = {"moq-lite-07"};
 	moq_server_config server_config = moq_server_config_default();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
