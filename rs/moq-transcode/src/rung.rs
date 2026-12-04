@@ -698,35 +698,49 @@ async fn fetches(
 				() = std::future::ready(()) => break,
 			}
 		}
-		// The live path's `claims` clone keeps admission open until it ends, so refuse what
+		// The live path's `claims` clone keeps admission open until it ends, so answer what
 		// arrives meanwhile, beside the drain rather than after it: a fill nobody takes would
-		// leave its fetch waiting on the open live group. The handler drops once the live path
-		// ends, before `serve` ends the track, and its release skips the keys below the newest
-		// group that no fill produced, as any last handle's does.
+		// leave its fetch waiting on the open live group.
+		//
+		// A rung its catalog ends refuses at once, retryably, since its live path may yet serve
+		// the groups, and the handler drops once that path ends. A retired rung holds them
+		// instead, along with the handler, until both its live path and its drain have ended:
+		// either may still publish a requested group, which then reaches the reader from the
+		// cache, and what neither did the rung never will, so the rest is refused as not found.
+		// The handler's release then skips the keys below the newest group that no fill
+		// produced, as any last handle's does.
 		let mut finishing = finishing.clone();
-		// Set once every admitted fill is done, so nothing left can produce a refused group.
-		let drained = &std::sync::atomic::AtomicBool::new(false);
+		let (drained, mut done) = tokio::sync::watch::channel(false);
 		let refuse = async move {
+			let mut held = Vec::new();
 			loop {
+				let ended = async {
+					let _ = finishing.wait_for(|finished| *finished).await;
+					if retired {
+						let _ = done.wait_for(|done| *done).await;
+					}
+				};
 				tokio::select! {
 					biased;
-					_ = finishing.wait_for(|finished| *finished) => break,
-					// Refused, recording nothing: the fetch ends at once. A retired rung gives the
-					// groups up for good once its drain is done; until then an admitted fill may
-					// still produce one, and a rung its catalog ends may yet serve them, so the
-					// refusal stays retryable.
+					() = ended => break,
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => {
-							let refusal = match retired && drained.load(std::sync::atomic::Ordering::Relaxed) {
-								true => moq_net::StreamError::NotFound,
-								false => moq_net::StreamError::Cancel,
-							};
-							fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(refusal));
-						}
+						Ok(fill) if retired => held.push(fill),
+						// Refused for now, recording nothing: the fetch ends at once.
+						Ok(fill) => fill.refuse_groups(
+							fill.floor()..fill.end(),
+							moq_net::Error::Stream(moq_net::StreamError::Cancel),
+						),
 						Err(_) => break,
 					},
 				}
 			}
+			for fill in held {
+				fill.refuse_groups(
+					fill.floor()..fill.end(),
+					moq_net::Error::Stream(moq_net::StreamError::NotFound),
+				);
+			}
+			drop(dynamic);
 		};
 
 		// Finish every group the handler accepted, or its producer stays open and
@@ -738,7 +752,7 @@ async fn fetches(
 					tracing::warn!(%err, "transcode fetch task panicked");
 				}
 			}
-			drained.store(true, std::sync::atomic::Ordering::Relaxed);
+			drained.send_replace(true);
 		};
 		tokio::join!(refuse, drain);
 	} else {
@@ -2318,6 +2332,46 @@ mod tests {
 			observed.closed().await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 		));
+	}
+
+	/// A fetch arriving after retirement waits until the live path ends too, since either may
+	/// still publish its group, then is refused as not found rather than cancelled.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_rung_holds_a_late_fetch_until_its_paths_end() {
+		let (rung, _source, retire) = idle_rung();
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		retire.send(true).unwrap();
+		let (finished, mut finishing) = tokio::sync::watch::channel(false);
+		let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
+		// Past the drain's pass over what was already queued.
+		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+
+		let consumer = track.consume();
+		let mut fetching = tokio::spawn(async move { consumer.fetch_group(5, None).await.map(drop) });
+		let wait = std::time::Duration::from_secs(5);
+		assert!(
+			kio::clock::timeout(wait, &mut fetching).await.is_err(),
+			"held while the live path may still publish it"
+		);
+
+		finished.send(true).unwrap();
+		let fetched = kio::clock::timeout(wait, fetching)
+			.await
+			.expect("answered once both paths end")
+			.unwrap();
+		assert!(
+			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"refused as never produced: {fetched:?}"
+		);
+		kio::clock::timeout(wait, &mut running)
+			.await
+			.expect("the drain finishes")
+			.unwrap()
+			.unwrap();
 	}
 
 	/// A retired rung gives up its track with NotFound rather than a cancel, so a reader (an HLS
