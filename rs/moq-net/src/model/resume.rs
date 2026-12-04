@@ -276,11 +276,7 @@ impl Producer {
 				for reader in &readers {
 					// Ranges and resume under one lock, as `asked` takes them.
 					let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
-					ranges.extend(
-						fold.fold(&mut locked, None)
-							.into_iter()
-							.map(|(_, asked)| asked),
-					);
+					ranges.extend(fold.fold(&mut locked, None).into_iter().map(|(_, asked)| asked));
 					resume.add(&locked);
 				}
 				// Asked whole, it resumes where the readers got to, as a new copy is asked. An edit
@@ -2130,13 +2126,10 @@ impl Fold {
 			(preferences, current.revision)
 		};
 		let resumed = locked.resumed(&preferences);
-		let folded = self
-			.readers
-			.entry(locked.id)
-			.or_insert_with(|| Folded {
-				revision,
-				keys: BTreeMap::new(),
-			});
+		let folded = self.readers.entry(locked.id).or_insert_with(|| Folded {
+			revision,
+			keys: BTreeMap::new(),
+		});
 		folded.revision = revision;
 		resumed
 			.into_iter()

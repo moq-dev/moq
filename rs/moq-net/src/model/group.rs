@@ -9540,7 +9540,9 @@ mod test {
 			.unwrap();
 
 		let expired = Switch::default();
-		let mut group = producer.consume().with_expiry(Arc::new(Expiry::Switch(expired.clone())));
+		let mut group = producer
+			.consume()
+			.with_expiry(Arc::new(Expiry::Switch(expired.clone())));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		assert!(group.poll_read_frame(&waiter).is_pending(), "parked at the tail");
@@ -9733,7 +9735,9 @@ mod test {
 		let producer = producer.finish().unwrap();
 
 		let expired = Switch::default();
-		let mut group = producer.consume().with_expiry(Arc::new(Expiry::Switch(expired.clone())));
+		let mut group = producer
+			.consume()
+			.with_expiry(Arc::new(Expiry::Switch(expired.clone())));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		assert!(

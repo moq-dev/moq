@@ -10691,7 +10691,11 @@ impl FetchExpiry {
 		state.poll_drifted(self.key, &Servable::ALL, budget, Some(&self.superseded), waiter)
 	}
 
-	pub(super) fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
+	pub(super) fn is_expired(
+		&self,
+		recover: Option<&super::resume::Recover>,
+		waiter: &kio::Waiter,
+	) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return None;
@@ -10742,7 +10746,12 @@ impl GroupExpiry {
 	}
 
 	/// As [`Self::is_expired`], under `budget` rather than the subscription's.
-	pub(super) fn aged(&self, budget: Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool {
+	pub(super) fn aged(
+		&self,
+		budget: Duration,
+		recover: Option<&super::resume::Recover>,
+		waiter: &kio::Waiter,
+	) -> bool {
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return false;
 		}
@@ -10767,7 +10776,11 @@ impl GroupExpiry {
 	/// subscription's, nor a logical reader's. Nothing it skips parking on can move it until
 	/// a group lands above, which wakes the read; a reader's preferences reach its copies
 	/// without this poll, since every update mirrors them at once.
-	pub(super) fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
+	pub(super) fn is_expired(
+		&self,
+		recover: Option<&super::resume::Recover>,
+		waiter: &kio::Waiter,
+	) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return None;

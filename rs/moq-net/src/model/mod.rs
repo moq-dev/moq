@@ -41,11 +41,11 @@ mod resume;
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
 // Group spans and frame timestamps checked exhaustively.
+pub(crate) mod ordered;
 #[cfg(all(test, feature = "async"))]
 mod spans_model;
 mod subscription;
 mod time;
-pub(crate) mod ordered;
 mod weak_cache;
 
 use request_queue::RequestQueue;

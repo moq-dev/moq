@@ -433,13 +433,7 @@ impl Pool {
 			held.shrink_to(len * 2);
 		}
 		// Upgrade outside each track's lock: dropping its last account unregisters it.
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.values()
-			.filter_map(Weak::upgrade)
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			track.sweep();
 		}
@@ -611,13 +605,7 @@ impl Pool {
 	#[cfg(test)]
 	fn date(&self, now: crate::clock::Instant) {
 		self.advance(now, false, None);
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.values()
-			.filter_map(Weak::upgrade)
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			if let Some(state) = track.state.upgrade() {
 				state.read().date_cache_accesses(self.now());

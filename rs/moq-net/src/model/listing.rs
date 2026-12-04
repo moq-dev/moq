@@ -21,9 +21,8 @@ use std::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-
-use crate::model::ordered::{Ordered, Slots};
 use super::{BroadcastState, Consumer};
+use crate::model::ordered::{Ordered, Slots};
 use crate::{Error, datagram, track};
 
 /// Which of a broadcast's two namespaces a listed track is in.
