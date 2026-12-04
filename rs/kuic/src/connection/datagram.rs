@@ -45,12 +45,16 @@ impl Datagrams<'_> {
 	/// Each chunk of `data` is taken with [`Buf::copy_to_bytes`], so a header chained in front
 	/// of a [`Bytes`] payload costs no copy of the payload.
 	///
-	/// Fails with [`Error::Unsupported`] when datagrams are disabled locally or by the peer,
-	/// or [`Error::TooLarge`] when `data` exceeds [`max_size`](Self::max_size).
+	/// Fails with [`Error::ConnectionLost`] once the connection is lost, even while its close
+	/// is still being written, [`Error::Unsupported`] when datagrams are disabled locally or by
+	/// the peer, or [`Error::TooLarge`] when `data` exceeds [`max_size`](Self::max_size).
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection
 	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), Error> {
+		if self.streams.waits.lost().is_some() {
+			return Err(Error::ConnectionLost);
+		}
 		let max = self.max_size().ok_or(Error::Unsupported)?;
 		let budget = self.config.datagram.send_buffer;
 		// Checked before taking the payload, which copies whatever is not already `Bytes`.
@@ -130,8 +134,9 @@ impl Datagrams<'_> {
 }
 
 /// Why a datagram could not be sent
+///
+/// Exhaustive, so a driver mapping it into its own error has to name each reason.
 #[derive(Debug, ThisError, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Error {
 	/// The datagram is larger than the path, the peer's limit, or the send buffer allows
 	#[error("datagram too large")]

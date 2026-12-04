@@ -3147,6 +3147,32 @@ async fn finished_waits_keep_the_terminal_outcome() {
 	}
 }
 
+/// A datagram sent once the connection is lost reports the loss, whether closed locally,
+/// still owing the peer its CONNECTION_CLOSE, or by the peer.
+#[tokio::test]
+async fn a_lost_connection_fails_datagrams_with_its_reason() {
+	use crate::quic::driver::{connection, datagram};
+
+	let endpoint = endpoint();
+	let (conn, peer) = connect_self(&endpoint).await;
+	conn.close(7u32.into(), "bye");
+	let sent = conn.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(&sent, Err(datagram::Error::Connection(connection::Error::LocallyClosed { code, .. })) if *code == 7u32.into()),
+		"got {sent:?}"
+	);
+
+	wait_closed(&peer).await;
+	let sent = peer.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(
+			&sent,
+			Err(datagram::Error::Connection(connection::Error::ApplicationClosed(_)))
+		),
+		"got {sent:?}"
+	);
+}
+
 /// A local close resolves `closed` once the driver has sent the CONNECTION_CLOSE, as on the
 /// other backends, so a caller that exits the moment it resolves still tells the peer.
 #[tokio::test]

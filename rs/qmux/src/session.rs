@@ -384,7 +384,7 @@ impl poll::Session for Session {
 			Err(datagram::Error::TooLarge) => return Err(Error::DatagramTooLarge),
 			// Closing: the close goes out, but nothing more may follow it.
 			Err(datagram::Error::ConnectionLost) => return Err(state.lost()),
-			Err(_) => return Err(Error::DatagramsUnsupported),
+			Err(datagram::Error::Unsupported) => return Err(Error::DatagramsUnsupported),
 		}
 		Ok(())
 	}
