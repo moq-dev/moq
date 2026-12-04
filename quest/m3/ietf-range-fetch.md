@@ -19,7 +19,8 @@ moq-relay origin, or two moq-net relays chained over moq-transport, replays
 history in one request.
 
 Not here: a hole-marker extension of our own (deleted under the IETF scope
-freeze), and JS, whose publisher refuses every `FETCH`.
+freeze), and JS multi-group `FETCH` (JS single-group `FETCH` serving is restored
+in [ietf-js-fetch](/quest/m3/ietf-js-fetch.md)).
 
 ## Plan
 
@@ -97,3 +98,8 @@ Public API: none. Wire: none (existing messages only).
 
 - [#8577](https://github.com/moq-dev/moq/issues/8577) - a Standalone FETCH that spans more than one group is refused
 - [#10611](https://github.com/moq-dev/moq/issues/10611) - a lite-07 range behind a moq-transport peer link gets `not found` for groups the origin holds
+
+## Related
+
+- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the live-group `Largest Object` cap for single-group FETCHes
+- [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
