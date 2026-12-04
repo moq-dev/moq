@@ -37,6 +37,10 @@ name = "interop-hls"
 path = "../../test/interop/clients/rust/hls.rs"
 
 [[bin]]
+name = "interop-lite07"
+path = "../../test/interop/clients/rust/lite07.rs"
+
+[[bin]]
 name = "interop-audio"
 path = "../../test/interop/clients/rust/audio.rs"
 

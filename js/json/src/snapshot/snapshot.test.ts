@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Error as NetError, StreamCode, Time, Track } from "@moq/net";
+import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -222,7 +222,8 @@ test("reads skip a group the subscription still owes", async () => {
 			const latest = new Consumer<Value>({ track });
 			const next = new Consumer<Value>({ track });
 			const put = (sequence: bigint) => {
-				const group = track.createGroup({
+				// Out of order on a received copy, as a session writes it.
+				const group = hooks.createGroup(track, {
 					payload: new TextEncoder().encode(`{"n":${sequence}}`),
 					timestamp: Time.Timestamp.unscaled(sequence),
 				});
@@ -299,17 +300,19 @@ test("live consumer sees each update", async () => {
 	}
 });
 
-test("a key past the safe number range opens its group", async () => {
+test("keys up to the safe number range open their groups", async () => {
 	const track = new Track.Producer("test");
 	const producer = new Producer<Value>({ track });
 	const consumer = new Consumer<Value>({ track });
-	const wide = 1n << 53n;
+	const top = BigInt(Number.MAX_SAFE_INTEGER);
 
-	producer.update({ a: 1 }, Time.Timestamp.unscaled(wide));
-	expect(track.largest()?.group).toBe(wide);
+	producer.update({ a: 1 }, Time.Timestamp.unscaled(top - 1n));
+	expect(track.largest()?.group).toBe(top - 1n);
 	expect((await consumer.next())?.value).toEqual({ a: 1 });
-	producer.update({ a: 2 }, Time.Timestamp.unscaled(wide + 1n));
+	producer.update({ a: 2 }, Time.Timestamp.unscaled(top));
 	expect((await consumer.next())?.value).toEqual({ a: 2 });
+	// Past it, no unscaled timestamp holds the key.
+	expect(() => Time.Timestamp.unscaled(top + 1n)).toThrow(RangeError);
 });
 
 test("unchanged value writes nothing", async () => {
@@ -776,7 +779,7 @@ test("snapshot consumer skips a group the publisher dropped mid-read", async () 
 	expect((await consumer.latest())?.value).toEqual({ v: 0 });
 
 	const next = consumer.latest();
-	first.abort(new NetError.Stream(StreamCode.Old));
+	hooks.abortGroup(first, new NetError.Stream(StreamCode.Old));
 	track.appendGroup({ payload: new TextEncoder().encode('{"v":1}'), timestamp: Time.Timestamp.fromMillis(2) });
 	expect((await next)?.value).toEqual({ v: 1 });
 });
@@ -793,7 +796,7 @@ test("snapshot consumer reads past any failed group and ends only with the track
 	expect((await consumer.next())?.value).toEqual({ ok: true });
 
 	const next = consumer.next();
-	group.abort(new NetError.Stream(StreamCode.Internal));
+	hooks.abortGroup(group, new NetError.Stream(StreamCode.Internal));
 	track.appendGroup({
 		payload: new TextEncoder().encode('{"ok":false}'),
 		timestamp: Time.Timestamp.fromMillis(2),

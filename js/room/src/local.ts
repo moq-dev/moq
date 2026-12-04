@@ -169,7 +169,6 @@ export class Local {
 			enabled: this.enabled,
 			name: cameraName,
 			display: cameraCapture.out.display,
-			flip: true,
 			rotation: cameraCapture.out.rotation,
 		});
 		this.#signals.cleanup(() => cameraBroadcast.close());
@@ -295,7 +294,8 @@ export class Local {
 			});
 		});
 
-		serve(cameraBroadcast, this.user, this.#preview, this.#signals);
+		const metadata = serve(cameraBroadcast, { user: this.user, preview: this.#preview });
+		this.#signals.cleanup(() => metadata.close());
 	}
 
 	/** Latest preview.json value this participant is publishing. */

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, Signal } from "@moq/signals";
-import { playbackIdentity } from "./config";
+import { playbackIdentity } from "./config.ts";
 
 const flush = () => yieldNow();
 

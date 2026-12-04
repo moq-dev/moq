@@ -43,7 +43,7 @@ use std::{collections::VecDeque, task::Poll, time::Duration};
 use rand::RngExt;
 use url::Url;
 
-use crate::{Error, Session, auth, goaway, time::Instant};
+use crate::{Error, Session, auth, clock::Instant, goaway};
 use redirect::{Redirects, Shown, endpoint};
 
 /// How long one address gets before the walk moves to the peer's next one.

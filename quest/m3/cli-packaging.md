@@ -27,10 +27,10 @@ builds with it. `doc/bin/cli.md` tells source builders to pass
 
 The individual sub-features stay, so a self-compiler can still pick a subset.
 `vaapi` and `nvidia` load their driver libraries at runtime (dlopen), so they
-belong in `full`. The microphone pulls ALSA through cpal, which is why
-`full` waits on [ALSA without a load-time link](/quest/m3/capture-alsa-link.md);
-`play` pulls winit plus a GPU stack. macOS and Windows use OS frameworks and
-add nothing.
+belong in `full`. On Linux the microphone pulls ALSA through cpal at load
+time, which is why `full` waits on
+[ALSA without a load-time link](/quest/m3/capture-alsa-link.md); `play` pulls
+winit plus a GPU stack. macOS and Windows use OS frameworks and add nothing.
 
 Check each distribution actually builds: the Nix overlay needs those system
 dependencies present, and a Docker image without them fails at build rather
@@ -58,6 +58,14 @@ encodes through rkmpp in a vendor kernel, not V4L2, so it stays on the
 `pipewire` stays out of `full` (decided 2026-10-06, reaffirmed
 2026-10-26): it needs libpipewire-0.3 to load, the same load-time requirement
 [ALSA](/quest/m3/capture-alsa-link.md) removes. It joins once it loads lazily.
+Decided 2026-12-01 (maintainer, /quest-import of
+[moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
+follow-up): ✅ that happens through kodecs: moq-video's PipeWire capture
+moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md))
+and moq-audio's Linux hosts load at runtime
+([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), so `full` carries
+PipeWire (rejected: keeping the wait on a cpal release); moq-video's comes
+with its `capture`, which it folds into.
 
 Decided in the 2026-09-30 audit: the v4l2 encode quest folded in here, since
 its remaining work was one release feature flag and a doc note.
@@ -75,8 +83,11 @@ release is 0.18.2), so this stays blocked on
 fork cpal, alsa, and alsa-sys only once the wait becomes a blocker (rejected:
 (B) ship `full` on macOS and Windows first and leave Linux waiting; (C) Linux
 release binaries take libasound as a load-time requirement). In the
-maintainer's words: "wait, then fork cpal when it's a blocker".
+maintainer's words: "wait, then fork cpal when it's a blocker". Superseded
+2026-12-01 (above): Linux audio leaves cpal for kodecs's runtime-loaded
+crates, so neither the cpal release nor the fork is needed.
 
 ## Required
 
 - [Audio capture without runtime system libraries](/quest/m3/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
+- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - `full` carries PipeWire once moq-video's `capture` loads libpipewire at runtime

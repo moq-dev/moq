@@ -23,7 +23,7 @@ from moq_ffi import (
 from ._stream import _Stream
 from .publish import BroadcastProducer
 from .subscribe import BroadcastConsumer
-from .types import Identity
+from .types import Identity, StableIdentity
 
 if TYPE_CHECKING:
     from .session import Credential
@@ -108,10 +108,6 @@ class Following:
         self._inner.cancel()
 
 
-def _options(*, hidden: bool, cost: int, identity: Identity | None, epoch: int) -> MoqRouteOptions:
-    return MoqRouteOptions(hidden=hidden, cost=cost, identity=identity, epoch=epoch)
-
-
 class BroadcastRequest:
     """A requested broadcast that has not been answered yet."""
 
@@ -123,19 +119,19 @@ class BroadcastRequest:
         """The requested broadcast path."""
         return self._inner.path()
 
-    def route(self, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0) -> Route:
+    def route(self, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Answer with the path's own exact :class:`Route`, owning a new broadcast.
 
-        Unless ``identity`` names one, the route takes the identity its claim lends when it
-        first announces or :attr:`Route.identity` first reads it, so readers that resolved the
-        path through the claim continue on it; its end then moves the claim to a fresh
-        identity, so a job that restarts is a new stream. A claim that names its identity lends
-        none, and the route mints its own. Created visible, it announces now and answers the
-        waiting requesters; created ``hidden``, they wait until :meth:`Route.announce`, so the
-        job can fill its catalog first, and cancelling the route before then refuses them.
-        Ending the route withdraws only this path.
+        The route mints its own identity unless ``identity`` names one, so a job that restarts
+        is a new stream and the claim keeps its identity. A reader that resolved the path
+        through the claim meets the job's identity as a new stream. Created visible, it
+        announces now and releases the waiting requesters, which resolve the job; created
+        ``hidden``, they wait until :meth:`Route.announce`, so the job can fill its catalog
+        first, and cancelling the route before then refuses them. Ending the route withdraws
+        only this path. At the claim's own prefix the job may cost no more than the claim: a
+        pricier one raises ``Unroutable`` and refuses the requesters.
         """
-        return Route(self._inner.route(_options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Route(self._inner.route(MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
     def serve(self, broadcast: BroadcastConsumer) -> None:
         """Serve held content under the claim's continuous start space, without an exact route."""
@@ -170,21 +166,17 @@ class Route:
         return self._broadcast
 
     @property
-    def identity(self) -> Identity | None:
-        """The stream this route serves now.
-
-        A named identity never changes. A job's route takes its claim's current one when it
-        first announces or when this first reads it. Read first, the job announces under it,
-        and :meth:`announce` fails with ``Unroutable`` once the claim has moved past it, so a
-        signer built from it stays valid. Withdrawing and announcing keep it. Once cancelled,
-        it is the last one read or announced, or ``None`` for a hidden route that did neither."""
+    def identity(self) -> Identity:
+        """The stream this route serves, minted at creation unless one was named, and kept
+        across :meth:`withdraw`, :meth:`announce`, and cancellation."""
         return self._inner.identity()
 
     def announce(self) -> None:
         """Make the route visible, or keep it so.
 
         A route from :meth:`BroadcastRequest.route` also answers the requesters waiting on
-        its path. Raises ``moq.Error.Closed`` once its broadcast closed.
+        its path. Raises ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable``
+        when a job's route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.announce()
 
@@ -199,7 +191,8 @@ class Route:
         """Re-price the route in place: lower wins among routes covering the same prefix.
 
         A hidden route keeps the price for when it next announces. Raises
-        ``moq.Error.Closed`` once its broadcast closed.
+        ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable`` when a job's
+        route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.set_cost(cost)
 
@@ -237,12 +230,15 @@ class Claim(_Stream[BroadcastRequest]):
     def identity(self) -> Identity:
         """The stream this claim serves now.
 
-        A named identity never changes. Unnamed, the claim moves to a fresh one each time a
-        job holding its current one ends. Withdrawing and announcing keep it."""
+        Minted at creation unless one was named, and kept whatever its jobs do."""
         return self._inner.identity()
 
     def announce(self) -> None:
-        """Make the claim visible, or keep it so."""
+        """Make the claim visible, or keep it so.
+
+        Raises ``Unroutable``, staying hidden, when it would cost less than a visible job's
+        route at its own prefix.
+        """
         self._inner.announce()
 
     def withdraw(self) -> None:
@@ -255,7 +251,8 @@ class Claim(_Stream[BroadcastRequest]):
     def set_cost(self, cost: int) -> None:
         """Re-price the claim in place: lower wins among routes covering the same prefix.
 
-        A hidden claim keeps the price for when it next announces.
+        A hidden claim keeps the price for when it next announces. Raises ``Unroutable``
+        when the claim would cost less than a visible job's route at its own prefix.
         """
         self._inner.set_cost(cost)
 
@@ -354,22 +351,21 @@ class OriginProducer:
         """Create a consumer that discovers the broadcasts this origin publishes."""
         return OriginConsumer(self._inner.consume())
 
-    def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
-    ) -> Route:
+    def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Create a :class:`Route` at exactly ``path``, owning a new broadcast to fill.
 
         Visible at once unless ``hidden``: a hidden route is invisible and unroutable, for
         this origin's consumers and peers alike, until :meth:`Route.announce`, so create it
         hidden to fill the catalog first. ``cost`` prices it: lower wins. The route serves a
-        fresh identity unless ``identity`` names a stable one, whose runs raise ``epoch``.
+        fresh identity by default. A publisher continuing the same group starts passes a
+        ``StableIdentity`` and raises its epoch on each restart.
         Hold the route: dropping or cancelling it retracts it, and
         :meth:`BroadcastProducer.close` ends both.
         """
-        return Route(self._inner.route(path, _options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Route(self._inner.route(path, MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
     def claim(
-        self, prefix: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
+        self, prefix: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None
     ) -> Claim:
         """Claim ``prefix`` and yield the requests beneath it as a :class:`Claim`.
 
@@ -377,4 +373,4 @@ class OriginProducer:
         path). A service that only serves some of them rejects the rest as they
         are requested. Hold the claim while it should stay advertised.
         """
-        return Claim(self._inner.claim(prefix, _options(hidden=hidden, cost=cost, identity=identity, epoch=epoch)))
+        return Claim(self._inner.claim(prefix, MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))

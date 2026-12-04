@@ -45,7 +45,13 @@ test("TrackInfo round-trips on draft-05", async () => {
 	const got = await TrackInfo.decode(reader, Version.DRAFT_05);
 	expect(got.priority).toBe(7);
 	expect(got.maxAge).toBe(2000);
-	expect(got.timescale).toBe(Timescale(90000));
+	// Lite-05's timestamps are dropped on receipt, so the track arrives scale-less.
+	expect(got.timescale).toBeUndefined();
+	const lite07 = await TrackInfo.decode(
+		new Reader(undefined, await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07), Version.DRAFT_07),
+		Version.DRAFT_07,
+	);
+	expect(lite07.timescale).toBe(Timescale(90000));
 });
 
 test("TrackInfo for Rust's default Info matches cross-language wire bytes", async () => {
@@ -65,7 +71,7 @@ test("TrackInfo for Rust's default Info matches cross-language wire bytes", asyn
 	);
 });
 
-test("TrackInfo carries an untimed track as zero on lite-07 and milliseconds before", async () => {
+test("TrackInfo carries an untimed track as zero on lite-07 and milliseconds before, which a receiver drops", async () => {
 	const info = new TrackInfo({ priority: 1 });
 	const lite07 = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
 	// The timescale, then the compression codec.
@@ -76,7 +82,7 @@ test("TrackInfo carries an untimed track as zero on lite-07 and milliseconds bef
 	for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 		const encoded = await bytes((w) => info.encode(w, version), version);
 		const legacy = await TrackInfo.decode(new Reader(undefined, encoded, version), version);
-		expect(legacy.timescale).toBe(Timescale.MILLI);
+		expect(legacy.timescale).toBeUndefined();
 		// Zero is malformed where no untimed encoding exists. A one-byte timescale makes room for it.
 		const zero = await bytes((w) => new TrackInfo({ priority: 1, timescale: 1 }).encode(w, version), version);
 		zero[zero.length - 1] = 0;
@@ -131,7 +137,8 @@ test("TrackInfo round-trips valid boundary metadata", async () => {
 	const got = await TrackInfo.decode(reader, Version.DRAFT_05);
 	expect(got.priority).toBe(127);
 	expect(got.maxAge).toBe(Number.MAX_SAFE_INTEGER - 1);
-	expect(got.timescale).toBe(Timescale(Number.MAX_SAFE_INTEGER));
+	// Valid, but dropped on receipt.
+	expect(got.timescale).toBeUndefined();
 });
 
 test("TrackInfo refuses invalid fields at construction", () => {

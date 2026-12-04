@@ -68,14 +68,12 @@ fn write_flat_out(send: &mut send::Stream<'_>) {
 
 /// Read everything that arrived on `stream`, returning how many bytes
 fn read_all(mut recv: recv::Stream<'_>) -> u64 {
-	let Ok(mut chunks) = recv.read() else {
-		return 0;
-	};
+	let mut chunks = recv.test_reader();
 	let mut read = 0;
 	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		read += chunk.bytes.len() as u64;
+		read += chunk.len() as u64;
 	}
-	chunks.finalize();
+
 	read
 }
 

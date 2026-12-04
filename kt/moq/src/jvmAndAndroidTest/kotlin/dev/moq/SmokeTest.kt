@@ -102,12 +102,12 @@ class SmokeTest {
             val producer = request.accept(null)
             assertEquals(12.toByte(), producer.priority())
             assertFalse(stream.demand().wanted())
-            producer.insert(Datagram(7uL, Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
+            producer.write(Datagram(Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
             val datagram = assertNotNull(consumer.recv())
-            assertEquals(7uL, datagram.sequence)
+            assertEquals(Timestamp.unscaled(7uL), datagram.timestamp)
             assertEquals("seven", datagram.payload.decodeToString())
-            // An unscaled append writes at the sequence it names.
-            assertEquals(9uL, producer.append(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
+            // A scale-less datagram's key is its bare unscaled timestamp.
+            producer.write(Datagram(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
             assertEquals(Timestamp.unscaled(9uL), assertNotNull(consumer.recv()).timestamp)
             consumer.cancel()
             assertNull(producer.priorityChanged(12))
@@ -150,16 +150,16 @@ class SmokeTest {
     }
 
     @Test
-    fun `stream abort preserves protocol details`() = runTest {
+    fun `group abort reaches a reader as a stream cancel`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("errors", null)
             val producer = track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL)))
             val group = broadcast.consume().fetchGroup("errors", 0uL, FetchGroupOptions())
-            producer.abort(404u)
+            producer.abort()
             val error = assertFailsWith<MoqException.Protocol> { group.readFrame() }
             assertEquals(ErrorScope.STREAM, error.details.scope)
-            assertEquals(468u, error.details.code)
-            assertEquals(ProtocolKind.APP, error.details.kind)
+            assertEquals(1u, error.details.code)
+            assertEquals(ProtocolKind.CANCEL, error.details.kind)
         }
     }
 
@@ -241,7 +241,10 @@ class SmokeTest {
     fun `client defaults and versions come from the library`() {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
-        assertNotNull(defaults.quic.idleTimeout)
+        // Unset, so each transport keeps its own idle timeout, which the library reports apart.
+        assertNull(defaults.quic.idleTimeout)
+        val idle = idleTimeoutDefaults()
+        assertTrue(idle.qmux > idle.quic)
         assertNotNull(defaults.timeout)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
@@ -1200,17 +1203,21 @@ class SmokeTest {
                 assertNotNull(following.available()).close()
 
                 val camera = Identity.parse("camera")
-                origin.route("identity", RouteOptions(identity = camera, epoch = 1uL)).use { second
-                    ->
-                    assertNotNull(following.available()).close()
+                origin
+                    .route(
+                        "identity",
+                        RouteOptions(identity = StableIdentity(id = camera, epoch = 1uL)),
+                    )
+                    .use { second ->
+                        assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent,
-                    // and the absence retracts the identity it listed.
-                    first.withdraw()
-                    second.withdraw()
-                    val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(first.identity(), absent.announce.route.identity)
-                }
+                        // The takeover was not listed, so the next event is the path going absent,
+                        // and the absence retracts the identity it listed.
+                        first.withdraw()
+                        second.withdraw()
+                        val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                        assertEquals(first.identity(), absent.announce.route.identity)
+                    }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
             }
@@ -1261,7 +1268,7 @@ class SmokeTest {
                 val request = assertNotNull(dynamic.requested())
                 assertEquals("live/cam", request.path())
                 request.route(RouteOptions(hidden = true)).use { job ->
-                    assertEquals(dynamic.identity(), job.identity())
+                    assertNotEquals(dynamic.identity(), job.identity())
                     job.broadcast().use { fill ->
                         // Only announcing answers the requester.
                         job.announce()
@@ -1280,11 +1287,11 @@ class SmokeTest {
     fun `raw track supports sparse groups and a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("sparse", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
             track.finishAt(5uL)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
             }
             track.finish()
         }
@@ -1295,9 +1302,9 @@ class SmokeTest {
     fun `raw group finishes at a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("ends", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
             }
             track.finish()
         }
@@ -1635,7 +1642,15 @@ class SmokeTest {
                     val rendition = catalog.video["camera"]!!
 
                     val decoder =
-                        VideoConsumer.subscribe(consumer, "camera", rendition, VideoDecoderOutput())
+                        VideoConsumer.subscribe(
+                            consumer,
+                            "camera",
+                            rendition,
+                            VideoDecoderOutput(
+                                delay = Delay(min = null, max = null),
+                                backend = dev.moq.video.softwareDecoder,
+                            ),
+                        )
 
                     // Keep the encoder fed so the decoder sees frames after it joined.
                     for (i in 10 until 40) {

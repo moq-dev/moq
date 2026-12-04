@@ -8,7 +8,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 
 - The same identity (broadcast+track+group+frame) always has the same content; use a new identity for new content. A publisher breaking this hurts only its own broadcast: spend no cycles detecting it, only guarantee it never panics, costs unbounded work, or affects other broadcasts.
 - A cache only makes things faster: what a subscription delivers never depends on what a copy happens to hold. Answer from cache only what you can prove upstream would answer (e.g. a time between held groups linked by Previous Start); otherwise update the upstream subscription and wait.
-- Never match on errors; it's brittle.
+- Never match on errors.
 - Learn of state changes (broadcast live, peer status) through MoQ: a track, announcement, or session auth verdict. Ask before polling an endpoint or adding a timer loop; add what MoQ lacks.
 - `moq-lite` and `moq-net` take priority over `moq-transport` and other IETF drafts (a low-effort compatibility layer). Ignore IETF requirements (even MUSTs) that add cost without clear behavioral benefit, and never add public API for IETF-only features.
 - Impair networks with bufferbloat (queuing until packets drop), not random loss. Anything that fans out gets a benchmark swept over both axes.
@@ -22,7 +22,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
 - Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
 - Keep package boundaries modular; prefer a module in an existing package over a one-off package.
-- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery.
+- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery and from grants that exclude hidden paths.
 - Enforce policy where the object is created, not checked (signer bounds token lifetime; verifier accepts valid tokens). Don't add `allow-*` opt-out flags; generalize the rule.
 
 # Development

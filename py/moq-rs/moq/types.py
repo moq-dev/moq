@@ -44,6 +44,9 @@ from moq_ffi import (
 from moq_ffi import (
     MoqRouteInfo as RouteInfo,
 )
+from moq_ffi import (
+    MoqStableIdentity as StableIdentity,
+)
 
 from ._records import (
     Backoff,
@@ -88,6 +91,7 @@ __all__ = [
     "RateTarget",
     "Retry",
     "RouteInfo",
+    "StableIdentity",
     "Subscription",
     "Timestamp",
     "TrackInfo",

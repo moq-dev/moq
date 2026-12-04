@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { unsupportedIndicator } from "./unsupported-indicator";
+import type MoqWatch from "../../element.ts";
+import { unsupportedIndicator } from "./unsupported-indicator.ts";
 
 const unsupported = () => new DOMException("no supported renditions", "NotSupportedError");
 

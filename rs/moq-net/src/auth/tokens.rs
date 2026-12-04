@@ -1054,7 +1054,7 @@ mod tests {
 	#[test]
 	fn an_older_version_puts_the_credential_in_the_url() {
 		let url: Url = "https://relay.example.com/room?x=1".parse().unwrap();
-		let dialed = locate(&url, "a b", &crate::Versions::all());
+		let dialed = locate(&url, "a b", &crate::Versions::default());
 		assert_eq!(dialed.as_str(), "https://relay.example.com/room?x=1&jwt=a+b");
 	}
 
@@ -1085,7 +1085,7 @@ mod tests {
 			("unix:///tmp/moq.sock", "?jwt=a"),
 		] {
 			let url: Url = url.parse().unwrap();
-			let dialed = locate(&url, "a", &crate::Versions::all());
+			let dialed = locate(&url, "a", &crate::Versions::default());
 			let path = dialed
 				.query_pairs()
 				.find(|(k, _)| k == "path")

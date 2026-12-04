@@ -17,7 +17,8 @@ test("datagram body round-trips", async () => {
 		const dg = new Datagram(1n, 42n, 1000n, enc.encode("hello"));
 		const decoded = await Datagram.decode(dg.encode(version), version);
 		expect(decoded.subscribe).toBe(1n);
-		expect(decoded.sequence).toBe(42n);
+		// Lite-07 has no sequence.
+		expect(decoded.sequence).toBe(version === Version.DRAFT_07 ? undefined : 42n);
 		expect(decoded.timestamp).toBe(1000n);
 		expect(dec.decode(decoded.payload)).toBe("hello");
 	}
@@ -35,7 +36,13 @@ test("datagram body varints follow the version's encoding", () => {
 	// 100 takes the two-byte QUIC form on lite-06 and one leading-ones byte on lite-07.
 	const dg = new Datagram(100n, 100n, 100n, new Uint8Array());
 	expect([...dg.encode(Version.DRAFT_06)]).toEqual([0x40, 0x64, 0x40, 0x64, 0x40, 0x64]);
-	expect([...dg.encode(Version.DRAFT_07)]).toEqual([0, 0x64, 0x64, 0x64]);
+	// Lite-07 carries the type, subscribe, and timestamp: no sequence.
+	expect([...dg.encode(Version.DRAFT_07)]).toEqual([0, 0x64, 0x64]);
+});
+
+test("a lite-05/06 datagram needs its sequence", () => {
+	const dg = new Datagram(1n, undefined, 3n, new Uint8Array());
+	expect(() => dg.encode(Version.DRAFT_06)).toThrow();
 });
 
 test("datagram body round-trips an empty payload", async () => {
@@ -46,9 +53,10 @@ test("datagram body round-trips an empty payload", async () => {
 
 test("a scale-less lite-07 datagram carries its bare timestamp at full width", async () => {
 	const far = 1n << 60n;
-	const dg = new Datagram(1n, far, far, enc.encode("world"));
+	const dg = new Datagram(1n, undefined, far, enc.encode("world"));
 	const decoded = await Datagram.decode(dg.encode(Version.DRAFT_07), Version.DRAFT_07);
-	expect([decoded.sequence, decoded.timestamp]).toEqual([far, far]);
+	expect([decoded.sequence, decoded.timestamp]).toEqual([undefined, far]);
+	expect([...dg.encode(Version.DRAFT_07).slice(0, 2)]).toEqual([0, 1]);
 	expect(dec.decode(decoded.payload)).toBe("world");
 });
 

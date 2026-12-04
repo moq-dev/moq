@@ -4,7 +4,7 @@ use std::{fmt, str::FromStr};
 /// The JWT signing algorithms a key may use.
 ///
 /// HMAC keys are shared secrets, so every verifier can also mint tokens. Prefer an
-/// asymmetric algorithm such as ES256 so a relay holds only the public half.
+/// asymmetric algorithm such as ES384 so a relay holds only the public half.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Algorithm {

@@ -126,10 +126,9 @@ fn zero_rtt_packets_are_dropped() {
 		assert!(lost(pair.server_conn_mut(server_ch)).is_none());
 		assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream));
 		let mut recv = pair.server_recv(server_ch, stream);
-		let mut chunks = recv.read().unwrap();
-		assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, DATA);
+		let mut chunks = recv.test_reader();
+		assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), DATA);
 		assert!(chunks.next(usize::MAX).unwrap().is_none());
-		chunks.finalize();
 	}
 }
 

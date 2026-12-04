@@ -41,16 +41,16 @@ test("roundtrips on every draft", async () => {
 	}
 });
 
-test("a published datagram carries no properties, a timed one included", async () => {
+test("a published datagram is keyed by its timestamp and carries no properties, a timed one included", async () => {
 	for (const version of ALL) {
 		const bytes = await encodeDatagram(
-			{ sequence: 42n, timestamp: Timestamp.fromMillis(1234), payload: new TextEncoder().encode("hello") },
+			{ timestamp: Timestamp.fromMillis(1234), payload: new TextEncoder().encode("hello") },
 			{ trackAlias: 3n, publisherPriority: 7 },
 			version,
 		);
 		expect(bytes[0]).toBe(0x06); // end of group, object 0, no properties
 		expect(await ObjectDatagram.decode(bytes, version)).toEqual(
-			new ObjectDatagram({ ...single(7), properties: undefined }),
+			new ObjectDatagram({ ...single(7), groupId: 1234n, properties: undefined }),
 		);
 	}
 });
@@ -173,13 +173,12 @@ test("a datagram track round-trips over moq-transport", async () => {
 			corrupt.mockRestore();
 			return encode.call(new ObjectDatagram({ ...this, properties: Uint8Array.of(0x10) }), version);
 		});
-		datagrams.insert({ sequence: 3n, timestamp: Timestamp.fromMillis(8), payload: Uint8Array.of(0) });
+		datagrams.write({ timestamp: Timestamp.fromMillis(8), payload: Uint8Array.of(0) });
 
-		datagrams.insert({ sequence: 4n, timestamp: Timestamp.fromMillis(9), payload: new Uint8Array([7]) });
+		datagrams.write({ timestamp: Timestamp.fromMillis(9), payload: new Uint8Array([7]) });
 		const received = await reader.recv();
-		expect(received?.sequence).toBe(4n);
-		// No Timestamp goes out, so its time is its sequence in the track's units.
-		expect(received?.timestamp?.asMillis()).toBe(4);
+		// No Timestamp goes out, so its time is its Group ID, the written timestamp, in the track's units.
+		expect(received?.timestamp?.asMillis()).toBe(9);
 		expect(received?.payload).toEqual(new Uint8Array([7]));
 		datagrams.finish();
 		// The end waits out the grace a late datagram gets.
@@ -192,10 +191,12 @@ test("a datagram track round-trips over moq-transport", async () => {
 	}
 });
 
-// Either model kind can arrive first; the relay must retain one upstream request and
-// route each payload only to readers of its kind, even after one reader leaves.
-test("a relay shares one IETF subscription across stream and datagram readers", async () => {
+// A local source keeps a name's stream and datagram tracks apart, so this draft, which keys both
+// the same way, answers the name with its stream track alone, whichever kind asked first, and
+// the relay still retains one upstream request.
+test("a relay answers a mixed name from its stream track over IETF", async () => {
 	for (const datagramFirst of [false, true]) {
+		using clock = manual();
 		const source = new Origin();
 		const relay = new Origin();
 		const path = Path.from("shared");
@@ -224,33 +225,22 @@ test("a relay shares one IETF subscription across stream and datagram readers", 
 		const stream = datagramFirst ? undefined : remote.track("audio").subscribe();
 		if (stream) await stream.info();
 		const streamCount = stream && upstream.client.sendStreams.bidi.length;
-		let reader = remote.datagrams("audio");
+		const reader = remote.datagrams("audio");
 		await reader.info();
 		const before = streamCount ?? upstream.client.sendStreams.bidi.length;
 		const subscriber = stream ?? remote.track("audio").subscribe();
 		await subscriber.info();
 		expect(upstream.client.sendStreams.bidi.length).toBe(before);
 		try {
-			datagrams.insert({ sequence: 4n, timestamp: Timestamp.fromMillis(9), payload: Uint8Array.of(7) });
+			datagrams.write({ timestamp: Timestamp.fromMillis(9), payload: Uint8Array.of(7) });
 			const group = hooks.appendNext(track);
 			group.writeFrame({ timestamp: Timestamp.fromMillis(10), payload: Uint8Array.of(8) });
 			group.finish();
-			const received = await reader.recv();
-			expect(received?.payload).toEqual(Uint8Array.of(7));
-			// Its sequence in the stream track's TIMESCALE, which the datagrams share.
-			expect(received?.timestamp?.asMillis()).toBe(4);
 			const receivedGroup = await subscriber.recvGroup();
 			expect((await receivedGroup?.readFrame())?.payload).toEqual(Uint8Array.of(8));
 			receivedGroup?.close();
-			subscriber.close();
-			datagrams.insert({ sequence: 5n, timestamp: Timestamp.fromMillis(11), payload: Uint8Array.of(9) });
-			expect((await reader.recv())?.payload).toEqual(Uint8Array.of(9));
-			reader.close();
-			while (track.subscription.peek() !== undefined) await track.subscription.changed();
-			reader = remote.datagrams("audio");
-			await reader.info();
-			datagrams.insert({ sequence: 6n, timestamp: Timestamp.fromMillis(12), payload: Uint8Array.of(10) });
-			expect((await reader.recv())?.payload).toEqual(Uint8Array.of(10));
+			// The datagram would share the stream track's Group IDs, so it never goes out.
+			expect(await settlesWithin(reader.recv(), clock, Duration.millis(500))).toBe(false);
 		} finally {
 			subscriber.close();
 			reader.close();
@@ -330,10 +320,10 @@ for (const alpn of [ALPN.DRAFT_18, ALPN.DRAFT_20, ALPN.DRAFT_22, ALPN.DRAFT_23])
 			reader.setPriority(5);
 			try {
 				while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				if (finish) datagrams.finish();
 				await reader.info();
-				if (!finish) datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+				if (!finish) datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 				expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
 				// The end waits out the grace a late datagram gets.
 				if (finish) expect(await clock.drive(reader.recv())).toBeUndefined();
@@ -372,7 +362,8 @@ for (const alpn of [ALPN.DRAFT_18, ALPN.DRAFT_20, ALPN.DRAFT_22, ALPN.DRAFT_23])
 		try {
 			await reader.info();
 			while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-			for (let i = 0; i < 64; i++) datagrams.append(Timestamp.unscaled(i), Uint8Array.of(i));
+			for (let i = 0; i < 64; i++)
+				datagrams.write({ timestamp: Timestamp.unscaled(i), payload: Uint8Array.of(i) });
 			datagrams.finish();
 			for (let i = 0; i < 64; i++) expect((await reader.recv())?.payload).toEqual(Uint8Array.of(i));
 			// The end waits out the grace a late datagram gets.

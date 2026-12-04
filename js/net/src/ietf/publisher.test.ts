@@ -1458,26 +1458,80 @@ test("a covering route's claim is compared relative to the served root", async (
 
 /**
  * A peer that refuses an advertisement with a retry interval of 0 is asking not to be
- * offered it again. Coming back anyway turns a permanent refusal (unauthorized,
- * uninterested) into a request every few seconds for the life of the session.
+ * offered it again, and a relay says the same when another session only still holds the
+ * name. So the offer comes back, but slowly: after 5 s and not before, on a wait that
+ * doubles, and once a minute at most from then on. That keeps a permanent refusal
+ * (unauthorized, uninterested) from becoming a request every few seconds for the life of
+ * the session.
  */
-test("a refusal that forbids retrying is not retried", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const { pub, origin } = publisher(pair.server);
-	publish(origin, Path.from("lonely"));
-
-	void pub.runPublishNamespaces();
-
-	const stream = await nextStream(pair.client);
-	expect(await readPublishNamespace(stream)).toBe(Path.from("lonely"));
-	await declinePublishNamespace(stream, 0n);
-
-	// Well past the retry the loop would otherwise take.
-	await noStream(pair.client, clock);
-
-	origin.close();
+test("a refusal that forbids retrying comes back on a slow backoff", async () => {
+	const times = await offerTimes(Array(8).fill("refuse"));
+	expectWaits(times, [5, 10, 20, 40, 60, 60, 60]);
 });
+
+/**
+ * An acceptance starts the wait over: a peer that took the namespace and refuses it again
+ * later is asked again after 5 s, not after the wait it had built up before.
+ */
+test("an acceptance resets the refusal wait", async () => {
+	// Refused twice, so the next refusal would wait 20 s. Taken, then ended by the peer,
+	// which brings the offer back at once.
+	const times = await offerTimes(["refuse", "refuse", "accept", "refuse", "refuse"]);
+	expect(times[3] - times[2]).toBeLessThan(SWEEP_SLACK);
+	expectWaits(times.slice(3), [5]);
+});
+
+/** How late our own retry may make an offer past its wait: one at its ceiling, plus a step. */
+const SWEEP_SLACK = 6_000;
+
+/** Expect each offer at `times` to come back after the next of `waits` seconds, never sooner. */
+function expectWaits(times: number[], waits: number[]) {
+	expect(times.length).toBeGreaterThan(waits.length);
+	waits.forEach((wait, i) => {
+		const gap = times[i + 1] - times[i];
+		if (gap < wait * 1000 || gap >= wait * 1000 + SWEEP_SLACK) {
+			throw new Error(`expected a ${wait} s wait: offers at ${times.join(", ")} ms`);
+		}
+	});
+}
+
+/**
+ * Offer one namespace to a peer that answers each offer with the next of `answers`: a
+ * refusal with a retry interval of 0, or an acceptance it then ends. The clock steps 100 ms
+ * at a time; returns when each offer came, in milliseconds from the first.
+ */
+async function offerTimes(answers: ("refuse" | "accept")[]): Promise<number[]> {
+	const { clock, pub, origin, streams, close } = clustered();
+	try {
+		wireOf(origin.route(Path.from("lonely"), { hidden: true })).update({ hops: [VIA], cost: 4n });
+		void pub.runPublishNamespaces();
+		await clock.advance(Duration.ZERO);
+
+		const times: number[] = [];
+		let elapsed = 0;
+		for (const answer of answers) {
+			while (streams.length === 0) {
+				if (elapsed > 600_000) throw new Error(`no offer after ${times.join(", ")} ms`);
+				await clock.advance(Duration.millis(100));
+				elapsed += 100;
+			}
+			times.push(elapsed);
+			const stream = await take(clock, streams);
+			if (answer === "accept") {
+				await acceptClustered(stream);
+				stream.writer.close();
+			} else {
+				expect(await stream.reader.u53()).toBe(PublishNamespace.id);
+				await PublishNamespace.decode(stream.reader, VERSION, CLUSTER);
+				await declinePublishNamespace(stream, 0n);
+			}
+			await clock.advance(Duration.ZERO);
+		}
+		return times;
+	} finally {
+		close();
+	}
+}
 
 /**
  * The same rule with no gap to observe: republishing a path swaps the routing front in one
@@ -2052,13 +2106,13 @@ test("a republish withdraws the solicited NAMESPACE and sends it again", async (
 
 /**
  * A REQUEST_ERROR on an update withdraws the advertisement, and the fresh offer that
- * brings it back waits out the interval the peer named, or never comes for an interval
- * of 0.
+ * brings it back waits out the interval the peer named, or the first long wait for an
+ * interval of 0.
  */
 test.each([
-	["waits out its retry interval", 10_000n],
-	["that forbids retrying is never re-offered", 0n],
-])("a refused update %s", async (_, retryInterval) => {
+	["waits out its retry interval", 10_000n, 9_000],
+	["that forbids retrying waits out a long wait of our own", 0n, 4_000],
+])("a refused update %s", async (_, retryInterval, quiet) => {
 	const { clock, pub, origin, streams, close } = clustered();
 	try {
 		const broadcast = origin.route(Path.from("mine"), { hidden: true });
@@ -2075,17 +2129,11 @@ test.each([
 		// Our side cancels too, which completes the withdrawal.
 		expect(await stream.reader.done().catch(error)).toMatchObject({ code: StreamCode.Cancel });
 
-		// Well past our own backoff, but inside the interval the peer asked for.
-		await clock.advance(Duration.millis(9_000));
+		// Well past our own backoff, but inside the wait.
+		await clock.advance(Duration.millis(quiet));
 		expect(streams).toHaveLength(0);
 
-		if (retryInterval === 0n) {
-			await clock.advance(Duration.millis(20_000));
-			expect(streams).toHaveLength(0);
-			return;
-		}
-
-		// Past the interval, the next backoff (at most its ceiling) brings it back.
+		// Past the wait, the next backoff (at most its ceiling) brings it back.
 		await advanceUntil(clock, () => streams.length > 0, 6_500);
 		const fresh = await take(clock, streams);
 		expect(await acceptClustered(fresh)).toMatchObject({ cost: 8n });
@@ -3156,7 +3204,7 @@ test.each(["skipGroups", "append"] as const)("our object 0 names the skipped key
 		expect(first.gaps).toBeUndefined();
 
 		if (how === "skipGroups") {
-			track.skipGroups(1n, 4n);
+			hooks.skipTrackGroups(track, 1n, 4n);
 			write(4n, 2);
 		} else write(4n, 1);
 		const next = await readGroup(await nextUni(fx.uni));
@@ -3910,10 +3958,11 @@ test("a SUBSCRIBE pauses without demand and resumes as a new subscriber", async 
 	}
 });
 
+// The source here is a datagram-only name: one with a stream track of the same name answers with
+// that track alone, as its kinds are kept apart.
 test("a paused relay subscription reacquires its upstream datagrams", async () => {
 	const source = new OriginProducer();
 	const route = source.route(Path.from("test"));
-	const track = defined(route.broadcast.createTrack("audio", {}));
 	const datagrams = defined(route.broadcast.createDatagrams("audio", {}));
 	const upstream = createMockTransportPair(ALPN.DRAFT_18);
 	const url = new URL("https://localhost/resume");
@@ -3955,14 +4004,14 @@ test("a paused relay subscription reacquires its upstream datagrams", async () =
 		await RequestOk.decode(client.reader, V22);
 	};
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		expect((await received.read()).done).toBe(false);
 		await forward(2n, false);
-		while (track.subscription.peek() !== undefined) await track.subscription.changed();
+		while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
 		const before = upstream.client.sendStreams.bidi.length;
 		await forward(4n, true);
 		expect(upstream.client.sendStreams.bidi.length).toBe(before + 1);
-		datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 		const next = await received.read();
 		if (!next.value) throw new Error("no resumed relay datagram");
 		expect((await ObjectDatagram.decode(next.value, V22)).body).toEqual({ payload: Uint8Array.of(2) });
@@ -4001,7 +4050,7 @@ test.each(["writable", "createWritable"] as const)(
 				clients.push(client);
 			}
 			for (const [i, producer] of producers.entries()) {
-				producer.append(Timestamp.unscaled(0n), Uint8Array.of(i));
+				producer.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(i) });
 				const next = await received.read();
 				if (!next.value) throw new Error("missing concurrent datagram");
 				const decoded = await ObjectDatagram.decode(next.value, V22);
@@ -4042,7 +4091,7 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 		}),
 	);
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		await started.promise;
 		const parameters = new Parameters();
 		parameters.forward = false;
@@ -4056,6 +4105,80 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 		client.close();
 		datagrams.finish();
 		fx.pub.close();
+		fx.close();
+	}
+});
+
+test.each([false, true])(
+	"a name with both kinds answers a SUBSCRIBE with its stream track alone (front %p)",
+	async (routed) => {
+		const fx = fixture(V22, undefined, undefined, routed);
+		const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+		const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+		const received = fx.pair.client.datagrams.readable.getReader();
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 0n,
+				trackNamespace: Path.from("test"),
+				trackName: "audio",
+				subscriberPriority: 128,
+			}),
+		);
+		try {
+			datagrams.write({ timestamp: Timestamp.fromMillis(0), payload: Uint8Array.of(9) });
+			writeGroup(track, 1);
+			const group = await readGroup(await nextUni(fx.uni));
+			expect(group.objects).toHaveLength(1);
+			// The stream track answered, so the datagram track's write went nowhere.
+			datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(10) });
+			expect(datagrams.priority.peek()).toBeUndefined();
+		} finally {
+			received.releaseLock();
+			client.close();
+			track.close();
+			datagrams.finish();
+			fx.close();
+		}
+	},
+);
+
+test("a resume looks its datagram track up again once its stream track aborted", async () => {
+	const fx = fixture(V22);
+	const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+	const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+	const received = fx.pair.client.datagrams.readable.getReader();
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 0n,
+			trackNamespace: Path.from("test"),
+			trackName: "audio",
+			subscriberPriority: 128,
+		}),
+	);
+	const forward = async (id: bigint, on: boolean) => {
+		const parameters = new Parameters();
+		parameters.forward = on;
+		await client.writer.u53(SubscribeUpdate.id);
+		await new SubscribeUpdate({ requestId: id, parameters }).encode(client.writer, V22);
+		expect(await client.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(client.reader, V22);
+	};
+	try {
+		await forward(2n, false);
+		track.abort(new Error("gone"));
+		// Only an abort evicts a track; its release settles asynchronously.
+		await Promise.resolve();
+		await forward(4n, true);
+		datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(7) });
+		const next = await received.read();
+		if (!next.value) throw new Error("no resumed datagram");
+		expect((await ObjectDatagram.decode(next.value, V22)).body).toEqual({ payload: Uint8Array.of(7) });
+	} finally {
+		received.releaseLock();
+		client.close();
+		datagrams.finish();
 		fx.close();
 	}
 });
@@ -4085,14 +4208,14 @@ test("a datagram-only SUBSCRIBE releases demand on pause and resumes", async () 
 		};
 		try {
 			if (!startPaused) {
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				expect((await received.read()).done).toBe(false);
 				await forward(2n, false);
 			}
 			while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
-			datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+			datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 			await forward(4n, true);
-			datagrams.append(Timestamp.unscaled(2n), Uint8Array.of(3));
+			datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: Uint8Array.of(3) });
 			const next = await received.read();
 			if (!next.value) throw new Error("no resumed datagram");
 			const decoded = await ObjectDatagram.decode(next.value, V22);
@@ -4758,7 +4881,7 @@ test("draft-22: a later frame failing leaves a fill whose FIN is unacknowledged"
 	);
 	try {
 		await finished.promise;
-		group.abort(new Error("upstream failed"));
+		hooks.abortGroup(group, new Error("upstream failed"));
 		// A task turn drains every microtask the failure schedules.
 		await yieldNow();
 		expect(reset).toBe(false);
@@ -5369,43 +5492,6 @@ test("draft-23: a group stream numbers tied frames past each other with TIMESTAM
 			{ id: 34, tie: 1n, payload: "f2" },
 			{ id: 100, payload: "f3" },
 		]);
-	} finally {
-		fx.close();
-		client.close();
-	}
-});
-
-// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry: that
-// frame goes out at the highest timestamp before it, tied past it, as on lite-07. Mirrors the Rust
-// `timed_ids_raise_a_decreasing_timestamp`.
-test("draft-23: a group stream raises a decreasing timestamp", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const track = defined(
-		fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null, unchecked: true }),
-	);
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
-	);
-	try {
-		const group = hooks.createEmpty(track, 1000n);
-		for (const ms of [1000, 1040, 1020])
-			group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(ms) });
-		group.finish();
-
-		const reader = new Reader(await nextUni(fx.uni), undefined, version);
-		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
-		const objects: { id: number; tie?: bigint }[] = [];
-		let id = -1;
-		for (let i = 0; i < 3; i++) {
-			id += (await reader.u53()) + 1;
-			const properties = await reader.read(await reader.u53());
-			const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
-			await reader.read(await reader.u53());
-			objects.push(tie === undefined ? { id } : { id, tie });
-		}
-		expect(objects).toEqual([{ id: 0 }, { id: 40 }, { id: 41, tie: 1n }]);
 	} finally {
 		fx.close();
 		client.close();

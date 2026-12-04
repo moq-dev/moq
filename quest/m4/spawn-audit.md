@@ -18,7 +18,7 @@ maintainer on 2026-10-25 in place of an m2 runtime trait:
   structured children with no runtime, and time is `kio::clock`. Only the edges
   spawn a root task: binaries and the bindings' runtime.
 - **No I/O seam.** I/O stays at moq-net's `transport::poll` traits and
-  moq-sock.
+  kuic-sock.
 - **Blocking work is out of scope.** OS threads for blocking capture, encode,
   or file I/O are not async tasks and stay.
 

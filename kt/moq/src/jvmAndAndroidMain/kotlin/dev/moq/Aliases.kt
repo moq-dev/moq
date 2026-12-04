@@ -40,6 +40,9 @@ typealias ServerTls = uniffi.moq.MoqServerTls
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 typealias QuicConfig = uniffi.moq.MoqQuicConfig
 
+/** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
+typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
+
 /**
  * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
  * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
@@ -168,10 +171,7 @@ typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
-/**
- * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
- * track.
- */
+/** A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track. */
 typealias Datagram = uniffi.moq.MoqDatagram
 
 /**
@@ -188,7 +188,7 @@ typealias FrameHeader = uniffi.moq.MoqFrameHeader
 
 /**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
- * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
+ * `scale` and the group key (a datagram's key) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
@@ -198,10 +198,12 @@ typealias Timestamp = uniffi.moq.MoqTimestamp
  */
 typealias Identity = uniffi.moq.MoqIdentity
 
+/** A continuous stream and its publisher epoch. */
+typealias StableIdentity = uniffi.moq.MoqStableIdentity
+
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable identity.
+ * wins), and an optional [StableIdentity] (null mints a fresh identity for the route).
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 
@@ -368,7 +370,7 @@ typealias Retry = uniffi.moq.MoqRetry
 // (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
 // constructors through the alias (`AudioFormat.opus()`).
 
-/** Writes live datagrams with an independent sequence counter and no cache. */
+/** Writes live datagrams keyed by their timestamp, with no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer
 
 /** Reads a live datagram track in arrival order from its own cursor. */

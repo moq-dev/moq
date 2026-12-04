@@ -145,7 +145,7 @@ fn requests() {
 
 		let mut local = |request: &dyn Fn() -> kio::Pending<origin::Requesting>| {
 			let pending = request();
-			driver.poll(moq_net::time::Instant::now(), &waiter).unwrap();
+			driver.poll(moq_net::clock::Instant::now(), &waiter).unwrap();
 			pending.now_or_never().expect("resolves").expect("local broadcast")
 		};
 

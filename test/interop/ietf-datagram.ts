@@ -15,10 +15,11 @@ for (const bytes of input.datagrams) {
 }
 
 // The fields of Rust's first datagram, sent the way the JS publisher sends a track's datagram:
-// without properties, its timestamp included.
+// without properties, its timestamp included. Its Group ID is the key it carried in from a hop
+// that numbered it, since a datagram is otherwise keyed by its timestamp.
 const published = await encodeDatagram(
-	{ sequence: 42n, timestamp: Timestamp.fromMillis(1234), payload: new TextEncoder().encode("hello") },
-	{ trackAlias: 3n, publisherPriority: 7 },
+	{ timestamp: Timestamp.fromMillis(1234), payload: new TextEncoder().encode("hello") },
+	{ trackAlias: 3n, publisherPriority: 7, wire: 42n },
 	version,
 );
 

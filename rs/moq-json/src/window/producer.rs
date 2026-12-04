@@ -300,12 +300,12 @@ impl<T> Inner<T> {
 			_ => moq_net::StreamError::Internal.into(),
 		};
 		self.encoder.reset();
-		// The group first: aborting the track leaves an already-pulled group consumer independent.
-		if let Some(group) = self.track.group.take() {
-			let _ = group.abort(reason.clone());
-		}
+		// The group is held through the track's abort, which ends it with the same reason: dropping
+		// it first would hand a reader sitting in it a retryable cancel instead.
+		let group = self.track.group.take();
 		// Idempotent: a track that is already closed keeps its first reason.
 		let _ = self.track.inner.clone().abort(reason);
+		drop(group);
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -395,7 +395,7 @@ impl Track {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = previous.finish()
 		{
-			let _ = group.abort(err.clone());
+			group.abort();
 			return Err(err.into());
 		}
 
@@ -594,15 +594,10 @@ mod tests {
 				}
 			};
 			read += 1;
-			// The first group finished; the one the failed write published carries the abort.
-			match read {
-				1 => assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}"),
-				_ => assert!(
-					matches!(ended, Poll::Ready(Err(moq_net::Error::GroupTooLarge))),
-					"{ended:?}"
-				),
-			}
+			assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}");
 		}
-		assert_eq!(read, 2);
+		// The first group finished; the one the failed write published was given up before the
+		// reader took it, so it is never handed out.
+		assert_eq!(read, 1);
 	}
 }

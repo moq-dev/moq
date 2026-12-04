@@ -286,7 +286,7 @@ async fn a_route_auth_survives_a_reconnect(version: &'static str) {
 		let (token, _first) = tokens.next().await.expect("the announce's token");
 		assert_eq!(token, b"first");
 
-		first.server.abort(Error::Cancel);
+		first.server.abort(Error::Stream(StreamError::Cancel));
 		first.client.closed().await;
 
 		let mut second = connect_route_auth_on(version, &client_origin, &server_origin, Some(handle)).await;
@@ -488,7 +488,7 @@ async fn connect(opts: Options) -> Pair {
 		let requests = opts.server_requests.then(|| handshake.requests());
 		let (session, mut driver) = handshake.ok().await.expect("server accept");
 		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}));
 		(session, requests, setup_token, driver)
 	};
@@ -770,7 +770,7 @@ async fn tokens_union_and_withdrawing_one_shrinks_it(version: &'static str) {
 
 		drop(t1);
 		// The acceptor learns the token is gone, and the presenter withdraws b/y.
-		assert!(matches!(t1_issued.closed().await, Error::Cancel));
+		assert!(matches!(t1_issued.closed().await, Error::Stream(StreamError::Cancel)));
 		wait_for(pair.client.auth().grant(), |g| g == &Some(grant(&["a"], &[]))).await;
 		wait_announced(&served, "b/y", false).await;
 		wait_announced(&served, "a/x", true).await;
@@ -1144,7 +1144,7 @@ async fn a_closed_session_holds_no_grant(version: &'static str) {
 		assert_ne!(granted(&pair.client).await, Grant::default());
 		let token = pair.client.auth().grant();
 
-		pair.server.abort(Error::Cancel);
+		pair.server.abort(Error::Stream(StreamError::Cancel));
 		wait_for(token, Option::is_none).await;
 	})
 	.await
@@ -1168,7 +1168,7 @@ async fn an_issued_grant_ends_with_its_session(version: &'static str) {
 
 		pair.server_driver.abort();
 		let err = issued.closed().await;
-		assert!(matches!(err, Error::Cancel), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::Cancel)), "{err:?}");
 	})
 	.await
 	.expect("timed out");
@@ -1432,7 +1432,7 @@ async fn a_revoked_grant_cancels_its_subscriptions(version: &'static str) {
 			.await
 			.err()
 			.expect("subscription outlived its grant");
-		assert!(matches!(err, Error::Unauthorized), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::Unauthorized)), "{err:?}");
 		// The served side ends too: the client stops serving what it may no longer publish.
 		let err = loop {
 			match up_sub.recv_group().await {
@@ -1504,7 +1504,10 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 		// Sent until one arrives: a datagram is best-effort.
 		let first = loop {
 			audio
-				.append(moq_net::Timestamp::from_millis(0).unwrap(), b"x".as_ref())
+				.write(moq_net::datagram::Datagram::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"x".as_ref(),
+				))
 				.unwrap();
 			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
 				break datagram;
@@ -1521,10 +1524,7 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 				Err(err) => break err,
 			}
 		};
-		assert!(
-			matches!(err, Error::Unauthorized | Error::Stream(StreamError::Unauthorized)),
-			"{err:?}"
-		);
+		assert!(matches!(err, Error::Stream(StreamError::Unauthorized)), "{err:?}");
 		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
@@ -1765,7 +1765,7 @@ fn speaks_auth(version: &str) -> bool {
 /// A revocation as the reader sees it: the local gate's own error, or the peer's
 /// UNAUTHORIZED reset relayed across the splice.
 fn unauthorized(err: &Error) -> bool {
-	matches!(err, Error::Unauthorized | Error::Stream(StreamError::Unauthorized))
+	matches!(err, Error::Stream(StreamError::Unauthorized))
 }
 
 /// Read groups until the subscription ends, returning how it ended.
@@ -2151,7 +2151,7 @@ async fn a_shared_handle_presents_its_token_on_every_session(version: &'static s
 		let _first = presented(&mut tokens).await;
 		wait_for(token.grant(), |g| g == &Some(grant(&["first"], &[]))).await;
 
-		first.server.abort(Error::Cancel);
+		first.server.abort(Error::Stream(StreamError::Cancel));
 		first.client.closed().await;
 		assert_eq!(token.grant().peek(), None, "no session is live");
 		assert!(

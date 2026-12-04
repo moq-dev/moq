@@ -1,22 +1,19 @@
-import { Duration } from "@moq/clock";
+import { Duration, now } from "@moq/clock";
 import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { CatalogProducer, serveCatalog } from "./catalog";
-import { Order } from "./order";
-import { type Identity, identity, type Listing, Publication, type Slot } from "./publication";
-import type { Kind, Rendition } from "./rendition";
-import { makeRendition } from "./rendition-internal";
+import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { Order } from "./order.ts";
+import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
+import type { Kind, Rendition } from "./rendition.ts";
+import { makeRendition } from "./rendition-internal.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
 const VIDEO_REFRESH = { ratio: 2 };
-
-// The stats track, named in the catalog's `stats` section while stats are on. Matches moq-cli's.
-const STATS_TRACK = "stats.json";
 
 /**
  * Signals the broadcast reads. Whoever owns the backing Signal (the element, or another component
@@ -67,7 +64,7 @@ export type BroadcastInput = {
 	/**
 	 * Whether to publish a stats track and name it in the catalog's `stats` section. Defaults to
 	 * false. The track reports each rendition's {@link Rendition.stats} under its ID, plus the
-	 * connection's PROBE round-trip time, about once a second while someone subscribes.
+	 * connection's transport counters and PROBE round-trip time, about once a second while someone subscribes.
 	 */
 	stats: Getter<boolean>;
 
@@ -76,6 +73,8 @@ export type BroadcastInput = {
 	 * while the stats track has a subscriber, since observing it asks the peer for PROBE updates.
 	 */
 	probe: Getter<Moq.Connection.Probe | undefined>;
+	/** Transport counters observed while the report has a subscriber. */
+	sample: Getter<Moq.Connection.Sample | undefined>;
 
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
@@ -194,6 +193,7 @@ export class Broadcast {
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
 
+	readonly #started = now();
 	#signals = new Effect();
 
 	constructor(props?: BroadcastProps) {
@@ -208,6 +208,7 @@ export class Broadcast {
 			maxAge: getter(props?.maxAge),
 			stats: getter(props?.stats ?? false),
 			probe: getter(props?.probe),
+			sample: getter(props?.sample),
 			echoPath: getter(props?.echoPath),
 			onDemand: getter(props?.onDemand ?? "retain"),
 		};
@@ -381,7 +382,7 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		if (Moq.Path.tryResolve(name, path) === undefined) {
 			console.warn(
-				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name}`,
+				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name} or exceeds the path limits`,
 			);
 			return;
 		}
@@ -402,7 +403,7 @@ export class Broadcast {
 		const writer = report();
 
 		this.catalog.mutate((catalog) => {
-			catalog.stats = { track: STATS_TRACK };
+			catalog.stats = { track: Stats.TRACK };
 		});
 		effect.cleanup(() =>
 			this.catalog.mutate((catalog) => {
@@ -413,21 +414,26 @@ export class Broadcast {
 		// Observing the probe asks the peer for PROBE updates, so only do it while someone reads them.
 		const watched = writer.track.demand().wanted;
 		effect.run((demand) => {
-			if (demand.get(watched)) demand.get(this.in.probe);
+			if (demand.get(watched)) {
+				demand.cleanup(this.in.probe.subscribe(() => {}));
+				demand.cleanup(this.in.sample.subscribe(() => {}));
+			}
 		});
 
 		effect.interval(() => writer.update(this.#stats()), Report.INTERVAL);
 	}
 
-	// What each listed rendition has sent, keyed by its catalog ID, and the connection's round-trip time.
+	// What each listed rendition has sent, keyed by its catalog ID, alongside the current transport measurements.
 	#stats(): Stats.SnapshotInput {
 		const renditions: Record<string, Stats.RenditionInput> = Object.create(null);
 		for (const rendition of this.#renditions.peek().values()) {
 			const stats = rendition.stats.peek();
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
-		const rtt = this.in.probe.peek()?.rtt;
-		return rtt === undefined ? { renditions } : { transport: { rtt: Math.floor(rtt.asMillis()) }, renditions };
+		return {
+			transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	// The names outside a publication's own that a replacement must avoid: every registered ID, and
@@ -494,7 +500,7 @@ export class Broadcast {
 		// Created on first use and kept with the broadcast, like a rendition's track.
 		let stats: Report.Writer<Stats.Snapshot, Stats.SnapshotInput> | undefined;
 		const report = () => {
-			stats ??= new Report.Writer(broadcast, STATS_TRACK, Stats.SnapshotSchema);
+			stats ??= new Report.Writer(broadcast, Stats.TRACK, Stats.SnapshotSchema);
 			return stats;
 		};
 		effect.cleanup(() => stats?.finish());

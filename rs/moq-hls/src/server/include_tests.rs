@@ -76,7 +76,7 @@ fn frames(track: &track::Producer, first: u64) {
 		.encode(&mut buf)
 		.unwrap();
 		track
-			.create_group(Frame::new(timestamp, buf.freeze()))
+			.append_group(Frame::new(timestamp, buf.freeze()))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -235,7 +235,9 @@ async fn a_failed_parent_catalog_stops_its_includes() {
 	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
-	parent_catalog_track.abort(moq_net::Error::Cancel).unwrap();
+	parent_catalog_track
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 	let deadline = kio::clock::now().saturating_add(Duration::from_secs(10));
 	// A live include's playlist waits for media this test never writes, so bound each request.
 	while !matches!(
@@ -644,4 +646,31 @@ async fn a_refused_include_is_listed_once_announced() {
 	let child_url = crate::export::token(&child);
 	let _include = publish(&origin, "room/ladder", &child, &catalog());
 	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
+}
+
+/// A server for a fleet lists no include whose identity its session minted, which another edge
+/// would list under other URLs, while it keeps the parent's own variants.
+#[tokio::test(start_paused = true)]
+async fn a_named_server_lists_no_minted_include() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let root_url = crate::export::token(&root);
+	let parent = publish(&origin, "room/live", &root, &parent_catalog());
+	frames(&parent.video, 0);
+	frames(&parent.audio, 0);
+	let child = publish(&origin, "room/ladder", &moq_net::fuzz::minted_identity(), &catalog());
+	frames(&child.video, 0);
+	frames(&child.audio, 0);
+
+	let plain = Server::new(origin.consume(), Default::default());
+	master(&plain, "include/rung%2Fa/video/same/", true).await;
+
+	let config = super::Config {
+		named: true,
+		..Default::default()
+	};
+	let named = Server::new(origin.consume(), config);
+	master(&named, &format!("@{root_url}/video/same"), true).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	master(&named, "include/", false).await;
 }

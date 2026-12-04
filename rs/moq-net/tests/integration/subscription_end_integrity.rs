@@ -272,7 +272,7 @@ async fn killed(version: &str, kill: Kill) -> (Option<moq_net::Error>, Option<mo
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),
-		Kill::RemoteClose => server.abort(moq_net::Error::Cancel),
+		Kill::RemoteClose => server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 		Kill::LocalClose => client.clone().close().await.expect("local close"),
 	}
 	let err = reader.await.expect("reader panicked");
@@ -350,7 +350,7 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),
-		Kill::RemoteClose => server.abort(moq_net::Error::Cancel),
+		Kill::RemoteClose => server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 		Kill::LocalClose => client.clone().close().await.expect("local close"),
 	}
 	let err = (&mut fetching)

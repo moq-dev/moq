@@ -29,8 +29,10 @@ The shared schemas are `hang::{stats, echo}::Snapshot` and
 Container-specific sections can sit beside `transport` and `renditions`.
 Counters are cumulative; readers derive rates over an interval and treat a
 replacement or decrease as a reset. Bitrate, latency, RTT, estimated rate,
-and sample age are gauges. Loss is cumulative lost bytes and packets,
-with unavailable transport measurements absent. Missing rendition counters
+and sample age are gauges. Loss is cumulative lost bytes and packets, and
+`sentBytes` is the bytes the connection sent across every broadcast it
+carries, `uptime` is the reporter's monotonic clock in milliseconds, with
+unavailable transport measurements absent. Missing rendition counters
 mean zero, and JavaScript preserves omission. A known-zero gauge or transport
 measurement stays explicit, so it remains distinct from unavailable.
 
@@ -41,8 +43,10 @@ bytes it writes to each rendition, and video keyframes; an export counts what
 it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
-received, decoded, and played, with only the PROBE round-trip time as its
-transport. See the
+received, decoded, and played. Both reporters include uptime, PROBE RTT when
+available, and the loss counters their browser’s WebTransport implementation
+exposes. A publisher's `rate` is its transport's send estimate, beside its sent
+bytes; a viewer's is the peer's PROBE estimate of what it receives. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -128,7 +132,10 @@ consecutive reports: `publisher` takes a pair of `stats` snapshots, `viewer` a
 pair of `.echo` snapshots. Each report names the broadcast it was read from
 (its path and identity), which observed every number in it; the caller states the
 interval between the two and how long ago the newer one arrived, as a `Duration`
-in both languages. Both languages compute the same result from the shared
+in both languages. `Sample::with_uptime` and `withUptime` take the interval from the
+two reports' `transport.uptime`s instead, which the time between arrivals cannot
+replace: a congested report arrives late and in a burst. A report without an
+uptime, or one that did not advance, has nothing to diff against. Both languages compute the same result from the shared
 fixtures in `rs/hang/fixtures/health.json`.
 
 The result holds the deltas over the interval (frames, bytes, and bitrate per
@@ -147,8 +154,8 @@ Container sections such as `mpegts` are not read.
 | Input | Role | Value | Degraded | Unhealthy |
 | --- | --- | --- | --- | --- |
 | `rtt` | both | Round-trip time, ms. | 300 | 800 |
-| `loss` | publisher | Transport bytes lost per media byte sent. | 0.02 | 0.1 |
-| `headroom` | publisher | Estimated `rate` over the media bitrate sent. | below 1.5 | below 1 |
+| `loss` | publisher | Transport bytes lost per byte the connection sent. | 0.02 | 0.1 |
+| `headroom` | publisher | Estimated `rate` over the bitrate the connection sent. | below 1.5 | below 1 |
 | `skipped` | publisher | Frames skipped, as a share of frames sent or skipped. | 0.01 | 0.05 |
 | `late` | viewer | Late frames per frame received. | 0.01 | 0.05 |
 | `errors` | viewer | Decode errors per frame received. | 0.01 | 0.05 |
@@ -156,12 +163,20 @@ Container sections such as `mpegts` are not read.
 
 These are defaults the caller can override, as is the five-second stale limit.
 A viewer's loss counters describe its own uplink, so they are reported but not
-graded. Loss and headroom divide the connection's transport counters by the
-report's own media, so they hold when the broadcast is the only one its
-connection publishes. The transport limits were measured on one paced TS feed
-through a shaped link over five-second intervals. The rendition limits are not
-measured against real traffic, and no CLI viewer reports `late`, `errors`, or
-`stalled`.
+graded. Loss and headroom divide the connection's loss and rate by the change in its
+`sentBytes`, so they hold however many broadcasts it carries; a report without
+`sentBytes`, or one whose previous transport sample is stale, leaves both
+`unknown`. The counters span the interval between the two reports, widened by
+the earlier report's transport `age` and narrowed by the later's: native QUIC
+counters are cached samples that the session refreshes after a read, so a reader
+polling once a second reads samples about a second old, which `age` reports.
+Native QUIC counts overhead and retransmissions in `sentBytes` and a
+browser's WebTransport does not. The transport limits were measured on one paced TS feed
+through a shaped link over five-second intervals, dividing by media bytes. In a browser test with 30 fps video targeting 1.5 Mb/s,
+a 1 Mb/s uplink with 40 ms one-way delay and a 100 ms queue yielded 17% and
+3% late frames in successive five-second windows. On loopback both
+intervals had zero late frames. The CLI viewer does not report `late`,
+`errors`, or `stalled`.
 
 A publisher whose link falls below its media rate sends no report at all,
 since its report track sits below every media track. Its health goes stale
@@ -266,8 +281,8 @@ knows the name can subscribe while it is listed, and is refused otherwise.
 
 A bucket that returns after its linger is a new counter run under a new track:
 its frames carry a new `epoch`, which also names the track, and count from
-zero. No track name is ever reused, so each run numbers its groups from 0, and
-group 0 is where its counters start, for every reader and relay cache. Holding
+zero. No track name is ever reused, so a run's first group is where its
+counters start, for every reader and relay cache. Holding
 a bucket's track doesn't count as an entry, so a reader follows the listing to
 the next run. A frame too large to cache ends only that bucket's track.
 
@@ -293,12 +308,16 @@ bucket track is unlisted; the bucket may return later as a new track instance. A
 frame too large to cache (32 MB) ends its track with a `FRAME_TOO_LARGE` error,
 measured by its uncompressed size, since a reader inflates the whole group.
 
-Outside bucket tracks, which number their groups from 0, a group's number is
-its publish's scheduled time divided by the interval, so the interval is its
-timescale. Publishes are scheduled at least an interval
-apart, even after a late one, so each opens its groups in an interval of its
-own, and a track recreated later numbers its groups past every group its
-earlier identity wrote.
+Every stats track is time-keyed in milliseconds: a group's number is the
+wall-clock time, in milliseconds since the MoQ epoch, of the publish that opened
+it, and its first frame (frame 0) is the full snapshot. Publishes are scheduled
+at least an interval apart, even after a late one, so a track opens at most one
+group per interval. A presence or prefix track keeps its plain name across
+holds: a track held again opens its first group at the current wall-clock time,
+past every group an earlier hold wrote, so no hold reuses another's group, even
+once the producer forgot the earlier one. A hold reports the keys below its first
+group not found rather than never produced, since a relay may still serve an
+earlier hold's groups there. The interval is at least a millisecond.
 
 ### Totals
 
@@ -324,7 +343,7 @@ node stays announced. Billing reads this track.
   "tiers": {
     "": {
       "publisher": { ... }, "subscriber": { ... }, "sessions": { ... },
-      "paths": { "acme/live": { "publisher": { ... } } },
+      "paths": { "acme/live": { "subscriber": { ... }, "announced": { "subscriber": 1735689600000 } } },
       "labels": { "acme": { ... } }
     }
   }
@@ -348,6 +367,14 @@ resumes the same counters. So a path missing from a frame had no counters, and
 one that returns starts from zero; the totals keep what it counted. A side that
 has never moved is left out and reads as zero.
 
+A path's `announced` gives, for each side holding it announced, when it began
+to, in Unix milliseconds: the moment the side's held announcements last rose
+from none. A publisher reconnecting before its old session closes keeps the
+start, while a path announced again after a gap starts over. A side holding
+none is left out, and so is `announced` when neither does or the relay predates
+it. An aggregating reader keeps the earliest start among the nodes holding the
+path.
+
 `labels` holds each stats label's [Presence](#presence), while a session or
 HTTP request holds its context and on the tick its last one ends. While a bucket
 lingers empty, its `paths` and `labels` are empty.
@@ -361,9 +388,9 @@ anyone holds the track. A track held again starts over.
 Wire bytes start at zero on every hold, including the first. Other presence
 fields seed from the root's current live-session counters; they do not recover
 closed roots from before the hold. Node totals keep the full run's
-history. Each recreated track starts a fresh snapshot group numbered by its
-publish interval, past any group of an earlier hold, so relay caches can
-distinguish the two.
+history. Each recreated track starts a fresh snapshot group keyed by the
+wall-clock time of its first publish, past any group of an earlier hold, so
+relay caches can distinguish the two.
 
 ### Prefix
 
@@ -436,7 +463,6 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
     "announces_peak": 40, "subscriptions_peak": 900,
     "wire_tx": 2048, "wire_rx": 1024, "credit_stalls": 2, "credit_stalled_us": 350000,
     "credit_held_readers_us": 120000, "pacing_blocked_us": 40000,
-    "routes_refused": 0,
     "routes": {
       "changed": 4, "rewritten": 120,
       "sent": { "dead": 1, "drain": 0 }, "received": { "dead": 0, "drain": 1 },
@@ -554,10 +580,10 @@ goes down while the label has a session; in the totals and presence tracks it
 never goes down while the track lives. Summing
 nodes or labels takes the largest.
 
-`routes_refused` counts the routes and claims that the label's moq-lite-07
-sessions forwarded and the relay refused, keeping the session: the total of
-`routes.refused`. The relay withdraws each one, so a neighbour on a newer
-release costs only that route.
+`routes.refused` counts the routes and claims that the label's moq-lite-07
+sessions forwarded and the relay refused, keeping the session, by reason. The
+relay withdraws each one, so a neighbour on a newer release costs only that
+route.
 
 `routes` counts what the label's moq-lite-07 sessions did on the route layer,
 each under the label of the session whose peer caused it. Its size never

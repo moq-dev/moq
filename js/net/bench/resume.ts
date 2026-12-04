@@ -213,7 +213,7 @@ async function measureReplay(readers: number, replayed: number): Promise<number>
 			}),
 		});
 	}
-	producer.abort(new Error("route failed"));
+	hooks.abortGroup(producer, new Error("route failed"));
 	const start = performance.now();
 	await Promise.all(consumers.map((consumer) => consumer.readable()));
 	const elapsed = performance.now() - start;

@@ -15,11 +15,11 @@ import (
 // scale, so a tick such as 90 kHz survives a read and republish exactly.
 //
 // A scale-less track has no time, so there Scale is nil and Value is the frame's group key
-// (a datagram's sequence); build one with Unscaled. The zero Timestamp is Unscaled(0).
+// (a datagram's key); build one with Unscaled. The zero Timestamp is Unscaled(0).
 // Scale is a pointer, so == compares its address: compare two with reflect.DeepEqual.
 type Timestamp = ffi.MoqTimestamp
 
-// Unscaled is the scale-less timestamp at group key key, or a datagram's sequence.
+// Unscaled is the scale-less timestamp at group key key, or a datagram's key.
 func Unscaled(key uint64) Timestamp {
 	return Timestamp{Value: key}
 }
@@ -69,8 +69,8 @@ type Frame = ffi.MoqFrame
 // the frame's group key on a scale-less track).
 type FrameHeader = ffi.MoqFrameHeader
 
-// Datagram is a best-effort track datagram as received: sequence number, timestamp
-// (Unscaled at the sequence on a scale-less track), and payload.
+// Datagram is a best-effort track datagram: its timestamp key (a bare Unscaled key on a
+// scale-less track) and payload.
 type Datagram = ffi.MoqDatagram
 
 // DatagramInfo fixes a datagram track's publisher priority and optional timestamp scale.

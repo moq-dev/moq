@@ -203,28 +203,30 @@ async def test_viewers_watch_update_and_target():
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
         serve_task = asyncio.create_task(server.serve())
         try:
-            async with moq.Client(
-                f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
-                bind="127.0.0.1:0",
-                once=True,
-            ) as client:
-                session = client.session
-                assert session is not None
-                viewers = session.viewers()
-                viewer = viewers.watch(1_000_000)
-                # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
-                assert (viewer.rate() or 0) <= 1_000_000
-                viewer.update(500_000)
-                assert (viewer.rate() or 0) <= 500_000
-                viewers.set_target(0)
-                viewers.set_target(None)
-                # Past what a PROBE target carries: refused.
-                with pytest.raises(moq.Error.OutOfRange):
-                    viewers.watch(2**53)
-                with pytest.raises(moq.Error.OutOfRange):
-                    viewers.set_target(2**53)
-                session.cancel(0)
+            # The body closes with code 0, so the clean exit's drain reports that clean close.
+            with pytest.raises(moq.Error.Closed):
+                async with moq.Client(
+                    f"https://{server.local_addr}",
+                    tls=moq.ClientTls(insecure=True),
+                    bind="127.0.0.1:0",
+                    once=True,
+                ) as client:
+                    session = client.session
+                    assert session is not None
+                    viewers = session.viewers()
+                    viewer = viewers.watch(1_000_000)
+                    # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
+                    assert (viewer.rate() or 0) <= 1_000_000
+                    viewer.update(500_000)
+                    assert (viewer.rate() or 0) <= 500_000
+                    viewers.set_target(0)
+                    viewers.set_target(None)
+                    # Past what a PROBE target carries: refused.
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.watch(2**53)
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.set_target(2**53)
+                    session.cancel(0)
         finally:
             serve_task.cancel()
             try:
@@ -242,6 +244,45 @@ async def test_server_close_releases_port():
     # No retry: __aexit__ closed the socket, so this binds on the first try.
     async with moq.Server(addr, tls_generate=["localhost"]) as rebound:
         assert rebound.local_addr == addr
+
+
+@pytest.mark.parametrize("fail_during_handshake", [True, False])
+async def test_serve_reaps_session_tasks(monkeypatch, fail_during_handshake):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Request:
+        def __init__(self, fails: bool):
+            self.fails = fails
+
+        async def accept(self):
+            if self.fails and fail_during_handshake:
+                raise RuntimeError("handshake failed")
+            return self
+
+        async def closed(self):
+            if self.fails:
+                raise RuntimeError("session failed")
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+    async def requests(_server):
+        yield Request(fails=True)
+        yield Request(fails=False)
+        # Keep accepting until the second task is running and needs cancellation.
+        await started.wait()
+
+    errors: list[dict[str, object]] = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", errors.append)
+    monkeypatch.setattr(moq.Server, "__aiter__", requests)
+
+    await moq.Server().serve()
+
+    assert stopped.is_set(), "serve returned before its cancelled session task finished"
+    assert not errors
 
 
 async def test_nested_enter_is_refused():

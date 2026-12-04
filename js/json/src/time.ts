@@ -11,15 +11,12 @@ import * as Moq from "@moq/net";
 export function startsPast(track: Moq.Track.Producer, at: Moq.Time.Timestamp): boolean {
 	const largest = track.largest();
 	if (largest === undefined) return true;
-	let key = at.key;
-	if (key === undefined) {
-		const scale = track.timescale;
-		if (scale === undefined) return false;
-		// A scaled timestamp on a scale-less track is refused where the group opens.
-		if (scale === null) return true;
-		key = BigInt(Moq.Time.floorAt(at, scale));
-	}
-	return key > largest.group;
+	if (at.scale === undefined) return BigInt(at.value) > largest.group;
+	const scale = track.timescale;
+	if (scale === undefined) return false;
+	// A scaled timestamp on a scale-less track is refused where the group opens.
+	if (scale === null) return true;
+	return BigInt(Moq.Time.floorAt(at, scale)) > largest.group;
 }
 
 /**

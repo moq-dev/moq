@@ -62,7 +62,7 @@ fn tokio_client(
 			.expect("tokio runtime");
 		rt.block_on(async move {
 			let request =
-				web_transport_proto::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
+				moq_tokio::quic::web::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
 			let session = crate::support::web_connect(request, Default::default())
 				.await
 				.expect("connect");
@@ -152,16 +152,16 @@ fn webtransport_echo_end_to_end() {
 			assert_eq!(conn.protocol(), Some("h3"), "negotiated ALPN");
 
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
-			assert_eq!(request.url.path(), "/echo");
-			assert_eq!(request.url.query(), Some("token=abc"));
+			assert_eq!(request.request().url.path(), "/echo");
+			assert_eq!(request.request().url.query(), Some("token=abc"));
 			let debug = format!("{request:?}");
 			assert!(
 				debug.contains("/echo") && !debug.contains("token=abc"),
 				"query leaked: {debug}"
 			);
-			assert_eq!(request.protocols, [PROTO.to_string()]);
+			assert_eq!(request.request().protocols, [PROTO.to_string()]);
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			assert_eq!(session.protocol(), Some(PROTO), "negotiated subprotocol");
@@ -228,7 +228,7 @@ fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			kio::wait(|waiter| session.poll_closed(waiter)).await;
@@ -264,7 +264,7 @@ fn a_clean_finish_closes_a_stream() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut recv = kio::wait(|waiter| session.poll_accept_uni(waiter))
@@ -296,6 +296,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
+	let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
 	let client = tokio_client(format!("https://{}/acked", endpoint.local_addr()), |session| {
 		Box::pin(async move {
 			let mut recv = session.accept_uni().await.expect("accept uni");
@@ -306,6 +307,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 				read.extend_from_slice(&buf[..n]);
 			}
 			assert_eq!(read, PAYLOAD);
+			read_tx.send(()).expect("server waits");
 			session.closed().await;
 		})
 	});
@@ -314,7 +316,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut send = kio::wait(|waiter| session.poll_open_uni(waiter, Default::default()))
@@ -329,6 +331,11 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			)
 			.await;
 			assert!(matches!(acked, Ok(())), "{acked:?}");
+			// The ACK says the client's stack holds the payload, not that the client read it, and
+			// the reset below discards whatever it holds unread past the header.
+			within(&handle, "the client's read", read_rx)
+				.await
+				.expect("client read");
 
 			// The connection is driven on this thread, so nothing acknowledges this before the reset.
 			let written = SendStream::poll_write(&mut send, &kio::Waiter::noop(), b"more");
@@ -368,7 +375,7 @@ fn an_open_waits_only_for_stream_credit() {
 			.expect("tokio runtime");
 		rt.block_on(async move {
 			let request =
-				web_transport_proto::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
+				moq_tokio::quic::web::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
 			let mut transport = moq_tokio::quic::driver::transport::Config::default();
 			transport.limits.receive_window = std::num::NonZeroU64::new(16 * 1024);
 			let session = crate::support::web_connect(request, transport).await.expect("connect");
@@ -389,7 +396,7 @@ fn an_open_waits_only_for_stream_credit() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut first = kio::wait(|waiter| session.poll_open_uni(waiter, Default::default()))
@@ -458,7 +465,7 @@ fn a_stray_datagram_is_dropped() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let datagram = within(
@@ -505,7 +512,7 @@ fn an_unread_lease_holds_the_close_watch_off() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut recv = kio::wait(|waiter| session.poll_accept_uni(waiter))
@@ -560,7 +567,7 @@ fn lite_session_over_webtransport() {
 			.enable_time()
 			.build()
 			.expect("tokio runtime");
-		rt.block_on(moq_net::time::run(pub_driver));
+		rt.block_on(moq_net::clock::run(pub_driver));
 	});
 
 	let broadcast = pub_origin
@@ -585,14 +592,14 @@ fn lite_session_over_webtransport() {
 		Box::pin(async move {
 			assert_eq!(session.protocol(), Some(PROTO), "negotiated subprotocol");
 			let (sub_origin, sub_driver) = origin::Producer::new(origin::Config::default());
-			let driver = tokio::spawn(moq_net::time::run(sub_driver));
+			let driver = tokio::spawn(moq_net::clock::run(sub_driver));
 
 			let (moq, session_driver) = moq_net::Client::new()
 				.with_subscriber(sub_origin.clone())
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("connect");
-			tokio::spawn(moq_net::time::run(session_driver));
+			tokio::spawn(moq_net::clock::run(session_driver));
 
 			let bc = {
 				let consumer = sub_origin.consume();
@@ -618,7 +625,7 @@ fn lite_session_over_webtransport() {
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 			assert_eq!(&frame.payload[..], PAYLOAD);
 
-			moq.abort(moq_net::Error::Cancel);
+			moq.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			drop(sub_origin);
 			driver.await.expect("subscriber origin driver");
 		})
@@ -630,8 +637,8 @@ fn lite_session_over_webtransport() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			// The WebTransport equivalent of ALPN: pick the moq version.
-			let protocol = request.protocols.iter().find(|p| *p == PROTO).cloned();
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let protocol = request.request().protocols.iter().find(|p| *p == PROTO).cloned();
+			let mut response = moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}
@@ -639,7 +646,10 @@ fn lite_session_over_webtransport() {
 
 			let (session, driver) = moq_net::Server::new()
 				.with_publisher(&serve_origin)
-				.accept(moq_net::time::Instant::now(), moq_uring::transport::Local::new(session))
+				.accept(
+					moq_net::clock::Instant::now(),
+					moq_uring::transport::Local::new(session),
+				)
 				.await
 				.expect("accept");
 			let task_handle = handle.clone();
@@ -686,7 +696,7 @@ fn tokio_client_err(url: String) -> std::thread::JoinHandle<moq_tokio::quic::web
 			.expect("tokio runtime");
 		rt.block_on(async move {
 			let request =
-				web_transport_proto::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
+				moq_tokio::quic::web::ConnectRequest::new(url::Url::parse(&url).expect("url")).with_protocol(PROTO);
 			// The server answers by closing, so the failure has to arrive as
 			// that close. Waiting out the idle timeout would "fail" too, ten
 			// seconds later, which is what a peer sees when a close is
@@ -724,7 +734,9 @@ fn an_abandoned_handshake_closes_the_connection() {
 			let watch = conn.clone();
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let err = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol("never-offered"))
+				.respond(
+					moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol("never-offered"),
+				)
 				.await
 				.expect_err("a subprotocol the peer did not offer");
 			assert!(
@@ -784,9 +796,13 @@ fn a_rejection_reaches_the_peer() {
 		.block_on(async move {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
-			within(&handle, "the rejection to be delivered", request.reject(404))
-				.await
-				.expect("reject");
+			within(
+				&handle,
+				"the rejection to be delivered",
+				request.reject(http::StatusCode::NOT_FOUND),
+			)
+			.await
+			.expect("reject");
 		})
 		.expect("worker");
 
@@ -794,9 +810,7 @@ fn a_rejection_reaches_the_peer() {
 	assert!(
 		matches!(
 			&err,
-			moq_tokio::quic::web::Error::Handshake(moq_tokio::quic::web::HandshakeError::Connect(
-				web_transport_proto::ConnectError::WrongStatus(Some(status))
-			)) if *status == http::StatusCode::NOT_FOUND
+			moq_tokio::quic::web::Error::Handshake(moq_tokio::quic::web::HandshakeError::Status(404))
 		),
 		"got {err:?}"
 	);
@@ -811,8 +825,8 @@ fn a_rejection_refuses_non_error_statuses() {
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
 	let addr = endpoint.local_addr();
-	// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-	for status in [100, 200, 204, 302, 600, 99] {
+	// 600 is a valid HTTP status, but no error.
+	for status in [100, 200, 204, 302, 600] {
 		let client = tokio_client_err(format!("https://{addr}/nope"));
 		worker
 			.block_on(async {
@@ -820,7 +834,9 @@ fn a_rejection_refuses_non_error_statuses() {
 				let watch = conn.clone();
 				let request = quic::web::Request::accept(conn).await.unwrap();
 				assert!(matches!(
-					request.reject(status).now_or_never(),
+					request
+						.reject(http::StatusCode::from_u16(status).unwrap())
+						.now_or_never(),
 					Some(Err(quic::web::Error::Handshake(quic::web::HandshakeError::Status(_))))
 				));
 				watch.closed().await;
@@ -886,7 +902,7 @@ fn a_dropped_stream_carries_a_webtransport_code() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 
@@ -970,7 +986,7 @@ fn a_reset_stream_keeps_its_header() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 
@@ -1024,7 +1040,7 @@ fn a_stream_reset_before_its_header_fits_never_reaches_the_session() {
 			let mut transport = moq_tokio::quic::driver::transport::Config::default();
 			transport.limits.receive_window = std::num::NonZeroU64::new(16 * 1024);
 			let request =
-				web_transport_proto::ConnectRequest::new(url::Url::parse(&format!("https://{addr}/")).unwrap())
+				moq_tokio::quic::web::ConnectRequest::new(url::Url::parse(&format!("https://{addr}/")).unwrap())
 					.with_protocol(PROTO);
 			let session = crate::support::web_connect(request, transport).await.expect("connect");
 
@@ -1046,7 +1062,7 @@ fn a_stream_reset_before_its_header_fits_never_reaches_the_session() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 
@@ -1237,7 +1253,6 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 				.await
 				.expect("dial");
 			let conn = server.accept().await.expect("accept");
-			let watch = conn.clone();
 
 			let mut control = peer.open_uni(Default::default()).await.expect("control stream");
 			let mut settings = web_transport_proto::Settings::default();
@@ -1310,10 +1325,6 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 				"{read:?}"
 			);
 			let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-			match std::pin::pin!(control.closed()).poll(&mut cx) {
-				std::task::Poll::Pending => {}
-				other => panic!("the control stream was stopped: {other:?}"),
-			}
 			let mut response = Vec::new();
 			let consumed = loop {
 				read_more(&mut connect_recv, &mut response).await;
@@ -1350,12 +1361,21 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 					reason: CLOSE_REASON.to_string(),
 				}
 			);
-			assert_eq!(
-				watch.stats().frame_tx.stop_sending,
-				2,
-				"a QPACK or unclassified stream was stopped"
-			);
-			drop((qpack, stalled));
+			// Any stop of these would have been sent with the two above, long
+			// before the capsule. Checked on the peer rather than by counting
+			// the server's STOP_SENDING frames, which includes loss probes'
+			// resends whenever an ACK runs late.
+			for (what, stream) in [
+				("control", &control),
+				("CONNECT", &connect_send),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
+				match std::pin::pin!(stream.closed()).poll(&mut cx) {
+					std::task::Poll::Pending => {}
+					other => panic!("the {what} stream was stopped: {other:?}"),
+				}
+			}
 		})
 		.expect("worker");
 }

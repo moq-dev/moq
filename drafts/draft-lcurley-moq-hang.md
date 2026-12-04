@@ -326,7 +326,7 @@ type TextSchema = {
 }
 
 type TextConfig = {
-  "format": "vtt" | "ttml" | "utf8" | string,
+  "format": "vtt" | "ttml" | "utf8" | "transcript" | string,
   "role": "subtitle" | "caption" | string | undefined,
   "lang": string | undefined,
   // plus CommonExtensions except bitrate and enabled
@@ -337,11 +337,37 @@ type TextConfig = {
   - `vtt`: self-contained W3C WebVTT segment with absolute cue times; cue start MUST match the frame timestamp.
   - `ttml`: complete W3C IMSC1 TTML document in the `media` time base clipped to the frame; `body` begin MUST match the frame timestamp and `body` end bounds presentation.
   - `utf8`: raw UTF-8 cue displayed from its frame timestamp until the next cue (empty payload clears).
+  - `transcript`: one UTF-8 JSON segment revision per frame ({{transcript}}).
 - `role`: `"subtitle"` (default) or `"caption"`. Unrecognized values MUST NOT be rejected: treat as `"subtitle"` while preserving verbatim on republish.
 - `lang`: BCP-47 {{!RFC5646}} language tag (disambiguate duplicates with `label`).
 
 Each frame's container timestamp is the authoritative cue start time; every frame is self-contained, so groups MAY hold multiple frames.
 An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing, refusing unrepresentable text packaging or missing codecs rather than guessing or dropping tracks.
+
+### Transcript {#transcript}
+
+A group spans one utterance, from speech onset to the silence that ends it. Silence lies between groups. The publisher SHOULD declare the media max age of 30 seconds.
+Each frame replaces the preceding revision of the same segment in that group. A publisher MUST NOT revise a final segment. When identifying speakers, a publisher splits final segments at speaker changes.
+
+~~~
+{
+  "id": 41, "final": true, "start": 12.48, "end": 12.70,
+  "lang": "en", "speaker": 0, "text": "like a",
+  "words": [
+    {"text": "like", "start": 12.48, "end": 12.61, "confidence": 0.98},
+    {"text": "a", "start": 12.62, "end": 12.70}
+  ],
+  "entities": [{"label": "phrase", "value": "like a", "words": {"start": 0, "end": 2}}]
+}
+~~~
+
+The required members are a nonnegative integer segment `id`, boolean `final`, string `text`, and `start` and `end` in nonnegative seconds on the source broadcast clock. No word or segment ends before its start. The frame timestamp carries `start`.
+A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds. Without it, watch allows three seconds.
+
+Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
+Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
+Each entity has string `label` and `value`, a `words` object, and optional `confidence` in the same range.
+An entity's `words.start` and `words.end` are integer word indices, not seconds. Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= words.start < words.end <= n`, where `n` is the segment's word count.
 
 ## Data Tracks {#data}
 Non-media application tracks are split by payload encoding into `json` (UTF-8 JSON values) and `binary` (opaque bytes):
@@ -436,7 +462,8 @@ type ViewerRendition = {
   arrival?: { timestamp: number, wall: number },
 }
 type Transport = {
-  rtt?: number, rate?: number, lostBytes?: number, lostPackets?: number, age?: number,
+  rtt?: number, rate?: number, lostBytes?: number, lostPackets?: number,
+  sentBytes?: number, uptime?: number, age?: number,
 }
 ~~~
 
@@ -447,7 +474,7 @@ Rules:
 - Renditions are keyed by the soliciting catalog's unique rendition IDs (even for referenced broadcasts).
 - `frames`/`bytes` count cumulative media payload frames and bytes sent (publisher) or received (viewer); publisher `keyframes` counts sent keyframes and `skipped` frames skipped before sending; viewer `decoded`, `late`, and `errors` count decoded frames, frames too late for playout, and decode errors.
 - `stalls` counts playout stalls, `stalled` is cumulative stalled duration, and `underruns` counts audio buffer underruns; `bitrate` is the latest target encoder bitrate; `arrival` pairs the newest received media timestamp with its arrival wall time.
-- `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate`, cumulative loss counters `lostBytes`/`lostPackets`, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
+- `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate` in the direction the reported media crosses the connection (a publisher's send rate, a viewer's receive rate), cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
 - MSF conversion carries neither `stats` nor `echo`.
 
 
@@ -575,6 +602,8 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Added `transport.sentBytes` and `transport.uptime`.
+- `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.
@@ -594,6 +623,7 @@ This document has no IANA actions.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
 - Fixed a track's identity for its name ({{identity}}); every other field updates in place.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
+- Added the `transcript` text format ({{transcript}}).
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.
 - Added optional `bitrate`, `jitter`, and `delay` fields to `json` and `binary` track entries.
 - Replaced the live-edge floor with non-overlapping group spans and open-GOP continuation rules.

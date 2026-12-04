@@ -45,6 +45,17 @@ pub use producer::{Finished, Guard, Producer};
 pub(crate) use source::{ExportSource, Resume};
 pub use writer::Writer;
 
+// Every use of a producer's catalog rendition goes through `&mut self`, so a `!Sync` rendition
+// would cost these their `Sync` for nothing.
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	assert_sync::<fmp4::Import>();
+	assert_sync::<mkv::Import>();
+	assert_sync::<flv::Import>();
+	assert_sync::<ts::Import>();
+};
+
 /// The media role that determines how a container represents frame durations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -58,8 +69,10 @@ pub enum Kind {
 
 /// One item of a [`Consumer`] read, in delivery order.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Read {
 	/// A media frame from `group`.
+	#[non_exhaustive]
 	Frame {
 		/// The group's sequence number. Only equality means anything: numbers may skip.
 		group: u64,
@@ -71,6 +84,7 @@ pub enum Read {
 	/// state that media built. Joining mid-track is not a gap: nothing was read before it.
 	///
 	/// The span is an upper bound, and `timestamp` is in the scale of the item that follows.
+	#[non_exhaustive]
 	Gap {
 		/// The furthest presentation point already read. Without a per-frame duration this
 		/// is the last frame's timestamp, one frame early.
@@ -82,6 +96,7 @@ pub enum Read {
 	/// finished. Frames that follow from the same `group` are the stopped encoder's final
 	/// packets (an audio codec's drain), whose output at or past `end` is padding. The next
 	/// group starts fresh.
+	#[non_exhaustive]
 	End {
 		/// The group's sequence number. Only equality means anything: numbers may skip.
 		group: u64,

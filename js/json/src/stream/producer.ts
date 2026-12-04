@@ -1,5 +1,5 @@
 import type * as Moq from "@moq/net";
-import { Error as NetError } from "@moq/net";
+import { Errors as NetError } from "@moq/net";
 
 import { frameTime } from "../time.ts";
 import { type Config as CodecConfig, Encoder, type Pending } from "./encoder.ts";
@@ -90,12 +90,11 @@ export class Producer<T> {
 		if (this.#closed) return;
 		const abort = err instanceof Error ? err : new Error(String(err));
 
-		// Close the group with the same error first. A consumer that already pulled it holds its own
-		// handle, which the track's close no longer reaches, so dropping ours would leave a reader
-		// sitting in the group with a generic error instead of the failure that ended the log.
-		this.#group?.abort(abort);
-		this.#group = undefined;
+		// The track's abort ends the open group with `abort`, so its readers see the cause; the
+		// group's own abort after it only covers a copy the track no longer reaches.
 		this.#track.abort(abort);
+		this.#group?.abort();
+		this.#group = undefined;
 		this.#closed = true;
 	}
 

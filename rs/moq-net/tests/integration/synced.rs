@@ -160,8 +160,8 @@ async fn a_redial_syncs_once_its_claims_are_in() {
 		BTreeSet::from(["a".to_string()])
 	);
 
-	first.client.abort(moq_net::Error::Cancel);
-	first.server.abort(moq_net::Error::Cancel);
+	first.client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	first.server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let gone = kio::clock::timeout(SETTLE, async {
 		loop {
 			let event = announced.next().await.expect("the cursor stays open");

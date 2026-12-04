@@ -2,6 +2,7 @@
 import { Duration } from "@moq/clock";
 import { type Group, Time, Track, Varint } from "@moq/net";
 import { Signal } from "@moq/signals";
+import { hooks } from "../../net/src/internal.ts";
 import { Consumer, type Delay } from "../src/container/consumer.ts";
 import { Format } from "../src/container/legacy.ts";
 
@@ -61,9 +62,9 @@ function open(track: Track.Producer, delay: Signal<Delay>): Player {
 // be decoded before the next lands. A decoded frame always changes some buffered range.
 // Open group `index` on `track` with its first frame. Groups land in key order, so a dense one is
 // appended, skipping the keys before it, as a live publisher does; a sparse one leaves them
-// unknown, as a gap.
+// unknown, as a gap, which only the internal create without a `Requests` handle does.
 function create(track: Track.Producer, index: number, sparse: boolean): Group.Producer {
-	return sparse ? track.createGroup(wire(index, 0)) : track.appendGroup(wire(index, 0));
+	return sparse ? hooks.createGroup(track, wire(index, 0)) : track.appendGroup(wire(index, 0));
 }
 
 // Open group `index` on every track, once each player has buffered its first frame.

@@ -107,7 +107,7 @@ async function read(
 						entry.at = performance.now() - started;
 					} catch (err) {
 						entry.error = String(err);
-						if (err instanceof Moq.Error.Stream && err.code === Moq.StreamCode.Old) return;
+						if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.Old) return;
 						entry.stopped = true;
 						if (plan.fetch) entry.fetched = await fetch(consumer, group.start);
 					}
@@ -136,7 +136,7 @@ async function fetch(consumer: Moq.Track.Consumer, sequence: bigint): Promise<st
 				frames.push(frame);
 			}
 		} catch (err) {
-			if (err instanceof Moq.Error.Stream && err.code === Moq.StreamCode.TooFarBehind) continue;
+			if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.TooFarBehind) continue;
 			return `${frames.length} frames, then ${err}`;
 		}
 	}

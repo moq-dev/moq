@@ -187,6 +187,10 @@ pub struct Decoder {
 impl Decoder {
 	/// Build a decoder for the catalog's video config.
 	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
 	/// A codec or description this build cannot decode is
 	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
 	/// refused because its device cannot decode it. When any of them failed to open
@@ -758,7 +762,7 @@ mod tests {
 	#[tokio::test]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
 		let mut source_catalog =
 			moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), moq_mux::catalog::Config::default())

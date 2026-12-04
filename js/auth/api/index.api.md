@@ -147,14 +147,17 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	mounts: ZodMiniOptional<ZodMiniRecord<ZodMiniString<string>, ZodMiniString<string>>>;
 	peer: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	publish: ZodMiniOptional<ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
+		exclude_hidden: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 		path: ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>;
-		rate: ZodMiniNumber<number>;
+		rate: ZodMiniOptional<ZodMiniNumber<number>>;
 	}, $strict>]>, ZodMiniTransform<string[] | {
+		exclude_hidden?: string[] | undefined;
 		path: string[];
-		rate: number;
+		rate?: number | undefined;
 	}, string[] | {
+		exclude_hidden?: string[] | undefined;
 		path: string[];
-		rate: number;
+		rate?: number | undefined;
 	}>>>;
 	revalidate: ZodMiniOptional<ZodMiniInt>;
 	root: ZodMiniOptional<ZodMiniString<string>>;
@@ -176,8 +179,9 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | {
+		exclude_hidden?: string[] | undefined;
 		path: string[];
-		rate: number;
+		rate?: number | undefined;
 	} | undefined;
 	revalidate?: number | undefined;
 	root?: string | undefined;
@@ -193,8 +197,9 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | {
+		exclude_hidden?: string[] | undefined;
 		path: string[];
-		rate: number;
+		rate?: number | undefined;
 	} | undefined;
 	revalidate?: number | undefined;
 	root?: string | undefined;
@@ -733,6 +738,22 @@ export type PublicKey = Omit<AsymmetricKey, "d" | "p" | "q" | "dp" | "dq" | "qi"
 export interface PublicKeySet {
 	keys: PublicKey[];
 }
+
+export type Publish = infer<typeof PublishSchema>;
+
+export const PublishSchema: ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
+	exclude_hidden: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+	path: ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>;
+	rate: ZodMiniOptional<ZodMiniNumber<number>>;
+}, $strict>]>, ZodMiniTransform<string[] | {
+	exclude_hidden?: string[] | undefined;
+	path: string[];
+	rate?: number | undefined;
+}, string[] | {
+	exclude_hidden?: string[] | undefined;
+	path: string[];
+	rate?: number | undefined;
+}>>;
 
 export type Refusal = infer<typeof RefusalSchema>;
 

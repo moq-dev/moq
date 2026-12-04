@@ -197,7 +197,7 @@ struct FlvTrack {
 	source: ExportSource,
 	/// A frame read before the header went out, with the bill of the source it was read from.
 	pending: Option<(crate::jitter::Arrival<Frame>, Bill)>,
-	/// When the source was last empty, bounding the next frame's arrival.
+	/// When the source was last empty, before which no frame it holds can have landed.
 	empty: kio::clock::Instant,
 	read: Read,
 	/// The FLV payload shape (legacy CodecID vs enhanced FourCC) to mux this
@@ -341,6 +341,7 @@ impl FlvTrack {
 			crate::jitter::Arrival {
 				arrived,
 				read,
+				deadline_floor: None,
 				decode: moq_net::Timestamp::from_millis(u64::from(timestamp))?.try_into()?,
 				restart,
 				sync,
@@ -543,8 +544,8 @@ impl<S: Stream> Export<S> {
 							}
 							event => event?,
 						};
-						let frame = match event {
-							Poll::Ready(Some(Event::Frame { frame, .. })) => frame,
+						let (frame, landed) = match event {
+							Poll::Ready(Some(Event::Frame { frame, arrived })) => (frame, arrived),
 							// A group that ended or was cut short holds frames no later one can precede.
 							Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
 								track.release((kind, index), None, self.shift, true, &mut self.jitter)?;
@@ -565,8 +566,9 @@ impl<S: Stream> Export<S> {
 							continue;
 						}
 						let arrival = crate::jitter::Arrival {
-							arrived: track.empty,
+							arrived: landed.max(track.empty),
 							read: kio::clock::now(),
+							deadline_floor: None,
 							decode: frame.timestamp.try_into()?,
 							restart: track.source.markers(),
 							sync: kind == 1 || frame.keyframe,
@@ -1146,10 +1148,10 @@ fn ensure_legacy(container: &Container, kind: &'static str, name: &str) -> crate
 			container: "cmaf".to_string(),
 		}
 		.into()),
-		Container::Unknown(unknown) => Err(Error::UnsupportedContainer {
+		other => Err(Error::UnsupportedContainer {
 			kind,
 			name: name.to_string(),
-			container: unknown.kind().to_string(),
+			container: crate::error::container_kind(other),
 		}
 		.into()),
 	}

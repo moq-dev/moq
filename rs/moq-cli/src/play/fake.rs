@@ -124,6 +124,7 @@ impl Speaker for Recorder {
 			// A real sink's ring starts out holding its latency in silence, which is
 			// why the first sample written sounds that much later.
 			end: Instant::now().saturating_add(input.latency),
+			underruns: 0,
 		})
 	}
 }
@@ -157,6 +158,8 @@ pub(super) struct FakeSink {
 	queued: Duration,
 	/// When everything written so far has played.
 	end: Instant,
+	/// What [`Sink::stats`] reports as underruns, which a test sets.
+	pub(super) underruns: u64,
 }
 
 impl Sink for FakeSink {
@@ -250,6 +253,12 @@ impl Sink for FakeSink {
 		None
 	}
 
+	fn stats(&self) -> moq_audio::playback::Stats {
+		let mut stats = moq_audio::playback::Stats::default();
+		stats.underruns = self.underruns;
+		stats
+	}
+
 	fn buffered(&self) -> Duration {
 		if let Some(prime) = self.prime {
 			prime
@@ -297,6 +306,28 @@ impl Drop for FakeSink {
 			played.from < played.to
 		});
 	}
+}
+
+#[cfg(test)]
+/// Create `frame`'s group on `track` after a group the source lost just past the newest: the
+/// starts below it read as lost to a reader, where a created group alone would leave them to
+/// the next append to skip.
+pub(super) fn create_after_loss(
+	track: &moq_net::track::Producer,
+	frame: moq_net::frame::Frame,
+) -> moq_net::group::Producer {
+	let from = track.largest().map_or(0, |largest| largest.group + 1);
+	let writer = track.requests();
+	let group = writer.create_group(frame).unwrap();
+	if from < group.start {
+		let scale = track.info().timescale.expect("a timed track");
+		let lost = moq_net::Timestamp::new(from, scale).unwrap();
+		let lost = writer
+			.create_group(moq_net::frame::Frame::new(lost, bytes::Bytes::new()))
+			.unwrap();
+		writer.drop_groups(lost.start..lost.start + 1);
+	}
+	group
 }
 
 #[cfg(test)]

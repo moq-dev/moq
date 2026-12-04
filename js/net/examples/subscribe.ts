@@ -24,7 +24,7 @@ async function main() {
 				frame = await group.readString();
 			} catch (err) {
 				// The publisher reset the group. The code reads the same way on every transport.
-				if (err instanceof Moq.Error.Stream) {
+				if (err instanceof Moq.Errors.Stream) {
 					console.warn("group reset with code", err.code);
 					break;
 				}

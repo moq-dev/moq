@@ -355,8 +355,8 @@ fn run(step: Step, world: &Rc<RefCell<World>>, log: &Shared) {
 		Step::Close(close) => {
 			let pair = world.second.take().expect("closed once");
 			match close {
-				Close::Publisher => pair.client.abort(Error::Cancel),
-				Close::Relay => pair.server.abort(Error::Cancel),
+				Close::Publisher => pair.client.abort(Error::Stream(moq_net::StreamError::Cancel)),
+				Close::Relay => pair.server.abort(Error::Stream(moq_net::StreamError::Cancel)),
 				Close::Drop => drop(pair),
 			}
 		}

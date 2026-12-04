@@ -64,6 +64,7 @@ test("a screen share publishes only while joined", async () => {
 		local.screen.enabled.set(true);
 		screen.out.state.set({ kind: "live", media: { video: {} } });
 		await flush();
+		expect(broadcasts.camera).not.toHaveProperty("flip", true);
 		expect(broadcasts.camera.enabled.peek()).toBe(false);
 		expect(broadcasts.screen.enabled.peek()).toBe(false);
 		expect(screenEncoders()).toEqual([false, false, false]);

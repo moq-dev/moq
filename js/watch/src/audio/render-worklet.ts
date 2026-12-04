@@ -1,6 +1,6 @@
-import { ComfortNoise } from "./comfort";
-import type { Message, Reading, State } from "./render";
-import { AudioRingBuffer } from "./ring-buffer";
+import { ComfortNoise } from "./comfort.ts";
+import type { Message, Reading, State } from "./render.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 // Samples to fade over when playback stops or resumes short of a full quantum. A shortfall
 // otherwise steps straight to silence and back, which is an audible click on every underrun.

@@ -109,7 +109,7 @@ impl axum::extract::connect_info::Connected<Peer> for SocketAddr {
 pub(crate) struct Listener {
 	inner: TcpListener,
 	health: Health,
-	admission: Option<moq_net::server::Admission>,
+	admission: Option<moq_tokio::server::Admission>,
 }
 
 impl Listener {
@@ -118,7 +118,7 @@ impl Listener {
 	pub(crate) fn new(
 		listener: std::net::TcpListener,
 		health: Health,
-		admission: Option<moq_net::server::Admission>,
+		admission: Option<moq_tokio::server::Admission>,
 	) -> io::Result<Self> {
 		Ok(Self {
 			inner: TcpListener::from_std(listener)?,
@@ -132,7 +132,7 @@ impl Listener {
 pub(crate) struct Config {
 	pub health: Health,
 	/// Count public web sockets from TCP accept through their first request.
-	pub admission: Option<moq_net::server::Admission>,
+	pub admission: Option<moq_tokio::server::Admission>,
 	pub timeout: Option<std::time::Duration>,
 }
 

@@ -162,7 +162,7 @@ async fn a_start_group_arrives_whole() {
 						let published = publish(info);
 						let mut group = published
 							.track
-							.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
+							.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
 							.unwrap();
 						write(&mut group, 1..head);
 						let mut fixture = relay(

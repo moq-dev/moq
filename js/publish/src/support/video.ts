@@ -1,5 +1,5 @@
 import * as Util from "@moq/hang/util";
-import type { Codec } from "./index";
+import type { Codec } from "./index.ts";
 
 /** Whether the browser reliably distinguishes hardware from software encoding. */
 export function hardwareReliable(): boolean {

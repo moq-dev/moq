@@ -489,12 +489,12 @@ impl MoqBroadcastProducer {
 /// after the last of them drops, which the pool's periodic sweep bounds.
 struct PoolDriver(moq_net::cache::PoolWeak);
 
-impl moq_net::time::Driver for PoolDriver {
+impl moq_net::clock::Driver for PoolDriver {
 	fn poll(
 		&mut self,
-		now: moq_net::time::Instant,
+		now: moq_net::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 		let pool = self.0.upgrade().ok_or(moq_net::Error::Closed)?;
 		Ok(pool.poll(now, waiter))
 	}
@@ -571,6 +571,49 @@ impl MoqTrackRequests {
 			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
 			.await?;
 		Ok(Some(Arc::new(MoqFill::new(fill))))
+	}
+
+	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it,
+	/// below the newest group or not: for out-of-order or replayed tracks.
+	///
+	/// A group below it the track never produced stays owed while this handle (or another) lives,
+	/// so a reader waits on it; once the last handle is cancelled or released, those groups are
+	/// skipped. A group already skipped is refused.
+	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
+		let group = self
+			.reads
+			.peek(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))
+			.ok_or(MoqError::Cancelled)??;
+		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
+	}
+
+	/// Declare that groups `start` up to the exclusive `end` will never be produced, below the
+	/// newest group or not.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
+	/// final: creating a group there is then refused. A group already finished keeps what it is,
+	/// and one still being written ends skipped.
+	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.skip_groups(start..end))
+			.ok_or(MoqError::Cancelled)
+	}
+
+	/// Declare that groups `start` up to the exclusive `end` will not be produced by this
+	/// publisher, below the newest group or not: each drops as not found.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
+	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
+	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
+	/// again. A group already written keeps what it is.
+	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.drop_groups(start..end))
+			.ok_or(MoqError::Cancelled)
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -961,35 +1004,6 @@ impl MoqTrackProducer {
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
-	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it.
-	///
-	/// Use this for out-of-order or replayed tracks: unlike [`append_group`](Self::append_group),
-	/// it declares nothing below it skipped. There is no local grace timer, so empty gaps between
-	/// non-contiguous groups must be settled explicitly with
-	/// [`MoqGroupProducer::finish_at`] or [`skip_groups`](Self::skip_groups) (or use
-	/// [`append_group`](Self::append_group) for in-order sparse tracks).
-	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
-		let _guard = crate::ffi::enter();
-		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		let group = raw.create_group(Frame::new(timestamp, frame.payload))?;
-		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
-	}
-
-	/// Declare that groups `start` up to the exclusive `end` will never be produced.
-	///
-	/// Readers waiting on them move past without ending, and a relay forwards the skip. A
-	/// skip is final: creating a group there is then refused. A group already written keeps
-	/// what it is. [`append_group`](Self::append_group) skips the gap below it on its own.
-	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		raw.skip_groups(start..end);
-		Ok(())
-	}
-
 	/// Write `frame` as a single-frame group.
 	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
@@ -1089,11 +1103,8 @@ enum GroupPhase {
 impl Drop for MoqGroupProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		if let GroupPhase::Writing(group) = std::mem::take(self.inner.get_mut())
-			&& group.poll_closed(&kio::Waiter::noop()).is_pending()
-		{
-			let _ = group.abort(moq_net::Error::Dropped);
-		}
+		// An unfinished group is given up for now, as an explicit abort does.
+		drop(std::mem::take(self.inner.get_mut()));
 	}
 }
 
@@ -1203,15 +1214,40 @@ impl MoqGroupProducer {
 		Ok(())
 	}
 
-	/// Abort this group with an application error code.
-	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
+	/// Give up this copy of the group for now: its readers end with a cancel, and a reader still
+	/// owed it asks the track's requests for it again. A finished group only releases this
+	/// handle: the cache keeps it as long as its policy does. Use [`skip`](Self::skip) for a
+	/// group that will never exist.
+	pub fn abort(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let err = moq_net::Error::App(error_code);
-		match std::mem::take(&mut *self.inner.lock()) {
-			GroupPhase::Writing(group) => group.abort(err)?,
-			GroupPhase::Finished(group) => group.abort(err)?,
+		// Taken before ending it, so a call the abort wakes inline can lock the phase.
+		let phase = std::mem::take(&mut *self.inner.lock());
+		match phase {
+			GroupPhase::Writing(group) => group.abort(),
+			GroupPhase::Finished(_) => {}
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
+		Ok(())
+	}
+
+	/// Give up the group for good: it will never be produced. Its readers end with a skip, and
+	/// creating it again is refused. A finished group was produced after all, so it is refused
+	/// with `Closed`.
+	pub fn skip(&self) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		// Taken before ending it, so a call the skip wakes inline can lock the phase.
+		let group = {
+			let mut guard = self.inner.lock();
+			match std::mem::take(&mut *guard) {
+				GroupPhase::Writing(group) => group,
+				GroupPhase::Finished(group) => {
+					*guard = GroupPhase::Finished(group);
+					return Err(MoqError::Closed);
+				}
+				GroupPhase::Closed => return Err(MoqError::Closed),
+			}
+		};
+		group.skip();
 		Ok(())
 	}
 }
@@ -1233,7 +1269,7 @@ mod metadata_tests {
 		drop(binding);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(moq_net::Error::Dropped))
+			std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 	}
 
@@ -1310,7 +1346,7 @@ mod metadata_tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
 			.unwrap();
 		let consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
@@ -1318,7 +1354,7 @@ mod metadata_tests {
 		assert_eq!(consumer.end(), Some(20));
 
 		let bad = track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
 			.unwrap();
 		let binding = MoqGroupProducer::from_inner(bad);
 		assert!(binding.finish_at(25).is_err());

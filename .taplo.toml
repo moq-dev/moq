@@ -1,8 +1,10 @@
-# Skip vendored, build, and scratch trees (c/moq/build links into target/) so `taplo format` doesn't recurse into them.
+# Skip vendored, build, scratch, and nested worktree files (c/moq/build links into target/).
 # `cargo hakari` owns the workspace-hack's formatting; `just rs lint` checks it.
 exclude = [
     "**/node_modules/**",
     "**/target/**",
+    "**/.worktrees/**",
+    "**/.claude/worktrees/**",
     "c/moq/build/**",
     "**/dist/**",
     "**/.venv/**",

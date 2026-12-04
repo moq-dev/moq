@@ -25,7 +25,7 @@ import {
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { finalKey, hiddenBelow, hooks } from "../internal.ts";
+import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -663,7 +663,9 @@ export class Subscriber {
 							if (initial > 0) initial -= 1;
 							if (released) break;
 
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 							const params = entry.params ?? {};
 							const held = live.get(path);
 
@@ -691,7 +693,9 @@ export class Subscriber {
 						} else if (msgType === SubscribeNamespaceEntryDone.id) {
 							const entry = await SubscribeNamespaceEntryDone.decode(framed.reader, version);
 							if (released) break;
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 
 							const held = live.get(path);
 							live.delete(path);
@@ -1965,10 +1969,7 @@ export class Subscriber {
 			return producer;
 		};
 		// A group that will never arrive whole is dropped, so readers stop owing it.
-		const dropHeadless = () =>
-			hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, {
-				error: new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
-			});
+		const dropHeadless = () => hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, dropHole());
 		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
 		// object past the group's final one makes the track malformed.
 		const last = async () => {
@@ -2163,13 +2164,13 @@ export class Subscriber {
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
-				producer?.abort(e);
+				if (producer) hooks.abortGroup(producer, e);
 				track.abort(e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().abort(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}
@@ -2432,16 +2433,13 @@ export class Subscriber {
 				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
-				`dropping a datagram whose sequence is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,
 			);
 			return;
 		}
 		try {
-			binding.producer.insert({
-				sequence: datagram.groupId,
-				timestamp,
-				payload: datagram.body.payload,
-			});
+			// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+			hooks.writeDatagramWire(binding.producer, { timestamp, payload: datagram.body.payload }, datagram.groupId);
 		} catch (err) {
 			console.debug(`dropping a datagram the track refused: ${reason(err)}`);
 		}

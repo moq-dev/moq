@@ -5,17 +5,17 @@ import { Timestamp } from "../src/time.ts";
 const payload = new Uint8Array(1024);
 async function measure(tracks: number, readers: number): Promise<{ join: number; delivery: number }> {
 	const joining = performance.now();
-	const producers = Array.from({ length: tracks }, () => new Producer("bench").accept());
+	const producers = Array.from({ length: tracks }, () => new Producer("bench", {}));
 	const consumers = producers.map((producer) => Array.from({ length: readers }, () => producer.consume()));
 	const stalled = producers.map((producer) => producer.consume());
 	const join = ((performance.now() - joining) * 1e6) / (tracks * (readers + 1));
 	const start = performance.now();
 	for (let i = 0; i < 256; i++) {
 		for (const [index, producer] of producers.entries()) {
-			// A scale-less datagram's timestamp is its sequence.
-			producer.append(Timestamp.unscaled(i), payload);
+			// A scale-less datagram's timestamp is its bare key.
+			producer.write({ timestamp: Timestamp.unscaled(i), payload });
 			for (const consumer of consumers[index]) {
-				if ((await consumer.recv())?.sequence !== BigInt(i)) throw new Error("missing datagram");
+				if ((await consumer.recv())?.timestamp.value !== i) throw new Error("missing datagram");
 			}
 		}
 	}

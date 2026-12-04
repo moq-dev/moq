@@ -625,9 +625,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -737,7 +736,7 @@ impl Config {
 	/// Returns the configured versions, defaulting to all if none specified.
 	pub fn versions(&self) -> moq_net::Versions {
 		if self.version.is_empty() {
-			moq_net::Versions::all()
+			moq_net::Versions::default()
 		} else {
 			moq_net::Versions::from(self.version.clone())
 		}

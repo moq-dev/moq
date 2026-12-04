@@ -324,7 +324,7 @@ impl Listening {
 			None => Poll::Pending,
 		}) {
 			Poll::Ready(Ok(err)) => Poll::Ready(err),
-			Poll::Ready(Err(_)) => Poll::Ready(Error::Cancel),
+			Poll::Ready(Err(_)) => Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			Poll::Pending => Poll::Pending,
 		}
 	}
@@ -795,7 +795,7 @@ impl Subscriber {
 					let done = body.message::<ietf::PublishDone>(self.version)?;
 					let end = listing_end(&done, self.version);
 					held.ended = Some(end.clone());
-					return Poll::Ready(Err(end.err().unwrap_or(Error::NotFound)));
+					return Poll::Ready(Err(end.err().unwrap_or(Error::Stream(crate::StreamError::NotFound))));
 				}
 				_ => return Poll::Ready(Err(Error::UnexpectedMessage)),
 			}
@@ -1020,8 +1020,8 @@ impl SubscribeTracks {
 					};
 					// The request never reached the peer whole, so it holds nothing to wait on.
 					if !writer.is_flushed() {
-						reader.abort(&Error::Cancel);
-						writer.abort(&Error::Cancel);
+						reader.abort(&Error::Stream(crate::StreamError::Cancel));
+						writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						return Poll::Ready(Ok(()));
 					}
 					let writer = match request_stream::fin_cancels(this.version) {
@@ -1031,7 +1031,7 @@ impl SubscribeTracks {
 							Some(writer)
 						}
 						false => {
-							writer.abort(&Error::Cancel);
+							writer.abort(&Error::Stream(crate::StreamError::Cancel));
 							None
 						}
 					};
@@ -1500,7 +1500,7 @@ impl Watch {
 			true => {
 				let _ = upstream.stream.writer.finish();
 			}
-			false => upstream.stream.writer.abort(&Error::Cancel),
+			false => upstream.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}
 		// A failed upstream fails the copy, as it would while forwarding. TRACK_ENDED leaves it
 		// idle: the end is past groups it never saw, so a returning reader's SUBSCRIBE learns
@@ -1835,7 +1835,7 @@ mod tests {
 		let (tasks, mut task_set) = TaskSet::new();
 		let driver = kio::clock::sim::spawn(async move { kio::wait(|waiter| task_set.poll(waiter)).await });
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -2166,7 +2166,10 @@ mod tests {
 	async fn another_publish_done_fails_the_listing() {
 		let version = Version::Draft22;
 		for (status, expected) in [
-			(ietf::PublishDoneStatus::Unauthorized, Error::Unauthorized),
+			(
+				ietf::PublishDoneStatus::Unauthorized,
+				Error::Stream(crate::StreamError::Unauthorized),
+			),
 			(ietf::PublishDoneStatus::InternalError, Error::Remote(0)),
 		] {
 			let mut h = harness(version);
@@ -2562,7 +2565,7 @@ mod tests {
 				}
 				"reset" => {
 					let Stream { writer, reader } = listing;
-					writer.abort(&Error::Cancel);
+					writer.abort(&Error::Stream(crate::StreamError::Cancel));
 					settle().await;
 					Some(reader)
 				}

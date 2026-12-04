@@ -334,6 +334,46 @@ class SelectTest(unittest.TestCase):
             ).stdout.split()
         self.assertEqual(found, ["attr", "bare", "build", "macro", "manifest", "nested", "os", "split", "triple"])
 
+    def test_has_lib_matches_a_selection_that_cargo_can_lint_as_a_library(self):
+        script = (ROOT / "sh/rs/select.sh").read_text()
+        function = re.search(r"^has_lib\(\) \{\n.*?^\}\n", script, re.M | re.S).group(0)
+
+        def package(name, *kinds):
+            return {"name": name, "targets": [{"kind": [kind]} for kind in kinds]}
+
+        metadata = json.dumps(
+            {
+                "packages": [
+                    package("lib", "lib"),
+                    package("ffi", "cdylib", "staticlib"),
+                    package("cli", "bin"),
+                    package("boy", "bin", "example"),
+                    package("lib-fuzz", "lib"),
+                ]
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            cargo = scratch / "cargo"
+            cargo.write_text(f"#!/bin/sh\ncat <<'EOF'\n{metadata}\nEOF\n")
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f"{scratch}:{os.environ['PATH']}", BASH_ENV=os.devnull)
+
+            def has_lib(packages, names):
+                return subprocess.run(
+                    ["bash", "-c", f"set -euo pipefail\npackages='{packages}'\n{function}has_lib '{names}'"],
+                    cwd=ROOT,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            self.assertEqual(has_lib("x", "lib cli"), "true")
+            self.assertEqual(has_lib("x", "ffi"), "true")
+            self.assertEqual(has_lib("x", "cli boy"), "false")
+            self.assertEqual(has_lib("ALL", ""), "true")
+
     def test_io_uring_changes_test_the_relay(self):
         for path in ("rs/moq-uring/src/lib.rs", "rs/moq-relay/src/lib.rs"):
             with self.subTest(path=path):
@@ -778,7 +818,7 @@ if [[ $1 == tree ]]; then
  echo 'root v1'
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
-  *'--features nvidia'*) echo 'moq-nvenc v1' ;;
+  *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;

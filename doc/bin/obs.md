@@ -9,7 +9,7 @@ The plugin adds a **MoQ** streaming service and a **MoQ Source** to a stock
 OBS Studio install.
 
 - **Publish**: in the **MoQ** dock, enter the relay URL (with `?jwt=` if needed) and broadcast name, Go Live. OBS's own Start Streaming publishes over MoQ once obs-websocket sets the stream service, as [simulcast renditions](#simulcast-renditions) shows.
-- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene.
+- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene. An authenticated relay takes its token in the source's password-masked **Bearer token** field, which needs a secure URL without a `jwt` parameter.
 - **Dock**: a **MoQ** dock with Go Live, encoding that uses the OBS Output settings or custom settings for this stream only, and live stats (protocol, RTT, bandwidth, loss), and the reason while a stream connects or reconnects.
 
 Each Start Streaming publishes under a fresh identity, which the dock shows. The client's automatic
@@ -187,7 +187,7 @@ local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
 PING interval, segmentation offload, MTU discovery, and qlog traces), and the
 WebSocket fallback race. A PING interval of 0
-uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
+uses the effective idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable

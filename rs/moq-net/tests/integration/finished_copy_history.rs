@@ -49,7 +49,7 @@ async fn read_back(version: Version, during_tail: bool) {
 	broadcast.announce().unwrap();
 	let write = |start: u64| {
 		let group = track
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(),
 				&b"x"[..],
 			))

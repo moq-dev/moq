@@ -243,8 +243,11 @@ pub struct Config {
 	/// The hardware the encoder opens. [`Device::Auto`] (the default) picks
 	/// one: VA-API the first render node that encodes, decodes, and scales, so a
 	/// DMA-BUF moves between them without a copy; NVENC the first CUDA device, or
-	/// the one behind [`input`](Self::input); V4L2 the first node that encodes
-	/// H.264, which a driver whose format enumeration is wrong can defeat.
+	/// the one behind
+	#[cfg_attr(target_os = "linux", doc = "[`input`](Self::input);")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`input`;")]
+	/// V4L2 the first node that encodes H.264, which a driver whose format
+	/// enumeration is wrong can defeat.
 	///
 	/// A render node an NVIDIA driver runs that is not the device behind
 	/// `input` is refused.
@@ -440,6 +443,10 @@ pub struct Encoder {
 
 impl Encoder {
 	/// Open an encoder for `config`.
+	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
 	pub fn new(config: &Config) -> Result<Self, Error> {
 		// I420 chroma is subsampled 2x2, so the encoded resolution must be even.
 		let size = config.size();
@@ -2232,18 +2239,17 @@ mod tests {
 	#[test]
 	#[ignore = "requires Windows WGC video processing and a Media Foundation hardware H.264 encoder"]
 	fn wgc_nv12_encodes_with_matching_color_on_gpu_and_software() {
-		use super::backend::test_util::{BT601_DESCRIBED, BT709_DESCRIBED, declared_color};
 		use crate::frame::d3d11;
 
 		let device = d3d11::create_device(None).expect("D3D11 hardware device");
-		for (size, declared) in [
-			(Size::new(640, 480), BT601_DESCRIBED),
-			(Size::new(1280, 720), BT709_DESCRIBED),
+		for (size, color) in [
+			(Size::new(640, 480), crate::Color::BT601),
+			(Size::new(1280, 720), crate::Color::BT709),
 		] {
 			let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 			let source = d3d11::upload_bgra(&device, size, &pixels);
 			for backend in ["mediafoundation", "openh264"] {
-				let texture = d3d11::Texture::capture(&device, &source, size).expect("BGRA to NV12");
+				let texture = d3d11::Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
 				let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::Texture(texture));
 				let config = Config {
 					backend: Backend::Named(backend.into()),
@@ -2255,12 +2261,47 @@ mod tests {
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC texture");
 				encoded.extend(encoder.flush_all().unwrap());
 				assert!(!encoded.is_empty(), "{backend} must produce a frame");
+				// Without a description the decoder would infer the same space from the
+				// size, so the decoded label proves nothing unless the SPS names one.
 				assert!(
 					encoded
 						.iter()
-						.any(|frame| declared_color(&frame.payload).as_ref() == Some(&declared)),
-					"{backend} {size} SPS color"
+						.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
+					"{backend} {size}: the SPS must describe its color"
 				);
+
+				// Decode rather than compare SPS code points: Media Foundation names
+				// BT.601 with one enum, which a driver may write as matrix 5 or 6
+				// (the same matrix), so only the space a decoder reads is portable.
+				let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+					inline: true,
+					profile: 0x42,
+					constraints: 0xc0,
+					level: 0x1f,
+				});
+				let mut decode = crate::decode::Config::new();
+				decode.backend = crate::decode::Backend::Software;
+				let mut decoder = crate::decode::Decoder::new(&catalog, &decode).unwrap();
+				let mut decoded = Vec::new();
+				for unit in &encoded {
+					decoded.extend(
+						decoder
+							.decode_all(&unit.payload, unit.timestamp, unit.keyframe)
+							.unwrap(),
+					);
+				}
+				decoded.extend(decoder.flush_all().unwrap());
+				let picture = decoded.first().expect("a decoded picture");
+				assert_eq!(picture.surface.color(), Some(color), "{backend} {size} decoded label");
+				let rgba = picture.surface.to_rgba(&crate::convert::Config::default()).unwrap();
+				let center = (rgba.stride() * size.height as usize / 2) + size.width as usize / 2 * 4;
+				for (channel, expected) in [255u8, 0, 0].iter().enumerate() {
+					let actual = rgba.data()[center + channel];
+					assert!(
+						actual.abs_diff(*expected) <= 8,
+						"{backend} {size} channel {channel}: {actual}, expected {expected}"
+					);
+				}
 			}
 		}
 	}

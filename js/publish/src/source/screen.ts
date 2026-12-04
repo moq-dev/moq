@@ -1,7 +1,7 @@
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import type * as Audio from "../audio";
-import type * as Video from "../video";
-import type { Media } from "./types";
+import type * as Audio from "../audio/index.ts";
+import type * as Video from "../video/index.ts";
+import type { Media } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {

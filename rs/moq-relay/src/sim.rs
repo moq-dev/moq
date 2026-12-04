@@ -176,16 +176,16 @@ impl Net {
 			..Default::default()
 		};
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.network = Some(self.network(from));
+		options.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
 		options
 	}
 
 	/// A client built from `config` that dials from `from` through this network.
 	pub fn client(&self, from: &str, config: moq_tokio::connect::Config) -> moq_tokio::Client {
-		config
-			.init(Default::default())
-			.expect("client init")
-			.with_network(self.network(from))
+		let mut client = moq_tokio::client::Config::default();
+		client.connect = config;
+		client.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
+		client.init().expect("client init")
 	}
 
 	/// Bring `name` up, handing each link it accepts to the returned stream.
@@ -271,7 +271,7 @@ impl Net {
 				let (cluster, auth, shutdown) = (cluster.clone(), auth.clone(), shutdown.clone());
 				drop(kio::clock::sim::spawn(async move {
 					let server = moq_net::Server::new().with_versions(version.into());
-					let Ok(handshake) = server.handshake(moq_net::time::Instant::now(), link).await else {
+					let Ok(handshake) = server.handshake(moq_net::clock::Instant::now(), link).await else {
 						return;
 					};
 					let request = Accepted::new(handshake, moq_auth::Transport::Quic);
@@ -303,10 +303,10 @@ impl Net {
 					.with_versions(version.into())
 					.with_publisher(origin.consume())
 					.with_subscriber(self::origin());
-				let Ok((session, driver)) = server.accept(moq_net::time::Instant::now(), link).await else {
+				let Ok((session, driver)) = server.accept(moq_net::clock::Instant::now(), link).await else {
 					continue;
 				};
-				drop(kio::clock::sim::spawn(moq_net::time::run(driver)));
+				drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 				let _ = sessions.unbounded_send(session);
 			}
 		}));
@@ -333,6 +333,6 @@ fn spawn_origin(proxy: bool) -> moq_net::origin::Producer {
 	config.pool = moq_net::cache::Pool::unbounded();
 	config.proxy = proxy;
 	let (origin, driver) = moq_net::origin::Producer::new(config);
-	drop(kio::clock::sim::spawn(moq_net::time::run(driver)));
+	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 	origin
 }

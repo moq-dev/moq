@@ -300,8 +300,8 @@ impl Track {
 		loop {
 			let frame = match self.consumer.read().await? {
 				Some(moq_mux::container::Read::Frame { frame, .. }) => frame,
-				// RTP sequence numbers and timestamps already show the hole to a receiver.
-				Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. }) => continue,
+				// RTP sequence numbers and timestamps already show a hole or an end to a receiver.
+				Some(_) => continue,
 				None => return Ok(None),
 			};
 			let read = frame.payload.len() as u64;

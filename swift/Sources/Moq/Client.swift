@@ -98,6 +98,12 @@ public func versions() -> [String] {
     moqVersions()
 }
 
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+/// `QuicConfig.idleTimeout` is unset.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
+}
+
 /// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession
@@ -120,7 +126,8 @@ public final class Session: Sendable {
 
     /// Suspend until the session is over: an error when the connection gave up for
     /// good, a normal return after a local `cancel()`. After `shutdown()`, wait for
-    /// the drain and throw on delivery failure. Transient drops
+    /// the drain and throw on delivery failure, or throw the cancel's error if
+    /// `cancel()` came first. Transient drops
     /// the reconnect loop rides out don't resolve this; watch `stateChanged(after:)` for those.
     public func closed() async throws {
         try await ffi.closed()
@@ -142,7 +149,8 @@ public final class Session: Sendable {
         ffi.cancel(code: code)
     }
 
-    /// Request a draining close now; await `closed()` for its result.
+    /// Request a draining close now; await `closed()` for its result. After `cancel()`
+    /// there is nothing to drain, and `closed()` throws the cancel's error.
     /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
     /// Lite versions and IETF wait only for transport ACKs.
     public func shutdown() {

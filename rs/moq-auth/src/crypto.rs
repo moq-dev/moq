@@ -7,11 +7,12 @@ pub(crate) fn init() {
 /// TLS on rind with the platform's roots, for an HTTP client given no config of its own.
 ///
 /// reqwest has no crypto provider of its own and builds a TLS config for every scheme, so
-/// each client hands it one.
+/// each client hands it one. Always rind, even when the process installed another provider:
+/// moq-auth's crypto stays on rind.
 #[cfg(feature = "client")]
 pub(crate) fn tls() -> crate::Result<rustls::ClientConfig> {
 	use rustls_platform_verifier::BuilderVerifierExt;
-	let provider = moq_crypto::provider::provider();
+	let provider = moq_crypto::provider::rind();
 	Ok(rustls::ClientConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
 		.map_err(crate::Error::crypto)?

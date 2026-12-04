@@ -20,41 +20,58 @@ function rng(seed: number): (below: number) => number {
 
 // Each change reports exactly whether the union moved, and the union matches a full fold of what
 // is held: time ranges, live joins by lag, and ranges from the oldest group, each at a policy.
+//
+// Each round draws how many policies are asked and how many ranges are held, since one policy
+// reports a class's own changes while several refold over them, and few held ranges collide more.
+// The seed catches every hand-made off-by-one in `Ranges` by step 5,000 of these 10,000 (most
+// within 1,000), where a single round over all policies at a steady ~24 held missed a third of them
+// in twice the steps.
 test("the incremental union matches a full fold", () => {
 	const random = rng(0x72616e67);
 	const int = (below: number) => Math.floor(random(below));
 	const start = (): Start | undefined => {
 		const kind = int(10);
 		if (kind === 0) return undefined;
-		if (kind === 1) return { live: { min: Duration.millis(int(3)), max: Duration.millis(int(3)) } };
+		if (kind <= 2) return { live: { min: Duration.millis(int(3)), max: Duration.millis(int(3)) } };
 		return BigInt(int(12));
 	};
 	const keys = (ranges: readonly Range[]) => ranges.map(rangeKey);
-	const ranges = new Ranges();
-	const held: Range[] = [];
-	let before: string[] = [];
-	for (let step = 0; step < 20_000; step++) {
-		const grow = held.length < 24 ? 0.65 : 0.35;
-		let changed: boolean;
-		if (held.length === 0 || random(1) < grow) {
-			const range: Range = {};
-			const from = start();
-			if (from !== undefined) range.start = from;
-			if (random(1) < 0.6) range.end = BigInt(int(12));
-			const priority = int(3);
-			if (priority !== 0) range.priority = priority;
-			if (random(1) < 0.5) range.order = "ascending";
-			held.push(range);
-			changed = ranges.add(range);
-		} else {
-			const index = int(held.length);
-			const [range] = held.splice(index, 1);
-			changed = ranges.remove(range);
+	for (let round = 0; round < 50; round++) {
+		const policies = [0, 1, 2].flatMap((priority) => [
+			{ priority, ascending: false },
+			{ priority, ascending: true },
+		]);
+		for (let i = policies.length - 1; i > 0; i--) {
+			const j = int(i + 1);
+			[policies[i], policies[j]] = [policies[j], policies[i]];
 		}
-		const after = keys(union(held));
-		expect(keys(ranges.union())).toEqual(after);
-		expect(changed).toBe(!Bun.deepEquals(before, after));
-		before = after;
+		policies.length = 1 + int(policies.length);
+		const cap = 1 + int(16);
+		const ranges = new Ranges();
+		const held: Range[] = [];
+		let before: string[] = [];
+		for (let step = 0; step < 200; step++) {
+			let changed: boolean;
+			if (held.length === 0 || random(1) < (held.length < cap ? 0.65 : 0.35)) {
+				const range: Range = {};
+				const from = start();
+				if (from !== undefined) range.start = from;
+				if (random(1) < 0.6) range.end = BigInt(int(12));
+				const { priority, ascending } = policies[int(policies.length)];
+				if (priority !== 0) range.priority = priority;
+				if (ascending) range.order = "ascending";
+				held.push(range);
+				changed = ranges.add(range);
+			} else {
+				const [range] = held.splice(int(held.length), 1);
+				changed = ranges.remove(range);
+			}
+			const after = keys(union(held));
+			// Read the union only some steps, so a change also lands on one never read.
+			if (random(1) < 0.5) expect(keys(ranges.union())).toEqual(after);
+			expect(changed).toBe(!Bun.deepEquals(before, after));
+			before = after;
+		}
 	}
 });
 

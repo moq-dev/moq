@@ -245,9 +245,9 @@ pub(crate) mod request {
 	/// would say something the peer's registry gives a different meaning.
 	pub(crate) fn to_code(err: &Error, kind: Kind, version: Version) -> u64 {
 		let registered = match err {
-			Error::Unauthorized
-			| Error::Session(SessionError::Unauthorized)
-			| Error::Stream(StreamError::Unauthorized) => return UNAUTHORIZED,
+			Error::Session(SessionError::Unauthorized) | Error::Stream(StreamError::Unauthorized) => {
+				return UNAUTHORIZED;
+			}
 			Error::Expired | Error::Session(SessionError::Expired) => return EXPIRED_AUTH_TOKEN,
 			Error::Timeout | Error::Stream(StreamError::DeliveryTimeout) | Error::Session(SessionError::Timeout) => {
 				return TIMEOUT;
@@ -259,7 +259,7 @@ pub(crate) mod request {
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {
 				return NOT_SUPPORTED;
 			}
-			Error::NotFound | Error::Stream(StreamError::NotFound) => return DOES_NOT_EXIST,
+			Error::Stream(StreamError::NotFound) => return DOES_NOT_EXIST,
 			Error::InvalidRange => invalid_range(kind),
 			Error::InvalidJoiningRequestId => invalid_joining_request_id(kind, version),
 			// A path with no route is one we will not carry. A subscriber that asked for it
@@ -293,7 +293,9 @@ pub(crate) mod request {
 	/// A refusal asking again may pass invites the backoff a refused token starts from. 0 asks the
 	/// peer never to retry a verdict, which would repeat. The code must leave the request open
 	/// too: a failed session can carry a verdict (UNAUTHORIZED, NOT_SUPPORTED), and UNINTERESTED
-	/// tells an offer to stop. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
+	/// is a verdict on an offer. Our own publisher still offers a namespace refused with 0
+	/// again on a slow backoff, since 0 is also all a relay can say while another session holds
+	/// the name. EXCESSIVE_LOAD may pass whatever the error, once the load drops.
 	pub(crate) fn retry_interval(err: &Error, code: u64) -> u64 {
 		match code == EXCESSIVE_LOAD || err.retryable() && matches!(code, INTERNAL_ERROR | DOES_NOT_EXIST | GOING_AWAY)
 		{
@@ -308,11 +310,11 @@ pub(crate) mod request {
 	/// [`Error::Remote`]: an error, but never one given a meaning it did not carry.
 	pub(crate) fn from_code(code: u64, kind: Kind, version: Version) -> Error {
 		match code {
-			UNAUTHORIZED => Error::Unauthorized,
+			UNAUTHORIZED => Error::Stream(StreamError::Unauthorized),
 			TIMEOUT => Error::Timeout,
 			NOT_SUPPORTED => Error::Unsupported,
 			EXPIRED_AUTH_TOKEN => Error::Expired,
-			DOES_NOT_EXIST => Error::NotFound,
+			DOES_NOT_EXIST => Error::Stream(StreamError::NotFound),
 			code if Some(code) == invalid_range(kind) => Error::InvalidRange,
 			code if Some(code) == invalid_joining_request_id(kind, version) => Error::InvalidJoiningRequestId,
 			UNINTERESTED => Error::Unroutable,
@@ -343,12 +345,12 @@ pub(crate) mod request {
 		/// [`to_code`] belongs here.
 		const EVERY_ERROR: [Error; 14] = [
 			Error::Duplicate,
-			Error::Unauthorized,
+			Error::Stream(StreamError::Unauthorized),
 			Error::Expired,
 			Error::Timeout,
 			Error::Unsupported,
 			Error::Session(SessionError::Unsupported),
-			Error::NotFound,
+			Error::Stream(StreamError::NotFound),
 			Error::InvalidRange,
 			Error::InvalidJoiningRequestId,
 			Error::Unroutable,
@@ -402,8 +404,11 @@ pub(crate) mod request {
 		fn a_missing_broadcast_is_not_here() {
 			for kind in [Kind::Subscribe, Kind::Fetch] {
 				for version in ALL {
-					assert_eq!(to_code(&Error::NotFound, kind, version), 0x10);
-					assert!(matches!(from_code(0x10, kind, version), Error::NotFound));
+					assert_eq!(to_code(&Error::Stream(StreamError::NotFound), kind, version), 0x10);
+					assert!(matches!(
+						from_code(0x10, kind, version),
+						Error::Stream(StreamError::NotFound)
+					));
 					assert!(matches!(from_code(0x4, kind, version), Error::Remote(0x4)));
 				}
 			}
@@ -548,7 +553,12 @@ pub(crate) mod request {
 		/// number that means something else, and comes back as the opaque remote code it was.
 		#[test]
 		fn an_unregistered_error_is_internal() {
-			for err in [Error::Duplicate, Error::Cancel, Error::ProtocolViolation, Error::Closed] {
+			for err in [
+				Error::Duplicate,
+				Error::Stream(StreamError::Cancel),
+				Error::ProtocolViolation,
+				Error::Closed,
+			] {
 				for kind in KINDS {
 					assert_eq!(
 						to_code(&err, kind, Version::Draft22),

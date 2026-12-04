@@ -12,12 +12,13 @@ use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
-use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
+use web_transport_proto::{Frame, StreamUni, VarInt};
 
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, Connected, Error, Settings, recv::Stream as RecvStream, send::Stream as SendStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	send::Stream as SendStream,
 };
 
 /// An established WebTransport session, acting like a full QUIC connection. See
@@ -340,15 +341,6 @@ impl Session {
 		self.conn
 			.max_datagram_size()
 			.unwrap_or(0)
-			.saturating_sub(self.datagram_header_len())
-	}
-
-	/// Returns the available buffer space for sending datagrams.
-	///
-	/// This value is adjusted to account for the WebTransport session header.
-	pub fn datagram_send_buffer_space(&self) -> usize {
-		self.conn
-			.datagram_send_buffer_space()
 			.saturating_sub(self.datagram_header_len())
 	}
 
@@ -1026,8 +1018,11 @@ impl moq_net::transport::Metrics for Metrics {
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.0.path.bandwidth_estimate.map(|bytes| bytes.saturating_mul(8))
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.0
+			.path
+			.bandwidth_estimate
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 
@@ -1132,14 +1127,9 @@ impl moq_net::transport::poll::Session for Session {
 			.set_limits(quic)
 			.map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
-	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(
-		&self,
-		keep_alive: moq_net::transport::KeepAlive,
-	) -> Result<(), moq_net::transport::KeepAliveError> {
-		self.conn
-			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
-			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
+	/// QUIC probes the peer, so every WebTransport session on the connection shares its liveness.
+	fn probes(&self) -> bool {
+		true
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
 		let stale = last == moq_net::transport::Liveness::Stale;
@@ -1186,12 +1176,12 @@ mod tests {
 			&self,
 			cx: &mut Context<'_>,
 			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [moq_sock::udp::RecvMeta],
+			meta: &mut [kuic_sock::udp::RecvMeta],
 		) -> Poll<io::Result<usize>> {
 			self.inner.poll_recv(cx, bufs, meta)
 		}
 
-		fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 			if self.gate.blocked.load(Ordering::SeqCst) {
 				self.gate.attempted.notify_one();
 				return Err(io::ErrorKind::WouldBlock.into());
@@ -1231,9 +1221,13 @@ mod tests {
 	async fn connect_credentials_stay_out_of_traces() {
 		let (client, server, _endpoints) = pair().await;
 		let url: url::Url = "https://localhost/room?jwt=url-credential".parse().unwrap();
-		let request = ConnectRequest::new(url)
-			.with_header(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap())
-			.with_header(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
+		let mut request = ConnectRequest::new(url);
+		request
+			.headers
+			.append(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap());
+		request
+			.headers
+			.append(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
 		let accept = async {
 			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
 			assert_eq!(request.headers[http::header::COOKIE], "session=cookie-credential");
@@ -1314,19 +1308,43 @@ mod tests {
 	#[tokio::test]
 	async fn a_rejection_refuses_non_error_statuses() {
 		use futures::FutureExt;
-		// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-		for status in [100, 200, 204, 302, 600, 99] {
+		// 600 is a valid HTTP status, but no error.
+		for status in [100, 200, 204, 302, 600] {
 			let (client, server, _endpoints) = pair().await;
 			let (client, ()) = tokio::join!(
 				Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
 				async {
 					let request = crate::quic::web::Request::accept(server).await.unwrap();
-					assert!(matches!(request.reject(status).now_or_never(),
+					let code = http::StatusCode::from_u16(status).unwrap();
+					assert!(matches!(request.reject(code).now_or_never(),
 						Some(Err(crate::quic::web::Error::Handshake(crate::quic::web::HandshakeError::Status(actual)))) if actual == status));
 				},
 			);
 			assert!(client.is_err());
 		}
+	}
+
+	/// A rejection carries its headers, so a server can tell the client when to retry.
+	#[tokio::test]
+	async fn a_rejection_carries_its_headers() {
+		let (client, server, _endpoints) = pair().await;
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			let mut response = ConnectResponse::new(http::StatusCode::SERVICE_UNAVAILABLE);
+			response.headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
+			request.reject(response).await.unwrap();
+		};
+		// The client's own handshake stops at the status, so read the raw response.
+		let connect = async {
+			let _settings = Settings::connect(&client).await.unwrap();
+			let (mut send, mut recv) = client.open_bi(Default::default()).await.unwrap();
+			let url = url::Url::parse("https://localhost/").unwrap();
+			ConnectRequest::new(url).to_proto().write(&mut send).await.unwrap();
+			web_transport_proto::ConnectResponse::read(&mut recv).await.unwrap()
+		};
+		let ((), response) = tokio::join!(reject, connect);
+		assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
 	}
 
 	/// An empty FIN needs no read; payload remains readable before the close watch ends.
@@ -1709,6 +1727,25 @@ mod tests {
 		// Its writer learns the session closed instead of writing on.
 		assert!(held_writer.write(&mut &b"late"[..]).await.is_err());
 		assert!(client.close.get().is_none(), "the capsule arrived before the resets");
+		// Any stop of these would have arrived with the three above. Checked on the peer rather
+		// than by counting the server's STOP_SENDING frames, which includes loss probes' resends
+		// whenever an ACK runs late.
+		{
+			use futures::FutureExt;
+			let connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_ref().expect("CONNECT stream");
+			for (what, stream) in [
+				("control", web.settings.control()),
+				("CONNECT", connect),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
+				assert!(
+					stream.closed().now_or_never().is_none(),
+					"the {what} stream was stopped"
+				);
+			}
+		}
 
 		uni.reset(gone);
 		bi.reset(gone);
@@ -1717,11 +1754,6 @@ mod tests {
 		assert!(
 			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
 			"{err:?}"
-		);
-		assert_eq!(
-			server.conn.stats().frame_tx.stop_sending,
-			3,
-			"a QPACK or unclassified stream was stopped"
 		);
 	}
 

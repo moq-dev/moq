@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The current instant on the model's clock.
-pub(super) fn now() -> crate::time::Instant {
+pub(super) fn now() -> crate::clock::Instant {
 	kio::clock::now()
 }
 
@@ -23,15 +23,15 @@ pub(super) fn now() -> crate::time::Instant {
 /// The ambient runtime's clock where there is one, so a paused test runtime pauses
 /// staleness along with the drivers it supplies time to.
 #[cfg(not(test))]
-pub(super) fn wall() -> crate::time::Instant {
+pub(super) fn wall() -> crate::clock::Instant {
 	kio::clock::now()
 }
 
 /// Unit tests freeze the wall clock, so only time a test supplies moves it: the
 /// simulated clock inside `kio::clock::sim`, or a pool stepped by hand outside it.
 #[cfg(test)]
-pub(super) fn wall() -> crate::time::Instant {
-	static FROZEN: LazyLock<crate::time::Instant> = LazyLock::new(kio::clock::now);
+pub(super) fn wall() -> crate::clock::Instant {
+	static FROZEN: LazyLock<crate::clock::Instant> = LazyLock::new(kio::clock::now);
 	match kio::clock::sim::is_running() {
 		true => kio::clock::now(),
 		false => *FROZEN,
@@ -49,7 +49,7 @@ pub(super) fn wall() -> crate::time::Instant {
 /// The jitter is derived from the ambient seed and the clock's origin rather than
 /// drawn, so it stays fixed for the clock without a cache that simulated runs, which
 /// all share one origin, would leak into each other.
-pub(super) fn anchor() -> (crate::time::Instant, Duration) {
+pub(super) fn anchor() -> (crate::clock::Instant, Duration) {
 	let (instant, wall) = kio::clock::origin();
 	let mut hasher = std::hash::DefaultHasher::new();
 	(kio::clock::seed(), instant, wall).hash(&mut hasher);
@@ -57,12 +57,12 @@ pub(super) fn anchor() -> (crate::time::Instant, Duration) {
 	(instant, offset(wall, jitter))
 }
 
-/// Wall time since [`EPOCH`](crate::time::EPOCH), less the jitter.
+/// Wall time since [`EPOCH`](crate::clock::EPOCH), less the jitter.
 ///
 /// Saturates to zero on a wall clock set before 2020 (an unsynced clock), since only a
 /// non-negative start matters.
 fn offset(wall: kio::clock::Wall, jitter: Duration) -> Duration {
-	wall.saturating_duration_since(crate::time::EPOCH)
+	wall.saturating_duration_since(crate::clock::EPOCH)
 		.saturating_sub(jitter)
 }
 

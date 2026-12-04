@@ -7,12 +7,11 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, Stream};
-use kio::clock::{Interval, MissedTickBehavior, Sleep};
+use kio::clock::{Instant, Interval, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite;
 
 use super::{READ_BUFFER, Transport};
-use crate::ws::Ping;
-use crate::{Config, Error, MAX_FRAME_SIZE};
+use crate::{Config, Driver, Error, MAX_FRAME_SIZE, Session, Version};
 
 type Message = tungstenite::Message;
 
@@ -26,12 +25,48 @@ impl<T> WsStream for T where
 {
 }
 
-/// A WebSocket carrying a session, with its [`Ping`].
+/// WebSocket Pings, and how long the peer may go without sending a frame
+///
+/// Draft-00 negotiates no idle timeout and has no QX_PING, and WebSocket has none of its own:
+/// when the peer's host crashes or its network drops without a TCP FIN, the socket stays open
+/// until OS-level TCP keepalive probes, typically hours later. So a draft-00 session pings on the
+/// session's PING interval and closes once its idle timeout passes without a frame. Without an
+/// idle timeout it still pings at an explicit PING interval, as QUIC does, so a proxy's own idle
+/// limit doesn't close it. Later drafts keep the peer alive and close on its silence in-band.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ping {
+	/// How often to send a Ping frame to the peer
+	pub(crate) interval: Duration,
+	/// Close the session if no frame is received from the peer within this window, if set
+	pub(crate) timeout: Option<Duration>,
+}
+
+impl Ping {
+	/// The Ping a session under `config` runs: draft-00 with an idle timeout or a PING interval only
+	pub(super) fn for_session(config: &Config) -> Option<Self> {
+		if config.version != Version::QMux00 {
+			return None;
+		}
+		let timeout = config.idle_timeout;
+		if timeout.is_none() && config.limits.ping_interval.is_none() {
+			return None;
+		}
+		Some(Self {
+			interval: kuic::transport::ping_interval(config.limits.ping_interval, timeout),
+			timeout,
+		})
+	}
+}
+
+/// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
 pub struct WsTransport<T> {
 	ws: T,
 	ping_config: Option<Ping>,
+	ping_changes: Option<kio::Watch<Option<Duration>>>,
 	/// Sends a Ping on each tick, once bound.
 	ping: Option<Interval>,
+	/// The last tick, or the bind time before the first tick.
+	last_tick: Instant,
 	/// A Ping is due but the socket had no room for it yet.
 	ping_due: bool,
 	/// Reset by every message; the peer is gone once it elapses.
@@ -49,7 +84,9 @@ impl<T: WsStream> WsTransport<T> {
 		Self {
 			ws,
 			ping_config: None,
+			ping_changes: None,
 			ping: None,
+			last_tick: Instant::ZERO,
 			ping_due: false,
 			deadline: None,
 			recv_limit: MAX_FRAME_SIZE,
@@ -59,17 +96,18 @@ impl<T: WsStream> WsTransport<T> {
 		}
 	}
 
-	/// Refuses a [`Ping`] that would close a healthy idle peer: a zero interval, or a
-	/// timeout no longer than the interval, which expires before the first Pong.
-	pub(crate) fn with_ping(mut self, ping: Ping) -> Result<Self, Error> {
-		if ping.interval.is_zero() {
-			return Err(Error::InvalidConfig("zero ping interval"));
-		}
-		if ping.timeout <= ping.interval {
-			return Err(Error::InvalidConfig("ping timeout not above its interval"));
-		}
+	/// Start a session and connect the draft-00 Ping timer to runtime limit changes.
+	pub(crate) async fn start(mut self, side: kuic::Side, config: Config) -> Result<(Session, Driver<Self>), Error> {
+		self.ping_config = Ping::for_session(&config);
+		let changes = (config.version == Version::QMux00).then(|| kio::Producer::new(None));
+		self.ping_changes = changes.as_ref().map(|changes| changes.consume().into());
+		Session::start_with_ping(self, side, config, changes).await
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_ping(mut self, ping: Ping) -> Self {
 		self.ping_config = Some(ping);
-		Ok(self)
+		self
 	}
 
 	pub(crate) fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
@@ -93,13 +131,35 @@ impl<T: WsStream> WsTransport<T> {
 
 	/// Note a Ping that came due; the driver's next flush sends it.
 	fn poll_ping(&mut self, waiter: &kio::Waiter) {
+		if let Some(changes) = &mut self.ping_changes {
+			let mut updated = None;
+			// Read each new setting and keep the receive waiter parked for the next one.
+			let _ = changes.poll(waiter, |interval| {
+				updated = **interval;
+				Poll::<()>::Pending
+			});
+			if let Some(explicit) = updated {
+				let timeout = self.deadline.as_ref().map(|(_, timeout)| *timeout);
+				let interval = kuic::transport::ping_interval(Some(explicit), timeout);
+				if self.ping.as_ref().is_none_or(|ping| ping.period() != interval) {
+					self.schedule_ping(interval);
+				}
+			}
+		}
 		let Some(ping) = &mut self.ping else {
 			return;
 		};
 		let mut cx = waiter.context();
 		while ping.poll_tick(&mut cx).is_ready() {
 			self.ping_due = true;
+			self.last_tick = kio::clock::now();
 		}
+	}
+
+	fn schedule_ping(&mut self, interval: Duration) {
+		let mut ping = kio::clock::interval_at(self.last_tick.saturating_add(interval), interval);
+		ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+		self.ping = Some(ping);
 	}
 }
 
@@ -109,13 +169,12 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			true => usize::try_from(config.max_record_size).unwrap_or(usize::MAX),
 			false => MAX_FRAME_SIZE,
 		};
+		self.last_tick = kio::clock::now();
 		if let Some(config) = self.ping_config {
 			// The first tick is one interval out, so we don't ping on connect. A long pause
 			// sends one Ping, not a catch-up burst.
-			let mut ping = kio::clock::interval_at(kio::clock::now().saturating_add(config.interval), config.interval);
-			ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-			self.ping = Some(ping);
-			self.deadline = Some((kio::clock::sleep(config.timeout), config.timeout));
+			self.schedule_ping(config.interval);
+			self.deadline = config.timeout.map(|timeout| (kio::clock::sleep(timeout), timeout));
 		}
 	}
 

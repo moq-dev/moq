@@ -115,6 +115,34 @@ describe("RecvStream", () => {
 		expect(recv.state).toBe("resetRead");
 	});
 
+	for (const early of [false, true]) {
+		test(`observing a reset ${early ? "before" : "after"} arrival preserves the prefix and its credit`, async () => {
+			const { recv, conn } = recvStream(8n, 8n);
+			const reader = recv.readable.getReader();
+			const signal = early ? recv.readable.resetSignal : undefined;
+			const error = new Error("peer reset");
+			recv.data(0n, new Uint8Array(8), false);
+			recv.reset(error, 8n, 8n);
+			expect((signal ?? recv.readable.resetSignal).reason).toBe(error);
+			expect(conn.max).toBe(8n);
+			let closed = false;
+			const end = reader.closed.catch((reason: unknown) => {
+				closed = true;
+				expect(reason).toBe(error);
+			});
+			await tick();
+			expect(closed).toBe(false);
+			if (early) {
+				await reader.cancel();
+			} else {
+				expect((await reader.read()).value).toEqual(new Uint8Array(8));
+				await expect(reader.read()).rejects.toBe(error);
+			}
+			await end;
+			expect(conn.max).toBe(16n);
+		});
+	}
+
 	test("a reset's final size past the stream window is a flow control error", () => {
 		expect(() => recvStream(100n, 10n).recv.reset(new Error("RESET_STREAM"), 11n)).toThrow("flow control error");
 	});

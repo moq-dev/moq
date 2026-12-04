@@ -1,6 +1,5 @@
 //! The track-free half of stream consuming: frame payloads in, records out.
 
-use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
@@ -14,7 +13,7 @@ use crate::Result;
 /// [`Encoder`](super::Encoder).
 pub struct Decoder<T> {
 	/// Reused key buffers for refusing a record that repeats a key.
-	check: RefCell<crate::strict::Scratch>,
+	check: crate::strict::Scratch,
 	_marker: PhantomData<fn() -> T>,
 }
 
@@ -22,7 +21,7 @@ impl<T> Decoder<T> {
 	/// Create a decoder.
 	pub fn new(_config: Config) -> Self {
 		Self {
-			check: RefCell::default(),
+			check: Default::default(),
 			_marker: PhantomData,
 		}
 	}
@@ -31,7 +30,7 @@ impl<T> Decoder<T> {
 impl<T: DeserializeOwned> Decoder<T> {
 	/// Decode the next frame payload back into a record.
 	pub fn decode(&mut self, payload: &[u8]) -> Result<T> {
-		crate::strict::check(payload, &self.check)?;
+		crate::strict::check(payload, &mut self.check)?;
 		Ok(serde_json::from_slice(payload)?)
 	}
 }

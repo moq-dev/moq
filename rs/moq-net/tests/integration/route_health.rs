@@ -106,12 +106,12 @@ async fn silent_kill(budget: Duration, detect: Duration) -> Vec<u64> {
 				}
 			}
 			if tick == o_notices {
-				o_m1.server.abort(Error::Cancel);
-				o_m1.client.abort(Error::Cancel);
+				o_m1.server.abort(Error::Stream(StreamError::Cancel));
+				o_m1.client.abort(Error::Stream(StreamError::Cancel));
 			}
 			if tick == e_notices {
-				m1_e.server.abort(Error::Cancel);
-				m1_e.client.abort(Error::Cancel);
+				m1_e.server.abort(Error::Stream(StreamError::Cancel));
+				m1_e.client.abort(Error::Stream(StreamError::Cancel));
 			}
 		}
 		group.finish().unwrap();
@@ -295,7 +295,7 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 					// `E` cuts a group itself, or `M1` resets it with the same reason.
 					e.failed
 						.iter()
-						.all(|err| matches!(err, Error::Old | Error::Stream(StreamError::Old))),
+						.all(|err| matches!(err, Error::Stream(StreamError::Old))),
 					"{stall:?}: a group was cut for something other than age: {:?}",
 					e.failed
 				);

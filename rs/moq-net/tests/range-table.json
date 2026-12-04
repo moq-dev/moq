@@ -162,12 +162,12 @@
 			"asks": true
 		},
 		{
-			"name": "a time start between groups a publisher created unlinked",
+			"name": "a time start between groups a publisher created, then dropped its handle",
 			"append": false,
 			"copy": [{}],
 			"read": { "ranges": [{ "start": 2500, "end": 3000 }] },
 			"deliver": [2000, 3000],
-			"asks": true
+			"asks": false
 		}
 	]
 }

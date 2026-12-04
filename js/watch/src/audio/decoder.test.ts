@@ -7,20 +7,20 @@ import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
-import type { Broadcast } from "../broadcast";
+import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync";
-import { Decoder as VideoDecoder } from "../video/decoder";
-import { Source as VideoSource } from "../video/source";
-import { stubSupport } from "../webcodecs.test-util";
-import type { Message, State, Terms } from "./render";
-import { AudioRingBuffer } from "./ring-buffer";
-import { Source } from "./source";
-import { Terminal } from "./terminal";
+import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
+import { Decoder as VideoDecoder } from "../video/decoder.ts";
+import { Source as VideoSource } from "../video/source.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import type { Message, State, Terms } from "./render.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
+import { Source } from "./source.ts";
+import { Terminal } from "./terminal.ts";
 
 // Bun cannot load the blob-URL worklet import.
 mock.module("./render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-const { Decoder } = await import("./decoder");
+const { Decoder } = await import("./decoder.ts");
 
 // Drain reactive work without advancing playback time.
 async function microtasks() {

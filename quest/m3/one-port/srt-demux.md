@@ -9,9 +9,14 @@ broadcast instead of finishing it as if the peer had shut down.
 
 ## Plan
 
+The fork is kodecs's `kodecs-srt` (decided 2026-11-30): its sans-io state
+machines live there, while the driver that feeds them stays in `moq-srt` and
+moves onto the demuxed socket here. A close cause recorded in the state
+machine lands in `kodecs-srt` first.
+
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
-runs `moq-srt`'s own [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
+runs `kodecs-srt`, kodecs's [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
 `srt-protocol` (rejected: depending on an unmaintained library). The fork
 already drops `srt-tokio`, so this quest moves its driver onto the demuxed
 socket. Record the close cause in the fork's state machine where it's known,
@@ -26,7 +31,7 @@ demuxed packets. That is more code, but it removes the dependency on
 upstream (now rosalyntg/srt-rs) has not been pushed since 2024-05, and its
 maintainer said they do not actively support it.
 
-The demux side extends `moq_sock::demux`, whose `Flows` table today pins a
+The demux side extends `kuic_sock::demux`, whose `Flows` table today pins a
 remote to WebRTC only, and the tokio listener's `quic::demux::Demux`, which
 diverts inline in the QUIC socket's receive: add an SRT class with its own
 feed and bounded `Queue`, and an owner per pin. A 4-tuple already pinned to
