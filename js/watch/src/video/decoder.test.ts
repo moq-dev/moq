@@ -544,23 +544,31 @@ for (const kind of ["legacy", "cmaf"] as const) {
 // Signals compare a write against the value it replaced, so a range changed in place after delivery
 // is a change no subscriber hears about.
 it("never changes the buffered ranges it already reported", async () => {
-	const reads = Array.from({ length: 8 }, (_, i) => sample(0n, i * 20_000, i === 0));
-	const playback = await guardedPlayback("legacy", reads, [], false, 1000);
+	const clock = manualAt(0);
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 1000, { feeds });
 	const show = (ranges: Container.BufferedRanges) =>
 		ranges.map((r) => `${r.start.asMicros()}-${r.end.asMicros()}`).join();
 	const seen: [Container.BufferedRanges, string][] = [];
 	const dispose = playback.decoder.out.buffered.subscribe((ranges) => seen.push([ranges, show(ranges)]));
 	try {
+		feeds.push(0, sample(0n, 0), sample(0n, 20_000, false));
 		await waitFor(
-			() => seen.length,
-			(value) => value >= 2,
+			playback.decoder.out.buffered,
+			(ranges) => ranges.at(-1)?.end.asMicros() === 20_000,
 		);
-		expect(seen.length).toBeGreaterThan(1);
+		feeds.push(0, sample(0n, 40_000, false));
+		await waitFor(
+			playback.decoder.out.buffered,
+			(ranges) => ranges.at(-1)?.end.asMicros() === 40_000,
+		);
+		expect(seen.map(([, shown]) => shown)).toContain("0-20000");
 		for (const [ranges, shown] of seen) expect(show(ranges)).toBe(shown);
 		expect(show(playback.decoder.out.buffered.peek())).toBe(seen.at(-1)?.[1] ?? "");
 	} finally {
 		dispose();
 		playback.close();
+		clock.installed.close();
 	}
 });
 
