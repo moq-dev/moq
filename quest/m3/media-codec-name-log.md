@@ -14,5 +14,14 @@ API 28, above the crate's API 26, so load it at runtime and skip the name below 
 per opened codec.
 
 The `ndk` crate keeps `MediaCodec`'s `AMediaCodec*` private (`as_ptr`) and its `name()` links
-`AMediaCodec_getName` at build time, so neither reaches the runtime-loaded symbol. Candidate
-approaches are in [#10529](https://github.com/moq-dev/moq/pull/10529) `## Waiting`.
+`AMediaCodec_getName` at build time, so neither reaches the runtime-loaded symbol.
+
+Decided 2026-12-03 (maintainer, [#10529](https://github.com/moq-dev/moq/pull/10529)): the VideoToolbox
+half landed; this quest stays open for Android. ✅ ask upstream first
+([rust-mobile/ndk#522](https://github.com/rust-mobile/ndk/issues/522): expose the `AMediaCodec*` or a
+runtime-checked `name`), then bump `ndk` and load `getName` at runtime (rejected for now: probing by
+name with an extra codec instantiation per open; deleting the Android half).
+
+## Waiting
+
+- rust-mobile/ndk: expose `MediaCodec`'s `AMediaCodec*` or a runtime-checked `name` in a release ([rust-mobile/ndk#522](https://github.com/rust-mobile/ndk/issues/522)); check the issue and crates.io for a release past 0.9.
