@@ -28,7 +28,7 @@ Decided 2026-12-04 (maintainer,
 relay answers a downstream range `FETCH` (any protocol) depends on its
 upstream source, inside moq-net: a lite-07 upstream is answered from cache plus
 an upstream lite-07 fill, since GROUP_END, SUBSCRIBE_DROP/SKIP, and Previous
-Start account for each group in the range; a moq-transport upstream gets the
+Start account for each group in the range (see the cache rule below); a moq-transport upstream gets the
 `FETCH` proxied as-is; a lite-05/06 upstream (no FETCH since
 [moq-dev/moq#10590](https://github.com/moq-dev/moq/pull/10590), no GROUP_END
 or SUBSCRIBE_SKIP, so holes cannot be proven) serves cached groups only and
@@ -42,13 +42,18 @@ one-group refusal.
 
 - The cache rule holds throughout: a cached answer only covers what upstream
   would provably answer. Only GROUP_END and SUBSCRIBE_SKIP prove a group
-  never produced (a hole, `0x8C` on moq-transport). SUBSCRIBE_DROP proves a
-  group gone only when budget-independent (a cut, eviction, or expiry); a
-  drop judged under a narrower budget or range proves nothing for a wider
-  `FETCH`, and is never recorded as a hole. lite-07's `GROUP` header no longer
-  carries Previous Start (`/quest/m2/lite07-wire-invariants/cache-gap-soundness.md`),
-  so the issue's mention of it maps to GROUP_END. On a lite-07 upstream, a
-  group neither cached nor proven goes into the upstream fill.
+  never produced (a hole, `0x8C` on moq-transport). An upstream
+  SUBSCRIBE_DROP or SUBSCRIBE_OLD proves nothing for a `FETCH` (the group may
+  still be held further up), so that group goes into the upstream fill; only
+  this relay's own cut, eviction, or expiry counts as gone, and never as a
+  hole. lite-07's `GROUP` header no longer carries Previous Start
+  (`/quest/m2/lite07-wire-invariants/cache-gap-soundness.md`), so the issue's
+  mention of it maps to GROUP_END. On a lite-07 upstream, a group neither
+  cached nor proven goes into the upstream fill.
+- Open: on a lite-05/06 upstream, whether a range with any uncached group is
+  refused whole (recommended: matches today's whole-range refusal and needs
+  no per-group unknown marker) or answered partially with the uncached
+  groups marked unknown.
 - The source choice lives in moq-net behind its API; code outside it never
   branches on the negotiated version.
 - Every one-group refusal in `rs/moq-net/src/ietf/publisher.rs` gives way
@@ -56,7 +61,8 @@ one-group refusal.
   (draft 20+ `FETCH` forms), and `fill_range`/`RunFill` (draft 20+
   `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
   `ietf/subscriber.rs` to accept `FetchObject::EndOfRange`, which it now
-  refuses. Groups go
+  refuses. An answer built from the cache cuts `FETCH_OK`'s End Location at
+  the largest object, and a start past it stays `INVALID_RANGE`. Groups go
   out in order on the one fetch stream, the next group fetched only when the
   stream has room, stopping when the requester cancels; a moq-transport
   downstream marks proven holes with End of Non-Existent Range (`0x8C`).
