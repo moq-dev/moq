@@ -19,7 +19,7 @@ pub fn request(data: &[u8]) -> bool {
 	let Some((&selector, mut rest)) = data.split_first() else {
 		return false;
 	};
-	let version = super::IETF_VERSIONS[selector as usize % super::IETF_VERSIONS.len()];
+	let version = super::ietf_version(selector);
 
 	let mut any = false;
 	let mut goaway = false;
@@ -41,8 +41,8 @@ pub fn request(data: &[u8]) -> bool {
 			ietf::Next::GoAway { .. } if std::mem::replace(&mut goaway, true) => break,
 			ietf::Next::GoAway { .. } => {}
 			ietf::Next::Message(framed) => {
-				framing(&rest[..used], &framed, version);
-				body(&framed, version);
+				let prefixed = framing(&rest[..used], &framed, version);
+				body(&framed, prefixed, version);
 			}
 		}
 		rest = &rest[used..];
@@ -50,9 +50,8 @@ pub fn request(data: &[u8]) -> bool {
 	any
 }
 
-/// A whole message is its type, a two-byte length, and exactly that many bytes, and
-/// nothing past it was read.
-fn framing(consumed: &[u8], framed: &ietf::Framed, version: ietf::Version) {
+/// Check the message's type, length, and body, and return its length-prefixed body.
+fn framing<'a>(consumed: &'a [u8], framed: &ietf::Framed, version: ietf::Version) -> &'a [u8] {
 	let ietf::Framed(id, ietf::Body(body)) = framed;
 	let form: Form = version.into();
 	let mut decoder = Decoder::new(consumed, form);
@@ -62,15 +61,19 @@ fn framing(consumed: &[u8], framed: &ietf::Framed, version: ietf::Version) {
 		"message type {id:#x} was not read from the stream"
 	);
 	let id_len = decoder.position();
-	let length = u16::from_be_bytes([consumed[id_len], consumed[id_len + 1]]) as usize;
-	assert_eq!(length, body.len(), "message {id:#x} body is not its declared length");
+	// Read the length independently of the message framing.
+	let length = if version.varint_length() {
+		decoder.varint().expect("a whole Message Length")
+	} else {
+		decoder.u16().expect("a whole Message Length") as u64
+	};
 	assert_eq!(
-		consumed.len(),
-		id_len + 2 + length,
-		"message {id:#x} read past its body"
+		length,
+		body.len() as u64,
+		"message {id:#x} body is not its declared length"
 	);
 	assert_eq!(
-		&consumed[id_len + 2..],
+		&consumed[decoder.position()..],
 		&body[..],
 		"message {id:#x} body is not the stream's bytes"
 	);
@@ -91,15 +94,13 @@ fn framing(consumed: &[u8], framed: &ietf::Framed, version: ietf::Version) {
 		whole::<ietf::Update>(consumed, version);
 		whole::<ietf::NamespaceUpdate>(consumed, version);
 	}
+	&consumed[id_len..]
 }
 
 /// Decode a body as every message its type names, and check the control stream's reading
 /// agrees. Some types are shared (REQUEST_UPDATE, REQUEST_OK), told apart by the request.
-fn body(framed: &ietf::Framed, version: ietf::Version) {
+fn body(framed: &ietf::Framed, prefixed: &[u8], version: ietf::Version) {
 	let ietf::Framed(id, body) = framed;
-	let mut prefixed = Vec::with_capacity(body.0.len() + 2);
-	prefixed.extend_from_slice(&(body.0.len() as u16).to_be_bytes());
-	prefixed.extend_from_slice(&body.0);
 
 	// A macro rather than a generic function, so each message borrows the body for as long
 	// as its own decode needs, not for one lifetime every message shares.
@@ -107,9 +108,8 @@ fn body(framed: &ietf::Framed, version: ietf::Version) {
 		($($ty:ty),* $(,)?) => {$(
 			if *id == <$ty>::ID {
 				let framed = body.message::<$ty>(version);
-				// The control stream's reading: behind its own two-byte length, which must
-				// bound it exactly.
-				let control = <$ty>::decode_slice(&prefixed, version).map(|(msg, used)| {
+				// The control stream's reading takes the same length-prefixed body.
+				let control = <$ty>::decode_slice(prefixed, version).map(|(msg, used)| {
 					assert_eq!(used, prefixed.len(), "a control message stopped short of its length");
 					format!("{msg:?}")
 				});
@@ -164,14 +164,14 @@ fn body(framed: &ietf::Framed, version: ietf::Version) {
 /// then the same behind a GOAWAY.
 pub(super) fn seeds() -> Vec<super::Seed> {
 	let mut seeds = Vec::new();
-	for (index, version) in super::IETF_VERSIONS.iter().enumerate() {
+	for (selector, version) in super::ietf_versions() {
 		let messages: Vec<(u64, Vec<u8>)> = vec![
 			encode(
 				&ietf::RequestOk {
 					active: None,
 					largest: None,
 				},
-				*version,
+				version,
 			),
 			encode(
 				&ietf::RequestError {
@@ -179,7 +179,7 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 					reason_phrase: "no".into(),
 					retry_interval: 0,
 				},
-				*version,
+				version,
 			),
 			encode(
 				&ietf::SubscribeOk {
@@ -187,7 +187,7 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 					largest: Some(ietf::Location { group: 2, object: 3 }),
 					properties: Default::default(),
 				},
-				*version,
+				version,
 			),
 			encode(
 				&ietf::PublishDone {
@@ -195,7 +195,7 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 					stream_count: 0,
 					reason_phrase: "done".into(),
 				},
-				*version,
+				version,
 			),
 		]
 		.into_iter()
@@ -208,11 +208,11 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 				timeout: 0,
 				request_id: None,
 			},
-			*version,
+			version,
 		);
 
 		for (_, message) in &messages {
-			let mut data = vec![index as u8];
+			let mut data = vec![selector];
 			data.extend_from_slice(message);
 			seeds.push(super::Seed {
 				target: "request",
@@ -220,7 +220,7 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 				data: data.clone(),
 			});
 			if let Some((_, goaway)) = &goaway {
-				let mut data = vec![index as u8];
+				let mut data = vec![selector];
 				data.extend_from_slice(goaway);
 				data.extend_from_slice(message);
 				seeds.push(super::Seed {
