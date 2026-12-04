@@ -93,8 +93,8 @@ func TestDynamicBroadcastRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.KeepAlive(served)
-	if !served.Identity().Eq(dynamic.Identity()) {
-		t.Fatal("a job's route continues the identity its claim lends")
+	if served.Identity().Eq(dynamic.Identity()) {
+		t.Fatal("a job's route took its claim's identity")
 	}
 	broadcast := served.Broadcast()
 	track, err := broadcast.PublishTrack("status", timedInfo())

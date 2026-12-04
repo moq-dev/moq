@@ -98,12 +98,8 @@ func (r *Route) Broadcast() *BroadcastProducer {
 	return r.broadcast
 }
 
-// Identity returns the stream this route serves now. A named identity never
-// changes. A job's route takes its claim's current one when it first announces
-// or when this first reads it. Read first, the job announces under it, and
-// [Route.Announce] fails with Unroutable once the claim has moved past it, so a
-// signer built from it stays valid. Once cancelled, it is the last one read or
-// announced, or nil for a hidden route that did neither.
+// Identity returns the stream this route serves, minted at creation unless
+// [RouteOptions] named one, and kept once cancelled.
 func (r *Route) Identity() *Identity {
 	if identity := r.inner.Identity(); identity != nil {
 		return *identity
@@ -113,7 +109,8 @@ func (r *Route) Identity() *Identity {
 
 // Announce makes the route visible, or keeps it so. A route from
 // [BroadcastRequest.Route] also answers the requesters waiting on its path.
-// Errors with ErrClosed once its broadcast is closed.
+// Errors with ErrClosed once its broadcast is closed, and Unroutable when a
+// job's route would cost more than its visible claim at the claim's own prefix.
 func (r *Route) Announce() error {
 	return r.inner.Announce()
 }
@@ -126,7 +123,9 @@ func (r *Route) Withdraw() error {
 }
 
 // SetCost re-prices the route in place: lower wins among routes covering the
-// same prefix. A hidden route keeps the price for when it next announces.
+// same prefix. A hidden route keeps the price for when it next announces. A
+// job's route fails Unroutable when it would cost more than its visible claim at
+// the claim's own prefix.
 func (r *Route) SetCost(cost uint64) error {
 	return r.inner.SetCost(cost)
 }
@@ -156,14 +155,15 @@ type Claim struct {
 	inner *ffi.MoqClaim
 }
 
-// Identity returns the stream this claim serves now. A named identity never
-// changes. Unnamed, the claim moves to a fresh one each time a job holding its
-// current one ends.
+// Identity returns the stream this claim serves, minted at creation unless
+// [RouteOptions] named one, and kept whatever its jobs do.
 func (c *Claim) Identity() *Identity {
 	return c.inner.Identity()
 }
 
-// Announce makes the claim visible, or keeps it so.
+// Announce makes the claim visible, or keeps it so. It fails Unroutable,
+// staying hidden, when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) Announce() error {
 	return c.inner.Announce()
 }
@@ -176,7 +176,9 @@ func (c *Claim) Withdraw() error {
 }
 
 // SetCost re-prices the claim in place: lower wins among routes covering the
-// same prefix. A hidden claim keeps the price for when it next announces.
+// same prefix. A hidden claim keeps the price for when it next announces. It
+// fails Unroutable when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) SetCost(cost uint64) error {
 	return c.inner.SetCost(cost)
 }
@@ -225,13 +227,13 @@ func (r *BroadcastRequest) Path() (string, error) {
 
 // Route answers with the path's own exact route, owning a new broadcast.
 //
-// Unless options names an identity, it takes the one its claim lends when it
-// first announces or [Route.Identity] first reads it, so readers that resolved
-// the path through the claim continue on it; its end then moves the claim to a
-// fresh identity, so a restarted job is a new stream. A claim that names its
-// identity lends none, and the route mints its own. Created visible, it announces now and answers
-// the waiting requesters; created hidden, they wait
-// until [Route.Announce], so the job can fill its catalog first.
+// It mints its own identity unless options names one, so a restarted job is a
+// new stream and the claim keeps its identity. A reader that resolved the path
+// through the claim meets the job's identity as a new stream. Created visible,
+// it announces now and releases the waiting requesters, which resolve the job;
+// created hidden, they wait until [Route.Announce], so the job can fill its
+// catalog first. At the claim's own prefix the job may cost no more than the
+// claim: a pricier one fails Unroutable and refuses the requesters.
 func (r *BroadcastRequest) Route(options RouteOptions) (*Route, error) {
 	inner, err := r.inner.Route(options)
 	if err != nil {

@@ -25,9 +25,9 @@ notes (rejected: fix it before the cut).
    bare remote `request(path)` succeeds the first time. Asking the maintainer
    before building it, since it is a wire change.
 
-## Required
+## Related
 
-- [Claim advance race](/quest/m2/claim-advance-race.md) - [moq-dev/moq#10495](https://github.com/moq-dev/moq/pull/10495) gives each job its own identity, which causes this
+- Claim advance race (done in [moq-dev/moq#10495](https://github.com/moq-dev/moq/pull/10495)) - gives each job its own identity, which causes this
 
 ## Closes
 
