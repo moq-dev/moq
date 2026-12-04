@@ -747,14 +747,14 @@ async fn markers_wait_for_the_listing_to_end() {
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 1000, frame: 2 }))
 	);
-	// A drop is recorded as an unfinished end, and the broadcast still completes.
-	assert_eq!(end(&store, "audio").await, Some(End::Abort(0)));
+	// A drop stores no end, and the broadcast still completes.
+	assert_eq!(end(&store, "audio").await, None);
 	assert!(complete(&store).await);
 }
 
-/// A track that drops unfinished keeps every group it stored.
+/// A track that drops unfinished keeps every group it stored, and stores no end.
 #[tokio::test(start_paused = true)]
-async fn a_dropped_run_keeps_its_groups() {
+async fn a_dropped_run_stores_no_end() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
@@ -774,7 +774,7 @@ async fn a_dropped_run_keeps_its_groups() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b"]);
-	assert_eq!(end(&store, "video").await, Some(End::Abort(0)));
+	assert_eq!(end(&store, "video").await, None);
 	assert!(complete(&store).await);
 }
 
@@ -837,7 +837,8 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
-	assert_eq!(end(&store, "video").await, Some(End::Abort(0)));
+	// The last run dropped, so the first run's end no longer stands.
+	assert_eq!(end(&store, "video").await, None);
 }
 
 /// A re-added track that still holds the last group stored whole hands it back, since the next

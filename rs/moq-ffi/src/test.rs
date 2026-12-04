@@ -456,6 +456,7 @@ fn h264_init() -> Vec<u8> {
 fn origin_config_set_cache_capacity() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig {
 		cache_capacity_bytes: Some(4096),
+		..Default::default()
 	});
 	assert_eq!(origin.inner().config().pool.capacity(), Some(4096));
 	assert_eq!(
@@ -7370,6 +7371,100 @@ async fn follow_waits_for_another_identity_after_a_dropped_takeover() {
 		.unwrap();
 	takeover.close().unwrap();
 	next.close().unwrap();
+}
+
+/// A server relaying through one `proxy` origin forwards one client's broadcast to another
+/// over moq-lite-07, which forwards only an origin's own broadcasts without it.
+#[tokio::test]
+async fn a_proxy_origin_relays_between_sessions() {
+	const LITE_07: &str = "moq-lite-07-wip";
+	let relay = MoqOriginProducer::new(MoqOriginConfig {
+		proxy: true,
+		..Default::default()
+	});
+	let server = MoqServer::new(MoqServerConfig {
+		versions: vec![LITE_07.into()],
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		publish: Some(relay.clone()),
+		consume: Some(relay.clone()),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = kio::clock::timeout(TIMEOUT, server.listen())
+		.await
+		.expect("listen timed out")
+		.expect("listen failed");
+	let url = format!("https://{addr}");
+
+	let accept_server = server.clone();
+	let accept = tokio::spawn(async move {
+		let mut sessions = Vec::new();
+		for _ in 0..2 {
+			let request = accept_server
+				.accept()
+				.await
+				.expect("accept errored")
+				.expect("accept returned None");
+			sessions.push(request.accept(None, None).await.expect("handshake failed"));
+		}
+		sessions
+	});
+
+	let connect = |publish: Option<Arc<MoqOriginProducer>>, consume: Option<Arc<MoqOriginProducer>>| {
+		MoqClient::new(MoqClientConfig {
+			versions: vec![LITE_07.into()],
+			tls: insecure_tls(),
+			bind: Some("127.0.0.1:0".into()),
+			publish,
+			consume,
+			..Default::default()
+		})
+		.unwrap()
+	};
+	let source = MoqOriginProducer::new(MoqOriginConfig::default());
+	let publisher = kio::clock::timeout(TIMEOUT, connect(Some(source.clone()), None).connect(url.clone()))
+		.await
+		.expect("publisher connect timed out")
+		.expect("publisher connect failed");
+	let sink = MoqOriginProducer::new(MoqOriginConfig::default());
+	let viewer = kio::clock::timeout(TIMEOUT, connect(None, Some(sink.clone())).connect(url))
+		.await
+		.expect("viewer connect timed out")
+		.expect("viewer connect failed");
+	let sessions = kio::clock::timeout(TIMEOUT, accept)
+		.await
+		.expect("server accept timed out")
+		.expect("server accept task panicked");
+
+	let broadcast = create_announced(&source, "relayed");
+	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
+
+	let following = sink.consume().follow("relayed".into(), None).unwrap();
+	let relayed = kio::clock::timeout(TIMEOUT, following.available())
+		.await
+		.expect("the relay never forwarded the broadcast")
+		.unwrap()
+		.unwrap();
+	let consumer = relayed.subscribe_track("events".into(), None).await.unwrap();
+	track.append_group(group_frame(b"relayed")).unwrap().finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
+		.await
+		.expect("relayed frame timed out")
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.payload, b"relayed");
+
+	following.cancel();
+	broadcast.close().unwrap();
+	for session in [&publisher, &viewer] {
+		session.shutdown();
+		session.closed().await.unwrap();
+	}
+	for session in sessions {
+		session.cancel(0);
+	}
+	server.cancel();
 }
 
 #[tokio::test]

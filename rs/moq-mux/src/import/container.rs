@@ -97,7 +97,7 @@ impl<E: crate::container::ts::Catalog> Demuxer<E> {
 	/// Every track ends either way, so a failed finish can't be retried.
 	pub fn finish(self) -> Result<Finished<E>> {
 		Ok(Finished {
-			_inner: self.inner.finish()?,
+			inner: self.inner.finish()?,
 		})
 	}
 
@@ -134,7 +134,18 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::container::ts::Catalog = ()> {
-	_inner: FinishedImpl<E>,
+	inner: FinishedImpl<E>,
+}
+
+impl<E: crate::container::ts::Catalog> Finished<E> {
+	/// The tracks that failed on their own instead of ending cleanly, by name; see
+	/// [`fmp4::Finished::failed`](crate::container::fmp4::Finished::failed).
+	pub fn failed(&self) -> &[String] {
+		match &self.inner {
+			FinishedImpl::Fmp4(finished) => finished.failed(),
+			FinishedImpl::Mkv(_) | FinishedImpl::Ts(_) | FinishedImpl::Flv(_) => &[],
+		}
+	}
 }
 
 #[cfg(test)]

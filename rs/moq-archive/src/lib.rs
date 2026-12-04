@@ -19,11 +19,11 @@
 //!   may split between frames across objects, which the frame index keeps unique and ordered.
 //!   Every object is written once. If the last frame already flushed when the group declares
 //!   its end, a separate object contains only that end and takes the next unused frame index.
-//! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
-//!   clean end at that exclusive position or `{"abort":52}` for the stream error code it aborted
-//!   with, which replay ends cleanly just past the newest stored group. A later run that
-//!   continues the track deletes it first. It sorts after every object
-//!   key, and DVR pruning never deletes it.
+//! - `<track>/end`: the track's clean end, `{"finish":{"group":5,"frame":0}}` for that exclusive
+//!   position. A track whose last run stopped without finishing has none, and a completed
+//!   archive's replay ends it cleanly just past its newest stored group. A later run that
+//!   continues the track deletes it first. It sorts after every object key, and DVR pruning never
+//!   deletes it.
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!

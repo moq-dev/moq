@@ -20,28 +20,30 @@ func ptr[T any](v T) *T { return &v }
 // relay is a local MoQ server plus the sessions it accepted, so a test can drop
 // both the way a fleet deploy does and bring a replacement up on the same port.
 type relay struct {
-	server *moq.Server
-	addr   string
+	server   *moq.Server
+	addr     string
+	versions []string
 
 	mu       sync.Mutex
 	sessions []*moq.Session
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0) and accepts sessions until ctx ends. Every session shares one origin,
-// so one client's broadcast reaches another. Close releases the socket before
-// it returns, so a restart reuses the port with no retry.
-func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
+// host:0), accepting versions (every default one when empty), and accepts
+// sessions until ctx ends. Every session shares one proxy origin, so one
+// client's broadcast reaches another. Close releases the socket before it
+// returns, so a restart reuses the port with no retry.
+func startRelay(t *testing.T, ctx context.Context, addr string, versions ...string) *relay {
 	t.Helper()
 
-	origin := moq.NewOriginProducer()
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
+	origin := moq.NewOriginProducerWithConfig(moq.OriginConfig{Proxy: true})
+	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"), moq.WithServerVersions(versions...),
 		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
 
-	r := &relay{server: server, addr: server.LocalAddr()}
+	r := &relay{server: server, addr: server.LocalAddr(), versions: versions}
 	go func() {
 		for req, err := range server.All(ctx) {
 			if err != nil {
@@ -74,16 +76,18 @@ func (r *relay) restart(t *testing.T, ctx context.Context) *relay {
 	r.mu.Unlock()
 
 	_ = r.server.Close()
-	return startRelay(t, ctx, r.addr)
+	return startRelay(t, ctx, r.addr, r.versions...)
 }
 
 // dialWorker connects as a Worker would: automatic reconnects with fast retries
-// that never give up, against a relay with a self-signed certificate.
-func dialWorker(t *testing.T, ctx context.Context, url string) *moq.Client {
+// that never give up, against a relay with a self-signed certificate, offering
+// versions (every default one when empty).
+func dialWorker(t *testing.T, ctx context.Context, url string, versions ...string) *moq.Client {
 	t.Helper()
 
 	client, err := moq.Dial(ctx, url, moq.ClientConfig{
-		TLS: moq.ClientTLS{Insecure: true},
+		Versions: versions,
+		TLS:      moq.ClientTLS{Insecure: true},
 		Backoff: moq.Backoff{
 			Initial: ptr(50 * time.Millisecond),
 			Max:     ptr(time.Second),
@@ -110,8 +114,8 @@ func waitConnects(t *testing.T, ctx context.Context, session *moq.Session, want 
 	}
 }
 
-// awaitAnnouncement drains announcements until path is present.
-func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) {
+// awaitAnnouncement drains announcements until path is present, returning its route.
+func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) moq.RouteInfo {
 	t.Helper()
 
 	for {
@@ -123,7 +127,7 @@ func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.Announc
 			t.Fatalf("announcement stream ended before %q", path)
 		}
 		if ann, ok := event.(moq.AnnounceEventPresent); ok && ann.Announce.Prefix == path {
-			return
+			return ann.Announce.Route
 		}
 	}
 }
@@ -178,15 +182,25 @@ func TestListenQUICConfig(t *testing.T) {
 // relay, and the subscriber's subscription receives frames again. The connect count
 // pairs with Status so a worker can log each reconnect.
 func TestReconnectAcrossRelayRestart(t *testing.T) {
+	reconnectAcrossRelayRestart(t)
+}
+
+// TestReconnectAcrossRelayRestart over moq-lite-07, where the relay forwards one
+// session's broadcast to another only because its origin is a proxy.
+func TestReconnectAcrossRelayRestartLite07(t *testing.T) {
+	reconnectAcrossRelayRestart(t, "moq-lite-07-wip")
+}
+
+func reconnectAcrossRelayRestart(t *testing.T, versions ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 
-	current := startRelay(t, ctx, "127.0.0.1:0")
+	current := startRelay(t, ctx, "127.0.0.1:0", versions...)
 	url := "https://" + current.addr
 
 	// Publisher: a continuous track keeps a frame available on the far side of
 	// the restart, since an unwatched live track drops what it writes.
-	publisher := dialWorker(t, ctx, url)
+	publisher := dialWorker(t, ctx, url, versions...)
 	defer publisher.Close()
 
 	route, err := publisher.Route("live", moq.RouteOptions{Hidden: true})
@@ -208,7 +222,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 
 	// Subscriber: finds the broadcast and reads a frame before the restart, so
 	// the post-restart read proves delivery resumed rather than never started.
-	subscriber := dialWorker(t, ctx, url)
+	subscriber := dialWorker(t, ctx, url, versions...)
 	defer subscriber.Close()
 
 	announced, err := subscriber.Announced(moq.AnnounceOptions{})
@@ -217,7 +231,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	}
 	defer announced.Cancel()
 
-	awaitAnnouncement(t, ctx, announced, "live")
+	first := awaitAnnouncement(t, ctx, announced, "live")
 
 	before, err := subscriber.Request(ctx, "live", nil)
 	if err != nil {
@@ -257,8 +271,13 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 		t.Fatalf("not serving after reconnect: %+v", state)
 	}
 
-	// The publisher re-announces the broadcast the fresh relay never saw.
-	awaitAnnouncement(t, ctx, announced, "live")
+	// The publisher re-announces the broadcast the fresh relay never saw. A minted
+	// identity (moq-lite-06) is the session's, so it arrives as a new route; the
+	// route's own identity (moq-lite-07) is one stream across the restart, so the
+	// announcement rides out the gap and the request below waits for the route.
+	if first.Identity.IsMinted() {
+		awaitAnnouncement(t, ctx, announced, "live")
+	}
 
 	// The subscriber resolves the re-announced broadcast again and receives
 	// frames, which is how a worker follows a relay restart: the old handle's

@@ -215,6 +215,11 @@ impl<S: Stream> Export<S> {
 		Poll::Ready(Ok(Some(data)))
 	}
 
+	/// The samples each track has written to the file so far; see [`fmp4::Export::stats`].
+	pub fn stats(&self) -> fmp4::stats::Export {
+		self.fmp4.stats()
+	}
+
 	/// Stop recording before the broadcast ends. [`poll_next`](Self::poll_next) still returns the media
 	/// already read, the fragment each track was buffering included, then `None`.
 	pub fn stop(&mut self) {
@@ -1630,6 +1635,7 @@ mod tests {
 		assert!(moov(unfinished).mvex.is_some());
 
 		let media = file.len();
+		let stats = export.stats();
 		finish(export, &mut file);
 		let finished = atoms(&file);
 		assert_eq!(kinds(&finished), ["ftyp", "mdat", "moov"]);
@@ -1653,6 +1659,8 @@ mod tests {
 
 		let audio_trak = trak(&moov, b"soun");
 		assert_eq!(samples(&file, audio_trak), vec![OPUS; 12]);
+		let counted = |trak: &mp4_atom::Trak| stats.tracks[&trak.tkhd.track_id].samples;
+		assert_eq!((counted(video_trak), counted(audio_trak)), (9, 12), "{stats:?}");
 		assert!(
 			audio_trak.mdia.minf.stbl.stss.is_none(),
 			"every audio sample is a sync sample"

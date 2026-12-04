@@ -64,7 +64,7 @@ import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUp
 import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import { Group as GroupMessage } from "./group.ts";
-import { Probe } from "./probe.ts";
+import { Probe, probeBitrate } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
@@ -3382,7 +3382,7 @@ export class Publisher {
 				// fractional value. Round before it ever reaches `Probe`.
 				const rtt = stats.smoothedRtt != null ? Math.round(stats.smoothedRtt) : undefined;
 				const report = new Probe({
-					bitrate: stats.estimatedSendRate ?? undefined,
+					bitrate: probeBitrate(stats.estimatedSendRate),
 					rtt: hasProbeRtt(this.version) ? rtt : undefined,
 				});
 

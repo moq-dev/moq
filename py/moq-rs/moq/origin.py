@@ -337,8 +337,14 @@ class OriginProducer:
     :class:`OriginConsumer`.
     """
 
-    def __init__(self, *, cache_capacity_bytes: int | None = None) -> None:
-        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes))
+    def __init__(self, *, cache_capacity_bytes: int | None = None, proxy: bool = False) -> None:
+        """Create an origin.
+
+        Set ``proxy`` to forward broadcasts between sessions, as a relay does: a
+        moq-lite-07 peer then also sees broadcasts this origin learned from its
+        other sessions, not only those published on it.
+        """
+        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes, proxy=proxy))
 
     @classmethod
     def _from_inner(cls, inner: MoqOriginProducer) -> OriginProducer:

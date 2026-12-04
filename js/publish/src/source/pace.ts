@@ -98,7 +98,7 @@ export function pace<S extends Sample, T extends { close(): void }>(
 						const position = timeline.position(present);
 						await samples.return();
 						loop = position.loop;
-						samples = sink.samples(position.timestamp.asSecs());
+						samples = sink.samples(position.micros / 1_000_000);
 						continue;
 					}
 

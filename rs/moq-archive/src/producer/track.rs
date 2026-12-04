@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kio::clock::Instant;
 use moq_net::track::{Order, Position, Range, Start, Subscription};
-use moq_net::{StreamError, Timescale, group};
+use moq_net::{Timescale, group};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
@@ -19,7 +19,8 @@ use crate::layout::{self, End, Entry, Frame, Object};
 use crate::{Error, Info, Result};
 
 /// Record each run of the track `name` reported through `queue`, until the queue closes with the
-/// broadcast's listing. Returns how the last run ended, or the stored marker when no run did.
+/// broadcast's listing. Returns the last run's clean end, none when it stopped without finishing,
+/// or the stored end when no run recorded anything.
 pub(super) async fn record<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	name: String,
@@ -28,8 +29,7 @@ pub(super) async fn record<S: ObjectStore>(
 ) -> Result<(String, Option<End>)> {
 	let mut track = Track::new(shared, &name, stored)?;
 	while let Some(info) = track.idle(&queue).await? {
-		let end = track.run(&info).await?;
-		track.end = Some(end);
+		track.end = track.run(&info).await?;
 	}
 	Ok((name, track.end))
 }
@@ -165,8 +165,8 @@ impl<S: ObjectStore> Track<S> {
 		Ok(())
 	}
 
-	/// Record one subscription until its groups end, returning how.
-	async fn run(&mut self, info: &moq_net::track::Info) -> Result<End> {
+	/// Record one subscription until its groups end, returning its clean end, if it had one.
+	async fn run(&mut self, info: &moq_net::track::Info) -> Result<Option<End>> {
 		// History, never a live join: every group from the floor on is delivered or resolved by the
 		// publisher, bounded only by its max age, so nothing expires for staleness here.
 		let range = match self.next {
@@ -181,11 +181,11 @@ impl<S: ObjectStore> Track<S> {
 		};
 		let subscriber = match subscribed {
 			Ok(subscriber) => subscriber,
-			Err(err) => {
+			Err(_) => {
 				// The track keeps its `.info`, and a refused run that recorded nothing keeps the
 				// end the track already had.
 				self.properties(info).await?;
-				return Ok(self.end.unwrap_or_else(|| abort(&err)));
+				return Ok(self.end);
 			}
 		};
 		// The listing's info may describe an identity the name no longer resolves to, so the
@@ -203,8 +203,8 @@ impl<S: ObjectStore> Track<S> {
 		let mut ordered = subscriber.ordered();
 		// The group being stored, frame by frame.
 		let mut current: Option<Box<group::Consumer>> = None;
-		// The error the groups ended with, if they did.
-		let mut failed = None;
+		// Whether the groups ended with an error.
+		let mut failed = false;
 		loop {
 			self.flush_due(kio::clock::now())?;
 			self.write().await?;
@@ -253,20 +253,21 @@ impl<S: ObjectStore> Track<S> {
 					current = Some(group);
 				}
 				Event::Next(Ok(None)) => break,
-				Event::Next(Err(err)) => {
-					failed = Some(err);
+				Event::Next(Err(_)) => {
+					failed = true;
 					break;
 				}
 				Event::Timer => {}
 			}
 		}
 
+		// A track that stopped without finishing stores no end.
 		let end = match failed {
-			Some(err) => abort(&err),
-			None => match kio::wait(|waiter| ordered.poll_finished(waiter)).await {
-				Ok(end) => End::Finish(end.into()),
-				Err(err) => abort(&err),
-			},
+			true => None,
+			false => kio::wait(|waiter| ordered.poll_finished(waiter))
+				.await
+				.ok()
+				.map(|end| End::Finish(end.into())),
 		};
 		self.close()?;
 		self.write().await?;
@@ -487,10 +488,6 @@ fn units(duration: Duration, timescale: Timescale) -> u64 {
 	let whole = u128::from(duration.as_secs()).saturating_mul(scale);
 	let part = u128::from(duration.subsec_nanos()) * scale / 1_000_000_000;
 	u64::try_from(whole.saturating_add(part)).unwrap_or(u64::MAX)
-}
-
-fn abort(err: &moq_net::Error) -> End {
-	End::Abort(StreamError::from(err).to_code())
 }
 
 /// Poll an optional timer, pending forever without one.

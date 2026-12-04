@@ -12,6 +12,7 @@ mod import;
 pub(crate) mod metadata;
 mod muxer;
 mod sample;
+pub mod stats;
 mod text;
 
 pub use export::*;
@@ -238,6 +239,16 @@ pub enum Error {
 	/// are staged.
 	#[error("text sample of {0} bytes is more than the {MAX_HELD_BYTES} an importer holds")]
 	TextSampleTooLarge(usize),
+
+	/// A text sample with no duration is ended by its track's next fragment, which never came:
+	/// the input ended or a discontinuity moved to another timeline first.
+	#[error("text sample has no duration and no later fragment on its timeline ends it")]
+	UnendedTextSample,
+
+	/// A text sample with no duration is held until its track's next fragment, so it is bounded
+	/// to keep every track's held sample within the importer's bound.
+	#[error("text sample of {0} bytes has no duration and is too large to hold for one")]
+	UnendedTextSampleTooLarge(usize),
 
 	/// A fragment declaring more than 131,072 samples, or more than one sample per byte
 	/// of its metadata past a small base, is refused before parsing. A `trun` without per-sample
