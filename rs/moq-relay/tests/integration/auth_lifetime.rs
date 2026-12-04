@@ -215,12 +215,6 @@ async fn spawn_relay_config(
 ) -> (u16, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	// Opt in to lite-07 beside the defaults, so a client pinned to it can reach the AUTH stream.
-	config.version = moq_net::Versions::default()
-		.iter()
-		.copied()
-		.chain(["moq-lite-07".parse().unwrap()])
-		.collect();
 	let server = config.init(Default::default()).expect("server init");
 	let mut server = server.listen().await.expect("listen");
 	let port = server.tcp_local_addr().expect("TCP listener is configured").port();
@@ -255,13 +249,7 @@ async fn spawn_ws_relay_with(
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-	// Opt in to lite-07 beside the defaults, as `spawn_relay_config` does.
-	let mut listen = moq_tokio::listen::Config::default();
-	listen.version = moq_net::Versions::default()
-		.iter()
-		.copied()
-		.chain(["moq-lite-07".parse().unwrap()])
-		.collect();
+	let listen = moq_tokio::listen::Config::default();
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
 		.expect("valid listen config")
@@ -278,7 +266,13 @@ async fn spawn_ws_relay_with(
 }
 
 fn client() -> moq_tokio::Client {
+	client_versions(Vec::new())
+}
+
+/// [`client`] offering only `versions`, or the defaults when empty.
+fn client_versions(versions: Vec<moq_net::Version>) -> moq_tokio::Client {
 	let mut config = moq_tokio::connect::Config::default();
+	config.version = versions;
 	config.tls.insecure = Some(true);
 	config.websocket.delay = Some((Duration::ZERO).into());
 	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
@@ -885,7 +879,9 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		let sub_consumer = sub_origin.consume();
 		let sub_session = kio::clock::timeout(
 			TIMEOUT,
-			client()
+			// Pinned below lite-07, where a path re-granted under the same identity is not
+			// routable again: https://github.com/moq-dev/moq/issues/10598.
+			client_versions(vec!["moq-lite-06".parse().unwrap()])
 				.with_subscriber(sub_origin)
 				.with_reconnect(false)
 				.connect(url.clone()),

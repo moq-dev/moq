@@ -143,7 +143,11 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 
 	let mut accepted_a = net.upstream("a", &upstream_origin);
 	let mut accepted_b = net.upstream("b", &upstream_origin);
-	let cluster = clustered(&net, "relay", &["a"], dialing()).await;
+	// Below lite-07 each upstream mints its own identity, so B's route is a restart; the
+	// lite-07 resume across the same identity is `cluster_diamond_goaway_seamless_failover`.
+	let mut lite06 = dialing();
+	lite06.version = vec!["moq-lite-06".parse().unwrap()];
+	let cluster = clustered(&net, "relay", &["a"], lite06).await;
 
 	let session_a = accept("A accepts", &mut accepted_a).await;
 	let consumer = cluster.origin.consume();

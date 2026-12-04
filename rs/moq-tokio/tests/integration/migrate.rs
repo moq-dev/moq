@@ -225,15 +225,16 @@ async fn a_migrated_session_closes_once_nothing_flows() {
 	assert!(sessions.try_recv().is_err(), "the client dialed past its replacement");
 }
 
-/// Without an epoch, as with default clients, a subscription stays on the identity it
-/// started on, so the old session keeps serving it after the replacement is up. It closes
-/// once the application lets that subscription go, not at the handover cap.
+/// Without an epoch, as below lite-07, a subscription stays on the identity it started on,
+/// so the old session keeps serving it after the replacement is up. It closes once the
+/// application lets that subscription go, not at the handover cap.
 #[tokio::test]
 async fn a_predecessor_serves_until_its_last_subscription_leaves() {
+	let versions: Vec<moq_net::Version> = vec!["moq-lite-06".parse().unwrap()];
 	let origin = moq_tokio::origin::spawn();
-	let (port, mut sessions) = relay(&origin, Vec::new()).await;
+	let (port, mut sessions) = relay(&origin, versions.clone()).await;
 	let local = moq_tokio::origin::spawn();
-	let _connection = connect(&local, port, Vec::new()).await;
+	let _connection = connect(&local, port, versions).await;
 	let old = kio::clock::timeout(TIMEOUT, sessions.recv())
 		.await
 		.expect("the client never connected")

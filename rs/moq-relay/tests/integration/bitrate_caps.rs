@@ -128,9 +128,11 @@ async fn connect(
 	connection.expect("connect failed")
 }
 
-/// Publish one [`FRAME`] on `test/video` from the host at `publisher`, and how long a
-/// subscriber on the host at `subscriber` takes to read it.
+/// Publish one [`FRAME`] on `<path>/video` from the host at `publisher`, and how long a
+/// subscriber on the host at `subscriber` takes to read it. Each transfer takes its own
+/// path, so a later one never resolves an earlier publisher's route while it closes.
 async fn transfer(
+	path: &str,
 	dial: &Dial,
 	admissions: &mut Admissions,
 	hosts: [std::net::IpAddr; 2],
@@ -139,7 +141,7 @@ async fn transfer(
 ) -> Duration {
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin
-		.route("test", moq_net::origin::RouteOptions::default())
+		.route(path, moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
 	let track = broadcast
 		.broadcast()
@@ -155,7 +157,7 @@ async fn transfer(
 	let consumer = subscribing.consume();
 	let client = dial.client(hosts[1]).with_subscriber(subscribing);
 	let _subscribed = connect(dial, client, admissions, subscriber).await;
-	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request("test", None))
+	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request(path, None))
 		.await
 		.expect("request timeout")
 		.expect("announced broadcast resolves");
@@ -191,8 +193,8 @@ async fn transfer(
 /// How long a capped publisher and then a capped subscriber each take to move [`FRAME`],
 /// between the simulated hosts `hosts`.
 async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std::net::IpAddr; 2]) -> [Duration; 2] {
-	let published = transfer(dial, admissions, hosts, grant(Some(RATE), None), grant(None, None)).await;
-	let subscribed = transfer(dial, admissions, hosts, grant(None, None), grant(None, Some(RATE))).await;
+	let published = transfer("published", dial, admissions, hosts, grant(Some(RATE), None), grant(None, None)).await;
+	let subscribed = transfer("subscribed", dial, admissions, hosts, grant(None, None), grant(None, Some(RATE))).await;
 	[published, subscribed]
 }
 
