@@ -68,6 +68,14 @@ These land with the next breaking release.
   Mixed versions only differ in how an unset priority ranks against a set one,
   so upgrade publishers and players in either order.
 
+- **moq-lite 07 is final and the default.** Replace `moq-lite-07-wip` with
+  `moq-lite-07` in `listen.version`, `connect.version`, and the
+  `--listen-version`/`--connect-version` flags before upgrading, or drop a list
+  that only opted in: a relay still naming `moq-lite-07-wip` fails to load its
+  config. A wip peer and a final peer refuse each other, so keep `moq-lite-06`
+  in any pinned list while the fleet rolls. An application that relays between
+  sessions through one origin must set `origin::Config::proxy`, as moq-relay does.
+
 - **moq-transport drafts 14 through 17, 19, and 21 are dropped.** Rust and
   JavaScript speak moq-transport drafts 18, 20, and 22, and the `moql` SETUP
   negotiates moq-lite only. Before upgrading, move peers that offer only

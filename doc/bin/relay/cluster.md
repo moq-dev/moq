@@ -38,7 +38,9 @@ rolling upgrade's mix of versions ends a withdrawn broadcast everywhere.
 Relays negotiate moq-lite-07 by default, falling back to older versions with
 peers that predate it. `listen.version` and `connect.version` replace the
 default list rather than adding to it, so a relay that sets either keeps
-moq-lite-07 only by listing it.
+moq-lite-07 only by listing it. A list that names the retired
+`moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
+`moq-lite-06` while older relays remain.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays

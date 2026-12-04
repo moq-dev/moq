@@ -6770,8 +6770,8 @@ async fn roundtrip(media: &MoqMediaTrackProducer, track: &MoqMediaTrackConsumer,
 	}
 }
 
-/// A server publishing `path` and a client following it over default versions, which
-/// negotiate lite-06: the server's broadcast, the client's view of it, the client's session,
+/// A server publishing `path` and a client following it over `versions`, the defaults when
+/// empty: the server's broadcast, the client's view of it, the client's session,
 /// and what keeps the server side alive.
 async fn datagram_connection(
 	path: &str,
