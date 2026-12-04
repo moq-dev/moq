@@ -747,9 +747,65 @@ async fn markers_wait_for_the_listing_to_end() {
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 1000, frame: 2 }))
 	);
-	// An aborted track records no end, so the broadcast reads as one whose producer stopped early.
-	assert_eq!(end(&store, "audio").await, None);
-	assert!(!complete(&store).await);
+	// An abort is recorded with its error, and the broadcast still completes.
+	assert_eq!(end(&store, "audio").await, Some(End::Abort(64 + 7)));
+	assert!(complete(&store).await);
+}
+
+/// A track that aborts keeps every group it stored, and records the abort's error.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_run_records_its_error() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	group(&video, &[(0, "a")]);
+	group(&video, &[(1000, "b")]);
+	settle().await;
+	video.abort(moq_net::Error::App(7)).unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+
+	let frames: Vec<String> = contents(&objects(&store, "video", true).await)
+		.into_iter()
+		.flatten()
+		.flat_map(|(_, frames)| frames)
+		.collect();
+	assert_eq!(frames, ["0/a", "1000/b"]);
+	assert_eq!(end(&store, "video").await, Some(End::Abort(64 + 7)));
+	assert!(complete(&store).await);
+}
+
+/// A run whose subscription is refused records nothing, so it keeps the end the track already
+/// had.
+#[tokio::test(start_paused = true)]
+async fn a_refused_run_keeps_the_end_it_had() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	// The first run stays busy storing its group while the track is re-added.
+	store.inner().hold_puts("video/0");
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	group(&video, &[(0, "a")]);
+	let video = video.finish().unwrap();
+	settle().await;
+	drop(video);
+	settle().await;
+
+	// Listed again, but gone before the recorder subscribes to it.
+	let video = broadcast.create_track("video", timed()).unwrap();
+	settle().await;
+	video.abort(moq_net::Error::App(3)).unwrap();
+	settle().await;
+	store.inner().release();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 1, frame: 0 })));
+	assert!(complete(&store).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -781,8 +837,7 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
-	// The first run finished, but the last one aborted, which leaves no end.
-	assert_eq!(end(&store, "video").await, None);
+	assert_eq!(end(&store, "video").await, Some(End::Abort(64 + 3)));
 }
 
 /// A re-added track that still holds the last group stored whole hands it back, since the next
@@ -896,10 +951,11 @@ async fn a_completed_broadcast_records_nothing() {
 	assert!(video.subscription().is_none());
 }
 
-/// A track that runs again no longer stands on the end an earlier session stored: a later
-/// session that never sees the track must not seal the archive short of what it holds.
+/// A track that runs again no longer stands on the end an earlier session stored: when that run's
+/// recorder stops before writing its own, a later session that never sees the track must not seal
+/// the archive short of what it holds.
 #[tokio::test(start_paused = true)]
-async fn a_resumed_track_that_aborts_drops_its_stored_end() {
+async fn a_resumed_track_drops_its_stored_end() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
@@ -909,24 +965,27 @@ async fn a_resumed_track_that_aborts_drops_its_stored_end() {
 	subscribed(&audio).await;
 	group(&video, &[(0, "a")]);
 	let _video = video.finish().unwrap();
-	audio.abort(moq_net::Error::App(7)).unwrap();
+	let _audio = audio.finish().unwrap();
 	settle().await;
 	broadcast.close();
 	finished(task).await;
 	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 1, frame: 0 })));
-	assert!(!complete(&store).await);
+	// Reopened, as a broadcast that continues under the prefix.
+	store
+		.inner()
+		.delete(&object_store::path::Path::from("rec/.end"))
+		.await
+		.unwrap();
 
-	// Video grows past its stored end, then aborts.
+	// Video grows past its stored end, then its recorder stops.
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&video).await;
 	group(&video, &[(1000, "b")]);
 	settle().await;
-	video.abort(moq_net::Error::App(7)).unwrap();
-	settle().await;
-	broadcast.close();
-	finished(task).await;
+	task.abort();
+	let _ = task.await;
 	assert_eq!(end(&store, "video").await, None);
 
 	// Audio finishes while video is never listed again, which leaves the archive open.

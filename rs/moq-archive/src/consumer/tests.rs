@@ -869,12 +869,14 @@ async fn a_store_failure_aborts_the_served_tracks() {
 	assert!(failed(&err), "{err}");
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included.
+/// A completed archive ends each track at its recorded end, mid-group included, and aborts a
+/// track that was recorded aborting.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.track("audio", 0, true).await;
+	archive.track("aborted", 0, true).await;
 	archive.track("tail", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
@@ -882,8 +884,12 @@ async fn a_completed_archive_ends_as_recorded() {
 	archive
 		.object("audio", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
+	archive
+		.object("aborted", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
+		.await;
 	archive.end("video", End::Finish(At { group: 2, frame: 0 })).await;
 	archive.end("audio", End::Finish(At { group: 1, frame: 2 })).await;
+	archive.end("aborted", End::Abort(64 + 7)).await;
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
@@ -897,6 +903,15 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert!(next(&mut reader).await.is_none());
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
+
+	// The replay aborts the track as recorded, which takes it out of the broadcast.
+	let track = broadcast.consume().track("aborted").unwrap();
+	let subscription = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+	let err = track.subscribe(subscription).await.err();
+	assert!(
+		matches!(err, Some(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+		"{err:?}"
+	);
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;

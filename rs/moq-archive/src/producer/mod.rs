@@ -159,8 +159,7 @@ impl<S: ObjectStore> Producer<S> {
 		}
 	}
 
-	/// Record until the broadcast ends, then write the `end` of each track that ended cleanly, and
-	/// the broadcast's `.end` once every track has one.
+	/// Record until the broadcast ends, then write each track's `end` and the broadcast's `.end`.
 	///
 	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
 	/// is refused with not found, since the path names no broadcast. Any other refusal, a store

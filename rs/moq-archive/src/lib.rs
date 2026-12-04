@@ -19,11 +19,12 @@
 //!   may split between frames across objects, which the frame index keeps unique and ordered.
 //!   Every object is written once. If the last frame already flushed when the group declares
 //!   its end, a separate object contains only that end and takes the next unused frame index.
-//! - `<track>/end`: the clean end of the track's last run, `{"finish":{"group":5,"frame":0}}` for
-//!   that exclusive position. A run that aborts leaves none, and a later run deletes the one an
-//!   earlier run left. It sorts after every object key, and DVR pruning never deletes it.
-//! - `.end`, empty: the broadcast ended and no track will be added. It is written once every
-//!   track has an `end`; without it the archive is still growing, or its producer stopped early.
+//! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
+//!   clean end at that exclusive position or `{"abort":52}` for the stream error code it aborted
+//!   with. A later run that continues the track deletes it first. It sorts after every object
+//!   key, and DVR pruning never deletes it.
+//! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
+//!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
 //! The producer writes `.info` and objects create-only (`If-None-Match: *` on S3), so a write that
 //! collides with different stored content fails, with [`Error::Conflict`] or a property mismatch,
