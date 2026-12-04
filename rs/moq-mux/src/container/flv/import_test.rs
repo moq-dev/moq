@@ -557,7 +557,8 @@ async fn avc_keyframe_decides_where_parameter_sets_live() {
 
 /// A publisher that keeps changing its audio and video config replaces each track under a fresh
 /// name. A replaced track flushes its last frame and ends, and the importer retires it, so the HLS
-/// records it holds stay those of the live renditions. Dropping the importer ends and retires those.
+/// records it holds stay those of the live renditions. Finishing the importer ends those, and dropping
+/// it retires them.
 #[tokio::test(start_paused = true)]
 async fn config_churn_keeps_flat_state() {
 	const NALU: [u8; 9] = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
@@ -628,9 +629,9 @@ async fn config_churn_keeps_flat_state() {
 		)
 		.await
 		.unwrap();
-	drop(importer);
+	drop(importer.finish().unwrap());
 
-	for (track, label) in [(replaced, "replaced"), (live, "dropped")] {
+	for (track, label) in [(replaced, "replaced"), (live, "finished")] {
 		let mut track =
 			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let frame = track.read_frame().await.unwrap();

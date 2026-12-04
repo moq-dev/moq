@@ -1935,6 +1935,11 @@ impl<E: catalog::Catalog> Import<E> {
 	/// catalog: nothing is left to wait for.
 	pub(super) fn fail(&mut self, cause: crate::Error) {
 		self.input = crate::container::Input::Failed(cause);
+		self.release();
+	}
+
+	/// Drop every track unfinished and release the catalog.
+	fn release(&mut self) {
 		self.streams.clear();
 		self.sections.clear();
 		// Its drop unadvertises the entries before the tracks go.
@@ -1970,12 +1975,10 @@ impl<E: catalog::Catalog> Finished<E> {
 }
 
 impl<E: catalog::Catalog> Drop for Import<E> {
-	/// End the input unless it already ended.
+	/// Drop the tracks of an input that never finished unfinished, in the order a failure does.
 	fn drop(&mut self) {
-		if matches!(self.input, crate::container::Input::Open)
-			&& let Err(err) = self.finish_in_place()
-		{
-			tracing::warn!(%err, "failed to finish a dropped TS import");
+		if matches!(self.input, crate::container::Input::Open) {
+			self.release();
 		}
 	}
 }

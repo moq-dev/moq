@@ -2124,23 +2124,14 @@ pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again, as when an HLS import replaces this init segment's importer.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort();
 		}
-		for track in self.text.values_mut() {
-			if let Err(err) = track.producer.end() {
-				tracing::warn!(%err, "failed to end a dropped fMP4 text track");
-			}
-		}
-		for mut track in std::mem::take(&mut self.tracks).into_values() {
-			let ended = media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end());
+		for track in std::mem::take(&mut self.tracks).into_values() {
 			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped fMP4 track");
-			}
 		}
 	}
 }

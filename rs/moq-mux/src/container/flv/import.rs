@@ -131,7 +131,7 @@ impl VideoStream {
 		}
 	}
 
-	/// End the track for a successor or a drop, leaving a record no keyframe followed unpublished.
+	/// End the track for a successor or the finish, leaving a record no keyframe followed unpublished.
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
 			Self::H264 { import, .. } => import.end(),
@@ -891,19 +891,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 	/// Held so the tracks stay published until this drops.
 	_import: Import<E>,
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	fn drop(&mut self) {
-		let (video, audio) = (std::mem::take(&mut self.video), std::mem::take(&mut self.audio));
-		let video = video.into_values().map(|mut stream| stream.end());
-		let audio = audio.into_values().map(|mut stream| stream.track.end());
-		for result in video.chain(audio) {
-			if let Err(err) = result {
-				tracing::warn!(%err, "failed to end a dropped FLV track");
-			}
-		}
-	}
 }
 
 /// The multitrack framing common to every track in one tag: the layout and the

@@ -1095,17 +1095,13 @@ pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
-		// A frame cut short fails its group before the track ends.
+		// A frame cut short fails its group before the track drops.
 		self.abort_block();
-		for mut track in std::mem::take(&mut self.tracks).into_values() {
-			let ended = track.track.end();
+		for track in std::mem::take(&mut self.tracks).into_values() {
 			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped MKV track");
-			}
 		}
 	}
 }
