@@ -1984,8 +1984,8 @@ impl<E: catalog::Catalog> Finished<E> {
 		self.import.stats()
 	}
 
-	/// Abort with `err` rather than dropping; see [`Import::abort`]. Every media track already
-	/// finished, so it keeps its clean end.
+	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
+	/// clean end instead once every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.import.abort(err);
 	}

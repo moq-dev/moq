@@ -277,7 +277,7 @@ test("fill: an answer aborted below the end does not hold the end open", async (
 		if (!parked) track.finishAt({ group: 2n, frame: 0 });
 		await yieldNow();
 		expect(track.closed.peek()).toBeNull();
-		track.halt(new Error("boom"));
+		track.abort(new Error("boom"));
 		expect(track.closed.peek()).toBeNull();
 
 		requests.close();

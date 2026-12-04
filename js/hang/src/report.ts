@@ -80,7 +80,6 @@ export class Writer<T, I = T> {
 			console.warn("a report track failed; closing it", err);
 			this.#closed = true;
 			this.track.abort(err instanceof Error ? err : new Error(String(err)));
-			this.track.close();
 		}
 	}
 

@@ -18152,7 +18152,7 @@ mod tests {
 						}
 					};
 					assert_eq!(keys, expected, "{version}, start={start:?}");
-					track.halt(Error::Stream(StreamError::Cancel)).unwrap();
+					track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				}
 			}
 		}

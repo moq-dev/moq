@@ -757,6 +757,7 @@ export namespace Track {
 		wantedChanged(): Promise<bigint | undefined>;
 	}
 	export interface Finished {
+		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
 		info(): Promise<Track.Info>;

@@ -277,8 +277,7 @@ public final class TrackProducer: Sendable {
         try ffi.largest()
     }
 
-    /// Cut the track off after its newest group with an application error code: readers still
-    /// get every group written, then the error. After `finish()`, the end stands.
+    /// Abort the track with an application error code, failing active consumers.
     public func abort(errorCode: UInt16) throws {
         try ffi.abort(errorCode: errorCode)
     }

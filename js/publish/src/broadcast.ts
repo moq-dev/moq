@@ -561,10 +561,7 @@ export class Broadcast {
 				if (entry.owner && entry.owner !== rendition) entry.slot.error.set(undefined);
 				const cause = inner.get(entry.slot.error);
 				// Including an idle track, which no producer holds to abort.
-				if (entry.track && cause) {
-					entry.track.abort(cause);
-					entry.track.close();
-				}
+				if (entry.track && cause) entry.track.abort(cause);
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
 					// cleanly on its last identity, so its subscribers follow the catalog.

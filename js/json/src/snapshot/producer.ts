@@ -226,10 +226,9 @@ export class Producer<T> {
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
 		if (abort) {
-			// The cutoff lands past the open group's key, so the group goes before the track is released.
+			// The track's abort ends the open group with `abort` first, so its readers see the cause.
 			this.#track.abort(abort);
 			this.#group?.abort();
-			this.#track.close();
 		} else {
 			this.#group?.finish();
 			this.#track.finish();

@@ -596,7 +596,7 @@ test("a held group drains before the track's abort", async () => {
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
 	const error = new StreamError(StreamCode.NotFound);
-	producer.halt(error);
+	producer.abort(error);
 	expect((await ordered.nextItem())?.group?.start).toBe(2n);
 	await expect(ordered.nextItem()).rejects.toBe(error);
 });

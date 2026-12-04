@@ -255,10 +255,10 @@ impl Live {
 		Ok(())
 	}
 
-	/// Cut the feed off with `err` when serving the archive failed, so readers see why rather
-	/// than a dropped producer once they read what was replayed. The open group is given up.
+	/// End the feed with `err` when serving the archive failed, the open group included, so
+	/// readers see why rather than a dropped producer.
 	pub fn abort(self, err: moq_net::Error) {
-		// Held through the cutoff, which lands past the open group's key.
+		// Held through the track's abort, which ends the open group with `err` too.
 		let group = self.open.and_then(|mut open| open.feed.take());
 		let _ = self.producer.abort(err);
 		drop(group);

@@ -804,7 +804,6 @@ test("snapshot consumer reads past any failed group and ends only with the track
 	expect((await next)?.value).toEqual({ ok: false });
 
 	track.abort(new NetError.Stream(StreamCode.Internal));
-	track.close();
 	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Internal });
 });
 

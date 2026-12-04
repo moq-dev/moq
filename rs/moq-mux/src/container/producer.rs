@@ -1486,12 +1486,11 @@ where
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and cut the track off with `err` past its newest group
-	/// ([`moq_net::track::Producer::abort`]), for a source that failed after producing media worth
-	/// keeping.
+	/// Cut the track off with `err` past its newest group ([`moq_net::track::Producer::abort_at`]),
+	/// for a source that failed after producing media worth keeping.
 	///
-	/// Unlike [`abort`](Self::abort), the buffered frames and the open group are kept too; a
-	/// reader reaching the cutoff gets `err` instead of the end of stream. Over IETF
+	/// Unlike [`abort`](Self::abort), every group written stays readable and keeps being
+	/// served; a reader reaching the cutoff gets `err` instead of the end of stream. Over IETF
 	/// moq-transport, a remote subscriber is told only of a generic internal error.
 	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
 		self.end_with(Some(err))?;
@@ -1509,7 +1508,10 @@ where
 		// The producer keeps its own clone, whose appends the end refuses.
 		match err {
 			None => drop(self.inner.clone().finish()?),
-			Some(err) => self.inner.clone().abort(err)?,
+			Some(err) => {
+				let at = self.inner.next_key();
+				self.inner.abort_at(moq_net::track::Position::group(at), err)?;
+			}
 		}
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -1530,22 +1532,18 @@ where
 		self.end_with(None)
 	}
 
-	/// Give up the open group and cut the track off after it with `err`
-	/// ([`moq_net::track::Producer::abort`]).
+	/// Abort the track and any open group with the given error.
 	///
-	/// The counterpart to [`Self::finish`] for a failed teardown: consumers read every group
-	/// written before it, then observe `err` instead of the generic
-	/// [`moq_net::Error::Dropped`] a bare drop surfaces, so the real cause (a disconnect, a
-	/// decode failure) reaches them. Any buffered frames are discarded, not flushed. Consumes
-	/// the producer.
+	/// The counterpart to [`Self::finish`] for a failed teardown: consumers observe
+	/// `err` instead of the generic [`moq_net::Error::Dropped`] a bare drop surfaces,
+	/// so the real cause (a disconnect, a decode failure) reaches them. Any buffered
+	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		// Held through the cutoff, which lands past the open group's key.
+		// Held through the track's abort, which ends the open group with `err` too.
 		let group = self.take_group();
 		let _ = self.inner.abort(err);
-		if let Some(group) = group {
-			group.abort();
-		}
+		drop(group);
 	}
 
 	/// Create a consumer for this track.
@@ -1598,6 +1596,13 @@ where
 	/// [`Producer::estimate`].
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.producer.estimate()
+	}
+
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished; after [`Producer::fail`],
+	/// they get `err`.
+	pub fn abort(self, err: moq_net::Error) {
+		self.producer.abort(err);
 	}
 }
 
@@ -1993,7 +1998,7 @@ mod tests {
 				Bytes::from_static(b"x"),
 			))
 			.unwrap();
-		let at = newest.start + 1;
+		let at = failed.next_key();
 		drop(newest);
 		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
 		assert_eq!(failed.cutoff(), Some(moq_net::track::Position::group(at)));

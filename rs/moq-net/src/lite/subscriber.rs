@@ -654,7 +654,7 @@ impl TrackEntry {
 				) =>
 			{
 				tracing::warn!(group = hdr.key, "group past the declared end of track");
-				let _ = producer.clone().halt(Error::ProtocolViolation);
+				let _ = producer.clone().abort(Error::ProtocolViolation);
 				return Err(Error::ProtocolViolation);
 			}
 			// A whole copy the cache already holds refuses this one. Its span, as any copy that
@@ -1144,7 +1144,7 @@ impl SubscriptionCleanup {
 			if entry.tail.read().is_ended() {
 				let _ = producer.finish_shared();
 			}
-			let _ = producer.halt(err.clone());
+			let _ = producer.abort(err.clone());
 		}
 	}
 }
@@ -4394,7 +4394,7 @@ mod tests {
 		assert_eq!(fetches.polled - polled, 2);
 		assert_eq!(fetches.held.len(), 1);
 		assert!(fetches.held.contains_key(&3));
-		track.halt(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		fetches.poll(&sub, start, &waiter);
 		assert!(fetches.held.is_empty(), "closure releases all remaining held groups");
 	}
@@ -10431,7 +10431,7 @@ mod tests {
 				// abort after the dynamic-request poll returned Pending.
 				serving.dynamic = other.requests();
 			}
-			serving.serving.clone().halt(Error::ProtocolViolation).unwrap();
+			serving.serving.clone().abort(Error::ProtocolViolation).unwrap();
 			assert!(matches!(
 				serving.poll(&h.serve, &kio::Waiter::noop()),
 				Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation))
@@ -10506,7 +10506,7 @@ mod tests {
 				panic!("{version:?} {ended:?}: the tail must hand the track back");
 			};
 			let track = serving.serving.clone();
-			serving.serving.halt(err).unwrap();
+			serving.serving.abort(err).unwrap();
 			let outcome = track.poll_closed(&kio::Waiter::noop());
 			match ended {
 				Some(true) => assert!(matches!(outcome, Poll::Ready(Ok(()))), "{version:?}: {outcome:?}"),
@@ -15373,7 +15373,7 @@ impl FinishedServe {
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
 				if let Some(serving) = self.serving.take() {
 					serve.close_if_ending();
-					let _ = serving.halt(Error::from_transport(err));
+					let _ = serving.abort(Error::from_transport(err));
 				}
 				return Poll::Ready(());
 			}
@@ -15579,7 +15579,9 @@ impl TrackServeRun {
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop.serving.halt(Error::Stream(crate::StreamError::Unauthorized));
+				let _ = serve_loop
+					.serving
+					.abort(Error::Stream(crate::StreamError::Unauthorized));
 				// Reset rather than finish, so the publisher reads a revocation instead of
 				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
@@ -15603,7 +15605,7 @@ impl TrackServeRun {
 		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
 		// Each fetch in flight resets itself as it drops, seeing the denial.
 		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.halt(Error::Stream(crate::StreamError::Unauthorized));
+			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
 		}
 	}
 }
@@ -15888,7 +15890,7 @@ impl TrackServeRun {
 								datagrams.end(Err(err.clone()));
 							}
 							self.serve.close_if_ending();
-							let _ = serve_loop.serving.halt(err);
+							let _ = serve_loop.serving.abort(err);
 						}
 					}
 					// Nobody reads the stream track: a datagram reader left behind asks again.

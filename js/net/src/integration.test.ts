@@ -3008,7 +3008,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	expect(await group?.readString()).toBe("head");
 
 	const reset = StreamCode.app(6);
-	for (const producer of served) producer.halt(new StreamError(reset));
+	for (const producer of served) producer.abort(new StreamError(reset));
 	const closed = await withTimeout(Promise.resolve(track.closed), Duration.millis(2000), "the track never ended");
 	expect(closed).toBeInstanceOf(StreamError);
 	expect((closed as StreamError).code).toBe(reset);

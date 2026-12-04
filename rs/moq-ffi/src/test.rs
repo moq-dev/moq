@@ -3061,23 +3061,7 @@ async fn abort_after_finish_keeps_the_track_handle() {
 		.unwrap();
 	track.finish().unwrap();
 	assert!(consumer.read_frame().await.unwrap().is_some());
-	// The end stands: an abort after it has nothing to cut off and only releases the handle.
 	track.abort(409).unwrap();
-	assert!(consumer.read_frame().await.unwrap().is_none());
-}
-
-/// An abort past a declared end is refused and keeps the handle, which still writes below that end.
-#[tokio::test]
-async fn a_refused_abort_keeps_the_track_handle() {
-	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("bounded".into(), Some(timed_info())).unwrap();
-	track.finish_at(2).unwrap();
-	assert!(track.abort(409).is_err());
-	track
-		.append_group(frame(us(0), b"below the end"))
-		.unwrap()
-		.finish()
-		.unwrap();
 }
 
 /// A finished group was produced: aborting it only releases the handle, so its readers still
@@ -5905,9 +5889,9 @@ async fn accepting_a_request_after_close_is_refused() {
 	assert_left([reader]).await;
 }
 
-/// A broadcast's request handlers end with `None` once it closes, while a cut-off track's fills
-/// stay open for the history below the cutoff.
-#[tokio::test(start_paused = true)]
+/// A broadcast's request handlers end with `None` once it closes, and a track's fills end with
+/// the abort that ended the track.
+#[tokio::test]
 async fn request_handlers_end_with_none() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let tracks = broadcast.requests().unwrap();
@@ -5916,12 +5900,10 @@ async fn request_handlers_end_with_none() {
 	let fills = aborted.requests().unwrap();
 
 	aborted.abort(7).unwrap();
-	// A cutoff keeps the history below it fillable, so its fills handler stays open.
-	assert!(
-		kio::clock::timeout(Duration::from_millis(10), fills.requested_fill())
-			.await
-			.is_err()
-	);
+	let Err(MoqError::Protocol { details }) = fills.requested_fill().await else {
+		panic!("an aborted track's fills ended without its cause");
+	};
+	assert_eq!(details.kind, MoqProtocolKind::App);
 
 	broadcast.close().unwrap();
 	assert!(tracks.requested_track().await.unwrap().is_none());

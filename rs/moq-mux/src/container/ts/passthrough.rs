@@ -187,7 +187,7 @@ struct Written {
 }
 
 /// A passthrough that [finished](Passthrough::finish): its track has ended, and it can still be
-/// read, but it takes no more input.
+/// read or aborted, but it takes no more input.
 ///
 /// Dropping it releases the track and removes it from the catalog's `mpegts` section.
 ///
@@ -205,6 +205,12 @@ impl<E: super::Catalog> Finished<E> {
 	/// The name of the track carrying the packets.
 	pub fn track(&self) -> &str {
 		self.passthrough.track()
+	}
+
+	/// Abort the track with `err`; see [`Passthrough::abort`]. Readers still draining get the clean end
+	/// instead once every group below the end finished.
+	pub fn abort(self, err: moq_net::Error) {
+		self.passthrough.abort(err);
 	}
 }
 

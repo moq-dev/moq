@@ -91,6 +91,7 @@ mod segmented_frame;
 mod server_cost;
 mod session_close;
 mod session_panic;
+mod settled_end_survives_abort;
 mod setup_negotiation;
 mod shared_copy_start;
 mod slow_joiner;

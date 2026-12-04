@@ -7357,7 +7357,7 @@ impl TrackServe {
 					tracing::debug!(%err, "stopping datagrams on this subscription");
 					self.datagrams = None;
 					if let Some(track) = &self.datagram_track {
-						let _ = track.clone().halt(err);
+						let _ = track.clone().abort(err);
 					}
 					return;
 				}
@@ -10690,7 +10690,7 @@ mod serve_tests {
 		})
 		.await;
 
-		h.track.halt(Error::Transport("upstream failed".into())).unwrap();
+		h.track.abort(Error::Transport("upstream failed".into())).unwrap();
 		kio::clock::timeout(std::time::Duration::from_secs(10), serve)
 			.await
 			.expect("the track error ends the subscription")
@@ -10719,7 +10719,7 @@ mod serve_tests {
 				let mut serve = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, msg));
 				serve_until(serve.as_mut(), "SUBSCRIBE_OK was sent", || !h.log.trail().is_empty()).await;
 
-				h.track.halt(err.clone()).unwrap();
+				h.track.abort(err.clone()).unwrap();
 				kio::clock::timeout(std::time::Duration::from_secs(10), serve)
 					.await
 					.expect("the malformed track ends the subscription")
@@ -10864,7 +10864,7 @@ mod serve_tests {
 			version,
 			ServeRange::default(),
 		);
-		h.track.clone().halt(Error::Unsupported).unwrap();
+		h.track.clone().abort(Error::Unsupported).unwrap();
 		let mut finished = false;
 		let mut updates = subscription_updates();
 		let served = h
@@ -11214,7 +11214,7 @@ mod serve_tests {
 			})
 			.await;
 
-			h.track.halt(Error::Transport("upstream failed".into())).unwrap();
+			h.track.abort(Error::Transport("upstream failed".into())).unwrap();
 			request.push(&forward_update(version, 4, true));
 			kio::clock::timeout(std::time::Duration::from_secs(10), serve)
 				.await
@@ -11688,7 +11688,7 @@ mod serve_tests {
 				version,
 				ServeRange::default(),
 			);
-			h.track.clone().halt(Error::Decode(DecodeError::InvalidValue)).unwrap();
+			h.track.clone().abort(Error::Decode(DecodeError::InvalidValue)).unwrap();
 			let mut updates = subscription_updates();
 			let result = h
 				.publisher
@@ -17993,7 +17993,7 @@ mod serve_tests {
 			serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !log.trail().is_empty()).await;
 			session.push(&forward_update(version, 4, false));
 			serve_until(serve.as_mut(), "the pause", || track.subscription().is_none()).await;
-			track.halt(Error::Stream(StreamError::Cancel)).unwrap();
+			track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			settle().await;
 
 			// The resume asks for the track again, which the upstream refuses.
