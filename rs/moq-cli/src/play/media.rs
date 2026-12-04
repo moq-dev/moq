@@ -1519,6 +1519,7 @@ async fn play_audio<O: Output>(
 		let mut wrote: Option<(moq_net::Timestamp, Duration)> = None;
 		// The next write starts this sink, which plays it one opening cushion out.
 		let mut fresh = true;
+		let mut folding = kio::clock::interval(crate::report::INTERVAL);
 		loop {
 			let (event, delay, crossing, arrived_at) = loop {
 				if let Some(event) = received.lock().unwrap().pop_front() {
@@ -1528,8 +1529,9 @@ async fn play_audio<O: Output>(
 				let seen = schedule.delay();
 				tokio::select! {
 					() = arrived.notified() => {}
-					// A speaker running dry while nothing arrives reaches the feedback as it reports.
-					() = kio::clock::sleep(crate::report::INTERVAL), if report.is_some() => sink.fold(),
+					// A speaker running dry while nothing arrives reaches the feedback as it reports,
+					// on a period no other wake restarts.
+					_ = folding.tick(), if report.is_some() => sink.fold(),
 					// No write may come to carry a delay change, so the speaker follows it now.
 					_ = role.delay_changed(seen) => {
 						steer(wrote);
