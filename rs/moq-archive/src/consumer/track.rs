@@ -264,16 +264,16 @@ impl Live {
 		drop(group);
 	}
 
-	/// End the feed as the archive recorded.
-	pub fn end(&mut self, end: End) -> Result<()> {
+	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
+	/// finishing, `None`, just past its newest stored group.
+	pub fn end(&mut self, end: Option<End>) -> Result<()> {
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
 		let at = match end {
-			End::Finish(at) => at,
-			// A clean end just past the newest stored group, so every stored group stays
-			// readable: an abort takes the track out of the broadcast until
-			// https://github.com/moq-dev/moq/issues/10609 keeps it.
-			End::Abort(_) => At { group: next, frame: 0 },
+			Some(End::Finish(at)) => at,
+			// A clean end, so every stored group stays readable: a dropped track leaves the
+			// broadcast until https://github.com/moq-dev/moq/issues/10609 keeps it.
+			None => At { group: next, frame: 0 },
 		};
 		self.producer.finish_at(Position::new(at.group, at.frame))?;
 		// An empty group stores no object, so the replay declares it never produces what the

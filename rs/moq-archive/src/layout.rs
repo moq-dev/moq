@@ -90,15 +90,14 @@ fn parse_id(field: &str) -> Option<Result<u64>> {
 	)
 }
 
-/// How a track's last run ended, stored in its `end` once the broadcast ended. An unknown kind
-/// is refused, since skipping it would misreport how the track ended.
+/// A track's clean end, stored in its `end` once the broadcast ended. A track that stopped
+/// without finishing stores none. An unknown kind is refused, since skipping it would misreport
+/// how the track ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum End {
 	/// A clean end at this exclusive position.
 	Finish(At),
-	/// An abort, or a refused subscription, with this stream error code.
-	Abort(u32),
 }
 
 /// A [`Position`] as stored, ignoring members it does not know.
@@ -136,7 +135,6 @@ impl End {
 		match *self {
 			Self::Finish(At { group, frame: 0 }) if group == ID_MAX + 1 => Ok(()),
 			Self::Finish(At { group, frame }) => check_id(group).and(check_id(frame)).map(drop),
-			Self::Abort(_) => Ok(()),
 		}
 	}
 }
@@ -436,9 +434,6 @@ mod tests {
 			br#"{"finish":{"group":5,"frame":3}}"#
 		);
 		assert_eq!(End::decode(&finish.encode().unwrap()).unwrap(), finish);
-		let abort = End::Abort(0x34);
-		assert_eq!(abort.encode().unwrap().as_ref(), br#"{"abort":52}"#);
-		assert_eq!(End::decode(br#"{"abort":52}"#).unwrap(), abort);
 		assert!(End::decode(br#"{"finish":{"group":5}}"#).is_err());
 		assert!(End::decode(br#"{"pause":{"group":5,"frame":3}}"#).is_err());
 		// A member a later writer adds to the position is skipped.
