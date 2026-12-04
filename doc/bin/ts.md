@@ -185,7 +185,8 @@ Two exports reading the source through independent importers and relays so send
 the same datagrams, under the same `--ssrc` (by default a hash of the broadcast
 name). The export anchors on eight consecutive PCRs, then sends each datagram
 once the next PCR confirms that no packet before it was lost, 100 ms after its
-last packet's time. A datagram it cannot place as its partner does, at a join,
+last packet's time. Those released while it anchors wait until it has, up to
+seven PCR intervals, and go out together if that is later. A datagram it cannot place as its partner does, at a join,
 around a loss or after a clock break, it withholds, for the receiver to take
 from the other leg. It counts the PCR's 26.5 h wraps from the wall clock, so
 the legs need clocks within a minute of each other, and it fails rather than

@@ -37,7 +37,8 @@ pub const PACKETS: usize = 7;
 
 /// How long after the release of its last packet a datagram is due: ISO 13818-1's longest PCR
 /// interval, so the PCR confirming its packets' place has arrived by then, and each datagram
-/// keeps the spacing the release gave its packets.
+/// keeps the spacing the release gave its packets. Those released while the packetizer anchors
+/// wait until it has, up to seven PCR intervals, and any then past due go out together.
 pub const HOLD: Duration = Duration::from_millis(100);
 
 /// The consecutive PCRs that must agree on the packets' places before any is numbered.
@@ -282,9 +283,11 @@ impl Packetizer {
 				};
 				let deviation = marks.first().map(|first| mark.residual(rate) - first.residual(rate));
 				match deviation.map(Self::judge) {
-					None | Some(Judged::On) => {}
+					None => {}
+					Some(Judged::On) => self.moved = 0,
 					Some(Judged::Off(deviation)) => return Err(self.off_rate(deviation)),
-					// Every PCR off the last by packets: no loss, a rate a long way off.
+					// Every PCR packets off the one before, which began its anchoring: no loss
+					// does that, a rate a long way off does.
 					Some(Judged::Moved) if self.moved + 1 >= ACQUIRE => {
 						return Err(self.off_rate(deviation.unwrap_or_default()));
 					}

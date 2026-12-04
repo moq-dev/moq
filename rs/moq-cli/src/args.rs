@@ -409,10 +409,10 @@ impl Invocation {
 			if let ExportSink::Ts(ts) = &export.sink
 				&& let Some(url) = &ts.rtp
 			{
-				anyhow::ensure!(
-					ts.rtp_rate.is_some(),
-					"--rtp needs --rtp-rate: the multiplex's exact rate, the same on every leg"
-				);
+				let Some(rate) = ts.rtp_rate else {
+					anyhow::bail!("--rtp needs --rtp-rate: the multiplex's exact rate, the same on every leg");
+				};
+				moq_mux::container::ts::rtp::Packetizer::new(rate, 0)?;
 				crate::subscribe::rtp_destination(url)?;
 				anyhow::ensure!(
 					!Duration::from(ts.delay).is_zero(),
@@ -1359,7 +1359,8 @@ pub struct Transport {
 	/// their place on the source's PCR at `--rtp-rate`, so exports of one constant-rate source
 	/// through independent importers and relays send the same datagrams. A datagram the export
 	/// cannot place as its partner does, at a join, a loss or a clock break, is withheld. Each
-	/// goes out 100 ms after the time of its last packet, the most a PCR interval runs. Every
+	/// goes out 100 ms after the time of its last packet, the most a PCR interval runs, or, if
+	/// released while the export anchors, once it has, up to seven PCR intervals on. Every
 	/// leg needs the same `--rtp-rate` and `--ssrc` and a wall clock within a minute of the
 	/// others', from which each counts the PCR's wraps.
 	#[usage(long, value_name = "URL", requires = "--passthrough")]
@@ -1683,7 +1684,8 @@ mod tests {
 	}
 
 	/// `export ts --passthrough --rtp` sends RTP at the rate it is told and leaves stdout to
-	/// another stage; it needs that rate, a UDP destination with a port and a delay to pace by,
+	/// another stage; it needs that rate, filling a datagram a second at least, a UDP destination
+	/// with a port and a delay to pace by,
 	/// refused before anything dials, and `--mux-rate` stays refused beside it.
 	#[test]
 	fn export_ts_passthrough_rtp_needs_a_rate_and_leaves_stdout() {
@@ -1720,6 +1722,16 @@ mod tests {
 			.validate()
 			.unwrap_err();
 		assert!(err.to_string().contains("--rtp needs --rtp-rate"), "{err}");
+		for rate in ["0", "10527"] {
+			let err = parse(&["--rtp", "udp://239.1.1.1:5004", "--rtp-rate", rate])
+				.unwrap()
+				.validate()
+				.unwrap_err();
+			assert!(
+				err.to_string().contains("less than a datagram a second"),
+				"{rate}: {err}"
+			);
+		}
 		for url in [
 			"239.1.1.1:5004",
 			"udp://239.1.1.1",

@@ -395,7 +395,7 @@ impl RtpSender {
 		let now = kio::clock::now();
 		while self.due().is_some_and(|due| due <= now) {
 			let datagram = self.queue.pop_front().expect("a datagram is due");
-			self.unsent.send(&self.socket, &datagram.payload);
+			self.unsent.send(|| self.socket.send(&datagram.payload));
 		}
 	}
 
@@ -432,12 +432,22 @@ struct Unsent {
 }
 
 impl Unsent {
-	/// Send `datagram` now, or count it lost: a full send queue or a route briefly down loses
-	/// that datagram, as the network would, not the stream, and the export never waits on the
-	/// socket. A receiver not listening yet answers with ICMP, which a connected socket reports
-	/// on a later send, and is not counted.
-	fn send(&mut self, socket: &std::net::UdpSocket, datagram: &[u8]) {
-		match socket.send(datagram) {
+	/// Send a datagram now with `send`, or count it lost: a full send queue or a route briefly
+	/// down loses that datagram, as the network would, not the stream, and the export never
+	/// waits on the socket. A receiver not listening yet answers with ICMP, which a connected
+	/// socket reports on its next send in place of sending it, so that send is tried again, and
+	/// a refusal is not counted.
+	fn send(&mut self, mut send: impl FnMut() -> std::io::Result<usize>) {
+		let refused = |result: &std::io::Result<usize>| {
+			result
+				.as_ref()
+				.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+		};
+		let mut result = send();
+		if refused(&result) {
+			result = send();
+		}
+		match result {
 			Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => {
 				self.count += 1;
 				self.last = Some(err);
@@ -796,10 +806,9 @@ impl Subscribe {
 		let stats = release.export().stats();
 		report(&stats);
 		log_release(&stats, "TS passthrough release clock");
+		// What the PCRs confirmed is sent however the source ends, as the partner leg sends it.
 		if let Some(rtp) = &mut rtp {
-			if end.is_ok() {
-				rtp.finish().await;
-			}
+			rtp.finish().await;
 			rtp.report();
 		}
 		replaced(end)
@@ -825,5 +834,40 @@ impl Subscribe {
 		}
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The send that reports a receiver's earlier ICMP refusal sends nothing, so it is tried
+	/// again: a receiver that started since still gets the datagram, and neither try is lost.
+	#[test]
+	fn a_refused_send_is_tried_again() {
+		let mut unsent = Unsent::default();
+		let mut tries = 0;
+		unsent.send(|| {
+			tries += 1;
+			match tries {
+				1 => Err(std::io::ErrorKind::ConnectionRefused.into()),
+				_ => Ok(1),
+			}
+		});
+		assert_eq!((tries, unsent.count), (2, 0));
+
+		let mut tries = 0;
+		unsent.send(|| {
+			tries += 1;
+			Err(std::io::ErrorKind::ConnectionRefused.into())
+		});
+		assert_eq!(
+			(tries, unsent.count),
+			(2, 0),
+			"a receiver still down is tried once more"
+		);
+
+		unsent.send(|| Err(std::io::ErrorKind::WouldBlock.into()));
+		assert_eq!(unsent.count, 1, "a full send queue loses the datagram");
 	}
 }

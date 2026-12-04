@@ -339,6 +339,26 @@ async fn a_multiplex_off_the_rate_given_fails() {
 	}
 }
 
+/// A leg on the right rate that loses packets again and again before it anchors is not taken
+/// for one off the rate: a PCR that agrees between two losses shows the rate holds.
+#[kio::test]
+async fn losses_while_anchoring_are_not_a_rate_off() {
+	let cbr = Cbr::new(26_000_000);
+	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	a.read(0..40_000, 61).unwrap();
+	let mut b = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	// Two packets lost after every third PCR, ten times over: no anchoring reaches eight.
+	let mut from = 0;
+	for loss in 1..=10 {
+		let at = loss * 1_500 + 3;
+		b.read(from..at, 61).unwrap();
+		from = at + 2;
+	}
+	b.read(from..40_000, 61).unwrap();
+	assert_agree(&a, &b, 2_000);
+	assert_eq!(b.packetizer.anchors(), 1);
+}
+
 /// A datagram is due [`HOLD`](super::rtp::HOLD) after the release of its last packet, so it keeps
 /// the release's pacing; packets it never confirms it holds no longer than a second of them.
 #[kio::test]
