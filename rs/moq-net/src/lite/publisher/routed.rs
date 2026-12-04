@@ -130,6 +130,8 @@ struct Parts {
 	remove: Vec<u64>,
 	/// The prefixes they add, each with its Hidden.
 	add: Vec<(Path, bool)>,
+	/// What the Adds take in one ANNOUNCE_REQUEST.
+	size: lite::RequestSize,
 }
 
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
@@ -154,6 +156,9 @@ pub(in crate::lite) struct Answer {
 	turn: Source,
 	/// The prefixes in effect, by Prefix ID.
 	prefixes: BTreeMap<u64, Prefix>,
+	/// The Prefix ID of each prefix in effect, by its absolute path. None nests in another, so
+	/// the one a path lies in is a lookup per segment rather than a scan of them all.
+	by_path: BTreeMap<Path, u64>,
 	next_prefix: u64,
 	/// The edit the node has yet to put in effect.
 	request: Option<Request>,
@@ -222,6 +227,7 @@ impl Answer {
 			next_source: MAIN + 1,
 			turn: MAIN,
 			prefixes: BTreeMap::new(),
+			by_path: BTreeMap::new(),
 			next_prefix: 0,
 			request: None,
 			parts: None,
@@ -266,27 +272,36 @@ impl Answer {
 		}
 		// A grant change the peer may have read before this edit is answered before it.
 		self.refresh()?;
-		let (mut remove, mut add) = (remove, add);
-		if let Some(parts) = self.parts.take() {
-			remove.splice(0..0, parts.remove);
-			add.splice(0..0, parts.add);
+		let mut parts = self.parts.take().unwrap_or_else(|| Parts {
+			remove: Vec::new(),
+			add: Vec::new(),
+			size: lite::RequestSize::new(Version::Lite07),
+		});
+		parts.remove.extend(remove);
+		for (path, _) in &add {
+			parts.size.add(path);
 		}
-		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
-			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
-			.collect();
+		parts.add.extend(add);
 		// Parts that could never make a valid edit fail before more of them pile up: their
 		// Adds alone already pass the set's limit, or they remove more than the set holds.
-		if remove.len() > left.len() || !lite::request_fits(add.iter().map(|(path, _)| path), Version::Lite07) {
+		// Each part costs only what it carries, however many came before it.
+		if parts.remove.len() > self.prefixes.len() || !parts.size.fits() {
 			return Err(Error::ProtocolViolation);
 		}
 		if more {
-			self.parts = Some(Parts { remove, add });
+			self.parts = Some(parts);
 			return Ok(());
 		}
+		let Parts { remove, add, .. } = parts;
+		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
+			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
+			.collect();
 		let mut edit = relay::Edit::default();
 		for id in &remove {
 			let (_, path) = left.remove(id).ok_or(Error::ProtocolViolation)?;
-			let reads = path.map(|path| self.reads.iter().filter(|read| route::within(read, path)));
+			// A range lookup, so removing every prefix costs the reads they hold, not each
+			// prefix times every read.
+			let reads = path.map(|path| route::within_set(&self.reads, path));
 			edit.remove.extend(reads.into_iter().flatten().cloned());
 		}
 		let mut set: HashSet<Path> = left.values().map(|(relative, _)| (*relative).clone()).collect();
@@ -436,7 +451,7 @@ impl Answer {
 			self.permit = permit;
 			if self.routing {
 				if !self.whole() {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				continue;
 			}
@@ -543,15 +558,15 @@ impl Answer {
 								self.settle(writer)?;
 							}
 						}
-						(self.prefixes.iter())
-							.find(|(_, prefix)| !prefix.synced && prefix.reads.contains(&path))
-							.map(|(id, _)| *id)
+						// A prefix's reads all lie within it, so only the one `path` lies in can hold it.
+						self.region(&path)
+							.filter(|(_, prefix)| !prefix.synced && prefix.reads.contains(&path))
+							.map(|(id, _)| id)
 					}
-					None => (self.prefixes.iter())
-						.find(|(_, prefix)| {
-							!prefix.synced && prefix.path.as_ref().is_some_and(|prefix| route::within(&path, prefix))
-						})
-						.map(|(id, _)| *id),
+					None => self
+						.region(&path)
+						.filter(|(_, prefix)| !prefix.synced)
+						.map(|(id, _)| id),
 				};
 				match id {
 					Some(id) => self.synced(writer, id, 1),
@@ -584,10 +599,8 @@ impl Answer {
 
 	/// The requested prefix the handle-side `path` lies in, and its Prefix ID.
 	fn region(&self, path: &Path) -> Option<(u64, &Prefix)> {
-		self.prefixes.iter().find_map(|(id, prefix)| {
-			let within = route::within(path, prefix.path.as_ref()?);
-			within.then_some((*id, prefix))
-		})
+		let id = route::heads(path).find_map(|head| self.by_path.get(head))?;
+		Some((*id, &self.prefixes[id]))
 	}
 
 	/// The node put the peer's request in effect: answer it, drop what the removed
@@ -597,15 +610,23 @@ impl Answer {
 			return Ok(());
 		};
 		writer.buffer(&Wire::Ok)?;
-		let mut removed = Vec::new();
+		// Sets, so an edit removing every prefix costs each claim one lookup per segment rather
+		// than one per removed prefix.
+		let mut removed = BTreeSet::new();
 		for id in &request.remove {
-			removed.extend(self.prefixes.remove(id).and_then(|prefix| prefix.path));
-			// Its mounts go with it.
-			self.mounts.retain(|_, mount| mount.prefix != *id);
+			if let Some(path) = self.prefixes.remove(id).and_then(|prefix| prefix.path) {
+				self.by_path.remove(&path);
+				removed.insert(path);
+			}
+		}
+		// Their mounts go with them.
+		if !request.remove.is_empty() {
+			let ids: BTreeSet<u64> = request.remove.iter().copied().collect();
+			self.mounts.retain(|_, mount| !ids.contains(&mount.prefix));
 		}
 		if !removed.is_empty() {
 			// Both ends drop every claim the removed prefixes covered.
-			let gone = |(path, _): &Named| removed.iter().any(|prefix| route::within(path, prefix));
+			let gone = |(path, _): &Named| route::within_any(path, &removed);
 			let dropped: Vec<Named> = self.live.keys().filter(|key| gone(key)).cloned().collect();
 			for key in dropped {
 				let (announce, _) = self.live.remove(&key).expect("listed above");
@@ -628,6 +649,9 @@ impl Answer {
 			}
 			if prefix.waiting == 0 {
 				ready.push(id);
+			}
+			if let Some(path) = &prefix.path {
+				self.by_path.insert(path.clone(), id);
 			}
 			self.prefixes.insert(id, prefix);
 		}
@@ -682,8 +706,10 @@ impl Answer {
 		// The mounts that go below may release a prefix, whose SYNCED waits for the claims
 		// this change shows in the reads it keeps.
 		self.regranting = Some(added);
+		// A set, so each claim costs a lookup per segment rather than one per read that went.
+		let went: BTreeSet<Path> = removed.iter().cloned().collect();
 		let mut gone: Vec<Named> = (self.told.iter())
-			.filter(|(key, (source, _))| *source == MAIN && removed.iter().any(|read| route::within(&key.0, read)))
+			.filter(|(key, (source, _))| *source == MAIN && route::within_any(&key.0, &went))
 			.map(|(key, _)| key.clone())
 			.collect();
 		let ids: Vec<u64> = self.prefixes.keys().copied().collect();

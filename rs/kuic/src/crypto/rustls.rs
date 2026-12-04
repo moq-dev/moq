@@ -211,6 +211,8 @@ impl crypto::Session for TlsSession {
 		})
 	}
 
+	// The Retry tag stays on rind: rustls builds no AES-128 key from outside the crate, and its key
+	// and nonce are RFC 9001's published constants, so it guards against corruption, not secrecy.
 	fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
 		let Some(tag_start) = payload.len().checked_sub(16) else {
 			return false;
@@ -292,17 +294,20 @@ impl QuicClientConfig {
 	pub(crate) fn inner(
 		provider: Arc<rustls::crypto::CryptoProvider>,
 		verifier: Arc<dyn ServerCertVerifier>,
-	) -> rustls::ClientConfig {
-		rustls::ClientConfig::builder_with_provider(provider)
-			.with_protocol_versions(&[&rustls::version::TLS13])
-			.unwrap() // The default providers support TLS 1.3
+	) -> Result<rustls::ClientConfig, rustls::Error> {
+		Ok(rustls::ClientConfig::builder_with_provider(provider)
+			.with_protocol_versions(&[&rustls::version::TLS13])?
 			.dangerous()
 			.with_custom_certificate_verifier(verifier)
-			.with_no_client_auth()
+			.with_no_client_auth())
 	}
 }
 
 impl crypto::ClientConfig for QuicClientConfig {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		Some(self.inner.crypto_provider())
+	}
+
 	fn start_session(
 		self: Arc<Self>,
 		version: crate::Version,
@@ -337,20 +342,23 @@ impl QuicServerConfig {
 		Self { inner, initial }
 	}
 
-	/// A TLS 1.3 config on this crate's provider that presents `cert_chain`.
+	/// A TLS 1.3 config on the process's provider that presents `cert_chain`.
 	pub(crate) fn inner(
 		cert_chain: Vec<CertificateDer<'static>>,
 		key: PrivateKeyDer<'static>,
 	) -> Result<rustls::ServerConfig, rustls::Error> {
 		rustls::ServerConfig::builder_with_provider(moq_crypto::provider::provider())
-			.with_protocol_versions(&[&rustls::version::TLS13])
-			.unwrap() // The default providers support TLS 1.3
+			.with_protocol_versions(&[&rustls::version::TLS13])?
 			.with_no_client_auth()
 			.with_single_cert(cert_chain, key)
 	}
 }
 
 impl crypto::ServerConfig for QuicServerConfig {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		Some(self.inner.crypto_provider())
+	}
+
 	fn start_session(
 		self: Arc<Self>,
 		version: crate::Version,

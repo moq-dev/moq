@@ -7,15 +7,15 @@ import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
-import { ringSamples } from "../audio/latency";
-import { AudioRingBuffer } from "../audio/ring-buffer";
-import type { Broadcast } from "../broadcast";
+import { ringSamples } from "../audio/latency.ts";
+import { AudioRingBuffer } from "../audio/ring-buffer.ts";
+import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { type Delay, Sync, Track } from "../sync";
-import { stubSupport } from "../webcodecs.test-util";
-import { Decoder } from "./decoder";
-import { Source } from "./source";
-import { supported } from "./supported";
+import { type Delay, Sync, Track } from "../sync.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import { Decoder } from "./decoder.ts";
+import { Source } from "./source.ts";
+import { supported } from "./supported.ts";
 
 const flush = () => yieldNow();
 
@@ -284,7 +284,7 @@ async function guardedPlayback(
 		if (feeds) return feeds.next(this);
 		const read = reads.shift() as Read | Error | undefined;
 		if (read instanceof Error) throw read;
-		if (read === undefined) throw new Moq.Error.Stream(Moq.StreamCode.Cancel);
+		if (read === undefined) throw new Moq.Errors.Stream(Moq.StreamCode.Cancel);
 		return read;
 	});
 	if (live) next.mockRestore();

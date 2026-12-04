@@ -2,7 +2,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
-import type { Kind, Rendition } from "./rendition";
+import type { Kind, Rendition } from "./rendition.ts";
 
 /**
  * @internal What a rendition's producer keeps for one catalog ID in one network broadcast. A new

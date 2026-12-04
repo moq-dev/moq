@@ -54,7 +54,8 @@ type ClientConfig struct {
 	ResolutionDelay *time.Duration
 	// TLS sets certificate trust and the mTLS identity.
 	TLS ClientTLS
-	// QUIC tunes the QUIC transport; the WebSocket fallback ignores it.
+	// QUIC tunes the QUIC transport; the WebSocket fallback takes only its
+	// MaxStreams, IdleTimeout, IdleTimeoutUnlimited, and PingInterval.
 	QUIC QUICConfig
 	// WebSocket configures the fallback raced against QUIC for http(s) URLs.
 	WebSocket WebSocketConfig
@@ -101,13 +102,14 @@ type QUICConfig struct {
 	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
-	// Nil uses 10s, and zero is refused.
+	// Nil keeps each transport's own default, which IdleTimeoutDefaults reports; set,
+	// it governs the WebSocket fallback too. Zero is refused.
 	IdleTimeout *time.Duration
 	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
 	// timeout still applies. Refused with IdleTimeout set.
 	IdleTimeoutUnlimited bool
-	// PingInterval is how often an idle connection sends a PING. Nil derives it
-	// from the idle timeout both ends settle on, and zero is refused.
+	// PingInterval is how long the peer may go unheard before a PING probes it.
+	// Nil derives it from the effective idle timeout, and zero is refused.
 	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
@@ -340,7 +342,7 @@ func (c *Client) Session() *Session {
 }
 
 // Close gracefully shuts down the session and stops the client. Safe to call
-// more than once.
+// more than once. After Session().Cancel it returns the cancel's error.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		if c.session != nil {

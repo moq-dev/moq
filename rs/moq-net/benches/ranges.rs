@@ -49,7 +49,7 @@ fn millis(millis: u64) -> Timestamp {
 /// Write a one-frame group starting at `key` milliseconds.
 fn land(track: &track::Producer, key: u64) {
 	let group = track
-		.create_group(Frame::new(millis(key), Bytes::from_static(b"x")))
+		.append_group(Frame::new(millis(key), Bytes::from_static(b"x")))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -136,7 +136,7 @@ impl TimeCap {
 	pub(crate) fn step(&mut self) {
 		let group = self
 			.track
-			.create_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
+			.append_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		let handed = drain(&mut self.reader);
@@ -163,7 +163,7 @@ impl FillsOut {
 		// The feed starts past every range, with a key between each that no range asks
 		// for, so each range is a fill of its own.
 		let start = ranges * 2;
-		track.start_at(start).unwrap();
+		moq_net::fuzz::start_at(&mut track, start).unwrap();
 		land(&track, start);
 		let subscription =
 			track::Subscription::default().with_ranges((0..ranges).map(|i| span(i * 2, i * 2)).chain([track::Range {
@@ -275,7 +275,7 @@ impl TimeGaps {
 		// Each a millisecond after the last, from where the history ended.
 		let group = self
 			.track
-			.create_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
+			.append_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		let handed = drain(&mut self.reader);

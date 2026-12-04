@@ -9,7 +9,7 @@ use crate::support;
 use std::{
 	sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -130,6 +130,62 @@ async fn ietf_stats_refresh_costs_one_driver_poll() {
 	}
 }
 
+/// A read reports when the transport counters were sampled on the runtime's clock, so a diff of
+/// two reads can span the samples' times rather than the reads'.
+#[kio::test]
+async fn stats_stamp_their_sample() {
+	for version in VERSIONS {
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.stats = STATS;
+		let pair = connect_mock(options).await;
+		let first = pair.client.stats().at;
+		kio::clock::sleep(Duration::from_secs(3)).await;
+		let second = pair.client.stats().at;
+		let age = kio::clock::Instant::now().duration_since(second);
+		assert!(
+			second >= first,
+			"{version}: a later read never goes back: {first:?} then {second:?}"
+		);
+		assert!(
+			age >= Duration::from_secs(2),
+			"{version}: a sample nobody refreshed keeps its stamp as the clock moves: {age:?}"
+		);
+	}
+}
+
+/// A transport whose metrics read the session's stats must not deadlock the session's end: the
+/// final sample is taken before the stats cell is locked.
+#[kio::test]
+async fn ending_reads_the_transport_outside_the_stats_lock() {
+	for version in VERSIONS {
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.stats = STATS;
+		let pair = connect_mock(options).await;
+		let session = pair.server.clone();
+		let armed = Arc::new(AtomicBool::new(false));
+		let reads = Arc::new(AtomicUsize::new(0));
+		pair.server_transport.on_stats({
+			let (armed, reads) = (armed.clone(), reads.clone());
+			move || {
+				if armed.load(Ordering::Relaxed) {
+					let _ = session.stats();
+					reads.fetch_add(1, Ordering::Relaxed);
+				}
+			}
+		});
+
+		armed.store(true, Ordering::Relaxed);
+		pair.client.abort(moq_net::Error::GoawayTimeout);
+		kio::clock::timeout(Duration::from_secs(10), pair.server.closed())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the session's end deadlocked on the stats cell"));
+		assert!(
+			reads.load(Ordering::Relaxed) > 0,
+			"{version}: the end read the transport's metrics"
+		);
+	}
+}
+
 /// The session and stats snapshots are not demand; only held consumers open PROBE.
 #[kio::test]
 async fn probe_follows_consumer_lifetime() {
@@ -193,7 +249,7 @@ async fn wire_collection_never_arms_the_idle_sampler() {
 			pair.server_transport.wire().set_sent_bytes(tick);
 			pair.server_transport.wire().set_received_bytes(tick * 2);
 			let mut report = moq_net::stats::Report::default();
-			registry.report(&mut report, moq_net::time::Instant::now());
+			registry.report(&mut report, moq_net::clock::Instant::now());
 			assert_eq!(
 				(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
 				(tick, tick * 2)

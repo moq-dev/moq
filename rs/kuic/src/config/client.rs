@@ -23,7 +23,7 @@ pub struct Config {
 	pub(crate) crypto: Arc<dyn crypto::ClientConfig>,
 
 	/// QUIC protocol version to use
-	pub version: Version,
+	pub(crate) version: Version,
 
 	/// Validation token store to use
 	pub(crate) token_store: Arc<dyn TokenStore>,
@@ -65,7 +65,7 @@ impl Config {
 		let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
 			.build()
 			.map_err(|err| rustls::Error::Other(rustls::OtherError(Arc::new(err))))?;
-		Ok(Self::new(Arc::new(QuicClientConfig::inner(provider, verifier))))
+		Ok(Self::new(Arc::new(QuicClientConfig::inner(provider, verifier)?)))
 	}
 }
 

@@ -266,18 +266,6 @@ public final class TrackProducer: Sendable {
         GroupProducer(try ffi.appendGroup(frame: Frame(payload: payload, timestamp: timestamp)))
     }
 
-    /// Create a group at an explicit start, its first frame's `timestamp`, for sparse or
-    /// replayed groups.
-    public func createGroup(_ payload: Data, timestamp: Timestamp) throws -> GroupProducer {
-        GroupProducer(try ffi.createGroup(frame: Frame(payload: payload, timestamp: timestamp)))
-    }
-
-    /// Declare that groups `start` up to the exclusive `end` will never be produced.
-    /// Readers move past them, and creating a group there then throws.
-    public func skipGroups(start: UInt64, end: UInt64) throws {
-        try ffi.skipGroups(start: start, end: end)
-    }
-
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
     /// so there the timestamp is `Timestamp.unscaled(key)`, naming the new group's key.
     public func writeFrame(_ payload: Data, timestamp: Timestamp) throws {
@@ -353,8 +341,16 @@ public final class GroupProducer: Sendable {
         try ffi.finishAt(end: end)
     }
 
-    /// Abort the group with an application error code.
-    public func abort(errorCode: UInt16) throws {
-        try ffi.abort(errorCode: errorCode)
+    /// Give up this copy of the group for now: its readers end with a cancel, and a reader still
+    /// owed it asks the track's requests for it again. A finished group only releases this
+    /// handle. Use `skip()` for a group that will never exist.
+    public func abort() throws {
+        try ffi.abort()
+    }
+
+    /// Give up the group for good: it will never be produced. Its readers end with a skip, and
+    /// creating it again throws. A finished group was produced after all, so it throws `closed`.
+    public func skip() throws {
+        try ffi.skip()
     }
 }

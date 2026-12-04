@@ -122,7 +122,7 @@ struct Entry {
 
 /// Who holds a listing, such as a session serving a peer: at most one listing of each
 /// broadcast at a time. A newer listing by the same owner ends the older with
-/// [`Error::Cancel`], so an owner's listings cost one queue per broadcast however many
+/// `Error::Stream(StreamError::Cancel)`, so an owner's listings cost one queue per broadcast however many
 /// paths or requests reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
@@ -176,7 +176,7 @@ impl ListingState {
 		let queue = kio::Shared::new(queue);
 		let key = self.readers.insert(queue.clone());
 		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key)) {
-			self.readers.remove(older).lock().end = Some(Err(Error::Cancel));
+			self.readers.remove(older).lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
 		}
 		(queue, key)
 	}
@@ -290,7 +290,7 @@ impl ListingState {
 
 	fn answer_remove(&mut self, key: &Key, finished: bool) -> Result<(), Error> {
 		let Some(entry) = self.live.get_mut(key).filter(|entry| entry.answered) else {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		};
 		entry.answered = false;
 		if entry.own.is_none() {
@@ -613,7 +613,7 @@ impl Consumer {
 	}
 
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
-	/// [`Error::Cancel`].
+	/// `Error::Stream(StreamError::Cancel)`.
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
@@ -695,13 +695,13 @@ impl Lister {
 	}
 
 	/// Stop listing a track that left unfinished, reported as [`TracksEvent::Removed`].
-	/// Fails with [`Error::NotFound`] if this answer does not list that kind and name.
+	/// Fails with `Error::Stream(StreamError::NotFound)` if this answer does not list that kind and name.
 	pub fn remove(&self, kind: Kind, name: impl Into<Arc<str>>) -> Result<(), Error> {
 		self.unlist((kind, name.into()), false)
 	}
 
 	/// Stop listing a track that finished, reported as [`TracksEvent::Finished`]. Fails with
-	/// [`Error::NotFound`] if this answer does not list that kind and name.
+	/// `Error::Stream(StreamError::NotFound)` if this answer does not list that kind and name.
 	pub fn finish(&self, kind: Kind, name: impl Into<Arc<str>>) -> Result<(), Error> {
 		self.unlist((kind, name.into()), true)
 	}
@@ -729,7 +729,8 @@ impl Lister {
 
 	/// End every current reader as if the broadcast ended, and withdraw the answer, as
 	/// when the publisher behind the handler ends its broadcast first. A later reader
-	/// asks again.
+	/// asks again. An origin's front reading this broadcast keeps its own readers on the
+	/// last answer until the broadcast closes, so end it too.
 	pub fn end(&self) {
 		self.detach(Ok(()));
 	}
@@ -1000,7 +1001,7 @@ mod tests {
 		let clone = early.clone();
 		early.finish();
 		drop(clone);
-		late.abort(Error::Cancel);
+		late.abort(Error::Stream(crate::StreamError::Cancel));
 		drop(gone);
 		assert_eq!(drain(&mut tracks), ["~d:early", "-d:late", "-d:gone"]);
 
@@ -1033,7 +1034,10 @@ mod tests {
 		lister.synced();
 		assert_eq!(drain(&mut tracks), ["+b", "+d:b"]);
 		lister.finish(Kind::Datagrams, "b").unwrap();
-		assert!(matches!(lister.remove(Kind::Datagrams, "b"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.remove(Kind::Datagrams, "b"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		lister.remove(Kind::Track, "b").unwrap();
 		assert_eq!(drain(&mut tracks), ["~d:b", "-b"]);
 	}
@@ -1152,7 +1156,7 @@ mod tests {
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		assert_eq!(drain(&mut tracks), ["+a", "+b", "synced"]);
 		drop(a);
-		b.abort(Error::Cancel).unwrap();
+		b.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["-a", "-b"]);
 	}
 
@@ -1170,7 +1174,7 @@ mod tests {
 		drop(a);
 		drop(b);
 		let c = c.finish().unwrap();
-		c.abort(Error::Cancel).unwrap();
+		c.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(drain(&mut tracks), ["~a", "-b", "-c"]);
 	}
 
@@ -1202,7 +1206,10 @@ mod tests {
 		lister.finish(Kind::Track, "up").unwrap();
 		lister.remove(Kind::Track, "gone").unwrap();
 		assert_eq!(drain(&mut tracks), ["~up", "-gone"]);
-		assert!(matches!(lister.finish(Kind::Track, "up"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.finish(Kind::Track, "up"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 
 	/// A clean end reports each track that left before it, and how, but not one the reader
@@ -1246,8 +1253,11 @@ mod tests {
 			lister.finish(Kind::Track, "up").unwrap();
 			match abort {
 				true => {
-					lister.abort(Error::Cancel);
-					assert_eq!(drain(&mut tracks), [format!("error: {}", Error::Cancel)]);
+					lister.abort(Error::Stream(crate::StreamError::Cancel));
+					assert_eq!(
+						drain(&mut tracks),
+						[format!("error: {}", Error::Stream(crate::StreamError::Cancel))]
+					);
 				}
 				false => {
 					lister.end();
@@ -1321,7 +1331,7 @@ mod tests {
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
 		assert!(!handle.is_closed());
-		handle.abort(Error::Cancel);
+		handle.abort(Error::Stream(crate::StreamError::Cancel));
 		assert!(handle.is_closed());
 		assert_eq!(drain(&mut tracks), ["-a"]);
 		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
@@ -1341,7 +1351,7 @@ mod tests {
 		drop(a);
 		assert!(handle.is_closed());
 		assert_eq!(drain(&mut tracks), ["-a"]);
-		handle.abort(Error::Cancel);
+		handle.abort(Error::Stream(crate::StreamError::Cancel));
 		assert_eq!(drain(&mut tracks), NONE);
 	}
 
@@ -1460,7 +1470,10 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["+up", "synced"]);
 
 		lister.remove(Kind::Track, "up").unwrap();
-		assert!(matches!(lister.remove(Kind::Track, "up"), Err(Error::NotFound)));
+		assert!(matches!(
+			lister.remove(Kind::Track, "up"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		assert_eq!(drain(&mut tracks), ["-up"]);
 
 		assert!(lister.poll_unwanted(&waiter).is_pending());
@@ -1490,8 +1503,11 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		let mut tracks = broadcast.consume().tracks().unwrap();
 		lister.add("up", track::Info::default()).unwrap();
-		lister.abort(Error::NotFound);
-		assert_eq!(drain(&mut tracks), [format!("error: {}", Error::NotFound)]);
+		lister.abort(Error::Stream(crate::StreamError::NotFound));
+		assert_eq!(
+			drain(&mut tracks),
+			[format!("error: {}", Error::Stream(crate::StreamError::NotFound))]
+		);
 		assert!(
 			matches!(lister.poll_unwanted(&waiter), Poll::Ready(Ok(()))),
 			"a failed reader is not demand"
@@ -1533,7 +1549,10 @@ mod tests {
 		let mut elsewhere = other.consume().tracks_as(owner).unwrap();
 		let mut stranger = broadcast.consume().tracks_as(Owner::new()).unwrap();
 		let mut newer = broadcast.consume().tracks_as(owner).unwrap();
-		assert_eq!(drain(&mut older), [format!("error: {}", Error::Cancel)]);
+		assert_eq!(
+			drain(&mut older),
+			[format!("error: {}", Error::Stream(crate::StreamError::Cancel))]
+		);
 		assert_eq!(drain(&mut newer), ["+a", "synced"]);
 		assert_eq!(
 			drain(&mut elsewhere),

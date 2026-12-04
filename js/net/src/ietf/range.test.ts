@@ -211,8 +211,7 @@ for (const version of VERSIONS) {
 		const { stream } = await fx.fetch();
 		await stream.writer.u53(RequestError.id);
 		await new RequestError({ errorCode: 0x10, reasonPhrase: "missing" }).encode(stream.writer, version);
-		expect(await failed).toBeInstanceOf(Error);
-		expect((await failed).message).toContain("missing");
+		expect(await failed).toEqual(new Error("does_not_exist (code=16) missing"));
 		const retry = fx.broadcast.track("video").fetchGroup(1n);
 		const second = await fx.fetch(true);
 		await fx.answer(second.stream, 1n);

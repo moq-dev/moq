@@ -13,7 +13,9 @@ use crate::{
 /// Draft 18 asks for a reset or STOP_SENDING (section 3.3.2) and names a FIN as a cancel only for
 /// SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS (section 6.1), but our own draft-18 requesters cancel
 /// by FIN, so we read one that way. TRACK_STATUS passes `false` instead: nothing can follow it, so
-/// a requester may FIN right after it (moxygen does).
+/// a requester may FIN right after it (moxygen does). FETCH passes `false` too: its cancel is a
+/// STOP_SENDING on the request stream (section 5.2), and a relay that proxies a FETCH may FIN
+/// right after sending it (cloudflare/moq-rs does).
 pub(super) fn fin_cancels(version: Version) -> bool {
 	matches!(version, Version::Draft18)
 }
@@ -257,7 +259,7 @@ impl Cancel {
 		let Stream { writer, mut reader } = stream;
 		// STOP_SENDING needs no acknowledgement, so it goes first and the wait covers only
 		// what we still have to deliver.
-		reader.abort(&Error::Cancel);
+		reader.abort(&Error::Stream(crate::StreamError::Cancel));
 		let closing = match writer.closing() {
 			Ok(closing) => Some(closing),
 			Err(err) => {

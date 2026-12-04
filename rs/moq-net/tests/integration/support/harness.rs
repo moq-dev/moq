@@ -18,18 +18,18 @@ use moq_net::{Client, Server, Session, Version, origin};
 use super::mock::{MockSession, MockStats, create_mock_session_pair};
 
 /// The current ambient instant.
-pub fn now() -> moq_net::time::Instant {
+pub fn now() -> moq_net::clock::Instant {
 	kio::clock::now()
 }
 
 /// Run a protocol driver in the background: on `kio::clock`'s sim in tests, on tokio in
 /// the benches.
-pub fn spawn<D: moq_net::time::Driver + Send + Unpin + 'static>(mut driver: D) {
+pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) {
 	match kio::clock::sim::is_running() {
 		true => drop(super::schedule::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}))),
-		false => drop(tokio::spawn(moq_net::time::run(driver))),
+		false => drop(tokio::spawn(moq_net::clock::run(driver))),
 	}
 }
 
@@ -39,12 +39,12 @@ struct Controlled<D> {
 	gate: Option<kio::Consumer<bool>>,
 }
 
-impl<D: moq_net::time::Driver> moq_net::time::Driver for Controlled<D> {
+impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Controlled<D> {
 	fn poll(
 		&mut self,
-		now: moq_net::time::Instant,
+		now: moq_net::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 		if let Some(gate) = &self.gate
 			&& gate
 				.poll(waiter, |open| if **open { Poll::Ready(()) } else { Poll::Pending })

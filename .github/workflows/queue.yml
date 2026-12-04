@@ -1,15 +1,15 @@
 name: Queue
 
-# GitHub's merge queue tests each picked PR on top of main, one at a time, on
-# the host's self-hosted runner, and merges exactly the tree it tested. When the
-# queue drops a PR, kixel-ai/quest's queue watcher on the host runs the land
-# fixer and re-enqueues it
+# GitHub's merge queue tests each picked PR on top of its base, `main` or
+# `release`, one at a time, on the host's self-hosted runner, and merges exactly
+# the tree it tested. When the queue drops a PR, kixel-ai/quest's queue watcher
+# for that base runs the land fixer and re-enqueues it
 # (https://github.com/moq-dev/moq/blob/17a81d6c64/quest/m0/ci/land.md).
 #
-# `main`'s ruleset requires the `Merge queue / CI` context, the build below. On
-# a pull request, queue-pr.yml reports it as skipped; only the merge group build
-# runs code, and only a maintainer's pick enters the queue. The rust-cache action
-# admits a self-hosted run only under this workflow's name.
+# Both branches' rulesets require the `Merge queue / CI` context, the build
+# below. On a pull request, queue-pr.yml reports it as skipped; only the merge
+# group build runs code, and only a maintainer's pick enters the queue. The
+# rust-cache action admits a self-hosted run only under this workflow's name.
 on:
   merge_group:
     types: [checks_requested]
@@ -22,7 +22,7 @@ permissions:
 # cancelled.
 
 jobs:
-  # The build, whose `Merge queue / CI` context main's ruleset requires, runs in
+  # The build, whose `Merge queue / CI` context both rulesets require, runs in
   # queue-build.yml so its runner group can admit that workflow alone; see that
   # file. No job here needs a GitHub-hosted runner, so landing never waits on
   # one. It calls main's copy, not the merge group's, since the group admits

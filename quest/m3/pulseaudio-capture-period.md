@@ -2,8 +2,8 @@
 
 ## Goal
 
-Capture through cpal's PulseAudio host (moq-audio's opt-in `pulseaudio`
-feature) delivers microphone audio in periods of tens of milliseconds, not
+Capture through moq-audio's PulseAudio host (cpal's today, behind the
+opt-in `pulseaudio` feature) delivers microphone audio in periods of tens of milliseconds, not
 the server's default fragment, and a capture test in `just rs audio-devices`
 proves it against the private null sink's monitor source.
 
@@ -27,6 +27,14 @@ needs both halves within its delay window, so this matters for `aec` too.
 - Add the capture test to the `audio-devices` recipe's selection, waiting
   for the device to start as the playback tests do.
 
+Decided 2026-12-01 (maintainer, /quest-import of
+[moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
+follow-up): ✅ Linux audio leaves cpal for moq-audio's own hosts, PulseAudio
+through the same pure-Rust `pulseaudio` crate cpal's host uses
+([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)). If that has landed,
+apply the rule to moq-audio's own host; otherwise fix cpal's host here and
+that quest carries the rule over.
+
 ## Related
 
-- [A cpal release loads libasound at runtime](/quest/m3/cpal-alsa-runtime.md) - would make the PulseAudio host the default on hosts without libasound
+- [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md) - replaces cpal's PulseAudio host with moq-audio's own

@@ -15,7 +15,7 @@ use crate::{
 	transport,
 };
 
-pub mod validation_token;
+pub(crate) mod validation_token;
 
 /// Parameters governing incoming connections
 ///
@@ -30,7 +30,7 @@ pub struct Config {
 	pub(crate) crypto: Arc<dyn crypto::ServerConfig>,
 
 	/// Configuration for sending and handling validation tokens
-	pub validation_token: validation_token::Config,
+	pub(crate) validation_token: validation_token::Config,
 
 	/// Duration after a retry token was issued for which it's considered valid, 15 seconds by
 	/// default
@@ -73,7 +73,7 @@ pub struct Config {
 	/// handshake data to be retransmitted.
 	///
 	/// The default value is 10 MiB. Early-data packets are discarded.
-	pub incoming_buffer_size: u64,
+	pub(crate) incoming_buffer_size: u64,
 
 	/// Maximum number of received bytes to buffer collectively for all incoming connection attempts
 	///
@@ -87,8 +87,9 @@ pub struct Config {
 	/// exhaustion in most contexts.
 	pub(crate) incoming_buffer_size_total: u64,
 
-	/// Used to generate one-time AEAD keys to protect handshake tokens
-	pub(crate) token_key: Arc<dyn HandshakeTokenKey>,
+	/// Used to generate one-time AEAD keys to protect handshake tokens, or `None` when the provider
+	/// lacks the suites they need, which refuses every connection
+	pub(crate) token_key: Option<Arc<dyn HandshakeTokenKey>>,
 }
 
 impl Config {
@@ -96,21 +97,22 @@ impl Config {
 	///
 	/// The config must enable TLS 1.3, or every incoming connection fails its handshake.
 	/// Early data stays off: if `tls` accepts it, the connection uses a copy that does not.
+	///
+	/// Tokens are sealed on the config's own provider, which needs TLS13_AES_128_GCM_SHA256 and
+	/// TLS13_AES_256_GCM_SHA384 with QUIC support: without them, every connection is refused.
 	pub fn new(tls: Arc<rustls::ServerConfig>) -> Self {
 		Self::from_crypto(Arc::new(QuicServerConfig::new(tls)))
 	}
 
 	/// Serve any crypto, such as the fuzz target's plaintext
+	///
+	/// Crypto without a rustls provider, such as the plaintext, seals its tokens on rind.
 	pub(crate) fn from_crypto(crypto: Arc<dyn crypto::ServerConfig>) -> Self {
-		use rand::Rng;
-		use rind::hkdf;
-
-		let rng = &mut crate::entropy::rng();
+		let provider = crypto.provider().cloned().unwrap_or_else(moq_crypto::provider::rind);
 		let mut master_key = [0u8; 64];
-		rng.fill_bytes(&mut master_key);
-		let token_key = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-			.extract(&master_key)
-			.expect("rind's HKDF never fails");
+		crate::entropy::secret(&provider, &mut master_key);
+		let token_key = crypto::provider::TokenKey::new(&provider, &master_key)
+			.map(|key| Arc::new(key) as Arc<dyn HandshakeTokenKey>);
 
 		Self {
 			transport: transport::Config::default(),
@@ -123,7 +125,7 @@ impl Config {
 			max_incoming: 1 << 16,
 			incoming_buffer_size: 10 << 20,
 			incoming_buffer_size_total: 100 << 20,
-			token_key: Arc::new(token_key),
+			token_key,
 		}
 	}
 

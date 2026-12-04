@@ -46,7 +46,7 @@ test("until ends at the watchdog, not past it, carrying the last state read", as
 			ready: () => false,
 			watchdog: Duration.millis(2_500),
 			every: Duration.secs(1),
-		}),
+		}).catch((e: unknown) => e),
 	);
 	expect(at).toBe(2_500);
 	expect(reads).toBe(3);
@@ -67,7 +67,7 @@ test("until bounds a read that ignores its budget", async () => {
 			},
 			ready: () => false,
 			watchdog: Duration.secs(5),
-		}),
+		}).catch((e: unknown) => e),
 	);
 	expect(at).toBe(5_000);
 	expect((result as Unsettled<number>).last).toBe(1);
@@ -84,8 +84,8 @@ test("until holds its deadline through the read's synchronous work", async () =>
 		},
 		ready: () => true,
 		watchdog: Duration.secs(5),
-	}).then((r) => {
-		result = r;
+	}).catch((e: unknown) => {
+		result = e;
 	});
 	await clock.advance(Duration.secs(2));
 	expect(ms()).toBe(5_000);
@@ -108,7 +108,7 @@ test("until treats a read aborted by its own budget as the watchdog", async () =
 			},
 			ready: () => false,
 			watchdog: Duration.secs(5),
-		}),
+		}).catch((e: unknown) => e),
 	);
 	expect(at).toBe(5_000);
 	expect((result as Unsettled<string>).last).toBe("starting");

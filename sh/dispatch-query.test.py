@@ -32,7 +32,15 @@ class QueryTests(unittest.TestCase):
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
-        for script in ("kvm.sh", "markdown.sh", "shell.sh", "large-files.sh", "migrate.sh", "text.sh"):
+        for script in (
+            "kvm.sh",
+            "markdown.sh",
+            "shell.sh",
+            "large-files.sh",
+            "migrate.sh",
+            "opus-license.sh",
+            "text.sh",
+        ):
             path = self.repo / "sh" / script
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
@@ -131,7 +139,7 @@ class QueryTests(unittest.TestCase):
             ("js/net/src/index.ts", False),
             ("kt/example.kt", True),
             ("infra/moq-sh/install.sh", False),
-            (".github/workflows/check.yml", False),
+            (".github/workflows/queue.yml", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -857,7 +865,7 @@ esac
             ("sh/rs/select.sh", True),
             ("bench/compare.py", True),
             ("test/smoke/runner.py", True),
-            (".github/workflows/check.yml", True),
+            (".github/workflows/queue.yml", True),
             (".cargo/config.toml", True),
             (".release-plz.toml", True),
             ("rs/moq-ffi/build.sh", True),

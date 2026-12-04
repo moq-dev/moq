@@ -33,7 +33,7 @@ async fn peer(client: &origin::Producer, server: &origin::Producer, stats: stats
 /// What `R` counted under `label`.
 fn routes(registry: &stats::Registry, label: &str) -> stats::Routes {
 	let mut report = stats::Report::default();
-	registry.report(&mut report, moq_net::time::Instant::now());
+	registry.report(&mut report, moq_net::clock::Instant::now());
 	let entry = (report.sessions.iter())
 		.find(|entry| entry.label.as_str() == label)
 		.unwrap_or_else(|| panic!("no row for {label}"));

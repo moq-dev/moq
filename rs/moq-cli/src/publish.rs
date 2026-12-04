@@ -695,7 +695,9 @@ impl Publish {
 					linger: self.linger,
 					sections: self.sections,
 				};
-				decode(decoder, catalog, tokio::io::stdin(), publication).await
+				// Boxed, as is the capture: debug builds give each branch's future its own stack
+				// temporaries, and the platform capture runs on the main thread's 1 MiB on Windows.
+				crate::boxed(|| decode(decoder, catalog, tokio::io::stdin(), publication)).await
 			}
 			#[cfg(feature = "capture")]
 			Source::Capture {
@@ -704,75 +706,84 @@ impl Publish {
 				video,
 				audio,
 				gate,
-			} => {
-				drop(gate);
-				let mut report = self.report;
-				let has_video = video.is_some();
-				// Each enabled medium publishes its own track onto the shared
-				// broadcast + catalog. Both stamp frames on the catalog's
-				// advertised clock, so HLS/DASH wall times match the mapping on
-				// the wire. In demand mode, video captures only while
-				// subscribed and audio retains raw PCM until then. Both run on this task rather
-				// than a spawn: on macOS the audio future holds ObjC handles
-				// across an await, so it is `!Send`.
-				let video_fut = {
-					let broadcast = broadcast.clone();
-					let catalog = catalog.clone();
-					async move {
-						match video {
-							Some(options) => {
-								let (_publication, driver) =
-									moq_video::encode::publish_capture(broadcast, catalog, options)?;
-								driver.run().await.map_err(anyhow::Error::from)
-							}
-							None => Ok(()),
-						}
-					}
-				};
-				let audio_fut = async move {
-					match audio {
-						Some(audio) => publish_audio(broadcast, catalog, audio).await,
-						None => Ok(Ok(())),
-					}
-				};
-
-				// A video failure ends the publish. An audio failure that outlasted its reopens
-				// ends only the audio track: the video keeps publishing, and the command reports
-				// the audio failure once the video ends.
-				let capture = async {
-					let mut video_fut = std::pin::pin!(video_fut);
-					let mut audio_fut = std::pin::pin!(audio_fut);
-					tokio::select! {
-						result = &mut video_fut => {
-							result?;
-							audio_fut.await?
-						}
-						result = &mut audio_fut => {
-							let ended = result?;
-							if let Err(err) = &ended && has_video {
-								tracing::error!(error = %format_args!("{err:#}"), "audio capture ended; video keeps publishing");
-							}
-							video_fut.await.and(ended)
-						}
-					}
-				};
-				// Written beside the encoders, so a capture waiting on its first viewer still reports.
-				let result = match report.as_mut() {
-					Some(report) => tokio::select! {
-						result = capture => result,
-						never = report.run() => match never {},
-					},
-					None => capture.await,
-				};
-				match (&result, report) {
-					(Ok(()), Some(mut report)) => report.finish(),
-					(Err(err), Some(report)) => report.abort(moq_net::Error::Transport(err.to_string())),
-					(_, None) => {}
-				}
-				result
-			}
+			} => crate::boxed(|| capture(broadcast, catalog, video, audio, gate, self.report)).await,
 		}
 	}
+}
+
+/// Drive the capture encoders onto the shared broadcast + catalog until the devices stop,
+/// writing `report` beside them.
+#[cfg(feature = "capture")]
+async fn capture(
+	broadcast: moq_net::broadcast::Producer,
+	catalog: moq_mux::catalog::Producer,
+	video: Option<moq_video::encode::Capture>,
+	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
+	gate: moq_mux::catalog::Reserved,
+	mut report: Option<crate::report::Stats>,
+) -> anyhow::Result<()> {
+	drop(gate);
+	let has_video = video.is_some();
+	// Each enabled medium publishes its own track onto the shared
+	// broadcast + catalog. Both stamp frames on the catalog's
+	// advertised clock, so HLS/DASH wall times match the mapping on
+	// the wire. In demand mode, video captures only while
+	// subscribed and audio retains raw PCM until then. Both run on this task rather
+	// than a spawn: on macOS the audio future holds ObjC handles
+	// across an await, so it is `!Send`.
+	// Built on the heap: see `crate::boxed`.
+	let mut video_fut = crate::boxed(|| {
+		let broadcast = broadcast.clone();
+		let catalog = catalog.clone();
+		async move {
+			match video {
+				Some(options) => {
+					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
+					crate::boxed(|| driver.run()).await.map_err(anyhow::Error::from)
+				}
+				None => Ok(()),
+			}
+		}
+	});
+	let mut audio_fut = crate::boxed(|| async move {
+		match audio {
+			Some(audio) => publish_audio(broadcast, catalog, audio).await,
+			None => Ok(Ok(())),
+		}
+	});
+
+	// A video failure ends the publish. An audio failure that outlasted its reopens
+	// ends only the audio track: the video keeps publishing, and the command reports
+	// the audio failure once the video ends.
+	let capture = crate::boxed(|| async move {
+		tokio::select! {
+			result = &mut video_fut => {
+				result?;
+				audio_fut.await?
+			}
+			result = &mut audio_fut => {
+				let ended = result?;
+				if let Err(err) = &ended && has_video {
+					tracing::error!(error = %format_args!("{err:#}"), "audio capture ended; video keeps publishing");
+				}
+				video_fut.await.and(ended)
+			}
+		}
+	});
+	// Written beside the encoders, so a capture waiting on its first viewer still reports.
+	let result = match report.as_mut() {
+		Some(report) => tokio::select! {
+			result = capture => result,
+			never = report.run() => match never {},
+		},
+		None => capture.await,
+	};
+	match (&result, report) {
+		(Ok(()), Some(mut report)) => report.finish(),
+		(Err(err), Some(report)) => report.abort(moq_net::Error::Transport(err.to_string())),
+		(_, None) => {}
+	}
+	result
 }
 
 /// Publish the captured audio, reopening the device and its track when the capture fails
@@ -799,7 +810,7 @@ async fn publish_audio(
 	let result = loop {
 		let mut live = None;
 		let attempt = async {
-			let capture = moq_audio::capture::Producer::open(config.clone()).await?;
+			let capture = crate::boxed(|| moq_audio::capture::Producer::open(config.clone())).await?;
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
 			options.encode = encode.clone();
@@ -807,7 +818,7 @@ async fn publish_audio(
 			let (_publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
-			let mut publish = Box::pin(driver.run());
+			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
 					draining.spawn(publish);
@@ -1353,8 +1364,8 @@ pub(crate) mod tests {
 	use std::time::Duration;
 
 	use bytes::BytesMut;
-	use moq_mux::catalog::CatalogFormat;
 	use moq_mux::catalog::hang::{Catalog, Wire};
+	use moq_mux::catalog::{CatalogFormat, Stream as _};
 	use moq_mux::container::ts::{self as tscat, Export, Import};
 	use moq_mux::container::{Consumer, Frame, Producer};
 	use moq_net::Timestamp;
@@ -1710,7 +1721,7 @@ pub(crate) mod tests {
 	fn ts_stdin() -> (Publish, moq_net::broadcast::Consumer) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// Nothing polls the driver in a sync test, and dropping it would tear the origin down.
 			std::mem::forget(driver);
@@ -1851,7 +1862,6 @@ pub(crate) mod tests {
 	/// track, and that track reads back as the input from its first group on.
 	#[tokio::test(start_paused = true)]
 	async fn ts_passthrough_publishes_the_multiplex_on_one_track() {
-		const KYRION: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts");
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let publish = Publish::new(
@@ -1904,49 +1914,71 @@ pub(crate) mod tests {
 		let mut output = Vec::new();
 		while let Some(mut group) = track.recv_group().await.unwrap() {
 			while let Some(frame) = group.read_frame().await.unwrap() {
-				output.extend_from_slice(&hang::container::Frame::decode(frame.payload).unwrap().payload);
+				assert!(!frame.payload.is_empty());
+				assert_eq!(frame.payload.len() % 188, 0);
+				output.extend_from_slice(&frame.payload);
 			}
 		}
 		assert!(!output.is_empty());
 		assert!(KYRION.ends_with(&output), "byte-identical from the first group");
 	}
 
+	const KYRION: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts");
+
+	fn has_pcr(pkt: &[u8; 188]) -> bool {
+		pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x10 != 0
+	}
+
+	fn pcr_base(pkt: &[u8; 188]) -> u64 {
+		pkt[6..11].iter().fold(0u64, |base, byte| base << 8 | u64::from(*byte)) >> 7
+	}
+
+	fn shift_pcr(input: &[u8], seconds: u64, flagged: bool) -> Vec<u8> {
+		let mut copy = input.to_vec();
+		let mut pcrs = copy
+			.as_chunks_mut::<188>()
+			.0
+			.iter_mut()
+			.filter(|pkt| has_pcr(pkt))
+			.peekable();
+		if flagged {
+			pcrs.peek_mut().expect("a PCR")[5] |= 0x80;
+		}
+		for pkt in pcrs {
+			let base = pcr_base(pkt);
+			let base = ((base + seconds * 90_000) & ((1 << 33) - 1)) << 7 | u64::from(pkt[10] & 0x7f);
+			pkt[6..11].copy_from_slice(&base.to_be_bytes()[3..]);
+		}
+		copy
+	}
+
+	fn publish_passthrough(origin: &moq_net::origin::Producer) -> Publish {
+		let publish = Publish::stdin(
+			origin,
+			"pt.hang",
+			moq_net::Identity::random(),
+			&PublishFormat::TsPassthrough { pcr_pid: Some(33) },
+			Default::default(),
+		)
+		.unwrap();
+		publish.route.as_ref().unwrap().announce().unwrap();
+		publish
+	}
+
 	/// The passthrough track crosses a relay byte for byte on the lite and the IETF wire, through
-	/// a flagged PCR jump twenty seconds forward. The jump crosses as one marker group, an object
-	/// with no bytes, and the timestamps carry it, so a budget shorter than the jump drops the
-	/// groups before it.
+	/// a flagged PCR jump twenty seconds forward. The next group starts at the jump and all objects
+	/// carry only TS packets.
 	#[tokio::test]
 	async fn ts_passthrough_crosses_a_relay_through_a_flagged_jump() {
-		const KYRION: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts");
+		kio::clock::host_time();
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_HOP"]).isolate() {
 			return;
 		}
-		// The capture with its clock `seconds` ahead, its first PCR flagged as a discontinuity
-		// when `flagged`.
-		let shifted = |seconds: u64, flagged: bool| {
-			let mut copy = KYRION.to_vec();
-			let mut pcrs = copy
-				.as_chunks_mut::<188>()
-				.0
-				.iter_mut()
-				.filter(|pkt| pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x10 != 0)
-				.peekable();
-			if flagged {
-				pcrs.peek_mut().expect("a PCR")[5] |= 0x80;
-			}
-			for pkt in pcrs {
-				let base = pkt[6..11].iter().fold(0u64, |base, byte| base << 8 | u64::from(*byte)) >> 7;
-				let base = ((base + seconds * 90_000) & ((1 << 33) - 1)) << 7 | u64::from(pkt[10] & 0x7f);
-				pkt[6..11].copy_from_slice(&base.to_be_bytes()[3..]);
-			}
-			copy
-		};
-		// The capture, carried straight on by a copy four seconds ahead so a whole catalog window
-		// follows the first group, then a copy twenty seconds past that one behind a flagged
-		// discontinuity. Inside the track's max age, so the recording keeps every group.
-		let lead = [KYRION, &shifted(4, false)].concat();
-		let second = shifted(24, true);
-		let input = [&lead[..], &second].concat();
+		// One capture spans the first group and the catalog's wakeup interval. The short second
+		// slice carries four PCRs, enough to deliver the jump and some clock progress after it.
+		let lead = KYRION;
+		let second = shift_pcr(&KYRION[..188 * 160], 24, true);
+		let input = [lead, &second].concat();
 
 		moq_tokio::crypto::install_default();
 		for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
@@ -1975,15 +2007,7 @@ pub(crate) mod tests {
 			};
 
 			let origin = moq_tokio::origin::spawn();
-			let publish = Publish::stdin(
-				&origin,
-				"pt.hang",
-				moq_net::Identity::random(),
-				&PublishFormat::TsPassthrough { pcr_pid: None },
-				Default::default(),
-			)
-			.unwrap();
-			publish.route.as_ref().unwrap().announce().unwrap();
+			let publish = publish_passthrough(&origin);
 			#[cfg_attr(
 				not(feature = "capture"),
 				expect(
@@ -2006,10 +2030,9 @@ pub(crate) mod tests {
 				.await
 				.unwrap();
 
-			// The catalog names the track once a whole window has followed the first group, which
-			// the lead holds; the jump is in the copy after it.
+			// The catalog names the track once the lead opens its first group.
 			const WAIT: Duration = Duration::from_secs(10);
-			decoder.decode_chunk(&lead).unwrap();
+			decoder.decode_chunk(lead).unwrap();
 			let consumer = kio::clock::timeout(WAIT, remote.consume().follow("pt.hang", None).unwrap().available())
 				.await
 				.unwrap()
@@ -2024,135 +2047,193 @@ pub(crate) mod tests {
 				.value;
 			let name = catalog.ext.mpegts.passthrough.expect("the passthrough track").track;
 
-			// Subscribe and take the first group, so a read starts behind anything decoded
-			// afterwards: an IETF subscription joins the publisher's current group when its
-			// SUBSCRIBE arrives, not when it is sent.
-			let start = async |subscription: moq_net::track::Subscription| {
-				let mut track = consumer.track(&name).unwrap().subscribe(subscription).await.unwrap();
-				let first = kio::clock::timeout(WAIT, track.recv_group()).await.unwrap().unwrap();
-				(track, first)
-			};
-			// Each group's start and frames, read until the track ends. A group that failed
-			// leaves `None` for its frames, and a marker leaves none.
-			let read = |(mut track, first): (moq_net::track::Subscriber, Option<moq_net::group::Consumer>)| {
-				tokio::spawn(kio::clock::timeout(WAIT, async move {
-					let mut groups = Vec::new();
-					let mut next = first;
-					while let Some(mut group) = next {
-						let mut frames = Some(Vec::new());
-						loop {
-							match group.read_frame().await {
-								Ok(Some(frame)) if frame.payload.is_empty() => {}
-								Ok(Some(frame)) => frames
-									.as_mut()
-									.unwrap()
-									.push(hang::container::Frame::decode(frame.payload).unwrap()),
-								Ok(None) => break,
-								// Cut here, or by the relay: a failed group is a gap the read moves past.
-								Err(_) => {
-									frames = None;
-									break;
-								}
-							}
-						}
-						groups.push((group.start, frames));
-						next = track.recv_group().await.unwrap();
-					}
-					groups.sort_by_key(|(start, _)| *start);
-					groups
-				}))
-			};
-			let recording = read(
-				start(
-					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-						moq_net::track::Start::Live {
-							min: Some(RECORDING_MAX_AGE),
-							max: Some(RECORDING_MAX_AGE),
-						},
-					)]),
-				)
-				.await,
-			);
-			// All at once: the track ends while the relay is still pulling the older groups.
-			decoder.decode_chunk(&second).unwrap();
-			let _decoder = decoder.finish().unwrap();
-
-			let recording: Vec<_> = recording
+			// Attach before decoding the jump: IETF starts at the publisher's current group
+			// when SUBSCRIBE arrives. Drain all groups once the input finishes.
+			let mut recording = consumer
+				.track(&name)
+				.unwrap()
+				.subscribe(passthrough_history(RECORDING_MAX_AGE))
+				.await
+				.unwrap();
+			let first = kio::clock::timeout(WAIT, recording.recv_group())
 				.await
 				.unwrap()
-				.unwrap_or_else(|err| panic!("{version}: the recording ends with the track: {err}"))
-				.into_iter()
-				.map(|(start, frames)| (start, frames.expect("the recording reads every group whole")))
-				.collect();
-			let output = recording
+				.unwrap();
+			decoder.decode_chunk(&second).unwrap();
+			let _decoder = decoder.finish().unwrap();
+			let groups = kio::clock::timeout(WAIT, passthrough_groups(recording, first))
+				.await
+				.unwrap_or_else(|err| panic!("{version}: waiting for the recording: {err}"));
+			let output = groups
 				.iter()
-				.flat_map(|(_, frames)| frames.iter().map(|frame| &frame.payload[..]))
-				.collect::<Vec<_>>()
-				.concat();
-			assert!(output.len() > KYRION.len(), "{version}: both copies crossed");
+				.flat_map(|(_, bytes)| bytes.iter().copied())
+				.collect::<Vec<_>>();
+			assert!(output.len() > second.len(), "{version}: both sides of the jump crossed");
 			assert!(
 				input.ends_with(&output),
 				"{version}: byte-identical from the first group"
 			);
-			let media: Vec<_> = recording.iter().filter(|(_, frames)| !frames.is_empty()).collect();
-			let first = |frames: &[hang::container::Frame]| frames[0].timestamp.as_micros().unwrap();
-			let jump = media
-				.windows(2)
-				.find(|pair| first(&pair[1].1) > first(&pair[0].1) + 10_000_000)
-				.map(|pair| pair[1].0)
-				.unwrap_or_else(|| panic!("{version}: no jump crossed"));
-			// Groups are keyed by their starts, so a missing one shows in the bytes above rather than
-			// in the keys, which only have to rise.
-			let starts: Vec<u64> = recording.iter().map(|(start, _)| *start).collect();
 			assert!(
-				starts.windows(2).all(|pair| pair[0] < pair[1]),
-				"{version}: groups in start order: {starts:?}"
+				groups.iter().any(|(_, bytes)| starts_at_pcr_jump(bytes)),
+				"{version}: the PCR break started its own group"
 			);
-			let at = starts.iter().position(|start| *start == jump).unwrap();
-			let markers: Vec<u64> = recording
-				.iter()
-				.filter(|(_, frames)| frames.is_empty())
-				.map(|(start, _)| *start)
-				.collect();
-			assert_eq!(
-				markers,
-				[starts[at - 1]],
-				"{version}: the break marker precedes the jump"
-			);
+		}
+	}
 
-			// Joining once every group is out, with a budget half the jump, reads every group
-			// after it past the marker, and none of the groups the jump left more than
-			// the budget behind. An IETF subscription starts at the newest group, and a
-			// moq-lite-05/06 copy is live-only, so only moq-lite-07 has the groups behind it to read.
-			if version == "moq-lite-07-wip" {
-				let late = read(
-					start(
-						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-							moq_net::track::Start::Live {
-								min: Some(Duration::from_secs(10)),
-								max: Some(Duration::from_secs(10)),
-							},
-						)]),
-					)
-					.await,
-				)
+	fn passthrough_history(age: Duration) -> moq_net::track::Subscription {
+		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(age),
+				max: Some(age),
+			},
+		)])
+	}
+
+	async fn passthrough_groups(
+		mut track: moq_net::track::Subscriber,
+		mut next: Option<moq_net::group::Consumer>,
+	) -> Vec<(u64, Vec<u8>)> {
+		let mut groups = Vec::new();
+		while let Some(mut group) = next {
+			let mut bytes = Vec::new();
+			while let Some(frame) = group.read_frame().await.unwrap() {
+				assert!(!frame.payload.is_empty());
+				assert_eq!(frame.payload.len() % 188, 0);
+				bytes.extend_from_slice(&frame.payload);
+			}
+			groups.push((group.start, bytes));
+			next = track.recv_group().await.unwrap();
+		}
+		groups.sort_by_key(|(start, _)| *start);
+		assert!(
+			groups.windows(2).all(|pair| pair[0].0 < pair[1].0),
+			"each group arrived once"
+		);
+		groups
+	}
+
+	fn starts_at_pcr_jump(bytes: &[u8]) -> bool {
+		bytes
+			.first_chunk::<188>()
+			.is_some_and(|pkt| has_pcr(pkt) && pkt[5] & 0x80 != 0)
+	}
+
+	async fn passthrough_link(
+		version: moq_net::Version,
+		from: &moq_net::origin::Producer,
+		to: &moq_net::origin::Producer,
+	) -> (moq_net::Session, moq_net::Session) {
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().into());
+		let (client, server) = moq_net::transport::memory::pair(config);
+		let client_config = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(from.consume());
+		let server_config = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(to.clone());
+		tokio::join!(
+			async {
+				let (session, driver) = client_config.connect(kio::clock::now(), client).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server_config.accept(kio::clock::now(), server).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+		)
+	}
+
+	/// Test media deadlines without spending a budget on host scheduling and socket I/O.
+	#[tokio::test(start_paused = true)]
+	async fn ts_passthrough_paces_both_catalogs_and_ages_history_through_a_relay() {
+		// Two continuous captures put a catalog window after the first group. The third
+		// starts with a flagged jump, still within the recorder's Max Age.
+		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
+		let second = shift_pcr(KYRION, 24, true);
+		let version = "moq-lite-07-wip".parse().unwrap();
+		let publisher = moq_tokio::origin::spawn();
+		let mut config = moq_net::origin::Config::default();
+		config.proxy = true;
+		let relay = moq_tokio::origin::spawn_config(config);
+		let viewer = moq_tokio::origin::spawn();
+		let _upstream = passthrough_link(version, &publisher, &relay).await;
+		let _downstream = passthrough_link(version, &relay, &viewer).await;
+		let publish = publish_passthrough(&publisher);
+		#[cfg_attr(
+			not(feature = "capture"),
+			expect(
+				irrefutable_let_patterns,
+				reason = "`Source::Capture` exists only with the capture feature"
+			)
+		)]
+		let Source::Stream { mut decoder, .. } = publish.source else {
+			panic!("expected a stream source");
+		};
+		decoder.decode_chunk(&lead).unwrap();
+
+		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+			let delay = Duration::from_millis(250);
+			let mut release = ts::Release::new(resolved(&viewer, "pt.hang").await, format, delay)
+				.await
+				.unwrap();
+			let mut previous = None;
+			for _ in 0..3 {
+				let (pcr, stamp) = loop {
+					let run = release.next().await.unwrap().expect("a passthrough run");
+					let packet = run.payload.first_chunk::<188>().expect("a whole TS packet");
+					if has_pcr(packet) {
+						break (pcr_base(packet), run.timestamp.as_micros().unwrap() * 90 / 1000);
+					}
+				};
+				let now = kio::clock::now();
+				if let Some((before, then)) = previous {
+					// Each qualifying run starts between the previous PCR and the PCR in its first packet.
+					assert!(
+						u128::from(before) < stamp && stamp <= u128::from(pcr),
+						"{format:?}: run timestamp {stamp} outside PCRs {before}..={pcr}"
+					);
+					assert!(now > then, "{format:?}: successive PCR runs are paced");
+				}
+				previous = Some((pcr, now));
+			}
+		}
+
+		decoder.decode_chunk(&second).unwrap();
+		let _decoder = decoder.finish().unwrap();
+		let source = resolved(&viewer, "pt.hang").await;
+		let consumer = source.broadcast();
+		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+			let catalog = moq_mux::catalog::Consumer::<ts::Ext>::new(&consumer, format)
 				.await
 				.unwrap()
-				.expect("the late read ends with the track");
-				let whole: Vec<u64> = late
-					.iter()
-					.filter(|(_, frames)| frames.is_some())
-					.map(|(start, _)| *start)
-					.collect();
-				assert!(
-					whole.ends_with(&starts[at..]),
-					"{version}: a late subscriber reads every group from the jump on: {whole:?}"
-				);
-				assert!(
-					whole.iter().all(|start| *start >= starts[at - 2]),
-					"{version}: only the group the jump follows is in budget before it: {whole:?}"
-				);
-			}
+				.next()
+				.await
+				.unwrap()
+				.unwrap()
+				.value;
+			let name = catalog.ext.mpegts.passthrough.unwrap().track;
+			let track = consumer.track(&name).unwrap();
+			let mut whole = track.subscribe(passthrough_history(RECORDING_MAX_AGE)).await.unwrap();
+			let first = whole.recv_group().await.unwrap();
+			let whole = passthrough_groups(whole, first).await;
+			let jump = whole.iter().position(|(_, bytes)| starts_at_pcr_jump(bytes)).unwrap();
+			let mut late = track
+				.subscribe(passthrough_history(Duration::from_secs(10)))
+				.await
+				.unwrap();
+			let first = late.recv_group().await.unwrap();
+			let late = passthrough_groups(late, first).await;
+			assert!(
+				late.ends_with(&whole[jump..]),
+				"{format:?}: a late read keeps every group from the jump on"
+			);
+			assert!(
+				late[0].0 >= whole[jump - 2].0,
+				"{format:?}: the jump ages out the earlier groups"
+			);
 		}
 	}
 

@@ -71,7 +71,7 @@ const HNS_PER_SEC: i64 = 10_000_000;
 
 /// The quantizer floor, which is the quality: the coarsest quantizer that kept
 /// a 720p30 talking head at VMAF 95, the usual mark for transparent, on the
-/// Intel and AMD encoders measured through VA-API (`moq_vaapi`'s `MIN_QP`).
+/// Intel and AMD encoders measured through VA-API (`kodecs_vaapi`'s `MIN_QP`).
 /// The same silicon sits behind their Media Foundation MFTs.
 const MIN_QP: u32 = 24;
 
@@ -99,10 +99,11 @@ pub(crate) struct MediaFoundation {
 	phase: Phase,
 	sample_index: i64,
 	/// Frames handed to the MFT that haven't come back out, oldest first: the
-	/// sample time we gave the codec paired with the frame's real timestamp. This
-	/// MFT buffers (output for frame N typically arrives while N+1 goes in), so its
-	/// output has to be matched against this rather than stamped with whatever is
-	/// being fed at the time.
+	/// sample time we gave the codec paired with the frame's real timestamp. An
+	/// MFT can hold a frame until the next one goes in (see
+	/// [`wait_for_output`](Self::wait_for_output)), so its output has to be
+	/// matched against this rather than stamped with whatever is being fed at the
+	/// time.
 	pending: VecDeque<(i64, Timestamp)>,
 	/// The last timestamp paired with an output, reused if the MFT ever hands back
 	/// more access units than we fed it frames. Repeating a time is far kinder to a
@@ -117,9 +118,9 @@ pub(crate) struct MediaFoundation {
 
 /// Where the MFT stands.
 enum Phase {
-	/// Not configured yet: that happens on the first frame, since the
-	/// Direct3D11 device to bind (for zero-copy texture input) comes from the
-	/// frame itself.
+	/// Codec settings and output type set at open, to check the size: the rest
+	/// happens on the first frame, since the Direct3D11 device to bind (for
+	/// zero-copy texture input) comes from the frame itself.
 	Unstarted,
 	Streaming(Stream),
 	/// The MFT failed to start, drain, or restart, so it takes no more frames.
@@ -129,8 +130,11 @@ enum Phase {
 /// What a streaming MFT needs between calls.
 struct Stream {
 	output: Output,
-	/// True once the MFT has asked for input and we haven't fed it since.
-	needs_input: bool,
+	/// How many inputs the MFT has asked for, one `METransformNeedInput` each,
+	/// that it has not been fed yet. An MFT can ask for several at once, and it
+	/// asks for no more until those are fed, so collapsing them into a flag
+	/// would leave a wait for its next event blocked for good.
+	requested: u32,
 	/// Set while the next sample is the first of a restarted stream, so it can be
 	/// marked as such.
 	discontinuity: bool,
@@ -168,15 +172,7 @@ impl MediaFoundation {
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
 		let rate = Rate::probe(&codec_api);
 
-		tracing::info!(
-			encoder = NAME,
-			codec = format.label,
-			width = config.width,
-			height = config.height,
-			%rate,
-			"opened encoder"
-		);
-		Ok(Box::new(Self {
+		let encoder = Self {
 			transform,
 			events,
 			codec_api,
@@ -195,7 +191,26 @@ impl MediaFoundation {
 			ready: VecDeque::new(),
 			_manager: None,
 			_com: com,
-		}))
+		};
+		// Set the output type now so a size the MFT refuses (NVIDIA's refuses
+		// 144x144 and smaller) fails here, where `Backend::Auto` can still
+		// fall back, rather than at the first frame. `MFT_SET_TYPE_TEST_ONLY` is
+		// no substitute: NVIDIA's MFT passes the test and refuses the real call.
+		// The first frame sets both types again, after a texture binds its
+		// Direct3D11 device, which can change what the MFT takes. The codec
+		// settings go first: an MFT reads them when its output type is set.
+		encoder.configure_codec_api()?;
+		encoder.set_output_type()?;
+
+		tracing::info!(
+			encoder = NAME,
+			codec = format.label,
+			width = config.width,
+			height = config.height,
+			%rate,
+			"opened encoder"
+		);
+		Ok(Box::new(encoder))
 	}
 
 	/// One-time configuration, deferred to the first frame so a texture frame can
@@ -218,6 +233,8 @@ impl MediaFoundation {
 			self._manager = Some(manager);
 		}
 
+		// Again, since open: binding a device can reset an MFT's codec settings,
+		// and a bitrate set before the first frame waits for this.
 		self.configure_codec_api()?;
 		self.set_output_type()?;
 		self.set_input_type()?;
@@ -233,7 +250,7 @@ impl MediaFoundation {
 		}
 		self.phase = Phase::Streaming(Stream {
 			output,
-			needs_input: false,
+			requested: 0,
 			discontinuity: false,
 		});
 		Ok(())
@@ -542,7 +559,7 @@ impl MediaFoundation {
 	/// that arrives meanwhile. Runs on the dedicated encode thread (see
 	/// `encode::sink`), so this blocking wait never parks a tokio worker.
 	fn wait_for_input(&mut self) -> Result<(), Error> {
-		while !self.stream()?.needs_input {
+		while self.stream()?.requested == 0 {
 			let event = unsafe {
 				self.events
 					.GetEvent(MF_EVENT_FLAG_NONE)
@@ -553,7 +570,33 @@ impl MediaFoundation {
 		Ok(())
 	}
 
-	/// Drain events already queued without blocking (called after feeding input).
+	/// Block on events until the MFT hands out the output of the frame fed at
+	/// `sample_time`, or asks for the next frame first.
+	///
+	/// A hardware MFT encodes asynchronously, so right after `ProcessInput` the
+	/// output is almost never queued yet. Collecting only what was queued handed
+	/// each access unit out when the next frame went in, a frame interval late
+	/// (50 ms at 20 fps on an NVIDIA RTX 500). The wait wakes on the MFT's own
+	/// event, so the output leaves as soon as the MFT has it.
+	///
+	/// An MFT that holds this frame until the next one arrives, or drops it,
+	/// asks for input instead, and that ends the wait: an async MFT that cannot
+	/// make progress without more input has to request it. So the wait needs no
+	/// timer and lasts no longer at a low framerate. A held frame comes out in
+	/// the call that feeds the frame it was waiting for. For the same reason a
+	/// request still open from an MFT that asks for several frames ahead ends
+	/// the wait at once: the MFT may be waiting for that frame.
+	fn wait_for_output(&mut self, sample_time: i64) -> Result<(), Error> {
+		while self.stream()?.requested == 0 && self.pending.iter().any(|(fed, _)| *fed == sample_time) {
+			let event =
+				unsafe { self.events.GetEvent(MF_EVENT_FLAG_NONE) }.map_err(|e| mf_err("GetEvent (output)", e))?;
+			self.handle_event(&event)?;
+		}
+		// Also take what is already queued behind it, such as an input request.
+		self.drain_ready()
+	}
+
+	/// Drain events already queued without blocking.
 	fn drain_ready(&mut self) -> Result<(), Error> {
 		loop {
 			match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -582,7 +625,10 @@ impl MediaFoundation {
 		const HAVE_OUTPUT: u32 = METransformHaveOutput.0 as u32;
 		const DRAIN_COMPLETE: u32 = METransformDrainComplete.0 as u32;
 		match unsafe { event.GetType().map_err(|e| mf_err("event GetType", e))? } {
-			NEED_INPUT => self.stream()?.needs_input = true,
+			NEED_INPUT => {
+				let stream = self.stream()?;
+				stream.requested = stream.requested.saturating_add(1);
+			}
 			HAVE_OUTPUT => {
 				if let Some(packet) = self.process_output()? {
 					self.ready.push_back(packet);
@@ -695,7 +741,8 @@ impl MediaFoundation {
 		match cycled {
 			Ok(()) => {
 				let stream = self.stream()?;
-				stream.needs_input = false;
+				// The new stream asks afresh for whatever input it wants.
+				stream.requested = 0;
 				stream.discontinuity = true;
 				Ok(())
 			}
@@ -774,14 +821,15 @@ impl Backend for MediaFoundation {
 		// anywhere, so the next attempt still owns it.
 		let stream = self.stream()?;
 		stream.discontinuity = false;
-		stream.needs_input = false;
+		// Answers the request `wait_for_input` returned on.
+		stream.requested = stream.requested.saturating_sub(1);
 		// Record the pairing before advancing the index, so this is the sample time
 		// `build_sample` just stamped the sample with.
 		let sample_time = self.sample_time();
 		self.pending.push_back((sample_time, frame.timestamp));
 		self.sample_index += 1;
 
-		self.drain_ready()
+		self.wait_for_output(sample_time)
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
@@ -799,13 +847,6 @@ impl Backend for MediaFoundation {
 
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = clamp_u32(bitrate);
-
-		// Before the first frame the MFT has no rate control mode yet, so the
-		// rate waits for `configure_codec_api` to set it with the rest.
-		if matches!(self.phase, Phase::Unstarted) {
-			self.bitrate = bitrate;
-			return Ok(());
-		}
 
 		// An MFT refusing a rate change means the control loop is talking to
 		// itself, and a peak left behind breaks the cap, so either is an error.
@@ -826,8 +867,8 @@ impl Backend for MediaFoundation {
 	}
 
 	fn applied(&self) -> Applied {
-		// `set_codec` only logs a refused knob, and the MFT is configured lazily on
-		// the first frame, so nothing confirms low-latency mode took.
+		// `set_codec` only logs a refused knob, so nothing confirms low-latency
+		// mode took.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }
@@ -1071,6 +1112,89 @@ mod tests {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
 		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+	}
+
+	/// `Auto` encodes 64x48, falling back past an MFT that refuses it (NVIDIA's
+	/// does), which takes the MFT refusing it at open.
+	#[cfg(feature = "openh264")]
+	#[test]
+	fn auto_encodes_a_refused_size() {
+		let size = crate::Size::new(64, 48);
+		let config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
+		let mut encoded = encoder.encode_all(&frame).unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
+		let named = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..config
+		};
+		if crate::encode::Encoder::new(&named).is_err() {
+			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
+		}
+	}
+
+	/// A cut before the first frame reaches the MFT, which `open` already
+	/// configured, and the first frame still encodes. Skips without a hardware
+	/// MFT.
+	#[test]
+	fn cut_before_the_first_frame() {
+		let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let halved = encoder.bitrate().scaled(0.5);
+		encoder.set_bitrate(halved).unwrap();
+		assert_eq!(encoder.bitrate(), halved);
+		let size = crate::Size::new(640, 360);
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let mut encoded = encoder
+			.encode_all(&Frame::new(Timestamp::from_micros(0).unwrap(), surface))
+			.unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
+	}
+
+	/// Reports how many encode calls hand out their own frame's access unit,
+	/// which is every one on an MFT that does not hold frames, and checks that
+	/// no call after the first waits for its output anywhere near a frame
+	/// interval, 500 ms at 2 fps. The first call configures the MFT, so it is
+	/// left out. Skips without a hardware MFT.
+	#[test]
+	fn output_leaves_with_its_frame() {
+		for fps in [2, 20, 60] {
+			let mut config = Config::new(640, 360, crate::FrameRate::new(fps, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+				eprintln!("skipping: no hardware H.264 MFT");
+				return;
+			};
+			let size = crate::Size::new(640, 360);
+			let (mut own, mut slowest) = (0, std::time::Duration::ZERO);
+			const FRAMES: u32 = 30;
+			for index in 0..FRAMES {
+				let shade = (index * 8) as u8;
+				let surface = crate::Surface::rgba(&vec![shade; 640 * 360 * 4], size).unwrap();
+				let timestamp = Timestamp::from_micros(u64::from(index) * 1_000_000 / u64::from(fps)).unwrap();
+				let start = kio::clock::Instant::now();
+				encoder.encode(&Frame::new(timestamp, surface)).unwrap();
+				if index > 0 {
+					slowest = slowest.max(start.elapsed());
+				}
+				while let Some(unit) = encoder.receive().unwrap() {
+					own += u32::from(unit.timestamp == timestamp);
+				}
+			}
+			eprintln!("{fps} fps: {own} of {FRAMES} frames out in their own call, slowest call {slowest:?}");
+			assert!(
+				slowest < std::time::Duration::from_millis(100),
+				"{fps} fps: an encode call blocked for {slowest:?}"
+			);
+		}
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Handover } from "./handover";
+import { Handover } from "./handover.ts";
 
 describe("handover", () => {
 	it("does not take over for the first subscription", () => {

@@ -1,10 +1,9 @@
 //! Export: serve a MoQ broadcast as HLS or DASH, fetching media on demand.
 //!
-//! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track,
-//! reading only each group's first frame timestamp, which the transport carries. Playlists and
-//! manifests are a pure function of those timestamps and the catalog's `sync.interval`,
-//! and media bytes move only when an HTTP client requests a segment, which fetches exactly the
-//! groups that segment holds from the relay cache and transmuxes them to CMAF. The media
+//! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track.
+//! The exporter uses transport timestamps on timed tracks and reads them from the media
+//! container on untimed tracks. Playlists and manifests use those timestamps and the catalog's
+//! `sync.interval`. A segment read transmuxes the groups listed for that segment to CMAF. The media
 //! subscriptions that index each group count toward no stats session, so a source whose origin
 //! is metered counts its catalog and the media clients fetch, not media nobody requested. A broadcast whose catalog declares no
 //! interval gets no playlists. A `moq-archive` recording served by its
@@ -36,7 +35,7 @@
 mod archive_tests;
 mod driver;
 mod grid;
-mod include;
+pub(crate) mod include;
 pub mod master;
 mod mpd;
 mod playlist;
@@ -141,6 +140,8 @@ pub struct Broadcaster {
 	include: Option<include::Producer>,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
+	/// Held while this handle or a clone of it lives, for whoever handed it out.
+	_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What the last [`Broadcaster`] clone releases.
@@ -172,11 +173,7 @@ impl Broadcaster {
 	}
 
 	/// [`new`](Self::new), reading includes from `origin` when given.
-	pub(crate) fn start(
-		source: moq_mux::Source,
-		config: Config,
-		origin: Option<moq_net::origin::Consumer>,
-	) -> (Self, Driver) {
+	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
 		let broadcast = source.broadcast();
 		// An identity names the stream on every edge, so each serves it under the same URLs.
 		let token = broadcast
@@ -185,7 +182,7 @@ impl Broadcaster {
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let (spawner, mut driver) = driver::Spawner::new();
-		let include = origin.map(|origin| include::Producer::new(origin, config.window, spawner.clone()));
+		let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
 		let renditions = renditions::Producer::new(config.window, spawner);
 		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
@@ -204,6 +201,7 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
+			_lease: None,
 		};
 		(broadcaster, driver)
 	}
@@ -214,6 +212,13 @@ impl Broadcaster {
 		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
+	}
+
+	/// This handle, holding `lease` until it and every clone of it drop.
+	#[cfg(feature = "server")]
+	pub(crate) fn leased(mut self, lease: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+		self._lease = Some(lease);
+		self
 	}
 
 	/// Return true if this is a clone of the same broadcaster.
@@ -715,7 +720,7 @@ mod tests {
 	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {
 		let mut buf = bytes::BytesMut::new();
 		frame.encode(&mut buf).unwrap();
-		track.create_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
+		track.append_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
 	}
 
 	/// A millisecond track: the frames written here carry timestamps.
@@ -731,7 +736,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -1251,6 +1256,71 @@ mod tests {
 		}
 		// The unchanged audio rendition, the current video one, and at most the one it replaced.
 		assert!(renditions.targets() <= 3, "{} targets", renditions.targets());
+	}
+
+	/// A set the catalog empties takes back what it last listed once it closes, as a publisher
+	/// dropping its tracks before its broadcast does, while one that lists again forgets it.
+	#[tokio::test]
+	async fn an_emptied_set_closes_on_what_it_last_listed() {
+		let origin = produce_origin();
+		let _broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let upstream = empty_upstream(&origin, "live").await;
+		let listed = |renditions: &renditions::Producer| -> Vec<String> {
+			let snapshot = renditions.snapshot();
+			snapshot.iter().map(|rendition| rendition.name.clone()).collect()
+		};
+		let both = catalog_with_both();
+		let mut video = both.clone();
+		video.audio.renditions.clear();
+		let mut audio = both.clone();
+		audio.video.renditions.clear();
+		let none = joined();
+		let set = |catalogs: &[&moq_mux::catalog::hang::Catalog]| {
+			let renditions = renditions::Producer::spawned(Config::default().window);
+			for catalog in catalogs {
+				renditions.sync(&upstream, catalog);
+			}
+			renditions
+		};
+
+		let emptied = set(&[&both]);
+		let mut cursor = emptied.subscribe();
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Added(_))
+			));
+		}
+		emptied.sync(&upstream, &none);
+		assert!(emptied.is_empty());
+		emptied.close();
+		assert_eq!(listed(&emptied), ["video0", "audio0"]);
+		assert!(emptied.get(Kind::Audio, "audio0").is_some());
+		// A recording polled only now still sees both go, and the tail brings none back.
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Removed { .. })
+			));
+		}
+		assert!(matches!(cursor.next().await, Err(crate::Error::IncompleteRecording)));
+
+		// Only the update that emptied the set counts: the audio went while video was listed.
+		let dwindled = set(&[&both, &video, &none]);
+		dwindled.close();
+		assert_eq!(listed(&dwindled), ["video0"]);
+
+		let relisted = set(&[&both, &none, &audio]);
+		relisted.close();
+		assert_eq!(listed(&relisted), ["audio0"]);
+
+		let cleared = set(&[&both, &none]);
+		cleared.clear();
+		cleared.close();
+		assert!(cleared.is_empty());
 	}
 
 	// The whole fetch-on-demand path in process: a broadcast publishes media through the
@@ -2309,6 +2379,58 @@ mod tests {
 		drop((media, catalog, broadcast));
 	}
 
+	/// A request for a segment another request is still fetching, under either of its names,
+	/// shares that fetch: a metered source counts them once, while a later request fetches again.
+	#[tokio::test(start_paused = true)]
+	async fn concurrent_requests_share_one_segment_fetch() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let (catalog, media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
+
+		let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+		let consumer = origin.consume().with_stats(
+			registry
+				.tier(moq_net::stats::Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer"))),
+		);
+		let bytes = || -> u64 {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.map(|(_, _, traffic)| traffic.bytes)
+				.sum()
+		};
+		let resolved = consumer.request("live", None).await.expect("the broadcast resolves");
+		let broadcaster = Broadcaster::spawned(moq_mux::Source::new(consumer, resolved), Config::default());
+		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
+		until_listed(&rendition, 2).await;
+		let id = |at| segments::Id {
+			generation: None,
+			tag: rendition.tag().to_string(),
+			at,
+		};
+		let (by_number, by_time) = (id(segments::At::Sequence(1)), id(segments::At::Pts(2_000)));
+
+		let before = bytes();
+		let alone = rendition.segment(&by_number).await.unwrap().expect("segment 1");
+		let once = bytes() - before;
+		assert!(once > 0, "a fetch counts");
+
+		let before = bytes();
+		let pending = rendition.start_segment(&by_number).unwrap().expect("listed");
+		let shared = rendition.segment(&by_time).await.unwrap().expect("segment 1");
+		assert_eq!(shared, alone);
+		assert_eq!(pending.await.unwrap().expect("segment 1"), alone);
+		assert_eq!(bytes() - before, once, "two overlapping requests fetched twice");
+
+		drop((media, catalog, broadcast));
+	}
+
 	// A fetched segment's last sample runs to where the next group starts, as its row says,
 	// rather than to a guess from the framerate.
 	#[tokio::test]
@@ -2565,9 +2687,9 @@ mod tests {
 		settle().await;
 
 		// PTS zero at exactly the moq epoch, so every timestamp maps to a fixed string.
-		let wall = moq_net::time::EPOCH;
+		let wall = moq_net::clock::EPOCH;
 		let config = catalog_config()
-			.with_clock(moq_mux::Clock::at(moq_net::time::Instant::now(), wall).expect("a representable wall"));
+			.with_clock(moq_mux::Clock::at(moq_net::clock::Instant::now(), wall).expect("a representable wall"));
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), config).unwrap();
 		let mut media = video(&catalog, broadcast.broadcast(), "video0", video_config());
 		media.write(frame(0, true)).unwrap();
@@ -2725,8 +2847,138 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn lite05_export_serves_and_records_every_group() {
+		untimed_export_serves_and_records_every_group("moq-lite-05").await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn lite06_export_serves_and_records_every_group() {
+		untimed_export_serves_and_records_every_group("moq-lite-06").await;
+	}
+
+	async fn untimed_export_serves_and_records_every_group(version: &str) {
+		use mp4_atom::DecodeMaybe;
+
+		let origin = produce_origin();
+		let relay = produce_origin();
+		let _sessions = relay_publisher(&origin, &relay, version).await;
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		let mut catalog = hls_catalog(&mut broadcast.broadcast().clone());
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.insert("video0".into(), inline_vp8());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		let video = broadcast
+			.broadcast()
+			.create_track("video0", timed().with_timescale(moq_net::Timescale::SECOND))
+			.unwrap();
+		let source = crate::resolved(&relay, "live").await;
+		let broadcaster = Broadcaster::spawned(source.clone(), Config::default());
+		let Some(renditions::Event::Added(rendition)) = broadcaster.renditions().next().await.unwrap() else {
+			panic!("the catalog did not list the rendition");
+		};
+		let mut preserved = rendition.segments();
+		let mut demand = video.demand();
+		{
+			let mut first = std::pin::pin!(preserved.peek());
+			tokio::select! {
+				_ = first.as_mut() => panic!("a segment before publishing media"),
+				_ = async { while !demand.wanted_changed().await.unwrap() {} } => {}
+			}
+			for (start, (pts, frames)) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)]
+				.into_iter()
+				.enumerate()
+			{
+				// Whole-second transport timestamps keep the legacy group keys consecutive.
+				let timestamp = moq_net::Timestamp::from_secs(start as u64).unwrap();
+				let mut encoded = (0..frames).map(|index| {
+					let sample = vp8_frame((pts + index * 200) * 1000, index == 0);
+					let frame = hang::container::Frame {
+						timestamp: sample.timestamp,
+						payload: sample.payload,
+					};
+					let mut bytes = bytes::BytesMut::new();
+					frame.encode(&mut bytes).unwrap();
+					Frame::new(timestamp, bytes.freeze())
+				});
+				let mut group = video.append_group(encoded.next().unwrap()).unwrap();
+				for frame in encoded {
+					group.write_frame(frame).unwrap();
+				}
+				group.finish().unwrap();
+			}
+			assert_eq!(first.await.unwrap().unwrap().segment, 0);
+		}
+		let copy = source.broadcast().track("video0").unwrap().info().await.unwrap();
+		assert_eq!(copy.timescale, None, "{version} must deliver an untimed copy");
+		assert!(
+			preserved.init().await.unwrap().is_some(),
+			"init from an inline keyframe"
+		);
+		let _video = video.finish().unwrap();
+		for (number, count) in [(0, 3), (1, 4), (2, 5)] {
+			assert_eq!(preserved.peek().await.unwrap().unwrap().segment, number);
+			let segment = preserved.next().await.unwrap().expect("a recorded segment");
+			assert_eq!(segment.segment, number);
+			let fragment = segment.media.expect("the recording has media");
+			let playlist = rendition.playlist(None).await.unwrap().unwrap();
+			assert!(playlist.contains(&format!("seg/{}.{number}.m4s\n", rendition.tag())));
+			assert_eq!(rendition.listed_segment(number).await.unwrap().unwrap(), fragment);
+			assert_eq!(
+				rendition.listed_segment_at(number * 2000).await.unwrap().unwrap(),
+				fragment
+			);
+			let mut bytes = std::io::Cursor::new(fragment.as_ref());
+			let Some(mp4_atom::Any::Moof(moof)) = mp4_atom::Any::decode_maybe(&mut bytes).unwrap() else {
+				panic!("expected a CMAF fragment");
+			};
+			assert_eq!(moof.traf[0].trun[0].samples.len(), count);
+		}
+		assert!(preserved.next().await.unwrap().is_none());
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_live_fmp4_import_serves_segments_to_a_late_edge() {
 		live_fmp4_segments(None, true).await;
+	}
+
+	async fn relay_publisher(
+		origin: &moq_net::origin::Producer,
+		relay: &moq_net::origin::Producer,
+		version: &str,
+	) -> (moq_net::Session, moq_net::Session) {
+		let version: moq_net::Version = version.parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(origin.consume());
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(relay.clone());
+		tokio::join!(
+			async {
+				let (session, driver) = client
+					.connect(moq_net::clock::Instant::now(), client_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server
+					.accept(moq_net::clock::Instant::now(), server_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			}
+		)
 	}
 
 	async fn live_fmp4_segments(version: Option<&str>, late: bool) {
@@ -2745,35 +2997,8 @@ mod tests {
 		}
 		let origin = produce_origin();
 		let remote = version.map(|_| produce_origin());
-		let _sessions = if let Some(version) = version {
-			let version: moq_net::Version = version.parse().unwrap();
-			let mut config = moq_net::transport::memory::Config::default();
-			config.protocol = Some(version.alpn().to_string());
-			let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
-			let client = moq_net::Client::new()
-				.with_versions(version.into())
-				.with_publisher(origin.consume());
-			let server = moq_net::Server::new()
-				.with_versions(version.into())
-				.with_subscriber(remote.as_ref().unwrap().clone());
-			Some(tokio::join!(
-				async {
-					let (session, driver) = client
-						.connect(moq_net::time::Instant::now(), client_transport)
-						.await
-						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
-					session
-				},
-				async {
-					let (session, driver) = server
-						.accept(moq_net::time::Instant::now(), server_transport)
-						.await
-						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
-					session
-				}
-			))
+		let _sessions = if let Some((version, remote)) = version.zip(remote.as_ref()) {
+			Some(relay_publisher(&origin, remote, version).await)
 		} else {
 			None
 		};
@@ -4204,7 +4429,7 @@ mod tests {
 				.collect();
 			let bytes = muxer.fragment(sequence as u32, &frames, None).unwrap();
 			track
-				.create_group(Frame::new(frames[0].timestamp, bytes))
+				.append_group(Frame::new(frames[0].timestamp, bytes))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -4236,7 +4461,7 @@ mod tests {
 		video1.finish();
 		test.finished("video0").await;
 		// Group 2 fails once listed, so segment 1, from groups 1 to 3, can't be served whole.
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort();
 
 		let rendition = test.rendition("video0");
 		let mut cursor = rendition.segments();
@@ -4280,7 +4505,7 @@ mod tests {
 			video0.at(pts);
 		}
 		test.listed("video0", 2).await;
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort();
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 1);
@@ -4301,13 +4526,93 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		dropped.abort(moq_net::Error::Cancel).unwrap();
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		dropped.abort();
+		lost.abort();
 
 		assert!(matches!(
 			cursor.next().await,
 			Err(crate::Error::SegmentUnavailable { segment: 1 })
 		));
+	}
+
+	// A publisher dropping a listed group, before the read or while a cursor already waits on its
+	// remaining frames, with the broadcast still live, is a missing row: one listed before the
+	// cursor opened is skipped rather than failing the recording, whatever error the drop names.
+	#[tokio::test(start_paused = true)]
+	async fn a_dropped_group_is_a_missing_row() {
+		for mid_read in [false, true] {
+			let test = Groups::with(&["video0"], &[]);
+			let mut video0 = test.publish("video0");
+			let lost = video0.open(0);
+			video0.at(2_000);
+			video0.at(4_000);
+			video0.finish();
+			test.finished("video0").await;
+			let drop = || video0.track.requests().drop_groups(lost.start..lost.start + 1);
+			if !mid_read {
+				drop();
+			}
+			let mut cursor = test.rendition("video0").segments();
+			let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
+			if mid_read {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+				assert!(!next.is_finished(), "the read waits on the open group");
+				drop();
+			}
+			let got = next.await.unwrap();
+			assert!(matches!(got, Ok(Some(1))), "mid_read={mid_read}: {got:?}");
+		}
+	}
+
+	// A CANCELLED reset cutting a listed group mid-read, as a relay's idle upstream cancel does,
+	// ends only that delivery: the group is fetched again and its segment served whole, rather
+	// than skipped as lost.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_cancelled_mid_read_is_fetched_again() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		let cut = video0.open(0);
+		video0.at(2_000);
+		video0.at(4_000);
+		video0.finish();
+		test.finished("video0").await;
+		// A copy that can fetch the group again, as a relay's can upstream.
+		let requests = video0.track.requests();
+		let mut cursor = test.rendition("video0").segments();
+		let next = tokio::spawn(async move {
+			cursor
+				.next()
+				.await
+				.map(|segment| segment.map(|s| (s.segment, s.media.is_some())))
+		});
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		assert!(!next.is_finished(), "the read waits on the open group");
+		cut.abort();
+
+		// Other readers ask for the keys between groups, which this test leaves unanswered.
+		let mut others = Vec::new();
+		let fill = loop {
+			let fill = requests.requested_fill().await.expect("the group is fetched again");
+			match fill.start().group {
+				0 => break fill,
+				_ => others.push(fill),
+			}
+		};
+		let mut group = fill.accept(0, timed()).unwrap().expect("a fresh copy");
+		for (ms, keyframe) in [(0, true), (1_000, false)] {
+			let frame = vp8_frame(ms * 1_000, keyframe);
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp: frame.timestamp,
+				payload: frame.payload,
+			}
+			.encode(&mut buf)
+			.unwrap();
+			group.write_frame(Frame::new(frame.timestamp, buf.freeze())).unwrap();
+		}
+		group.finish().unwrap();
+		let got = next.await.unwrap();
+		assert!(matches!(got, Ok(Some((0, true)))), "{got:?}");
 	}
 
 	// A group whose GROUP_END reaches the next line completes its segment at once, so a pause after
@@ -4393,7 +4698,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		moq_net::fuzz::evict(lost);
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(
@@ -4568,6 +4873,11 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		assert!(new.segment(&id(old.tag(), 0)).await.unwrap().is_some());
+		#[cfg(feature = "server")]
+		assert!(
+			new.poll_indexed(&kio::Waiter::noop(), &id(old.tag(), 0)).is_ready(),
+			"a predecessor's listed segment waited for the index"
+		);
 
 		// The predecessor lists the segment it was waiting on, then the replacement its own.
 		records.gop(3);
@@ -4879,6 +5189,28 @@ mod tests {
 		assert_eq!(breaks, [false, false, false, true, false]);
 	}
 
+	// A final group off the grid that resizes in band still ends its content where its GROUP_END
+	// says, though the resize keeps that end from completing its segment early.
+	#[tokio::test(start_paused = true)]
+	async fn a_resizing_final_group_ends_at_its_group_end() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut media = test.publish("video0");
+		for sequence in 0..3 {
+			media.gop(sequence);
+		}
+		test.listed("video0", 1).await;
+		media.sized_until(6_900, (640, 480), Some(7_000));
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		media.finish();
+		let rendition = test.rendition("video0");
+		test.listed("video0", 3).await;
+		assert_eq!(
+			rendition.rows().last().and_then(|row| row.content),
+			Some(Duration::from_millis(7_000)),
+			"its content stops at the declared end"
+		);
+	}
+
 	// Mid-segment, the retiring identity lists its part of the segment, ending where the resize's
 	// first group starts, even though it read that group before the catalog update.
 	#[tokio::test(start_paused = true)]
@@ -4960,7 +5292,7 @@ mod tests {
 		media.finish();
 		// The track has ended, so the watcher reads the last group for its content's end.
 		kio::clock::sleep(Duration::from_millis(100)).await;
-		last.abort(moq_net::Error::Transport("stream reset".into())).unwrap();
+		last.abort();
 		let rendition = test.rendition("video0");
 		let failed = kio::clock::timeout(Duration::from_secs(5), async {
 			loop {

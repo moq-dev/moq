@@ -72,8 +72,7 @@ export class Track {
 
 /**
  * TRACK_INFO reply: the publisher's sole message on a Track Stream, carrying the
- * track's immutable properties. Fetched once and reused across every SUBSCRIBE and
- * FETCH for the track.
+ * track's immutable properties. Fetched once and reused across every SUBSCRIBE for the track.
  */
 export class TrackInfo {
 	/** Refresh byte ratio on lite-07. */
@@ -165,9 +164,11 @@ export class TrackInfo {
 		if (age !== undefined && age > BigInt(Number.MAX_SAFE_INTEGER))
 			throw new RangeError("maxAge exceeds safe milliseconds");
 		const maxAge = age === undefined ? undefined : Number(age);
-		// Lite-05/06 have no untimed encoding, so zero is malformed there.
+		// Lite-05/06 have no untimed encoding, so zero is malformed there. Their timestamps are
+		// dropped on receipt, so a copy is scale-less whatever the wire declares.
 		const scale = await r.u53();
-		const timescale = scale === 0 && !legacy ? undefined : Timescale(scale);
+		const declared = scale === 0 && !legacy ? undefined : Timescale(scale);
+		const timescale = legacy ? undefined : declared;
 		const refresh = hasRefresh(version) ? (await r.u53()) - 1 : undefined;
 		const interval = hasRefresh(version) ? (await r.u62()) - 1n : -1n;
 		if (interval > BigInt(Number.MAX_SAFE_INTEGER))

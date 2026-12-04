@@ -188,6 +188,9 @@ async fn link(from: &origin::Producer, to: &origin::Producer, cost: Option<u64>)
 struct Source {
 	origin: origin::Producer,
 	track: track::Producer,
+	// Held by a publisher that creates while it writes, so it may still create a group below
+	// the newest one; dropped once it wrote every group, which skips the starts between.
+	writer: std::sync::Mutex<Option<track::Requests>>,
 	_route: origin::Route,
 	// The groups the case leaves unfinished, held so they stay open.
 	open: std::sync::Mutex<Vec<moq_net::group::Producer>>,
@@ -207,6 +210,7 @@ impl Source {
 		route.announce().unwrap();
 		Self {
 			origin,
+			writer: std::sync::Mutex::new(Some(track.requests())),
 			track,
 			_route: route,
 			open: Default::default(),
@@ -230,7 +234,9 @@ impl Source {
 			let at = Timestamp::from_millis(start).unwrap();
 			let mut group = match case.append {
 				true => self.track.append_group(Frame::new(at, &b"x"[..])).unwrap(),
-				false => self.track.create_group(Frame::new(at, &b"x"[..])).unwrap(),
+				false => (self.writer.lock().unwrap().as_ref().unwrap())
+					.create_group(Frame::new(at, &b"x"[..]))
+					.unwrap(),
 			};
 			for frame in 1..case.frames.div_ceil(2) {
 				group
@@ -239,6 +245,7 @@ impl Source {
 			}
 			last = Some((start, group));
 		}
+		self.writer.lock().unwrap().take();
 		last
 	}
 
@@ -471,8 +478,12 @@ async fn run(case: &Case, mode: Mode) -> Result<bool, String> {
 			// dies and the live group goes on.
 			_links.push(link(&relay_b, &front, Some(1_000)).await);
 			settle().await;
-			a_to_front.server.abort(moq_net::Error::Cancel);
-			a_to_front.client.abort(moq_net::Error::Cancel);
+			a_to_front
+				.server
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			a_to_front
+				.client
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			if let Some(live) = live {
 				source.write_tail(case, live);
 			}

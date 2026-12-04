@@ -123,7 +123,7 @@ mod tests {
 	/// while every registry we speak agrees on the value, so pin that.
 	#[test]
 	fn both_registries_agree_about_a_cancellation() {
-		let versions = crate::Versions::all().iter().copied().collect::<Vec<_>>();
+		let versions = crate::Versions::default().iter().copied().collect::<Vec<_>>();
 
 		for version in versions {
 			assert_eq!(

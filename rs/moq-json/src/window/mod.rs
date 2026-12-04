@@ -291,7 +291,11 @@ mod test {
 		};
 		assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
 
-		producer.finish().unwrap().abort(moq_net::Error::Cancel).unwrap();
+		producer
+			.finish()
+			.unwrap()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
 		assert!(next().is_none());
 	}
@@ -654,14 +658,8 @@ mod test {
 
 	#[test]
 	fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
-		// Any failure is that group's gap: a loss this side raises, one a publisher's reset carries,
-		// or the publisher's own abort.
-		for err in [
-			moq_net::Error::Lagged,
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::Stream(moq_net::StreamError::Internal),
-			moq_net::Error::App(7),
-		] {
+		// Any failure is that group's gap: its publisher gave it up for now, or skipped it for good.
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -682,7 +680,10 @@ mod test {
 					value: rec(0)
 				}]
 			);
-			lost.abort(err).unwrap();
+			match skip {
+				true => lost.skip(),
+				false => lost.abort(),
+			}
 
 			let second = encoder.push(&rec(1)).unwrap();
 			let payload = second.payload.clone();
@@ -903,7 +904,9 @@ mod test {
 		let mut producer = Producer::<Value>::new(track.clone(), Config::default());
 		producer.push(&rec(1), key()).unwrap();
 		// Another handle ends the track, so finishing it fails.
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let err = producer.clone().finish().err().unwrap().to_string();
 		assert_eq!(producer.clone().finish().err().unwrap().to_string(), err);
@@ -944,15 +947,18 @@ mod test {
 	fn edits_after_an_abort_report_its_cause() {
 		let (mut producer, _track) = producer(Config::default());
 		producer.push(&rec(1), key()).unwrap();
-		producer.clone().abort(moq_net::Error::Cancel).unwrap();
+		producer
+			.clone()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		assert!(matches!(
 			producer.push(&rec(2), key()),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
+			Err(crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 		assert!(matches!(
 			producer.finish(),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
+			Err(crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 	}
 

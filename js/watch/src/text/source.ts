@@ -1,10 +1,10 @@
 import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
+import type { Broadcast } from "../broadcast.ts";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
 // are still listed in `available` for a picker, but selecting one warns and renders nothing.
-const RENDERABLE = new Set(["vtt", "utf8"]);
+const RENDERABLE = new Set(["vtt", "utf8", "transcript"]);
 
 /** Whether the renderer can display a text rendition's cue format. */
 export function renderable(config: Catalog.TextConfig): boolean {

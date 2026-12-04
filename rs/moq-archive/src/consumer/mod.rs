@@ -212,7 +212,9 @@ impl<S: ObjectStore> Consumer<S> {
 				loop {
 					match self.requests.poll_requested_track(waiter) {
 						// Every stored track already exists, so the archive holds no such name.
-						Poll::Ready(Ok(request)) => request.reject(moq_net::Error::NotFound),
+						Poll::Ready(Ok(request)) => {
+							request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+						}
 						Poll::Ready(Err(_)) => return Poll::Ready(Event::Closed),
 						Poll::Pending => return Poll::Pending,
 					}
@@ -252,7 +254,7 @@ impl<S: ObjectStore> Consumer<S> {
 				name,
 				Track {
 					index,
-					live: track::Live::new(producer),
+					live: track::Live::new(producer, dynamic.clone()),
 					dynamic,
 				},
 			);
@@ -287,7 +289,7 @@ impl<S> Drop for Consumer<S> {
 	fn drop(&mut self) {
 		// An archive that ended already finished every track as recorded.
 		if !self.ended {
-			self.abort(moq_net::Error::Cancel);
+			self.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }

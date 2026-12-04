@@ -445,7 +445,7 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 	if err != nil {
 		return err
 	}
-	// Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+	// Its timestamp is not checked: lite-05/06 carry no media time.
 	if frame == nil || string(frame.Payload) != "session-alive" {
 		return errors.New("unexpected session health payload")
 	}

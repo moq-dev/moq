@@ -245,7 +245,7 @@ async def _finish_subscribe(client: moq.Client, broadcast: str, frames: int) -> 
             async for group in live:
                 async with group:
                     async for frame in group:
-                        # Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+                        # Its timestamp is not checked: lite-05/06 carry no media time.
                         if seen or frame.payload != b"session-alive":
                             raise RuntimeError("unexpected session health payload")
                         seen = True

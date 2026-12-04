@@ -68,16 +68,6 @@ test.each([
 	}
 });
 
-// A lite-05/06 copy may carry the decreasing presentation times its publisher stamped, which lite-07
-// egress then refuses instead.
-test("an unchecked copy takes a frame below its predecessor", () => {
-	const producer = new Producer(0n);
-	hooks.bindGroupTimed(producer, authoredInfo({ timescale: Timescale.MILLI, unchecked: true }));
-	for (const ms of [0, 80, 40]) producer.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
-	expect(hooks.groupFrameCount(producer)).toBe(3);
-	producer.finish();
-});
-
 // moq-timestamp Object IDs come from the held frames in order from frame 0: each is its timestamp's
 // offset from the start, or one past the previous ID on a tie. A copy without frame 0 proves none,
 // so only its last ID's lower bound is known. Mirrors the Rust `GroupState::timed_ids`.
@@ -167,7 +157,7 @@ test("a frame read late keeps the instant it landed, plain, compressed, or resum
 		failing.writeFrame(textFrame("a"));
 		await resumed.readFrame();
 		clock.jump(Duration.millis(1000));
-		failing.abort(new Error("copy failed"));
+		hooks.abortGroup(failing, new Error("copy failed"));
 		expect((await resumed.readFrame())?.created).toEqual(landed);
 
 		for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
@@ -211,7 +201,7 @@ test("a group read late keeps the instant it joined, alone, on a track, or resum
 		});
 		failing.writeFrame(textFrame("a"));
 		await resumed.readFrame();
-		failing.abort(new Error("copy failed"));
+		hooks.abortGroup(failing, new Error("copy failed"));
 		expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
 		expect(resumed.created).toEqual(original);
 
@@ -315,7 +305,7 @@ test("a released consumer ignores a later abort", async () => {
 	const { producer, consumer } = pair(0n);
 	const reading = consumer.readFrame();
 	consumer.close();
-	producer.abort(new Error("upstream"));
+	hooks.abortGroup(producer, new Error("upstream"));
 	expect(await reading).toBeUndefined();
 	expect(await consumer.readFrame()).toBeUndefined();
 	expect(await consumer.closed).toBeNull();
@@ -371,7 +361,7 @@ test("an abort after finish keeps the clean outcome", async () => {
 	const { producer, consumer } = pair(0n);
 	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.now() });
 	producer.finish();
-	producer.abort(new Error("boom"));
+	hooks.abortGroup(producer, new Error("boom"));
 
 	expect(producer.closed.peek()).toBeNull();
 	expect((await consumer.readFrame())?.payload[0]).toBe(1);
@@ -700,7 +690,7 @@ test("a reader that falls a tail behind inside a frame is evicted there", async 
 	// A reader that had not taken the frame can no longer start it.
 	await expect(waiting.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 	await expect(frame?.readChunk()).rejects.toMatchObject({ code: StreamCode.Evicted });
-	producer.abort(new Error("done"));
+	hooks.abortGroup(producer, new Error("done"));
 });
 
 test("a whole read of a frame being written collects it as it streams", async () => {
@@ -748,7 +738,7 @@ test("a whole read grows with the bytes that arrive, never with the declared siz
 	open.write(new Uint8Array(1));
 	const whole = reader.readFrame();
 	await yieldNow();
-	producer.abort(new Error("gone"));
+	hooks.abortGroup(producer, new Error("gone"));
 	await expect(whole).rejects.toThrow("gone");
 });
 
@@ -763,7 +753,7 @@ test("a whole read of a frame stalled partway fails with Old when its budget giv
 	await yieldNow();
 	expired.set(true);
 	await expect(whole).rejects.toMatchObject({ code: StreamCode.Old });
-	producer.abort(new Error("done"));
+	hooks.abortGroup(producer, new Error("done"));
 });
 
 test("a frame written whole in one piece stays the writer's buffer", async () => {
@@ -902,7 +892,7 @@ test("a group recovered twice reads on and settles", async () => {
 	await consumer.readFrame();
 
 	// Two failures in a row: each moves the group to the next copy.
-	producer.abort(new Error("route failed"));
+	hooks.abortGroup(producer, new Error("route failed"));
 	replacements[0].writeFrame({
 		payload: new Uint8Array([0]),
 		timestamp: Timestamp.unscaled(replacements[0].start),
@@ -912,7 +902,7 @@ test("a group recovered twice reads on and settles", async () => {
 		timestamp: Timestamp.unscaled(replacements[0].start),
 	});
 	expect((await consumer.readFrame())?.payload[0]).toBe(1);
-	replacements[0].abort(new Error("route failed"));
+	hooks.abortGroup(replacements[0], new Error("route failed"));
 	for (const payload of [0, 1, 2])
 		replacements[1].writeFrame({
 			payload: new Uint8Array([payload]),
@@ -945,7 +935,7 @@ test("a header read takes a frame cut short without tearing it", async () => {
 	const at = Timestamp.unscaled(producer.start);
 	producer.writeFrame(textFrame("a", at));
 	producer.createFrame({ size: 10, timestamp: at }).write(new Uint8Array(4));
-	producer.abort(new Error("route failed"));
+	hooks.abortGroup(producer, new Error("route failed"));
 
 	const header = () => hooks.readGroupFrame(consumer, false, 0, true);
 	expect((await header())?.index).toBe(0);
@@ -978,8 +968,57 @@ test("a stalled group whose copy then fails asks again with the failure", async 
 	route.set(1);
 	const read = consumer.readFrame();
 	await yieldNow();
-	producer.abort(new Error("route failed"));
+	hooks.abortGroup(producer, new Error("route failed"));
 	await expect(read).rejects.toBe(verdict);
+});
+
+test.each([false, true])("an open DEFLATE header wins a stalled read's race (replacement ready: %s)", async (ready) => {
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, true);
+	const consumer = producer.mirror();
+	const payload = producer.mirror();
+	const alternate = new Producer(0n);
+	const replace = Promise.withResolvers<Replacement>();
+	let adopted = false;
+	let discarded = false;
+	const replacement = {
+		group: alternate.mirror(),
+		expiry: { expired: () => false, changed: [] },
+		adopt: () => {
+			adopted = true;
+		},
+		discard: () => {
+			discarded = true;
+		},
+	};
+	hooks.recoverGroup(consumer, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "stalled",
+		replace: () => replace.promise,
+	});
+	let size: number | undefined;
+	const read = hooks.readGroupFrame(consumer, true, 0, true).then((frame) => {
+		size = frame?.inflated;
+	});
+	let payloadReady = false;
+	const body = payload.readFrame().then((frame) => {
+		payloadReady = true;
+		return frame;
+	});
+	if (ready) replace.resolve(replacement);
+	const frame = producer.createFrame({ size: 1, timestamp: Timestamp.fromMillis(0) });
+	await yieldNow();
+	expect(size).toBe(1);
+	await read;
+	expect(payloadReady).toBe(false);
+	expect(adopted).toBe(false);
+	if (ready) expect(discarded).toBe(true);
+	frame.write(new Uint8Array([7]));
+	frame.finish().finish();
+	expect((await body)?.payload).toEqual(new Uint8Array([7]));
+	consumer.close();
+	if (!ready) replace.resolve(replacement);
+	alternate.finish();
 });
 
 test("a drained unfinished group fails with Old when its budget gives up", async () => {

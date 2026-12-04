@@ -142,10 +142,13 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 				bytes = frame.payload.len(),
 				"received frame"
 			),
-			moq_mux::container::Read::Gap { timestamp, duration } => {
+			moq_mux::container::Read::Gap {
+				timestamp, duration, ..
+			} => {
 				tracing::info!(?timestamp, ?duration, "media skipped")
 			}
 			moq_mux::container::Read::End { end, .. } => tracing::info!(?end, "media stopped"),
+			other => tracing::info!(?other, "other read"),
 		}
 	}
 

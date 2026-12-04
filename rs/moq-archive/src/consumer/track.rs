@@ -16,6 +16,9 @@ use crate::{Error, Info, Result};
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
 pub(super) struct Live {
 	producer: track::Producer,
+	/// The track's fill handler, through which the feed writes: it starts past history the
+	/// fills still serve, so it creates its groups rather than append them.
+	requests: track::Requests,
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
@@ -25,18 +28,54 @@ pub(super) struct Live {
 
 /// How far a live feed got.
 #[derive(Default)]
-pub(super) struct Reach {
-	/// One past the newest sequence fed, once the feed declared where it starts; fills serve
-	/// everything before that start.
-	next: Option<u64>,
-	/// Whether it ended, so it feeds nothing more.
-	over: bool,
+pub(super) enum Reach {
+	#[default]
+	Waiting,
+	Open(u64, kio::Consumer<Progress>),
+	Closed(u64),
+	Ended,
 }
 
 impl Reach {
-	/// Whether it fed `sequence` or past it.
-	fn fed(&self, sequence: u64) -> bool {
-		self.next.is_some_and(|next| next > sequence)
+	/// One past the newest group fed, once it starts.
+	fn next(&self) -> Option<u64> {
+		match *self {
+			Self::Open(sequence, _) | Self::Closed(sequence) => Some(sequence + 1),
+			Self::Waiting | Self::Ended => None,
+		}
+	}
+
+	/// Whether the feed can write nothing more for this group.
+	fn settled(&self, sequence: u64) -> bool {
+		match *self {
+			Self::Waiting => false,
+			Self::Open(open, _) => sequence < open,
+			Self::Closed(last) => sequence <= last,
+			Self::Ended => true,
+		}
+	}
+
+	/// A live copy that already wrote the requested frame.
+	fn supplying(&self, sequence: u64, frame: u64) -> Option<&kio::Consumer<Progress>> {
+		match self {
+			Self::Open(open, progress) if *open == sequence && progress.read().frames() > frame => Some(progress),
+			_ => None,
+		}
+	}
+}
+
+/// The live group's cursor survives in fills that started while it was open.
+#[derive(Clone, Copy)]
+pub(super) enum Progress {
+	Open(u64),
+	Closed { frames: u64, end: Option<u64> },
+}
+
+impl Progress {
+	fn frames(self) -> u64 {
+		match self {
+			Self::Open(frames) | Self::Closed { frames, .. } => frames,
+		}
 	}
 }
 
@@ -51,25 +90,26 @@ struct Open {
 enum Feed {
 	/// Its frame 0, which creates the group, has yet to be read.
 	Unopened,
-	Open(group::Producer),
+	Open(group::Producer, kio::Producer<Progress>),
 	/// Refused, its head pruned or its stored timestamps unusable, so the rest of it is skipped.
 	Refused,
 }
 
 impl Feed {
-	fn take(&mut self) -> Option<group::Producer> {
+	fn take(&mut self) -> Option<(group::Producer, kio::Producer<Progress>)> {
 		match std::mem::replace(self, Self::Refused) {
-			Self::Open(group) => Some(group),
+			Self::Open(group, progress) => Some((group, progress)),
 			Self::Unopened | Self::Refused => None,
 		}
 	}
 }
 
 impl Live {
-	pub fn new(producer: track::Producer) -> Self {
+	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
 		Self {
 			producer,
+			requests,
 			timescale,
 			open: None,
 			reach: kio::Producer::new(Reach::default()),
@@ -77,7 +117,7 @@ impl Live {
 	}
 
 	pub fn is_started(&self) -> bool {
-		self.reach.read().next.is_some()
+		self.reach.read().next().is_some()
 	}
 
 	/// Watch how far it gets.
@@ -87,15 +127,19 @@ impl Live {
 
 	/// Feed `objects`' entries from sequence `from` on, in order.
 	pub fn push(&mut self, objects: &[Arc<Object>], from: u64) -> Result<()> {
-		let mut next = self.reach.read().next;
+		let mut next = self.reach.read().next();
 		for object in objects {
 			for (index, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
 					continue;
 				}
-				if next.is_none() {
-					// Readers ask fills for everything older.
-					self.producer.start_at(entry.sequence)?;
+				// Readers ask fills for everything older, which the held `requests` keeps owed.
+				// The archive holds nothing between consecutive entries, so the replay never
+				// produces it, as the end says of the tail.
+				if let Some(next) = next
+					&& next < entry.sequence
+				{
+					self.requests.skip_groups(next..entry.sequence);
 				}
 				let first = match index {
 					0 => object.frame_start,
@@ -105,8 +149,17 @@ impl Live {
 				next = Some(entry.sequence + 1);
 			}
 		}
-		if let Ok(mut reach) = self.reach.write() {
-			reach.next = next;
+		if let Some(next) = next
+			&& let Ok(mut reach) = self.reach.write()
+		{
+			*reach = match &self.open {
+				Some(Open {
+					sequence,
+					feed: Feed::Open(_, progress),
+					..
+				}) => Reach::Open(*sequence, progress.consume()),
+				_ => Reach::Closed(next - 1),
+			};
 		}
 		Ok(())
 	}
@@ -114,12 +167,13 @@ impl Live {
 	fn entry(&mut self, entry: &Entry, first: u64) -> Result<()> {
 		let sequence = entry.sequence;
 		if self.open.as_ref().is_some_and(|open| open.sequence != sequence) {
-			self.close()?;
+			self.close(None)?;
 		}
-		let producer = &self.producer;
-		let drop = |err: moq_net::Error| -> Result<()> {
+		let requests = &self.requests;
+		// The archive can't serve the group, though it may have had it.
+		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			producer.drop_groups(sequence..end, moq_net::StreamError::from(&err));
+			requests.drop_groups(sequence..end);
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -137,7 +191,7 @@ impl Live {
 				let feed = match first {
 					0 => Feed::Unopened,
 					_ => {
-						drop(moq_net::Error::NotFound)?;
+						drop()?;
 						Feed::Refused
 					}
 				};
@@ -160,28 +214,43 @@ impl Live {
 				// under the key the archive indexes it by.
 				Feed::Unopened if timestamp.value() != sequence => {
 					tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-					drop(moq_net::Error::TimestampMismatch)?;
+					drop()?;
 					open.feed = Feed::Refused;
 				}
 				Feed::Unopened => {
-					open.feed =
-						Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+					let group = requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+					open.feed = Feed::Open(group, kio::Producer::new(Progress::Open(0)));
 				}
-				Feed::Open(group) if decreases(timestamp, group.latest()) => {
+				Feed::Open(group, _) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-					if let Some(group) = open.feed.take() {
-						let _ = group.abort(moq_net::Error::TimestampMismatch);
+					// Given up for now: a reader still owed it asks a fill, which refuses it.
+					if let Some((group, _)) = open.feed.take() {
+						group.abort();
 					}
 				}
-				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
+				Feed::Open(group, _) => {
+					group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?
+				}
 			}
+		}
+		if let Some(end) = entry.end {
+			self.close(Some(end))?;
+		} else if let Feed::Open(_, progress) = &open.feed
+			&& let Ok(mut progress) = progress.write()
+		{
+			*progress = Progress::Open(open.next);
 		}
 		Ok(())
 	}
 
-	fn close(&mut self) -> Result<()> {
-		if let Some(group) = self.open.take().and_then(|mut open| open.feed.take()) {
-			group.finish()?;
+	fn close(&mut self, end: Option<u64>) -> Result<()> {
+		if let Some(mut open) = self.open.take()
+			&& let Some((group, progress)) = open.feed.take()
+		{
+			finish(group, end)?;
+			if let Ok(mut progress) = progress.write() {
+				*progress = Progress::Closed { frames: open.next, end };
+			}
 		}
 		Ok(())
 	}
@@ -189,23 +258,23 @@ impl Live {
 	/// End the feed with `err` when serving the archive failed, the open group included, so
 	/// readers see why rather than a dropped producer.
 	pub fn abort(self, err: moq_net::Error) {
-		if let Some(group) = self.open.and_then(|mut open| open.feed.take()) {
-			let _ = group.abort(err.clone());
-		}
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.open.and_then(|mut open| open.feed.take());
 		let _ = self.producer.abort(err);
+		drop(group);
 	}
 
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
-		self.close()?;
+		self.close(None)?;
 		match end {
 			End::Finish(at) => {
 				self.producer.finish_at(Position::new(at.group, at.frame))?;
 				// An empty group stores no object, so the replay declares it never produces what
 				// the archive holds nothing for up to the end, and the end settles over it.
 				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next.unwrap_or(0);
-				self.producer.skip_groups(from..fin);
+				let from = self.reach.read().next().unwrap_or(0);
+				self.requests.skip_groups(from..fin);
 			}
 			End::Error(code) => {
 				// After the newest stored sequence, keeping the history an abort would refuse.
@@ -214,7 +283,7 @@ impl Live {
 			}
 		}
 		if let Ok(mut reach) = self.reach.write() {
-			reach.over = true;
+			*reach = Reach::Ended;
 		}
 		Ok(())
 	}
@@ -223,9 +292,8 @@ impl Live {
 /// Serve `fill` from the archive, a group at a time in the fill's order as its readers pick
 /// them up, until every group is answered or nobody waits on it.
 ///
-/// A fetch asks for a group past every stored one too, which the recording may yet reach: it
-/// waits until the live feed `reach`es it, which caches it or passes over it, and is then served
-/// again, or until the feed ends without it, which drops it.
+/// A reader takes growing groups from the live feed, with stored frames to catch up if it
+/// needs frames the feed shed.
 pub(super) async fn serve<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	index: Arc<Mutex<Index>>,
@@ -234,26 +302,10 @@ pub(super) async fn serve<S: ObjectStore>(
 ) {
 	while let Some(sequence) = fill.wanted_changed().await {
 		if sequence == fill.start().group && fill.floor() < sequence {
-			look_up(&shared, &index, &fill, sequence).await;
+			look_up(&shared, &index, &reach, &fill, sequence).await;
 			continue;
 		}
-		if serve_group(&shared, &index, &fill, sequence, sequence).await {
-			continue;
-		}
-		let unwanted = std::pin::pin!(fill.unwanted(sequence));
-		// Whether the feed reached it, once it did or ended.
-		let reached = std::pin::pin!(reach.wait(|reach| match reach.over || reach.fed(sequence) {
-			true => Poll::Ready(reach.fed(sequence)),
-			false => Poll::Pending,
-		}));
-		let gone = match future::select(unwanted, reached).await {
-			// The index holds what the feed reached, unless the store lost it since.
-			Either::Right((Ok(true), _)) => !serve_group(&shared, &index, &fill, sequence, sequence).await,
-			Either::Right((Ok(false), _)) => true,
-			// Nobody waits on it, or the track is gone.
-			Either::Left(_) | Either::Right((Err(_), _)) => false,
-		};
-		if gone {
+		if !serve_group(&shared, &index, &reach, &fill, sequence, sequence).await {
 			fill.drop_groups(sequence..sequence + 1);
 		}
 	}
@@ -264,11 +316,17 @@ pub(super) async fn serve<S: ObjectStore>(
 /// may hold it. A group starts at its key, as the live cache resolves it. Dropped when the
 /// archive holds none from the fill's floor through it, and refused, failing the reader until
 /// its ranges change, when the store fails or the group found can't be served.
-async fn look_up<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, fill: &FillGroups, pts: u64) {
+async fn look_up<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	fill: &FillGroups,
+	pts: u64,
+) {
 	loop {
 		match search(shared, index, pts).await {
 			Search::Found(sequence) if sequence >= fill.floor() => {
-				serve_group(shared, index, fill, pts, sequence).await;
+				serve_group(shared, index, reach, fill, pts, sequence).await;
 				break;
 			}
 			// The cache holds a newer group at or before it than the archive does.
@@ -313,7 +371,8 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 	for (start, path) in around {
 		let object = match load(shared, index, start, &path, timed).await {
 			Ok(object) => object,
-			Err(ended) => return ended,
+			Err(Read::Missing) => return Search::Pruned,
+			Err(Read::Failed) => return Search::Failed,
 		};
 		let found = object
 			.entries
@@ -330,38 +389,218 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 	Search::None
 }
 
-/// The object a search reads, or how the search ends without it.
+enum Read {
+	Missing,
+	Failed,
+}
+
+/// Read an indexed object, reconciling the listing if retention deleted it.
 async fn load<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	start: Start,
 	path: &object_store::path::Path,
 	timed: bool,
-) -> std::result::Result<Arc<Object>, Search> {
+) -> std::result::Result<Arc<Object>, Read> {
 	let err = match super::object(shared, path, start, timed).await {
 		Ok(object) => return Ok(object),
 		// Pruned since it was listed.
 		Err(Error::NotFound(_)) => match index::pruned(shared.store.inner(), index, start).await {
-			Ok(()) => return Err(Search::Pruned),
+			Ok(()) => return Err(Read::Missing),
 			Err(err) => err,
 		},
 		Err(err) => err,
 	};
-	tracing::warn!(%path, %err, "archived object is unavailable for a time lookup");
-	Err(Search::Failed)
+	tracing::warn!(%path, %err, "archived object is unavailable");
+	Err(Read::Failed)
 }
 
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of
 /// sequences around it that the archive does not hold, or refuse it for now when the store
 /// fails. The group is the key's own, or one below it containing a time start.
 ///
-/// Returns false, leaving it unanswered, when it lies past every group the index holds.
+/// Returns false when the archive has passed the group and has nothing to serve.
 async fn serve_group<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	fill: &FillGroups,
+	key: u64,
+	sequence: u64,
+) -> bool {
+	let frame = fill.frame_start(sequence);
+	loop {
+		// A refresh indexes objects before the live feed sees them. Let the live feed start
+		// the group before accepting an open copy, and take a fresh index after it settles.
+		let (settled, progress) = {
+			let state = reach.read();
+			(state.settled(sequence), state.supplying(sequence, frame).cloned())
+		};
+		if let Some(progress) = progress {
+			return serve_open(shared, index, &progress, fill, key, sequence, frame).await;
+		}
+		if serve_stored(shared, index, fill, key, sequence, settled).await {
+			return true;
+		}
+		if settled {
+			return false;
+		}
+		let waiting = reach.wait(|state| {
+			let available = state.settled(sequence) || state.supplying(sequence, frame).is_some();
+			available.then_some(()).map_or(Poll::Pending, Poll::Ready)
+		});
+		match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
+			Either::Right((Ok(()), _)) => {}
+			Either::Left(_) | Either::Right((Err(_), _)) => return true,
+		}
+	}
+}
+
+/// Fill an open copy from storage until its readers leave for the live copy or it ends.
+async fn serve_open<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	progress: &kio::Consumer<Progress>,
+	fill: &FillGroups,
+	key: u64,
+	sequence: u64,
+	frame: u64,
+) -> bool {
+	let first = read_chunk(shared, index, sequence, frame);
+	let mut frames = match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await {
+		Either::Left(_) => return true,
+		Either::Right((Ok(frames), _)) => frames,
+		Either::Right((Err(Read::Missing), _)) => {
+			fill.drop_groups(key..key + 1);
+			return true;
+		}
+		Either::Right((Err(Read::Failed), _)) => {
+			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
+			return true;
+		}
+	};
+	let Some(first) = frames.next() else {
+		fill.drop_groups(key..key + 1);
+		return true;
+	};
+	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
+		return true;
+	};
+	// The first frame makes a backfill discoverable to its reader.
+	let written = media(&producer, first).and_then(|frame| Ok(producer.write_frame(frame)?));
+	if let Err(err) = written {
+		tracing::warn!(sequence, %err, "archived group is malformed");
+		producer.abort();
+		return true;
+	}
+	let mut demand = producer.demand();
+	let unwanted = async {
+		// A reader can still be on its way from the fill to the group, so watch both.
+		fill.unwanted(key).await;
+		while let Ok(true) = demand.wanted_changed().await {}
+	};
+	let replay = replay_open(shared, index, progress, &mut producer, frames);
+	let result = match future::select(std::pin::pin!(unwanted), std::pin::pin!(replay)).await {
+		Either::Left(_) => None,
+		Either::Right((result, _)) => Some(result),
+	};
+	match result {
+		Some(Ok(end)) => {
+			let _ = finish(producer, end);
+		}
+		Some(Err(err)) => {
+			tracing::warn!(sequence, %err, "archived group could not be replayed");
+			producer.abort();
+		}
+		None => producer.abort(),
+	}
+	true
+}
+
+async fn replay_open<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	progress: &kio::Consumer<Progress>,
+	producer: &mut group::Producer,
+	mut frames: std::vec::IntoIter<Frame>,
+) -> Result<Option<u64>> {
+	let sequence = producer.start;
+	loop {
+		for frame in frames {
+			let frame = media(producer, frame)?;
+			let info = moq_net::frame::Info {
+				size: frame.payload.len() as u64,
+				timestamp: frame.timestamp,
+			};
+			producer.ready(&info).await;
+			producer.write_frame(frame)?;
+		}
+		let next = producer.frame_count() as u64;
+		let state = progress
+			.wait(|state| match **state {
+				Progress::Open(frames) if frames <= next => Poll::Pending,
+				state => Poll::Ready(state),
+			})
+			.await
+			.map_err(|_| moq_net::Error::Dropped)?;
+		if let Progress::Closed { frames, end } = state
+			&& next == frames
+		{
+			return Ok(end);
+		}
+		frames = read_chunk(shared, index, sequence, next)
+			.await
+			.map_err(|read| match read {
+				Read::Missing => moq_net::Error::from(moq_net::StreamError::NotFound),
+				Read::Failed => moq_net::Error::from(moq_net::StreamError::Internal),
+			})?;
+		if frames.len() == 0 {
+			return Err(moq_net::Error::from(moq_net::StreamError::NotFound).into());
+		}
+	}
+}
+
+/// Read a single object's remaining frames, so a slow rider holds at most one object ahead.
+async fn read_chunk<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	sequence: u64,
+	frame: u64,
+) -> std::result::Result<std::vec::IntoIter<Frame>, Read> {
+	let (holding, timed) = {
+		let index = index.lock().unwrap();
+		(index.at((sequence, frame)), index.timed())
+	};
+	let (start, path) = holding.ok_or(Read::Missing)?;
+	let object = load(shared, index, start, &path, timed).await?;
+	let (entry_index, entry) = object
+		.entries
+		.iter()
+		.enumerate()
+		.find(|(_, entry)| entry.sequence == sequence)
+		.ok_or(Read::Missing)?;
+	let start = if entry_index == 0 { object.frame_start } else { 0 };
+	let skip = frame
+		.checked_sub(start)
+		.and_then(|skip| usize::try_from(skip).ok())
+		.ok_or(Read::Missing)?;
+	let frames = entry.frames.get(skip..).ok_or(Read::Missing)?;
+	Ok(Vec::from(frames).into_iter())
+}
+
+fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Frame> {
+	let timestamp = timestamp(frame.timestamp, producer.timescale(), producer.start)?;
+	Ok(moq_net::frame::Frame::new(timestamp, frame.payload))
+}
+
+/// Returns false when no complete stored run can be served from this snapshot.
+async fn serve_stored<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	fill: &FillGroups,
 	key: u64,
 	sequence: u64,
+	settled: bool,
 ) -> bool {
 	let frame = fill.frame_start(sequence);
 	let (holding, after, timed, timescale) = {
@@ -454,11 +693,13 @@ async fn serve_group<S: ObjectStore>(
 
 	// The group's frames, with their indices, across every object holding it.
 	let mut stored: Vec<(u64, &Frame)> = (start..).zip(&found.frames).collect();
+	let mut end = found.end;
 	for object in &objects[1..] {
 		let next = start + stored.len() as u64;
 		match object.entries.first() {
-			Some(entry) if entry.sequence == sequence && object.frame_start == next => {
+			Some(entry) if end.is_none() && entry.sequence == sequence && object.frame_start == next => {
 				stored.extend((next..).zip(&entry.frames));
+				end = entry.end;
 			}
 			_ => {
 				// A continuation went missing, so the group can't be served whole.
@@ -468,6 +709,16 @@ async fn serve_group<S: ObjectStore>(
 		}
 	}
 
+	if !settled
+		&& ahead
+		&& end.is_none()
+		&& objects
+			.last()
+			.and_then(|object| object.entries.last())
+			.is_some_and(|last| last.sequence == sequence)
+	{
+		return false;
+	}
 	if !fill.is_wanted(key) {
 		return true;
 	}
@@ -476,8 +727,11 @@ async fn serve_group<S: ObjectStore>(
 	// at its frame 0, and its timestamps never decrease.
 	let mut latest = None;
 	for (index, stored) in &stored {
+		// Refused before it is accepted: a group given up after would be asked again.
 		let Ok(timestamp) = timestamp(stored.timestamp, timescale, sequence) else {
-			break;
+			tracing::warn!(sequence, "archived group's timestamp is out of range, refusing it");
+			fill.refuse_groups(key..key + 1, moq_net::Error::ProtocolViolation);
+			return true;
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
@@ -491,6 +745,11 @@ async fn serve_group<S: ObjectStore>(
 		}
 		latest = Some(timestamp);
 	}
+	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
+		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
+		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		return true;
+	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
 		return true;
 	};
@@ -503,12 +762,19 @@ async fn serve_group<S: ObjectStore>(
 			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
-			let _ = producer.abort(err);
+			producer.abort();
 			return true;
 		}
 	}
-	let _ = producer.finish();
+	let _ = finish(producer, end);
 	true
+}
+
+fn finish(group: group::Producer, end: Option<u64>) -> moq_net::Result<group::Finished> {
+	match end {
+		Some(end) => group.finish_at(end),
+		None => group.finish(),
+	}
 }
 
 /// The served properties of a track stored with `info`: no max age, since the archive's
@@ -521,7 +787,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive
-/// recorded before groups refused that, or from an unchecked lite-05/06 copy, may hold one;
+/// recorded before groups refused that, or from an older lite-05/06 copy, may hold one;
 /// its group is refused rather than replayed with times the transport cannot carry.
 fn decreases(timestamp: Timestamp, latest: Option<Timestamp>) -> bool {
 	latest.is_some_and(|latest| timestamp < latest)
@@ -534,5 +800,52 @@ fn timestamp(value: Option<u64>, timescale: Option<Timescale>, sequence: u64) ->
 		// A scale-less frame's timestamp is its group's key.
 		(None, None) => Ok(Timestamp::unscaled(sequence)),
 		_ => Err(Error::Timing),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::mock::Mock;
+
+	#[tokio::test(start_paused = true)]
+	async fn a_caught_up_recovery_finishes_after_its_object_is_pruned() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let live = broadcast.create_track("live", track::Info::default()).unwrap();
+		let mut live = Live::new(live.clone(), live.requests());
+		let entry = Entry {
+			sequence: 0,
+			frames: vec![Frame {
+				timestamp: None,
+				payload: "frame".into(),
+			}],
+			end: None,
+		};
+		live.push(
+			&[Arc::new(Object {
+				frame_start: 0,
+				entries: vec![entry],
+			})],
+			0,
+		)
+		.unwrap();
+		let progress = live.reach.read().supplying(0, 0).unwrap().clone();
+		live.close(None).unwrap();
+
+		let track = broadcast.create_track("recovery", track::Info::default()).unwrap();
+		let mut group = track
+			.append_group(moq_net::frame::Frame::new(Timestamp::unscaled(0), "frame"))
+			.unwrap();
+		let shared = Shared {
+			store: crate::Store::new(Mock::memory(), "rec"),
+			cache: quick_cache::sync::Cache::with_weighter(1, 0, super::super::Weight),
+		};
+		let info = Info::new(0, None).unwrap();
+		let index = Mutex::new(Index::new(object_store::path::Path::from("rec/live"), &info).unwrap());
+		let end = replay_open(&shared, &index, &progress, &mut group, Vec::new().into_iter())
+			.await
+			.unwrap();
+		assert_eq!(end, None);
+		finish(group, end).unwrap();
 	}
 }

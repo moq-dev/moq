@@ -51,7 +51,8 @@ impl Buffer {
 		Some(frame)
 	}
 
-	pub fn push(&mut self, frame: Frame, max_delay: Duration) {
+	/// Return the number of frames evicted when media exceeds the playout budget.
+	pub fn push(&mut self, frame: Frame, max_delay: Duration) -> usize {
 		let edge = *self.edge.get_or_insert(frame.timestamp);
 		// Timestamp has no `Ord`; one that doesn't compare keeps the edge.
 		self.edge = Some(if frame.timestamp > edge { frame.timestamp } else { edge });
@@ -62,7 +63,7 @@ impl Buffer {
 			self.waiting_keyframe = false;
 		}
 		if self.waiting_keyframe || self.below_floor(&frame) {
-			return;
+			return 0;
 		}
 		self.index(frame);
 		let edge = self.edge.unwrap();
@@ -71,6 +72,7 @@ impl Buffer {
 			(Ok(edge), Ok(oldest)) => edge.saturating_sub(oldest) > max_delay.as_micros(),
 			_ => false,
 		};
+		let before = self.frames.len();
 		if self.oldest.front().is_some_and(stale) {
 			// Dropping a reference picture invalidates the rest of its GOP. Resume
 			// only at a retained keyframe, never feed a broken chain to the codec.
@@ -90,6 +92,7 @@ impl Buffer {
 				self.index(frame);
 			}
 		}
+		before - self.frames.len()
 	}
 
 	/// Append a frame, tracking its bytes and the earliest presentation time.

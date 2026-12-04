@@ -1762,7 +1762,7 @@ mod tests {
 		// which would prove nothing about pruning the track that closed.
 		let (_first_broadcast, first) = track(VIDEO);
 		let _first_share = allocator.reserve(&first.demand(), bps(4_000_000));
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let (_second_broadcast, second) = track(VIDEO);
 		let _second_share = allocator.reserve(&second.demand(), bps(4_000_000));
@@ -1969,7 +1969,7 @@ mod tests {
 
 		// A closed track's claim leaves with the next registration, even while its
 		// reservation is still held.
-		idle_track.abort(Error::Cancel).unwrap();
+		idle_track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		let (_other_broadcast, other) = track(VIDEO);
 		let _other = allocator.reserve(&other.demand(), bps(500_000));
 		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(500_000)));

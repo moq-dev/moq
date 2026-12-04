@@ -60,7 +60,7 @@ impl DropSet {
 		// One run short: subscribing adds it.
 		let built = runs.saturating_sub(1);
 		for run in 0..built {
-			track.drop_groups(run * (span + 1)..run * (span + 1) + span, crate::StreamError::Old);
+			track.drop_groups(run * (span + 1)..run * (span + 1) + span);
 		}
 		let mut set = Self {
 			_broadcast: broadcast,
@@ -110,7 +110,7 @@ impl DropSet {
 		let span = self.shape.3;
 		let start = self.next;
 		self.next += span + 1;
-		self.track.drop_groups(start..start + span, crate::StreamError::Old);
+		self.track.drop_groups(start..start + span);
 		for reader in &mut self.readers {
 			assert!(reader.poll_drop(&self.waiter).is_ready(), "the new run is owed");
 			assert!(reader.poll_drop(&self.waiter).is_pending(), "nothing else is");
@@ -273,7 +273,7 @@ const LITE_VERSIONS: &[lite::Version] = &[
 const IETF_VERSIONS: &[ietf::Version] = &[ietf::Version::Draft18, ietf::Version::Draft20, ietf::Version::Draft22];
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 33;
+const LITE_KINDS: u8 = 32;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
@@ -428,26 +428,25 @@ pub fn lite_wire(data: &[u8]) -> bool {
 		10 => roundtrip::<lite::SubscribeUpdate, _>(rest, &mut Vec::new(), version),
 		11 => roundtrip::<lite::SubscribeDrop, _>(rest, &mut Vec::new(), version),
 		12 => roundtrip::<lite::SubscribeResponse, _>(rest, &mut Vec::new(), version),
-		13 => roundtrip::<lite::Fetch<'_>, _>(rest, &mut Vec::new(), version),
-		14 => roundtrip::<lite::Group, _>(rest, &mut Vec::new(), version),
-		15 => roundtrip::<lite::Goaway<'_>, _>(rest, &mut Vec::new(), version),
-		16 => roundtrip::<lite::Track<'_>, _>(rest, &mut Vec::new(), version),
-		17 => roundtrip::<lite::TrackInfo, _>(rest, &mut Vec::new(), version),
-		18 => roundtrip::<lite::Probe, _>(rest, &mut Vec::new(), version),
-		19 => datagram(rest, version),
-		20 => roundtrip::<lite::Parameters, _>(rest, &mut Vec::new(), version),
-		21 => roundtrip::<lite::ietf::TrackProperties, _>(rest, &mut Vec::new(), version),
-		22 => roundtrip::<lite::Tracks, _>(rest, &mut Vec::new(), version),
-		23 => roundtrip::<lite::TracksEvent<'_>, _>(rest, &mut Vec::new(), version),
-		24 => roundtrip::<lite::Auth, _>(rest, &mut Vec::new(), version),
-		25 => roundtrip::<lite::AuthOk, _>(rest, &mut Vec::new(), version),
-		26 => roundtrip::<lite::AuthError, _>(rest, &mut Vec::new(), version),
-		27 => roundtrip::<lite::AuthReply, _>(rest, &mut Vec::new(), version),
-		28 => roundtrip::<crate::setup::Client, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		29 => roundtrip::<crate::setup::Server, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
-		30 => roundtrip::<lite::Datagrams<'_>, _>(rest, &mut Vec::new(), version),
-		31 => roundtrip::<lite::DatagramsUpdate, _>(rest, &mut Vec::new(), version),
-		32 => roundtrip::<lite::DatagramsInfo, _>(rest, &mut Vec::new(), version),
+		13 => roundtrip::<lite::Group, _>(rest, &mut Vec::new(), version),
+		14 => roundtrip::<lite::Goaway<'_>, _>(rest, &mut Vec::new(), version),
+		15 => roundtrip::<lite::Track<'_>, _>(rest, &mut Vec::new(), version),
+		16 => roundtrip::<lite::TrackInfo, _>(rest, &mut Vec::new(), version),
+		17 => roundtrip::<lite::Probe, _>(rest, &mut Vec::new(), version),
+		18 => datagram(rest, version),
+		19 => roundtrip::<lite::Parameters, _>(rest, &mut Vec::new(), version),
+		20 => roundtrip::<lite::ietf::TrackProperties, _>(rest, &mut Vec::new(), version),
+		21 => roundtrip::<lite::Tracks, _>(rest, &mut Vec::new(), version),
+		22 => roundtrip::<lite::TracksEvent<'_>, _>(rest, &mut Vec::new(), version),
+		23 => roundtrip::<lite::Auth, _>(rest, &mut Vec::new(), version),
+		24 => roundtrip::<lite::AuthOk, _>(rest, &mut Vec::new(), version),
+		25 => roundtrip::<lite::AuthError, _>(rest, &mut Vec::new(), version),
+		26 => roundtrip::<lite::AuthReply, _>(rest, &mut Vec::new(), version),
+		27 => roundtrip::<crate::setup::Client, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
+		28 => roundtrip::<crate::setup::Server, _>(rest, &mut Vec::new(), crate::Version::lite(version)),
+		29 => roundtrip::<lite::Datagrams<'_>, _>(rest, &mut Vec::new(), version),
+		30 => roundtrip::<lite::DatagramsUpdate, _>(rest, &mut Vec::new(), version),
+		31 => roundtrip::<lite::DatagramsInfo, _>(rest, &mut Vec::new(), version),
 		_ => unreachable!("kind is taken modulo LITE_KINDS"),
 	}
 }
@@ -549,10 +548,21 @@ impl AnnounceWriter {
 	}
 }
 
+/// Free a finished group's cached frames, as the pool's eviction does.
+pub fn evict(group: group::Finished) {
+	let _ = group.handle().abort(crate::Error::Stream(crate::StreamError::Evicted));
+}
+
 /// Mark `track` as a copy received from a remote publisher, as a subscriber session does, for
 /// the tail bench.
 pub fn received(track: &track::Producer) {
 	track.received();
+}
+
+/// Declare the first group `track`'s live feed serves, as a subscriber session does on a
+/// SUBSCRIBE_START, for the tail and ranges benches.
+pub fn start_at(track: &mut track::Producer, key: u64) -> crate::Result<()> {
+	track.start_at(key)
 }
 
 /// `origin` as a session connected to the peer with hop id `peer` serves it, for the
@@ -1249,7 +1259,7 @@ impl LiteSample {
 			.unwrap(),
 			Self::Datagram => lite::Datagram {
 				subscribe: 3,
-				sequence: 1_234,
+				sequence: Some(1_234),
 				timestamp: 1_234_567_890,
 				payload: bytes::Bytes::new(),
 			}
@@ -1702,6 +1712,8 @@ pub fn path(data: &[u8]) -> bool {
 			|| s.contains("//")
 		{
 			Err(crate::path::Error::EmptySegment)
+		} else if escaped_segments(s).len() > Path::MAX_PARTS && !s.is_empty() {
+			Err(crate::path::Error::TooDeep)
 		} else {
 			Ok(())
 		};
@@ -1751,7 +1763,8 @@ pub fn path(data: &[u8]) -> bool {
 	match target.join(&base) {
 		Ok(joined) => assert!(joined.has_prefix(&target), "join escaped its base"),
 		Err(_) => assert!(
-			target.len() + 1 + base.len() > Path::MAX_BYTES,
+			target.len() + 1 + base.len() > Path::MAX_BYTES
+				|| target.parts().count() + base.parts().count() > Path::MAX_PARTS,
 			"a join within the limit failed"
 		),
 	}
@@ -1822,9 +1835,9 @@ pub struct Seed {
 /// fills its size byte with the body pattern, so none decodes whole), and a DATAGRAMS
 /// request, whose seven fields outgrow the sweep's longest body.
 const TYPED_LITE_SEEDS: &[(u8, &[u8])] = &[
-	(23, &[4, 0]),
-	(30, &[7, 0, 0, 0, 0, 0, 0, 0]),
-	(27, &[0, 3, 0, 0, 0]),
+	(22, &[4, 0]),
+	(29, &[7, 0, 0, 0, 0, 0, 0, 0]),
+	(26, &[0, 3, 0, 0, 0]),
 	// ROUTE, ROUTE_END, DEAD, DRAIN, ANNOUNCE_FLOOR, ANNOUNCE_REQUEST, ANNOUNCE_OK.
 	(5, &[7, 7, 1, 7, 0, 0, 0, 0x80, 1]),
 	(5, &[8, 1, 0]),
@@ -1946,7 +1959,7 @@ pub fn seeds() -> Vec<Seed> {
 		let (Ok(client), Ok(server)) = (client.encode_bytes(outer), server.encode_bytes(outer)) else {
 			continue;
 		};
-		for (kind, message) in [(28, client), (29, server)] {
+		for (kind, message) in [(27, client), (28, server)] {
 			let mut data = vec![index as u8, kind];
 			data.extend(message);
 			seeds.push(Seed {
@@ -2456,8 +2469,8 @@ mod tests {
 
 		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
 		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let entry = report
 			.traffic
 			.iter()

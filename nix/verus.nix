@@ -1,10 +1,10 @@
-# Verus, the verifier `just rs verify` runs over rs/kio/src/log.rs's proof.
+# Verus, the verifier `just rs verify` runs over the proofs in rs/kio and rs/moq-net.
 #
 # Verus is a rustc driver linked against one exact toolchain's librustc_driver, so this
 # wraps its release build with that toolchain instead of the rustup install its launcher
 # expects. Bump `version` and `toolchain` together: the release's rust-toolchain.toml
-# names the toolchain, and the vstd version in rs/kio/verify/Cargo.toml must match
-# the release's date.
+# names the toolchain, and the vstd version in rs/kio/verify/Cargo.toml and
+# rs/moq-net/verify-verus/Cargo.toml must match the release's date.
 {
   pkgs,
   rust-bin,

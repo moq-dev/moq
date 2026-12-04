@@ -12,6 +12,18 @@ import { wireOf } from "../wire.ts";
 /** Default bound on a connection attempt, including its SETUP exchange. @internal */
 export const DEFAULT_TIMEOUT = Duration.millis(30_000);
 
+/**
+ * A connect or accept `timeout` option: the default when omitted, `null` to wait forever. A
+ * zero timeout could never finish, so it throws a `RangeError`.
+ *
+ * @internal
+ */
+export function connectTimeout(timeout: Duration | null | undefined): Duration | null {
+	if (timeout === undefined) return DEFAULT_TIMEOUT;
+	if (timeout?.isZero()) throw new RangeError("timeout must be positive or null");
+	return timeout;
+}
+
 /** The price and rank a session puts on its link: the `cost` option, and its `consume` origin's priority. */
 export interface Link {
 	cost?: Cost;

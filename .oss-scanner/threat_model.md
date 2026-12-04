@@ -25,13 +25,13 @@ The relay is deployed on the public internet as shared infrastructure: one proce
 - **Cache integrity.** The relay caches and forwards groups by broadcast, track, and group. A publisher must not be able to overwrite or inject into a broadcast it was not granted, and a subscriber must never receive one tenant's data under another tenant's name.
 - **Cluster trust.** Peer relays authenticate with tokens or mTLS and get broader rights than clients. A relay dials only configured or discovered peers, never a URL learned from an announcement. LAN discovery over mDNS (`[cluster.lan]`) is open to anyone on the network unless `secret` is set, which is documented; with `secret` set, an unkeyed host must not be able to join.
 - **Amplification and reflection.** QUIC's anti-amplification limit and address validation, and ICE in the WebRTC gateway, answer unauthenticated UDP. A response larger than the request toward a spoofed source is a finding.
-- **End-to-end encryption.** `moq-e2ee`, unpublished and experimental, encrypts groups, datagrams, and track names so a relay cannot read them. A flaw in the construction (nonce reuse, a key or name leaking to the relay, a forgeable group) is in scope.
+- **End-to-end encryption.** `moq-e2ee`, experimental, encrypts groups, datagrams, and track names so a relay cannot read them. A flaw in the construction (nonce reuse, a key or name leaking to the relay, a forgeable group) is in scope.
 
 ## Components that matter most / least
 
 Most important, in this order:
 
-1. `rs/moq-relay` and the crates it serves the network with: `rs/moq-net`, `rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-sock`, `rs/moq-auth`.
+1. `rs/moq-relay` and the crates it serves the network with: `rs/moq-net`, `rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/kuic-sock`, `rs/moq-auth`.
 2. Authorization: a session publishing, subscribing, or seeing announcements outside its grant, or reaching another root (tenant) through path tricks, revalidation, mounts, or cluster links.
 3. `rs/moq-mux` and `rs/hang`: container, codec, and catalog parsing of publisher-controlled bytes.
 4. The ingest gateways: `rs/moq-rtmp`, `rs/moq-rtsp`, `rs/moq-srt`, `rs/moq-webrtc`, `rs/moq-hls`.
@@ -39,7 +39,7 @@ Most important, in this order:
 
 `unsafe` is rare and worth reading closely where it appears: `rs/kuic`, `rs/moq-net/src/model`, `rs/moq-net/src/util/cell.rs`, `rs/moq-net/src/transport.rs`, and `rs/moq-relay/src/uring.rs`.
 
-Out of scope: `js/` and the other language bindings (`py/`, `swift/`, `kt/`, `go/`, `dart/`, `cpp/`, `rs/moq-ffi`, `rs/libmoq`), capture and encode crates that read local devices (`moq-video`, `moq-v4l`, `moq-nvenc`, `moq-audio`, `moq-transcode`, `moq-gst`, `moq-boy`), `demo/`, `bench/`, `test/`, `infra/`, `doc/`, `drafts/`, and CI configuration. A flaw that lies wholly inside a dependency (quinn, rustls, aws-lc, tokio, hyper) belongs upstream unless our use of it makes it reachable.
+Out of scope: `js/` and the other language bindings (`py/`, `swift/`, `kt/`, `go/`, `dart/`, `cpp/`, `rs/moq-ffi`, `rs/libmoq`), capture and encode crates that read local devices (`moq-video`, `moq-audio`, `moq-transcode`, `moq-gst`, `moq-boy`), `demo/`, `bench/`, `test/`, `infra/`, `doc/`, `drafts/`, and CI configuration. A flaw that lies wholly inside a dependency (quinn, rustls, aws-lc, tokio, hyper) belongs upstream unless our use of it makes it reachable.
 
 ## How to exercise it
 

@@ -3,7 +3,6 @@
 ```ts
 import { Audio } from "@moq/watch";
 import { Connection } from "@moq/net";
-import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
 import { Path } from "@moq/net";
@@ -153,6 +152,9 @@ export namespace Metadata {
 		typing?: boolean;
 		video?: boolean;
 	};
+	export type Served = {
+		close: () => void;
+	};
 	export const TRACK: {
 		readonly preview: "hang/preview.json";
 		readonly user: "hang/user.json";
@@ -185,7 +187,10 @@ export namespace Metadata {
 		name?: string | Signal<string | undefined>;
 	};
 	export function consume(broadcast: import("@moq/watch").Broadcast): Metadata.Consumed;
-	export function serve(broadcast: import("@moq/publish").Broadcast, user: Metadata.UserInput, preview: Getter<Metadata.Preview>, effect: Effect): void;
+	export function serve(broadcast: import("@moq/publish").Broadcast, { ... }: {
+		preview: Getter<Metadata.Preview>;
+		user: Metadata.UserInput;
+	}): Metadata.Served;
 	export function userFields(props?: Metadata.UserProps): Metadata.UserFields;
 }
 

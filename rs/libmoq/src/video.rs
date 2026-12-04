@@ -3,7 +3,7 @@
 //! The video counterpart to [`audio`](crate::audio): publish raw pictures as an
 //! encoded video track, and subscribe to one and hand back decoded raw frames,
 //! with the codec running inside the FFI boundary (VideoToolbox on macOS, Media
-//! Foundation on Windows, NVENC/NVDEC on Linux, openh264 as the software
+//! Foundation on Windows, NVENC/NVDEC, VAAPI, and V4L2 on Linux, OpenH264 as the software
 //! fallback; no ffmpeg). Siblings to `moq_publish_media_*` /
 //! `moq_consume_video`, which carry already-encoded frames for a caller that
 //! brings its own codec.
@@ -111,7 +111,7 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_backend` discriminant.
+	/// `moq_video_encoder_backend` discriminant. Zero selects automatically.
 	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
 	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -157,6 +157,21 @@ pub struct moq_video_encoder_frame {
 	pub data_size: usize,
 }
 
+/// Which decoder implementation [`moq_decode_video`] should use.
+#[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug)]
+pub enum moq_video_decoder_backend {
+	/// Prefer a platform hardware decoder, falling back to software.
+	MOQ_VIDEO_DECODER_BACKEND_AUTO = 0,
+	/// Require a hardware decoder.
+	MOQ_VIDEO_DECODER_BACKEND_HARDWARE = 1,
+	/// Require a software decoder, such as OpenH264 for H.264.
+	MOQ_VIDEO_DECODER_BACKEND_SOFTWARE = 2,
+	/// Require the backend named by [`moq_video_decoder_output::decoder`].
+	MOQ_VIDEO_DECODER_BACKEND_NAMED = 3,
+}
+
 /// Decode-side configuration the caller passes to [`moq_decode_video`].
 ///
 /// `format` selects the CPU pixel layout of each [`moq_video_frame`] (`I420`
@@ -168,6 +183,7 @@ pub struct moq_video_encoder_frame {
 /// field changes its layout, so rebuild callers against the `moq.h` that ships
 /// with the `libmoq.a` they link.
 #[repr(C)]
+#[derive(Default)]
 pub struct moq_video_decoder_output {
 	/// How far behind the live edge to play: where a cold join starts and when
 	/// a stalled group is skipped. Same knob as `moq_consume_video`'s `delay`.
@@ -192,6 +208,15 @@ pub struct moq_video_decoder_output {
 	/// `CVPixelBufferRef` from VideoToolbox, with no software fallback; elsewhere
 	/// [`moq_decode_video`] fails with `MOQ_ERROR_UNSUPPORTED`.
 	pub surface: bool,
+	/// `moq_video_decoder_backend` discriminant. Zero selects automatically and may
+	/// pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Select SOFTWARE
+	/// to use OpenH264 for H.264. For surface output, AUTO and HARDWARE select
+	/// VideoToolbox exclusively.
+	pub backend: u32,
+	/// UTF-8 backend name, read only for `MOQ_VIDEO_DECODER_BACKEND_NAMED`.
+	pub decoder: *const c_char,
+	/// The length in bytes of `decoder`.
+	pub decoder_len: usize,
 }
 
 /// One decoded video frame from [`moq_decode_video`]: pixels plus a
@@ -612,6 +637,32 @@ fn decoder_size(width: u32, height: u32) -> Result<Option<moq_video::Size>, Erro
 	Ok(Some(size))
 }
 
+/// # Safety
+/// - `output.decoder` must point to `output.decoder_len` bytes for a named backend.
+unsafe fn decoder_backend(output: &moq_video_decoder_output) -> Result<moq_video::decode::Backend, Error> {
+	use moq_video::decode::Backend;
+	let backend = match output.backend {
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_AUTO as u32 => Backend::Auto,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_HARDWARE as u32 => Backend::Hardware,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_SOFTWARE as u32 => Backend::Software,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_NAMED as u32 => {
+			// SAFETY: The caller supplies this byte range for a named backend.
+			Backend::Named(unsafe { ffi::parse_str(output.decoder, output.decoder_len)? }.to_string())
+		}
+		_ => return Err(Error::InvalidCode),
+	};
+	if !output.surface {
+		return Ok(backend);
+	}
+
+	// Only VideoToolbox produces the CVPixelBuffer returned by a surface decode.
+	match backend {
+		Backend::Auto | Backend::Hardware => Ok(Backend::Named("videotoolbox".into())),
+		Backend::Named(ref name) if name == "videotoolbox" => Ok(backend),
+		_ => Err(Error::Unsupported("surface decode requires VideoToolbox".into())),
+	}
+}
+
 fn codec_from_u32(value: u32) -> Result<moq_video::encode::Codec, Error> {
 	use moq_video::encode::Codec;
 	Ok(match value {
@@ -988,7 +1039,7 @@ pub extern "C" fn moq_encode_video_free(producer: u32) -> i32 {
 /// [`MOQ_ERROR_UNSUPPORTED_CONFIG`](crate::MOQ_ERROR_UNSUPPORTED_CONFIG) on the terminal
 /// callback, before any decoded reads.
 ///
-/// An unknown `output->format` or an invalid `output->width`/`height` fails
+/// An unknown `output->format` or `output->backend`, or an invalid size, fails
 /// here, before subscribing. Each frame is produced in the requested layout by
 /// [`moq_decode_video_read`], which fails for that frame rather than deliver
 /// another layout.
@@ -1006,6 +1057,7 @@ pub extern "C" fn moq_encode_video_free(producer: u32) -> i32 {
 ///
 /// # Safety
 /// - `output` must point to a valid [`moq_video_decoder_output`].
+/// - The name of a named decoder must be readable for this call.
 /// - `user_data` must stay valid until the terminal (`<= 0`) `on_read` callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_decode_video(
@@ -1033,6 +1085,8 @@ pub unsafe extern "C" fn moq_decode_video(
 			moq_decode_start::MOQ_DECODE_START_OLDEST => moq_video::decode::Start::Oldest,
 			moq_decode_start::MOQ_DECODE_START_LATEST => moq_video::decode::Start::Latest,
 		};
+		// SAFETY: The caller supplies the name's byte range when selecting a named backend.
+		let backend = unsafe { decoder_backend(raw)? };
 		let catalog = ffi::parse_id(catalog)?;
 
 		let mut options = moq_video::decode::Options::new();
@@ -1044,11 +1098,7 @@ pub unsafe extern "C" fn moq_decode_video(
 			false => moq_video::Output::Cpu,
 			true => moq_video::Output::Native,
 		};
-		// Only VideoToolbox decodes into a `CVPixelBuffer`: a software fallback would hand out
-		// CPU pixels with neither `data` nor `surface` to read them by, so fail instead.
-		if raw.surface {
-			options.decoder.backend = moq_video::decode::Backend::Named("videotoolbox".into());
-		}
+		options.decoder.backend = backend;
 		// A backend with a hardware scaler (NVDEC) honors this for free; the
 		// delivery loop still enforces it, since other backends ignore it.
 		options.decoder.scale_hint = size;

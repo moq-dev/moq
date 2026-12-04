@@ -2,7 +2,7 @@ import type { Duration } from "@moq/clock";
 import type { Stats } from "@moq/hang";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
-import type { Slot } from "./publication";
+import type { Slot } from "./publication.ts";
 
 /** The media kind of a rendition, selecting its catalog section (`video`, `audio`, or `text`). */
 export type Kind = "video" | "audio" | "text";

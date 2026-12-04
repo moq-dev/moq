@@ -289,7 +289,7 @@ impl Live {
 					}
 				}
 				if keyframe {
-					self.group = Some(Lazy::appending(&self.video));
+					self.group = Some(Lazy::new(&self.video));
 				}
 				if stall(tick) {
 					self.stalling = true;
@@ -369,7 +369,7 @@ impl Live {
 			self.send_audio();
 		}
 		self.audio_index = end;
-		let mut group = Lazy::appending(&self.video);
+		let mut group = Lazy::new(&self.video);
 		for frame in newer {
 			write_video(&mut group, frame);
 		}
@@ -1060,7 +1060,7 @@ async fn a_cut_judges_held_video_when_the_loss_is_observed() {
 			live.run(8 * GOP + tail, &mut [&mut leg], |_| false);
 			live.fall_silent(silence, &mut [&mut leg]);
 			let observed = kio::clock::now();
-			live.group.take().unwrap().abort(moq_net::Error::Unroutable).unwrap();
+			live.group.take().unwrap().abort();
 			leg.poll_now();
 			live.run(live.tick + 8 * GOP, &mut [&mut leg], |_| false);
 			assert_eq!(
@@ -1102,7 +1102,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				live.group.take().unwrap().finish().unwrap();
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
-				let mut marker = Lazy::appending(&live.video);
+				let mut marker = Lazy::new(&live.video);
 				HangWire::legacy(crate::container::Kind::Video)
 					.write(
 						&mut marker.writer(),

@@ -4,13 +4,13 @@
 
 Audit `rs/moq-net/src/model` (61.4k prod lines) and its `js/net` mirror after `0.22.0` to identify niche or over-engineered internal abstractions and features, land non-breaking internal simplifications directly (keeping behavior, wire, and public API intact), and surface any breaking model/wire simplification candidates for `/quest-plan` in the next breaking cycle.
 
-Non-goals: dropping `moq-uring`, `moq-sock`, or `qmux` (which stay and shrink via [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)); making unapproved breaking API or wire changes inside this quest.
+Non-goals: dropping `moq-uring`, `kuic-sock`, or `qmux` (which stay and shrink via [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)); making unapproved breaking API or wire changes inside this quest.
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
-- Transport and model complexity: ✅ keep `moq-uring` and `qmux` (letting `qmux-consolidation` shrink them) and audit `rs/moq-net/src/model` (and JS mirror) for niche features to simplify after `0.22.0` (rejected: dropping `moq-uring`/`moq-sock`; dropping `qmux`; leaving `model` unaudited).
+- Transport and model complexity: ✅ keep `moq-uring` and `qmux` (letting `qmux-consolidation` shrink them) and audit `rs/moq-net/src/model` (and JS mirror) for niche features to simplify after `0.22.0` (rejected: dropping `moq-uring`/`kuic-sock`; dropping `qmux`; leaving `model` unaudited).
 
 Baseline (2026-11-28): `rs/moq-net/src/model` holds 61,427 production lines (plus 63,999 test lines = 125.4k total), concentrated in:
 

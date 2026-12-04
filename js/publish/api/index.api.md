@@ -141,6 +141,7 @@ export type BroadcastInput = {
 	origin: Signals.Getter<Net.Origin.Table | undefined>;
 	probe: Signals.Getter<Net.Connection.Probe | undefined>;
 	rotation: Signals.Getter<number>;
+	sample: Signals.Getter<Net.Connection.Sample | undefined>;
 	stats: Signals.Getter<boolean>;
 };
 
@@ -277,6 +278,7 @@ export namespace Source {
 		enabled: Signals.Getter<boolean>;
 	};
 	export type FileOutput = {
+		error: Signals.Getter<Error | undefined>;
 		source: Signals.Getter<Source.Media | undefined>;
 	};
 	export interface FileProps extends Signals.Inputs<Source.FileInput> {

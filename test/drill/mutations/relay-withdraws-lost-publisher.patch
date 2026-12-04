@@ -27,8 +27,8 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 -			crate::model::broadcast::RequestValidity::for_source(&entry.dynamic, request.path())
 +			crate::model::broadcast::RequestValidity::for_source(&*entry.dynamic, request.path())
  		};
- 		let source = subscriber.origin.create_source(path.clone(), validity);
- 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
+ 		// The source is whole before the requester sees it: relayed, and with every
+ 		// handler in place, so what it asks for before the serve machine first runs
 @@ -10586,7 +10586,8 @@ struct AnnouncedRoute<K = Path> {
  	/// without recomputing the chain.
  	route: crate::origin::RouteInfo,

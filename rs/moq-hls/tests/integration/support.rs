@@ -49,7 +49,7 @@ impl Pair {
 					.connect(kio::clock::now(), client_transport)
 					.await
 					.expect("client session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
@@ -57,7 +57,7 @@ impl Pair {
 					.accept(kio::clock::now(), server_transport)
 					.await
 					.expect("server session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -82,7 +82,7 @@ impl Pair {
 
 fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {
 	let (origin, driver) = moq_net::origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	origin
 }
 

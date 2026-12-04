@@ -6,11 +6,11 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast";
-import { serveCatalog } from "../catalog";
-import { Estimator, Order } from "../order";
-import { Slot } from "../publication";
-import { type Config, Encoder } from "./encoder";
+import { Broadcast } from "../broadcast.ts";
+import { serveCatalog } from "../catalog.ts";
+import { Estimator, Order } from "../order.ts";
+import { Slot } from "../publication.ts";
+import { type Config, Encoder } from "./encoder.ts";
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
@@ -392,7 +392,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		using _videoEncoder = installFakeVideoEncoder();
 		FakeVideoEncoder.quantizer = quantizer;
 
-		const { Fanout } = await import("../fanout");
+		const { Fanout } = await import("../fanout.ts");
 		let controller!: ReadableStreamDefaultController<VideoFrame>;
 		const fanout = new Fanout(
 			new ReadableStream<VideoFrame>({
@@ -443,10 +443,12 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			if (mode === "quantizer") expect(first?.avc?.quantizer).toBe(26);
 			else expect(first?.avc).toBeUndefined();
 
-			// A grant below the cap: constant mode reconfigures for it, quantizer mode spends less.
+			// A grant below the cap: quantizer mode spends less immediately.
 			estimate.set(200_000);
 			await settle();
-			expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
+			const applied = mode === "quantizer" ? 200_000 : cap;
+			expect(encoder.out.resolved.peek()?.bitrate).toBe(applied);
+			expect(encoder.out.stats.peek().bitrate).toBe(applied);
 			if (mode === "quantizer") {
 				expect(live.configs).toHaveLength(1);
 				// The first keyframe, never output by this fake, still fills the smaller bucket, so the
@@ -457,7 +459,10 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 				expect(live.options).toHaveLength(1);
 				expect(encoder.out.stats.peek().skipped).toBe(skipped + 1);
 			} else {
-				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 200_000]);
+				controller.enqueue({ timestamp: 33_333, close: () => {} } as unknown as VideoFrame);
+				await clock.advance(PROBE);
+				expect(live.options.at(-1)?.keyFrame).toBe(false);
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap]);
 			}
 
 			// A zero grant, as higher priorities taking the whole estimate leave: every frame is held
@@ -475,16 +480,44 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			expect(live.options).toHaveLength(encoded);
 			expect(encoder.out.stats.peek().skipped).toBe(skipped + 1);
 
-			// The grant recovers: constant mode configures again and encodes the next frame.
-			estimate.set(10_000_000);
+			// Recovery allows the next frame through. The next planned keyframe takes the latest grant.
+			const recovered = mode === "constant" ? 400_000 : 10_000_000;
+			estimate.set(recovered);
 			await settle();
 			expect(encoder.out.resolved.peek()?.bitrate).toBe(cap);
-			if (mode === "constant") expect(live.configs.at(-1)?.bitrate).toBe(cap);
-			else expect(live.configs).toHaveLength(1);
 			controller.enqueue({ timestamp: 100_000, close: () => {} } as unknown as VideoFrame);
 			await clock.advance(PROBE);
 			expect(encoder.out.error.peek()).toBeUndefined();
 			expect(live.options).toHaveLength(encoded + 1);
+			expect(live.options.at(-1)?.keyFrame).toBe(false);
+			expect(live.configs).toHaveLength(1);
+
+			if (mode === "constant") {
+				estimate.set(300_000);
+				await settle();
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap]);
+				controller.enqueue({ timestamp: 2_000_000, close: () => {} } as unknown as VideoFrame);
+				await clock.advance(PROBE);
+				expect(live.options).toHaveLength(encoded + 2);
+				expect(live.options.at(-1)?.keyFrame).toBe(true);
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(300_000);
+				expect(encoder.out.stats.peek().bitrate).toBe(300_000);
+
+				// A user cap still takes effect before the next frame, even without an estimate.
+				estimate.set(undefined);
+				encoder.config.set({ maxBitrate: 150_000 });
+				await settle();
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000, 150_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(150_000);
+
+				// An increase uses the grant from the raised ceiling before the next frame too.
+				estimate.set(1_000_000);
+				await settle();
+				encoder.config.set({ maxBitrate: 400_000 });
+				await settle();
+				expect(live.configs.at(-1)?.bitrate).toBe(400_000);
+			}
 		} finally {
 			encoder.close();
 			fanout.close();
@@ -986,7 +1019,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1336,7 +1369,7 @@ async function installRecording() {
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1978,7 +2011,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({

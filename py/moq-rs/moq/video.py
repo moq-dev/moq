@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from moq_ffi import MoqVideoCodec as Codec
 from moq_ffi import (
@@ -16,6 +16,7 @@ from moq_ffi import (
     MoqVideoProducerOptions,
     MoqVideoRead,
 )
+from moq_ffi import MoqVideoDecoderBackend as DecoderBackend
 from moq_ffi import MoqVideoEncoderBackend as EncoderBackend
 from moq_ffi import MoqVideoEncoderInput as EncoderInput
 from moq_ffi import MoqVideoEncoderOutput as EncoderOutput
@@ -91,7 +92,7 @@ class Packet:
 
 @dataclass(frozen=True)
 class DecoderOutput:
-    """What a :class:`Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+    """Selects the decoder and configures what a :class:`Consumer` delivers.
 
     ``delay.min`` is the playout delay, where a cold join starts; ``delay.max`` is how
     far behind the live edge a stalled group may fall before it is skipped. ``min`` defaults
@@ -99,12 +100,16 @@ class DecoderOutput:
     to begin on a track that already holds groups,
     ``None`` for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
     decoder skips the cached backlog.
+    ``backend=None`` prefers a platform hardware decoder, falling back to software, and
+    may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``DecoderBackend.SOFTWARE()`` to choose
+    OpenH264 for H.264.
     """
 
     resize: Dimensions | None = None
     delay: Delay = Delay()
     surface: bool = False
     start: DecodeStart | None = None
+    backend: DecoderBackend | None = field(default=None, kw_only=True)
 
     def _ffi(self) -> MoqVideoDecoderOutput:
         return MoqVideoDecoderOutput(
@@ -112,6 +117,7 @@ class DecoderOutput:
             delay=self.delay._ffi(),
             surface=self.surface,
             start=self.start,
+            backend=self.backend,
         )
 
 
@@ -307,6 +313,7 @@ __all__ = [
     "Codec",
     "Consumer",
     "DecodedFrame",
+    "DecoderBackend",
     "DecoderOutput",
     "Encoder",
     "EncoderInput",

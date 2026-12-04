@@ -163,3 +163,17 @@ server = "quic-go"
 case = "handshakecorruption"
 result = "failed"
 why = "As handshakeloss."
+
+[[known]]
+client = "kuic"
+server = "quinn"
+case = "handshakecorruption"
+result = "failed"
+why = "Some runs: quinn 0.11's server stalls once its ServerHello is lost three times. Each loss, declared when the client acknowledges a later ACK-only Initial, is a congestion event, so the retransmission waits on a window the Handshake probes fill; the probes go to the Handshake space, the only one left with packets in flight, and a client without the ServerHello can never acknowledge them. The server then sends no Initial at all, not even an ACK, until the client times out."
+
+[[known]]
+client = "kuic"
+server = "quinn"
+case = "handshakeloss"
+result = "failed"
+why = "As handshakecorruption."

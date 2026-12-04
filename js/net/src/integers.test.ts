@@ -9,7 +9,6 @@ import { Parameters } from "./ietf/parameters.ts";
 import { PublishDone } from "./ietf/publish.ts";
 import { RequestError } from "./ietf/request.ts";
 import { Version } from "./ietf/version.ts";
-import { Fetch } from "./lite/fetch.ts";
 import { frameDecoder, Group as LiteGroup } from "./lite/group.ts";
 import * as LiteMessage from "./lite/message.ts";
 import { Probe } from "./lite/probe.ts";
@@ -161,30 +160,16 @@ for (const version of [Lite.DRAFT_06, Lite.DRAFT_07]) {
 			await expect(
 				SubscribeStart.decode(await framed(fields(version, 0, 1, 2, 0, UNSAFE)), version),
 			).rejects.toThrow(RangeError);
-		for (const index of [0, 1]) {
-			const body = await Writer.collect(version, async (w) => {
-				await w.string("room");
-				if (version === Lite.DRAFT_07) {
-					// No pinned identity: empty and unminted, and no node named.
-					await w.u53(0);
-					await w.bool(false);
-					await w.u62(0n);
-				}
-				await w.string("video");
-				await w.u8(0);
-				await w.u62(0n);
-				await w.u62(index === 0 ? UNSAFE : 0n);
-				await w.u62(index === 1 ? UNSAFE : 0n);
-			});
-			await expect(Fetch.decode(await framed(body), version)).rejects.toThrow(RangeError);
-		}
 		await expect(Probe.decode(await framed(fields(version, UNSAFE)), version)).rejects.toThrow(RangeError);
 		await expect(Probe.decode(await framed(fields(version, 0, UNSAFE)), version)).rejects.toThrow(RangeError);
 		await expect(TrackInfo.decode(await framed(fields(version, 0, 0, UNSAFE)), version)).rejects.toThrow(
 			RangeError,
 		);
-		const decode = frameDecoder({ scale: Timescale.NANO });
-		expect(() => decode(new Cursor(fields(version, UNSAFE << 1n, 0), version))).toThrow(RangeError);
+		// Lite-06's deltas are dropped unread, so only lite-07's reach a timestamp.
+		if (version === Lite.DRAFT_07) {
+			const decode = frameDecoder({ scale: Timescale.NANO, lengthFirst: true, frameStart: 1 });
+			expect(() => decode(new Cursor(fields(version, 1, UNSAFE), version))).toThrow(RangeError);
+		}
 	});
 }
 

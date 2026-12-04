@@ -15,4 +15,4 @@ Read `signals/src/index.ts` before touching reactive code.
 - Custom elements use no framework; invalid attribute values throw instead of defaulting, and unit attributes require units (`delay="100ms"`).
 - Entrypoints give a `@module` block and re-export public deps under namespaces (`Net`, `Signals`, `Hang`); keep side-effectful `./element`, `./ui`, `./support` out of main entries. Hide deprecated exports with `@internal` or drop them.
 - Only browser performance counts (small node/bun-only regressions are acceptable). `<moq-watch>` renders black in background tabs unless `visible="always"`.
-- `just js dead-code` (fallow, in `just check`) rejects unused files, exports, types, members, or deps: delete what it finds (annotate intentional uncalled public members with `// fallow-ignore-next-line unused-class-member`, or add script/Rust entrypoints to `.fallowrc.jsonc`).
+- Delete what `just js dead-code` (in `just check`) reports, unless it is an intentional uncalled public member (annotate it with `// fallow-ignore-next-line unused-class-member`) or a script/Rust entrypoint (add it to `.fallowrc.jsonc`).

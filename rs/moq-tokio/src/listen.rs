@@ -140,9 +140,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -305,7 +304,7 @@ pub struct Resolved {
 ///
 /// Crate-private on purpose: [`crate::worker::Workers`] is the only thing that
 /// forms a group here, and callers do not need its raw serving handles.
-pub(crate) use moq_sock::shard::Socket;
+pub(crate) use kuic_sock::shard::Socket;
 
 /// The released `--server-*` flags from before the accept side was named `listen`, and
 /// the `--listen-quic-lb-*` ones from before they joined their `[listen.lb]` table.
@@ -586,7 +585,7 @@ impl Config {
 			version: _,
 			// Offered by the moq-net server every listener accepts with, which no QUIC
 			// listener reads.
-			#[cfg(feature = "relay")]
+			#[cfg(feature = "_relay")]
 				ietf: _,
 			#[cfg(feature = "test-support")]
 				decline_solicit: _,

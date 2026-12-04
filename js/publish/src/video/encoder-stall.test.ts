@@ -4,9 +4,9 @@ import { Manual } from "@moq/clock/test";
 import { u53 } from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Fanout } from "../fanout";
-import { Estimator, Order } from "../order";
-import { Encoder } from "./encoder";
+import { Fanout } from "../fanout.ts";
+import { Estimator, Order } from "../order.ts";
+import { Encoder } from "./encoder.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };

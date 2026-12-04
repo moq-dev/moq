@@ -390,15 +390,16 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 
 	#resolve(result: Settled): void {
 		this.#result = result;
-		const listeners = [...this.#listeners];
-		this.#listeners.clear();
-		for (const listener of listeners) {
+		// Settlement prevents new listeners from joining, and the live set skips disposals
+		// made by earlier callbacks.
+		for (const listener of this.#listeners) {
 			try {
 				listener(result);
 			} catch (error) {
 				console.error("signal changed error", error);
 			}
 		}
+		this.#listeners.clear();
 	}
 
 	#stop(): void {
@@ -730,7 +731,7 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 export class Effect {
 	// Catches effects that are garbage collected without being closed.
 	static #finalizer = new FinalizationRegistry<Error>((origin) => {
-		console.warn(`Signals was garbage collected without being closed:\n${origin.stack}`);
+		console.warn(`Effect was garbage collected without being closed:\n${origin.stack}`);
 	});
 
 	#fn?: (effect: Effect) => void;
@@ -1049,8 +1050,7 @@ export class Effect {
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
 	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.subscribe called when closed, running once");
-			fn(signal.peek());
+			console.warn("Effect.subscribe called when closed, ignoring");
 			return;
 		}
 
@@ -1137,7 +1137,7 @@ export class Effect {
 		options?: boolean | AddEventListenerOptions,
 	): void {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.eventListener called when closed, ignoring");
+			console.warn("Effect.event called when closed, ignoring");
 			return;
 		}
 
@@ -1427,12 +1427,16 @@ function isEqual(a: unknown, b: unknown, depth = 0): boolean {
 	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
 	if (depth >= EQUAL_DEPTH) return false;
 
+	// Clock values compare by value, even between two loaded copies of `@moq/clock`.
+	if (Duration.is(a) || Duration.is(b)) return Duration.is(a) && Duration.is(b) && a.eq(b);
+	if (Instant.is(a) || Instant.is(b)) return Instant.is(a) && Instant.is(b) && a.eq(b);
+	if (Wall.is(a) || Wall.is(b)) return Wall.is(a) && Wall.is(b) && a.eq(b);
+
 	const protoA = Object.getPrototypeOf(a);
 	const protoB = Object.getPrototypeOf(b);
 
 	// Both must be plain objects or both arrays to deep-compare.
 	if (protoA !== protoB) return false;
-	if (a instanceof Duration || a instanceof Instant || a instanceof Wall) return a.eq(b as never);
 	if (protoA !== Object.prototype && protoA !== Array.prototype) return false;
 
 	// Holes are not keys, so a sparse array's length is only visible here.

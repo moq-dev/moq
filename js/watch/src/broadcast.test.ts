@@ -8,7 +8,7 @@ import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {
@@ -571,7 +571,7 @@ describe("restart", () => {
 		await settle();
 	});
 
-	it("plays a claim's job on the identity it resolved", async () => {
+	it("plays a claim's job on the job's own identity", async () => {
 		const owner = new Origin.Producer();
 		const name = Path.from("pool/job.hang");
 		const pool = owner.claim(Path.from("pool"));
@@ -583,9 +583,10 @@ describe("restart", () => {
 		});
 		await settle();
 		const active = source.out.active.peek();
-		expect(active?.identity).toBe(pool.identity);
+		expect(active).toBeDefined();
+		expect(active?.identity).not.toBe(pool.identity);
 
-		// The job's exact route carries the pool's identity, so the player never restarts.
+		// The pool hands the player nothing before its job's route lands, so it never restarts.
 		for (let i = 0; i < 5; i++) await settle();
 		expect(handed).toEqual([active]);
 		expect(source.out.error.peek()).toBeUndefined();
@@ -673,7 +674,7 @@ describe("refusal", () => {
 		for (const answer of answers) answer.close();
 		const second = owner.claim(Path.from("room"));
 		const refused = await second.requested().next();
-		refused.value?.reject(new Moq.Error.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
+		refused.value?.reject(new Moq.Errors.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
 		await settle();
 		expect(source.out.error.peek()?.message).toBe("refused");
 		expect(source.out.status.peek()).toBe("error");
@@ -803,8 +804,9 @@ describe("cross-broadcast renditions", () => {
 		}
 	});
 
-	it("keeps playable renditions beside a reference no session can watch", async () => {
-		// A sibling past the wire's byte limit can never be announced, so its watch is refused.
+	it("refuses a catalog naming a reference that resolves past the path limits", async () => {
+		// A sibling past the wire's byte limit can never be named, so the catalog is refused as
+		// Rust's `try_resolve` refuses it.
 		const owner = new Origin.Producer();
 		const source = new Broadcast({
 			origin: owner,
@@ -823,7 +825,7 @@ describe("cross-broadcast renditions", () => {
 
 		try {
 			await settle();
-			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(videoRenditions(source)).toEqual([]);
 		} finally {
 			source.close();
 			owner.close();

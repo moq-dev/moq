@@ -139,7 +139,7 @@ impl<'a> Request<'a> {
 /// The offer is the raw SDP body; the caller is responsible for checking the
 /// `Content-Type: application/sdp` request header. Fails with
 /// [`Error::InvalidSdp`] on a malformed offer and surfaces
-/// [`moq_net::Error::Unauthorized`] if the broadcast is
+/// `moq_net::Error::Stream(StreamError::Unauthorized)` if the broadcast is
 /// outside the producer's scope.
 ///
 /// The ingest's [rate](moq_mux::Ingest::rate) caps the session's media; it is uncapped by default. The answer
@@ -230,7 +230,7 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-		Error::Moq(moq_net::Error::Unauthorized) => StatusCode::UNAUTHORIZED,
+		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }

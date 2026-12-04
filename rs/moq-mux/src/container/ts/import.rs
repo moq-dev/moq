@@ -461,30 +461,22 @@ impl<E: catalog::Catalog> Import<E> {
 		loop {
 			for pid in self.restarts.drain(..) {
 				demux.restart(pid);
-				self.steps.forget(pid);
 			}
 			let streams = &self.streams;
 			let timed = |pid: u16| {
 				Pid::new(pid)
 					.ok()
 					.and_then(|pid| streams.get(&pid))
-					.is_some_and(|stream| !matches!(stream, Stream::Ignored))
-			};
-			let (program, identity) = (self.program, self.identity);
-			// A PAT whose selection fails switches nothing; routing it reports the failure.
-			let switched = |pat: &psi::Pat| {
-				let entry = select(program, pat).ok().flatten()?.0;
-				let (transport_stream_id, program_number) = (pat.transport_stream_id, entry.program_number);
-				(identity? != (transport_stream_id, program_number)).then_some(super::Step::Identity {
-					transport_stream_id,
-					program_number,
-				})
+					.is_some_and(Stream::cadenced)
 			};
 			let routes = super::step::Routes {
 				pcr_pid: self.pcr_pid.map(|pid| pid.as_u16()),
 				timed: &timed,
 				now: self.liveness.now(),
-				switched: &switched,
+				identity: self.identity,
+				pmt: self.pmt.as_ref(),
+				program: self.program,
+				listed: &self.listed,
 			};
 			match self.steps.judge(demux, &routes) {
 				super::step::Verdict::Route => {}
@@ -636,11 +628,13 @@ impl<E: catalog::Catalog> Import<E> {
 		// A packet the demodulator flagged corrupt (`transport_error_indicator`) is not
 		// read: its adaptation field is as untrustworthy as its payload, and taking a bit
 		// out of it would break every track in the program on line noise.
-		if self.pcr_pid.is_some_and(|p| p.as_u16() == pid) && pkt[1] & 0x80 == 0 {
+		let clock_packet = self.pcr_pid.is_some_and(|p| p.as_u16() == pid) && pkt[1] & 0x80 == 0;
+		let clock_break = clock_packet && discontinuity_indicator(pkt);
+		if clock_packet {
 			if pcr(pkt).is_some() {
 				self.flush_partial()?;
 			}
-			if discontinuity_indicator(pkt) {
+			if clock_break {
 				// A PES this packet starts ends the one before it on its PID whole, on the old
 				// clock; only the other PIDs' are cut short by the break. An adaptation-only
 				// packet starts none whatever its PUSI says, as `pes_packet` treats it.
@@ -651,12 +645,8 @@ impl<E: catalog::Catalog> Import<E> {
 					self.flush(pid)?;
 				}
 				self.timebase_break()?;
-				// The new timebase starts with the PCR the flag rides, if it rides one.
-				if let Some(pcr) = pcr(pkt) {
-					self.place_pcr(pcr, offset)?;
-					self.si.pcr(pcr, packet.count);
-				}
-			} else if let Some(pcr) = pcr(pkt) {
+			}
+			if let Some(pcr) = pcr(pkt) {
 				self.place_pcr(pcr, offset)?;
 				self.liveness.pcr(pcr);
 				self.si.pcr(pcr, packet.count);
@@ -716,13 +706,13 @@ impl<E: catalog::Catalog> Import<E> {
 					self.damage(pid, &malformed!("transport error indicator"))?;
 					return Ok(());
 				}
-				Continuation::Broken => {
+				Continuation::Broken if !clock_break => {
 					self.broken(pid)?;
 					// This packet still routes normally: a PUSI opens a fresh PES, while a
 					// continuation finds no pending entry and is dropped, so the stream
 					// resumes at the next PES start rather than mid-frame.
 				}
-				Continuation::Contiguous => {}
+				Continuation::Contiguous | Continuation::Broken => {}
 			}
 		}
 		let Ok(pid) = Pid::new(pid) else {
@@ -799,7 +789,7 @@ impl<E: catalog::Catalog> Import<E> {
 
 	fn handle_pmt(&mut self, pmt: Pmt) -> Result<()> {
 		// PMTs of several programs may share one PID; only the chosen one maps streams.
-		if self.program.is_some_and(|program| program != pmt.program_number) {
+		if !pmt.matches(self.program) {
 			return Ok(());
 		}
 		self.claims_changed = true;
@@ -820,15 +810,6 @@ impl<E: catalog::Catalog> Import<E> {
 			self.settle_placement()?;
 		}
 
-		// SCTE-35 is announced by a program-level registration descriptor with
-		// format_identifier 'CUEI' (ITU-T J.181). The stream itself uses
-		// stream_type 0x86, which is also a DTS audio variant, so detection keys
-		// off the CUEI descriptor, not the stream type alone.
-		let cuei = pmt
-			.program_info
-			.iter()
-			.any(|d| d.tag == 0x05 && d.data.len() >= 4 && &d.data[0..4] == b"CUEI");
-
 		// Record the program-level descriptors as the PMT revises them; export re-emits them
 		// verbatim, including the original CUEI.
 		if self.supports_mpegts && self.program_info != pmt.program_info {
@@ -840,18 +821,8 @@ impl<E: catalog::Catalog> Import<E> {
 
 		// A stream the PMT no longer lists, or lists as something else, ends here, so every
 		// track name keeps meaning one elementary stream; a revised one opens under a new name.
-		let listed: HashMap<Pid, Listing> = pmt
-			.streams
-			.iter()
-			.map(|es| {
-				let listing = Listing {
-					stream_type: es.stream_type,
-					descriptors: es.descriptors.clone(),
-					sections: section_framed(es.stream_type, cuei),
-				};
-				(es.pid, listing)
-			})
-			.collect();
+		let listed = Listing::table(&pmt);
+		self.steps.revise(&self.listed, &listed, pmt.pcr_pid);
 		let mut ended: Vec<Pid> = self
 			.listed
 			.iter()
@@ -876,7 +847,7 @@ impl<E: catalog::Catalog> Import<E> {
 			}
 			// Section-framed data is reassembled as sections, never PES-parsed. Everything else
 			// routes through ensure_stream (a decoded codec, whole PES, or refused).
-			if section_framed(es.stream_type, cuei) {
+			if self.listed[&es.pid].sections {
 				self.ensure_section(es.pid, es.stream_type, &es.descriptors)?;
 			} else {
 				self.ensure_stream(es.pid, es.stream_type, &es.descriptors)?;
@@ -1166,7 +1137,6 @@ impl<E: catalog::Catalog> Import<E> {
 				self.unclocked.insert(pid, stream_type);
 			}
 			self.liveness.register(pid.as_u16());
-			self.initialized = true;
 			return Ok(());
 		}
 		if self.sections.contains_key(&pid.as_u16()) {
@@ -2034,7 +2004,7 @@ impl<E: catalog::Catalog> Drop for Import<E> {
 
 /// The entry `pat` lists for `program`, or for its only program when none is selected, and
 /// whether it is the only one. `None` while an unselected PAT lists no program.
-fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
+pub(super) fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
 	// program_number 0 is the network PID association, not a program.
 	let programs: Vec<_> = pat.programs.iter().filter(|entry| entry.program_number != 0).collect();
 	let numbers = || programs.iter().map(|entry| entry.program_number).collect::<Vec<_>>();
@@ -2059,11 +2029,35 @@ fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Associati
 
 /// What a PMT says of one elementary stream. A route lasts as long as its PID's listing does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Listing {
+pub(super) struct Listing {
 	stream_type: u8,
 	descriptors: Vec<catalog::Descriptor>,
 	/// Reassembled as sections: [`section_framed`] under the program descriptors it came with.
 	sections: bool,
+}
+
+impl Listing {
+	pub(super) fn table(pmt: &Pmt) -> HashMap<Pid, Self> {
+		// SCTE-35 is announced by a program-level registration descriptor with
+		// format_identifier 'CUEI' (ITU-T J.181). The stream itself uses
+		// stream_type 0x86, which is also a DTS audio variant, so detection keys
+		// off the CUEI descriptor, not the stream type alone.
+		let cuei = pmt
+			.program_info
+			.iter()
+			.any(|d| d.tag == 0x05 && d.data.len() >= 4 && &d.data[0..4] == b"CUEI");
+		pmt.streams
+			.iter()
+			.map(|es| {
+				let listing = Listing {
+					stream_type: es.stream_type,
+					descriptors: es.descriptors.clone(),
+					sections: section_framed(es.stream_type, cuei),
+				};
+				(es.pid, listing)
+			})
+			.collect()
+	}
 }
 
 /// Whether a stream of `stream_type` carries sections rather than PES: private sections (0x05),
@@ -5014,7 +5008,7 @@ pub(super) mod test {
 		for _ in 0..3 {
 			import.damage(pid, &error).unwrap();
 		}
-		import.abort(moq_net::Error::Cancel);
+		import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()
@@ -11625,6 +11619,234 @@ pub(super) mod test {
 				"{err}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_flagged_pcr_starts_both_clock_meters() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[], 0)
+			.packet(PCR_PID, Flags::pcr(100 * MS).discontinuity());
+		import.decode(&mux.out).unwrap();
+		assert!(import.mux_rate.started());
+		mux.out.clear();
+		mux.packet(PCR_PID, Flags::pcr(140 * MS));
+		import.decode(&mux.out).unwrap();
+		assert_eq!(import.liveness.now(), Some(40 * MS));
+	}
+
+	#[test]
+	fn a_refused_section_does_not_initialize_the_import() {
+		let (_, _, mut import) = import_new();
+		import.ensure_section(Pid::new(0x21).unwrap(), 0x05, &[]).unwrap();
+		assert!(!import.initialized);
+	}
+
+	#[test]
+	fn a_changed_program_resolves_a_held_clock_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, import) = import_new();
+		let mut import = import.with_program(1);
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		import.decode(&mux.out).unwrap();
+		mux.out.clear();
+		mux.packet(PCR_PID, Flags::pcr(0));
+		import.decode(&mux.out).unwrap();
+		mux.out.clear();
+		let programs: Vec<_> = (1..=60).map(|n| (n, 0x30 + n)).collect();
+		mux.pat_in(2, &programs).pmt(0x31, 1, 0x101, &[], 0);
+		import.decode(&mux.out[..188]).unwrap();
+		let restart = import
+			.decode_or_restart(&mux.out[188..])
+			.unwrap()
+			.expect("new transport stream");
+		assert_eq!(restart.remainder.as_ref(), &mux.out[188..]);
+		assert!(matches!(
+			restart.step,
+			super::super::Step::Identity {
+				transport_stream_id: 2,
+				..
+			}
+		));
+	}
+
+	#[test]
+	fn a_remapped_program_needs_both_clocks_to_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for pmt_first in [false, true] {
+			for stepped in [false, true] {
+				let (_consumer, _catalog, mut import) = import_new();
+				let mut mux = Mux::default();
+				mux.pat(&[(1, 0x20)])
+					.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+					.packet(PCR_PID, Flags::pcr(500 * MS));
+				mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+				import.decode(&std::mem::take(&mut mux.out)).unwrap();
+				if !pmt_first {
+					mux.packet(PCR_PID, Flags::pcr(0));
+				}
+				mux.pmt_at(1, 0x20, 1, 0x111, &[(MP2, 0x62, &[])], 200)
+					.packet(0x111, Flags::pcr(if !pmt_first && !stepped { 540 * MS } else { MS }));
+				mux.out
+					.extend(mp2_pes(0x62, 0, if stepped { 45_000 } else { 93_600 }, [0xaa, 0xbb]));
+				let split = if pmt_first { 188 } else { 376 };
+				assert!(import.decode_or_restart(&mux.out[..split]).unwrap().is_none());
+				let restart = import.decode_or_restart(&mux.out[split..]).unwrap();
+				assert_eq!(restart.is_some(), stepped, "PMT first: {pmt_first}");
+				if let Some(restart) = restart {
+					assert!(matches!(
+						restart.step,
+						super::super::Step::Rewind { flagged: false, .. }
+					));
+				} else {
+					assert_eq!(import.demux.held(), 0);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_flagged_remapped_clock_splices_a_leap_and_confirms_a_rewind() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for rewind in [false, true] {
+			let (_consumer, _catalog, mut import) = import_new();
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)])
+				.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+				.packet(PCR_PID, Flags::pcr(500 * MS));
+			mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+			mux.pmt_at(1, 0x20, 1, 0x111, &[(MP2, 0x62, &[])], 0);
+			let (pts, pcr) = if rewind { (45_000, MS) } else { (1_890_000, 20_500 * MS) };
+			mux.out.extend(mp2_pes(0x62, 0, pts, [0xcc, 0xdd]));
+			mux.packet(0x111, Flags::pcr(pcr).discontinuity());
+			let step = import.decode_or_restart(&mux.out).unwrap().map(|restart| restart.step);
+			if rewind {
+				assert!(matches!(step, Some(super::super::Step::Rewind { flagged: true, .. })));
+			} else {
+				assert!(step.is_none());
+				assert_eq!(import.demux.held(), 0);
+			}
+		}
+	}
+
+	#[test]
+	fn a_network_only_pat_keeps_the_pending_program_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x61, 1, 45_000, [0xcc, 0xdd]));
+		mux.pat(&[(0, 0x10)]).packet(PCR_PID, Flags::pcr(0));
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
+	}
+
+	#[test]
+	fn the_withdrawing_pmt_can_carry_the_last_pcr() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, 0x20, &[(MP2, 0x61)], 0)
+			.packet(0x20, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x61, 1, 45_000, [0xcc, 0xdd]));
+		let at = mux.out.len();
+		mux.pmt_at(1, 0x20, 1, 0x1fff, &[(MP2, 0x61, &[])], 0);
+		let pkt = &mut mux.out[at..];
+		// Put a zero PCR in the adaptation field before the pointer and PMT section.
+		pkt.copy_within(4..180, 12);
+		pkt[3] |= 0x20;
+		pkt[4..12].copy_from_slice(&[7, 0x10, 0, 0, 0, 0, 0x7e, 0]);
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
+	}
+
+	#[test]
+	fn a_single_program_follows_its_pmt_pid_without_a_program_filter() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 2, PCR_PID, &[(MP2, 0x61)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.packet(PCR_PID, Flags::pcr(0))
+			.pmt_at(1, 0x20, 2, PCR_PID, &[(MP2, 0x62, &[])], 0);
+		mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
+		assert!(matches!(
+			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			Some(super::super::Step::Rewind { flagged: false, .. })
+		));
+	}
+
+	#[test]
+	fn withdrawing_the_pcr_settles_its_outstanding_vote() {
+		use super::super::fixture::{Flags, MS, Mux};
+		for pcr_voted in [false, true] {
+			let (_consumer, _catalog, mut import) = import_new();
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)])
+				.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
+				.packet(PCR_PID, Flags::pcr(500 * MS));
+			mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+			if pcr_voted {
+				mux.packet(PCR_PID, Flags::pcr(0));
+			} else {
+				mux.out.extend(mp2_pes(0x61, 1, 1_890_000, [0xaa, 0xbb]));
+			}
+			mux.pmt_at(1, 0x20, 1, 0x1fff, &[(MP2, 0x62, &[])], 0);
+			mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
+			assert_eq!(import.decode_or_restart(&mux.out).unwrap().is_some(), pcr_voted);
+			if !pcr_voted {
+				assert_eq!(import.demux.held(), 0);
+			}
+		}
+	}
+
+	#[test]
+	fn indistinguishable_remapped_streams_cannot_confirm_a_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_consumer, _catalog, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61), (MP2, 0x62)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x62, 0, 90_000, [0xcc, 0xdd]));
+		mux.packet(PCR_PID, Flags::pcr(0))
+			.pmt_at(1, 0x20, 1, PCR_PID, &[(MP2, 0x63, &[]), (MP2, 0x64, &[])], 0);
+		mux.out.extend(mp2_pes(0x63, 0, 45_000, [0xaa, 0xbb]));
+		mux.out.extend(mp2_pes(0x64, 0, 45_000, [0xcc, 0xdd]));
+		mux.packet(PCR_PID, Flags::pcr(800 * MS));
+		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
+		assert_eq!(import.demux.held(), 0);
+	}
+
+	#[test]
+	fn a_sparse_private_pes_cannot_confirm_a_clock_step() {
+		use super::super::fixture::{Flags, MS, Mux};
+		let (_, _, mut import) = import_new();
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[(0x06, 0x120)], 0)
+			.packet(PCR_PID, Flags::pcr(500 * MS))
+			.pes(0x120, Flags::default(), 90_000)
+			.packet(PCR_PID, Flags::pcr(0))
+			.pes(0x120, Flags::default(), 45_000);
+		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
 	}
 
 	/// A PAT that moves the PMT to another PID moves the import with it: the catalog records

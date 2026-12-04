@@ -1,10 +1,10 @@
 //! Where a UDP datagram is lost between a sender and a relay worker, across
 //! kernel queue size, receive pool depth, workers, flows and load shape, on
-//! both receive paths a relay runs: moq-sock's `recvmmsg` under Tokio and
+//! both receive paths a relay runs: kuic-sock's `recvmmsg` under Tokio and
 //! moq-uring's multishot provided-buffer ring.
 //!
 //! The receivers are a steered `SO_REUSEPORT` group from
-//! `moq_sock::shard::bind`, so each socket starts with the buffer request a
+//! `kuic_sock::shard::bind`, so each socket starts with the buffer request a
 //! relay makes, and each flow's datagrams carry a short-header connection ID
 //! naming the worker the steering filter delivers them to. A cell's queue is
 //! either that production request or an explicit `SO_RCVBUF` override.
@@ -59,7 +59,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use moq_sock::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
+use kuic_sock::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 
 /// Bytes per datagram, a full QUIC packet on a 1280-byte path.
 const SEGMENT: usize = 1200;
@@ -722,7 +722,7 @@ impl Shaper {
 }
 
 fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
-	let mut group = moq_sock::shard::bind((Ipv4Addr::LOCALHOST, 0).into(), cell.workers)?;
+	let mut group = kuic_sock::shard::bind((Ipv4Addr::LOCALHOST, 0).into(), cell.workers)?;
 	let addr = group.addr();
 	let mut sockets = Vec::new();
 	while let Some(member) = group.member()? {

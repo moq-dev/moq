@@ -15,7 +15,7 @@ web-transport release-plz config.
 
 Found by the 2026-11-07 API shape audit (transport); mirrors
 [qmux-js-retire](/quest/m3/release/qmux-js-retire.md) for the Rust crate.
-web-transport still carries `qmux` 0.6.6 and live quests that change it;
+web-transport still carries `qmux`, publishing 0.7.0 on 2026-11-23, and live quests that change it;
 move or close them there.
 
 Decided 2026-11-08 (maintainer, /quest-unblock): ✅ freeze at the cut

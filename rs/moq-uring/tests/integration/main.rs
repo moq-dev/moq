@@ -17,6 +17,7 @@ mod endpoint;
 mod identity;
 mod local_addr;
 mod mtu;
+mod provider;
 mod qlog;
 mod receive_credit;
 mod session;

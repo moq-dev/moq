@@ -65,7 +65,7 @@ impl Seen {
 /// larger than its MTU, which can change mid-connection.
 struct Path {
 	addr: SocketAddr,
-	mtu: Arc<AtomicUsize>,
+	mtu: Arc<[AtomicUsize; 2]>,
 	/// Toward the server, then back toward the client.
 	seen: Arc<[Seen; 2]>,
 	stop: Arc<AtomicBool>,
@@ -86,7 +86,7 @@ impl Path {
 		let front = Arc::new(front);
 		let back = Arc::new(back);
 		let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
-		let mtu = Arc::new(AtomicUsize::new(mtu));
+		let mtu = Arc::new([AtomicUsize::new(mtu), AtomicUsize::new(mtu)]);
 		let seen: Arc<[Seen; 2]> = Arc::default();
 		let stop = Arc::new(AtomicBool::new(false));
 
@@ -106,7 +106,7 @@ impl Path {
 						continue;
 					};
 					*client.lock().unwrap() = Some(from);
-					if len <= mtu.load(Ordering::Relaxed) && back.send(&buf[..len]).is_ok() {
+					if len <= mtu[0].load(Ordering::Relaxed) && back.send(&buf[..len]).is_ok() {
 						seen[0].forwarded(len);
 					}
 				}
@@ -123,7 +123,7 @@ impl Path {
 					let Some(to) = *client.lock().unwrap() else {
 						continue;
 					};
-					if len <= mtu.load(Ordering::Relaxed) && front.send_to(&buf[..len], to).is_ok() {
+					if len <= mtu[1].load(Ordering::Relaxed) && front.send_to(&buf[..len], to).is_ok() {
 						seen[1].forwarded(len);
 					}
 				}
@@ -140,7 +140,9 @@ impl Path {
 	}
 
 	fn set_mtu(&self, mtu: usize) {
-		self.mtu.store(mtu, Ordering::Relaxed);
+		for direction in self.mtu.iter() {
+			direction.store(mtu, Ordering::Relaxed);
+		}
 	}
 
 	/// The largest datagram forwarded either way.
@@ -362,4 +364,42 @@ fn a_shrinking_path_falls_back_to_the_floor() {
 			transfer(&handle, &mut accepted, &mut dialed, PAYLOAD).await;
 		})
 		.expect("worker");
+}
+
+#[test]
+fn fin_lease_survives_a_later_reset() {
+	use bytes::{Buf, Bytes};
+
+	let Some(mut worker) = worker() else { return };
+	let handle = worker.handle();
+	let (server, client, dial, path) = endpoints(&handle, &Default::default(), ETHERNET);
+	worker
+		.block_on(async move {
+			let (client, server) = connect(&handle, &server, &client, &dial, path.addr).await;
+			// Hold back ACKs until the reset has been queued on the sender.
+			path.mtu[1].store(0, Ordering::Relaxed);
+			let mut send = client.open_uni(Default::default()).await.unwrap();
+			send.write_all(Bytes::from_static(b"abc")).await.unwrap();
+			let fin = send.finish();
+			let mut recv = server.accept_uni().await.unwrap();
+			let mut lease = recv.lease(4).await.unwrap();
+			assert!(lease.is_fin());
+			fin.reset(7u32.into());
+			path.set_mtu(ETHERNET);
+			client
+				.open_uni(Default::default())
+				.await
+				.unwrap()
+				.finish()
+				.await
+				.unwrap();
+			assert!(server.stats().frame_rx.reset_stream > 0);
+			assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+			lease.release();
+			assert!(recv.poll_received_reset(&kio::Waiter::noop()).is_pending());
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"bc"[..]);
+			assert!(recv.read_chunk(1).await.unwrap().is_none());
+			assert_eq!(recv.received_reset().await.unwrap(), None);
+		})
+		.unwrap();
 }

@@ -68,8 +68,8 @@ Recommended, open to review:
 - `Path` in moq-net is a broadcast's name. Inside kuic, `path` keeps
   QUIC's meaning; moq-tokio's public API namespaces the network path so the
   two cannot be confused.
-- With [keep-alive](https://github.com/moq-dev/moq/pull/9698), liveness is per path: a path
-  with no reply inside `soft` stops carrying traffic, and the session turns
+- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), liveness is per path: a path
+  unheard past the `Stale` threshold stops carrying traffic, and the session turns
   Stale only when every path has.
 - Every path must reach the relay, and the worker, that holds the
   connection. Asked 2026-11-26, since few providers' balancers route by
@@ -131,7 +131,7 @@ and an outside review of both):
   that case to the 1% bound; a third route).
 - **Cargo feature.** ✅ none (rejected: a feature on by default; off by
   default).
-- **Landing.** ✅ [the route seam](/quest/m3/quic-multipath/routes.md) first,
+- **Landing.** ✅ [the route seam](https://github.com/moq-dev/moq/pull/10049) first,
   as its own PR, then PR 9897 merges `main` and adds the many-path route
   (rejected: everything in PR 9897; a new PR replacing it). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
@@ -170,10 +170,10 @@ has the numbers behind each rule. This section is interim: the rule
 supersedes it when it lands, and whichever of the two PRs lands second
 replaces this section with a pointer to `rs/kuic/AGENTS.md`.
 
-- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
-  build `mbx` did not touch, over every counted row of kuic's `receive`,
-  `streams`, `sent_packets`, and `endpoint` targets, the
-  [warmed rows](/quest/m3/quic-multipath/counted-rows.md) included. No row
+- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` bypasses
+  `mbx` for both builds. Count every row registered with the counter in kuic's
+  `receive`, `streams`, `sent_packets`, and `endpoint` targets, including
+  the warmed rows, the handshake, and `connection_blocked`. No row
   is more than 1% over for a connection that did not negotiate multipath.
   A row a PR adds has no count at its merge-base. Where the merge-base
   can run the workload, as it can a one-path connection on real TLS, count
@@ -197,9 +197,12 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   - Count the instruction cache as `ic_cache_fill_l2` plus
     `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
     and differ by up to 13% on `L1-icache-load-misses`.
-  - Run the base from a second copy of its binary as the A/A. Two copies of
-    one binary differ by up to 1.5% in cycles per instruction, the same way
-    on every run, so repetitions alone understate the noise.
+  - Run each side from several copies of its binary as the A/A. Two copies
+    of one binary differed by up to 1.5% in cycles per instruction while
+    planning, the same way on every run, so repetitions alone understate the
+    noise; on [the route seam](https://github.com/moq-dev/moq/pull/10049)
+    they differed by up to 9%, and refills by up to 12%, from where the
+    binary's pages landed. Compare copies of both the base and the head.
   - Cycles and instruction-cache refills per 1,000 instructions stay within
     that A/A noise. `stalled-cycles-frontend` (8% between copies),
     `branch-misses`, `L1-icache-load-misses`, and `iTLB-load-misses` (a few
@@ -218,12 +221,49 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   quest whose binaries can negotiate, adds a workload that mixes one-path
   and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
-  also measures a handshake and a packet seal and open with real TLS, since
-  kuic's benches run on `fuzz::Plaintext`.
+  also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
+  kuic rows on real TLS (the rest run `fuzz::Plaintext`). Both are exact
+  run to run, since swole pins `getrandom` and the harness seeds every
+  endpoint, but a change that draws randomness differently still moves
+  them through key material, heap history, and where ACKs fall: by up to
+  0.2% on `handshake` for TLS randomness, and across 16 endpoint seeds by
+  up to 0.23% on `handshake` and 0.9% on `one_rtt`. Attribute such a move
+  before counting it as cost.
 
-The children run in order:
-[the counted rows](/quest/m3/quic-multipath/counted-rows.md),
-[the route seam](/quest/m3/quic-multipath/routes.md),
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
+outside review proposed the split): the protocol lands as a stack of smaller
+PRs, so multipath arrives stable and secure even if it takes longer.
+
+- ✅ Seven prerequisite quests ahead of
+  [the protocol](/quest/m3/quic-multipath/core.md), each rebuilt fresh from
+  `main` with PR 9897's head `540565525` as the reference, not cherry-picked
+  (rejected: splitting out only the crypto, frame, and endpoint pieces;
+  keeping one PR). PR 9897 stays the final PR and keeps only the many-path
+  route, the path state machine, the public API, and their tests.
+- ✅ The one-path hot-path splits land ahead of the protocol, so its 1%
+  check measures what the many-path route really costs the one-path route
+  (rejected: leaving them in PR 9897, where their 2% to 3% savings hide
+  that cost).
+- ✅ Every piece and the final PR get an independent adversarial review by a
+  second frontier model (gemini-4-neon at its highest effort, run through
+  T3's Antigravity provider until `quest review` can seat it), beside the
+  counted `/quest-review`. The PR fixes or declines each finding in one line
+  under `## Outside review` before it is marked ready (rejected: only the
+  security-sensitive pieces; the counted review alone).
+
+Every piece meets the measurement above with multipath off, adds no public
+API that PR 9897 does not already settle, and sends the same bytes as
+`main` unless its quest says otherwise. Code a piece adds ahead of its
+caller is either used by that piece's own tests or deferred to the PR that
+calls it.
+
+The remaining children, in merge order (their `Required` links say what
+waits for what, so packet-keys can start at once; path-nonce also waits on a
+rind-rustls release and can land any time before the protocol):
+[per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
+[per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
+[per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

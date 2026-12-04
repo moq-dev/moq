@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::time::Instant;
+use crate::clock::Instant;
 
 /// How far back a track's best pace reaches. A frame's drift is measured against the
 /// lowest arrival offset (arrival minus timestamp) of the frames that arrived within

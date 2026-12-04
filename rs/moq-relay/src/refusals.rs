@@ -115,7 +115,7 @@ mod tests {
 			}
 		}
 		let mut report = moq_net::stats::Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.sessions.len(), 4);
 		for entry in report.sessions {
 			assert!(["", "tenant"].contains(&entry.label.as_str()));

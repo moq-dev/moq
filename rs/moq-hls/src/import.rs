@@ -829,6 +829,11 @@ pub struct Import {
 	audio: Option<TrackState>,
 }
 
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Import>();
+};
+
 impl Import {
 	/// Create a new HLS import that will write into the given broadcast.
 	///

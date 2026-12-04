@@ -13,11 +13,11 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { isWebTransportSupported } from "./browser.ts";
+import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, DEFAULT_TIMEOUT, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
-import * as KeepAlive from "./keep_alive.ts";
+import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
+import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
@@ -82,10 +82,13 @@ export interface WebSocketProps {
 
 	/**
 	 * How long the session may go without a frame before it closes, like `moq-tokio`'s
-	 * `connect.websocket.idle_timeout` (default: 30 s). It keeps a quiet session alive with a ping
-	 * every third of it. `null` turns it off when the server's is off too, so a quiet session sends
-	 * nothing and a dead link surfaces only as the WebSocket closing. Only QMux drafts 01 and later
-	 * negotiate it: a `qmux-00` session runs no idle timer. Must be positive.
+	 * `quic.idle_timeout` on its QMux sessions (default: 30 s, longer than QUIC's 10 s because
+	 * TCP's retransmit backoff delays probes after an outage). A quiet session probes its peer
+	 * every 3/10 of it, and the session's `liveness` turns `stale` after two of those unheard.
+	 * `null` turns it off: when the server's is off too and it sets no PING interval, a quiet session then sends nothing, so a
+	 * server that sleeps between messages stays asleep, but a proxy with its own idle limit
+	 * (Cloudflare's is about 100 s) closes it. Only QMux drafts 01 and later negotiate it: a
+	 * `qmux-00` session runs no idle timer and never probes. Must be positive.
 	 */
 	idleTimeout?: Duration | null;
 }
@@ -107,6 +110,12 @@ export interface CertificateHash {
  * The subprotocols come from {@link ConnectProps.versions}, shared with the WebSocket fallback.
  */
 export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
+	/**
+	 * Race WebTransport where the runtime supports it. Defaults to `true`; `false` dials only the
+	 * WebSocket fallback, which probes its peer and so reports the session's `liveness`.
+	 */
+	enabled?: boolean;
+
 	/**
 	 * Pin the server to one or more certificate hashes. Each `value` may be raw
 	 * bytes or a hex string; the algorithm defaults to `sha-256`.
@@ -328,18 +337,11 @@ export interface ConnectProps {
 	viewers?: Viewers;
 
 	/**
-	 * Probe a quiet peer and report it through the session's `liveness` before closing on it.
-	 * WebTransport cannot probe, so the connect throws wherever it would dial WebTransport (any
-	 * browser that supports it) or is handed one as `transport`. See {@link KeepAlive.KeepAlive}.
-	 */
-	keepAlive?: KeepAlive.KeepAlive;
-
-	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
-	 * deadline of its own (default: 30000ms). `0` waits forever. Past it, the connect rejects
+	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
 	 */
-	timeout?: Duration;
+	timeout?: Duration | null;
 
 	/**
 	 * Aborts the connection attempt with the signal's reason. An already-aborted
@@ -362,8 +364,8 @@ type SessionProps = {
 	implementation: string;
 	/** The PROBE target to send a peer that advertised `Increase`. */
 	probeTarget?: Getter<number>;
-	/** The peer's liveness, under a keep-alive. */
-	liveness?: Getter<KeepAlive.Liveness>;
+	/** The peer's liveness, on a transport that probes it. */
+	liveness?: Getter<Liveness.Liveness>;
 } & Link;
 
 /**
@@ -412,8 +414,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	// Fail before dialing; the session checks again when it attaches.
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
-	KeepAlive.check(props);
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
+	const limit = connectTimeout(props.timeout);
 
 	// Resolves on abort or timeout so every in-flight transport tears itself down.
 	const { promise: abort, resolve } = Promise.withResolvers<void>();
@@ -421,12 +422,13 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	signal.addEventListener("abort", onAbort, { once: true });
 
 	let expired: ConnectTimeout | undefined;
-	const disarm = !limit.isZero()
-		? after(limit, () => {
-				expired = new ConnectTimeout(limit);
-				resolve();
-			})
-		: () => {};
+	const disarm =
+		limit !== null
+			? after(limit, () => {
+					expired = new ConnectTimeout(limit);
+					resolve();
+				})
+			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
 	const pending = connectInner(url, tokens, props, abort, reached?.transport);
@@ -479,7 +481,7 @@ export async function reachable(
 	props: Pick<ConnectProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
 	signal: AbortSignal,
 ): Promise<Reached | undefined> {
-	if (!isWebTransportSupported() || signal.aborted) return undefined;
+	if (!webTransportDialed(props.webtransport) || signal.aborted) return undefined;
 	const tokens = props.tokens ?? [];
 	const offered = offer(normalizeVersions(props));
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
@@ -487,8 +489,8 @@ export async function reachable(
 	const { promise: cancel, resolve } = Promise.withResolvers<void>();
 	const onAbort = () => resolve();
 	signal.addEventListener("abort", onAbort, { once: true });
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
-	const disarm = !limit.isZero() ? after(limit, resolve) : () => {};
+	const limit = connectTimeout(props.timeout);
+	const disarm = limit !== null ? after(limit, resolve) : () => {};
 	try {
 		const target = await resolveWebTransport(dialUrl, cancel, offered.alpns, props.webtransport);
 		const quic = target && (await dialWebTransport(target, cancel));
@@ -533,9 +535,9 @@ async function connectInner(
 	if (props.transport) {
 		const transport = props.transport;
 		void abort.then(() => transport.close());
-		let liveness: Getter<KeepAlive.Liveness> | undefined;
+		let liveness: Getter<Liveness.Liveness> | undefined;
 		try {
-			liveness = props.keepAlive && (await KeepAlive.start(transport, props.keepAlive));
+			liveness = await Liveness.watch(transport);
 		} catch (err) {
 			transport.close();
 			throw err;
@@ -553,10 +555,12 @@ async function connectInner(
 	void abort.then(() => session.close());
 
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
+	// A dial that left WebTransport out raced nothing, so it records nothing.
 	const websocket = transportOf(session) === "websocket";
+	const raced = webTransportDialed(props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
-		websocketWon.add(server);
+		if (raced) websocketWon.add(server);
 	} else {
 		console.debug(show(parse(url)), "connected via WebTransport");
 		websocketWon.delete(server);
@@ -573,9 +577,9 @@ async function connectInner(
 		throw new Error("server negotiated no protocol, and no offered version negotiates in SETUP");
 	}
 	const won = websocket && fallbackDial ? fallbackDial : dial;
-	let liveness: Getter<KeepAlive.Liveness> | undefined;
+	let liveness: Getter<Liveness.Liveness> | undefined;
 	try {
-		liveness = props.keepAlive && (await KeepAlive.start(session as WebTransport, props.keepAlive));
+		liveness = await Liveness.watch(session as WebTransport);
 	} catch (err) {
 		session.close();
 		throw err;
@@ -586,7 +590,7 @@ async function connectInner(
 		{ ...wiring(won), liveness },
 		offered.setup,
 	);
-	if (websocket) {
+	if (websocket && raced) {
 		const forget = () => websocketWon.delete(server);
 		void connection.closed.then(forget, forget);
 	}
@@ -606,7 +610,7 @@ async function dialRace(
 	const { promise: raced, resolve: done } = Promise.withResolvers<void>();
 	const cancel = Promise.race([raced, abort]);
 
-	const webtransport = isWebTransportSupported()
+	const webtransport = webTransportDialed(props.webtransport)
 		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport)
 		: undefined;
 
@@ -635,7 +639,7 @@ async function dialRace(
 			: undefined;
 
 	if (!websocket && !webtransport) {
-		throw new Error("no transport available; WebTransport not supported and WebSocket is disabled");
+		throw new Error("no transport available; WebTransport is unsupported or disabled, and WebSocket is disabled");
 	}
 
 	// Race the available transports, using `.any` to ignore if one participant has an error.
@@ -899,7 +903,12 @@ async function resolveWebTransport(
 	let finalUrl = url;
 
 	// Our custom pinning fields are normalized separately; the rest are DOM options.
-	const { serverCertificate: _cert, serverCertificateHashes: _hashes, ...webtransport } = options ?? {};
+	const {
+		enabled: _enabled,
+		serverCertificate: _cert,
+		serverCertificateHashes: _hashes,
+		...webtransport
+	} = options ?? {};
 
 	const finalOptions: WebTransportOptions = {
 		allowPooling: false,

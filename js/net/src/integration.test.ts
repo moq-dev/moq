@@ -912,7 +912,7 @@ test("integration: a group reset carries the peer's code to the subscriber", asy
 	expect(await consumer.readString()).toBe("frame");
 
 	// Reset the group stream the way a peer that dropped the group does.
-	group.abort(new Reset(2));
+	hooks.abortGroup(group, new Reset(2));
 
 	// The subscriber reads the code back off a typed error rather than whichever shape the
 	// transport produced, so nothing has to feature-detect a browser global.
@@ -953,7 +953,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 
 	// The publisher's own cache dropped the rest of the group. Nothing hand-builds a transport
 	// error here, which is the point: the condition is raised the way the library raises it.
-	group.abort(new TooFarBehind());
+	hooks.abortGroup(group, new TooFarBehind());
 
 	const err = await consumer.readFrame().then(
 		() => undefined,
@@ -1070,7 +1070,7 @@ test("integration: lite draft-07 fetches a cached group", async () => {
 });
 
 test.each(["gap", "end"])("integration: lite fetch rejects coalesced misses at %s with NotFound", async (missing) => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -1116,49 +1116,6 @@ test.each(["gap", "end"])("integration: lite fetch rejects coalesced misses at %
 	}
 });
 
-test.each(["frame", "FIN"])("integration: lite fetch waits for the publisher's first %s", async (answer) => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
-	const origin = new OriginProducer();
-	const [client, server] = await Promise.all([
-		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { publish: origin.consume() }),
-	]);
-	const broadcast = publish(origin, Path.from("test"));
-	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = hooks.appendNext(producer);
-	const remote = wireOf(client).consume(Path.from("test"));
-	try {
-		let settled = 0;
-		const fetch = () =>
-			remote
-				.track("video")
-				.fetchGroup(0n)
-				.then((consumer) => {
-					settled++;
-					return consumer;
-				});
-		const a = fetch();
-		const b = fetch();
-		// Let the in-memory peer process the request with no response available yet.
-		await yieldNow();
-		expect(settled).toBe(0);
-		if (answer === "frame") group.writeFrame(textFrame("accepted"));
-		else group.finish();
-		const consumers = await Promise.all([a, b]);
-		for (const consumer of consumers) {
-			expect(await consumer.readString()).toBe(answer === "frame" ? "accepted" : undefined);
-			consumer.close();
-		}
-	} finally {
-		group.finish();
-		broadcast.close();
-		remote.close();
-		client.abort();
-		server.abort();
-		origin.close();
-	}
-});
-
 test("integration: lite draft-05 coalesces concurrent fetches of one group", async () => {
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
@@ -1181,7 +1138,7 @@ test("integration: lite draft-05 coalesces concurrent fetches of one group", asy
 	const remote = wireOf(client).consume(Path.from("test"));
 	const trackConsumer = remote.track("video");
 
-	// Two concurrent fetches of the same group coalesce onto one FETCH stream; each reads an
+	// Two concurrent fetches of the same group coalesce onto one upstream copy; each reads an
 	// independent mirror that still sees the full group.
 	const [a, b] = await Promise.all([trackConsumer.fetchGroup(0n), trackConsumer.fetchGroup(0n)]);
 
@@ -1328,7 +1285,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 	},
 );
 
-// FETCH reads the same cache to decide the timescale it serves frames in, so a stale entry
+// A fetch reads the same cache to decide the timescale it serves frames in, so a stale entry
 // quantizes the successor's timestamps to the predecessor's resolution.
 test("integration: lite draft-07 fetch uses the republished track's timescale", async () => {
 	const enc = new TextEncoder();
@@ -1497,7 +1454,7 @@ test("integration: ietf subscriber teardown on last unsubscribe", async () => {
 });
 
 // A fetched group can stay open indefinitely (a catalog track, a JSON stream), so abandoning the
-// fetch must cancel the FETCH stream rather than wait for a stream end that never comes.
+// fetch must cancel its upstream rather than wait for a stream end that never comes.
 test("integration: lite fetch teardown when the reader abandons an open group", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
@@ -1518,7 +1475,7 @@ test("integration: lite fetch teardown when the reader abandons an open group", 
 	// The publisher is now serving the still-open group.
 	await waitFor(group.demand().wanted, (wanted) => wanted);
 
-	// Abandoning the fetch cancels the FETCH stream, so the publisher stops serving instead of
+	// Abandoning the fetch cancels its upstream, so the publisher stops serving instead of
 	// pumping an open group to a reader that left.
 	fetched.close();
 	await waitFor(group.demand().wanted, (wanted) => !wanted);
@@ -1604,7 +1561,7 @@ test("integration: lite re-subscribe re-opens the upstream after each teardown",
 	server.abort();
 });
 
-// Coalesced fetches of one open group share a single FETCH stream: closing one keeps it flowing
+// Coalesced fetches of one open group share a single upstream: closing one keeps it flowing
 // for the other, and only the last abandon cancels it.
 test("integration: lite coalesced fetch stays until every reader abandons the open group", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
@@ -1626,13 +1583,13 @@ test("integration: lite coalesced fetch stays until every reader abandons the op
 	expect(await f2.readString()).toBe("hello");
 	await waitFor(group.demand().wanted, (wanted) => wanted);
 
-	// Closing one coalesced reader keeps the shared FETCH flowing for the other.
+	// Closing one coalesced reader keeps the shared upstream flowing for the other.
 	f1.close();
 	group.writeFrame(textFrame("more"));
 	expect(await f2.readString()).toBe("more");
 	expect(group.demand().wanted.peek()).toBe(true);
 
-	// The last abandon cancels the FETCH.
+	// The last abandon cancels the upstream.
 	f2.close();
 	await waitFor(group.demand().wanted, (wanted) => !wanted);
 
@@ -1643,12 +1600,12 @@ test("integration: lite coalesced fetch stays until every reader abandons the op
 	server.abort();
 });
 
-// A fetch that coalesces after the last reader left, but before the FETCH is cancelled, re-arms
-// the demand watch. The frame read in flight across that re-arm must still reach the group. The
-// window is a few microtasks wide, so the late reader arrives after every delay across it.
+// A fetch that coalesces after the last reader left, but before its SUBSCRIBE is cancelled,
+// re-arms the demand watch. The frame read in flight across that re-arm must still reach the group.
+// The window is a few microtasks wide, so the late reader arrives after every delay across it.
 test("integration: lite fetch re-armed by a late reader keeps every frame", async () => {
 	using clock = manual();
-	const pair = createMockTransportPair(Lite.ALPN_06);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -1661,7 +1618,9 @@ test("integration: lite fetch re-armed by a late reader keeps every frame", asyn
 
 	for (let delay = 0; delay <= 12; delay++) {
 		const group = hooks.appendNext(video); // open
-		group.writeFrame(textFrame("hello"));
+		// Lite-07 keys a group by its start time.
+		const at = Timestamp.fromMillis(Number(group.start));
+		group.writeFrame(textFrame("hello", at));
 
 		const f1 = await remote.track("video").fetchGroup(group.start);
 		expect(await f1.readString()).toBe("hello");
@@ -1671,7 +1630,7 @@ test("integration: lite fetch re-armed by a late reader keeps every frame", asyn
 		const f2 = await remote.track("video").fetchGroup(group.start);
 		expect(await f2.readString()).toBe("hello");
 
-		group.writeFrame(textFrame("more"));
+		group.writeFrame(textFrame("more", at));
 		const more = f2.readString();
 		expect(`${delay}: ${await settlesWithin(more, clock, Duration.millis(500))}`).toBe(`${delay}: true`);
 		expect(await more).toBe("more");
@@ -2800,13 +2759,15 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_2
 	},
 );
 
-// Without an identity on the wire nothing says the job's route continues the claim's stream.
-test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
-	"publishing a job still resets its first subscribe on %s",
+// A job's route carries an identity of its own, so its first subscription through the claim is
+// reset rather than spliced onto another stream, on every wire, and the next request reads the job.
+test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
+	"publishing a job resets its first subscribe through the claim on %s",
 	async (protocol) => {
 		const pair = createMockTransportPair(protocol);
 		const origin = new OriginProducer();
 		const consumer = new OriginProducer();
+		const path = Path.from("live/cam");
 		const handle = origin.claim(Path.empty());
 		const serving = (async () => {
 			const requests = handle.requested();
@@ -2821,13 +2782,22 @@ test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 			connect(url, { transport: pair.client, consume: consumer }),
 			accept(pair.server, url, { publish: origin.consume() }),
 		]);
-		const requested = consumer.request(Path.from("live/cam"));
+		const requested = consumer.request(path);
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
 		const track = remote.track("chat").subscribe().ordered();
 		await expect(track.readString()).rejects.toBeInstanceOf(Error);
 		const job = await serving;
+		expect(job.identity).not.toBe(handle.identity);
+
+		const next = consumer.request(path);
+		const answer = await waitFor(next.active, (broadcast) => broadcast !== undefined && broadcast !== remote);
+		const again = answer?.track("chat").subscribe().ordered();
+		expect(await again?.readString()).toBe("job");
+
+		again?.close();
 		track.close();
+		next.close();
 		requested.close();
 		handle.close();
 		job.close();
@@ -2838,60 +2808,53 @@ test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	},
 );
 
-// On lite-07 a job's exact route continues its claim's minted identity, so a reader resolved
-// through the claim keeps its broadcast and its subscription once that route lands.
-test.each(["request", "follow"] as const)(
-	"a job's route continues a reader resolved through its claim (%s)",
-	async (method) => {
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
-		const origin = new OriginProducer();
-		const consumer = new OriginProducer();
-		const path = Path.from("live/cam");
-		const handle = origin.claim(Path.empty());
-		const serving = (async () => {
-			const requests = handle.requested();
-			const request = (await requests.next()).value;
-			if (!request) throw new Error("missing job request");
-			const job = request.route({ hidden: true });
-			const chat = job.broadcast.createTrack("chat", { timescale: Timescale.MILLI });
-			chat.writeFrame(textFrame("job", Timestamp.fromMillis(0)));
-			job.announce();
-			return { job, chat };
-		})();
-		const [client, server] = await Promise.all([
-			connect(url, { transport: pair.client, consume: consumer }),
-			accept(pair.server, url, { publish: origin.consume() }),
-		]);
-		const listing = consumer.announced(path);
-		const requested = method === "request" ? consumer.request(path) : consumer.follow(path);
-		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
-		if (!remote) throw new Error("request did not resolve");
-		const track = remote.track("chat").subscribe().ordered();
-		expect(await track.readString()).toBe("job");
+// On lite-07 a follower resolved through the claim moves onto the job's route, a stream of its own.
+test("a follower through a claim moves onto its job's route on lite-07", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const consumer = new OriginProducer();
+	const path = Path.from("live/cam");
+	const handle = origin.claim(Path.empty());
+	const serving = (async () => {
+		const requests = handle.requested();
+		const request = (await requests.next()).value;
+		if (!request) throw new Error("missing job request");
+		const job = request.route({ hidden: true });
+		job.broadcast
+			.createTrack("chat", { timescale: Timescale.MILLI })
+			.writeFrame(textFrame("job", Timestamp.fromMillis(0)));
+		job.announce();
+		return job;
+	})();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, consume: consumer }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const followed = consumer.follow(path);
+	const remote = await waitFor(followed.active, (broadcast) => broadcast !== undefined);
+	expect(remote?.identity).toBe(handle.identity);
+	const track = remote?.track("chat").subscribe().ordered();
+	await expect(track?.readString()).rejects.toBeInstanceOf(Error);
+	const job = await serving;
 
-		// Written once the job's route is listed at the reader: the same subscription carries it.
-		const { job, chat } = await serving;
-		expect(job.identity).toBe(handle.identity);
-		expect(await listing.next()).toMatchObject({ kind: "present", prefix: path });
-		chat.writeFrame(textFrame("later", Timestamp.fromMillis(1)));
-		expect(await track.readString()).toBe("later");
-		expect(requested.active.peek()).toBe(remote);
-		expect(requested.closed.peek()).toBeUndefined();
+	const moved = await waitFor(followed.active, (broadcast) => broadcast?.identity === job.identity);
+	const again = moved?.track("chat").subscribe().ordered();
+	expect(await again?.readString()).toBe("job");
+	expect(followed.closed.peek()).toBeUndefined();
 
-		track.close();
-		listing.close();
-		requested.close();
-		handle.close();
-		job.close();
-		client.abort();
-		server.abort();
-		origin.close();
-		consumer.close();
-	},
-);
+	again?.close();
+	track?.close();
+	followed.close();
+	handle.close();
+	job.close();
+	client.abort();
+	server.abort();
+	origin.close();
+	consumer.close();
+});
 
 // The peer's close code a killed session carries.
-const DEATH = SessionCode(71);
+const DEATH = SessionCode.app(7);
 
 /**
  * Serve one track with a group left open, kill the publisher's session once the subscriber has
@@ -3003,7 +2966,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	const group = await track.recvGroup();
 	expect(await group?.readString()).toBe("head");
 
-	const reset = StreamCode(70);
+	const reset = StreamCode.app(6);
 	for (const producer of served) producer.abort(new StreamError(reset));
 	const closed = await withTimeout(Promise.resolve(track.closed), Duration.millis(2000), "the track never ended");
 	expect(closed).toBeInstanceOf(StreamError);
@@ -3139,11 +3102,11 @@ function qmuxPair(protocol: string, maxStreams: bigint, qmux = "qmux-01"): { cli
 }
 
 // On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
-// TOO_FAR_BEHIND, and a reader that wants the rest FETCHes it whole. The reset still delivers the
+// TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the
 // group's header, as a RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01. Mirrors the
 // Rust `a_reset_group_is_fetched_whole`.
 test.each(["qmux-01", "qmux-02"])(
-	"integration: lite-07 over %s ends a group reset to make room, and a FETCH reads it whole",
+	"integration: lite-07 over %s ends a group reset to make room, and a fetch reads it whole",
 	async (qmux) => {
 		using clock = manual();
 		// Advance the clock until `work` settles: a waiting open makes room once it has waited about a
@@ -3188,7 +3151,7 @@ test.each(["qmux-01", "qmux-02"])(
 
 			older.writeFrame(textFrame("b"));
 			older.finish();
-			const fetched = await settled(remote.track("0").fetchGroup(0n), "the FETCH of the dropped group");
+			const fetched = await settled(remote.track("0").fetchGroup(0n), "the fetch of the dropped group");
 			const frames: string[] = [];
 			for (;;) {
 				const frame = await settled(fetched.readString(), "the fetched group");

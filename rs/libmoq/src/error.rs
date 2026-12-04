@@ -723,12 +723,18 @@ mod tests {
 		use super::moq_retry::*;
 		for (err, retry) in [
 			(super::Error::Moq(moq_net::Error::Unroutable), MOQ_RETRY_REROUTE),
-			(super::Error::Moq(moq_net::Error::NotFound), MOQ_RETRY_NEVER),
+			(
+				super::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+				MOQ_RETRY_NEVER,
+			),
 			(
 				super::Error::Moq(moq_net::SessionError::Unauthorized.into()),
 				MOQ_RETRY_SAME,
 			),
-			(super::Error::Native(moq_net::Error::Cancel.into()), MOQ_RETRY_SAME),
+			(
+				super::Error::Native(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
+				MOQ_RETRY_SAME,
+			),
 			(
 				super::Error::Connect(std::sync::Arc::new(anyhow::anyhow!("dial"))),
 				MOQ_RETRY_SAME,

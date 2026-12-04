@@ -724,7 +724,7 @@ impl Handle {
 	/// The socket is what names this worker from here on: an
 	/// [`Endpoint`](crate::quic::Endpoint) built on it runs its tasks here,
 	/// whichever thread's handle built it. A member of a steered reuseport
-	/// group ([`moq_sock::shard::Socket`]) brings its slot along, so the
+	/// group ([`kuic_sock::shard::Socket`]) brings its slot along, so the
 	/// connection ids issued through it steer back to this socket.
 	pub fn udp(&self, socket: impl Into<udp::Bound>, config: udp::Config) -> Result<udp::Socket, Error> {
 		if self.shared.stopped.get() {
@@ -848,7 +848,7 @@ impl Handle {
 
 	/// Run a MoQ driver on this worker's timers and clock, resolving with its
 	/// terminal error.
-	pub async fn run<D: moq_net::time::Driver>(&self, mut driver: D) -> moq_net::Error {
+	pub async fn run<D: moq_net::clock::Driver>(&self, mut driver: D) -> moq_net::Error {
 		let mut timer = self.timer();
 		kio::wait(|waiter| {
 			loop {

@@ -131,10 +131,10 @@ async fn setup_served(
 	let (client, driver) = moq_net::Client::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.connect(moq_net::time::Instant::now(), session)
+		.connect(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("client handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 
 	Setup {
 		broadcast,
@@ -414,7 +414,10 @@ async fn lite_frame_past_the_window_gives_way() {
 			Ok(Some(_)) => {}
 			Ok(None) => panic!("a frame larger than the window completed"),
 			Err(err) => {
-				assert!(matches!(err, moq_net::Error::Evicted), "{err}");
+				assert!(
+					matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+					"{err}"
+				);
 				break;
 			}
 		}
@@ -511,20 +514,20 @@ async fn reversed(version: &str) -> Reversed {
 			let (client, driver) = moq_net::Client::new()
 				.with_versions(version.into())
 				.with_publisher(publisher)
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			client
 		}
 	});
 	let (server_session, server_driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.accept(moq_net::time::Instant::now(), session(accepted))
+		.accept(moq_net::clock::Instant::now(), session(accepted))
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(server_driver));
+	tokio::spawn(moq_net::clock::run(server_driver));
 	let client_session = client_session.await.expect("client task");
 
 	Reversed {
@@ -707,7 +710,7 @@ async fn groups_waiting_for_track_info_give_way_first() {
 				break;
 			}
 			// Stopped to make room for the urgent frame.
-			Err(moq_net::Error::Evicted) => continue,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => continue,
 			other => panic!("group {} ended with {other:?}", group.start),
 		}
 	}
@@ -857,7 +860,10 @@ async fn javascript_exhausts(
 		.await
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
-	assert!(matches!(err, moq_net::Error::Evicted), "{version}: {err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+		"{version}: {err}"
+	);
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
@@ -931,17 +937,17 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	.expect("connect timeout")
 	.expect("request");
 	let session = request
-		.respond(web_transport_proto::ConnectResponse::OK.with_protocol(version.alpn()))
+		.respond(moq_tokio::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn()))
 		.await
 		.expect("respond");
 	let origin = moq_tokio::origin::spawn();
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }
@@ -990,10 +996,10 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }
@@ -1027,10 +1033,6 @@ const INFLIGHT: usize = 1 << 20;
 /// The receiver's storage segment (`moq_net`'s crate-private `frame::SEGMENT`): a frame within
 /// one keeps its credit until it completes, and a larger one returns each segment's as it seals.
 const SEGMENT: usize = 1 << 20;
-/// Why cells whose incomplete units overcommit the window are skipped: their readers must
-/// read through `track::Ordered`, which reports each group it abandons, to return its
-/// in-flight credit.
-const OVERCOMMITTED: &str = "waits on quest/m3/receive-windows-evicted.md";
 
 /// One benchmark configuration.
 #[derive(Clone, Copy)]
@@ -1093,12 +1095,10 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 			.broadcast()
 			.create_track(name.as_str(), timed().with_max_age(None))
 			.unwrap();
-		// Groups in flight fall behind the live edge, so a zero budget would skip them.
+		// Anchored at the first group, whose range never goes stale: every group is either
+		// read or reported given up, never skipped as behind the live edge.
 		let subscription =
-			Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(TIMEOUT),
-				max: Some(TIMEOUT),
-			})]);
+			Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let sub = kio::clock::timeout(TIMEOUT, setup.remote.track(&name).unwrap().subscribe(subscription))
 			.await
 			.expect("subscribe timeout")
@@ -1111,7 +1111,7 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 	let start = kio::clock::now();
 	let tasks: Vec<_> = tracks
 		.into_iter()
-		.map(|(track, mut sub)| {
+		.map(|(track, sub)| {
 			let payload = payload.clone();
 			tokio::spawn(async move {
 				let inflight = Arc::new(tokio::sync::Semaphore::new((INFLIGHT / payload.len()).max(1)));
@@ -1134,33 +1134,74 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 						track
 					}
 				});
+				// Read in key order, which reports each group the subscriber gives up on, so its
+				// in-flight permit returns even when the group is never handed out.
+				let mut sub = sub.ordered();
 				let mut latency = Vec::with_capacity(rounds);
-				for _ in 0..rounds {
-					let mut group = next_group(&mut sub).await;
-					let read = kio::clock::timeout(TIMEOUT, group.read_frame())
-						.await
-						.expect("frame timed out");
-					let sent = sent.lock().unwrap().remove(&group.start).expect("written");
-					match read {
-						Ok(Some(frame)) => {
-							assert_eq!(frame.payload.len(), payload.len());
-							latency.push(sent.elapsed());
+				// Frames given up as `Old`: they landed after the read passed them, which costs a
+				// frame without any eviction.
+				let mut old = 0;
+				let mut resolved = 0;
+				while resolved < rounds {
+					let item = match kio::clock::timeout(TIMEOUT, sub.next_item()).await {
+						Ok(item) => item,
+						Err(_) => {
+							// Name what never resolved: a group neither handed out nor reported given up.
+							let mut keys: Vec<_> = sent.lock().unwrap().keys().copied().collect();
+							keys.sort();
+							panic!("track {} timed out with groups {keys:?} unresolved", sub.name());
 						}
-						// The stuck window evicted the group's stream, and it is not fetched again.
-						Err(moq_net::Error::Evicted) => {}
-						other => panic!("group {} ended with {other:?}", group.start),
 					}
-					inflight.add_permits(1);
+					.expect("group")
+					.expect("track ended");
+					match item {
+						moq_net::track::Item::Group(mut group) => {
+							let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+								.await
+								.expect("frame timed out");
+							let sent = sent.lock().unwrap().remove(&group.start).expect("written");
+							match read {
+								Ok(Some(frame)) => {
+									assert_eq!(frame.payload.len(), payload.len());
+									latency.push(sent.elapsed());
+								}
+								// The stuck window evicted the group's stream after it was handed out.
+								Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => {}
+								// A newer group superseded it while its frame was still arriving.
+								Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => old += 1,
+								other => panic!("group {} ended with {other:?}", group.start),
+							}
+							resolved += 1;
+							inflight.add_permits(1);
+						}
+						// Groups the subscriber gave up on without handing them out: lost, and
+						// their permits return so the writer keeps offering its load.
+						moq_net::track::Item::Gap { range, error, .. } => {
+							let mut sent = sent.lock().unwrap();
+							for key in range {
+								sent.remove(&key).expect("written");
+								if matches!(error, moq_net::Error::Stream(moq_net::StreamError::Old)) {
+									old += 1;
+								}
+								resolved += 1;
+								inflight.add_permits(1);
+							}
+						}
+						_ => unreachable!("an item this benchmark predates"),
+					}
 				}
 				// Keep the track open until every group is read.
 				drop(writer.await.unwrap());
-				latency
+				(latency, old)
 			})
 		})
 		.collect();
 	let mut latency = Vec::with_capacity(rounds * cell.streams);
+	let mut old = 0;
 	for task in tasks {
-		latency.extend(task.await.unwrap());
+		let (delivered, superseded) = task.await.unwrap();
+		latency.extend(delivered);
+		old += superseded;
 	}
 	let elapsed = start.elapsed();
 	latency.sort();
@@ -1170,7 +1211,11 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 			credit.evicted, 0,
 			"evicted a stream whose incomplete units fit the window"
 		);
-		assert_eq!(latency.len(), rounds * cell.streams, "lost a frame without an eviction");
+		assert_eq!(
+			latency.len() + old,
+			rounds * cell.streams,
+			"lost a frame without an eviction or a newer group superseding it"
+		);
 	}
 	assert!(!latency.is_empty(), "eviction starved every frame");
 	Measured {
@@ -1197,10 +1242,9 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 /// evicted a stream. The publisher is a stock server, so its send window bounds what is in
 /// flight as it would in production. Run by nightly.
 ///
-/// Cells whose units overcommit the window are skipped, each printed with [`OVERCOMMITTED`]
-/// as the reason. They should keep their offered load and report what eviction cost them, but
-/// the reader abandons a group without handing it out, so its in-flight credit never returns
-/// and the track's writer stalls, until it reads the gaps `track::Ordered` reports.
+/// Cells whose units overcommit the window keep their offered load and report what eviction
+/// cost them: each reader reads through `track::Ordered`, whose gaps return the in-flight
+/// credit of groups the subscriber gave up on without handing them out.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "release benchmark, run by nightly"]
 async fn benchmark_receive_windows() {
@@ -1234,23 +1278,14 @@ async fn benchmark_receive_windows() {
 			follow: true,
 			..default
 		}));
-	let (cells, skipped): (Vec<_>, Vec<_>) = cells.partition(Cell::fits);
-	for cell in skipped {
-		// Not stdout: the nightly report reads every line after the table's header as a row.
-		eprintln!(
-			"skipped {} cell, {} streams of {} B frames over a {} MiB window: {OVERCOMMITTED}",
-			cell.axis,
-			cell.streams,
-			cell.frame,
-			cell.window >> 20,
-		);
-	}
 	let paths = [
 		("loopback", None, BENCH_BYTES),
 		("bufferbloat", Some(bufferbloat(BENCH_BLOAT.0)), BENCH_BLOAT.1),
 	];
+	// `reader` names how tracks are read, so a change to it starts a new nightly series rather
+	// than reading as a transport regression.
 	println!(
-		"path,axis,streams,frame,window_mib,stream_window,peak_bytes,mib_per_s,p50_ms,p99_ms,delivered_frames,evicted_streams,overflowed_packets"
+		"path,axis,streams,frame,window_mib,stream_window,reader,peak_bytes,mib_per_s,p50_ms,p99_ms,delivered_frames,evicted_streams,overflowed_packets"
 	);
 	for (cell, (path, profile, bytes)) in cells
 		.into_iter()
@@ -1277,7 +1312,7 @@ async fn benchmark_receive_windows() {
 		let evicted = median(runs.iter().map(|run| run.evicted as f64).collect());
 		let overflowed = median(runs.iter().map(|run| run.overflowed as f64).collect());
 		println!(
-			"{path},{},{},{},{},{},{peak:.0},{:.0},{:.2},{:.2},{delivered},{evicted},{overflowed}",
+			"{path},{},{},{},{},{},ordered,{peak:.0},{:.0},{:.2},{:.2},{delivered},{evicted},{overflowed}",
 			cell.axis,
 			cell.streams,
 			cell.frame,
@@ -1452,14 +1487,18 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	let mut group = next_group(&mut sub).await;
 	let mut caught_up = None;
 	let mut lag = Vec::new();
-	while let Some(frame) = kio::clock::timeout(TIMEOUT, group.read_frame())
+	// A lite-06 copy carries no frame timestamps, so match each frame to its send time by
+	// position: the one group's frames arrive in the order they were written.
+	let mut index = 0;
+	while kio::clock::timeout(TIMEOUT, group.read_frame())
 		.await
 		.expect("live frame timed out")
 		.expect("live frame")
+		.is_some()
 	{
 		let now = kio::clock::now();
-		let index = (frame.timestamp.as_millis().unwrap() / LIVE_PERIOD.as_millis()) as usize;
 		let behind = now - sent.lock().unwrap()[index];
+		index += 1;
 		if caught_up.is_none() && behind < PEER_DELAY + LIVE_PERIOD * 2 {
 			caught_up = Some(now - subscribed);
 		}

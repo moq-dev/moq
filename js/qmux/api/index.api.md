@@ -8,6 +8,7 @@ export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBuff
 }
 
 export interface BidirectionalStream extends WebTransportBidirectionalStream {
+	readonly readable: ReceiveStream;
 	readonly writable: SendStream;
 }
 
@@ -21,9 +22,8 @@ export interface Config {
 	streamReceiveWindow?: bigint;
 }
 
-export interface KeepAlive {
-	hard: Duration;
-	soft: Duration;
+export interface ReceiveStream extends ReadableStream<Uint8Array> {
+	readonly resetSignal: AbortSignal;
 }
 
 export interface SendStream extends WritableStream<Uint8Array> {
@@ -59,8 +59,8 @@ export class Session implements WebTransport {
 		datagrams: {};
 	}>;
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
-	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	keepAlive(config: KeepAlive): void;
+	readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
+	get probes(): boolean;
 	get protocol(): string;
 	readonly ready: Promise<void>;
 	get reliability(): "reliable-only";

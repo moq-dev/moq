@@ -214,15 +214,16 @@ export class Producer<T> {
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 
-		if (abort) this.#group?.abort(abort);
-		else this.#group?.finish();
-		this.#group = undefined;
-
-		if (abort) this.#track.abort(abort);
-		else {
+		if (abort) {
+			// The track's abort ends the open group with `abort` first, so its readers see the cause.
+			this.#track.abort(abort);
+			this.#group?.abort();
+		} else {
+			this.#group?.finish();
 			this.#track.finish();
 			this.#track.close();
 		}
+		this.#group = undefined;
 	}
 }
 

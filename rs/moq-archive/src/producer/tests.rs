@@ -44,7 +44,7 @@ fn ms(ms: u64) -> Timestamp {
 /// Write a whole group of `(pts, payload)` frames, which starts at its first frame's pts.
 fn group(track: &track::Producer, frames: &[(u64, &str)]) {
 	let ((pts, payload), rest) = frames.split_first().expect("a group holds a frame");
-	let mut group = track.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+	let mut group = track.append_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	for (pts, payload) in rest {
 		group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	}
@@ -190,19 +190,36 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 }
 
 /// A group created below one already stored is a gap, and never stalls the groups after it: the
-/// recorder reads in key order, and a local track owes nothing between the groups it holds.
+/// recorder reads in key order, and the publisher's handler names what it lacks between the
+/// groups it holds dropped.
 #[tokio::test(start_paused = true)]
 async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
+	// Held, so a group below the newest may still be created; it answers every miss as dropped.
+	let writer = video.requests();
+	let handler = writer.clone();
+	tokio::spawn(async move {
+		while let Ok(fill) = handler.requested_fill().await {
+			fill.drop_groups(fill.start().group..fill.end());
+		}
+	});
+	let group = |frames: &[(u64, &str)]| {
+		let ((pts, payload), rest) = frames.split_first().unwrap();
+		let mut group = writer.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		for (pts, payload) in rest {
+			group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		}
+		group.finish().unwrap();
+	};
 	let config = config().with_flush(SECOND);
 	let task = spawn(&store, &broadcast, config);
 	subscribed(&video).await;
 
-	group(&video, &[(0, "a")]);
-	group(&video, &[(2000, "c")]);
-	group(&video, &[(3000, "d")]);
+	group(&[(0, "a")]);
+	group(&[(2000, "c")]);
+	group(&[(3000, "d")]);
 	settle().await;
 	// Nothing waits on 1000, so every group is stored within the flush.
 	sleep(SECOND + SECOND / 2).await;
@@ -214,7 +231,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	);
 
 	// A group below the stored ones arrives too late and stays a gap.
-	group(&video, &[(1000, "b")]);
+	group(&[(1000, "b")]);
 	let _video = video.finish().unwrap();
 	broadcast.close();
 	finished(task).await;
@@ -275,7 +292,7 @@ async fn an_open_untimed_group_is_cut_at_each_flush() {
 	subscribed(&data).await;
 
 	let mut open = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
@@ -314,7 +331,7 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	subscribed(&data).await;
 
 	let mut open = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	for payload in ["b", "c", "d", "e"] {
 		settle().await;
@@ -327,7 +344,7 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	open.finish().unwrap();
 	settle().await;
 	sleep(2 * SECOND).await;
-	data.create_group(Frame::new(moq_net::Timestamp::unscaled(1), "f"))
+	data.append_group(Frame::new(moq_net::Timestamp::unscaled(1), "f"))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -360,7 +377,7 @@ async fn an_idle_track_is_flushed_within_the_bound() {
 	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
 	subscribed(&video).await;
 
-	let mut open = video.create_group(Frame::new(ms(0), "a")).unwrap();
+	let mut open = video.append_group(Frame::new(ms(0), "a")).unwrap();
 	settle().await;
 	sleep(SECOND / 2).await;
 	assert!(objects(&store, "video", true).await.is_empty());
@@ -394,9 +411,9 @@ async fn a_restart_mid_group_loses_and_duplicates_nothing() {
 	subscribed(&video).await;
 	subscribed(&data).await;
 
-	let mut timed_group = video.create_group(Frame::new(ms(0), "a")).unwrap();
+	let mut timed_group = video.append_group(Frame::new(ms(0), "a")).unwrap();
 	let mut untimed_group = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	timed_group.write_frame(Frame::new(ms(100), "b")).unwrap();
 	untimed_group
@@ -527,7 +544,7 @@ async fn track_names_stay_one_segment_through_a_resume() {
 	for track in &tracks {
 		subscribed(track).await;
 		track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "x"))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "x"))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -592,6 +609,57 @@ async fn a_dvr_prunes_superseded_objects_after_its_window_and_grace() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dvr_keeps_the_last_media_and_its_late_end_across_restart() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let dvr = Dvr::new(2 * SECOND, SECOND);
+	let config = config().with_flush(SECOND).with_dvr(dvr);
+	let task = spawn(&store, &broadcast, config.clone());
+	subscribed(&video).await;
+
+	group(&video, &[(0, "old")]);
+	sleep(2 * SECOND).await;
+	let open = video.append_group(Frame::new(ms(1000), "a")).unwrap();
+	sleep(2 * SECOND).await;
+	let media = format!("video/{}", key(1000, 0));
+	let bytes = get(&store, &media).await.unwrap();
+	open.finish_at(1250).unwrap();
+
+	let retained = [key(1000, 0), key(1000, 1)];
+	sleep(4 * SECOND).await;
+	let stored = objects(&store, "video", true).await;
+	assert!(stored.keys().eq(&retained));
+	assert_eq!(get(&store, &media).await.unwrap(), bytes);
+	assert!(stored[&retained[1]].is_end_only());
+	assert_eq!(stored[&retained[1]].entries[0].end, Some(1250));
+
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	store.inner().take();
+	let task = spawn(&store, &broadcast, config);
+	sleep(4 * SECOND).await;
+	assert!(objects(&store, "video", true).await.keys().eq(&retained));
+	assert!(
+		!store
+			.inner()
+			.take()
+			.iter()
+			.any(|op| matches!(op, crate::mock::Op::Put(_)))
+	);
+
+	group(&video, &[(2000, "b")]);
+	sleep(5 * SECOND).await;
+	let stored = objects(&store, "video", true).await;
+	assert!(stored.keys().eq(&[key(2000, 0)]));
+	assert_eq!(contents(&stored), [[(2000, vec!["2000/b".to_string()])]]);
+
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_track_added_mid_recording_is_recorded() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
@@ -630,7 +698,9 @@ async fn a_datagram_track_is_not_recorded() {
 		.unwrap();
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&video).await;
-	datagrams.append(ms(0), "datagram").unwrap();
+	datagrams
+		.write(moq_net::datagram::Datagram::new(ms(0), "datagram"))
+		.unwrap();
 	group(&video, &[(0, "a")]);
 	settle().await;
 	datagrams.finish();
@@ -654,7 +724,7 @@ async fn markers_wait_for_the_listing_to_end() {
 	subscribed(&audio).await;
 
 	group(&video, &[(0, "a")]);
-	let mut last = video.create_group(Frame::new(ms(1000), "b")).unwrap();
+	let mut last = video.append_group(Frame::new(ms(1000), "b")).unwrap();
 	last.write_frame(Frame::new(ms(1100), "c")).unwrap();
 	// A mid-group end: frames 0 and 1 of group 1000.
 	video.finish_at(Position::new(1000, 2)).unwrap();
@@ -892,7 +962,11 @@ async fn a_failed_put_fails_the_recording() {
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
-		.put_info("video", &Info::new(0, Some(Timescale::MILLI)).unwrap())
+		.put_info(
+			"video",
+			&Info::new(0, Some(Timescale::MILLI)).unwrap(),
+			object_store::PutMode::Create,
+		)
 		.await
 		.unwrap();
 	store.inner().fail_lists();
@@ -948,4 +1022,65 @@ async fn a_stalled_put_holds_only_its_track() {
 	finished(task).await;
 	assert_eq!(objects(&store, "video", true).await.len(), 1);
 	assert!(complete(&store).await);
+}
+
+/// On a store without conditional create, which refuses a missing key's GET rather than report it
+/// Not Found, an exclusive producer records and resumes, never rewriting the stored `.info`, while
+/// a create-only one fails rather than fall back.
+#[tokio::test(start_paused = true)]
+async fn an_exclusive_producer_records_and_resumes_without_conditional_create() {
+	let store = store();
+	store.inner().no_create().deny_missing();
+	// Shares the objects but reports a missing key as Not Found.
+	let view = Store::new(store.inner().fork(), "rec");
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	group(&video, &[(0, "a")]);
+
+	let err = spawn(&store, &broadcast, config()).await.unwrap().unwrap_err();
+	assert!(matches!(err, Error::Store(_)), "{err}");
+	assert!(keys(&store).await.is_empty());
+
+	let config = config().with_flush(SECOND).with_exclusive(true);
+	let task = spawn(&store, &broadcast, config.clone());
+	settle().await;
+	sleep(SECOND).await;
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	assert_eq!(
+		keys(&store).await,
+		["video/.info".to_string(), format!("video/{}", key(0, 0))]
+	);
+
+	// A member a newer writer added survives the resume.
+	let info = br#"{"version":2,"priority":0,"timescale":1000,"added":true}"#;
+	let info_path = object_store::path::Path::from("rec/video/.info");
+	store
+		.inner()
+		.fork()
+		.put(&info_path, info.to_vec().into())
+		.await
+		.unwrap();
+
+	group(&video, &[(1000, "b")]);
+	let task = spawn(&store, &broadcast, config);
+	settle().await;
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(0, 0), key(1000, 0)]);
+	let frames: Vec<String> = contents(&stored)
+		.into_iter()
+		.flatten()
+		.flat_map(|(_, frames)| frames)
+		.collect();
+	assert_eq!(frames, ["0/a", "1000/b"]);
+	assert_eq!(get(&view, "video/.info").await.unwrap(), &info[..]);
+	assert_eq!(
+		end(&view, "video").await,
+		Some(End::Finish(At { group: 1001, frame: 0 }))
+	);
+	assert!(complete(&view).await);
 }

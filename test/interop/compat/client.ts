@@ -24,6 +24,10 @@ const micros = (timestamp: unknown): number =>
 	typeof timestamp === "number" ? timestamp : Math.floor((timestamp as { asMicros(): number }).asMicros());
 type TimestampMicros = Parameters<typeof Moq.Time.Timestamp.fromMicros>[0];
 
+// The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
+const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??
+	(Moq as unknown as { Error: typeof Moq.Errors }).Error) as typeof Moq.Errors;
+
 // Group completion was renamed after @moq/net 0.4.7. Select the installed API
 // once before connecting, so the same client can publish with either package.
 const groupMethods = Moq.Group.Producer.prototype as { finish?: () => void; close?: () => void };
@@ -55,7 +59,7 @@ async function catalog<T>(bc: Moq.Broadcast.Consumer, pick: (root: Catalog.Root)
 			}
 		} catch (err) {
 			// The relay resets a group a newer snapshot supersedes; resync from the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 }
@@ -89,7 +93,7 @@ async function video(bc: Moq.Broadcast.Consumer, [name, config]: [string, Catalo
 			}
 		} catch (err) {
 			// The relay resets a group a newer one supersedes; move on to the next.
-			if (!(err instanceof Moq.Error.Stream)) throw err;
+			if (!(err instanceof Errors.Stream)) throw err;
 		}
 	}
 	throw new Error("no frame data received");

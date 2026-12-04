@@ -1,6 +1,8 @@
 # `@moq/watch`
 
 ```ts
+import { Catalog } from "@moq/msf";
+
 export namespace Audio {
 	export class Decoder {
 		constructor(props: Audio.DecoderProps);
@@ -338,4 +340,6 @@ export namespace Video {
 }
 
 export function assets(url: string | URL): void;
+
+export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

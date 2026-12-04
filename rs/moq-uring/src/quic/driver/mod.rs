@@ -10,6 +10,7 @@
 //! driver task per connection.
 
 mod connection;
+pub mod datagram;
 mod endpoint;
 pub mod recv;
 pub mod send;
@@ -88,12 +89,14 @@ impl From<kuic::connection::Error> for Error {
 /// The endpoint-wide configuration: how connection ids are minted, the reset key, and what to
 /// serve.
 pub(crate) fn endpoint_config(
-	shard: Option<moq_sock::shard::Shard>,
+	shard: Option<kuic_sock::shard::Shard>,
 	reset_secret: Option<[u8; 32]>,
 	server: Option<kuic::server::Config>,
+	provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 ) -> kuic::endpoint::Config {
 	let mut config = kuic::endpoint::Config::default();
 	config.server = server;
+	config.provider = provider;
 	// The random ids below validate a predecessor's too, so the reset reaches them.
 	config.reset_secret = reset_secret;
 	// The steering filter recognizes short headers by their fixed bit.
@@ -148,7 +151,6 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	let mut transport = kuic::transport::Config::default();
 	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
-	transport.ping_interval = config.ping_interval;
 	// Our defaults where the caller set none, rather than kuic's; the rate caps pass through.
 	transport.limits = config.limits;
 	let limits = &mut transport.limits;
@@ -158,10 +160,7 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	limits.send_window = limits.send_window.or(NonZeroU64::new(SEND_WINDOW.into()));
 	transport.datagram.receive_buffer = Some(DATAGRAM_WINDOW);
 	transport.datagram.send_buffer = DATAGRAM_WINDOW;
-	// kuic probes by default; the 1200-byte floor reaches every path.
-	if !config.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = config.mtu_discovery;
 	transport.congestion = config.congestion.clone();
 	// A value that cannot go on the wire is an error: clamping it would ignore what was set.
 	transport.validate()?;

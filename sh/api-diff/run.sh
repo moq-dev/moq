@@ -247,6 +247,9 @@ js() {
     uv run --no-project python sh/js/install.py frozen >&2
     # Not local: the trap runs after a failure has unwound this function's locals.
     checkout=$out/js/checkout
+    # A run killed before its trap leaves the worktree registered, as on a
+    # persistent runner, which would refuse this add.
+    git worktree prune
     git worktree add --detach "$checkout" "$base" >&2
     trap 'git worktree remove --force "$checkout"' EXIT
     (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2

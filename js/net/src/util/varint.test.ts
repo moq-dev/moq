@@ -9,6 +9,7 @@ import {
 	peekQuic,
 	readLeadingOnes,
 	readQuic,
+	split,
 	writeLeadingOnes,
 	writeQuic,
 } from "./varint.ts";
@@ -48,4 +49,19 @@ test("Both formats round-trip the 2^30, 2^53, 2^62, and 2^64 boundaries", () => 
 		expect(new U64(parts.hi, lo)).toEqual(v);
 		expect(Varint.decodeLeadingOnes(Varint.encodeLeadingOnes(value))[0]).toBe(value);
 	}
+});
+
+// A BigInt within one half takes its own path; each side of the 2^32 and 2^64 edges splits as a
+// number does.
+test("split halves a BigInt as it does a number", () => {
+	for (const value of [0n, 2n ** 32n - 1n, 2n ** 32n, 2n ** 53n - 1n]) {
+		const lo = split(value);
+		const hi = parts.hi;
+		expect([split(Number(value)), parts.hi]).toEqual([lo, hi]);
+		expect((BigInt(hi) << 32n) | BigInt(lo)).toBe(value);
+	}
+	expect(split(2n ** 64n - 1n)).toBe(0xffff_ffff);
+	expect(parts.hi).toBe(0xffff_ffff);
+	expect(() => split(2n ** 64n)).toThrow(/exceeds 64 bits/);
+	expect(() => split(-1n)).toThrow(/negative/);
 });

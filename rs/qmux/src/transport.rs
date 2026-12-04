@@ -80,5 +80,7 @@ pub use stream::Stream;
 pub(crate) use stream::build as build_stream_session;
 
 mod websocket;
+#[cfg(test)]
+pub(crate) use websocket::Ping;
 // Named only in `Driver<WsTransport<_>>`, so a caller can hold or wrap a WebSocket driver.
 pub use websocket::WsTransport;

@@ -391,7 +391,7 @@ pub(crate) fn origin() -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::default();
 	config.proxy = true;
 	let (producer, driver) = moq_net::origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	producer
 }
 
@@ -436,18 +436,18 @@ impl Link {
 		let sessions = tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -484,18 +484,18 @@ impl Link {
 		let sessions = tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -641,42 +641,36 @@ pub(crate) fn within(max: std::time::Duration) -> moq_net::track::Subscription {
 }
 
 /// A group a test writes, created on its track by its first frame and keyed by that frame's
-/// timestamp: out of order with [`Self::new`], or skipping what it passes with [`Self::appending`].
+/// timestamp: appended with [`Self::new`], or out of order through a fill handler with
+/// [`Self::creating`].
 pub(crate) struct Lazy {
 	track: moq_net::track::Producer,
 	group: Option<moq_net::group::Producer>,
-	open: crate::container::writer::Open,
+	requests: Option<moq_net::track::Requests>,
 }
 
 impl Lazy {
-	/// A group on `track` that `create_group` makes with its first frame.
+	/// A group that `append_group` makes on `track` with its first frame, skipping every start it passes.
 	pub(crate) fn new(track: &moq_net::track::Producer) -> Self {
 		Self {
 			track: track.clone(),
 			group: None,
-			open: crate::container::writer::Open::Create,
+			requests: None,
 		}
 	}
 
-	/// A group on `track` that `append_group` makes with its first frame.
-	pub(crate) fn appending(track: &moq_net::track::Producer) -> Self {
+	/// A group that `requests` creates on `track` with its first frame, at any start, leaving the
+	/// starts around it owed while a fill handler lives.
+	pub(crate) fn creating(track: &moq_net::track::Producer, requests: &moq_net::track::Requests) -> Self {
 		Self {
-			open: crate::container::writer::Open::Append,
-			..Self::new(track)
-		}
-	}
-
-	/// A group on `track` that follows the newest group with nothing between, created out of order.
-	pub(crate) fn following(track: &moq_net::track::Producer) -> Self {
-		Self {
-			open: crate::container::writer::Open::Follow,
+			requests: Some(requests.clone()),
 			..Self::new(track)
 		}
 	}
 
 	/// Where a container writes this group's frames.
 	pub(crate) fn writer(&mut self) -> crate::container::Writer<'_> {
-		crate::container::Writer::opening(&self.track, &mut self.group, self.open)
+		crate::container::Writer::creating(&self.track, &mut self.group, self.requests.as_ref())
 	}
 
 	/// Write a frame, creating the group with it when it is the first.
@@ -701,8 +695,8 @@ impl Lazy {
 		self.into_inner().finish_at(end)
 	}
 
-	pub(crate) fn abort(self, err: moq_net::Error) -> moq_net::Result<()> {
-		self.into_inner().abort(err)
+	pub(crate) fn abort(self) {
+		self.into_inner().abort()
 	}
 }
 

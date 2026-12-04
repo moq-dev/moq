@@ -30,6 +30,8 @@ client = [
     "dep:tracing",
     "dep:rand",
 ]
+# Run the lease driver on kio's deterministic simulator when one is active.
+test-support = ["client", "kio/sim"]
 # Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
 fuzz = []
 # The reference auth server behind `moq auth serve`: the policy a relay held, on axum.

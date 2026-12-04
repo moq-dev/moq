@@ -917,17 +917,21 @@ test("a compact subgroup stream's later objects carry sparse timestamp ID deltas
 });
 
 test("a group whose key no timestamp holds is refused, not the track", async () => {
-	const { subscriber, track } = await subscribeTrack({ properties: { timescale: Timescale.MICRO } });
-	const reader = new Reader(undefined, encodeStamped([]), VERSION);
-	const stop = spyOn(reader, "stop");
+	for (const properties of [{ timescale: Timescale.MICRO }, {}]) {
+		const { subscriber, track } = await subscribeTrack({ properties });
+		const reader = new Reader(undefined, encodeStamped([]), VERSION);
+		const stop = spyOn(reader, "stop");
 
-	await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
+		await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
 
-	expect(stop).toHaveBeenCalledTimes(1);
-	expect(stop.mock.calls[0][0]).toBeInstanceOf(RangeError);
-	expect(track.closed.peek()).toBeUndefined();
-	stop.mockRestore();
-	track.close();
+		expect(stop).toHaveBeenCalledTimes(1);
+		const err = stop.mock.calls[0][0];
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	}
 });
 
 test("a Prior Group ID Gap skips the keys just below its group", async () => {

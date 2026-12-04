@@ -679,7 +679,7 @@ mod tests {
 		assert!(!stats.ready());
 		assert_eq!(stats.subscriptions.load(Ordering::Relaxed), 1);
 		assert_eq!(stats.subscriptions_established.load(Ordering::Relaxed), 0);
-		failed.abort(moq_net::Error::Lagged).unwrap();
+		failed.abort();
 		let complete = track
 			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(1).unwrap(),
@@ -1081,7 +1081,7 @@ mod tests {
 			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), header(1)))
 			.unwrap();
 		wait_for(&stats.frames_recv, 2).await;
-		group.abort(moq_net::Error::Lagged).unwrap();
+		group.abort();
 
 		// Groups 2 and 3 land intact, then the publisher is done.
 		write_group(&mut track, 2);

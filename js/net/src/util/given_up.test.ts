@@ -63,7 +63,7 @@ test("an aborted group ends a parked write with its error", async () => {
 	const givenUp = new GivenUp(group);
 	const parked = givenUp.write(() => new Promise(() => {}));
 	const failed = new Error("upstream failed");
-	producer.abort(failed);
+	hooks.abortGroup(producer, failed);
 	expect(await parked).toBe(failed);
 	givenUp.close();
 });

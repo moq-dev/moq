@@ -36,6 +36,18 @@ pub mod window;
 
 pub use timed::Timed;
 
+// Reads take `&mut self`, so their reused key buffers must not cost a reader its `Sync`.
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<stream::Consumer<serde_json::Value>>();
+	assert_sync::<stream::Decoder<serde_json::Value>>();
+	assert_sync::<window::Consumer<serde_json::Value>>();
+	assert_sync::<window::Decoder<serde_json::Value>>();
+	assert_sync::<window::Group<'static, serde_json::Value>>();
+	assert_sync::<snapshot::Consumer<serde_json::Value>>();
+	assert_sync::<snapshot::Decoder<serde_json::Value>>();
+};
+
 /// Test support for the codec bench, enabled by the `bench` feature: the merge-patch diff.
 #[cfg(feature = "bench")]
 pub mod bench {

@@ -64,7 +64,7 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 			await unreliable.info();
 			while (datagrams.priority.peek() === undefined) await datagrams.priority.changed();
 			for (const [i, payload] of [new Uint8Array(100).fill(4), new Uint8Array(100).fill(8)].entries()) {
-				datagrams.append(Timestamp.unscaled(i), payload);
+				datagrams.write({ timestamp: Timestamp.unscaled(i), payload: payload });
 				expect((await unreliable.recv())?.payload).toEqual(payload);
 			}
 			unreliable.close();

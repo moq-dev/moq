@@ -47,12 +47,12 @@ final class SmokeTests: XCTestCase {
         let producer = try request.accept()
         XCTAssertEqual(try producer.priority(), 12)
         XCTAssertFalse(try stream.demand().wanted)
-        try producer.insert(Datagram(sequence: 7, timestamp: .unscaled(7), payload: Data("seven".utf8)))
+        try producer.write(Data("seven".utf8), timestamp: .unscaled(7))
         let datagram = try await consumer.recv()
-        XCTAssertEqual(datagram?.sequence, 7)
+        XCTAssertEqual(datagram?.timestamp, .unscaled(7))
         XCTAssertEqual(datagram?.payload, Data("seven".utf8))
-        // A scale-less datagram's unscaled timestamp names the sequence it writes at.
-        XCTAssertEqual(try producer.append(Data("nine".utf8), timestamp: .unscaled(9)), 9)
+        // A scale-less datagram's key is its bare unscaled timestamp.
+        try producer.write(Data("nine".utf8), timestamp: .unscaled(9))
         let nine = try await consumer.recv()
         XCTAssertEqual(nine?.timestamp, .unscaled(9))
         consumer.cancel()
@@ -80,21 +80,21 @@ final class SmokeTests: XCTestCase {
         try other.close()
     }
 
-    func testStreamAbortPreservesProtocolDetails() async throws {
+    func testGroupAbortReachesAReaderAsAStreamCancel() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "errors")
         let producer = try track.appendGroup(Data(), timestamp: .unscaled(0))
         let consumer = try broadcast.consume()
         let group = try await consumer.fetchGroup(name: "errors", start: 0)
-        try producer.abort(errorCode: 404)
+        try producer.abort()
         do {
             _ = try await group.readFrame()
             XCTFail("expected a protocol error")
         } catch let error as MoqError {
             let details = try XCTUnwrap(error.protocolError)
             XCTAssertEqual(details.scope, .stream)
-            XCTAssertEqual(details.code, 468)
-            XCTAssertEqual(details.kind, .app)
+            XCTAssertEqual(details.code, 1)
+            XCTAssertEqual(details.kind, .cancel)
         }
     }
 
@@ -540,7 +540,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertNotNil(firstBroadcast)
 
         let camera = try Identity.parse(text: "camera")
-        let second = try origin.route(path: "identity", identity: camera, epoch: 1)
+        let second = try origin.route(path: "identity", identity: StableIdentity(id: camera, epoch: 1))
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
@@ -592,7 +592,7 @@ final class SmokeTests: XCTestCase {
         let request = try XCTUnwrap(requested)
         XCTAssertEqual(try request.path, "live/cam")
         let served = try request.route(hidden: true)
-        XCTAssertEqual(served.identity, dynamic.identity)
+        XCTAssertNotEqual(served.identity, dynamic.identity)
         let broadcast = served.broadcast
         XCTAssertTrue(broadcast === served.broadcast)
         // Only announcing answers the requester.
@@ -986,7 +986,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertNil(frame.timestamp.scale)
         XCTAssertNil(consumer.info().timescale)
         // A group's frames carry that group's key, and only it.
-        let group = try track.createGroup(Data("grouped".utf8), timestamp: .unscaled(1))
+        let group = try track.appendGroup(Data("grouped".utf8), timestamp: .unscaled(1))
         XCTAssertThrowsError(try group.writeFrame(Data("other".utf8), timestamp: .unscaled(2)))
         try group.finish()
         let grouped = try await consumer.readFrame()
@@ -1120,13 +1120,13 @@ final class SmokeTests: XCTestCase {
     func testSparseGroupsAndKnownEnd() throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "sparse")
-        let group = try track.createGroup(Data(), timestamp: .unscaled(2))
+        let group = try track.appendGroup(Data(), timestamp: .unscaled(2))
         XCTAssertEqual(group.start, 2)
         try group.finish()
 
         try track.finish(at: 5)
-        try track.createGroup(Data(), timestamp: .unscaled(4)).finish()
-        XCTAssertThrowsError(try track.createGroup(Data(), timestamp: .unscaled(5)))
+        try track.appendGroup(Data(), timestamp: .unscaled(4)).finish()
+        XCTAssertThrowsError(try track.appendGroup(Data(), timestamp: .unscaled(5)))
         try track.finish()
         try broadcast.close()
     }
@@ -1247,7 +1247,10 @@ final class SmokeTests: XCTestCase {
         let catalog = try XCTUnwrap(nextCatalog)
         let rendition = try XCTUnwrap(catalog.video["camera"])
 
-        let decoder = try await Video.Consumer.subscribe(broadcast: consumer, id: "camera", rendition: rendition)
+        let delay = Delay(min: nil, max: nil)
+        let output = Video.DecoderOutput(delay: delay, backend: .software)
+        let decoder = try await Video.Consumer.subscribe(
+            broadcast: consumer, id: "camera", rendition: rendition, output: output)
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {

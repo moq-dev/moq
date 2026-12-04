@@ -24,11 +24,11 @@ import * as Container from "@moq/hang/container";
 import { type Group, Time, Track } from "@moq/net";
 import { Derived, Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync";
-import { Backpressure, holeWait } from "./buffer";
-import { frameDuration } from "./config";
-import { maxDelay as audioMaxDelay, bound, ringHold, target } from "./latency";
-import { AudioRingBuffer } from "./ring-buffer";
+import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
+import { Backpressure, holeWait } from "./buffer.ts";
+import { frameDuration } from "./config.ts";
+import { maxDelay as audioMaxDelay, bound, ringHold, target } from "./latency.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 /** An AudioWorklet render quantum, in frames. */
 export const QUANTUM = 128;
@@ -386,7 +386,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 				let group = groups.get(arrival.group);
 				if (!group) {
 					const from = skipped.get(arrival.group);
-					if (from !== undefined) track.skipGroups(BigInt(from), BigInt(arrival.group));
+					if (from !== undefined) hooks.skipTrackGroups(track, BigInt(from), BigInt(arrival.group));
 					// The recorded key, which a publisher's API can't open apart from its first frame's
 					// time, so the replay borrows the internal hook a relay's received copy uses.
 					group = hooks.createEmpty(track, BigInt(arrival.group));

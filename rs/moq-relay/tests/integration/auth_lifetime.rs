@@ -216,7 +216,7 @@ async fn spawn_relay_config(
 	let _ = rind_rustls::default_provider().install_default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 	// Opt in to lite-07 beside the defaults, so a client pinned to it can reach the AUTH stream.
-	config.version = moq_net::Versions::all()
+	config.version = moq_net::Versions::default()
 		.iter()
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
@@ -257,7 +257,7 @@ async fn spawn_ws_relay_with(
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	// Opt in to lite-07 beside the defaults, as `spawn_relay_config` does.
 	let mut listen = moq_tokio::listen::Config::default();
-	listen.version = moq_net::Versions::all()
+	listen.version = moq_net::Versions::default()
 		.iter()
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
@@ -453,7 +453,7 @@ async fn assert_open_until_closed(
 	let before = script.ends().len();
 	let mut closing = 0;
 	for session in sessions {
-		session.abort(moq_net::Error::Cancel);
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		closing += 1;
 	}
 	let ends = script.ends_at_least(before + closing, what).await;
@@ -654,7 +654,7 @@ async fn a_configured_token_is_the_connection_credential() {
 		let connect = seen.iter().find(|r| r.event == Event::Connect).expect("a connect");
 		assert_eq!(connect.token, setup, "{versions:?}");
 		assert_eq!(connect.query.as_deref(), query, "{versions:?}");
-		session.abort(moq_net::Error::Cancel);
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		relay.abort();
 	}
 }
@@ -710,7 +710,7 @@ async fn a_moved_tier_retags_the_live_session() {
 	// Each label's (active sessions, sent bytes, received bytes), from one report.
 	let labels = || {
 		let mut report = stats::Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		report
 			.sessions
 			.into_iter()
@@ -948,10 +948,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			}
 		};
 		assert!(
-			matches!(
-				err,
-				moq_net::Error::Unauthorized | moq_net::Error::Stream(moq_net::StreamError::Unauthorized)
-			),
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
 			"{scheme}: {err:?}"
 		);
 
@@ -1263,7 +1260,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 	}
 	clock.advance(Duration::from_secs(1));
 	let closed = kio::clock::wall();
-	clients[0].abort(moq_net::Error::Cancel);
+	clients[0].abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	script.ends_at_least(1, "first end").await;
 	let tally = observer.changed().await;
 	assert_eq!((tally.open, tally.ending), (1, 1));
@@ -1680,7 +1677,7 @@ async fn an_embedded_decider_admits_and_revokes() {
 	// The subscriber's lease reports the client's own close, so the revocation had
 	// not ended it.
 	let subscriber = decider.producers.lock().unwrap().remove(0);
-	sub_session.abort(moq_net::Error::Cancel);
+	sub_session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let (reason, _) = kio::clock::timeout(TIMEOUT, subscriber.closed())
 		.await
 		.expect("the subscriber's lease never ended");
@@ -1724,13 +1721,13 @@ async fn memory_sessions() -> (moq_net::Session, moq_net::Session, kio::Producer
 	config.protocol = Some(crate::memory::newest().alpn().to_string());
 	let (client, server) = moq_net::transport::memory::pair(config);
 
-	let now = moq_net::time::Instant::now();
+	let now = moq_net::clock::Instant::now();
 	let client = async {
 		let (session, driver) = moq_net::Client::new()
 			.connect(now, client)
 			.await
 			.expect("client handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		session
 	};
 	let driving = kio::Producer::new(true);
@@ -1741,7 +1738,7 @@ async fn memory_sessions() -> (moq_net::Session, moq_net::Session, kio::Producer
 			.await
 			.expect("server handshake");
 		tokio::spawn(async move {
-			let mut driver = std::pin::pin!(moq_net::time::run(driver));
+			let mut driver = std::pin::pin!(moq_net::clock::run(driver));
 			kio::wait(|waiter| {
 				std::task::ready!(gate.poll(waiter, |running| match **running {
 					true => std::task::Poll::Ready(()),
@@ -1957,7 +1954,7 @@ async fn a_late_decision_within_the_deadline_admits() {
 			.expect("client task")
 			.unwrap_or_else(|err| panic!("{timeout:?}: refused after {wait:?}: {err}"));
 		// Admitted, so the lease lives until the client's own close ends it.
-		connection.abort(moq_net::Error::Cancel);
+		connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let (reason, _) = kio::clock::timeout(TIMEOUT, lease.closed())
 			.await
 			.expect("the lease never ended");
@@ -2119,10 +2116,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			.await
 			.expect("withdrawn prefix stayed authorized");
 		assert!(
-			matches!(
-				ended,
-				Err(moq_net::Error::Unauthorized | moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
-			),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))),
 			"{scheme}: {:?}",
 			ended.as_ref().err()
 		);
@@ -2140,8 +2134,8 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 				.unwrap()
 				.is_some()
 		);
-		subscriber.abort(moq_net::Error::Cancel);
-		publisher.abort(moq_net::Error::Cancel);
+		subscriber.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		relay.abort();
 		let _ = relay.await;
 	}
@@ -2234,8 +2228,8 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	let reopened = attaches();
 	assert_eq!(reopened.len(), 2);
 	assert_ne!(reopened[0].event.auth(), reopened[1].event.auth());
-	publisher.abort(moq_net::Error::Cancel);
-	subscriber.abort(moq_net::Error::Cancel);
+	publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	subscriber.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	relay.abort();
 	let _ = relay.await;
 }

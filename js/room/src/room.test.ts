@@ -36,7 +36,7 @@ test("room restores the announce prefix and reconciles local identity changes", 
 				let update: Net.Announce.Event | undefined = {
 					prefix: Net.Path.from("room-a/bob/camera.hang"),
 					kind: "present",
-					route: { cost: 0n, available: true },
+					route: { cost: 0n, available: true, draining: false },
 				};
 				const stream = {
 					next: async () => {
@@ -59,11 +59,17 @@ test("room restores the announce prefix and reconciles local identity changes", 
 		const [bob] = FakeRemote.created;
 		expect(bob.camera.peek()).toBe(Net.Path.from("room-a/bob/camera.hang"));
 		expect(bob.screen.peek()).toBeUndefined();
+		identity.set(Net.Path.from("carol"));
+		await flush();
+		expect(Object.is(room.remotes.peek().get(Net.Path.from("bob")), bob)).toBe(true);
 		identity.set(Net.Path.from("bob"));
 		await flush();
-		expect(streams).toHaveLength(2);
+		expect(streams).toHaveLength(1);
 		expect(room.remotes.peek().size).toBe(0);
 		expect(bob.closed).toBe(true);
+		identity.set(Net.Path.from("alice"));
+		await flush();
+		expect(room.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
 	} finally {
 		room.close();
 	}

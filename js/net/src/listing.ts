@@ -1,8 +1,8 @@
 /**
  * A broadcast's track listing: the tracks it lists, reported to each reader in order.
  *
- * A track is listed while it is in the broadcast's table: created by its producer (a track of
- * groups until it aborts or is removed, a datagram track until it ends), or answered by a
+ * A track is listed while its producer holds it: created by its producer (a track of groups until
+ * it is released, aborted, or removed, a datagram track until it ends), or answered by a
  * {@link Lister}, as a session lists its peer's tracks. A track served only on request is never
  * listed, and listing never requests one.
  *
@@ -315,13 +315,16 @@ export class Listing {
 		}
 	}
 
-	/** Unlist the track `producer` created, as it ended, unless a later one took its name. */
-	unlistOwn(producer: track.Producer | datagram.Producer, datagrams = false) {
+	/**
+	 * Unlist the track `producer` created, as one that `finished` or left unfinished (by default,
+	 * as it ended), unless a later one took its name.
+	 */
+	unlistOwn(producer: track.Producer | datagram.Producer, datagrams = false, done?: boolean) {
 		const entry = this.#live.get(keyOf(producer.name, datagrams));
 		if (!entry?.own || entry.own.producer !== producer) return;
 		const own = entry.own;
 		entry.own = undefined;
-		if (!entry.answered) this.#remove(keyOf(producer.name, datagrams), finished(own));
+		if (!entry.answered) this.#remove(keyOf(producer.name, datagrams), done ?? finished(own));
 	}
 
 	/** Lister support; see {@link Lister}. */

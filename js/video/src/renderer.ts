@@ -80,7 +80,11 @@ export class Renderer {
 
 		this.#signals.run(this.#runSurface.bind(this));
 		this.#signals.run(this.#runResize.bind(this));
-		this.#signals.run(this.#runRender.bind(this));
+		this.#signals.run((effect) => {
+			const frame = effect.get(this.in.frame)?.clone();
+			effect.cleanup(() => frame?.close());
+			effect.run((draw) => this.#runRender(draw, frame));
+		});
 	}
 
 	#runSurface(effect: Effect): void {
@@ -202,7 +206,7 @@ export class Renderer {
 		}
 	}
 
-	#runRender(effect: Effect): void {
+	#runRender(effect: Effect, frame: VideoFrame | undefined): void {
 		const surface = effect.get(this.#surface);
 		if (!surface) {
 			this.#out.frame.update((current) => {
@@ -212,25 +216,19 @@ export class Renderer {
 			return;
 		}
 
-		const frame = effect.get(this.in.frame);
 		const presentation = effect.get(this.in.presentation);
 
 		// A resize clears the canvas, so paint again afterwards.
 		effect.get(this.in.display);
 
 		// Draw at the display's refresh rate. Always draw, even when paused, to show the last frame.
-		let animate: number | undefined = requestAnimationFrame(() => {
-			animate = undefined;
+		effect.animate(() => {
 			surface.draw(frame, presentation);
 
 			this.#out.frame.update((current) => {
 				current?.close();
 				return frame?.clone();
 			});
-		});
-
-		effect.cleanup(() => {
-			if (animate !== undefined) cancelAnimationFrame(animate);
 		});
 	}
 

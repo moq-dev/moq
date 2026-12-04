@@ -91,7 +91,8 @@ that path against the broadcast and publishes `alice.echo` there, with one
 `feedback.json` track reporting what each rendition was received and played
 under its catalog ID: frames, bytes, decoded, late, decode errors, stalls and
 stalled time, audio underruns, and the newest arrival, plus the PROBE
-round-trip time. It writes about once a second while someone subscribes, and
+round-trip time and receive-rate estimate the peer sends over PROBE, uptime, and the
+WebTransport loss counters the browser exposes. It writes about once a second while someone subscribes, and
 follows the catalog: a removed or moved section retracts the broadcast. Each
 player publishes its own broadcast, reporting only what it counted, so a second
 player on one connection that resolves the same feedback path, for any catalog,

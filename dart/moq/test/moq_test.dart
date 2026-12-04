@@ -61,27 +61,24 @@ void main() {
     final producer = request.accept(info: null);
     expect(producer.priority(), 12);
     expect(stream.demand().wanted(), isFalse);
-    producer.insert(
+    producer.write(
       datagram: Datagram(
-        sequence: 7,
         timestamp: Timestamp.unscaled(7),
         payload: utf8.encode('seven'),
       ),
     );
     final datagram = await consumer.recv().timeout(timeout);
-    expect(datagram?.sequence, 7);
     expect(datagram?.timestamp.scale, isNull);
     expect(datagram?.timestamp.value, 7);
     expect(datagram?.payload, utf8.encode('seven'));
-    // An unscaled timestamp names the sequence an append writes at.
-    expect(
-      producer.append(
+    // A scale-less datagram's key is its bare unscaled timestamp.
+    producer.write(
+      datagram: Datagram(
         timestamp: Timestamp.unscaled(9),
         payload: utf8.encode('nine'),
       ),
-      9,
     );
-    expect((await consumer.recv().timeout(timeout))?.sequence, 9);
+    expect((await consumer.recv().timeout(timeout))?.timestamp.value, 9);
     consumer.cancel();
     expect(await producer.priorityChanged(last: 12).timeout(timeout), isNull);
     producer.finish();
@@ -287,10 +284,10 @@ void main() {
     final track = broadcast.publishTrack(name: 'ends', info: null);
     Frame at(int key) =>
         Frame(payload: Uint8List(0), timestamp: Timestamp.unscaled(key));
-    track.createGroup(frame: at(10)).finishAt(end: 20);
+    track.appendGroup(frame: at(10)).finishAt(end: 20);
     // An end below the group's start is refused.
     expect(
-      () => track.createGroup(frame: at(30)).finishAt(end: 25),
+      () => track.appendGroup(frame: at(30)).finishAt(end: 25),
       throwsA(isA<MoqException>()),
     );
     track.finish();
@@ -991,7 +988,7 @@ void main() {
     expect(camera.isMinted(), isFalse);
     final second = origin.route(
       path: 'identity',
-      options: RouteOptions(identity: camera, epoch: 1),
+      options: RouteOptions(identity: StableIdentity(id: camera, epoch: 1)),
     );
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
@@ -1066,10 +1063,9 @@ void main() {
     final pending = origin.consume().request(path: 'live/cam');
     final request = (await dynamic.requested().timeout(timeout))!;
     expect(request.path(), 'live/cam');
-    // A hidden job route answers nobody until it announces, under the identity its
-    // claim lends.
+    // A hidden job route answers nobody until it announces, under its own identity.
     final served = request.route(options: RouteOptions(hidden: true));
-    expect(served.identity(), dynamic.identity());
+    expect(served.identity(), isNot(dynamic.identity()));
     served.announce();
     await pending.timeout(timeout);
     // Closing the job's broadcast ends its route.
@@ -1334,7 +1330,10 @@ void main() {
       broadcast: consumer,
       id: 'camera',
       catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(),
+      output: moq_video.DecoderOutput(
+        delay: Delay(max: null),
+        backend: moq_video.SoftwareDecoder(),
+      ),
     ).timeout(timeout);
 
     // Keep the encoder fed so the decoder sees frames after it joined.

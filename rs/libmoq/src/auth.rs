@@ -119,7 +119,7 @@ impl Auth {
 				changed = kio::wait(|waiter| watch.poll_changed(waiter)) => match changed {
 					Ok(grant) => grant,
 					// Nothing will change the grant again: the session closed, or failed.
-					Err(moq_net::Error::Cancel | moq_net::Error::Closed) => return Ok(()),
+					Err(moq_net::Error::Stream(moq_net::StreamError::Cancel) | moq_net::Error::Closed) => return Ok(()),
 					Err(err) => return Err(err.into()),
 				},
 			};
@@ -129,7 +129,7 @@ impl Auth {
 	fn grant_info(&self, id: Id, dst: &mut moq_grant) -> Result<(), Error> {
 		let record = self.grant.get(id).ok_or(Error::NotFound)?;
 		let expires = record.grant.as_ref().and_then(|grant| grant.expires);
-		let remaining = expires.map(|expires| expires.saturating_duration_since(moq_net::time::Instant::now()));
+		let remaining = expires.map(|expires| expires.saturating_duration_since(kio::clock::wall()));
 		*dst = moq_grant {
 			present: record.grant.is_some(),
 			publish: record.publish_views.as_ptr(),
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn moq_credential_answered(
 				tokio::select! {
 					biased;
 					// Only an error, once the handle's sender drops.
-					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Cancel)),
+					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 					answered = credential.answered() => answered.map_err(Error::from),
 				}
 			})
