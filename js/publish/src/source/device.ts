@@ -129,11 +129,10 @@ export class Device<Kind extends "audio" | "video"> {
 			return;
 		}
 
-		// Assume we have permission now.
-		this.#out.permission.set(true);
-
-		// No devices found, but we have permission I think?
-		if (!devices.length) {
+		// Only exposed device IDs are evidence of permission.
+		if (devices.length > 0) {
+			this.#out.permission.set(true);
+		} else {
 			console.warn(`no ${this.kind} devices found`);
 		}
 

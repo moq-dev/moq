@@ -242,6 +242,25 @@ describe("WebSocketStream ponyfill", () => {
 		}
 	});
 
+	test("a write rejects during CLOSING and closed waits for the peer's close event", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.open();
+		const writer = (await wss.opened).writable.getWriter();
+		let closed = false;
+		void wss.closed.then(() => {
+			closed = true;
+		});
+
+		ws.readyState = 2; // CLOSING
+		await expect(writer.write(new Uint8Array(1))).rejects.toThrow();
+		expect(ws.sent).toHaveLength(0);
+		expect(closed).toBe(false);
+
+		ws.fireClose(4001, "peer shutdown");
+		expect(await wss.closed).toEqual({ closeCode: 4001, reason: "peer shutdown" });
+	});
+
 	test("a close removes the abort listener", async () => {
 		const abort = new AbortController();
 		const wss = new WebSocketStream("wss://x", { webSocket: ctor, signal: abort.signal });

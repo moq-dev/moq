@@ -226,8 +226,9 @@ export class WebSocketStream implements WebSocketStreamLike {
 				},
 				write: (chunk) => {
 					queued -= sizes.shift() ?? 0;
-					// A closed socket discards sends while growing `bufferedAmount`.
 					if (state.kind === "closed") throw state.error;
+					// In CLOSING, send() silently drops data before onclose reports the peer's reason.
+					if (ws.readyState !== OPEN) throw new Error("WebSocket is closing");
 					ws.send(chunk);
 					return drain(ws, () => this.#highWaterMark);
 				},
