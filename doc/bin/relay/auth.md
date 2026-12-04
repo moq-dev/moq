@@ -156,8 +156,8 @@ sign a token, hand it to the client. Install the [moq CLI](/setup/install)
 and use its `moq auth` subcommand.
 
 ```bash
-# Asymmetric: the relay only needs public.jwk.
-moq auth generate --algorithm ES256 --out private.jwk --public public.jwk
+# Asymmetric: the relay only needs public.jwk. ES384 rather than ES256 or EdDSA, which rely on 256-bit curves.
+moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
 
 # Let the bearer publish under rooms/123/alice and subscribe to anything in rooms/123.
 # The token expires in an hour unless --ttl, --expires, or --unbounded says otherwise.

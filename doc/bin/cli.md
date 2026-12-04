@@ -481,7 +481,7 @@ both `--connect` and a WAN cluster peer is refused at startup: use port 0, or dr
 ## Auth
 
 ```bash
-moq auth generate --algorithm ES256 --out private.jwk --public public.jwk
+moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
 moq auth sign --key private.jwk --root rooms/123 --publish alice --subscribe '' > alice.jwt
 moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --listen 127.0.0.1:4440 --key-dir keys/ --public-subscribe anon
