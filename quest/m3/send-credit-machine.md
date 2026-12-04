@@ -15,8 +15,9 @@ so the code is its own model.
 Decided 2026-12-01 (maintainer, /quest-import of
 [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ the checker is
 `kla`, published from kixel-ai/rust2, once
-[moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) moves
-every `kio::model` check there and drops `kio`'s `model` feature; `kla::live`
+[moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) moves
+every `kio::model` check there (dropping `kio`'s `model` feature moved to
+[kio-drop-model](/quest/m3/kio-drop-model.md) on 2026-12-04); `kla::live`
 checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five
 `SendCredit*.cfg` configs (rejected: a liveness checker built into
 `kio::model`; TLC for liveness). This supersedes the 2026-11-27 pick of kio's
@@ -39,7 +40,7 @@ verification tooling nobody waits on.
   specs under `rs/moq-net/verify/` (rejected: keeping `.tla` specs alongside
   `kio::model`). Delete `.agents/skills/verify-credit/` once both
   `SendCredit.tla` and `ReceiveCredit.tla`
-  ([quic-and-congestion](/quest/m4/formal-invariants/quic-and-congestion.md))
+  ([quic-and-congestion](/quest/m3/formal-invariants/quic-and-congestion.md))
   are retired.
 - ✅ The checker comes from kio's `model` feature (`rs/kio/src/model.rs`), a
   dev-dependency (rejected: a copy in moq-net, which every later consumer
@@ -58,4 +59,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
+- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`

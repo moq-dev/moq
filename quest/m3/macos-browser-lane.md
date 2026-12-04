@@ -37,4 +37,4 @@ samples. Playwright's WebKit is not Safari, so it does not count.
 
 ## Related
 
-- [Browser publishing paths under test](/quest/m4/publish-firefox.md) - the Linux Firefox lane this one parallels
+- [Browser publishing paths under test](/quest/m3/publish-firefox.md) - the Linux Firefox lane this one parallels

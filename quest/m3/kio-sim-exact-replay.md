@@ -9,7 +9,7 @@ each replayed case twice in fresh processes, and fails when the two runs
 differ, naming the first difference. Under the opt-in every case runs in its
 own fresh process from the start, so the run that failed is itself a
 fresh-process run and its printed replay command reproduces it. A failing
-[cluster fault](/quest/m4/cluster-fault-schedules.md) seed then replays
+[cluster fault](/quest/m3/cluster-fault-schedules.md) seed then replays
 exactly.
 
 Non-goals: no opt-in machinery (the `getrandom` override, the re-exec) in
@@ -102,7 +102,7 @@ Public API: additive (a new opt-in in `kio::clock::sim`). Wire: none.
 
 ## Related
 
-- [Cluster fault schedules](/quest/m4/cluster-fault-schedules.md) - its
+- [Cluster fault schedules](/quest/m3/cluster-fault-schedules.md) - its
   promise that a failing seed replays exactly needs this
 - [Repeatable instruction counts](/quest/m3/repeatable-instruction-counts.md) -
   the same fixed-seed `getrandom` idea, for benchmark counts

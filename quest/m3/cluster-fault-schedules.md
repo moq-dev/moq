@@ -19,7 +19,7 @@ find the bugs scripted tests miss.
 
 - ✅ m4 (rejected: m1): it cannot start before the relay runs on the sim.
 - ✅ The simulated soak lives here (rejected: only the
-  [real-process soak](/quest/m4/relay-soak.md)): after the schedule ends and
+  [real-process soak](/quest/m3/relay-soak.md)): after the schedule ends and
   the survivors go quiet, every table (routes, announces, sessions, cached
   groups past their age, streams, timers) returns to its baseline. Hours of
   simulated churn cost seconds, and a leak replays from its seed.
@@ -44,7 +44,7 @@ Agent's choices, for the implementer to revisit:
   clients through `client::Config::sim`, all on one `Network`.
 - No turmoil or madsim: `kio::clock::sim` and `kuic::sim` already give a
   seeded scheduler and network with no shims.
-- Run with [exact replay](/quest/m4/kio-sim-exact-replay.md), so std hash
+- Run with [exact replay](/quest/m3/kio-sim-exact-replay.md), so std hash
   order and tokio's `select!` order replay from the seed too, with each case
   and each proptest shrink step in its own fresh process.
 - Keep host time out of the run: the QUIC fixture's certificate takes its
@@ -56,5 +56,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Exact replay](/quest/m4/kio-sim-exact-replay.md) - a failing seed
+- [Exact replay](/quest/m3/kio-sim-exact-replay.md) - a failing seed
   replays exactly only once hash and `select!` order follow it

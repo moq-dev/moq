@@ -11,7 +11,7 @@ prints the same table locally on any GPU host.
 
 ## Plan
 
-Decisions are recorded in the [epic](/quest/m4/video-quality/README.md):
+Decisions are recorded in the [epic](/quest/m3/video-quality/README.md):
 every row gets floors, and an offline host fails its job. Local runs write
 their table to `.tmp/` and upload nothing.
 
@@ -40,6 +40,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Harness](/quest/m4/video-quality/harness.md) - the scorer and row format
+- [Harness](/quest/m3/video-quality/harness.md) - the scorer and row format
 - [GPU CI](/quest/m3/gpu-ci.md) - `nixos`'s runner gains its GPU
-- [GPU runners](/quest/m4/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners
+- [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners

@@ -6,7 +6,9 @@ A nightly harness runs a golden corpus through moq-video and moq-transcode
 on every encoder backend we have hardware for. It scores each output frame
 with VMAF against the source and turns the nightly red when a row's quality
 drops or a GoP boundary visibly pops. Its rows include on-demand starts and
-fetch-encoded groups, and moq-cade's encoding is fixed under it.
+fetch-encoded groups. (`moq-cade`'s encoding fix is tracked separately as a
+follow-up in [video-quality-moq-cade](/quest/m4/video-quality-moq-cade.md) so
+this epic does not wait on `m4/cade/libretro.md`.)
 
 Today nothing measures encoded quality: the only check is a manual PSNR/SSIM
 recipe in `rs/moq-video/examples/encode-presets.rs`. moq-cade's (formerly moq-boy) encoding looks
@@ -67,3 +69,4 @@ Decided in planning (2026-10-28):
 - The moq-boy clip is generated, not stored. The emulator is deterministic,
   so the harness renders it from a public homebrew ROM on `rom.moq.dev` plus
   scripted input (✅ "Generate it" over "Store captures").
+- Moved to `m3` on 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works), with the `moq-cade` child split out to [video-quality-moq-cade](/quest/m4/video-quality-moq-cade.md) so the core encoder quality harness does not wait on `m4/cade/libretro.md`.
