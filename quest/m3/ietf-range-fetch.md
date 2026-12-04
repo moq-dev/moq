@@ -28,11 +28,11 @@ Decided 2026-12-04 (maintainer,
 relay answers a downstream range `FETCH` (any protocol) depends on its
 upstream source, inside moq-net: a lite-07 upstream is answered from cache plus
 an upstream lite-07 fill, since GROUP_END, SUBSCRIBE_DROP/SKIP, and Previous
-Start prove each group in the range either held or never produced; a
-moq-transport upstream gets the `FETCH` proxied as-is; a lite-05/06 upstream
-(no FETCH since [moq-dev/moq#10590](https://github.com/moq-dev/moq/pull/10590),
-no GROUP_END or drops, so holes cannot be proven) serves cached groups only
-and refuses the rest. Moved m4 → m3 (rejected: keep in m4; "subscribers
+Start account for each group in the range; a moq-transport upstream gets the
+`FETCH` proxied as-is; a lite-05/06 upstream (no FETCH since
+[moq-dev/moq#10590](https://github.com/moq-dev/moq/pull/10590), no GROUP_END
+or SUBSCRIBE_SKIP, so holes cannot be proven) serves cached groups only and
+refuses the rest. Moved m4 → m3 (rejected: keep in m4; "subscribers
 split, publishers stay single-group", the first version of #10611). This
 supersedes the 2026-11-12 `/quest-import` decision of
 [moq-dev/moq#8577](https://github.com/moq-dev/moq/issues/8577) (a narrow m4
@@ -41,14 +41,22 @@ Gap) and lifts [moq-dev/moq#7204](https://github.com/moq-dev/moq/pull/7204)'s
 one-group refusal.
 
 - The cache rule holds throughout: a cached answer only covers what upstream
-  would provably answer. On a lite-07 upstream, a group neither cached nor
-  proven (held or never produced) goes into the upstream fill; it is never
-  guessed as a hole. A drop judged under a narrower budget or range proves
-  nothing for a wider `FETCH`.
+  would provably answer. Only GROUP_END and SUBSCRIBE_SKIP prove a group
+  never produced (a hole, `0x8C` on moq-transport). SUBSCRIBE_DROP proves a
+  group gone only when budget-independent (a cut, eviction, or expiry); a
+  drop judged under a narrower budget or range proves nothing for a wider
+  `FETCH`, and is never recorded as a hole. lite-07's `GROUP` header no longer
+  carries Previous Start (`/quest/m2/lite07-wire-invariants/cache-gap-soundness.md`),
+  so the issue's mention of it maps to GROUP_END. On a lite-07 upstream, a
+  group neither cached nor proven goes into the upstream fill.
 - The source choice lives in moq-net behind its API; code outside it never
   branches on the negotiated version.
-- Both refusals in `rs/moq-net/src/ietf/publisher.rs` (Standalone `FETCH`
-  admission, and `judge` for the draft 20+ forms) give way to this. Groups go
+- Every one-group refusal in `rs/moq-net/src/ietf/publisher.rs` gives way
+  to this: `FetchOpen::admitted` (Standalone `FETCH`), `PrepareFetch::judge`
+  (draft 20+ `FETCH` forms), and `fill_range`/`RunFill` (draft 20+
+  `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
+  `ietf/subscriber.rs` to accept `FetchObject::EndOfRange`, which it now
+  refuses. Groups go
   out in order on the one fetch stream, the next group fetched only when the
   stream has room, stopping when the requester cancels; a moq-transport
   downstream marks proven holes with End of Non-Existent Range (`0x8C`).
@@ -58,14 +66,14 @@ one-group refusal.
   must be answered from known group status, never by walking every key
   ([moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) measured
   per-key fetching never finishing).
-- Update the "History is served one group at a time" entry in
-  `doc/concept/standard.md`, and the scope paragraph above it, which names
-  a multi-group `FETCH` as refused.
+- Update `doc/concept/standard.md` wherever it names a multi-group `FETCH`
+  or wider fill as refused: the scope paragraph, "History is served one
+  group at a time", and "Refused, not fatal".
 - When this lands, move the cross-relay drill's transport-link subscriber to
-  lite-07 (its TODO, from
+  lite-07 (its TODO in `rs/moq-relay/tests/drills.rs`, from
   [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601)).
 
-Test on each upstream source (lite-07, moq-transport drafts 18, 20, and 22,
+Test on each upstream source (lite-07, moq-transport drafts 18, 20, 22, and 23,
 lite-05/06) and downstream protocol: a range over cached groups and proven
 holes is answered in order; a lite-07 upstream fills unknown groups rather
 than refusing; a moq-transport upstream sees the same range it was asked;
