@@ -26,16 +26,22 @@ pub struct Config {
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
 
-	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
-	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
+	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
+	/// `None` dials over sockets.
 	#[cfg(feature = "test-support")]
-	pub sim: Option<crate::quic::driver::sim::Host>,
+	pub sim: Option<Sim>,
+}
 
-	/// Where every dial goes instead of the network, whatever a URL's scheme. A client given
-	/// one opens no sockets, so nothing it builds runs off the simulator's thread. For tests
-	/// on `kio::clock::sim`; see [`crate::sim`].
-	#[cfg(feature = "test-support")]
-	pub network: Option<crate::sim::Network>,
+/// What a [`Client`] dials from in place of real sockets, for tests on `kio::clock::sim`.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub enum Sim {
+	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
+	/// a UDP socket; see [`crate::quic::driver::sim`]. Only QUIC dials reach the network.
+	Host(crate::quic::driver::sim::Host),
+	/// Where every dial goes instead of the network, whatever a URL's scheme. The client opens
+	/// no sockets, so nothing it builds runs off the simulator's thread; see [`crate::sim`].
+	Network(crate::sim::Network),
 }
 
 impl Config {
@@ -89,7 +95,7 @@ pub struct Client {
 	/// Replaces the QUIC transport a probe reaches in tests.
 	#[cfg(test)]
 	pub(crate) prober: Option<std::sync::Arc<Prober>>,
-	/// Where every dial goes instead of the network; see [`Config::network`].
+	/// Where every dial goes instead of the network; see [`Sim::Network`].
 	#[cfg(feature = "test-support")]
 	network: Option<crate::sim::Network>,
 }
@@ -115,14 +121,7 @@ impl Client {
 			quic,
 			#[cfg(feature = "test-support")]
 			sim,
-			#[cfg(feature = "test-support")]
-			network,
 		} = config;
-
-		#[cfg(feature = "test-support")]
-		if sim.is_some() && network.is_some() {
-			return Err(Error::SimAndNetwork);
-		}
 
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a dial that quietly ignored half of what it was given.
@@ -148,17 +147,17 @@ impl Client {
 			// Every dial goes through the network, so a bound socket would only run its
 			// driver on a real runtime beside the simulator.
 			#[cfg(feature = "test-support")]
-			_ if network.is_some() => None,
+			_ if matches!(sim, Some(Sim::Network(_))) => None,
 			#[cfg(not(feature = "test-support"))]
 			true => Some(crate::quic::Client::new(&config, &quic)?),
 			#[cfg(feature = "test-support")]
-			true => Some(match sim {
-				Some(host) => crate::quic::Client::simulated(&config, &quic, host)?,
-				None => crate::quic::Client::new(&config, &quic)?,
+			true => Some(match sim.clone() {
+				Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
+				_ => crate::quic::Client::new(&config, &quic)?,
 			}),
 			// A simulated host reaches its network only over QUIC.
 			#[cfg(feature = "test-support")]
-			false if sim.is_some() => return Err(missing_quic_suite()),
+			false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
 			false => None,
 		};
 
@@ -209,7 +208,10 @@ impl Client {
 			#[cfg(test)]
 			prober: None,
 			#[cfg(feature = "test-support")]
-			network,
+			network: match sim {
+				Some(Sim::Network(network)) => Some(network),
+				_ => None,
+			},
 		})
 	}
 

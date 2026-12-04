@@ -271,6 +271,26 @@ fn lifecycle() {
 	assert_eq!(pair.server.known_cids(), 0);
 }
 
+/// A datagram sent once the connection is lost, even while its close is still to be written,
+/// fails with the loss instead of being queued for a packet that never goes out.
+#[test]
+fn datagrams_fail_once_lost() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	pair.client_datagrams(client_ch)
+		.send(Bytes::from_static(b"live"), Default::default())
+		.unwrap();
+
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(42), String::new());
+	assert_eq!(
+		pair.client_datagrams(client_ch)
+			.send(Bytes::from_static(b"late"), Default::default()),
+		Err(datagram::Error::ConnectionLost)
+	);
+}
+
 /// Which client datagram a `close_before_the_server_has_the_finished` run loses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LostFlight {
