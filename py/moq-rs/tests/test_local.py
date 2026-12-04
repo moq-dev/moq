@@ -1789,11 +1789,9 @@ def test_audio_encoder_frame_init_and_bitrate():
 def test_video_namespace_names_its_configuration_types():
     """``moq.video`` names every type its records take."""
     codec = moq.video.Codec.h264()
-    output = moq.video.EncoderOutput(
-        codec=codec,
-        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.AUTO()),
-    )
+    output = moq.video.EncoderOutput(codec=codec)
     assert output.codec is codec
+    assert output.backend is None
     assert isinstance(codec, moq.video.Codec)
     assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
     assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")

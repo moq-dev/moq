@@ -28,11 +28,11 @@ typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
  */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
 
-/** The decoder backend: [autoDecoder], [hardwareDecoder], [softwareDecoder], or [namedDecoder]. */
+/**
+ * A specific decoder backend: [hardwareDecoder], [softwareDecoder], or [namedDecoder]. A null
+ * `backend` prefers a platform hardware decoder, falling back to software.
+ */
 typealias DecoderBackend = uniffi.moq.MoqVideoDecoderBackend
-
-/** Prefer a platform hardware decoder, falling back to software. */
-val autoDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Auto
 
 /** Hardware only; fails if none is available. */
 val hardwareDecoder: DecoderBackend = uniffi.moq.MoqVideoDecoderBackend.Hardware
@@ -57,15 +57,15 @@ typealias Codec = uniffi.moq.MoqVideoCodec
 /** A CPU pixel layout (I420 or RGBA). */
 typealias PixelFormat = uniffi.moq.MoqVideoPixelFormat
 
-/** The encoder backend: [autoEncoder], [hardwareEncoder], [softwareEncoder], or [namedEncoder]. */
+/**
+ * A specific encoder backend: [hardwareEncoder], [softwareEncoder], or [namedEncoder]. A null
+ * `backend` prefers a platform hardware encoder, falling back to software.
+ */
 typealias EncoderBackend = uniffi.moq.MoqVideoEncoderBackend
 
 // Kotlin 2.0.21 cannot reach a sealed class's subtypes through its typealias
 // (`EncoderBackend.Software` does not resolve), so these constructors keep callers
 // out of `uniffi.moq` for one argument.
-
-/** Prefer a platform hardware encoder, falling back to software. */
-val autoEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Auto
 
 /**
  * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred

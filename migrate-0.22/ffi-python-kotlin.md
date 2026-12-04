@@ -133,7 +133,7 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
   > `MoqBroadcastProducer::encode_audio` is `MoqAudioProducer::new(catalog, options)` and `encode_video` is the async `MoqVideoProducer::open(catalog, options)`, taking the broadcast's `MoqMediaCatalogProducer`. `MoqVideoProducer`'s `write`, `cut`, `set_bitrate`, and `finish` are async: await each before the next, and drop frames a capture callback produces while a call is in flight (`MoqError::Busy`).
   > `MoqBroadcastConsumer::decode_audio` / `decode_video` are `MoqAudioConsumer::subscribe` / `MoqVideoConsumer::subscribe`, taking the broadcast first, then the catalog ID and rendition.
   > The producers' `name()`, `used()`, and `unused()` are gone; read subscriber state through `demand()`. `reset_epoch()` is `reanchor()`.
-  > `MoqVideoEncoderOutput.gop: Option<u32>` (frames) is `join: Option<Duration>`, the group duration: `gop: Some(60)` at 30 fps is `join: Some(Duration::from_secs(2))`; zero is refused. `kind: MoqVideoEncoderKind` is `backend: MoqVideoEncoderBackend`, with the same variants.
+  > `MoqVideoEncoderOutput.gop: Option<u32>` (frames) is `join: Option<Duration>`, the group duration: `gop: Some(60)` at 30 fps is `join: Some(Duration::from_secs(2))`; zero is refused. `kind: MoqVideoEncoderKind` is `backend: Option<MoqVideoEncoderBackend>`: `Auto` is gone, so pass `None` for it and wrap the others in `Some`.
   > `MoqVideoCodec` and `MoqVideoPixelFormat` are objects (`MoqAudioCodec` already was): `MoqVideoCodec::H264` is `MoqVideoCodec::h264()`, `MoqVideoPixelFormat::Rgba` is `MoqVideoPixelFormat::rgba()`.
   > Codec-only `MoqAudioEncoder::new` and the async `MoqVideoEncoder::open` encode without publishing.
   >
@@ -390,7 +390,7 @@ Published: 0.5.2 on `origin/release` (`py/moq-rs/pyproject.toml`); HEAD says 0.6
   > `broadcast.encode_audio(name, input, output)` is `moq.audio.Producer(catalog, input, output, *, track=name, bandwidth=None)`, and `broadcast.encode_video(input, output)` is `await moq.video.Producer.open(catalog, input, output, *, track=None, bandwidth=None, lower=None)`, where `catalog` is `moq.media.CatalogProducer(broadcast)`. Await each `video.Producer` call (`write`, `cut`, `set_bitrate`, `finish`) before the next; a call made while one is in flight raises `Error.Busy`.
   > `broadcast.decode_audio(name, catalog_audio, output)` / `decode_video(...)` are `await moq.audio.Consumer.subscribe(broadcast, id, rendition, output)` / `await moq.video.Consumer.subscribe(broadcast, id, rendition, output=None)`.
   > The producers' `name()`, `used()`, and `unused()` are gone: read subscriber state through `demand()`. `reset_epoch()` is `reanchor()`.
-  > `VideoEncoderOutput.gop` (frames) is `join: timedelta | None`, the group duration: `gop=60` at 30 fps is `join=timedelta(seconds=2)`. `kind` is `backend` (`moq.video.EncoderBackend`).
+  > `VideoEncoderOutput.gop` (frames) is `join: timedelta | None`, the group duration: `gop=60` at 30 fps is `join=timedelta(seconds=2)`. `kind` is `backend` (`moq.video.EncoderBackend | None`), and `AUTO()` is gone: omit `backend` or pass `None`.
   > `audio.Frame.timestamp` and `video.Frame.timestamp` are `moq.Timestamp`s instead of `timestamp_us`; `audio.EncoderOutput.frame_duration` is a `timedelta`.
   > `moq.audio.Encoder` and `await moq.video.Encoder.open(...)` encode without publishing.
   >
@@ -582,7 +582,7 @@ Published: 0.5.3 on `origin/release` (`kt/gradle.properties` `moq.version`) and 
   > `BroadcastProducer.encodeAudio` is `dev.moq.audio.Producer(catalog, ProducerOptions(input, output, track, bandwidth))`, and `encodeVideo` is the suspending `dev.moq.video.Producer.open(catalog, ProducerOptions(input, output, track, bandwidth, lower))`, where `catalog` is `dev.moq.media.CatalogProducer(broadcast)`. The video producer's `write`, `cut`, `setBitrate`, and `finish` suspend: finish each before the next (a call made while one is in flight throws `MoqException.Busy`).
   > `BroadcastConsumer.decodeAudio` / `decodeVideo` are `dev.moq.audio.Consumer.subscribe(broadcast, id, rendition, output)` / `dev.moq.video.Consumer.subscribe(broadcast, id, rendition, output)`.
   > The producers' `name()`, `used()`, and `unused()` are gone: read subscriber state through `demand()`. `resetEpoch()` is `reanchor()`.
-  > `VideoEncoderOutput.gop: UInt?` (frames) is `join: java.time.Duration?`, the group duration: `gop = 60u` at 30 fps is `join = Duration.ofSeconds(2)`. `kind: VideoEncoderKind` is `backend: dev.moq.video.EncoderBackend`, and `autoEncoder`, `hardwareEncoder`, `softwareEncoder`, and `namedEncoder` move to `dev.moq.video`.
+  > `VideoEncoderOutput.gop: UInt?` (frames) is `join: java.time.Duration?`, the group duration: `gop = 60u` at 30 fps is `join = Duration.ofSeconds(2)`. `kind: VideoEncoderKind` is `backend: dev.moq.video.EncoderBackend?`, and `hardwareEncoder`, `softwareEncoder`, and `namedEncoder` move to `dev.moq.video`; `autoEncoder` is gone, so leave `backend` null.
   > `dev.moq.audio.Encoder` and the suspending `dev.moq.video.Encoder.open` encode without publishing.
   >
   > ```kotlin

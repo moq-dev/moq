@@ -100,8 +100,8 @@ class DecoderOutput:
     to begin on a track that already holds groups,
     ``None`` for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
     decoder skips the cached backlog.
-    ``backend=None`` selects the decoder automatically and may pick the higher-latency
-    V4L2 decoder on a Raspberry Pi 4. Use ``DecoderBackend.SOFTWARE()`` to choose
+    ``backend=None`` prefers a platform hardware decoder, falling back to software, and
+    may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``DecoderBackend.SOFTWARE()`` to choose
     OpenH264 for H.264.
     """
 
