@@ -16136,24 +16136,7 @@ rec {
         ];
 
       };
-      "kodecs-h264 0.2.2" = rec {
-        crateName = "kodecs-h264";
-        version = "0.2.2";
-        edition = "2024";
-        sha256 = "0bfrc0jv72p0k3nw5wnd2l3f1ylzb589790nwjkgbgcbvrqw1fim";
-        libName = "kodecs_h264";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-
-      };
-      "kodecs-h264 0.3.0" = rec {
+      "kodecs-h264" = rec {
         crateName = "kodecs-h264";
         version = "0.3.0";
         edition = "2024";
@@ -16172,9 +16155,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.2.1";
+        version = "0.2.2";
         edition = "2024";
-        sha256 = "0vd61dxm8c533basy1agzvcz60nv6zqj9vhxqbfcpigrdi7hmhdp";
+        sha256 = "0dpp4ns1jwr4v6jhdz3ryf8yr1gqg9439z5y8naxpqnjmgb9dj83";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16184,7 +16167,7 @@ rec {
         dependencies = [
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.2.2";
+            packageId = "kodecs-h264";
           }
           {
             name = "thiserror";
@@ -16335,7 +16318,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.3.0";
+            packageId = "kodecs-h264";
           }
           {
             name = "kodecs-h265";
@@ -20288,7 +20271,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.3.0";
+            packageId = "kodecs-h264";
           }
           {
             name = "kodecs-h265";
@@ -22628,7 +22611,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.3.0";
+            packageId = "kodecs-h264";
           }
           {
             name = "kodecs-h265";

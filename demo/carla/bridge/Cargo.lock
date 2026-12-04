@@ -871,15 +871,6 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35bac071de8bbdf5a6e416a49350599ffae00615cdf2c2ed98e08ab32560d92d"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kodecs-h264"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb5d21350b4af052402f1d256dafe582fae3fdc39d4be8e25c74a170cb979011"
@@ -889,11 +880,11 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7c10a4f6cf9c5cbdcc21dee24f137db02f3d9fe4f05afd51aa330547b0ba66d"
+checksum = "03c996d6abd2e2db9545befc34487af885ec91f379fc06a5d9247319b425f736"
 dependencies = [
- "kodecs-h264 0.2.2",
+ "kodecs-h264",
  "thiserror 2.0.21",
 ]
 
@@ -1032,7 +1023,7 @@ dependencies = [
  "ebml-iterable",
  "hang",
  "kio",
- "kodecs-h264 0.3.0",
+ "kodecs-h264",
  "kodecs-h265",
  "memchr",
  "moq-json",
@@ -1089,7 +1080,7 @@ dependencies = [
  "fast_image_resize",
  "hang",
  "kio",
- "kodecs-h264 0.3.0",
+ "kodecs-h264",
  "kodecs-h265",
  "kodecs-nvenc",
  "libc",
