@@ -519,12 +519,7 @@ test("SETUP preserves a delayed session close code", async () => {
 
 test("versions map to WebTransport ALPNs in order", async () => {
 	const versions = ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-lite-02", "moq-lite-01"];
-	expect((await offered(ALPN_07, { versions })).protocols).toEqual([
-		ALPN_07,
-		ALPN_06,
-		Ietf.ALPN.DRAFT_22,
-		ALPN,
-	]);
+	expect((await offered(ALPN_07, { versions })).protocols).toEqual([ALPN_07, ALPN_06, Ietf.ALPN.DRAFT_22, ALPN]);
 });
 
 test("versions reject empty, duplicate, unsupported and ALPN spellings", async () => {
@@ -1141,7 +1136,7 @@ test("when a dial and its hedge both fail, the first dial's reason is reported",
 test("when a dial and its hedge open in the same turn, one wins and the other is closed", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	let open = () => {};
+	let open: () => void = () => {};
 	const opened = new Promise<void>((resolve) => (open = resolve));
 	// The first opens the moment the hedge dials, and the hedge opens at once.
 	const plan = webTransportPlan(clock, (dial) => {
@@ -1219,7 +1214,7 @@ test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 test("when WebTransport and WebSocket open in the same turn, the one not chosen is closed", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	let open = () => {};
+	let open: () => void = () => {};
 	const opened = new Promise<void>((resolve) => (open = resolve));
 	const plan = webTransportPlan(clock, () => ({ openWhen: opened }));
 	// A native-shaped WebSocketStream that opens on the same signal.

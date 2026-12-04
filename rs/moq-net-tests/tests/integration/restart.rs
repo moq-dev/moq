@@ -57,13 +57,7 @@ async fn next_event(announced: &mut origin::Routes) -> origin::RouteEvent {
 /// Expect the restart of `prefix` onto another identity, as `version` carries it: one restart
 /// on lite-07, an end then a start elsewhere.
 async fn expect_restart(version: Version, announced: &mut origin::Routes, prefix: &str) {
-	expect_replaced(
-		version,
-		announced,
-		prefix,
-		version == "moq-lite-07".parse().unwrap(),
-	)
-	.await
+	expect_replaced(version, announced, prefix, version == "moq-lite-07".parse().unwrap()).await
 }
 
 /// Expect the restart of `prefix` as one restart when the wire replaced the identity in

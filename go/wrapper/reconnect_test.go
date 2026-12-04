@@ -34,9 +34,12 @@ type relay struct {
 func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
+	// Pinned to moq-lite-06: on moq-lite-07 an origin forwards what one session
+	// publishes to another only with proxy, which the bindings do not expose yet.
 	origin := moq.NewOriginProducer()
 	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
-		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
+		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin),
+		moq.WithServerVersions("moq-lite-06"))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}

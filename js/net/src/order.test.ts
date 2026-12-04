@@ -302,10 +302,7 @@ test("ietf keeps a closing group stream ranked until it settles", async () => {
 // own subscriber in its own order.
 test("a shared track aggregates descending and serves each subscriber in its own order", async () => {
 	const origin = new OriginProducer();
-	const [ascending, descending] = await Promise.all([
-		session(Lite.ALPN_07, origin),
-		session(Lite.ALPN_07, origin),
-	]);
+	const [ascending, descending] = await Promise.all([session(Lite.ALPN_07, origin), session(Lite.ALPN_07, origin)]);
 
 	const broadcastRoute = origin.route(Path.from("test"));
 	const broadcast = broadcastRoute.broadcast;

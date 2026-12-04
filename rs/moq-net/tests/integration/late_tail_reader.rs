@@ -221,10 +221,7 @@ async fn concurrent_late_readers_read_the_finished_group() {
 /// group itself to the readers that join meanwhile.
 #[kio::test]
 async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
-	for (history_version, version) in [
-		("moq-lite-07", "moq-lite-07"),
-		("moq-lite-07", "moq-lite-06"),
-	] {
+	for (history_version, version) in [("moq-lite-07", "moq-lite-07"), ("moq-lite-07", "moq-lite-06")] {
 		for stagger in [0u64, 1, 2, 5] {
 			let publisher = produce_origin(1);
 			let broadcast = publisher

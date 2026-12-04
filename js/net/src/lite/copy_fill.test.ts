@@ -658,103 +658,100 @@ test("copy fill: a group reset to make room ends", async () => {
 // its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
 // refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
 // SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_07])(
-	"%s: a bounded reader of a copy's headless group gets it whole over FETCH",
-	async (alpn) => {
-		// The copy the session receives, caught as its subscription starts.
-		let copy: Producer | undefined;
-		const internal = LiteSubscriber.prototype as unknown as {
-			runResponses: (stream: unknown, entry: { track: Producer }) => Promise<void>;
-		};
-		const runResponses = internal.runResponses;
-		const spy = spyOn(internal, "runResponses").mockImplementation(function (
-			this: unknown,
-			stream: unknown,
-			entry: { track: Producer },
-		) {
-			copy ??= entry.track;
-			return runResponses.call(this, stream, entry);
-		});
-		// The groups the publisher serves over FETCH, in order.
-		const fetched: bigint[] = [];
-		const runFetch = LitePublisher.prototype.runFetch;
-		const fetchSpy = spyOn(LitePublisher.prototype, "runFetch").mockImplementation(function (
-			this: LitePublisher,
-			msg,
-			stream,
-		) {
-			fetched.push(msg.group);
-			return runFetch.call(this, msg, stream);
-		});
+test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets it whole over FETCH", async (alpn) => {
+	// The copy the session receives, caught as its subscription starts.
+	let copy: Producer | undefined;
+	const internal = LiteSubscriber.prototype as unknown as {
+		runResponses: (stream: unknown, entry: { track: Producer }) => Promise<void>;
+	};
+	const runResponses = internal.runResponses;
+	const spy = spyOn(internal, "runResponses").mockImplementation(function (
+		this: unknown,
+		stream: unknown,
+		entry: { track: Producer },
+	) {
+		copy ??= entry.track;
+		return runResponses.call(this, stream, entry);
+	});
+	// The groups the publisher serves over FETCH, in order.
+	const fetched: bigint[] = [];
+	const runFetch = LitePublisher.prototype.runFetch;
+	const fetchSpy = spyOn(LitePublisher.prototype, "runFetch").mockImplementation(function (
+		this: LitePublisher,
+		msg,
+		stream,
+	) {
+		fetched.push(msg.group);
+		return runFetch.call(this, msg, stream);
+	});
 
-		const pair = createMockTransportPair(alpn);
-		const origin = new OriginProducer();
-		const [client, server] = await Promise.all([
-			connectSession({ url, transport: pair.client }),
-			acceptSession({ transport: pair.server, url, publish: origin.consume() }),
-		]);
-		const broadcast = origin.route(Path.from("room")).broadcast;
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		write(hooks.createEmpty(track, 3n), 3n, "live");
-		// The archive has group 2 once `archived`, and never refuses it as lost.
-		let archived = false;
-		const requests = track.requests();
-		void (async () => {
-			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
-					if (key !== 2n || !archived) {
-						fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
-						continue;
-					}
-					const group = defined(fill.accept(key));
-					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-					group.finish();
+	const pair = createMockTransportPair(alpn);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connectSession({ url, transport: pair.client }),
+		acceptSession({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const broadcast = origin.route(Path.from("room")).broadcast;
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	write(hooks.createEmpty(track, 3n), 3n, "live");
+	// The archive has group 2 once `archived`, and never refuses it as lost.
+	let archived = false;
+	const requests = track.requests();
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
+				if (key !== 2n || !archived) {
+					fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
+					continue;
 				}
-				fill.close();
+				const group = defined(fill.accept(key));
+				for (let frame = 0; frame < 5; frame++)
+					group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+				group.finish();
 			}
-		})();
-		const remote = wireOf(client).consume(Path.from("room"));
-		try {
-			// Reads from the oldest group, so a bounded reader widens nothing.
-			const open = remote.track("video").subscribe(withMax({ delay: { max: null } }));
-			expect((await open.recvGroup())?.start).toBe(3n);
-			if (!copy) throw new Error("no copy");
-			const tail = hooks.receiveGroup(copy, { start: 2n, offset: 3 });
-			for (const frame of [3, 4])
-				tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-			tail.finish();
-			archived = true;
-			const before = fetched.length;
-
-			const bounded = remote.track("video").subscribe(
-				withMax({
-					ranges: [{ start: 2n, end: 2n }],
-					delay: { max: null },
-				}),
-			);
-			const group = await bounded.recvGroup();
-			if (!group) throw new Error("no group");
-			const got: string[] = [];
-			for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
-				got.push(dec.decode(frame.payload));
-			expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-			// Fills go over SUBSCRIBE, never FETCH.
-			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
-			bounded.close();
-			open.close();
-		} finally {
-			spy.mockRestore();
-			fetchSpy.mockRestore();
-			remote.close();
-			requests.close();
-			broadcast.close();
-			client.abort();
-			server.abort();
-			origin.close();
+			fill.close();
 		}
-	},
-);
+	})();
+	const remote = wireOf(client).consume(Path.from("room"));
+	try {
+		// Reads from the oldest group, so a bounded reader widens nothing.
+		const open = remote.track("video").subscribe(withMax({ delay: { max: null } }));
+		expect((await open.recvGroup())?.start).toBe(3n);
+		if (!copy) throw new Error("no copy");
+		const tail = hooks.receiveGroup(copy, { start: 2n, offset: 3 });
+		for (const frame of [3, 4])
+			tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+		tail.finish();
+		archived = true;
+		const before = fetched.length;
+
+		const bounded = remote.track("video").subscribe(
+			withMax({
+				ranges: [{ start: 2n, end: 2n }],
+				delay: { max: null },
+			}),
+		);
+		const group = await bounded.recvGroup();
+		if (!group) throw new Error("no group");
+		const got: string[] = [];
+		for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
+			got.push(dec.decode(frame.payload));
+		expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
+		// Fills go over SUBSCRIBE, never FETCH.
+		expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
+		bounded.close();
+		open.close();
+	} finally {
+		spy.mockRestore();
+		fetchSpy.mockRestore();
+		remote.close();
+		requests.close();
+		broadcast.close();
+		client.abort();
+		server.abort();
+		origin.close();
+	}
+});
 
 // A publisher whose cache holds group 2 from frame 3 only has its serving reader fetch the head
 // from the track's handler and serves the group whole to a subscriber reading whole groups, as the

@@ -193,8 +193,24 @@ async fn transfer(
 /// How long a capped publisher and then a capped subscriber each take to move [`FRAME`],
 /// between the simulated hosts `hosts`.
 async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std::net::IpAddr; 2]) -> [Duration; 2] {
-	let published = transfer("published", dial, admissions, hosts, grant(Some(RATE), None), grant(None, None)).await;
-	let subscribed = transfer("subscribed", dial, admissions, hosts, grant(None, None), grant(None, Some(RATE))).await;
+	let published = transfer(
+		"published",
+		dial,
+		admissions,
+		hosts,
+		grant(Some(RATE), None),
+		grant(None, None),
+	)
+	.await;
+	let subscribed = transfer(
+		"subscribed",
+		dial,
+		admissions,
+		hosts,
+		grant(None, None),
+		grant(None, Some(RATE)),
+	)
+	.await;
 	[published, subscribed]
 }
 
