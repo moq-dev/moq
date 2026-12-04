@@ -136,15 +136,16 @@ async fn a_datagram_track_crosses_a_session() {
 	}
 }
 
-/// A publisher's abort reaches the remote consumer as the error.
+/// A publisher dropping its datagram track unfinished ends the remote consumer with an error
+/// rather than a clean end.
 #[kio::test]
-async fn an_aborted_datagram_track_ends_with_its_error() {
+async fn a_dropped_datagram_track_ends_its_remote_consumer() {
 	let chain = Chain::new(&["moq-lite-07-wip"]).await;
 	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 0).await;
-	producer.abort(Error::App(7));
-	let err = recv(&mut consumer).await.unwrap_err();
-	assert!(matches!(err, Error::Stream(StreamError::App(7))), "{err:?}");
+	drop(producer);
+	let end = recv(&mut consumer).await;
+	assert!(matches!(end, Err(Error::Stream(StreamError::Internal))), "{end:?}");
 }
 
 /// A consumer's priority, raised or lowered, is what the publisher sees, including a change
@@ -469,7 +470,7 @@ async fn moq_transport_carries_only_the_stream_track_of_a_mixed_name() {
 }
 
 /// On lite-05/06 the datagrams a stream track's subscription carries end as it does: a
-/// stream track that aborts ends its datagram reader with the error, not a finish.
+/// stream track dropped unfinished ends its datagram reader with an error, not a finish.
 #[kio::test]
 async fn lite06_shared_datagrams_end_with_their_subscription() {
 	let chain = Chain::new(&["moq-lite-06"]).await;
@@ -493,9 +494,9 @@ async fn lite06_shared_datagrams_end_with_their_subscription() {
 		.expect("info timeout")
 		.expect("info");
 
-	track.abort(Error::App(7)).unwrap();
+	drop(track);
 	let end = recv(&mut consumer).await;
-	assert!(matches!(end, Err(Error::Stream(StreamError::App(7)))), "{end:?}");
+	assert!(matches!(end, Err(Error::Stream(StreamError::Internal))), "{end:?}");
 }
 
 /// A lite-05/06 subscriber reads a name as a stream track, as one predating datagram tracks
