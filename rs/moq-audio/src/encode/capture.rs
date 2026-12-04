@@ -291,6 +291,8 @@ impl Driver {
 		let result = match end {
 			Ok(End::Failed(failure)) => {
 				producer.abort(moq_net::Error::Transport(failure.to_string()));
+				// The meter goes quiet before observers learn of the failure.
+				self.publish_level(Level::default());
 				self.update(Status::Failed(failure.clone()));
 				Err(failure)
 			}

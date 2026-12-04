@@ -1010,9 +1010,8 @@ impl Finished {
 		self.track.demand()
 	}
 
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the end the
-	/// track declared instead once every group below it finished: the clean end after
-	/// [`Producer::finish`], or the capture's error when the source failed.
+	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
 	}
@@ -1676,7 +1675,7 @@ mod tests {
 			.unwrap();
 		// A full retained frame, then half of one.
 		producer.write(&pcm_frame(&vec![0.1; 2880], 1_020_000)).unwrap();
-		// Past the partial frame's retention too, as when a failed source's history runs out.
+		// Past the partial frame's retention too.
 		producer
 			.set_active(false, Timestamp::from_micros(31_100_000).unwrap())
 			.unwrap();

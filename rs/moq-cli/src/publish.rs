@@ -779,7 +779,7 @@ impl Publish {
 /// mid-session, as a USB microphone re-enumerating or a sample-rate change does.
 ///
 /// moq-audio never reopens a failed device, so this loop does. Each reopen publishes a new track,
-/// since the failed one ends with its error. Returns once the track closes, or with the last
+/// since the failed one is aborted first. Returns once the track closes, or with the last
 /// failure once failures outlast [`Reopen::BUDGET`].
 ///
 /// A first open or publication that fails is a setup problem, such as a wrong device id or a
