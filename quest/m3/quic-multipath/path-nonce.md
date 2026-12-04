@@ -14,8 +14,8 @@ Path 0 sends the same bytes as today, and moq-crypto adds no public API.
 ([maintainer](https://github.com/moq-dev/moq/pull/10465#issuecomment-7379505687)):
 the nonce lives in rind-rustls behind
 rustls's standard `quic::PacketKey::encrypt_in_place_for_path` and
-`decrypt_in_place_for_path`, which
-[packet-keys](/quest/m3/quic-multipath/packet-keys.md) dispatches to.
+`decrypt_in_place_for_path`, which kuic's packet protection dispatches
+to.
 Rejected: PR 9897's `rs/moq-crypto/src/multipath.rs` wrapper and public
 `moq_crypto::provider::per_path`, which
 [moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465) built and
@@ -36,7 +36,3 @@ now drops. That PR is this quest's and is reworked into the steps below.
 ## Waiting
 
 - kixel-ai/rind: a rind-rustls release with the per-path methods ([kixel-ai/rind#1278](https://github.com/kixel-ai/rind/pull/1278) merged, then its release PR); check that the newest release's `src/quic.rs` defines `encrypt_in_place_for_path`, since a version number alone can predate the merge
-
-## Required
-
-- [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the dispatch and `multipath()` probe this turns true

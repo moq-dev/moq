@@ -85,7 +85,7 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
 `path::Id`, packet
-protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
+protection taking a path,
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([moq-dev/moq#10464](https://github.com/moq-dev/moq/pull/10464); their
 `#[allow(dead_code)]` on `RetirePath`, `PathDatagram`, and `IssuedCid::path`
@@ -204,8 +204,7 @@ Recommended:
   packet from a new address to the connection's owner.
 - Path-aware packet protection: packet numbers repeat across paths under
   one key, so the nonce includes the path ID. kuic calls rustls's standard
-  per-path methods ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
-  and rind-rustls implements them
+  per-path methods, and rind-rustls implements them
   ([path-nonce](/quest/m3/quic-multipath/path-nonce.md) bumps to that
   release).
 
