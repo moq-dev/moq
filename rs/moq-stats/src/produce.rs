@@ -564,7 +564,8 @@ impl<V: Serialize> Serialize for Frame<V> {
 /// The interval rule is why this wraps the encoder rather than a
 /// `moq_json::snapshot::Producer`, which opens a group whenever the encoder asks.
 struct Snapshot<T> {
-	track: track::Producer,
+	/// `None` once an encoder error dropped it.
+	track: Option<track::Producer>,
 	encoder: moq_json::snapshot::Encoder<T>,
 	group: Option<moq_net::group::Producer>,
 	/// The start of the newest group written, which a refresh, and the next group, has to pass.
@@ -586,7 +587,7 @@ struct Snapshot<T> {
 impl<T: Serialize> Snapshot<T> {
 	fn new(track: track::Producer, config: moq_json::snapshot::Config) -> Self {
 		Self {
-			track,
+			track: Some(track),
 			deltas: config.deltas,
 			encoder: moq_json::snapshot::Encoder::new(config),
 			group: None,
@@ -604,23 +605,23 @@ impl<T: Serialize> Snapshot<T> {
 	/// means the value was unchanged, the interval already has a group for a snapshot, or
 	/// the track already ended, and nothing was written.
 	///
-	/// Any encoder error, such as a frame over the group budget, aborts the group and the
-	/// track with the cause: skipping it would leave readers on the previous snapshot with no
-	/// sign it stopped tracking.
+	/// Any encoder error, such as a frame over the group budget, gives up the group and drops
+	/// the track, returning the cause: skipping it would leave readers on the previous snapshot
+	/// with no sign it stopped tracking.
 	fn update(&mut self, value: &T, stamp: Stamp) -> moq_json::Result<Option<usize>> {
 		#[cfg(feature = "bench")]
 		{
 			self.wrote = 0;
 		}
-		if self.track.is_closed() {
+		let Some(track) = self.track.as_ref().filter(|track| !track.is_closed()) else {
 			return Ok(None);
-		}
+		};
 		// A joiner wants a group past the newest, so open this tick's with a snapshot, even of an
 		// unchanged value. Answered once per tick rather than at once: a joiner waits at most one
 		// interval, the same as for any change.
 		if self.largest.is_some()
 			&& matches!(
-				self.track.demand().poll_refresh(&kio::Waiter::noop()),
+				track.demand().poll_refresh(&kio::Waiter::noop()),
 				std::task::Poll::Ready(Ok(()))
 			) {
 			self.encoder.reset();
@@ -629,22 +630,17 @@ impl<T: Serialize> Snapshot<T> {
 			Ok(Some(frame)) => frame,
 			Ok(None) => return Ok(None),
 			Err(err) => {
-				// The track carries a moq-net error; a value that won't serialize has no wire code.
-				let reason = match &err {
-					moq_json::Error::Net(err) => err.clone(),
-					_ => moq_net::StreamError::Internal.into(),
-				};
-				// Held through the track's abort, which ends the open group with `reason` too.
-				let group = self.group.take();
-				let _ = self.track.clone().abort(reason);
-				drop(group);
+				if let Some(group) = self.group.take() {
+					group.abort();
+				}
+				self.track = None;
 				return Err(err);
 			}
 		};
 		let len = frame.payload.len();
 		let timestamp = stamp.timestamp;
 		if frame.keyframe {
-			let start = self.track.info().rescale(timestamp)?.value();
+			let start = track.info().rescale(timestamp)?.value();
 			// The interval already has its group, or a group starts at this timestamp (an
 			// interval under a millisecond): the uncommitted frame is encoded again next tick.
 			if self.opened.is_some_and(|opened| stamp.group <= opened)
@@ -659,11 +655,9 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.requests().drop_groups(0..start);
+				track.requests().drop_groups(0..start);
 			}
-			let group = self
-				.track
-				.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+			let group = track.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
 			self.group = Some(group);
 			self.largest = Some(start);
 			self.opened = Some(stamp.group);
@@ -694,13 +688,16 @@ impl<T: Serialize> Snapshot<T> {
 			group.finish()?;
 		}
 		// The output keeps its own clone, whose appends the end refuses.
-		Ok(self.track.clone().finish().map(drop)?)
+		match &self.track {
+			Some(track) => Ok(track.clone().finish().map(drop)?),
+			None => Ok(()),
+		}
 	}
 
 	/// Whether nobody wants the track, so dropping it ends it. A reader joining before the drop
 	/// is handed back to the broadcast's handler as a fresh request.
 	fn unwanted(&self) -> bool {
-		!self.track.demand().wanted()
+		self.track.as_ref().is_none_or(|track| !track.demand().wanted())
 	}
 }
 
@@ -1678,7 +1675,7 @@ mod tests {
 		let mut snapshot = Snapshot::<Frame<u64>>::new(broadcast.create_track("t.json", info()).unwrap(), config());
 		snapshot.update(&frame(1), stamp(1)).unwrap();
 		assert!(snapshot.unwanted(), "nobody reads it yet");
-		let demand = snapshot.track.demand();
+		let demand = snapshot.track.as_ref().unwrap().demand();
 		drop(snapshot);
 		assert!(matches!(demand.closed().await, Ok(())));
 
@@ -2044,10 +2041,10 @@ mod tests {
 		}
 	}
 
-	/// A frame that outgrows the group budget ends the track with `FrameTooLarge`
-	/// instead of leaving readers on their last snapshot.
+	/// A frame that outgrows the group budget drops the track instead of leaving readers on
+	/// their last snapshot.
 	#[tokio::test]
-	async fn oversized_frame_ends_the_track() {
+	async fn oversized_frame_drops_the_track() {
 		use futures::FutureExt;
 		type Value = BTreeMap<String, u64>;
 
@@ -2072,10 +2069,8 @@ mod tests {
 		assert_eq!(next().unwrap(), Some(Value::from([("small".to_string(), 1)])));
 
 		publish(oversized_paths(""), 2);
-		assert!(matches!(
-			next(),
-			Err(moq_json::Error::Net(moq_net::Error::FrameTooLarge))
-		));
+		let end = next();
+		assert!(matches!(end, Err(moq_json::Error::Net(moq_net::Error::Dropped))), "{end:?}");
 	}
 
 	/// Distinct paths under `prefix` whose JSON overflows [`MAX_GROUP_BYTES`], since
@@ -3639,7 +3634,7 @@ mod tests {
 					drain
 						.node
 						.adopt_prefix(&drain.report, Path::from_static("room0"), None, tick, stamp);
-					drain.node.prefixes["room0"].output.snapshot.track.subscribe(None)
+					drain.node.prefixes["room0"].output.snapshot.track.as_ref().unwrap().subscribe(None)
 				});
 				drain.collect();
 				drain.publish(kio::clock::now());
@@ -3878,10 +3873,8 @@ mod tests {
 		);
 	}
 
-	/// One bucket's frame outgrowing the cache ends that bucket's track alone.
-	///
-	/// Read off the broadcast itself: through an origin, the subscriber's resume
-	/// re-requests the ended track and reads the refusal instead of the cause.
+	/// One bucket's frame outgrowing the cache drops that bucket's track alone: its reader is
+	/// handed back to the broadcast's handler, which refuses it.
 	#[tokio::test(start_paused = true)]
 	async fn an_oversize_bucket_leaves_other_buckets_readable() {
 		let registry = Registry::new(moq_net::stats::Config::new());
@@ -3925,7 +3918,9 @@ mod tests {
 		assert!(
 			matches!(
 				end,
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::NotFound
+				))))
 			),
 			"{end:?}"
 		);

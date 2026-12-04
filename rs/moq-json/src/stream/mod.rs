@@ -382,11 +382,11 @@ mod test {
 		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
 
-	/// A failed write must reach the consumer, not just the caller. A clean close drains a reader to
-	/// `None`, which is exactly what a completed log looks like, so a truncated log would be
-	/// indistinguishable from a whole one.
+	/// A failed write must reach a reader still reading, not just the caller. A clean close drains a
+	/// reader to `None`, which is exactly what a completed log looks like, so a truncated log would
+	/// be indistinguishable from a whole one.
 	#[test]
-	fn a_failed_write_aborts_the_track() {
+	fn a_failed_write_fails_its_reader() {
 		let mut producer = rejecting_producer();
 		let mut subscriber = producer.consume();
 
@@ -401,7 +401,7 @@ mod test {
 		);
 	}
 
-	/// The track ends with the group, so nothing opens a second one and splits the log.
+	/// The log ends with the group, so nothing opens a second one and splits it.
 	#[test]
 	fn a_failed_write_ends_the_track() {
 		let mut producer = rejecting_producer();
@@ -419,9 +419,11 @@ mod test {
 			"a second append must fail on the ended track rather than open another group"
 		);
 
-		// A subscriber taken after the abort still exists; it surfaces the failure once past the
-		// groups it can still read, which is how a late reader learns the log is truncated.
-		assert!(fails(&mut producer.consume()));
+		// A subscriber taken after the failure finds the log already ended rather than waiting on
+		// it: nobody read it, so it closed as an unwanted drop does.
+		let mut late = producer.consume();
+		let end = late.poll_recv_group(&kio::Waiter::noop());
+		assert!(matches!(end, Poll::Ready(Ok(None))), "{:?}", end.map(|end| end.map(|group| group.map(|_| ()))));
 	}
 
 	/// Whether `subscriber` reaches a failure after reading past the groups it already has.

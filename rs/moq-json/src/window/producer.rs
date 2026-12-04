@@ -24,11 +24,11 @@ use crate::refresh::Refresh;
 ///
 /// Cheaply clonable: clones share one underlying track and window, like other MoQ producers.
 ///
-/// [`finish`](Self::finish) or [`abort`](Self::abort) a complete or failed window. Dropping the
-/// last clone unfinished closes the track cleanly while nobody reads it, so an on-demand publisher
-/// drops it once its [`demand`](Self::demand) goes idle. Once it published, a reader still reading
-/// reads [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which
-/// would number its records afresh (see [`moq_net::track::Producer::abandon`]).
+/// [`finish`](Self::finish) a complete window. Dropping the last clone unfinished closes the track
+/// cleanly while nobody reads it, so an on-demand publisher drops it once its
+/// [`demand`](Self::demand) goes idle. Once it published, a reader still reading reads
+/// [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which would
+/// number its records afresh (see [`moq_net::track::Producer::abandon`]).
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -122,22 +122,13 @@ impl<T> Producer<T> {
 	/// Finish the track, closing any open group, and return the [`Finished`] window.
 	///
 	/// Clones sharing the track see it ended: their edits fail with [`moq_net::Error::Closed`]. A
-	/// finish that fails aborts the track instead, and those clones then report its cause.
+	/// finish that fails gives up the open group instead, and those clones then report its cause.
 	pub fn finish(self) -> Result<Finished<T>> {
 		self.inner.lock().unwrap().finish()?;
 		Ok(Finished {
 			inner: self.inner,
 			_marker: PhantomData,
 		})
-	}
-
-	/// Abort the track with the given error, which consumers see in place of a clean end.
-	///
-	/// Consumes the handle, since nothing can be published afterwards. Clones sharing the track see
-	/// it closed: their next edit fails with `err`.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.lock().unwrap().abort(err.into());
-		Ok(())
 	}
 }
 
@@ -148,8 +139,7 @@ impl<T: Serialize> Producer<T> {
 	}
 }
 
-/// A window whose producer [finished](Producer::finish) it: it can still be read or aborted, but
-/// not edited.
+/// A window whose producer [finished](Producer::finish) it: it can still be read, but not edited.
 ///
 /// Dropping the last handle sharing the track releases it, so new readers can no longer find it.
 ///
@@ -183,13 +173,6 @@ impl<T> Finished<T> {
 	/// A watch-only handle to the underlying track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.inner.lock().unwrap().track.inner.demand()
-	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
-	/// get the clean end instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.lock().unwrap().abort(err.into());
-		Ok(())
 	}
 }
 
@@ -282,8 +265,9 @@ impl<T> Inner<T> {
 		// The open group goes with the track, so the encoder must not keep appending ops to it.
 		self.encoder.reset();
 		if let Err(err) = self.track.finish() {
-			// Half-finished, the track could still take groups, so it ends with the cause instead.
-			self.abort(err.clone());
+			// Half-finished, the track could still take groups, so every later call reports the
+			// cause instead.
+			self.fail(err.clone());
 			return Err(err);
 		}
 		self.state = crate::state::State::Finished;
@@ -291,21 +275,16 @@ impl<T> Inner<T> {
 		Ok(())
 	}
 
-	/// Abort the track with `err`, which every later call reports. The first cause wins.
-	fn abort(&mut self, err: crate::Error) {
-		// The track carries a moq-net error; anything else has no wire code, so consumers get a
-		// generic failure while the exact cause stays here.
-		let reason = match &err {
-			crate::Error::Net(err) => err.clone(),
-			_ => moq_net::StreamError::Internal.into(),
-		};
+	/// Stop publishing with `err`, which every later call reports. The first cause wins.
+	///
+	/// The open group is given up and the track abandoned, as dropping it unfinished does, so a
+	/// reader still reading sees it end short.
+	fn fail(&mut self, err: crate::Error) {
 		self.encoder.reset();
-		// The group is held through the track's abort, which ends it with the same reason: dropping
-		// it first would hand a reader sitting in it a retryable cancel instead.
-		let group = self.track.group.take();
-		// Idempotent: a track that is already closed keeps its first reason.
-		let _ = self.track.inner.clone().abort(reason);
-		drop(group);
+		if let Some(group) = self.track.group.take() {
+			group.abort();
+		}
+		self.track.inner.clone().abandon();
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -546,8 +525,8 @@ mod tests {
 		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 	}
 
-	/// A previous group already aborted fails the next header, which aborts the group it just
-	/// published with the same error rather than dropping it as `Dropped`.
+	/// A previous group already ended short fails the next header, which gives up the group it
+	/// just published rather than leaving it to drop.
 	#[test]
 	fn a_previous_group_that_cannot_close_aborts_the_next() {
 		let track = moq_net::broadcast::Info::new()
@@ -565,7 +544,7 @@ mod tests {
 			.unwrap();
 
 		let mut inner = producer.inner.lock().unwrap();
-		// Swap in a group its own track's abort already failed, keeping the handle.
+		// Swap in a group whose track already dropped, keeping the handle.
 		let other = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("other", moq_net::track::Info::default())
@@ -573,14 +552,14 @@ mod tests {
 		let aborted = other
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
-		other.abort(moq_net::Error::GroupTooLarge).unwrap();
+		drop(other);
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();
 		let err = inner
 			.track
 			.write_header(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
 			.unwrap_err();
-		assert!(matches!(err, crate::Error::Net(moq_net::Error::GroupTooLarge)), "{err}");
+		assert!(matches!(err, crate::Error::Net(_)), "{err}");
 		assert!(inner.track.group.is_none());
 		drop(inner);
 

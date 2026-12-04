@@ -10401,11 +10401,11 @@ mod tests {
 		drop(reader);
 	}
 
-	/// Dropping a track at its declared end ends the publisher's session too, whether a reader
-	/// still wants the track or only holds it: the reader keeps the groups, not the session.
+	/// Abandoning a track at its declared end ends the publisher's session too, whether a
+	/// reader still wants the track or only holds it: the reader keeps the groups, not the session.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_dropped_ending_track_releases_its_session() {
+	async fn an_abandoned_track_releases_its_session() {
 		for wanted in [true, false] {
 			let registry = stats::Registry::new(stats::Config::new());
 			let producer = origin(1).produce().with_stats(
@@ -10428,7 +10428,8 @@ mod tests {
 			track.finish_at(crate::track::Position::group(3)).unwrap();
 			let subscriber = wanted.then_some(subscriber);
 
-			drop((track, route, producer));
+			track.abandon();
+			drop((route, producer));
 			let active: u64 = registry
 				.snapshot()
 				.sessions()

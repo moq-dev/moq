@@ -158,8 +158,8 @@ impl<T: Serialize> Producer<T> {
 	/// Fails if the track is closed. That is the one publication failure that happens in normal
 	/// operation, and the guard holds the lock that [`finish`](Self::finish) needs, so nothing is
 	/// left to check after the guard drops. Anything else that stops the drop from publishing (a
-	/// value that won't serialize, or one too large for a frame) aborts the track with that error:
-	/// consumers see it instead of a stale value, and the next `modify` returns it here. Call
+	/// value that won't serialize, or one too large for a frame) stops the producer with that error:
+	/// its open group is given up, and the next `modify` returns the error here. Call
 	/// [`Guard::commit`] to get the error back immediately instead. A panic while the guard is held
 	/// discards the in-flight edit rather than publishing a torn value.
 	pub fn modify(&mut self, at: moq_net::Timestamp) -> Result<Guard<'_, T>>
@@ -201,7 +201,7 @@ impl<T: Serialize> Producer<T> {
 	/// Finish the track, closing any open group, and return the [`Finished`] value.
 	///
 	/// Clones sharing the track see it ended: their next [`modify`](Self::modify) or
-	/// [`update`](Self::update) fails. A finish that fails aborts the track with the cause, which
+	/// [`update`](Self::update) fails. A finish that fails stops the producer with the cause, which
 	/// those clones then report.
 	pub fn finish(self) -> Result<Finished<T>> {
 		take(&self.inner).finish()?;
@@ -210,20 +210,10 @@ impl<T: Serialize> Producer<T> {
 			_marker: PhantomData,
 		})
 	}
-
-	/// Abort the track with the given error, which consumers see in place of any further value.
-	///
-	/// Consumes the handle, since nothing can be published afterwards. Clones sharing the track see
-	/// it closed: their next [`modify`](Self::modify) or [`update`](Self::update) fails.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		let mut inner = take(&self.inner);
-		inner.abort(err.into());
-		Ok(())
-	}
 }
 
-/// A value whose producer [finished](Producer::finish) it: it can still be read or aborted, but
-/// not published to.
+/// A value whose producer [finished](Producer::finish) it: it can still be read, but not
+/// published to.
 ///
 /// Dropping the last handle sharing the track releases it, so new readers can no longer find it.
 ///
@@ -248,13 +238,6 @@ impl<T> Finished<T> {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		take(&self.inner).track.inner.demand()
 	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
-	/// get the clean end instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		take(&self.inner).abort(err.into());
-		Ok(())
-	}
 }
 
 /// An RAII editing guard returned by [`Producer::modify`].
@@ -262,8 +245,8 @@ impl<T> Finished<T> {
 /// Holds the producer's lock for its lifetime and derefs to the current value. Mutating it through
 /// [`DerefMut`] marks it dirty, and dropping a dirty guard publishes the edited value.
 ///
-/// Publishing on drop cannot return an error, so a failure aborts the track instead: consumers see
-/// the error and the next [`Producer::modify`] returns it. Call [`commit`](Self::commit) when the
+/// Publishing on drop cannot return an error, so a failure stops the producer instead: its open
+/// group is given up and the next [`Producer::modify`] returns the error. Call [`commit`](Self::commit) when the
 /// caller can act on the failure itself. A panic while the guard is held skips publication, so a
 /// torn edit is discarded instead of reaching the wire.
 pub struct Guard<'a, T: Serialize> {
@@ -318,8 +301,8 @@ impl<T: Serialize> Drop for Guard<'_, T> {
 			return;
 		}
 		if let Err(err) = self.publish() {
-			tracing::error!(%err, "failed to publish JSON value on guard drop, aborting the track");
-			self.inner.abort(err);
+			tracing::error!(%err, "failed to publish JSON value on guard drop, stopping the producer");
+			self.inner.fail(err);
 		}
 	}
 }
@@ -365,18 +348,15 @@ impl<T> Inner<T> {
 		Ok(())
 	}
 
-	/// Abort the track with a publication failure nobody could return.
-	fn abort(&mut self, err: Error) {
-		// The track carries a moq-net error; anything else (a value that won't serialize) has no
-		// wire code, so consumers get a generic failure while the exact cause stays here.
-		let reason = match &err {
-			Error::Net(err) => err.clone(),
-			_ => moq_net::StreamError::Internal.into(),
-		};
+	/// Stop publishing with a failure nobody could return, which every later call reports.
+	///
+	/// The open group is given up; the track itself stays until the last handle drops it, as a
+	/// publisher's stop carries no error to readers.
+	fn fail(&mut self, err: Error) {
 		self.encoder.reset();
-		self.track.group = None;
-		// Idempotent: a track that is already closed keeps its first reason.
-		let _ = self.track.inner.clone().abort(reason);
+		if let Some(group) = self.track.group.take() {
+			group.abort();
+		}
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -461,7 +441,7 @@ impl<T: Serialize> Inner<T> {
 		self.encoder.reset();
 		if let Err(err) = self.track.finish() {
 			// Half-finished, the track could still take groups, so it ends with the cause instead.
-			self.abort(err.clone());
+			self.fail(err.clone());
 			return Err(err);
 		}
 		self.state = crate::state::State::Finished;
@@ -582,8 +562,8 @@ mod tests {
 
 	use super::*;
 
-	/// A previous group already aborted fails the next snapshot, which aborts the group it just
-	/// published with the same error rather than dropping it as `Dropped`.
+	/// A previous group already ended short fails the next snapshot, which gives up the group it just
+	/// published rather than leaving it to drop.
 	#[test]
 	fn a_previous_group_that_cannot_close_aborts_the_next() {
 		let track = moq_net::broadcast::Info::new()
@@ -601,7 +581,7 @@ mod tests {
 			.unwrap();
 
 		let mut inner = producer.inner.lock().unwrap();
-		// Swap in a group its own track's abort already failed, keeping the handle.
+		// Swap in a group whose track already dropped, keeping the handle.
 		let other = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("other", moq_net::track::Info::default())
@@ -609,14 +589,14 @@ mod tests {
 		let aborted = other
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
-		other.abort(moq_net::Error::GroupTooLarge).unwrap();
+		drop(other);
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();
 		let err = inner
 			.track
 			.write_snapshot(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
 			.unwrap_err();
-		assert!(matches!(err, crate::Error::Net(moq_net::Error::GroupTooLarge)), "{err}");
+		assert!(matches!(err, crate::Error::Net(_)), "{err}");
 		assert!(inner.track.group.is_none());
 		drop(inner);
 

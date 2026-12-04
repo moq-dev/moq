@@ -255,15 +255,6 @@ impl Live {
 		Ok(())
 	}
 
-	/// End the feed with `err` when serving the archive failed, the open group included, so
-	/// readers see why rather than a dropped producer.
-	pub fn abort(self, err: moq_net::Error) {
-		// Held through the track's abort, which ends the open group with `err` too.
-		let group = self.open.and_then(|mut open| open.feed.take());
-		let _ = self.producer.abort(err);
-		drop(group);
-	}
-
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
 		self.close(None)?;

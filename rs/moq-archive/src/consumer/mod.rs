@@ -154,24 +154,17 @@ impl<S: ObjectStore> Consumer<S> {
 		if refreshed.added.is_empty() {
 			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
 		}
-		if let Err(err) = consumer.apply(refreshed) {
-			consumer.abort(moq_net::Error::Stream(moq_net::StreamError::Internal));
-			return Err(err);
-		}
+		consumer.apply(refreshed)?;
 		Ok(consumer)
 	}
 
 	/// Serve the archive until the broadcast closes, following it while it grows.
 	///
 	/// Fails when the store does, or when it holds a key or object the layout does not name.
-	/// Every track still live is then aborted with that failure; one left live when the
-	/// broadcast closes, or when the consumer is dropped, is cancelled.
+	/// Every track still live then drops, as it does when the broadcast closes or the consumer
+	/// is dropped.
 	pub async fn run(mut self) -> Result<()> {
-		let result = self.serve().await;
-		if result.is_err() {
-			self.abort(moq_net::Error::Stream(moq_net::StreamError::Internal));
-		}
-		result
+		self.serve().await
 	}
 
 	async fn serve(&mut self) -> Result<()> {
@@ -273,24 +266,6 @@ impl<S: ObjectStore> Consumer<S> {
 			self.ended = true;
 		}
 		Ok(())
-	}
-}
-
-impl<S> Consumer<S> {
-	/// Abort every served track with `err`, its open group included.
-	fn abort(&mut self, err: moq_net::Error) {
-		for (_, track) in self.tracks.drain() {
-			track.live.abort(err.clone());
-		}
-	}
-}
-
-impl<S> Drop for Consumer<S> {
-	fn drop(&mut self) {
-		// An archive that ended already finished every track as recorded.
-		if !self.ended {
-			self.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
 	}
 }
 

@@ -20,12 +20,11 @@ pub use super::Config;
 /// Cheaply clonable: clones share one underlying track and publishing state, so multiple owners
 /// (e.g. several producers feeding one log) append into a single ordered stream.
 ///
-/// [`finish`](Self::finish) or [`abort`](Self::abort) a complete or failed log. Dropping the last
-/// clone unfinished closes the track cleanly while nobody reads it, so an on-demand publisher drops
-/// it once its [`demand`](Self::demand) goes idle. Once it published, a
-/// reader still reading reads [`moq_net::Error::Dropped`] instead of being handed to the track's
-/// next producer, which could not continue the log (see
-/// [`moq_net::track::Producer::abandon`]).
+/// [`finish`](Self::finish) a complete log. Dropping the last clone unfinished closes the track
+/// cleanly while nobody reads it, so an on-demand publisher drops it once its
+/// [`demand`](Self::demand) goes idle. Once it published, a reader still reading reads
+/// [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which could
+/// not continue the log (see [`moq_net::track::Producer::abandon`]).
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -43,8 +42,6 @@ impl<T> Clone for Producer<T> {
 impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	///
-	/// Still hands one back once a failed write has ended the log: the subscriber surfaces the abort
-	/// on its first read, which is what tells a late reader the log is truncated.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		self.inner.lock().unwrap().track.inner.subscribe(None)
 	}
@@ -65,8 +62,10 @@ impl<T: Serialize> Producer<T> {
 				track: Track {
 					inner: track,
 					group: None,
+					published: false,
 				},
 				encoder: Encoder::new(config),
+				state: crate::state::State::Open,
 			})),
 			_marker: PhantomData,
 		}
@@ -80,11 +79,11 @@ impl<T: Serialize> Producer<T> {
 	/// scale-less one, or beyond what its scale can hold) is refused with
 	/// [`moq_net::Error::TimestampMismatch`] the same way, so a corrected append carries on.
 	///
-	/// Any other failure ends the track. A log missing a record is not the lossless log a stream
+	/// Any other failure ends the log. A log missing a record is not the lossless log a stream
 	/// promises, and that holds whether the group rejected the record or it never encoded at all, so
-	/// the failure is surfaced rather than papered over with a second group. The track is aborted
-	/// rather than closed cleanly, so a consumer sees the failure instead of a log that merely looks
-	/// complete. Every later append fails on the ended track.
+	/// the failure is surfaced rather than papered over with a second group. The log ends short
+	/// as dropping it unfinished does, so a reader still reading sees it end short rather than a
+	/// log that merely looks complete, and every later append or finish fails with the cause.
 	///
 	/// Returns the encoded size of the frame written.
 	pub fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
@@ -93,7 +92,8 @@ impl<T: Serialize> Producer<T> {
 
 	/// Finish the track, closing the group, and return the [`Finished`] log.
 	///
-	/// Clones sharing the track see it ended: their next [`append`](Self::append) fails.
+	/// Clones sharing the track see it ended: their next [`append`](Self::append) fails. A log a
+	/// failed append already ended can't finish, so it fails with that append's cause.
 	pub fn finish(self) -> Result<Finished<T>> {
 		self.inner.lock().unwrap().finish()?;
 		Ok(Finished {
@@ -101,19 +101,10 @@ impl<T: Serialize> Producer<T> {
 			_marker: PhantomData,
 		})
 	}
-
-	/// Abort the track with the given error, which consumers see in place of a clean end.
-	///
-	/// Consumes the handle, since nothing can be appended afterwards. Clones sharing the track see
-	/// it closed: their next [`append`](Self::append) fails.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.lock().unwrap().track.abort(err);
-		Ok(())
-	}
 }
 
-/// A log whose producer [finished](Producer::finish) it: it can still be read or aborted, but
-/// not appended to.
+/// A log whose producer [finished](Producer::finish) it: it can still be read, but not appended
+/// to.
 ///
 /// Dropping the last handle sharing the track releases it, so new readers can no longer find it.
 ///
@@ -138,13 +129,6 @@ impl<T> Finished<T> {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.inner.lock().unwrap().track.inner.demand()
 	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
-	/// get the clean end instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.lock().unwrap().track.abort(err);
-		Ok(())
-	}
 }
 
 #[cfg(test)]
@@ -163,12 +147,15 @@ impl<T> Producer<T> {
 struct Inner<T> {
 	track: Track,
 	encoder: Encoder<T>,
+	/// Whether the log still takes appends, or how it ended.
+	state: crate::state::State,
 }
 
 impl<T: Serialize> Inner<T> {
 	fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
+		self.state.check()?;
 		// Split the borrow so `record` can hold the encoder while `track` is written through.
-		let Inner { track, encoder } = self;
+		let Inner { track, encoder, state } = self;
 
 		// A timestamp that doesn't match the track, or that its scale can't hold, is refused before
 		// anything changes: found by `write`, it would be a hole that ends the whole log.
@@ -184,8 +171,8 @@ impl<T: Serialize> Inner<T> {
 			Err(err) => {
 				// A record that can't be encoded is as lost as one the group rejects: the log is
 				// missing it either way, and carrying on would present that gap as a complete log.
-				// Nothing was published, so this only has to end the track.
-				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+				track.fail();
+				state.abort(err.clone());
 				return Err(err);
 			}
 		};
@@ -201,13 +188,14 @@ impl<T: Serialize> Inner<T> {
 			// stream is one group" a real invariant rather than the usual case.
 			//
 			// The first record's failure published nothing, since a refused frame 0 leaves no group,
-			// so a later append opens a fresh group. That path also catches an append onto a track
-			// already ended this way, which keeps reporting the error it was aborted with.
+			// so a later append opens a fresh group.
+			let err = crate::Error::from(err);
 			if published {
-				track.abort(err.clone());
+				track.fail();
+				state.abort(err.clone());
 			}
 
-			return Err(err.into());
+			return Err(err);
 		}
 
 		let size = record.payload().len();
@@ -216,7 +204,10 @@ impl<T: Serialize> Inner<T> {
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		Ok(self.track.finish()?)
+		self.state.check()?;
+		self.track.finish()?;
+		self.state = crate::state::State::Finished;
+		Ok(())
 	}
 }
 
@@ -226,6 +217,9 @@ struct Track {
 
 	/// Opened on the first append and never rolled.
 	group: Option<moq_net::group::Producer>,
+
+	/// Whether the group opened, even if a failed append gave it up since.
+	published: bool,
 }
 
 impl Track {
@@ -240,27 +234,20 @@ impl Track {
 			Some(group) => group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload.clone())),
 			None => {
 				self.group = Some(self.inner.append_group(Frame::new(timestamp, payload.clone()))?);
+				self.published = true;
 				Ok(())
 			}
 		}
 	}
 
-	/// End the track with an error, so a consumer sees the failure rather than a clean end.
-	///
-	/// Aborting the *track* is what a subscriber observes. Aborting only the group drops it from the
-	/// cache and the consumer still reads a clean end, which is exactly what a completed log looks
-	/// like, so a truncated log would be indistinguishable from a whole one.
-	fn abort(&mut self, err: moq_net::Error) {
-		// The group is held through the track's abort, which ends it with the same error: dropping
-		// our handle first would hand a reader sitting in the group a retryable cancel instead of
-		// the failure that ended the log.
-		let group = self.group.take();
-
-		// Abort through a clone, since aborting consumes a handle and the state is shared. Keeping
-		// ours means `consume` still hands back a subscriber, which is how a reader learns the log
-		// ended badly rather than cleanly.
-		let _ = self.inner.clone().abort(err);
-		drop(group);
+	/// End the log short: its group is given up and the track abandoned, as dropping it
+	/// unfinished does, so a reader still reading sees it end short rather than a log that
+	/// merely looks complete.
+	fn fail(&mut self) {
+		if let Some(group) = self.group.take() {
+			group.abort();
+		}
+		self.inner.clone().abandon();
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {
@@ -285,7 +272,7 @@ impl Track {
 // while nobody reads it and ending with `Dropped` for a reader that still does.
 impl Drop for Track {
 	fn drop(&mut self) {
-		if self.group.is_some() && self.inner.finished().is_none() {
+		if self.published && self.inner.finished().is_none() {
 			self.inner.clone().abandon();
 		}
 	}

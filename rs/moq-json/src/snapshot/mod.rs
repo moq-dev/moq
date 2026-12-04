@@ -942,7 +942,7 @@ mod test {
 	}
 
 	#[test]
-	fn a_dropped_failed_edit_aborts_the_track() {
+	fn a_dropped_failed_edit_stops_the_producer() {
 		let (mut producer, track) = producer(cfg(false));
 		producer.update(&json!({ "keep": true }), key()).unwrap();
 		let mut subscriber = track.subscribe(None).now_or_never().unwrap().unwrap().ordered();
@@ -950,7 +950,7 @@ mod test {
 		*producer.modify(key()).unwrap() = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 
 		// The publisher learns the cause at its next edit. The consumer drains the snapshot
-		// that finished, then learns it from the aborted track.
+		// that finished, then waits on the track until the publisher drops it.
 		assert!(matches!(
 			producer.modify(key()),
 			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
@@ -959,10 +959,10 @@ mod test {
 			subscriber.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(Some(_)))
 		));
-		assert!(matches!(
-			subscriber.poll_next_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::FrameTooLarge))
-		));
+		assert!(subscriber.poll_next_group(&kio::Waiter::noop()).is_pending());
+		drop(producer);
+		let end = subscriber.poll_next_group(&kio::Waiter::noop());
+		assert!(matches!(end, Poll::Ready(Err(moq_net::Error::Dropped))), "{:?}", end.map(|end| end.map(|group| group.map(|_| ()))));
 	}
 
 	#[test]

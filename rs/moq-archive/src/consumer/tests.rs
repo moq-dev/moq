@@ -822,10 +822,10 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	);
 }
 
-/// A continuation that skips frames of the open group fails the replay, and the open group is
-/// aborted with the track rather than dropped.
+/// A continuation that skips frames of the open group fails the replay, and the open group ends
+/// short with the dropped track.
 #[tokio::test(start_paused = true)]
-async fn a_gapped_continuation_aborts_the_open_group() {
+async fn a_gapped_continuation_drops_the_open_group() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -840,15 +840,14 @@ async fn a_gapped_continuation_aborts_the_open_group() {
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
 	let err = group.read_frame().await.unwrap_err();
 	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 		"{err}"
 	);
 }
 
-/// A store failure ends the replay and aborts every served track with it, the open newest group
-/// included, so readers see the failure rather than a dropped producer.
+/// A store failure ends the replay and drops every served track, the open newest group included.
 #[tokio::test(start_paused = true)]
-async fn a_store_failure_aborts_the_served_tracks() {
+async fn a_store_failure_drops_the_served_tracks() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -860,13 +859,15 @@ async fn a_store_failure_aborts_the_served_tracks() {
 
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
-	let failed = |err: &moq_net::Error| matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(failed(&err), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		"{err}"
+	);
 	let Err(err) = reader.next_group().await else {
-		panic!("the track is aborted");
+		panic!("the track is dropped");
 	};
-	assert!(failed(&err), "{err}");
+	assert!(matches!(err, moq_net::Error::Dropped), "{err}");
 }
 
 /// A completed archive ends each track at its recorded end, mid-group included, and an
