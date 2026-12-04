@@ -76,7 +76,9 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 	let groups = request.requests();
 	let _track = request.accept(timed());
 	let mut request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-		futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+		futures::future::Either::Left((request, _)) => {
+			request.expect("the fetch reaches the publisher").expect("a live track")
+		}
 		futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 	};
 
@@ -204,7 +206,9 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 	let groups = request.requests();
 	let _track = request.accept(timed());
 	let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-		futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+		futures::future::Either::Left((request, _)) => {
+			request.expect("the fetch reaches the publisher").expect("a live track")
+		}
 		futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 	};
 	let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");

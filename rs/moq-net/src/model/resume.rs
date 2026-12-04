@@ -5755,7 +5755,7 @@ mod test {
 			res.map(|res| res.map(|_| ()))
 		);
 		let fill = match requests.poll_requested_fill(&noop) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("a flight is asked"),
 		};
 		assert_eq!(fill.start(), Position { group: 5, frame: 0 });
@@ -5837,7 +5837,7 @@ mod test {
 					res.map(|res| res.map(|_| ()))
 				);
 				let fill = match requests.poll_requested_fill(&noop) {
-					Poll::Ready(fill) => fill.unwrap(),
+					Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 					Poll::Pending => panic!("{case}: a flight is asked"),
 				};
 				let flight = fill.accept(0, None).unwrap().expect("a fresh group");
@@ -7842,7 +7842,12 @@ mod test {
 			let dynamic = b.requests();
 			routes.serve(b.consume());
 			assert!(reading.read_frame().now_or_never().is_none(), "fails={fails}");
-			let _pending = dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+			let _pending = dynamic
+				.requested_fill()
+				.now_or_never()
+				.unwrap()
+				.unwrap()
+				.expect("a live track");
 
 			// A track keeps its abort's code; a group dropped is simply not found.
 			let want = match abort {
@@ -8840,7 +8845,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("the fetch reached the staged copy")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 
 		let copy = request.accept(crate::track::Info::timed());
 		let mut group = fill
@@ -8871,7 +8877,12 @@ mod test {
 		let staged = routes.stage(refused.consume());
 		let mut fetching = logical.consume().fetch_group(0, None);
 		assert!((&mut fetching).now_or_never().is_none());
-		let fill = refused_dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+		let fill = refused_dynamic
+			.requested_fill()
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+			.expect("a live track");
 		let wrong = refused.accept(crate::track::Info::timed());
 		let mut group = fill
 			.accept(0, crate::track::Info::timed())
@@ -8889,7 +8900,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("asked again of the next route")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let copy = request.accept(crate::track::Info::timed());
 		let mut group = fill
 			.accept(0, crate::track::Info::timed())
@@ -8974,7 +8986,12 @@ mod test {
 			let mut fetching = logical.consume().fetch_group(0, None);
 			let waiter = kio::Waiter::noop();
 			assert!(kio::Task::poll(&mut *fetching, &waiter).is_pending());
-			let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.unwrap()
+				.unwrap()
+				.expect("a live track");
 			if refused {
 				fill.refuse_groups(0..1, Error::Stream(StreamError::Unauthorized));
 				assert!(
@@ -9007,7 +9024,12 @@ mod test {
 		let _staged = routes.stage(request.consume());
 		let mut fetching = logical.consume().fetch_group(0, None);
 		assert!((&mut fetching).now_or_never().is_none());
-		let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+			.expect("a live track");
 		let _staged_copy = request.accept(crate::track::Info::timed());
 		let mut group = fill
 			.accept(0, crate::track::Info::timed())
@@ -9029,7 +9051,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("asked of the serving copy")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let mut group = fill
 			.accept(0, crate::track::Info::timed())
 			.unwrap()
@@ -9052,7 +9075,12 @@ mod test {
 		let logical = logical(&routes);
 		let mut fetching = logical.consume().fetch_group(0, None);
 		assert!((&mut fetching).now_or_never().is_none());
-		let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+			.expect("a live track");
 		fill.refuse_groups(0..1, Error::Dropped);
 		assert!((&mut fetching).now_or_never().is_none(), "the next route is asked");
 
@@ -10204,7 +10232,12 @@ mod test {
 				items
 			};
 			assert_eq!(read(&mut ordered), ["group 998"], "{case}");
-			let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.expect("asked")
+				.unwrap()
+				.expect("a live track");
 			assert_eq!(fill.start().group..fill.end(), 1000..1500, "{case}");
 			fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 			assert_eq!(

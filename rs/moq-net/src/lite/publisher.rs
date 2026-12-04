@@ -11528,7 +11528,7 @@ mod serve_group_test {
 			.find_map(|_| {
 				let _ = run.poll_step(&mut writer, &waiter);
 				match requests.poll_requested_fill(&waiter) {
-					Poll::Ready(Ok(lookup)) => Some(lookup),
+					Poll::Ready(Ok(Some(lookup))) => Some(lookup),
 					_ => None,
 				}
 			})

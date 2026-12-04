@@ -67,7 +67,8 @@ impl Ask {
 			Self::Subscribed(requests) => kio::clock::timeout(TIMEOUT, requests.requested_fill())
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the fill never followed the info"))
-				.unwrap(),
+				.unwrap()
+				.expect("a live track"),
 		}
 	}
 }
@@ -124,7 +125,8 @@ async fn fetch_ahead(
 			kio::clock::timeout(TIMEOUT, requests.requested_fill())
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the FETCH waited for the info"))
-				.unwrap(),
+				.unwrap()
+				.expect("a live track"),
 		),
 	};
 	let held = Held {

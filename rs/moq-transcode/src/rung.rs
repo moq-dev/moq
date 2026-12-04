@@ -1640,7 +1640,8 @@ mod tests {
 		let first = kio::clock::timeout(wait, source_fills.requested_fill())
 			.await
 			.expect("group 7 is fetched from the source")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert_eq!(first.start().group, 7);
 
 		// The reader narrows to the live group. A group starting anywhere after 7 could still be
@@ -2180,7 +2181,8 @@ mod tests {
 		let requested = kio::clock::timeout(wait, source_fills.requested_fill())
 			.await
 			.expect("a draining rung serves what its fill still owes")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert_eq!(requested.start().group, 8);
 		if ending {
 			// The source's media is still there to transcode, which is the drain's business from here.

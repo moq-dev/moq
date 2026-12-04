@@ -1124,7 +1124,11 @@ mod tests {
 		// A past group, the only demand on the rung.
 		let rung = consumer.track("video/120p").unwrap();
 		let fetching = rung.fetch_group(7, None);
-		let request = source_fetches.requested_fill().await.expect("the source track closed").expect("a live track");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		let mut group = request.accept(7, None).unwrap().expect("a fresh group");
 		write_keyframe(&mut group);
 		group.finish().unwrap();
@@ -2003,7 +2007,11 @@ mod tests {
 
 		// The rung's fetch task is now inside its source read, which is upstream of
 		// both its decoder and the `FillGroups::accept` that claims output group 7.
-		let request = source_fetches.requested_fill().await.expect("the source track closed").expect("a live track");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(request.start().group, 7);
 
 		// Retire the rung with the fetch parked there, and let the retirement land
@@ -2086,7 +2094,8 @@ mod tests {
 		let mut abandoned = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the fetch never reached the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(abandoned.start().group, 7);
 
 		// Leave before a single source frame exists. Encoding can only happen
@@ -2104,7 +2113,8 @@ mod tests {
 		let fresh = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the retry never fetched the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(fresh.start().group, 7);
 		drop(abandoned);
 

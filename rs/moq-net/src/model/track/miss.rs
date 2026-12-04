@@ -3857,7 +3857,8 @@ mod tests {
 		// One fill answers: only its join is looked at again, and the later task wakes.
 		let fill = std::future::poll_fn(|cx| requests.poll_requested_fill(&kio::Waiter::new(cx.waker().clone())))
 			.await
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let woken = second.0.load(Ordering::Relaxed);
 		fill.drop_groups(fill.start().group..fill.end());
 		assert!(
@@ -3934,7 +3935,8 @@ mod tests {
 
 		let fill = std::future::poll_fn(|cx| requests.poll_requested_fill(&kio::Waiter::new(cx.waker().clone())))
 			.await
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		let (read_woken, drops_woken) = (read.0.load(Ordering::Relaxed), drops.0.load(Ordering::Relaxed));
 		fill.drop_groups(fill.start().group..fill.end());
 		assert!(read.0.load(Ordering::Relaxed) > read_woken, "the parked read wakes");

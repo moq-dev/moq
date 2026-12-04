@@ -3707,7 +3707,12 @@ mod tests {
 		track.received();
 		let dynamic = track.requests();
 		let fetching = track.consume().fetch_group(key, None);
-		let req = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let req = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		(track, fetching, req)
 	}
 
@@ -3796,7 +3801,12 @@ mod tests {
 				..Default::default()
 			},
 		);
-		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let second = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 
 		let mut fetches = FeedFetches::new(&clock);
 		fetches.push(first, &track.consume());
@@ -4254,7 +4264,14 @@ mod tests {
 		let mut requests = Vec::new();
 		for key in keys {
 			callers.push(track.consume().fetch_group(key, None));
-			requests.push(dynamic.requested_fill().now_or_never().expect("queued").unwrap());
+			requests.push(
+				dynamic
+					.requested_fill()
+					.now_or_never()
+					.expect("queued")
+					.unwrap()
+					.expect("a live track"),
+			);
 		}
 		(track, callers, requests)
 	}
@@ -4478,7 +4495,12 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		// Reading judges the reader's misses.
 		let _ = reader.poll_recv_group(&waiter);
-		let fill = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (0, WIDE));
 
 		let mut fetches = FeedFetches::new(&clock);
@@ -4546,7 +4568,8 @@ mod tests {
 			.requested_fill()
 			.now_or_never()
 			.expect("replacement queued")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		fetches.push(req, &track.consume());
 		fetches.poll(&sub, start, &kio::Waiter::noop());
 		assert_eq!(fetches.held.len(), 1);

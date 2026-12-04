@@ -23135,7 +23135,12 @@ mod test {
 			}
 		};
 		assert_eq!(read(), [Ok(900)], "the read asks the stale run again");
-		let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("asked")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!(fill.start().group..fill.end(), 1000..1500);
 		fill.accept(1200, None)
 			.unwrap()
@@ -23176,7 +23181,12 @@ mod test {
 			}
 		};
 		assert_eq!(read(&mut ordered), [Ok(900)], "901..1000 is still owed");
-		let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("asked")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!(fill.start().group..fill.end(), 1000..1500);
 		fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 		assert_eq!(read(&mut ordered), [], "the gap waits behind 901..1000");
@@ -23218,7 +23228,12 @@ mod test {
 			}
 		};
 		assert_eq!(read(&mut ordered), [Ok(900)]);
-		let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("asked")
+			.unwrap()
+			.expect("a live track");
 		fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 		assert_eq!(read(&mut ordered), [Err(1000..1500)]);
 
@@ -29014,7 +29029,12 @@ mod test {
 			put(&producer, 3, None);
 			let mut ordered = producer.subscribe(replay().with_range(0..4)).ordered();
 			assert_eq!(items(&mut ordered), ["pending"], "{answer}");
-			let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap().expect("a live track");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.unwrap()
+				.unwrap()
+				.expect("a live track");
 			assert_eq!(fill.start().group..fill.end(), 0..3, "{answer}");
 			let want: &[&str] = match answer {
 				"refuse" => {
@@ -30598,7 +30618,10 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let mut subscriber = producer.subscribe(None);
-		assert!(subscriber.recv_group().now_or_never().is_none(), "wanted, so the drop fails it");
+		assert!(
+			subscriber.recv_group().now_or_never().is_none(),
+			"wanted, so the drop fails it"
+		);
 		let waiting = dynamic.requested_fill();
 		drop(producer);
 		assert!(matches!(subscriber.recv_group().await, Err(Error::Dropped)));
@@ -35716,7 +35739,7 @@ mod test {
 		write_group(&producer, 10);
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&noop) {}
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&noop) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&noop) else {
 			panic!("below the start is a miss");
 		};
 		let (flag, waiter) = Flag::waiter();
@@ -35763,7 +35786,7 @@ mod test {
 		write_group(&producer, 1);
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&noop) {}
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&noop) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&noop) else {
 			panic!("below the start is a miss");
 		};
 		let (flag, waiter) = Flag::waiter();
@@ -37221,7 +37244,7 @@ mod test {
 		assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(Some(_)))));
 		evict(&producer, 1);
 		assert_eq!(drain_groups(&mut subscriber), [2]);
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("group 1 is a miss now");
 		};
 		assert_eq!(fill.poll_wanted_changed(&waiter), Poll::Ready(Some(1)));
@@ -37348,7 +37371,7 @@ mod test {
 		}
 		assert!(subscriber.poll_next_group(&waiter).is_pending(), "group 1 is missed");
 		let mut fills = Vec::new();
-		while let Poll::Ready(Ok(mut fill)) = requests.poll_requested_fill(&waiter) {
+		while let Poll::Ready(Ok(Some(mut fill))) = requests.poll_requested_fill(&waiter) {
 			let Poll::Ready(Some(key)) = fill.poll_wanted_changed(&waiter) else {
 				panic!("a fill wants its group");
 			};
@@ -37735,7 +37758,7 @@ mod test {
 		write(producer.create_empty(group::Info { start: GROUPS }).map(Some), GROUPS);
 		let waiter = kio::Waiter::noop();
 		assert!(subscriber.poll_next_group(&waiter).is_pending(), "group 0 is a miss");
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the reader asked for the batch");
 		};
 		assert_eq!((fill.start().group, fill.end()), (0, GROUPS));
@@ -37770,7 +37793,7 @@ mod test {
 		write_group(&producer, 4);
 		let waiter = kio::Waiter::noop();
 		assert!(ordered.poll_next_group(&waiter).is_pending(), "group 0 is a miss");
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the reader asked for the batch");
 		};
 		assert_eq!(fill.order(), Order::Ascending);
@@ -37810,7 +37833,7 @@ mod test {
 			.ordered();
 		let waiter = kio::Waiter::noop();
 		assert!(ordered.poll_next_group(&waiter).is_pending(), "group 0 is a miss");
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the reader asked for the batch");
 		};
 		assert_eq!(fill.order(), Order::Ascending);
@@ -37839,7 +37862,7 @@ mod test {
 		write_group(&producer, 4);
 		let waiter = kio::Waiter::noop();
 		assert!(subscriber.poll_next_group(&waiter).is_pending(), "group 0 is a miss");
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the reader asked for the batch");
 		};
 		assert_eq!(fill.poll_wanted_changed(&waiter), Poll::Ready(Some(0)));
@@ -37874,7 +37897,7 @@ mod test {
 			subscriber.poll_recv_group(&waiter).is_pending(),
 			"groups 0..4 are a miss"
 		);
-		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the reader asked for the batch");
 		};
 		assert_eq!((fill.start().group, fill.end()), (0, 4));
@@ -41007,7 +41030,7 @@ mod test {
 		let mut again = producer.subscribe(terms());
 		assert_eq!(drain_groups(&mut again), [3]);
 		assert!(
-			matches!(dynamic.poll_requested_fill(&waiter), Poll::Ready(Ok(_))),
+			matches!(dynamic.poll_requested_fill(&waiter), Poll::Ready(Ok(Some(_)))),
 			"a forgotten verdict is asked again"
 		);
 	}
@@ -41682,7 +41705,7 @@ mod test {
 				});
 			}
 			match dynamic.poll_requested_fill(&waiter) {
-				Poll::Ready(Ok(fill)) => {
+				Poll::Ready(Ok(Some(fill))) => {
 					let groups = fill.start().group..fill.end();
 					fills.push(format!("{groups:?}"));
 					fill.drop_groups(groups);
@@ -41793,7 +41816,7 @@ mod test {
 				});
 			}
 			match dynamic.poll_requested_fill(&waiter) {
-				Poll::Ready(Ok(fill)) => {
+				Poll::Ready(Ok(Some(fill))) => {
 					let groups = fill.start().group..fill.end();
 					fill.drop_groups(groups);
 				}
@@ -43771,7 +43794,7 @@ mod test {
 			"the copy's eviction is not the group's end"
 		);
 		let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("a flight is asked"),
 		};
 		assert_eq!(fill.start(), Position { group: 0, frame: 1 });
@@ -43811,7 +43834,7 @@ mod test {
 		let (flag, waiter) = Flag::waiter();
 		assert!(frame.poll_read_chunk(&waiter).is_pending(), "boarding a flight");
 		let fill = match requests.poll_requested_fill(&noop) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("a flight is asked"),
 		};
 		assert_eq!(fill.start(), Position { group: 0, frame: 0 });
@@ -43866,7 +43889,7 @@ mod test {
 			"the copy's eviction is not the group's end"
 		);
 		let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("the end asks a flight"),
 		};
 		assert_eq!(fill.start(), Position { group: 0, frame: 1 });
@@ -43949,7 +43972,7 @@ mod test {
 		let (flag, waiter) = Flag::waiter();
 		assert!(reader.poll_finished(&waiter).is_pending(), "boarding a flight");
 		let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("the end asks a flight"),
 		};
 		// As a session reads the refusal off the wire.
@@ -43988,7 +44011,7 @@ mod test {
 		let (flag, waiter) = Flag::waiter();
 		assert!(frame.poll_read_chunk(&waiter).is_pending(), "boarding a flight");
 		let fill = match requests.poll_requested_fill(&noop) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("a flight is asked"),
 		};
 		// As a session reads the refusal off the wire.
@@ -44031,7 +44054,7 @@ mod test {
 			"the copy's eviction past the prefetch is not the group's end"
 		);
 		let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("the end asks a flight"),
 		};
 		assert_eq!(fill.start(), Position { group: 0, frame: 3 });
@@ -44206,7 +44229,7 @@ mod test {
 		// Frame 0 was shed: the late reader asks the handler for a flight from it.
 		assert_eq!(read_numbered(&mut late), None);
 		let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => fill.unwrap(),
+			Poll::Ready(fill) => fill.unwrap().expect("a live track"),
 			Poll::Pending => panic!("a flight is asked"),
 		};
 		assert_eq!(fill.start(), Position { group: 0, frame: 0 });
@@ -44331,7 +44354,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn asked(requests: &Requests) -> Option<FillGroups> {
 		match requests.poll_requested_fill(&kio::Waiter::noop()) {
-			Poll::Ready(fill) => Some(fill.unwrap()),
+			Poll::Ready(fill) => Some(fill.unwrap().expect("a live track")),
 			Poll::Pending => None,
 		}
 	}
@@ -44873,7 +44896,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("the holes are asked at once")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start(), fill.end()), (Position::group(0), 2));
 		let mut group = fill.accept(0, Info::timed()).unwrap().expect("a fresh group");
 		group
@@ -44898,7 +44922,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("the holes are asked at once")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert_eq!(fill.next_run(), Some(0..2));
 		assert_eq!(fill.wanted(), Some(1));
 
@@ -44946,7 +44971,8 @@ mod test {
 				.requested_fill()
 				.now_or_never()
 				.unwrap_or_else(|| panic!("the dropped group is asked: scoped {scoped}, pending {pending}"))
-				.unwrap();
+				.unwrap()
+				.expect("a live track");
 			assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
 		}
 	}
@@ -44999,7 +45025,8 @@ mod test {
 				.requested_fill()
 				.now_or_never()
 				.expect("the uncovered group is asked")
-				.unwrap();
+				.unwrap()
+				.expect("a live track");
 			assert_eq!(
 				(fill.start(), fill.end()),
 				(Position::group(1), 2),
@@ -45072,7 +45099,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("the unfed group is asked")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start(), fill.end()), (Position::group(0), 1));
 	}
 
@@ -45620,7 +45648,8 @@ mod test {
 			.requested_fill()
 			.now_or_never()
 			.expect("evicted group 10 is asked")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		assert!(!fill.is_time_start());
 		assert_eq!(
 			fill.start().group..fill.end(),
