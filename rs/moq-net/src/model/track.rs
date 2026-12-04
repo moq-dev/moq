@@ -3098,6 +3098,7 @@ impl TrackState {
 	fn drift_edge(&self, servable: &Servable) -> Edge {
 		Edge {
 			presentation: self.live_edge(servable),
+			whole: WholeEdge::default(),
 			servable: servable.clone(),
 		}
 	}
@@ -3409,27 +3410,31 @@ impl TrackState {
 	/// A group past the track's max age is stale too, judged as [`Self::aged_past`] does.
 	fn is_stale(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
 		key < self.cache_floor(budget)
-			|| (self.lookup.contains_key(&key)
-				&& (self.drifted(key, edge, budget) || self.aged_past(key, &edge.servable)))
+			|| (self.lookup.contains_key(&key) && (self.drifted(key, edge, budget) || self.aged_past(key, edge)))
 	}
 
-	/// Whether group `key` is past the track's max age against the whole track, where
-	/// `servable` stops short of it: a reader whose drift is measured within a window that
-	/// ends, such as a bounded range, still never gets a group a fetch of it refuses as old.
-	/// Its own budget only ever judges within its window; the max age is the publisher's, and
-	/// holds whatever follows the window. Within it, the reader's budget, never wider than the
-	/// max age, already judges what this would.
-	fn aged_past(&self, key: u64, servable: &Servable) -> bool {
-		let Some(bound) = self.max_age_past(servable) else {
+	/// Whether group `key` is past the track's max age against the whole track, where the
+	/// edge's window stops short of it: a reader whose drift is measured within a window that
+	/// ends before the track does, such as a bounded range, still never gets a group a fetch of
+	/// it refuses as old. Its own budget only ever judges within its window; the max age is the
+	/// publisher's, and holds whatever follows the window. Within it, the reader's budget, never
+	/// wider than the max age, already judges what this would.
+	fn aged_past(&self, key: u64, edge: &Edge) -> bool {
+		let Some(bound) = self.max_age_past(key, &edge.servable) else {
 			return false;
 		};
-		self.drifted(key, &self.drift_edge(&Servable::ALL), bound)
+		let whole = Edge {
+			presentation: *edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
+			whole: WholeEdge::default(),
+			servable: Servable::ALL,
+		};
+		self.drifted(key, &whole, bound)
 	}
 
-	/// The track's max age, when `servable` stops short of the whole track so that judging
-	/// against the rest of it may convict more; see [`Self::aged_past`].
-	fn max_age_past(&self, servable: &Servable) -> Option<Duration> {
-		servable.short().then(|| self.max_age_bound()).flatten()
+	/// The track's max age, when `servable` stops short of the whole track past `key`, so that
+	/// judging against the rest of it may convict more; see [`Self::aged_past`].
+	fn max_age_past(&self, key: u64, servable: &Servable) -> Option<Duration> {
+		servable.short(key).then(|| self.max_age_bound()).flatten()
 	}
 
 	/// Whether `budget` gave up group `key`, whose head a fill still owes, parking `waiter` on
@@ -3619,7 +3624,7 @@ impl TrackState {
 		// Past the track's max age against the whole track, as [`Self::aged_past`] judges it.
 		// Parked on the whole track's successor and edge, which a landing above `key` the
 		// caller parks on reaches too.
-		match self.max_age_past(servable) {
+		match self.max_age_past(key, servable) {
 			Some(bound) => self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall),
 			None => false,
 		}
@@ -10898,9 +10903,24 @@ impl group::Expiry for GroupExpiry {
 struct Edge {
 	/// This track's own edge, revalidated before it convicts anything.
 	presentation: Option<PresentationEdge>,
+	/// The whole track's edge, which the track's max age judges against where `servable`
+	/// stops short; see [`TrackState::aged_past`].
+	whole: WholeEdge,
 	/// What the edge was resolved within, so per-candidate reach lookups measure
 	/// against the same servable window.
 	servable: Servable,
+}
+
+/// The whole track's edge, resolved on the first candidate that needs it, so one scan answers a
+/// whole poll as [`TrackState::live_edge`] does, and a poll that never needs it walks no group
+/// outside its window. A cache of the track, never what tells two edges apart.
+#[derive(Clone, Default)]
+struct WholeEdge(std::sync::OnceLock<Option<PresentationEdge>>);
+
+impl PartialEq for WholeEdge {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
 }
 
 /// What a cursor's arrival walk reads: its window from the floor, below the cap. Holds a
@@ -11097,8 +11117,9 @@ impl<T, C: DoubleEndedIterator<Item = T>, I: DoubleEndedIterator<Item = T>> Doub
 	}
 }
 
-/// The groups a reader can be served, the only ones its drift is measured against: one it
-/// never reads, past its cap or in a gap between its ranges, never stands in for one it does.
+/// The groups a reader can be served, the only ones its budget's drift is measured against: one
+/// it never reads, past its cap or in a gap between its ranges, never stands in for one it does.
+/// The track's max age judges past them; see [`TrackState::aged_past`].
 #[derive(Clone, PartialEq)]
 enum Servable {
 	/// From `start` up to the exclusive `end`, or onward without one: one run, the common
@@ -11320,12 +11341,15 @@ impl Servable {
 	/// No group.
 	const NONE: Self = Self::Run { start: 0, end: Some(0) };
 
-	/// Whether these stop short of the whole track: a run or window that ends, or a cap. A run
-	/// with no end gives a group in it the same successor and live edge the whole track does.
-	fn short(&self) -> bool {
+	/// Whether these stop short of the whole track past group `key`: a run or window that ends,
+	/// a cap, or a gap between `key` and the run reaching past every key. A run with no end
+	/// gives a group in or just below it the same successor and live edge the whole track
+	/// does.
+	fn short(&self, key: u64) -> bool {
+		let gap = |from: u64| key.saturating_add(1) < from;
 		match self {
-			Self::Run { end, .. } => end.is_some(),
-			Self::Runs(several) => several.cap.is_some() || several.groups.open_from().is_none(),
+			Self::Run { start, end } => end.is_some() || gap(*start),
+			Self::Runs(several) => several.cap.is_some() || several.groups.open_from().is_none_or(gap),
 		}
 	}
 
@@ -11591,9 +11615,10 @@ struct Cursor {
 	/// the producer's cache and become eligible again when the cap rises (or is removed).
 	/// `Some(0)` is the empty range.
 	end_key: Option<u64>,
-	/// What this cursor can be served, the only groups its drift is measured within: its
-	/// window below its cap, so a range behind the live edge is judged against its own
-	/// newest group, and a group in a gap between ranges against nothing.
+	/// What this cursor can be served, the only groups its budget's drift is measured within:
+	/// its window below its cap, so a range behind the live edge is judged against its own
+	/// newest group, and a group in a gap between ranges against nothing. Where it stops short,
+	/// the track's max age still judges against the whole track; see [`TrackState::aged_past`].
 	servable: Servable,
 	/// [`Self::servable`], shared with the groups this cursor hands out so their expiry
 	/// measures drift against the same groups after the cap or ranges move, and with its
@@ -25948,7 +25973,8 @@ mod test {
 
 	/// A bounded range judges its last group against the track's max age past its end, as a
 	/// fetch of it does: one with no end of its own whose successor puts it past the max age is
-	/// old, though nothing in the range follows it. One within the max age is served.
+	/// old, though nothing in the range follows it, even with a later range open past a gap.
+	/// One within the max age is served.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_bounded_range_refuses_its_last_group_past_max_age() {
@@ -25961,6 +25987,16 @@ mod test {
 				.subscribe(replay().with_ranges([Range::groups(0..1)]))
 				.ordered();
 			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms");
+			// A range open past a gap leaves the bounded one before it short: group 1 sits in
+			// the gap, so only the whole track puts group 0 past the max age.
+			let mut subscriber = producer
+				.subscribe(replay().with_ranges([Range::groups(0..1), Range::groups(2..)]))
+				.ordered();
+			assert_eq!(
+				items(&mut subscriber),
+				[want, "group 2", "pending"],
+				"edge at {edge}ms, an open tail"
+			);
 			// The reader's own budget still judges only within its range.
 			let mut subscriber = producer.subscribe(within(Duration::ZERO, 0)).ordered();
 			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms, a zero budget");
