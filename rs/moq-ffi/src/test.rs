@@ -456,12 +456,28 @@ fn h264_init() -> Vec<u8> {
 fn origin_config_set_cache_capacity() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig {
 		cache_capacity_bytes: Some(4096),
+		..Default::default()
 	});
 	assert_eq!(origin.inner().config().pool.capacity(), Some(4096));
 	assert_eq!(
 		origin.inner().config().pool.expiry(),
 		Some(moq_net::cache::DEFAULT_EXPIRY)
 	);
+}
+
+#[test]
+fn origin_config_set_standby() {
+	assert!(
+		!MoqOriginProducer::new(MoqOriginConfig::default())
+			.inner()
+			.config()
+			.standby
+	);
+	let origin = MoqOriginProducer::new(MoqOriginConfig {
+		standby: true,
+		..Default::default()
+	});
+	assert!(origin.inner().config().standby);
 }
 
 #[tokio::test]

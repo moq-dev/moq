@@ -245,6 +245,21 @@ impl LiveEdges {
 	}
 }
 
+/// A front with standbys on, for the standby bench.
+pub struct Standbys(crate::model::StandbyBench);
+
+impl Standbys {
+	/// `tracks` read tracks, each watching one of `alternates` alternate routes.
+	pub fn new(tracks: usize, alternates: usize) -> Self {
+		Self(crate::model::StandbyBench::new(tracks, alternates))
+	}
+
+	/// A reader arriving on one more track and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+}
+
 /// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
