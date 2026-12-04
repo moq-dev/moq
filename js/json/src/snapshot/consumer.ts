@@ -14,6 +14,9 @@ import type { Config as CodecConfig } from "./encoder.ts";
  * and {@link latest} skips to the newest state, for a caller that only wants the current value.
  * What {@link latest} skips is gone, so a later {@link next} resumes after it. Overlapping reads
  * take turns in call order.
+ * A frame that fails to decode (malformed JSON, a repeated key, a delta that cannot apply) costs
+ * only its group: the consumer logs a warning, drops the rest of that group, and resyncs from the
+ * next group's snapshot.
  * A value that fails the `schema` rejects the read like any other failure: the publisher broke the
  * contract, so the caller ends the subscription instead of reading on.
  * When something else already owns the track, use the {@link Decoder} directly.
@@ -138,10 +141,11 @@ export class Consumer<T> {
 				continue;
 			}
 
-			this.#apply(frame.payload);
+			if (!this.#apply(group, frame.payload)) continue;
 			if (skip) {
 				// Apply the rest of the backlog but yield only the head. A group that fails here is
 				// a gap too: yield what it held, and the next read resyncs from the next group.
+				let applied = true;
 				for (;;) {
 					let more: Moq.Group.Frame | undefined;
 					try {
@@ -152,9 +156,12 @@ export class Consumer<T> {
 						break;
 					}
 					if (!more) break;
-					this.#apply(more.payload);
+					applied = this.#apply(group, more.payload);
+					if (!applied) break;
 					frame = more;
 				}
+				// A frame that failed to decode left no state to yield; resync from the next group.
+				if (!applied) continue;
 			}
 
 			// Every group starts with a snapshot, so a frame has been applied to one by now.
@@ -171,14 +178,25 @@ export class Consumer<T> {
 		}
 	}
 
-	// Frame 0 of a group is a snapshot, the rest are merge patches.
-	#apply(payload: Uint8Array): void {
-		if (this.#framesRead === 0) {
-			this.#decoder.snapshot(payload);
-		} else {
-			this.#decoder.delta(payload);
+	// Frame 0 of a group is a snapshot, the rest are merge patches. A frame that fails to decode
+	// leaves nothing to apply the rest of its group to, so the group is dropped and the read resyncs
+	// from the next group's snapshot; returns false when that happened.
+	#apply(group: Moq.Group.Consumer, payload: Uint8Array): boolean {
+		try {
+			if (this.#framesRead === 0) {
+				this.#decoder.snapshot(payload);
+			} else {
+				this.#decoder.delta(payload);
+			}
+		} catch (err) {
+			console.warn(`snapshot frame refused; waiting for a newer group: group=${group.start}`, err);
+			group.close();
+			this.#group = undefined;
+			this.#framesRead = 0;
+			return false;
 		}
 		this.#framesRead += 1;
+		return true;
 	}
 }
 
