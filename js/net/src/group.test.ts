@@ -5,6 +5,7 @@ import { Signal } from "@moq/signals";
 import { FrameTooLarge, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { encodable } from "./flate/group.ts";
 import { Producer } from "./group.ts";
+import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
 import { textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -102,6 +103,46 @@ test("timed Object IDs follow the held frames from frame 0", () => {
 	expect(hooks.groupLastTimedId(resumed, Timescale.MILLI)).toBe(33n);
 	tail.close();
 	resumed.finish();
+});
+
+// A join's Largest Object resumes the moq-timestamp derivation from the last frame it reached, and
+// always agrees with deriving every ID from frame 0: across ties, skipped ticks, streamed frames,
+// queries that skip several writes, and queries below the last one answered. Mirrors the Rust
+// `the_last_timed_id_matches_a_fresh_derivation`.
+test("the last timed Object ID matches a fresh derivation", () => {
+	const start = 1000n;
+	const track = authoredInfo({ timescale: Timescale.MILLI });
+	const producer = new Producer(start);
+	hooks.bindGroupTimed(producer, track);
+	const reader = producer.consume();
+	const written: bigint[] = [];
+	const fresh = (index: number) => {
+		let id: bigint | undefined;
+		for (const dts of written.slice(0, index + 1)) id = timestampObjectId(start, id, dts).id;
+		return id;
+	};
+	let seed = 0x9e3779b9;
+	let time = start;
+	for (let step = 0; step < 200; step++) {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		if (step > 0) time += [0n, 0n, 1n, 33n][seed % 4] ?? 0n;
+		written.push(time);
+		const timestamp = Timestamp.fromMillis(Number(time));
+		if (step % 7 === 3) {
+			const frame = producer.createFrame({ size: 1, timestamp });
+			frame.write(new Uint8Array([1]));
+			frame.finish();
+		} else producer.writeFrame({ payload: new Uint8Array([1]), timestamp });
+		if (seed % 3 !== 0) expect(hooks.groupLastTimedId(producer, Timescale.MILLI)).toBe(fresh(step));
+		if (seed % 5 === 0) {
+			const earlier = seed % (step + 1);
+			expect(hooks.groupTimedId(reader, earlier, Timescale.MILLI)).toBe(fresh(earlier));
+		}
+	}
+	expect(hooks.groupLastTimedId(producer, Timescale.MILLI)).toBe(fresh(written.length - 1));
+	expect(fresh(written.length - 1)).toBeGreaterThan(BigInt(written.length));
+	reader.close();
+	producer.finish();
 });
 
 test("a frame read late keeps the instant it landed, plain, compressed, or resumed", async () => {

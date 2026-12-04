@@ -153,6 +153,10 @@ class GroupState {
 	// The first frame the group teeing into this mirror wrote here. A copy that took over a failed
 	// one tees from where that one stopped, so the frames below came from the failed copy.
 	from = 0;
+	// The last frame whose moq-timestamp Object ID was derived from frame 0, with that ID, so a
+	// join's Largest Object resumes the derivation instead of redoing it (see `timedId`). Valid
+	// while that frame object still sits at its index: a mirror can drop a frame cut short.
+	timedLast?: { timescale: Timescale; index: number; frame: Frame; id: bigint };
 
 	constructor(start: bigint) {
 		this.start = start;
@@ -238,6 +242,32 @@ function timedIds(state: GroupState, timescale: Timescale): bigint[] | undefined
 		ids.push(timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id);
 	}
 	return ids;
+}
+
+/**
+ * The moq-timestamp Object ID of frame `index`, as `timedIds` derives it, resumed from the last
+ * one derived. Mirrors the Rust `GroupState::timed_id`.
+ */
+function timedId(state: GroupState, timescale: Timescale, index: number): bigint | undefined {
+	if (state.index !== 0 || index < 0) return undefined;
+	const frames = state.frames.peek();
+	const memo = state.timedLast;
+	const resume =
+		memo !== undefined &&
+		memo.timescale === timescale &&
+		memo.index <= index &&
+		frames.at(memo.index) === memo.frame;
+	let prior = resume ? memo.id : undefined;
+	for (let at = resume ? memo.index + 1 : 0; at <= index; at++) {
+		const frame = frames.at(at);
+		// The open DEFLATE frame's header counts at its index before the frame enters the queue.
+		const header = at === frames.length ? state.pendingHeader : undefined;
+		const stamp = frame?.timestamp ?? header?.info.timestamp;
+		if (stamp?.scale === undefined) return undefined;
+		prior = timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id;
+		if (frame) state.timedLast = { timescale, index: at, frame, id: prior };
+	}
+	return prior;
 }
 
 function appendFrame(state: GroupState, frame: Frame) {
@@ -486,7 +516,7 @@ export class Producer {
 			const state = group.#state;
 			const last = state.frameCount - 1;
 			if (last < 0) return undefined;
-			const id = timedIds(state, timescale)?.[last];
+			const id = timedId(state, timescale, last);
 			if (id !== undefined) return id;
 			// A copy without frame 0 answers its last timestamp's offset, which the ID is never below.
 			const latest = state.latestTimestamp;
@@ -1471,7 +1501,7 @@ export class Consumer {
 			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
 		};
 		hooks.groupIndex = (group) => group.#index();
-		hooks.groupTimedId = (group, index, timescale) => timedIds(group.#state, timescale)?.[index];
+		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
 		hooks.groupSettledFrames = (group) =>
 			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
 		hooks.groupFirstFrame = (group) => group.#state.offset;

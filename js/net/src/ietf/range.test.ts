@@ -203,6 +203,31 @@ for (const version of VERSIONS) {
 		group?.close();
 	});
 
+	// FETCH_OK's End Location is the range covered on every draft, so a stream that FINs before the
+	// group it bounds inside leaves that group refused, not nonexistent: objects past the bound may
+	// still be written, so a later read asks for it again. Mirrors the Rust
+	// `a_range_fetch_refuses_an_unreached_bounded_group`.
+	test(`${version}: a FETCH that ends before its bounded group leaves it retryable`, async () => {
+		const fx = fixture(version);
+		const reader = fx.broadcast.track("video").subscribe(ranges(1n, 5n));
+		fx.readers.push(reader);
+		const read = reader.ordered().nextGroup();
+		await fx.status();
+		const { stream, request } = await fx.fetch();
+		await fx.answer(stream, 4n);
+		await fx.data(request.requestId, [1n]);
+		const first = await read;
+		expect(first?.start).toBe(1n);
+		first?.close();
+		reader.close();
+
+		const retry = fx.broadcast.track("video").fetchGroup(4n);
+		const again = await fx.fetch(true);
+		await fx.answer(again.stream, 4n);
+		await fx.data(again.request.requestId, [4n]);
+		expect(await payloads(await retry)).toEqual(["4a", "", "4c"]);
+	});
+
 	test(`${version}: a refusal fails its reader and a later reader can ask again`, async () => {
 		const fx = fixture(version);
 		const pending = fx.broadcast.track("video").fetchGroup(1n);
@@ -409,6 +434,21 @@ for (const version of VERSIONS) {
 		const group = await pending;
 		for (const value of [1, 2, 3]) expect((await group.readFrame())?.payload).toEqual(new Uint8Array([value]));
 		expect(await group.readFrame()).toBeUndefined();
+		group.close();
+	});
+
+	// End Location is the range covered, not the last object sent, on every draft: timestamp Object
+	// IDs skip ticks, so a stream that FINs after the last object below it ends the group cleanly.
+	// Mirrors the Rust `a_group_fetch_stays_within_its_end_location`.
+	test(`${version}: a FETCH that FINs before its End Location keeps what it sent`, async () => {
+		const fx = fixture(version);
+		const pending = fx.broadcast.track("video").fetchGroup(4n);
+		await fx.status();
+		const { stream, request } = await fx.fetch();
+		await fx.answer(stream, 4n, 5n);
+		await fx.data(request.requestId, [4n], ["a"]);
+		const group = await pending;
+		expect(await payloads(group)).toEqual(["4a"]);
 		group.close();
 	});
 

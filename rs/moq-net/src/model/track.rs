@@ -170,8 +170,8 @@ pub struct Info {
 	/// is refused with [`Error::TimestampMismatch`]. Defaults to `None` (untimed). On
 	/// Lite05+ it is reported in TRACK_INFO and the publisher zigzag-delta encodes
 	/// per-frame timestamps at this scale on the wire; on moq-transport it is the
-	/// TIMESCALE Track Property. A track received without one (pre-Lite05 moq-lite, or
-	/// moq-transport without TIMESCALE) is untimed.
+	/// `ID_TIMESCALE` (`0x40B70`) Track Property. A track received without one (pre-Lite05
+	/// moq-lite, or moq-transport without `ID_TIMESCALE`) is untimed.
 	pub timescale: Option<Timescale>,
 	/// How long a superseded group stays fresh. The newest group is never stale.
 	///

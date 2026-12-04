@@ -172,8 +172,8 @@ export interface Info {
 	 *
 	 * A timed track declares its scale, such as {@link Timescale | Timescale.MILLI}, or
 	 * {@link Timescale | Timescale.MICRO} for media that needs sub-millisecond timing. Reported in
-	 * TRACK_INFO on Lite05+ and as the TIMESCALE property on moq-transport. A track received
-	 * without one (moq-lite before Lite05, or moq-transport without TIMESCALE) is untimed,
+	 * TRACK_INFO on Lite05+ and as the ID_TIMESCALE (0x40B70) property on moq-transport. A track
+	 * received without one (moq-lite before Lite05, or moq-transport without ID_TIMESCALE) is untimed,
 	 * and stays untimed when served onward.
 	 */
 	timescale: Timescale | null;

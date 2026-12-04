@@ -87,9 +87,10 @@ These land with the next breaking release.
   objects by [moq-timestamp](/draft/moq-timestamp) on drafts 18, 20, and 22 as
   well as 23, and `TIMESCALE` (`0x08`) passes through opaquely as LOC's. A
   0.3.24 peer still declares `0x08` with consecutive Object IDs on those drafts,
-  so its timed tracks arrive untimed at a 0.22 node and a 0.22 node's arrive
-  untimed at it. A 0.3.24 subscriber also expects consecutive Object IDs, so a
-  0.22 node's timed group, whose IDs skip ticks, may fail or end early. Relays interconnect over moq-lite, so upgrade moq-transport
+  so its timed tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber
+  stamps a 0.22 node's objects with their arrival time. It also expects
+  consecutive Object IDs, so a 0.22 node's timed group, whose IDs skip ticks,
+  may fail or end early. Relays interconnect over moq-lite, so upgrade moq-transport
   publishers and subscribers together with the relays they use.
 
 - **Refused tokens close with their own codes** (#6612). A relay closes a

@@ -309,6 +309,13 @@ pub(super) struct GroupState {
 	// the group is owed to the cursors that admit it (see [`Handle::poll_unowed`]). Atomic only
 	// so a read guard sets it without waking every consumer.
 	held: AtomicBool,
+
+	// The last frame index whose moq-timestamp Object ID was derived from frame 0, and that ID,
+	// so each join's Largest Object resumes the derivation instead of redoing it (see
+	// [`Consumer::last_timed_id`]). A frame's ID never changes once derived: frames are
+	// immutable and each ID depends only on those before it. A mutex so a read guard fills it.
+	#[cfg(feature = "async")]
+	timed_last: Mutex<Option<(usize, u64)>>,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -957,6 +964,8 @@ pub(crate) struct Wire {
 	pub has_end: bool,
 	/// The first frame of an untimed copy that follows an Object ID it lacks with no gap mark.
 	/// The frames before it keep their place in the group; it and every frame after don't.
+	/// A FETCH copy whose head is not yet known, timed or not, holds `Some(0)` until its
+	/// first kept object names where it starts.
 	pub hole: Option<u64>,
 	pub last: Option<u64>,
 }
@@ -1086,6 +1095,36 @@ impl GroupState {
 			prior = Some(id);
 			id
 		}))
+	}
+
+	/// The moq-timestamp Object ID of frame `last`, as [`Self::timed_ids`] derives it, resumed
+	/// from the last one derived.
+	#[cfg(feature = "async")]
+	fn timed_id(&self, start: u64, last: usize) -> Option<u64> {
+		// The same proof `timed_ids` asks for.
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
+		if self.held() != 0 || !whole {
+			return None;
+		}
+		let mut memo = self.timed_last.lock().unwrap_or_else(PoisonError::into_inner);
+		let (from, mut prior) = match *memo {
+			Some((index, id)) if index <= last => (index + 1, Some(id)),
+			_ => (0, None),
+		};
+		for index in from..=last {
+			let timestamp = match self.entry(index) {
+				Some(entry) if index < self.committed() => entry.frame.timestamp,
+				_ if index == self.committed() => self.partial.as_ref()?.timestamp,
+				_ => return None,
+			};
+			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior, timestamp.value());
+			prior = Some(id);
+			*memo = Some((index, id));
+		}
+		match *memo {
+			Some((index, id)) if index == last => Some(id),
+			_ => None,
+		}
 	}
 
 	/// The committed frames held in `start..end`, in order.
@@ -4690,7 +4729,7 @@ impl Consumer {
 	pub(crate) fn last_timed_id(&self) -> Option<u64> {
 		let state = self.cursor.state.read();
 		let last = state.next_index.checked_sub(1)?;
-		if let Some(id) = state.timed_ids(self.start).and_then(|mut ids| ids.nth(last)) {
+		if let Some(id) = state.timed_id(self.start, last) {
 			return Some(id);
 		}
 		match state.timeline {
@@ -6563,6 +6602,50 @@ mod test {
 			.unwrap();
 		group.mark_gap(33, None).unwrap();
 		assert!(group.wire().unwrap().fetchable());
+	}
+
+	/// A join's Largest Object resumes the moq-timestamp derivation from the last frame it
+	/// reached, and always agrees with deriving every frame's ID from frame 0: across ties,
+	/// skipped ticks, a frame still streaming in, and queries that skip several writes.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_last_timed_id_matches_a_fresh_derivation() {
+		const START: u64 = 1_000;
+		let mut group = Info { start: START }.produce();
+		let consumer = group.consume();
+		let (mut written, mut prior, mut time) = (Vec::new(), None, START);
+		let mut fresh = |written: &[u64]| {
+			let mut id = None;
+			for &dts in written {
+				id = Some(crate::ietf::object::timestamp_object_id(START, id, dts).0);
+			}
+			prior = id;
+			id
+		};
+		// A cheap deterministic mix of ties, single ticks, and gaps.
+		let mut seed = 0x9e37_79b9_u64;
+		for step in 0..200u64 {
+			seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			if step > 0 {
+				time += [0, 0, 1, 33][(seed >> 33) as usize % 4];
+			}
+			let at = Timestamp::from_millis(time).unwrap();
+			written.push(time);
+			if step % 7 == 3 {
+				// Streamed: its ID counts from the moment its header opens it.
+				let mut frame = group.create_frame(frame::Info { size: 1, timestamp: at }).unwrap();
+				assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}: open frame");
+				frame.write(Bytes::from_static(b"x")).unwrap();
+				group = frame.finish().unwrap();
+			} else {
+				group.write_frame(Frame::new(at, Bytes::from_static(b"x"))).unwrap();
+			}
+			if seed % 3 != 0 {
+				assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}");
+			}
+		}
+		assert_eq!(consumer.last_timed_id(), fresh(&written));
+		assert!(prior.unwrap() > written.len() as u64, "the sequence skipped ticks");
 	}
 
 	#[test]

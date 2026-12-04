@@ -225,9 +225,14 @@ export class RangeFetch {
 				first = false;
 			}
 			// End Location is the range covered, not the last object sent, on every draft: objects
-			// missing before it do not exist, as timestamp Object IDs skip ticks.
+			// missing before it do not exist, as timestamp Object IDs skip ticks. A group bounded
+			// inside that the stream never reached is refused for now instead, since objects past
+			// the bound may still be written. Mirrors the Rust `RangeWriter::settle`.
 			this.#closeGroup();
-			this.fill.dropGroups(this.#next, this.last + 1n);
+			if (this.bound !== undefined && this.#next <= this.last) {
+				this.fill.dropGroups(this.#next, this.last);
+				this.fill.refuseGroups(this.last, this.last + 1n, new NotFound("FETCH ended before its bounded group"));
+			} else this.fill.dropGroups(this.#next, this.last + 1n);
 			this.#finish();
 		} catch (cause) {
 			const err = error(cause);

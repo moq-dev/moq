@@ -378,10 +378,10 @@ impl Fill {
 	///
 	/// `start` is the Object ID the tail stream starts at, or `None` for a tail with no
 	/// objects of its own, which takes the head whatever it ends at.
-	fn claim(&mut self, key: u64, start: Option<u64>, sparse: bool) -> Result<Option<(group::Producer, u64)>, Error> {
+	fn claim(&mut self, key: u64, start: Option<u64>, timed: bool) -> Result<Option<(group::Producer, u64)>, Error> {
 		match *self {
 			Fill::Ready { key: s, next, .. } if s == key => {
-				let mismatch = match sparse {
+				let mismatch = match timed {
 					true => start.is_some_and(|start| start < next),
 					false => start.is_some_and(|start| start != next),
 				};
@@ -6556,7 +6556,7 @@ struct OpenGroup {
 	/// Whether a fill an update replaced failed to head this group, or a later one.
 	headless: bool,
 	/// Whether `ID_TIMESCALE` was declared, allowing sparse Object IDs.
-	timestamp_ids: bool,
+	timed: bool,
 	step: OpenStep,
 }
 
@@ -6574,10 +6574,10 @@ enum OpenStep {
 }
 
 impl OpenGroup {
-	fn new(headless: bool, timestamp_ids: bool) -> Self {
+	fn new(headless: bool, timed: bool) -> Self {
 		Self {
 			headless,
-			timestamp_ids,
+			timed,
 			step: OpenStep::PeekId,
 		}
 	}
@@ -6626,15 +6626,9 @@ impl OpenGroup {
 					};
 				}
 				OpenStep::ClaimEarly => {
-					if let Some((producer, next)) = ready!(poll_claim_fill(
-						fill,
-						track,
-						key,
-						None,
-						self.timestamp_ids,
-						reading,
-						waiter
-					))? {
+					if let Some((producer, next)) =
+						ready!(poll_claim_fill(fill, track, key, None, self.timed, reading, waiter))?
+					{
 						return Poll::Ready(Ok(Opened::Group(producer, next)));
 					}
 					self.step = OpenStep::PeekFirst;
@@ -6696,7 +6690,7 @@ impl OpenGroup {
 						// pieces rather than cache a cut group as complete. A stream claiming
 						// FIRST_OBJECT past Object ID 0 opens it too: the ingest refuses one whose
 						// first object misses a timed group's Group ID.
-						Some(id) if id == 0 || (header.flags.first_object && self.timestamp_ids) => {
+						Some(id) if id == 0 || (header.flags.first_object && self.timed) => {
 							let headed = matches!(*fill.read(), Fill::Ready { key: s, .. } if s == key);
 							if headed {
 								tracing::warn!(key, "a whole group arrived for one the fill already headed");
@@ -6722,15 +6716,7 @@ impl OpenGroup {
 					return Poll::Ready(Ok(Opened::EndOfTrack { object, properties }));
 				}
 				OpenStep::ClaimTail(start) => {
-					let claimed = ready!(poll_claim_fill(
-						fill,
-						track,
-						key,
-						start,
-						self.timestamp_ids,
-						reading,
-						waiter
-					))?;
+					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
 						(Some(start), None) => {
@@ -6765,7 +6751,7 @@ fn poll_claim_fill(
 	track: &track::Producer,
 	key: u64,
 	start: Option<u64>,
-	sparse: bool,
+	timed: bool,
 	reading: &mut Reading,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Option<(group::Producer, u64)>, Error>> {
@@ -6796,7 +6782,7 @@ fn poll_claim_fill(
 				debug_assert!(false, "fill closed while claiming its head");
 				Error::Stream(crate::StreamError::Cancel)
 			})?
-			.claim(key, start, sparse),
+			.claim(key, start, timed),
 	)
 }
 

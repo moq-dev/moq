@@ -2642,7 +2642,7 @@ function untilGivenUp(group: group.Consumer, signal: AbortSignal): { signal: Abo
 export function trackProperties(info: Info, wanted: boolean): Properties.Properties {
 	// INCLUDE_PROPERTIES=0. The block stays present but empty.
 	if (!wanted) return {};
-	// TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
+	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
 	return {
 		// An untimed track declares none, so it stays untimed downstream.
 		timescale: info.timescale ?? undefined,
