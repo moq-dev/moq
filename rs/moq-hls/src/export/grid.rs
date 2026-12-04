@@ -347,12 +347,8 @@ impl Grid {
 	/// as on an edge whose GROUP_END arrives after the successor. Returns the segments it completes.
 	pub fn end(&mut self, at: Timestamp) -> Vec<Slot> {
 		let mut out = Vec::new();
-		if let Some(pending) = self.pending.as_mut() {
-			pending.stop = Some(at);
+		if !self.declare(at) {
 			return out;
-		}
-		if let Some(open) = self.open.as_mut() {
-			open.stop = Some(at);
 		}
 		let reached =
 			(self.open.as_ref()).is_some_and(|open| super::nanos(at) >= super::nanos(self.line(open.segment + 1)));
@@ -364,6 +360,19 @@ impl Grid {
 			self.closed = Some(segment);
 		}
 		out
+	}
+
+	/// The newest group ends at `at`, as its GROUP_END says: its content stops there, without
+	/// completing any segment early. Returns whether that group is placed.
+	pub fn declare(&mut self, at: Timestamp) -> bool {
+		if let Some(pending) = self.pending.as_mut() {
+			pending.stop = Some(at);
+			return false;
+		}
+		if let Some(open) = self.open.as_mut() {
+			open.stop = Some(at);
+		}
+		true
 	}
 
 	/// Whether the newest group waits for its end to be placed, which [`reach`](Self::reach) may
