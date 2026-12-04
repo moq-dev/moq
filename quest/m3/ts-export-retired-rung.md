@@ -27,7 +27,9 @@ the export reads only a rung, covering both orders: the rung ending before and a
 replacement catalog arrives. If it passes, land the test only if no other test reaches that
 sequence, else delete this quest. If it fails, base retirement on the catalog withdrawing the
 track, never on the error the track ended with (AGENTS.md: never match on errors), so a rung
-ending before its catalog update waits for that update instead of failing the export.
+ending before its catalog update waits for that update instead of failing the export. A track
+that fails and stays listed is still a failure, ending the export when it was the last
+reader, as `Export::survive` does today.
 
 Decided 2026-12-04 (maintainer, `/quest-import`): ✅ m3, since it does not block the 0.22
 cut (rejected: m0).
