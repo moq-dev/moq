@@ -4956,7 +4956,7 @@ impl TrackState {
 	}
 
 	/// Refuse an end this track's own publisher declares at or below a group it gave up with
-	/// [`Requests::drop_groups`], or inside one: it contradicts itself. Every other drop there is forgotten
+	/// [`Requests::drop_groups`]: it contradicts itself. Every other drop there is forgotten
 	/// instead (see [`Self::declare`]): a copy's wire verdict, since refusing it would fail the
 	/// session every broadcast on it shares, a fill's miss, which answers a reader that asked
 	/// past what the source had, and anything a teardown ending a track nobody wants finds.
@@ -4968,10 +4968,8 @@ impl TrackState {
 		// The publisher's own drops at or above `appended` are in `produced` (see
 		// `record_settled`), which holds every key at or past an end above the newest group, while
 		// a fill's are not. A group created there is refused by `declare` already.
-		// A mid-group end says its group exists, so a drop of that group crosses it too.
-		let from = end.group;
-		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(from)..run.end));
-		if (self.drops.overlapping(&(from..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
+		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(fin)..run.end));
+		if (self.drops.overlapping(&(fin..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
 			return Err(Error::ProtocolViolation);
 		}
 		Ok(())
@@ -6526,16 +6524,15 @@ impl Writer<'_> {
 
 	/// [`Self::give_up`] a drop this track's own publisher gave through
 	/// [`Requests::drop_groups`]: refused with [`Error::Closed`], recording nothing, once it
-	/// names a key at or past the declared end, where nothing exists to give up, or the group a
-	/// mid-group end caps, which the end says exists. A closed track records nothing but refuses
-	/// the same drops, as js/net does. A copy's wire verdict there is forgotten instead (see
+	/// names a key at or past the declared end's final key, where nothing exists to give up. A
+	/// closed track records nothing but refuses the same drops, as js/net does. A copy's wire verdict there is forgotten instead (see
 	/// [`TrackState::drop_groups`]), since refusing it would fail the session every broadcast on it
 	/// shares.
 	fn drop_local(&self, groups: ops::Range<u64>) -> Result<()> {
 		if groups.is_empty() {
 			return Ok(());
 		}
-		let past = |state: &TrackState| state.declared().is_some_and(|end| groups.end > end.group);
+		let past = |state: &TrackState| state.final_key().is_some_and(|fin| groups.end > fin);
 		let Ok(mut state) = TrackState::modify(self.0) else {
 			return match past(&self.0.read()) {
 				true => Err(Error::Closed),
@@ -6908,8 +6905,8 @@ impl Producer {
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
 	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
-	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish exactly
-	/// at the live edge.
+	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
+	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
 	/// boundary it falls just before (a peer may name only the boundary first). Any other
@@ -29592,22 +29589,23 @@ mod test {
 			"a refused drop records nothing"
 		);
 
-		// A mid-group end says its group exists: dropping that group crosses it either way, and a
-		// closed track still refuses the drop.
+		// A mid-group end's final key is the next group, so its own group may be dropped either
+		// way (as archive replay does for a last group that lost frame 0), the next group may not,
+		// and a closed track still refuses the drop.
+		let mid = Position { group: 2, frame: 3 };
 		let producer = track_producer("test", None);
 		let requests = producer.requests();
 		put(&producer, 0, None);
 		requests.drop_groups(2..3).unwrap();
-		let mid = Position { group: 2, frame: 3 };
-		assert!(matches!(producer.clone().finish_at(mid), Err(Error::ProtocolViolation)));
+		producer.clone().finish_at(mid).unwrap();
 		let producer = track_producer("test", None);
 		let requests = producer.requests();
 		put(&producer, 0, None);
 		producer.clone().finish_at(mid).unwrap();
-		assert!(matches!(requests.drop_groups(2..3), Err(Error::Closed)));
-		requests.drop_groups(1..2).unwrap();
+		requests.drop_groups(2..3).unwrap();
+		assert!(matches!(requests.drop_groups(3..4), Err(Error::Closed)));
 		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
-		assert!(matches!(requests.drop_groups(2..3), Err(Error::Closed)), "closed");
+		assert!(matches!(requests.drop_groups(3..4), Err(Error::Closed)), "closed");
 		requests.drop_groups(1..2).unwrap();
 	}
 

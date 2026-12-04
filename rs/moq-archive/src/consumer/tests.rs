@@ -869,8 +869,9 @@ async fn a_store_failure_aborts_the_served_tracks() {
 	assert!(failed(&err), "{err}");
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included, and a track
-/// with none just past its newest stored group.
+/// A completed archive ends each track at its recorded end, mid-group included (even when the
+/// last group lost its frame 0 and is dropped), and a track with none just past its newest
+/// stored group.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
@@ -878,6 +879,7 @@ async fn a_completed_archive_ends_as_recorded() {
 	archive.track("audio", 0, true).await;
 	archive.track("dropped", 0, true).await;
 	archive.track("tail", 0, true).await;
+	archive.track("headless", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
@@ -892,6 +894,10 @@ async fn a_completed_archive_ends_as_recorded() {
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
+	// The last group's head was pruned, so replay drops it, then ends inside it as recorded.
+	archive.object("headless", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.object("headless", 2, vec![frames(true, 1, 2..4)]).await;
+	archive.end("headless", End::Finish(At { group: 1, frame: 4 })).await;
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
@@ -917,6 +923,10 @@ async fn a_completed_archive_ends_as_recorded() {
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert!(next(&mut reader).await.is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4));
+
+	let mut reader = subscribe(&broadcast, "headless").await;
+	assert_eq!(reader.finished().await.unwrap(), Position::new(1, 4));
+	assert_eq!(fetch(&broadcast, "headless", 0).await.unwrap(), expected(true, 0, 0..1));
 }
 
 /// Markers written while the consumer follows end the tracks then.

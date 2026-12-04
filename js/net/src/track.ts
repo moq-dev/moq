@@ -1643,11 +1643,11 @@ export class Producer {
 				return opened(group, () => group.createFrame(info));
 			},
 			dropGroups: (start, end) => {
-				// Nothing at or past the declared end exists to give up, refused as a write there is, and a
-				// mid-group end says its own group exists. A copy forgets a wire verdict there instead (see
-				// `#drop`), since refusing it would fail the session every broadcast on it shares.
+				// Nothing at or past the declared end exists to give up, refused as a write there is. A
+				// copy forgets a wire verdict there instead (see `#drop`), since refusing it would fail the
+				// session every broadcast on it shares.
 				const declared = this.#state.end.peek();
-				if (start < end && declared !== undefined && end > declared.at.group) {
+				if (start < end && declared !== undefined && end > finalKey(declared.at)) {
 					throw new Error(
 						`groups ${start}..${end} reach past the track's end ${declared.at.group}/${declared.at.frame}`,
 					);
@@ -3443,7 +3443,8 @@ export class Producer {
 	 * the remaining groups are written. Readers end once the live edge reaches the end's
 	 * group, independently of closure. Throws if the track is closed, already has an end, or
 	 * `end` would orphan a group or frame already produced or sit at or below a group
-	 * {@link Requests.dropGroups} gave up.
+	 * {@link Requests.dropGroups} gave up. Use {@link finish} to end at the live edge, or past it
+	 * when {@link Requests.dropGroups} gave up a higher group.
 	 */
 	finishAt(end: Position): void {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
@@ -3461,8 +3462,7 @@ export class Producer {
 	// `#keepSettled`), while a fill's are not. Mirrors the Rust `refuse_dropped_past`.
 	#refuseDropsPast(end: Position): void {
 		if (this.#copy) return;
-		// A mid-group end says its group exists, so a drop of that group crosses it too.
-		const final = end.group;
+		const final = finalKey(end);
 		const own = (start: bigint, end: bigint) => this.#produced.some((run) => run.start < end && start < run.end);
 		const past = this.#state.drops.overlapping(final, UNBOUNDED);
 		if (past.some((run) => run.reason !== "skip" && own(max(run.start, final), run.end))) {
