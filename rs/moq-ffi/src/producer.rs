@@ -573,15 +573,15 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// Errors with the abort once the track is aborted. `None` is for a track no reader can ask
-	/// a fill of again, which this handler never sees yet: it holds the track open, so a finished
-	/// or released track keeps asking while its readers do. Call `cancel()` to stop serving it.
+	/// `None` once the track's last producer closed or dropped, finished or not: this handler
+	/// doesn't keep the track open, so a fill loop ends with it. Errors with the abort once the
+	/// track is aborted. Call `cancel()` to stop serving it sooner.
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
 			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
 			.await?;
-		Ok(Some(Arc::new(MoqFill::new(fill))))
+		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
 	}
 
 	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it,

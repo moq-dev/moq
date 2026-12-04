@@ -201,7 +201,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let writer = video.requests();
 	let handler = writer.clone();
 	tokio::spawn(async move {
-		while let Ok(fill) = handler.requested_fill().await {
+		while let Ok(Some(fill)) = handler.requested_fill().await {
 			fill.drop_groups(fill.start().group..fill.end());
 		}
 	});

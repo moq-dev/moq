@@ -11399,7 +11399,7 @@ mod serve_group_test {
 		let restore = (0..100)
 			.find_map(|_| {
 				let _ = run.poll_step(&mut writer, &waiter);
-				let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+				let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 					return None;
 				};
 				let keys = fill.start().group..fill.end();
@@ -11475,7 +11475,7 @@ mod serve_group_test {
 		let mut settle = |run: &mut TrackRun| {
 			for _ in 0..100 {
 				let _ = run.poll_step(&mut writer, &waiter);
-				if let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
+				if let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) {
 					fill.drop_groups(fill.start().group..fill.end());
 				}
 			}

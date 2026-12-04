@@ -305,7 +305,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	let fills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let counted = fills.clone();
 	let filling = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			kio::clock::sleep(Duration::from_millis(500)).await;
 			if let Ok(Some(mut group)) = fill.accept(3, None) {

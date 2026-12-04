@@ -1124,7 +1124,7 @@ mod tests {
 		// A past group, the only demand on the rung.
 		let rung = consumer.track("video/120p").unwrap();
 		let fetching = rung.fetch_group(7, None);
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches.requested_fill().await.expect("the source track closed").expect("a live track");
 		let mut group = request.accept(7, None).unwrap().expect("a fresh group");
 		write_keyframe(&mut group);
 		group.finish().unwrap();
@@ -1192,7 +1192,7 @@ mod tests {
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -1263,7 +1263,7 @@ mod tests {
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -2003,7 +2003,7 @@ mod tests {
 
 		// The rung's fetch task is now inside its source read, which is upstream of
 		// both its decoder and the `FillGroups::accept` that claims output group 7.
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches.requested_fill().await.expect("the source track closed").expect("a live track");
 		assert_eq!(request.start().group, 7);
 
 		// Retire the rung with the fetch parked there, and let the retirement land

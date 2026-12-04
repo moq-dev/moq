@@ -136,7 +136,7 @@ impl Publisher {
 					let step = *step;
 					let requests = self.producer.as_ref().unwrap().requests();
 					self.requests.push(kio::clock::sim::spawn(async move {
-						while let Ok(fill) = requests.requested_fill().await {
+						while let Ok(Some(fill)) = requests.requested_fill().await {
 							let groups = fill.start().group..fill.end();
 							match step {
 								Step::Drop => fill.drop_groups(groups),

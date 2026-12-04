@@ -4590,7 +4590,7 @@ mod tests {
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
 		let fill = loop {
-			let fill = requests.requested_fill().await.expect("the group is fetched again");
+			let fill = requests.requested_fill().await.expect("the group is fetched again").expect("a live track");
 			match fill.start().group {
 				0 => break fill,
 				_ => others.push(fill),

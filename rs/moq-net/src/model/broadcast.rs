@@ -2852,7 +2852,7 @@ mod test {
 		let request = dynamic.assert_request();
 		let fills = request.requests();
 		let fetch = handle.fetch_group(5, None);
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
 			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice()))

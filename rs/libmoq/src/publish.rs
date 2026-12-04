@@ -1028,22 +1028,23 @@ impl Publish {
 					match &mut dynamic {
 						Dynamic::Broadcast(dynamic, broadcast, children) => {
 							dynamic.poll_requested_track(waiter).map_ok(|request| {
-								Request::Track(Box::new(TrackRequest {
+								Some(Request::Track(Box::new(TrackRequest {
 									broadcast: *broadcast,
 									children: children.clone(),
 									request,
-								}))
+								})))
 							})
 						}
-						Dynamic::Datagrams(dynamic, children) => dynamic.poll_requested(waiter).map_ok(|request| Request::Datagram(DatagramRequest { request, children: children.clone() })),
-						Dynamic::Track(dynamic, _) => dynamic.poll_requested_fill(waiter).map_ok(Request::Fill),
+						Dynamic::Datagrams(dynamic, children) => dynamic.poll_requested(waiter).map_ok(|request| Some(Request::Datagram(DatagramRequest { request, children: children.clone() }))),
+						Dynamic::Track(dynamic, _) => dynamic.poll_requested_fill(waiter).map_ok(|fill| fill.map(Request::Fill)),
 					}
 				}) => res,
 			};
 
 			// A finished broadcast or track, or its application dropping the producer, ends requests.
 			let request = match res {
-				Ok(request) => request,
+				Ok(Some(request)) => request,
+				Ok(None) => return Ok(()),
 				Err(moq_net::Error::Closed | moq_net::Error::Dropped) => return Ok(()),
 				Err(err) => return Err(err.into()),
 			};

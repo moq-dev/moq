@@ -14,7 +14,7 @@ use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
 	ops,
 	sync::Arc,
-	task::Poll,
+	task::{Poll, ready},
 	time::Duration,
 };
 
@@ -28,6 +28,8 @@ use crate::{Error, Result, StreamError, group, util::SendCell};
 pub(in crate::model) struct FillState {
 	// Live `Requests` handles: a fill queues only while one can take it.
 	handlers: usize,
+	// Set once the track's last producer left: a handler still held serves nothing more.
+	released: bool,
 	next: u64,
 	// Every fill not yet ended, queued or taken, by id.
 	pending: HashMap<u64, Pending>,
@@ -517,7 +519,17 @@ impl FillState {
 	}
 
 	pub(super) fn has_handlers(&self) -> bool {
-		self.handlers > 0
+		self.handlers > 0 && !self.released
+	}
+
+	/// Stop serving fills once the track's last producer left, as if its last handler did: a
+	/// handler still held keeps nothing open, and every reader waiting on a queued fill finds it
+	/// gone.
+	pub(super) fn release(&mut self) {
+		self.released = true;
+		for id in std::mem::take(&mut self.queue) {
+			self.end(id);
+		}
 	}
 
 	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
@@ -734,7 +746,7 @@ impl FillState {
 		asking: Asking,
 	) -> Option<Join> {
 		let groups = key..key.checked_add(1)?;
-		if self.handlers == 0 {
+		if !self.has_handlers() {
 			return None;
 		}
 		let boarding = self.pending.iter_mut().find(|(_, pending)| {
@@ -803,7 +815,7 @@ impl FillState {
 		asking: Asking,
 	) -> Option<Join> {
 		let groups = time..time.checked_add(1)?;
-		if self.handlers == 0 {
+		if !self.has_handlers() {
 			return None;
 		}
 		let id = self.next;
@@ -973,12 +985,14 @@ fn uncover(fills: &kio::Shared<FillState>, id: u64, groups: ops::Range<u64>) {
 	}
 }
 
-/// Pop the next queued fill, or surface the track's abort once none is queued.
+/// Pop the next queued fill, or surface the track's end once none is queued: `None` once its
+/// last producer left, finished or not, or its abort, so a handler loop exits rather than
+/// outliving the track.
 pub(super) fn poll_requested(
 	state: &kio::Producer<TrackState>,
 	fills: &kio::Shared<FillState>,
 	waiter: &kio::Waiter,
-) -> Poll<Result<FillGroups>> {
+) -> Poll<Result<Option<FillGroups>>> {
 	// Prefer serving a queued fill, even if the track has since aborted.
 	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| match fills.has_queued() {
 		true => Poll::Ready(()),
@@ -1008,21 +1022,18 @@ pub(super) fn poll_requested(
 			asks,
 			result,
 		};
-		return Poll::Ready(Ok(FillGroups {
+		return Poll::Ready(Ok(Some(FillGroups {
 			inner: Arc::new(SendCell::new(inner)),
 			prev: None,
-		}));
+		})));
 	}
 
-	// No fill queued: surface a track abort so the handler loop can exit.
-	match state.poll_ref(waiter, |state| match state.outcome.aborted() {
-		Some(err) => Poll::Ready(err.clone()),
-		None => Poll::Pending,
-	}) {
-		Poll::Ready(Ok(err)) => Poll::Ready(Err(err)),
-		Poll::Ready(Err(closed)) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
-		Poll::Pending => Poll::Pending,
-	}
+	// No fill queued: every end closes the channel, which the last producer leaving does too.
+	ready!(state.poll_closed(waiter));
+	Poll::Ready(match state.read().outcome.aborted() {
+		Some(err) => Err(err.clone()),
+		None => Ok(None),
+	})
 }
 
 /// A run of groups readers miss, for a [`Requests`](super::Requests) handler to serve.

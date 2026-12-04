@@ -638,9 +638,9 @@ async fn fetches(
 			},
 			_ = finishing.wait_for(|finished| *finished) => break,
 			fill = dynamic.requested_fill() => match fill {
-				Ok(fill) => fill,
-				// The output track closed; nothing more to serve.
-				Err(_) => break,
+				Ok(Some(fill)) => fill,
+				// The output track ended; nothing more to serve.
+				Ok(None) | Err(_) => break,
 			},
 		};
 
@@ -664,9 +664,9 @@ async fn fetches(
 			tokio::select! {
 				biased;
 				fill = dynamic.requested_fill() => match fill {
-					Ok(fill) => spawn_fill(&mut tasks, rung.clone(), fill, limit.clone(), draining.clone()),
-					// The output track closed; nothing left to serve.
-					Err(_) => break,
+					Ok(Some(fill)) => spawn_fill(&mut tasks, rung.clone(), fill, limit.clone(), draining.clone()),
+					// The output track ended; nothing left to serve.
+					Ok(None) | Err(_) => break,
 				},
 				// Nothing queued: everything that beat retirement is spoken for.
 				() = std::future::ready(()) => break,
@@ -687,11 +687,11 @@ async fn fetches(
 					_ = finishing.wait_for(|finished| *finished) => break,
 					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => fill.refuse_groups(
+						Ok(Some(fill)) => fill.refuse_groups(
 							fill.floor()..fill.end(),
 							moq_net::Error::Stream(moq_net::StreamError::Cancel),
 						),
-						Err(_) => break,
+						Ok(None) | Err(_) => break,
 					},
 				}
 			}
@@ -1565,7 +1565,7 @@ mod tests {
 			.unwrap();
 		// Reading is what asks.
 		let _ = reader.poll_recv_group(&kio::Waiter::noop());
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		let active = rung.active.attach(&rung.rendition);
 		let encoded = |ms| Encoded {
@@ -1626,11 +1626,11 @@ mod tests {
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		// The reader first asks for the group containing 7. A group starting at 6 covers it, so
 		// the reader starts there and asks for the groups after it.
-		let start = fills.requested_fill().await.unwrap();
+		let start = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((start.start().group, start.floor()), (7, 0));
 		start.accept(6, None).unwrap().expect("a fresh group").finish().unwrap();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (7, 10));
 
 		let mut tasks = tokio::task::JoinSet::new();
@@ -1722,7 +1722,7 @@ mod tests {
 		let fills = track.requests();
 		let consumer = track.consume();
 		let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (1, 2));
 
 		let mut tasks = tokio::task::JoinSet::new();
@@ -1769,13 +1769,13 @@ mod tests {
 		let fills = track.requests();
 		let consumer = track.consume();
 		let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (1, 2));
 
 		let (drainer, draining) = Retire::channel();
 		let mut tasks = tokio::task::JoinSet::new();
 		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-		let asked = source_fills.requested_fill().await.unwrap();
+		let asked = source_fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!(asked.start().group, 1);
 		let wait = std::time::Duration::from_secs(5);
 		assert!(
@@ -1821,13 +1821,13 @@ mod tests {
 		let fills = track.requests();
 		let consumer = track.consume();
 		let fetching = tokio::spawn(async move { consumer.fetch_group(25, None).await.map(drop) });
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (25, 26));
 
 		let (drainer, draining) = Retire::channel();
 		let mut tasks = tokio::task::JoinSet::new();
 		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-		let mut asked = source_fills.requested_fill().await.unwrap();
+		let mut asked = source_fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!(asked.start().group, 25);
 
 		retire.send(true).unwrap();
@@ -1880,7 +1880,7 @@ mod tests {
 		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert!(fill.is_time_start());
 		assert_eq!((fill.start().group, fill.floor(), fill.end()), (time, 0, time + 1));
 
@@ -1938,7 +1938,7 @@ mod tests {
 			.ordered();
 		let waiter = kio::Waiter::noop();
 		let _ = reader.poll_next_group(&waiter);
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert!(fill.is_time_start());
 		assert_eq!((fill.start().group, fill.floor()), (time, 1));
 
@@ -1983,11 +1983,11 @@ mod tests {
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let start = fills.requested_fill().await.unwrap();
+		let start = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((start.start().group, start.floor()), (1, 0));
 		start.accept(0, None).unwrap().expect("a fresh group").finish().unwrap();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!(
 			(fill.start().group, fill.end(), fill.order()),
 			(1, HOUR, Order::Descending)
@@ -1996,14 +1996,14 @@ mod tests {
 		let mut tasks = tokio::task::JoinSet::new();
 		let (_drainer, draining) = Retire::channel();
 		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-		let miss = source_fills.requested_fill().await.unwrap();
+		let miss = source_fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((miss.start().group, miss.is_time_start()), (HOUR - 1, false));
 		miss.drop_groups(HOUR - 1..HOUR);
 
 		// The span down to the group at two seconds is dropped at once, and that group is next.
 		// Placing the miss asks the source only between its group at two seconds and the miss, which
 		// its handler answers with nothing there.
-		let place = source_fills.requested_fill().await.unwrap();
+		let place = source_fills.requested_fill().await.unwrap().expect("a live track");
 		assert!(place.is_time_start());
 		assert_eq!((place.start().group, place.floor()), (HOUR - 2, 60 * FRAME + 1));
 		place.drop_groups(HOUR - 2..HOUR - 1);
@@ -2063,11 +2063,11 @@ mod tests {
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let start = fills.requested_fill().await.unwrap();
+		let start = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((start.start().group, start.floor()), (1, 0));
 		start.accept(0, None).unwrap().expect("a fresh group").finish().unwrap();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-		let fill = fills.requested_fill().await.unwrap();
+		let fill = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (1, HOUR));
 		assert_eq!(fill.order(), order);
 
@@ -2147,7 +2147,7 @@ mod tests {
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		// The reader first asks for the group containing 7. A group starting at 6 covers it, so
 		// the reader starts there and asks for the groups after it.
-		let start = fills.requested_fill().await.unwrap();
+		let start = fills.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((start.start().group, start.floor()), (7, 0));
 		start.accept(6, None).unwrap().expect("a fresh group").finish().unwrap();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
