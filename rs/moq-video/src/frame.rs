@@ -75,7 +75,8 @@ impl Frame {
 
 	/// A copy of this frame scaled to exactly `size` (both dimensions even and
 	/// non-zero), preserving the timestamp. GPU-backed surfaces scale on the GPU
-	/// and stay there unless `config` says otherwise. The exact-size operation;
+	/// and stay there unless `config` says otherwise or the device can't, as
+	/// [`Surface::resize`] lists. The exact-size operation;
 	/// [`decode::Config::scale_hint`](crate::decode::Config::scale_hint) is the
 	/// best-effort request that lets a decoder with a hardware scaler skip it.
 	pub fn resize(&self, size: Size, config: &crate::resize::Config) -> Result<Frame, Error> {
@@ -571,13 +572,15 @@ impl Surface {
 		)?))
 	}
 
-	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU. The pixel
-	/// half of [`Frame::resize`],
+	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU, except as
+	/// below. The pixel half of [`Frame::resize`],
 	/// which is what you usually want since it carries the timestamp across too.
 	///
 	/// A GPU scaler that a driver refuses falls back to downloading and scaling
-	/// on the CPU where the surface permits readback. External Vulkan surfaces fail
-	/// instead because their contract forbids CPU pixel access.
+	/// on the CPU where the surface permits readback. A Direct3D 11 texture
+	/// resized along one axis only, such as 1920x1080 to 640x1080, also scales on
+	/// the CPU, because the video processor can corrupt that shape. External
+	/// Vulkan surfaces fail instead because their contract forbids CPU pixel access.
 	///
 	/// The result keeps the source's [`color`](Self::color). An unlabelled source
 	/// means what [`Color::infer`] guesses for its own size, so the result is
@@ -628,12 +631,18 @@ impl Surface {
 			}
 			#[cfg(target_os = "windows")]
 			Surface::Texture(texture) if output == crate::Output::Cpu => Surface::I420(texture.download_i420()?.resize(size)?),
+			// The video processor can corrupt a resize along one axis, so that
+			// shape always scales on the CPU, without the warning below.
+			#[cfg(target_os = "windows")]
+			Surface::Texture(texture) if processor::Plan::one_axis(Size::new(texture.width, texture.height), size) => {
+				Surface::I420(texture.download_i420()?.resize(size)?)
+			}
 			#[cfg(target_os = "windows")]
 			Surface::Texture(texture) => match texture.resize(size.width, size.height) {
 				Ok(scaled) => Surface::Texture(scaled),
 				// A driver that won't render to NV12 has no video-processor path
-				// at all, and none scales one axis alone here: degrade to a CPU
-				// resize (download once) instead of killing the stream.
+				// at all: degrade to a CPU resize (download once) instead of
+				// killing the stream.
 				Err(err) => {
 					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
 					WARN_ONCE.call_once(|| tracing::warn!(%err, "GPU resize failed; falling back to the CPU"));
@@ -2948,30 +2957,6 @@ pub mod d3d11 {
 		}
 
 		#[test]
-		#[ignore = "requires a Windows GPU with NV12 video processing"]
-		fn a_resize_along_one_axis_keeps_the_picture() {
-			let device = create_device(None).expect("D3D11 hardware device");
-			let size = Size::new(1920, 1080);
-			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
-			let surface =
-				crate::Surface::Texture(Texture::capture(&device, &source, size, None).expect("BGRA to NV12"));
-			let color = Color::infer(size);
-			// One axis takes the CPU, both stay on the GPU; all keep the color.
-			for (target, gpu) in [
-				(Size::new(640, 1080), false),
-				(Size::new(1920, 360), false),
-				(Size::new(640, 360), true),
-			] {
-				let scaled = surface
-					.resize(target, &crate::resize::Config::default())
-					.expect("resize");
-				assert_eq!(matches!(scaled, crate::Surface::Texture(_)), gpu, "{target:?}");
-				assert_eq!(Size::new(scaled.width(), scaled.height()), target);
-				assert_red(&scaled.to_i420().unwrap(), color);
-			}
-		}
-
-		#[test]
 		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
 		fn wgc_conversion_scales_to_the_asked_size() {
 			let device = create_device(None).expect("D3D11 hardware device");
@@ -3670,6 +3655,81 @@ mod tests {
 		assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 		assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+	}
+
+	/// A Direct3D11 resize matches an explicit CPU resize row by row, whether it
+	/// changes one axis (which the video processor can corrupt, so it takes the
+	/// CPU) or both (which stays on the GPU). Luma steps 9 levels a row, so a
+	/// doubled or shifted row shows; a solid picture would hide it.
+	#[cfg(target_os = "windows")]
+	#[test]
+	#[ignore = "explicit D3D11 GPU probe; VideoProcessorBlt can hang on affected drivers"]
+	fn d3d11_resize_along_one_axis_keeps_every_row() {
+		let device = super::d3d11::create_device(None).expect("D3D11 hardware device");
+		let source = banded_i420(1920, 1080);
+		let texture = super::d3d11::upload_i420(&device, &source).expect("NV12 texture");
+		assert!(
+			super::d3d11::supports_nv12_render_target(&device),
+			"driver cannot render to NV12"
+		);
+		let surface = Surface::Texture(texture);
+		let cpu_config = crate::resize::Config {
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		for (target, gpu) in [
+			(crate::Size::new(640, 1080), false),
+			(crate::Size::new(1920, 360), false),
+			(crate::Size::new(640, 360), true),
+		] {
+			let native = surface.resize(target, &crate::resize::Config::default()).unwrap();
+			assert_eq!(matches!(native, Surface::Texture(_)), gpu, "{target:?}");
+			let cpu = surface.resize(target, &cpu_config).unwrap();
+			let (native, cpu) = (native.to_i420().unwrap(), cpu.to_i420().unwrap());
+			assert_eq!((native.width, native.height), (target.width, target.height));
+			let planes = [
+				("Y", native.y(), cpu.y(), target.width),
+				("U", native.u(), cpu.u(), target.width / 2),
+				("V", native.v(), cpu.v(), target.width / 2),
+			];
+			for (name, native, cpu, width) in planes {
+				let rows = native.chunks(width as usize).zip(cpu.chunks(width as usize));
+				for (row, (native, cpu)) in rows.enumerate() {
+					assert!(
+						mae(native, cpu) < 4,
+						"{target:?}: {name} row {row} differs from the CPU"
+					);
+				}
+			}
+		}
+	}
+
+	/// Luma in a triangle wave down the rows, 9 levels a row with a 48-row
+	/// period, and smooth chroma ramps across each axis.
+	#[cfg(target_os = "windows")]
+	fn banded_i420(width: u32, height: u32) -> I420 {
+		let (w, h) = (width as usize, height as usize);
+		let (cw, ch) = (w / 2, h / 2);
+		let mut data = vec![0u8; I420::len(Size::new(width, height)).unwrap()];
+		let (y, chroma) = data.split_at_mut(w * h);
+		let (u, v) = chroma.split_at_mut(cw * ch);
+		for row in 0..h {
+			let phase = row % 48;
+			let level = 16 + 9 * phase.min(48 - phase);
+			y[row * w..(row + 1) * w].fill(level as u8);
+		}
+		for row in 0..ch {
+			for col in 0..cw {
+				u[row * cw + col] = (16 + (col * 224) / cw) as u8;
+				v[row * cw + col] = (16 + (row * 224) / ch) as u8;
+			}
+		}
+		I420 {
+			width,
+			height,
+			data,
+			color: None,
+		}
 	}
 
 	/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a

@@ -19,9 +19,10 @@ impl Plan {
 	/// 500 (driver 32.0.15.9713) corrupts those: 1920x1080 to 640x1080 doubles
 	/// the first luma row, and 1920x1080 to 1920x360 gets the whole picture
 	/// wrong, while any change to both axes, even by 2 pixels, comes out right.
-	/// The caller scales such a picture some other way.
+	/// The caller scales such a picture some other way, checking
+	/// [`Self::one_axis`] first so the expected refusal never reaches it.
 	pub fn resize(source: Size, target: Size, color: Option<Color>) -> Result<Self, Error> {
-		if (source.width == target.width) != (source.height == target.height) {
+		if Self::one_axis(source, target) {
 			return Err(Error::Unsupported(format!(
 				"D3D11 cannot scale NV12 along one axis only, {source:?} to {target:?}"
 			)));
@@ -70,10 +71,18 @@ impl Plan {
 			}
 		};
 		let stage = Size::new(axis(picture.width, scaled.width), axis(picture.height, scaled.height));
+		// `Texture::capture` treats a refused stage-to-scaled `Plan::resize` as
+		// an error, so a stage must never differ from `scaled` on one axis only.
 		if stage.width == scaled.width || stage.height == scaled.height {
 			return scaled;
 		}
 		stage
+	}
+
+	/// Whether `source` to `target` changes one axis and keeps the other, which
+	/// [`Self::resize`] refuses.
+	pub fn one_axis(source: Size, target: Size) -> bool {
+		(source.width == target.width) != (source.height == target.height)
 	}
 
 	/// Converts BGRA to NV12 and crops odd edges. The output has the even
@@ -239,6 +248,21 @@ mod tests {
 			..Color::BT709
 		};
 		assert!(Plan::resize(Size::new(640, 480), Size::new(320, 240), Some(hdr)).is_err());
+	}
+
+	#[test]
+	fn a_capture_stage_never_leaves_one_axis_to_the_nv12_pass() {
+		let sizes = (2..=64).step_by(2);
+		for (pw, ph) in sizes.clone().flat_map(|w| sizes.clone().map(move |h| (w, h))) {
+			for (sw, sh) in sizes.clone().flat_map(|w| sizes.clone().map(move |h| (w, h))) {
+				let (picture, scaled) = (Size::new(pw, ph), Size::new(sw, sh));
+				let stage = Plan::capture_stage(picture, scaled);
+				assert!(
+					stage == scaled || !Plan::one_axis(stage, scaled),
+					"{picture:?} to {scaled:?} stages at {stage:?}"
+				);
+			}
+		}
 	}
 
 	#[test]
