@@ -168,6 +168,9 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 
 	track: moq_net::track::Producer,
 	group: Option<moq_net::group::Producer>,
+	/// A group a cut closed, which holds every sample it will and finishes once the next group
+	/// opens or nothing follows (see [`Passthrough::close`]).
+	closed: Option<moq_net::group::Producer>,
 
 	// Where the fragments planned so far leave the track, which [`Passthrough::plan`] advances
 	// before they are written, so each fragment of a moof is planned after the ones before it.
@@ -230,6 +233,9 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	/// a time inside it.
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
 		self.open = false;
+		if let Some(group) = self.group.take() {
+			self.closed = Some(group);
+		}
 		self.estimator.cut(end);
 		self.publish_estimate()
 	}
@@ -257,7 +263,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	fn finish(&mut self) -> crate::Result<()> {
 		// The importer keeps its own clone, whose appends the end refuses.
 		// Nothing follows the track's last group, so it ends at its last sample.
-		let last = self.group.take();
+		let last = self.closed.take().or(self.group.take());
 		if let Err(err) = last
 			.map_or(Ok(()), |group| self.end_group(group, None))
 			.and_then(|()| self.close(None))
@@ -727,6 +733,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			rendition,
 			track,
 			group: None,
+			closed: None,
 			open: false,
 			start: None,
 			key: None,
@@ -1842,21 +1849,25 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 				tracing::debug!(dropped, "dropping samples that present before an earlier group ends");
 				self.sent.skip(dropped as u64);
 				run.dropped = true;
-				let mut samples = run.samples.iter();
-				let Some(first) = samples.next() else {
+				let Some(first) = run.samples.first() else {
 					return Ok(None);
 				};
-				// The end too: a dropped picture's reach is not the group's, which its GROUP_END says.
-				let (earliest, latest, end) = samples.fold(
-					(first.timestamp, first.timestamp, first.end),
-					|(min, max, end), sample| {
-						(
-							crate::container::earlier(min, sample.timestamp),
-							crate::container::later(max, sample.timestamp),
-							crate::container::later(end, sample.end),
-						)
-					},
-				);
+				// The end too, from the durations [`kept`] writes: each kept sample lasts until the
+				// next kept one decodes, and the last keeps its own. A dropped picture's reach is
+				// not the group's, which its GROUP_END says.
+				let (mut earliest, mut latest, mut end) = (first.timestamp, first.timestamp, first.timestamp);
+				for (index, sample) in run.samples.iter().enumerate() {
+					let reach = match (run.samples.get(index + 1), sample.timestamp.scale()) {
+						(Some(next), Some(scale)) => {
+							let written = next.dts.checked_sub(sample.dts).ok_or(Error::PtsOverflow)?;
+							sample.timestamp.checked_add(Timestamp::new(written, scale)?)?
+						}
+						_ => sample.end,
+					};
+					earliest = crate::container::earlier(earliest, sample.timestamp);
+					latest = crate::container::later(latest, sample.timestamp);
+					end = crate::container::later(end, reach);
+				}
 				run.earliest = earliest;
 				run.latest = latest;
 				run.end = end;
@@ -1907,7 +1918,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		};
 		let mut writer = match land {
 			Land::Opens => {
-				if let Some(prev) = self.group.take() {
+				if let Some(prev) = self.closed.take().or(self.group.take()) {
 					self.end_group(prev, Some(timestamp))?;
 				}
 				// Close the previous group for the bitrate estimator (used only when the
@@ -2075,12 +2086,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Dropping each track's rendition retires its catalog entry.
 		for track in std::mem::take(&mut self.tracks).into_values() {
 			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => {
-				let mut group = passthrough.group.take();
+				let group = passthrough.group.take();
 				// A group a cut closed holds every sample it will, only waiting on the next group's
 				// start: nothing follows now, so it ends whole at its last sample.
-				if !passthrough.open
-					&& let Some(closed) = group.take()
-				{
+				if let Some(closed) = passthrough.closed.take() {
 					let _ = passthrough.end_group(closed, None);
 				}
 				let _ = passthrough.track.abort(err.clone());
@@ -2933,7 +2942,8 @@ mod tests {
 	}
 
 	/// A passthrough group a cut closed holds every sample it will, so an abort before the next
-	/// group opens ends it whole at its last sample rather than failing it with the abort.
+	/// group opens, even once the next is planned, ends it whole at its last sample rather than
+	/// failing it with the abort.
 	#[test]
 	fn an_abort_ends_a_closed_passthrough_group_whole() {
 		use futures::FutureExt;
@@ -2945,6 +2955,10 @@ mod tests {
 			.decode(&media_header_lasting(id, 0, 4410, &[0], SIZE as u32, Some(SIZE)))
 			.unwrap();
 		import.decode(&[0xA5; SIZE]).unwrap();
+		// The next fragment is planned, but fails before its payload arrives.
+		import
+			.decode(&media_header_lasting(id, 4410, 4410, &[0], SIZE as u32, Some(SIZE)))
+			.unwrap();
 		import.abort(moq_net::Error::Transport("source failed".into()));
 
 		let mut group = consumer
