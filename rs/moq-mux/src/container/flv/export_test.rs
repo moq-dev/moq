@@ -2311,3 +2311,38 @@ async fn a_joiner_counts_only_the_payload_it_is_sent() {
 	);
 	assert_eq!(metered.billed() - catalog, sent as u64);
 }
+
+/// A source that never runs dry, because its backlog is read only as each frame falls due, is
+/// judged on when each frame landed, not on when the export last found it empty: the stale time
+/// reads each frame as sent further ahead of its predecessor than the source sent it, which is
+/// a step in the timeline, not a frame to send.
+#[tokio::test(start_paused = true)]
+async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
+	use crate::container::test_util::{Live, raw_frame};
+	use hang::catalog::{AAC, AudioConfig};
+	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+	let mut live = Live::audio(config);
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+	export.next().await.unwrap().unwrap();
+	live.track.write(raw_frame(0, b"first", true)).unwrap();
+	export.next().await.unwrap().unwrap();
+	// A frame a second the export reads only once it is gated on the one before, so it never
+	// finds the source empty after the first.
+	for index in 1..=20 {
+		tokio::time::advance(Duration::from_secs(1)).await;
+		live.track
+			.write(raw_frame(index * 1_000_000, b"backlog", false))
+			.unwrap();
+	}
+	for index in 1..=20 {
+		let tag = kio::clock::timeout(Duration::from_secs(5), export.next())
+			.await
+			.unwrap_or_else(|_| panic!("frame {index} of the backlog never went out"))
+			.unwrap()
+			.unwrap();
+		assert!(tag.windows(7).any(|part| part == b"backlog"));
+	}
+}

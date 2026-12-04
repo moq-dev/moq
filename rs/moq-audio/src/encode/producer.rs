@@ -746,12 +746,6 @@ impl Producer {
 		self.backlog.deadline()
 	}
 
-	/// Whether unencoded history is still retained.
-	#[cfg(feature = "capture")]
-	pub(crate) fn retains(&self) -> bool {
-		!self.backlog.is_empty()
-	}
-
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
 	/// earlier to fold in codec priming the catalog can't signal.
 	///
@@ -889,32 +883,16 @@ impl Producer {
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
 	/// keeps the track and its catalog rendition published, and can still
 	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
-	pub fn finish(self) -> Result<Finished, Error> {
-		self.end(None)
-	}
-
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed: subscribers keep
-	/// every packet published, then get `err` instead of the end of stream.
-	#[cfg(feature = "capture")]
-	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
-		self.end(Some(err))
-	}
-
-	/// Publish everything still held, then end the track with `err` or cleanly.
-	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
+	pub fn finish(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
 			// Every published packet stays readable, then subscribers get an error rather than an
-			// end that would claim the source was published whole: `err` when the source failed.
-			let _ = self
-				.track
-				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));
+			// end that would claim the source was published whole.
+			self.fail_track();
 			return Err(cause);
 		}
-		let track = match err {
-			None => self.track.finish()?,
-			Some(err) => self.track.fail(err)?,
-		};
-		Ok(Finished { track })
+		Ok(Finished {
+			track: self.track.finish()?,
+		})
 	}
 
 	/// Publish everything the codec, resampler, and backlog still hold.
@@ -1032,9 +1010,8 @@ impl Finished {
 		self.track.demand()
 	}
 
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the end the
-	/// track declared instead once every group below it finished: the clean end after
-	/// [`Producer::finish`], or the capture's error when the source failed.
+	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the clean
+	/// end [`Producer::finish`] declared instead once every group below it finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
 	}
@@ -1698,7 +1675,7 @@ mod tests {
 			.unwrap();
 		// A full retained frame, then half of one.
 		producer.write(&pcm_frame(&vec![0.1; 2880], 1_020_000)).unwrap();
-		// Past the partial frame's retention too, as when a failed source's history runs out.
+		// Past the partial frame's retention too.
 		producer
 			.set_active(false, Timestamp::from_micros(31_100_000).unwrap())
 			.unwrap();

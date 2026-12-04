@@ -370,8 +370,8 @@ async function encodeSpan(
 		return;
 	}
 
-	// A lite-07 range starts partway through a group as a Position, but ends only at one: a
-	// slice of a group is a FETCH.
+	// A lite-07 range starts partway through a group as a Position, but ends only at a group's
+	// start, so it asks no slice of a group.
 	if (span.endFrame !== undefined || (span.startFrame !== 0 && span.startGroup === undefined))
 		throw new Error("frame bounds not supported for this version");
 	await w.u53(1);

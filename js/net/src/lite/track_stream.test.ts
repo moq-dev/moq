@@ -13,7 +13,6 @@ import { withMax } from "../subscription.test-util.ts";
 import { Timescale } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { Fetch } from "./fetch.ts";
 import { Publisher } from "./publisher.ts";
 import { StreamId } from "./stream.ts";
 import { encodeSubscribeResponse, Subscribe, SubscribeStart } from "./subscribe.ts";
@@ -303,51 +302,43 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		origin.close();
 	});
 
-	/** Opens a TRACK or FETCH stream for room/video, served by `publisher`. */
-	async function requester(pair: ReturnType<typeof createMockTransportPair>, publisher: Publisher, kind: string) {
+	/** Opens a TRACK stream for room/video, served by `publisher`. */
+	async function requester(pair: ReturnType<typeof createMockTransportPair>, publisher: Publisher) {
 		const client = await Stream.open(pair.client, { version });
 		const server = await Stream.accept(pair.server, version);
-		if (!server) throw new Error(`the publisher never accepted the ${kind} stream`);
-		if (kind === "TRACK") void publisher.runTrackInfo(new TrackMessage(Path.from("room"), "video"), server);
-		else
-			void publisher.runFetch(
-				new Fetch({ broadcast: Path.from("room"), track: "video", priority: 0, group: 0n }),
-				server,
-			);
+		if (!server) throw new Error("the publisher never accepted the TRACK stream");
+		void publisher.runTrackInfo(new TrackMessage(Path.from("room"), "video"), server);
 		return client;
 	}
 
-	test.each(["TRACK", "FETCH"])(
-		"%s requesters leaving before the answer let the track go once the last one leaves",
-		async (kind) => {
-			using clock = manual();
-			const pair = createMockTransportPair(ALPN_05);
-			const origin = new OriginProducer();
-			const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
-			const broadcastRoute = origin.route(Path.from("room"));
-			const broadcast = broadcastRoute.broadcast;
-			// Answered by hand, once every requester has left.
-			const requested = wireOf(broadcast).requested();
+	test("TRACK requesters leaving before the answer let the track go once the last one leaves", async () => {
+		using clock = manual();
+		const pair = createMockTransportPair(ALPN_05);
+		const origin = new OriginProducer();
+		const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+		const broadcastRoute = origin.route(Path.from("room"));
+		const broadcast = broadcastRoute.broadcast;
+		// Answered by hand, once every requester has left.
+		const requested = wireOf(broadcast).requested();
 
-			const first = await requester(pair, publisher, kind);
-			const request = await requested;
-			if (!request) throw new Error("the publisher never asked for the track");
-			const second = await requester(pair, publisher, kind);
+		const first = await requester(pair, publisher);
+		const request = await requested;
+		if (!request) throw new Error("the publisher never asked for the track");
+		const second = await requester(pair, publisher);
 
-			first.writer.reset(new Error("gone"));
-			second.writer.reset(new Error("gone"));
+		first.writer.reset(new Error("gone"));
+		second.writer.reset(new Error("gone"));
 
-			// The handler still gets an open track, and the answer lets it go.
-			const producer = request.accept({ timescale: Timescale.MILLI });
-			expect(await settlesWithin(Promise.resolve(producer.closed), clock, Duration.millis(1000))).toBe(true);
+		// The handler still gets an open track, and the answer lets it go.
+		const producer = request.accept({ timescale: Timescale.MILLI });
+		expect(await settlesWithin(Promise.resolve(producer.closed), clock, Duration.millis(1000))).toBe(true);
 
-			publisher.close();
-			broadcast.close();
-			origin.close();
-		},
-	);
+		publisher.close();
+		broadcast.close();
+		origin.close();
+	});
 
-	test.each(["TRACK", "FETCH"])("a lost session lets go of a %s still waiting on the answer", async (kind) => {
+	test("a lost session lets go of a TRACK still waiting on the answer", async () => {
 		using clock = manual();
 		const pair = createMockTransportPair(ALPN_05);
 		const origin = new OriginProducer();
@@ -356,7 +347,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		const broadcast = broadcastRoute.broadcast;
 		const requested = wireOf(broadcast).requested();
 
-		await requester(pair, publisher, kind);
+		await requester(pair, publisher);
 		const request = await requested;
 		if (!request) throw new Error("the publisher never asked for the track");
 
@@ -380,13 +371,13 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		// Answered by hand, after the first TRACK stream has left.
 		const requested = wireOf(broadcast).requested();
 
-		const first = await requester(pair, publisher, "TRACK");
+		const first = await requester(pair, publisher);
 		const request = await requested;
 		if (!request) throw new Error("the publisher never asked for the track");
 		first.writer.reset(new Error("gone"));
 
 		// The next TRACK stream joins the request still waiting on the application.
-		const second = await requester(pair, publisher, "TRACK");
+		const second = await requester(pair, publisher);
 		expect(await settlesWithin(wireOf(broadcast).requested(), clock, Duration.millis(50))).toBe(false);
 		const producer = request.accept({ timescale: Timescale.MILLI });
 		await TrackInfo.decode(second.reader, version);

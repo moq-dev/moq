@@ -2048,6 +2048,7 @@ impl GroupFill {
 	}
 
 	/// Poll until no reader waits on this group, as [`FillGroups::poll_unwanted`].
+	#[cfg(test)]
 	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.poll_unwanted(self.key, waiter)
 	}
