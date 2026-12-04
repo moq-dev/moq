@@ -3620,11 +3620,19 @@ impl Reader {
 					// Drained: the track ended as the copy did, which is not cleanly when
 					// its session went away short of the declared end.
 					Poll::Ready(Ok(None)) => {
+						// A cutoff its session has yet to settle owes its error, not a clean end:
+						// the copy is done once it settles, which wakes this read.
+						let cut = copy.track.cutoff().is_some();
+						let settled = match cut {
+							true => copy.track.poll_complete(waiter),
+							false => copy.track.poll_complete(&kio::Waiter::noop()),
+						};
 						// Counted before the read, so a group landing during it is read again.
-						copy.done = Some(match copy.track.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(end) => end.map(|()| arrivals),
-							Poll::Pending => Ok(arrivals),
-						});
+						copy.done = match settled {
+							Poll::Ready(end) => Some(end.map(|()| arrivals)),
+							Poll::Pending if cut => None,
+							Poll::Pending => Some(Ok(arrivals)),
+						};
 						if matches!(copy.done, Some(Ok(_))) && copy.track.poll_arrived(arrivals, waiter).is_ready() {
 							copy.done = None;
 							late = true;
@@ -6064,6 +6072,36 @@ mod test {
 		routes.end(Err(Error::App(7)));
 		assert!(matches!(
 			sub.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(Error::App(7)))
+		));
+	}
+
+	/// A received copy's cutoff whose tail its session has yet to settle is no clean end: a
+	/// reader that ran out below it waits, then gets the cutoff's error once the front gives up.
+	#[kio::test]
+	async fn a_received_cutoff_still_settling_is_no_clean_end() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut a = received_copy();
+		// A lite-07 copy whose feed starts at 0: its tail waits for the session, however much
+		// it holds.
+		a.proven();
+		a.start_at(0).unwrap();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		write(&a, 0);
+		a.abort_at(Position::group(1), Error::App(7)).unwrap();
+		let Poll::Ready(Ok(Some(group))) = sub.poll_next_group(&kio::Waiter::noop()) else {
+			panic!("group 0")
+		};
+		assert_eq!(group.start, 0);
+		assert!(
+			sub.poll_next_group(&kio::Waiter::noop()).is_pending(),
+			"waits for the cutoff to settle"
+		);
+		routes.end(Err(Error::App(7)));
+		assert!(matches!(
+			sub.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::App(7)))
 		));
 	}

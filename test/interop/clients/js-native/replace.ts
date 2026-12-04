@@ -28,7 +28,8 @@ const serving = (async () => {
 	for await (const request of claim.requested()) request.serve(broadcast);
 })();
 
-// The aborted track no longer holds the name, so its replacement takes it.
+// A track closed without finishing is a failed source: it no longer holds the name, so its
+// replacement takes it, and the relay resumes its readers there. An abort would cut them off.
 function replacement(): Moq.Track.Producer {
 	const created = broadcast.createTrack("value", { maxAge: null });
 	if (!created) throw new Error("the track already exists");
@@ -92,7 +93,7 @@ try {
 	// only that each reader reaches the replacement; the explicit fetches below assert the codec.
 	for (let sequence = 1n; sequence <= 64n; sequence++) {
 		const continued = ordered.readFrame();
-		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		write(sequence);
 		check(await continued, sequence);
@@ -102,7 +103,7 @@ try {
 	}
 	for (const [index, sequence] of [66n, 68n].entries()) {
 		const continued: ReturnType<Moq.Track.Ordered["readFrame"]> = ordered.readFrame();
-		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		const requests = track.requests();
 		write(sequence, requests);
