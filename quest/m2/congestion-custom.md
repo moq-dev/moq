@@ -67,7 +67,9 @@ Guidance for the PR:
   them to every binding (`rs/moq-ffi/src/session.rs`, `uniffi::export(Debug,
   Eq, Hash)`), so bindings keep `Hashable`/`hashCode`/`__hash__`. Fix the
   callers that copied it (the two moq-tokio backend sites, moq-relay's
-  `uring.rs`, and moq-relay's config tests).
+  `uring.rs`, moq-relay's config tests, and moq-ffi's `MoqQuicConfig`
+  conversion in `rs/moq-ffi/src/session.rs`, which moves the enum out of its
+  `Arc<MoqCongestionControl>` and must clone it instead).
 - Test: a factory counting its `build` calls runs on a real dialed and
   accepted connection, and each text form refuses or skips `Custom`.
 - The PR's Impact section carries the breaking note (the lost `Copy`), which
