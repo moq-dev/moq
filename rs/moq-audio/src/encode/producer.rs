@@ -132,7 +132,7 @@ type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::
 /// Where a producer publishes: its mux producer, until a publish fails after the codec advanced
 /// past its packet.
 enum Publish {
-	Live(Mux),
+	Live(Box<Mux>),
 	/// The mux producer was aborted, which released the catalog rendition: every later call
 	/// reports the cause rather than stamping what follows.
 	Failed(Error),
@@ -142,7 +142,7 @@ impl Publish {
 	/// The mux producer, or the cause of the failure that aborted it.
 	fn live(&mut self) -> Result<&mut Mux, Error> {
 		match self {
-			Self::Live(track) => Ok(track),
+			Self::Live(track) => Ok(track.as_mut()),
 			Self::Failed(err) => Err(err.clone()),
 		}
 	}
@@ -284,7 +284,7 @@ impl Reserved {
 			drift: registered.drift,
 			net_track: self.track.track().clone(),
 			name: self.track.name().to_string(),
-			track: Publish::Live(self.track),
+			track: Publish::Live(Box::new(self.track)),
 			pending: Vec::new(),
 			group_samples: registered.group_samples,
 			grouped: 0,
@@ -433,7 +433,7 @@ impl Producer {
 	fn fail_track(&mut self, cause: Error) {
 		if let Publish::Live(mut track) = std::mem::replace(&mut self.track, Publish::Failed(cause)) {
 			let _ = track.cut(None);
-			track.abort(moq_net::StreamError::Internal.into());
+			(*track).abort(moq_net::StreamError::Internal.into());
 		}
 	}
 
@@ -920,7 +920,9 @@ impl Producer {
 			return Err(cause);
 		}
 		match self.track {
-			Publish::Live(track) => Ok(Finished { track: track.finish()? }),
+			Publish::Live(track) => Ok(Finished {
+				track: (*track).finish()?,
+			}),
 			Publish::Failed(err) => Err(err),
 		}
 	}
@@ -1011,7 +1013,7 @@ impl Producer {
 	/// real cause rather than [`moq_net::Error::Dropped`]. Pending samples are dropped.
 	pub fn abort(self, err: moq_net::Error) {
 		if let Publish::Live(track) = self.track {
-			track.abort(err);
+			(*track).abort(err);
 		}
 	}
 }
