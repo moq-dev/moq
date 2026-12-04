@@ -246,7 +246,6 @@ impl Republish {
 			}
 		}
 	}
-
 }
 
 /// Announce `route` once the catalog track `pending` has a group, returning whether it has.
@@ -284,7 +283,6 @@ impl Finished {
 	pub fn stats(&self) -> stats::Snapshot {
 		self.import.stats()
 	}
-
 }
 
 #[cfg(test)]

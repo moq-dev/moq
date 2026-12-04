@@ -466,7 +466,9 @@ class SmokeTest {
         }
     }
 
-    /** Subscribe to [name], returning the request it makes and the subscribe its answer completes. */
+    /**
+     * Subscribe to [name], returning the request it makes and the subscribe its answer completes.
+     */
     private suspend fun CoroutineScope.requested(
         broadcast: BroadcastProducer,
         requests: BroadcastRequests,

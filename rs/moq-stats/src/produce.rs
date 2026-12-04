@@ -2074,7 +2074,10 @@ mod tests {
 
 		publish(oversized_paths(""), 2);
 		let end = next();
-		assert!(matches!(end, Err(moq_json::Error::Net(moq_net::Error::Dropped))), "{end:?}");
+		assert!(
+			matches!(end, Err(moq_json::Error::Net(moq_net::Error::Dropped))),
+			"{end:?}"
+		);
 	}
 
 	/// Distinct paths under `prefix` whose JSON overflows [`MAX_GROUP_BYTES`], since
@@ -3638,7 +3641,13 @@ mod tests {
 					drain
 						.node
 						.adopt_prefix(&drain.report, Path::from_static("room0"), None, tick, stamp);
-					drain.node.prefixes["room0"].output.snapshot.track.as_ref().unwrap().subscribe(None)
+					drain.node.prefixes["room0"]
+						.output
+						.snapshot
+						.track
+						.as_ref()
+						.unwrap()
+						.subscribe(None)
 				});
 				drain.collect();
 				drain.publish(kio::clock::now());

@@ -219,7 +219,6 @@ struct Track {
 
 	/// Opened on the first append and never rolled.
 	group: Option<moq_net::group::Producer>,
-
 }
 
 impl Track {

@@ -1414,7 +1414,9 @@ mod tests {
 		// Only a track a handler served is asked for again, so the first producer serves one too.
 		let reader = subscribe(&broadcast);
 		let request = requests.requested_track().await.unwrap();
-		let mut producer = Producer::requested(request, catalog.clone(), options.clone()).await.unwrap();
+		let mut producer = Producer::requested(request, catalog.clone(), options.clone())
+			.await
+			.unwrap();
 		let mut reader = reader.await;
 		let mut micros = 0;
 		producer.write(frame(&mut micros)).await.unwrap();

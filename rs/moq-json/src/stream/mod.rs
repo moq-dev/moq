@@ -294,7 +294,10 @@ mod test {
 
 		assert!(
 			producer
-				.append(&std::collections::BTreeMap::new(), moq_net::Timestamp::from_millis(1).unwrap())
+				.append(
+					&std::collections::BTreeMap::new(),
+					moq_net::Timestamp::from_millis(1).unwrap()
+				)
 				.is_err(),
 			"the log is missing a record, so it must refuse later appends rather than stay writable"
 		);

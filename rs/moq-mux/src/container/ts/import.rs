@@ -1971,7 +1971,6 @@ impl<E: catalog::Catalog> Finished<E> {
 	pub fn stats(&self) -> stats::Snapshot {
 		self.import.stats()
 	}
-
 }
 
 impl<E: catalog::Catalog> Drop for Import<E> {
@@ -2365,7 +2364,6 @@ impl<E: catalog::Catalog> SectionStream<E> {
 		self.track.finish_in_place()?;
 		Ok(())
 	}
-
 }
 
 /// Shift a SCTE-35 `splice_info_section`'s splice times by `offset`, the shift its media took
@@ -2610,7 +2608,6 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 		self.track.finish_in_place()?;
 		Ok(())
 	}
-
 }
 
 /// Why a whole-PES track cannot carry `pes` unaltered, if it cannot: a header export refuses
@@ -4073,7 +4070,6 @@ impl<E: CatalogExt> AacStream<E> {
 		}
 		Ok(drained)
 	}
-
 }
 
 /// One Opus elementary stream. The channels come from the PMT descriptors and the rate
@@ -4144,7 +4140,6 @@ impl OpusStream {
 		self.close_group()?;
 		Ok(self.import.finish_in_place()?)
 	}
-
 }
 
 /// The 4-byte registration `format_identifier` from a PMT registration descriptor
@@ -4695,7 +4690,6 @@ impl<E: CatalogExt> LegacyStream<E> {
 		}
 		Ok(drained)
 	}
-
 }
 
 /// Swallow a [`MissingKeyframe`](crate::container::MissingKeyframe) from a video

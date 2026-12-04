@@ -863,7 +863,6 @@ impl Finished {
 			FinishedKind::Audio(track) => track.name(),
 		}
 	}
-
 }
 
 #[cfg(test)]
@@ -938,7 +937,12 @@ mod tests {
 		// Served from a request, as only such a track is asked for again once dropped while read.
 		let reading = consumer.track("audio").unwrap().subscribe(None);
 		let request = requests.requested_track().await.unwrap();
-		let mut import = Track::audio(request, catalog.reserve(), AudioInit::new(AudioFormat::Opus, opus_head())).unwrap();
+		let mut import = Track::audio(
+			request,
+			catalog.reserve(),
+			AudioInit::new(AudioFormat::Opus, opus_head()),
+		)
+		.unwrap();
 		import
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
@@ -1824,10 +1828,7 @@ mod tests {
 		let Err(err) = read.expect("the track carried on") else {
 			panic!("the track ended without a cause");
 		};
-		assert!(
-			matches!(err, moq_net::Error::Dropped),
-			"{err:?}"
-		);
+		assert!(matches!(err, moq_net::Error::Dropped), "{err:?}");
 	}
 
 	#[tokio::test(start_paused = true)]

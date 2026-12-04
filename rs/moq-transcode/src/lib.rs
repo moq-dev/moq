@@ -3070,7 +3070,11 @@ mod tests {
 			};
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
-				false => assert!(ended.is_err(), "a dropped source drops the rung: {:?}", ended.map(|_| ())),
+				false => assert!(
+					ended.is_err(),
+					"a dropped source drops the rung: {:?}",
+					ended.map(|_| ())
+				),
 			}
 			transcoder.abort();
 		}

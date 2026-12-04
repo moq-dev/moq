@@ -63,8 +63,8 @@ with `insert({ sequence, timestamp, payload })`, and `Subscriber.recvDatagram()`
 
 Stream and datagram tracks may share a name, with separate sequence counters. Datagram
 consumers start live, have only a priority (`setPriority`), and have no range, order,
-compression, FETCH, or cache API. `finish()` drains existing readers; `close()` without a
-finish fails them immediately. Close consumers when done.
+compression, FETCH, or cache API. `finish()` drains existing readers; `abort(error)`
+fails them immediately. Close consumers when done.
 
 A datagram consumer binds to the broadcast's serving source when opened. It keeps no
 stream resume state and does not move to a replacement route.

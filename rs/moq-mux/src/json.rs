@@ -235,7 +235,6 @@ impl<T: Serialize> Snapshot<T> {
 		drop(self.inner.finish()?);
 		Ok(())
 	}
-
 }
 
 /// Publishes an append-log JSON track, advertised in the catalog for as long as this handle lives.
@@ -332,7 +331,6 @@ impl<T: Serialize> Stream<T> {
 		drop(self.inner.finish()?);
 		Ok(())
 	}
-
 }
 
 /// Reads a JSON track, in whichever mode its catalog entry declares.

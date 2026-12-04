@@ -2184,10 +2184,7 @@ mod test {
 			Poll::Ready(Err(moq_net::Error::Dropped))
 		));
 		assert!(
-			matches!(
-				msf.poll_next_group(&waiter),
-				Poll::Ready(Err(moq_net::Error::Dropped))
-			),
+			matches!(msf.poll_next_group(&waiter), Poll::Ready(Err(moq_net::Error::Dropped))),
 			"a track the publish never reached must not outlive the others"
 		);
 	}

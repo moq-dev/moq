@@ -1007,7 +1007,6 @@ impl Finished {
 	pub fn stats(&self) -> stats::Snapshot {
 		self.programs.stats()
 	}
-
 }
 
 /// The broadcast one program of `name` publishes on: `event.hang` becomes `event/2.hang`.

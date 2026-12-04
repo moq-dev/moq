@@ -520,7 +520,7 @@ async def test_finish_serves_until_closed():
     assert isinstance(await next_route(announced), moq.AnnounceEventAbsent)
 
 
-async def requested(dynamic: moq.TrackRequests, consumer: moq.BroadcastConsumer, name: str):
+async def requested(dynamic: moq.BroadcastRequests, consumer: moq.BroadcastConsumer, name: str):
     """Subscribe to `name` and return the request the subscribe makes, with the pending subscribe."""
     subscribe = asyncio.ensure_future(consumer.subscribe_track(name))
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)

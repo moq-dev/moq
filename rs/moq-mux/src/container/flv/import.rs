@@ -148,7 +148,6 @@ impl VideoStream {
 			Self::Plain(plain) => plain.track.end(),
 		}
 	}
-
 }
 
 /// The demuxed audio track plus its current catalog config.
@@ -874,7 +873,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		result
 	}
-
 }
 
 /// An FLV import that [finished](Import::finish): every track has ended, and they can still be
