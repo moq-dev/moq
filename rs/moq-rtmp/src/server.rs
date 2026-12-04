@@ -1115,6 +1115,10 @@ fn fourcc_label(fourcc: &[u8; 4]) -> String {
 	String::from_utf8_lossy(fourcc).into_owned()
 }
 
+fn without_query(value: &str) -> &str {
+	value.split_once('?').map_or(value, |(prefix, _)| prefix)
+}
+
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
 /// once the client issues `publish` or `play` (or `None` if it disconnects first).
 async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> anyhow::Result<Option<Request<S>>> {
@@ -1158,8 +1162,8 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 						tc_url = dialed;
 						tracing::debug!(
 							%peer,
-							%app_name,
-							tc_url = tc_url.as_deref().unwrap_or(""),
+							app_name = %without_query(&app_name),
+							tc_url = without_query(tc_url.as_deref().unwrap_or("")),
 							caps_ex,
 							client_multitrack = client_capabilities.multitrack,
 							client_video_fourccs = client_capabilities.video.fourccs.len(),
@@ -1591,6 +1595,19 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn without_query_keeps_only_the_prefix() {
+		assert_eq!(without_query("live"), "live");
+		assert_eq!(without_query("live?token=sample"), "live");
+		assert_eq!(
+			without_query("rtmps://example.test/live?token=a?b"),
+			"rtmps://example.test/live"
+		);
+		assert_eq!(without_query("live?"), "live");
+		assert_eq!(without_query("?token=sample"), "");
+		assert_eq!(without_query(""), "");
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn a_silent_peer_cannot_hold_a_handshake() {
