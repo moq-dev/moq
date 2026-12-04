@@ -2642,9 +2642,13 @@ impl WatchMedia {
 							return Poll::Ready(done);
 						}
 					}
-					// Its end may complete its segment before any later group starts.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
+					// It ends before its successor is taken, so a segment that successor completes
+					// knows whether a GROUP_END stops its content, as the fragment's last sample
+					// reads it. A fetch of that group waits for its end too, so listing waits no
+					// longer than serving would. Its end may complete its segment on its own. The
+					// successor waits in the subscription meanwhile, which skips it if given up on.
+					let slots = ready!(follow.poll_end(waiter));
+					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
 					{
 						return Poll::Ready(done);
@@ -2667,15 +2671,6 @@ impl WatchMedia {
 					if retired() {
 						return Poll::Ready(Ok(()));
 					}
-					// The group before it ends first, so a segment this group completes knows whether
-					// a GROUP_END stops its content, as the fragment's last sample reads it. A fetch of
-					// that group waits for its end too, so listing waits no longer than serving would.
-					let slots = ready!(follow.poll_end(waiter));
-					if !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					let first = ready!(group.poll_read_frame(waiter))?;
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
@@ -2685,12 +2680,6 @@ impl WatchMedia {
 					}
 				}
 				Step::End(group, reach) => {
-					let slots = ready!(follow.poll_end(waiter));
-					if !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					// A declared end says where its content ends without decoding its frames, once
 					// the group is placed: one off the grid is placed by its last frame, as on an edge
 					// without GROUP_END, and its content still stops at the declared end.

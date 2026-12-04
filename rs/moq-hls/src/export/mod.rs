@@ -4703,6 +4703,20 @@ mod tests {
 		assert_eq!(bytes[0], bytes[1]);
 	}
 
+	// A group left open while later ones arrive holds listing only until the watch's budget gives
+	// it up: its successors wait unread in the subscription, which skips those given up with it, so
+	// the rendition lists on from the groups still worth reading rather than stalling or failing.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_left_open_holds_listing_until_given_up() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		let _open = video0.open(0);
+		for pts in [2_000, 4_000, 40_000, 42_000, 44_000] {
+			video0.at(pts);
+		}
+		test.listed("video0", 21).await;
+	}
+
 	// A peek picks the segment `next` yields: if its media is lost in between, `next` fails rather
 	// than yield a later segment than the caller reserved for.
 	#[tokio::test(start_paused = true)]
