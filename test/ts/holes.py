@@ -14,7 +14,7 @@ lost prefix or tail leaves no step behind, so each source stream must also be in
 its PID, ending where the source's does: the export keeps the source's timestamps. It may start
 later, by up to JOIN: the subscriber joins at the relay's latest group once the catalog is out,
 which skips the first second or two of a generated clip on a clean path. The export starts every
-stream on the first video keyframe it keeps, dropping what comes before, so a stream may also start
+stream on the first video keyframe it keeps, dropping what comes before, so audio may also start
 on its first frame from where the capture's video starts. The compliance checks
 grade only the access units that arrived, so a capture missing most of its video still passes
 them.
