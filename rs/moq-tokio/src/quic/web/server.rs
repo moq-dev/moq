@@ -6,6 +6,9 @@ const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 /// `H3_NO_ERROR`, for closing a connection that did what it came to do.
 const H3_NO_ERROR: u32 = 0x0100;
 
+/// `H3_GENERAL_PROTOCOL_ERROR`, for closing a connection whose rejection never went out.
+const H3_GENERAL_PROTOCOL_ERROR: u32 = 0x0101;
+
 /// A mostly complete WebTransport handshake, just awaiting the server's decision on whether to
 /// accept or reject the session based on the URL.
 pub struct Request {
@@ -66,8 +69,14 @@ impl Request {
 			connect,
 		} = self;
 		// Closes however this returns, including a caller cancelling it mid-grace.
-		let _close = CloseOnDrop(conn);
-		let (finished, _recv) = connect.reject(response).await?;
+		let mut close = Close {
+			conn,
+			code: H3_GENERAL_PROTOCOL_ERROR,
+			_recv: None,
+		};
+		let (finished, recv) = connect.reject(response).await?;
+		close.code = H3_NO_ERROR;
+		close._recv = Some(recv);
 		// Either way the connection closes next; a peer that never acknowledges idles out.
 		let _ = kio::clock::timeout(CLOSE_GRACE, finished).await;
 		Ok(())
@@ -84,11 +93,17 @@ impl Request {
 	}
 }
 
-/// Closes a rejected connection with `H3_NO_ERROR` when dropped.
-struct CloseOnDrop(crate::quic::driver::connection::Connection);
+/// Closes a rejected connection with `code` when dropped.
+struct Close {
+	conn: crate::quic::driver::connection::Connection,
+	code: u32,
+	/// The request stream, which drops only after the close so the peer sees no STOP_SENDING
+	/// ahead of it.
+	_recv: Option<crate::quic::driver::recv::Stream>,
+}
 
-impl Drop for CloseOnDrop {
+impl Drop for Close {
 	fn drop(&mut self) {
-		self.0.close(H3_NO_ERROR.into(), "");
+		self.conn.close(self.code.into(), "");
 	}
 }
