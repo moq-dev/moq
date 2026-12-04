@@ -116,17 +116,22 @@ cut. Once it merges into `release` and
 release-plz has published every package it bumps (the API diff's baselines), a
 PR on `main` sets `phase` in `version.json` to `additive` (the cut PR keeps
 the old phase, so its API diff only reports its breaks) and performs the re-split the root
-[questline](/quest/README.md) describes (updated 2026-12-04). This epic's remaining publication and
-adoption quests move to m1's release epic, m3's other quests sort by kind
-(clamped so every quest lands no earlier than its latest `Required`
+[questline](/quest/README.md) describes (updated 2026-12-04). Default this epic's
+remaining publication and adoption quests to m1's release epic and sort m3's
+other quests by kind into m1 (internal / no public API or wire impact), m2
+(additive public API; no wire changes) and m3 (breaking API and all wire
+changes). Then apply the prerequisite clamp to every sorted quest (publication
+and adoption follow-ups included, such as C publication requiring the breaking
+FFI exporter switch) so no quest lands earlier than its latest `Required`
 prerequisite, preserving the rule that no quest requires one in a later
-milestone) into m1 (internal / no public API or wire impact), m2 (additive
-public API; no wire changes) and m3 (breaking API and all wire changes), m4
-stays as the later-cycle bucket, m5 stays as the deferred bucket with its
-`Required` repointed to `/quest/m4/cycle-cut.md` (no m6 is created), each
-milestone README's Goal and current Plan rule are rewritten for its new role
-(dated decision entries stay as history), and each audit's recurrence names m4
-and `/quest/m4/cycle-cut.md` instead of m3 and this path.
+milestone. Give each wire-only or combined API+wire quest in m3 a `## Waiting`
+item for `Maintainer: version.json phase = "wire"` so wire work cannot land
+during `phase = "api"`. m4 stays as the later-cycle bucket, m5 stays as the
+deferred bucket with its `Required` repointed to `/quest/m4/cycle-cut.md` (no
+m6 is created), the root [quest/README.md](/quest/README.md) and each
+milestone README's Goal and current Plan rule are rewritten for their active
+post-cut roles (dated decision entries stay as history), and each audit's
+recurrence names m4 and `/quest/m4/cycle-cut.md` instead of m3 and this path.
 
 Every cut's PR removes its own path from every `Required`, which releases the
 quests waiting on it, and rewrites every link to a moved path. Each cut
@@ -147,12 +152,14 @@ paragraphs, and the cut gate template with its decision:
   deferred; it has no `## Waiting`, since the maintainer opens the `api` and
   `wire` phases in `version.json` before m3 runs (after finishing or explicitly
   deferring the cycle's selected m1 work other than the recurring on-demand cut
-  and post-cut follow-ups, plus m2). Within m3, API breaks land during
-  `phase = "api"` and wire changes land only during `phase = "wire"`.
-  [m5](/quest/m5/README.md) requires `/quest/m4/cycle-cut.md`: the gate that
-  holds deferred work. The hygiene audits and the vendor sync's children recur
-  behind it in m4. Its PR re-creates it at the same path and keeps the m5 link,
-  so the gate holds the next cycle too.
+  and post-cut follow-ups, plus m2). Within m3, API-only breaks land during
+  `phase = "api"`, while wire-only and combined API+wire changes carry a
+  `## Waiting` item for `version.json` `phase = "wire"` and land together only
+  once `phase = "wire"` opens. [m5](/quest/m5/README.md) requires
+  `/quest/m4/cycle-cut.md`: the gate that holds deferred work. The hygiene
+  audits and the vendor sync's children recur behind it in m4. Its PR
+  re-creates it at the same path and keeps the m5 link, so the gate holds the
+  next cycle too.
 
 The cycle cut lives in m4 because no quest requires one in a later milestone,
 so it sits after m3, the last milestone it waits on; m3 can't hold it,
@@ -184,13 +191,17 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
 - **Cycle cut (wire/breaking)**, which ends the cycle: finalize any unpublished
   wire version (if the cycle opened `phase = "wire"`), then, once it merges into
   `release` and its packages are published, set `phase` back to `additive` on
-  `main`, and shift the milestones: remaining publication and adoption quests to
-  m1's release epic, m4's quests other than `/quest/m4/cycle-cut.md` by kind
-  (clamped so no quest lands earlier than its latest `Required` prerequisite)
-  into m1 (internal), m2 (additive public API) and m3 (breaking API and all wire
-  changes), leaving m4 empty for the next later cycle and m5 as the deferred
-  bucket. Rewrite the Goal and the current Plan rule of each milestone it
-  updates to match, so no README keeps a rule from an older split.
+  `main`, and shift the milestones: default remaining publication and adoption
+  quests to m1's release epic, sort m4's quests other than
+  `/quest/m4/cycle-cut.md` by kind into m1 (internal), m2 (additive public API)
+  and m3 (breaking API and all wire changes), clamp every sorted quest
+  (publication and adoption follow-ups included) so none lands earlier than its
+  latest `Required` prerequisite, give every wire-only or combined API+wire
+  quest in m3 a `## Waiting` item for `version.json` `phase = "wire"`, leave m4
+  empty for the next later cycle, and keep m5 as the deferred bucket. Rewrite
+  the root [quest/README.md](/quest/README.md) and the Goal and current Plan
+  rule of each milestone it updates to match, so no README keeps a rule from an
+  older split.
 
 The `0.22.0` cut re-creates both quests, points m5's `Required` at the cycle
 cut in place of this path, and drops m4's, so m4 opens. It and each cycle cut

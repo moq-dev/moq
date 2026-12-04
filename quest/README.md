@@ -13,10 +13,9 @@ checks run (signal-only suites file in m3, below), and any fix that cannot
 wait for its milestone, breaking or not. Porting a fix onto `release` is release work, not a blocker: the fix
 lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
 it never holds the backport it describes.
-m1 holds this cycle's additive work: improvements and fixes that need no
-semver-breaking release, so each ships with the next cut or as a `release`
-patch when backported. m2 is the next breaking release: every change that
-would need one if it landed right after the cut. The
+Until the `0.22.0` cut, m1 holds this cycle's in-flight additive work (improvements and
+fixes that need no semver-breaking release), and m2 holds the `0.22.0` breaking release:
+every change that would need one if it landed right after the cut. The
 [release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
 the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
@@ -25,7 +24,10 @@ release execution, bug fixes in shipped code, and active correctness, formal
 verification, fuzzing, simulation, agent-guardrail, and UX quality work; m4
 holds benchmarks, optimizations, speculative tooling, and features nobody waits
 on yet. m5 holds work gated on the outside world, or speculative work with no
-named consumer.
+named consumer. After the `0.22.0` cut, the cut PR rewrites this root README
+and each milestone README to the 3-tier post-cut roles below (`m1` internal,
+`m2` additive public API, `m3` breaking API and wire, `m4` later cycle, `m5`
+deferred).
 
 Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works and milestone consistency): ✅ adopt a 3-tier patch-first milestone model at the `0.22.0` cut (`m0` release blockers, `m1` internal changes with no public API or wire impact, `m2` additive public API changes, `m3` breaking API and all wire changes, `m4` later cycle, `m5` deferred) so patch-safe internal hardening and fixes always finish before additive APIs, and both finish before any breaking API or wire work; move active correctness, formal verification, fuzzing, simulation, and UX quality quests from `m4` into `m3` now so the imminent `0.22.0` cut sorts them straight into `m1` ahead of `m2` and `m3` (rejected: repeating 3-tier urgency bands `m1`-`m9`/`m10`; keeping the 2026-11-05/11-09 `m1` additive / `m2` API breaks / `m3` wire / `m4`-`m6` split; pausing to wait on upstream `kixel-ai/quest` version-named milestones, filed in [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)).
 
@@ -97,16 +99,22 @@ cycle cut (`/quest/m4/cycle-cut.md`), below.
 
 No quest requires one in a later milestone (decided 2026-11-13, maintainer):
 a blocker ranks by its own milestone, so the earlier quest would stall behind
-the later milestone's work. Additive work that builds on m2 joins m3, which
-ranks right after m2, rather than m1.
+the later milestone's work. Until the `0.22.0` cut, additive work that builds
+on m2 joins m3, which ranks right after m2, rather than m1; after the `0.22.0`
+cut, prerequisite clamping places every quest no earlier than its latest
+`Required` prerequisite (so internal work building on m2 joins m2, and
+internal or additive work building on m3 joins m3).
 
 A change is breaking when it is an API break or a wire change, as
 [Releases](/RELEASE.md#releases) defines them. The test is whether it would need a breaking
 release if it landed right after the cut, so a change to lite-07-wip or to a
-`main`-only API the cut would publish counts. A non-urgent fix that breaks
-joins m2; when a non-breaking fix exists, the fix joins m1 and the break m2;
-until the `0.22.0` cut, the fix joins m3 unless the cut or lite-07
-finalization needs it, which puts it in m2.
+`main`-only API the cut would publish counts. Until the `0.22.0` cut, a
+non-urgent fix that breaks joins m2 (and a non-breaking fix joins m3 unless
+the cut or lite-07 finalization needs it, which puts it in m2). After the
+`0.22.0` cut (2026-12-04 model), non-urgent breaking API or wire fixes join
+m3 (with wire-changing and combined API+wire quests carrying a `## Waiting`
+item for `version.json` `phase = "wire"` while `phase` is not `wire`), while
+non-breaking fixes join m1 (internal) or m2 (additive public API).
 An epic joins the milestone its outcome needs, children included.
 
 Decided 2026-11-05 (maintainer, milestone re-cut): milestones split by kind of
@@ -127,22 +135,29 @@ milestones (decided 2026-10-19, updated 2026-11-05, 2026-11-09, and 2026-12-04).
 [release cut](/quest/m3/release/cut.md) does both:
 
 - The next cut moves remaining release-execution quests to m1's release
-  epic, where the on-demand additive and optional mid-cycle API cuts recur
-  (decided 2026-12-01: not m0, since anything in m0 blocks every release, and
-  not m3, which the cycle cut requires whole), and sorts m3's other quests by
-  kind (2026-12-04 rule), clamped so no quest lands earlier than its latest
-  `Required` prerequisite: internal changes with no public API or wire impact
-  (tests, verification, guardrails, refactors, internal bug fixes) into m1,
-  additive public API changes (patch-safe; no wire changes) into m2, and
-  breaking API changes and all wire changes stay in m3. m4 keeps its quests as
+  epic by default, where the on-demand additive and optional mid-cycle API
+  cuts recur (decided 2026-12-01: not m0, since anything in m0 blocks every
+  release, and not m3, which the cycle cut requires whole), and sorts m3's
+  other quests by kind (2026-12-04 rule): internal changes with no public API
+  or wire impact (tests, verification, guardrails, refactors, internal bug
+  fixes) into m1, additive public API changes (patch-safe; no wire changes)
+  into m2, and breaking API changes and all wire changes stay in m3. Then
+  apply the prerequisite clamp to every sorted quest (publication and adoption
+  follow-ups included) so no quest lands earlier than its latest `Required`
+  prerequisite, and give each wire-only or combined API+wire quest in m3 a
+  `## Waiting` item for `Maintainer: version.json phase = "wire"` so wire
+  changes cannot land during `phase = "api"`. m4 keeps its quests as
   later-cycle work, and m5 stays the deferred bucket (no m6 is created). m1 is
   then internal work, m2 additive public API work, and m3 breaking API and wire
   work.
-- Each later cycle cut that ends a cycle moves remaining release-execution quests
-  to m1's release epic, sorts m4's quests by kind (clamped by `Required`
-  prerequisites) into m1 (internal), m2 (additive public API), and m3 (breaking
-  API and wire), leaves m4 empty for the next later cycle, and keeps m5 as the
-  deferred bucket.
+- Each later cycle cut that ends a cycle defaults remaining release-execution
+  quests to m1's release epic, sorts m4's quests by kind into m1 (internal),
+  m2 (additive public API), and m3 (breaking API and wire), clamps every sorted
+  quest (publication and adoption follow-ups included) so none lands earlier
+  than its latest `Required` prerequisite, gives every wire-only or combined
+  API+wire quest in m3 a `## Waiting` item for `version.json` `phase = "wire"`,
+  leaves m4 empty for the next later cycle, and keeps m5 as the deferred
+  bucket.
 
 Ordering maps onto the three `phase` values in `version.json` (`additive`, `api`,
 and `wire`, as [Releases](/RELEASE.md#releases) defines): m1 (internal) runs first,
@@ -150,15 +165,16 @@ then m2 (additive public API), and while `phase` is `additive`, Nightly and the 
 refuse any public API break on `main` (both m1 and m2 are patch-safe). Before opening
 the `api` or `wire` phase, the cycle's selected m1 work (other than the recurring
 on-demand cut and post-cut follow-ups) and m2 work finish or are explicitly deferred.
-Breaking work waits in m3, which spans the `api` and `wire` phases: breaking public API
-changes land during `phase = "api"` (and may ship in an optional on-demand API cut via
-`/quest/m1/release/cut.md`), and wire changes land only during `phase = "wire"`. The cut
-gate is re-created in m3, which the cycle's ending cut waits on. That cycle cut
-(`/quest/m4/cycle-cut.md`) lives in m4, the later-cycle milestone: it requires both m2
-and m3, so it can't sit in an earlier milestone or in the m3 it waits on (decided
-2026-11-14, updated 2026-12-04). m5 requires it, so each cycle spare capacity goes to
-m0 to m4, and the hygiene audits recur behind the cut in m4 so the shift brings each
-into m1.
+Breaking work waits in m3, which spans the `api` and `wire` phases: API-only breaks
+land during `phase = "api"` (and may ship in an optional on-demand API cut via
+`/quest/m1/release/cut.md`), while wire-only and combined API+wire breaks carry a
+`## Waiting` item for `phase = "wire"` and land together only once the maintainer
+opens `phase = "wire"`. The cut gate is re-created in m3, which the cycle's ending cut
+waits on. That cycle cut (`/quest/m4/cycle-cut.md`) lives in m4, the later-cycle
+milestone: it requires both m2 and m3, so it can't sit in an earlier milestone or in
+the m3 it waits on (decided 2026-11-14, updated 2026-12-04). m5 requires it, so each
+cycle spare capacity goes to m0 to m4, and the hygiene audits recur behind the cut in
+m4 so the shift brings each into m1.
 
 The [release execution](/quest/m3/release/README.md) starts once m2 is done.
 It publishes artifacts before downstream adoption and rollout can complete.

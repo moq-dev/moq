@@ -1,16 +1,16 @@
-# [S] moq's model checks run on kla, and kio deprecates its model feature
+# [S] moq's model checks run on kla
 
 ## Goal
 
 Every `kio::model` check in this repository runs on `kla`, the model
-checker in kixel-ai/rust2, taken from crates.io as a dev-dependency, and
-`kio` marks `kio::model` `#[deprecated]` while keeping the `model` feature
-intact until the breaking removal in [kio-drop-model](/quest/m3/kio-drop-model.md).
-One checker then serves safety (`kla::check`, `kla::find`) and liveness
-(`kla::live`, with weak and strong fairness and lasso counterexamples), so the
-TLA+ models under `rs/moq-net/verify/` can retire without TLC in patch-safe
-`m1` work. Non-goal: porting those models (which the quests requiring this one
-own), or removing `kio`'s published `model` feature (which
+checker in kixel-ai/rust2, taken from crates.io as a dev-dependency, leaving
+`kio`'s public `model` feature untouched so this migration stays strictly
+internal (`m1` after `0.22.0`). One checker then serves safety (`kla::check`,
+`kla::find`) and liveness (`kla::live`, with weak and strong fairness and lasso
+counterexamples), so the TLA+ models under `rs/moq-net/verify/` can retire
+without TLC in patch-safe `m1` work. Non-goal: porting those models (which the
+quests requiring this one own), deprecating `kio::model` (schedule separately if
+desired), or removing `kio`'s published `model` feature (which
 [kio-drop-model](/quest/m3/kio-drop-model.md) owns during `phase = "api"`).
 
 ## Plan
@@ -29,6 +29,15 @@ Each TLA+ check stays until the quest that owns its model lands equivalent
 `kla` coverage (this one migrates only the existing `kio::model` checks), so
 neither the publication wait nor this quest drops coverage.
 
+Superseded 2026-12-04 (during review of the milestone alignment plan): ✅ split
+dropping `kio`'s published `model` feature out into
+[kio-drop-model](/quest/m3/kio-drop-model.md) (which sorts into `m3` breaking)
+and keep this quest strictly test-only with zero public API impact (no
+`#[deprecated]` attribute on `kio::model`), so `kla.md` and every verification
+quest requiring it sort cleanly into `m1` internal during `phase = "additive"`
+(rejected: keeping the breaking feature removal or a public deprecation here,
+which pulls dependent verification quests into `m2` or `m3`).
+
 Agent: quests that check liveness require this one instead of the deleted
 quest and write their safety checks on `kla` too, so nothing is ported
 twice (the issue's "safety stays on `kio::model`" predates the pick).
@@ -44,17 +53,17 @@ twice (the issue's "safety stays on `kio::model`" predates the pick).
   additions found via `rg 'kio::model|"model"' rs`) to `kla` as a dev-dependency
   and regenerate `nix/Cargo.nix`. `kla` keeps `kio::model`'s names (`Machine`,
   `Explore`, `Disabled`, `check`, `find`), so the port is mostly paths.
-- Keep `rs/kio/src/model.rs` and `kio`'s `model` Cargo feature intact here,
-  adding `#[deprecated(note = "use the `kla` crate as a dev-dependency")]` on
-  `kio::model` and updating `rs/kio/README.md` and `lib.rs` docs to point new
-  users to `kla`. Because the `model` feature stays intact, `just api-diff --deny`
-  passes during `phase = "additive"`, `kio` remains on `0.7.x` (avoiding a
-  `no-cargo-patch` block), and this quest plus every `formal-invariants` child
-  sorts into `m1` internal after the `0.22.0` cut.
+- Leave `rs/kio/src/model.rs`, `kio`'s `model` Cargo feature, and `kio`'s
+  public API untouched here (no `#[deprecated]` warning that would classify this
+  as an additive public API change). Because `kio`'s public surface is unchanged,
+  `just api-diff --deny` passes during `phase = "additive"`, `kio` stays on
+  `0.7.x` (avoiding a `no-cargo-patch` block), and this quest plus every
+  `formal-invariants` child sorts cleanly into `m1` internal after the `0.22.0`
+  cut.
 - Repoint the quests that still name `kio::model` (`rg -l 'kio::model'
   quest`, the lite-07 wire-invariant quests among them) at `kla`.
 
-Public API: additive/non-breaking deprecation attribute on `kio::model` only (`model` feature stays until [kio-drop-model](/quest/m3/kio-drop-model.md)). Wire: none.
+Public API: none (`kio`'s `model` feature stays intact until [kio-drop-model](/quest/m3/kio-drop-model.md)). Wire: none.
 
 ## Waiting
 

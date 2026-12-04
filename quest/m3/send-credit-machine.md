@@ -16,7 +16,8 @@ Decided 2026-12-01 (maintainer, /quest-import of
 [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ the checker is
 `kla`, published from kixel-ai/rust2, once
 [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) moves
-every `kio::model` check there and drops `kio`'s `model` feature; `kla::live`
+every `kio::model` check there (dropping `kio`'s `model` feature moved to
+[kio-drop-model](/quest/m3/kio-drop-model.md) on 2026-12-04); `kla::live`
 checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five
 `SendCredit*.cfg` configs (rejected: a liveness checker built into
 `kio::model`; TLC for liveness). This supersedes the 2026-11-27 pick of kio's
