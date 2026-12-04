@@ -748,6 +748,8 @@ mod tests {
 		SealOnly,
 		/// Seals and opens every path with path 0's nonce, reusing each nonce on every path
 		Ignored,
+		/// Seals on every path, but opens per path without checking or stripping the tag
+		Unchecked,
 	}
 
 	/// A packet key on rind's AEAD, with rustls's nonces: on path 0 they are RFC 9001's, so it
@@ -790,7 +792,9 @@ mod tests {
 			payload: &mut [u8],
 		) -> Result<Tag, rustls::Error> {
 			match self.paths {
-				Paths::All | Paths::SealOnly => self.seal(Nonce::for_path(path, &self.iv, packet), header, payload),
+				Paths::All | Paths::SealOnly | Paths::Unchecked => {
+					self.seal(Nonce::for_path(path, &self.iv, packet), header, payload)
+				}
 				Paths::Zero if path == 0 => self.seal(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.encrypt_in_place(packet, header, payload),
 				Paths::Default | Paths::Zero => Err(rustls::Error::EncryptError),
@@ -816,6 +820,7 @@ mod tests {
 			match self.paths {
 				Paths::All | Paths::Zero => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
+				Paths::Unchecked => Ok(payload),
 				Paths::Default | Paths::SealOnly => Err(rustls::Error::DecryptError),
 			}
 		}
@@ -982,7 +987,13 @@ mod tests {
 	#[test]
 	fn multipath_needs_every_suite_per_path() {
 		assert!(multipath(&provider(|_| Paths::All).0));
-		for paths in [Paths::Default, Paths::Zero, Paths::SealOnly, Paths::Ignored] {
+		for paths in [
+			Paths::Default,
+			Paths::Zero,
+			Paths::SealOnly,
+			Paths::Ignored,
+			Paths::Unchecked,
+		] {
 			assert!(!multipath(&provider(|_| paths).0), "{paths:?}");
 			let one = |suite| match suite {
 				CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => paths,
