@@ -4,17 +4,6 @@ How to update your code for each breaking change, newest first.
 
 ## Unreleased
 
-### Datagram sends have their own error
-
-`quic::Connection::send_datagram` returns `quic::datagram::Error { TooLarge, Unsupported, Connection }`, and `quic::send::Error` drops its `TooLarge` and `Unsupported` variants.
-A lost connection is `datagram::Error::Connection` with its reason, never `Unsupported`.
-`quic::web::Session::send_datagram` reports it as `web::Error::Datagram`, not `web::Error::Write`.
-
-### WebTransport CONNECT has one way to set each field
-
-`web::ConnectRequest::with_protocols`, `with_header`, and `with_headers` are removed: extend `request.protocols` or `request.headers` instead.
-`web::Request::reject` takes `impl Into<ConnectResponse>` instead of a `u16`: pass `http::StatusCode::NOT_FOUND`, or a `ConnectResponse` with headers such as `Retry-After`. A non-4xx/5xx status still fails with `HandshakeError::Status`.
-
 ### Request opens are ordinary bidirectional opens ([#7894](https://github.com/moq-dev/moq/pull/7894))
 
 `quic::web::Session::poll_open_request` is removed. Call `poll_open_bi`, which waits for the peer's stream credit.
@@ -56,7 +45,7 @@ Session polls take `&self` and a caller-owned `&kio::Waiter`; opens also take th
 
 `Request` dereferences to `proto::ConnectRequest`; read its `url` and `protocols` fields there.
 `Request::connection()` names the underlying QUIC connection.
-`Request::respond` takes `impl Into<proto::ConnectResponse>` and requires status OK; `reject` takes `impl Into<ConnectResponse>`, so an `http::StatusCode` or a response carrying headers such as `Retry-After`, and requires a 4xx or 5xx status.
+`Request::respond` takes `impl Into<proto::ConnectResponse>` and requires status OK; `reject` takes an `http::StatusCode` and requires a 4xx or 5xx status.
 Replace `web::Response::default()` with `web::proto::ConnectResponse::OK` and `web::Rejected` variants with HTTP status codes.
 `send::Stream`, `send::Finished`, and `recv::Stream` expose their stream ID as `id()`.
 

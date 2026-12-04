@@ -796,9 +796,13 @@ fn a_rejection_reaches_the_peer() {
 		.block_on(async move {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
-			within(&handle, "the rejection to be delivered", request.reject(http::StatusCode::NOT_FOUND))
-				.await
-				.expect("reject");
+			within(
+				&handle,
+				"the rejection to be delivered",
+				request.reject(http::StatusCode::NOT_FOUND),
+			)
+			.await
+			.expect("reject");
 		})
 		.expect("worker");
 

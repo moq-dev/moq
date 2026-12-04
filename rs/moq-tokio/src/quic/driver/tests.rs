@@ -3165,7 +3165,10 @@ async fn a_lost_connection_fails_datagrams_with_its_reason() {
 	wait_closed(&peer).await;
 	let sent = peer.send_datagram(Bytes::from_static(b"late"), Default::default());
 	assert!(
-		matches!(&sent, Err(datagram::Error::Connection(connection::Error::ApplicationClosed(_)))),
+		matches!(
+			&sent,
+			Err(datagram::Error::Connection(connection::Error::ApplicationClosed(_)))
+		),
 		"got {sent:?}"
 	);
 }

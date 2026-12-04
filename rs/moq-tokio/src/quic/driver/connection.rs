@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot, send,
-	udp_transmit,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot,
+	send, udp_transmit,
 };
 pub use kuic::connection::{Error, Stats};
 use kuic::{

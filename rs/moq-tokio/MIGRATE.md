@@ -4,21 +4,6 @@ How to update your code for each breaking change, newest first.
 
 ## Unreleased
 
-### Datagram sends have their own error
-
-`quic::driver::connection::Connection::send_datagram` returns `quic::driver::datagram::Error { TooLarge, Unsupported, Connection }`, and `send::Error` drops its `TooLarge` and `Unsupported` variants.
-A lost connection is `datagram::Error::Connection` with its reason, never `Unsupported`.
-`quic::web::Session::send_datagram` reports it as `web::Error::Datagram`, not `web::Error::Write`.
-
-### WebTransport CONNECT has one way to set each field
-
-`web::ConnectRequest::with_protocols`, `with_header`, and `with_headers` are removed: extend `request.protocols` or `request.headers` instead.
-`web::Request::reject` takes `impl Into<ConnectResponse>` instead of a `u16`: pass `http::StatusCode::NOT_FOUND`, or a `ConnectResponse` with headers such as `Retry-After`. A non-4xx/5xx status still fails with `HandshakeError::Status`.
-
-### A simulated client names one place to dial from
-
-With `test-support`, `client::Config`'s `sim` and `network` fields are one `sim: Option<client::Sim>`: set `Sim::Host(network.host(ip))` or `Sim::Network(network)`. `Error::SimAndNetwork` is removed, as the two can no longer be set together.
-
 ### A listener builds its peers' identities
 
 `tls::PeerIdentity::from_chain` is removed. A listener outside this crate that ran its own mTLS handshake, such as the `moq-uring` workers, calls `tls::Serve::peer(chain)` on the `Serve` its TLS config came from.
@@ -77,7 +62,7 @@ Session polls take `&self` and a caller-owned `&kio::Waiter`; opens also take th
 
 `Request` dereferences to `proto::ConnectRequest`; read its `url` and `protocols` fields there.
 `Request::connection()` names the underlying QUIC connection.
-`Request::respond` takes `impl Into<proto::ConnectResponse>` and requires status OK; `reject` takes `impl Into<ConnectResponse>`, so an `http::StatusCode` or a response carrying headers such as `Retry-After`, and requires a 4xx or 5xx status.
+`Request::respond` takes `impl Into<proto::ConnectResponse>` and requires status OK; `reject` takes an `http::StatusCode` and requires a 4xx or 5xx status.
 The Tokio `web::Server` helper and `Request::connect()` accessor are removed; accept from the driver endpoint, then call `Request::accept(connection)`.
 `send::Stream`, `send::Finished`, and `recv::Stream` expose their stream ID as `id()`.
 
@@ -219,7 +204,7 @@ The root `Auth` re-export is gone.
 
 `quic::driver::Connection` and `quic::web::Session` take a `quic::driver::SendOptions { group, priority }` in `open_uni`, `open_bi`, and `send_datagram`, which never blocks.
 `send_datagram_wait` and `SendDatagram` are gone; call `send_datagram(data, SendOptions::default())` instead.
-`quic::driver::SendDatagramError` is gone; see "Datagram sends have their own error" above.
+`quic::driver::SendDatagramError` carries moq-quic's refusals in `Refused` instead of its own `UnsupportedByPeer`, `Disabled`, and `TooLarge`.
 
 ### The `noq` feature is `quic` (#5664)
 

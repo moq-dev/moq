@@ -5,10 +5,6 @@ Rolling a cluster across a release also follows the [upgrade guide](https://moq.
 
 ## Unreleased
 
-### Simulated cluster peers name one place to dial from
-
-With `test-support`, `cluster::Options`'s `sim` and `network` fields are one `sim: Option<moq_tokio::client::Sim>`: set `Sim::Host(network.host(ip))` or `Sim::Network(network)`.
-
 ### `Lease::new` validates its grant
 
 `Lease::new` refuses a grant `Grant::validate` refuses, as an auth server's answer
