@@ -2809,13 +2809,7 @@ function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): Liv
  * starts at or before the true edge rather than past objects still to come.
  */
 function timedObject(track: TrackSubscriber, at: TrackPosition, timescale: Timescale): bigint {
-	const cached = hooks.cachedGroup(track, at.group);
-	if (!cached) return BigInt(at.frame);
-	try {
-		return hooks.groupTimedId(cached, at.frame, timescale) ?? BigInt(at.frame);
-	} finally {
-		cached.close();
-	}
+	return hooks.cachedTimedId(track, at.group, at.frame, timescale) ?? BigInt(at.frame);
 }
 
 /**

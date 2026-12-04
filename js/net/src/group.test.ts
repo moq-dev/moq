@@ -145,6 +145,28 @@ test("the last timed Object ID matches a fresh derivation", () => {
 	producer.finish();
 });
 
+// A join reads the cached group's moq-timestamp Object ID from the group itself, never replaying it
+// into a mirror, and agrees with what a mirror of it derives.
+test("a join reads the cached timed Object ID without mirroring the group", () => {
+	const producer = new TrackProducer("timed").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
+	const subscriber = producer.subscribe({ ranges: [{}] });
+	const group = hooks.createEmpty(producer, 1000n);
+	const ids: (bigint | undefined)[] = [];
+	for (const [index, ms] of [1000, 1033, 1033, 1100].entries()) {
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		const direct = hooks.cachedTimedId(subscriber, 1000n, index, Timescale.MILLI);
+		const mirrored = hooks.cachedGroup(subscriber, 1000n);
+		if (!mirrored) throw new Error("the group is not cached");
+		expect(direct).toBe(hooks.groupTimedId(mirrored, index, Timescale.MILLI));
+		mirrored.close();
+		ids.push(direct);
+	}
+	expect(ids).toEqual([0n, 33n, 34n, 100n]);
+	group.finish();
+	subscriber.close();
+	producer.close();
+});
+
 test("a frame read late keeps the instant it landed, plain, compressed, or resumed", async () => {
 	const clock = new Manual();
 	const installed = clock.install();

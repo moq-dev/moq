@@ -1008,6 +1008,7 @@ function removeKey(keys: bigint[], key: bigint): void {
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
+let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
 let cachedHolds: (producer: Producer, key: bigint, whole?: boolean) => boolean;
@@ -2082,6 +2083,10 @@ export class Producer {
 				if (arrived && (!landed || arrived.gt(landed))) landed = arrived;
 			}
 			return landed;
+		};
+		cachedSource = (producer, key) => {
+			const entry = producer.#cached.get(key);
+			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
 		};
 		cachedMirror = (producer, key, from) => {
 			const entry = producer.#cached.get(key);
@@ -6429,6 +6434,19 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.cachedGroup(key, from);
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
+		};
+		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
+			// The group itself, not a mirror of it: mirroring replays every frame it holds.
+			const source = !subscriber.#resume && subscriber.#state.producer;
+			const group = source ? cachedSource(source, key) : undefined;
+			if (group) return hooks.groupSourceTimedId(group, index, timescale);
+			const cached = hooks.cachedGroup(subscriber, key);
+			if (!cached) return undefined;
+			try {
+				return hooks.groupTimedId(cached, index, timescale);
+			} finally {
+				cached.close();
+			}
 		};
 		hooks.judgedGroup = (subscriber, key) => {
 			if (subscriber.#resume) return subscriber.#resume.judgedGroup(key);

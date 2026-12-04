@@ -154,9 +154,11 @@ class GroupState {
 	// one tees from where that one stopped, so the frames below came from the failed copy.
 	from = 0;
 	// The last frame whose moq-timestamp Object ID was derived from frame 0, with that ID, so a
-	// join's Largest Object resumes the derivation instead of redoing it (see `timedId`). Valid
-	// while that frame object still sits at its index: a mirror can drop a frame cut short.
-	timedLast?: { timescale: Timescale; index: number; frame: Frame; id: bigint };
+	// join's Largest Object resumes the derivation instead of redoing it (see `timedId`). Shared
+	// with every mirror, which holds the same frame objects at the same indices, so each join's
+	// fresh mirror resumes it too. Valid while that frame object still sits at its index: a
+	// mirror can drop a frame cut short. Weak, so a frame shed from the tail frees its payload.
+	timedLast: { current?: { timescale: Timescale; index: number; frame: WeakRef<Frame>; id: bigint } } = {};
 
 	constructor(start: bigint) {
 		this.start = start;
@@ -251,12 +253,14 @@ function timedIds(state: GroupState, timescale: Timescale): bigint[] | undefined
 function timedId(state: GroupState, timescale: Timescale, index: number): bigint | undefined {
 	if (state.index !== 0 || index < 0) return undefined;
 	const frames = state.frames.peek();
-	const memo = state.timedLast;
+	const memo = state.timedLast.current;
+	const held = memo?.frame.deref();
 	const resume =
 		memo !== undefined &&
+		held !== undefined &&
 		memo.timescale === timescale &&
 		memo.index <= index &&
-		frames.at(memo.index) === memo.frame;
+		frames.at(memo.index) === held;
 	let prior = resume ? memo.id : undefined;
 	for (let at = resume ? memo.index + 1 : 0; at <= index; at++) {
 		const frame = frames.at(at);
@@ -265,7 +269,7 @@ function timedId(state: GroupState, timescale: Timescale, index: number): bigint
 		const stamp = frame?.timestamp ?? header?.info.timestamp;
 		if (stamp?.scale === undefined) return undefined;
 		prior = timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id;
-		if (frame) state.timedLast = { timescale, index: at, frame, id: prior };
+		if (frame) state.timedLast.current = { timescale, index: at, frame: new WeakRef(frame), id: prior };
 	}
 	return prior;
 }
@@ -524,6 +528,7 @@ export class Producer {
 			const offset = BigInt(floorAt(latest, timescale)) - state.start;
 			return offset > 0n ? offset : 0n;
 		};
+		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
 		hooks.groupTimedFrame = (group, id, timescale) => {
 			const state = group.#state;
 			const ids = timedIds(state, timescale);
@@ -604,6 +609,7 @@ export class Producer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
+		dst.timedLast = this.#state.timedLast;
 		dst.flate = this.#state.flate;
 		dst.open = this.#state.open;
 		dst.compressed = this.#state.compressed;
