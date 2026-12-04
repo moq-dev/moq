@@ -13,8 +13,12 @@ Non-goals: no CLI, TOML, or environment form (a controller has no text
 form), no moq-ffi binding constructor (a per-packet callback across FFI costs
 too much), and no new moq-uring API: its config already takes a factory
 (`rs/moq-uring/src/quic/transport.rs`), so the relay's io_uring runtime
-carries `Custom` through unchanged. Two limits stay for now and are documented
-on the variant: moq-tokio never enables peer receive timestamps, so a custom
+carries `Custom` through unchanged. An outside controller gets the same
+per-packet inputs as the built-in ones once
+[public delivery metrics](/quest/m2/kongest-delivery-metrics.md) land, so a
+delivery-rate (BBR-family) controller can be built. Two limits stay for now
+and are documented on the variant: moq-tokio never enables peer receive
+timestamps, so a custom
 controller sees `kongest::Acked::received` as `None` (the
 [realtime bake-off](/quest/m5/quic-realtime.md) owns turning them on), and the
 probe hooks `Controller::paces_probe` and `on_probe_target` stay behind
@@ -44,6 +48,11 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
   two sources that must refuse each other when both are set). Breaking, since
   the enum loses `Copy` and its derived `Eq`/`Hash`, so it lands before the
   `0.22.0` cut.
+- ✅ Publish `Custom` only after kongest hands every controller public raw
+  delivery metrics ([kongest-delivery-metrics](/quest/m2/kongest-delivery-metrics.md))
+  (rejected: shipping `Custom` with a documented "no per-packet state" limit,
+  which leaves outside controllers unable to sample delivery rate, since
+  `kongest::Packet`'s fields are `pub(crate)` and its sampler is private).
 
 Guidance for the PR:
 
@@ -51,8 +60,7 @@ Guidance for the PR:
   enum's "a new algorithm joins as a variant named after it" stays true for
   algorithms moq-tokio ships. `Resolved::congestion_control` carries it to
   every runtime through the existing `From<CongestionControl>` for the
-  factory: `rs/moq-tokio/src/quic/backend.rs` (both call sites) and
-  `rs/moq-relay/src/uring.rs`, each now `.clone().into()`.
+  factory.
 - kongest re-exports `kio::clock::Instant` (`pub use`), since `Controller`'s
   methods and event structs name it: an application depending only on
   `kongest` must be able to implement the trait without matching kio's
@@ -66,10 +74,15 @@ Guidance for the PR:
   moq-ffi's `MoqCongestionControl` derives them over the enum and exports
   them to every binding (`rs/moq-ffi/src/session.rs`, `uniffi::export(Debug,
   Eq, Hash)`), so bindings keep `Hashable`/`hashCode`/`__hash__`. Fix the
-  callers that copied it (the two moq-tokio backend sites, moq-relay's
-  `uring.rs`, moq-relay's config tests, and moq-ffi's `MoqQuicConfig`
-  conversion in `rs/moq-ffi/src/session.rs`, which moves the enum out of its
-  `Arc<MoqCongestionControl>` and must clone it instead).
+  callers that move it out of a borrow, each now cloning:
+  `Config::resolve` (`self.congestion_control.unwrap_or_default()` in
+  `rs/moq-tokio/src/quic.rs`), the `congestion_control_parses_by_algorithm_name`
+  test in the same file (it reuses `algorithm`), the `transport.congestion`
+  line in `rs/moq-tokio/src/quic/backend.rs` and in
+  `rs/moq-relay/src/uring.rs`, and moq-ffi's `MoqQuicConfig` conversion in
+  `rs/moq-ffi/src/session.rs` (`.map(|algorithm| algorithm.0)` out of an
+  `Arc`). Callers that take the enum by value or compare it by reference
+  (backend.rs's test `build` closure, moq-relay's config tests) need nothing.
 - Test: a factory counting its `build` calls runs on a real dialed and
   accepted connection, and each text form refuses or skips `Custom`.
 - The PR's Impact section carries the breaking note (the lost `Copy`), which
@@ -77,6 +90,10 @@ Guidance for the PR:
   Rust-only option next to the existing congestion-control lines, and
   `rs/kongest/README.md` says applications may implement `Factory` and
   install it as `Custom`, beside picking a named algorithm.
+
+## Required
+
+- [Public delivery metrics](/quest/m2/kongest-delivery-metrics.md) - outside controllers need the same per-packet inputs as built-in ones
 
 ## Related
 
