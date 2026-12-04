@@ -4,8 +4,10 @@
 
 A relay answers a downstream `FETCH` spanning more than one group, in any
 protocol (a moq-transport Standalone `FETCH` or draft 20+ fill, or a lite-07
-range), with exactly what its upstream would answer. How depends on the
-upstream source the track comes from, decided inside moq-net:
+range), as well as a single-group open live implicit-`Largest` `FETCH`
+(`Relative(1)`, `Absolute { end: None }`, `Unfiltered` on drafts 20/22/23) on a
+`moq-transport` upstream, with exactly what its upstream would answer. How
+depends on the upstream source the track comes from, decided inside moq-net:
 
 - **lite-07 upstream:** answer from the cache plus an upstream lite-07 fill
   for the groups the cache cannot prove.
@@ -59,10 +61,12 @@ one-group refusal.
   groups marked unknown.
 - The source choice lives in moq-net behind its API; code outside it never
   branches on the negotiated version.
-- Every one-group refusal in `rs/moq-net/src/ietf/publisher.rs` gives way
+- Every one-group refusal (and `moq-transport`-upstream open live
+  `largest_filter` refusal) in `rs/moq-net/src/ietf/publisher.rs` gives way
   to this: `FetchOpen::admitted` (Standalone `FETCH`), `PrepareFetch::judge`
-  (draft 20+ `FETCH` forms), and `fill_range`/`RunFill` (draft 20+
-  `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
+  (draft 20+ `FETCH` forms), `poll_settle` (single-group open live
+  `largest_filter` `FETCH`es on a `moq-transport` upstream), and
+  `fill_range`/`RunFill` (draft 20+ `SUBSCRIBE`/`REQUEST_UPDATE` fills). Proxying a range also needs
   `ietf/subscriber.rs` to accept `FetchObject::EndOfRange`, which it now
   refuses. An answer built from the cache follows
   [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s live-group rule:
@@ -93,9 +97,11 @@ holes is answered in order; a lite-07 upstream fills unknown groups rather
 than refusing; a moq-transport upstream sees the same range it was asked;
 a lite-05/06 upstream refuses any uncached group; an upstream that reports G
 stale for a narrow subscriber while still holding G gets G or a refusal for
-a wider `FETCH` covering G, never a hole; and a chain of two moq-net relays
-over moq-transport replays a multi-group run. Run the interop suite with
-`--all`.
+a wider `FETCH` covering G, never a hole; a relay with a `moq-transport`
+upstream proxies a downstream draft-20/22/23 `Relative(1)` `FETCH` on an open
+live group upstream rather than returning `NOT_SUPPORTED` or capping at a
+lagging local cache edge; and a chain of two moq-net relays over moq-transport
+replays a multi-group run. Run the interop suite with `--all`.
 
 Public API: none. Wire: none (existing messages only).
 
