@@ -2362,8 +2362,9 @@ impl Follow {
 
 	/// Wait for the newest group to end, so its GROUP_END may complete its segment before its
 	/// successor starts; the segments that completes. A group that failed or declared no end leaves
-	/// its segment to its successor. The fragment's bytes take its end from the group itself when
-	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
+	/// its segment to its successor. Its successor is placed only after this, so the content end
+	/// listed is the one the fragment reads from the group when fetched (see [`Fetch`]): its
+	/// GROUP_END, else the successor's start, whichever arrived first.
 	///
 	/// A segment holding an in-band resize is not completed early: the catalog update declaring
 	/// it may still follow, and a retire hands over only groups no listed segment holds (see
@@ -2666,15 +2667,16 @@ impl WatchMedia {
 					if retired() {
 						return Poll::Ready(Ok(()));
 					}
-					let first = ready!(group.poll_read_frame(waiter))?;
-					// The group before it is placed by this group's start whether or not its own end
-					// arrived: one left open may never end. Its end only completes a segment early.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
+					// The group before it ends first, so a segment this group completes knows whether
+					// a GROUP_END stops its content, as the fragment's last sample reads it. A fetch of
+					// that group waits for its end too, so listing waits no longer than serving would.
+					let slots = ready!(follow.poll_end(waiter));
+					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
 					{
 						return Poll::Ready(done);
 					}
+					let first = ready!(group.poll_read_frame(waiter))?;
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
 					};
