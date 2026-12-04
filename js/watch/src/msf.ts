@@ -215,7 +215,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 				lang: track.lang,
 				label: track.label,
 				container: info.container,
-				jitter: track.jitter != null ? delayMillis(track.jitter) : undefined,
+				jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 				delay: track.delay != null ? delayMillis(track.delay) : undefined,
 			};
 		}
