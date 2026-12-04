@@ -176,16 +176,16 @@ impl Net {
 			..Default::default()
 		};
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.network = Some(self.network(from));
+		options.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
 		options
 	}
 
 	/// A client built from `config` that dials from `from` through this network.
 	pub fn client(&self, from: &str, config: moq_tokio::connect::Config) -> moq_tokio::Client {
-		config
-			.init(Default::default())
-			.expect("client init")
-			.with_network(self.network(from))
+		let mut client = moq_tokio::client::Config::default();
+		client.connect = config;
+		client.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
+		client.init().expect("client init")
 	}
 
 	/// Bring `name` up, handing each link it accepts to the returned stream.

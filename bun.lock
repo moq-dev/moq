@@ -223,7 +223,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
       },
@@ -291,7 +290,6 @@
       "devDependencies": {
         "@types/bun": "^1.4.5",
         "@types/node": "^26.6.7",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "fast-check": "^4.11.0",
         "playwright": "1.64.1",
         "typescript": "7.0.2",
@@ -331,7 +329,6 @@
         "@moq/ui": "workspace:^",
         "@types/audioworklet": "^0.0.102",
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "playwright": "1.64.1",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
@@ -345,7 +342,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
       },
     },
@@ -365,7 +361,6 @@
       "devDependencies": {
         "@types/audioworklet": "^0.0.102",
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
       },
@@ -405,7 +400,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
       },
@@ -419,7 +413,6 @@
       "devDependencies": {
         "@moq/clock": "workspace:^",
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
       },
     },
@@ -442,7 +435,6 @@
         "@moq/ui": "workspace:^",
         "@types/audioworklet": "^0.0.102",
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "playwright": "1.64.1",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
@@ -512,7 +504,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
       },
     },
@@ -533,7 +524,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
       },
@@ -552,7 +542,6 @@
       "devDependencies": {
         "@moq/common": "workspace:*",
         "@types/bun": "^1.4.5",
-        "@typescript/lib-dom": "npm:@types/web@^0.0.358",
         "playwright": "1.64.1",
         "typescript": "7.0.2",
         "vite": "^8.3.8",
@@ -1172,8 +1161,6 @@
     "@types/yargs": ["@types/yargs@17.0.24", "", { "dependencies": { "@types/yargs-parser": "*" } }, "sha512-6i0aC7jV6QzQB8ne1joVZ0eSFIstHsCrobmOtghM11yGlH0j43FKL2UhWdELkyps0zuf7qVTUVCCR+tgSlyLLw=="],
 
     "@types/yargs-parser": ["@types/yargs-parser@21.0.3", "", {}, "sha512-I4q9QU9MQv4oEOz4tAHJtNz1cwuLxn2F3xcc2iV5WdqLPpUnj30aUuxt1mAxYTG+oe8CZMV/+6rU4S4gRDzqtQ=="],
-
-    "@typescript/lib-dom": ["@types/web@0.0.358", "", {}, "sha512-mNaTgu3PxD0NY0QTpMSFcs+BurApADI/h0oK/sKzkzobGw9F/GpAM4x3Vreul/EAsgm5I8uKzMnuSazZ1qHjgw=="],
 
     "@typescript/typescript-aix-ppc64": ["@typescript/typescript-aix-ppc64@7.0.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-MTKKkWB7p/0E9xi1d1tHtZ5PiLkGEMIq88pK2CubZjOsLtYTLqhgIgi6zepFa+9GHZ6h05NMCkQxGKiPXMxXtQ=="],
 

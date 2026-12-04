@@ -84,17 +84,25 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 (no rebase) and resolve every file a piece rebuilt to `main`'s version, then
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
-`path::Id`, the per-path
-nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
+`path::Id`, packet
 protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
-([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
+([moq-dev/moq#10464](https://github.com/moq-dev/moq/pull/10464); their
+`#[allow(dead_code)]` on `RetirePath`, `PathDatagram`, and `IssuedCid::path`
+go once the many-path route uses them), the stack
 `ResetToken`, the hot-path splits a count needed on `main`, and the client's
 Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
 becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
+Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
+the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
+its test providers in `per_path`.
+No piece rebuilds them, since kuic calls rustls's standard per-path methods
+and rind-rustls implements them
+([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), so merging `main`
+leaves them in place without a conflict.
 
 What stays here, already built on the PR and reviewed there:
 
@@ -195,9 +203,11 @@ Recommended:
   each carries the worker steering byte or QUIC-LB server ID that routes a
   packet from a new address to the connection's owner.
 - Path-aware packet protection: packet numbers repeat across paths under
-  one key, so the nonce includes the path ID.
-  [path-nonce](/quest/m3/quic-multipath/path-nonce.md) lands it in
-  moq-crypto as the one implementation, until moq-dev/rind takes it.
+  one key, so the nonce includes the path ID. kuic calls rustls's standard
+  per-path methods ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
+  and rind-rustls implements them
+  ([path-nonce](/quest/m3/quic-multipath/path-nonce.md) bumps to that
+  release).
 
 Verify it two ways:
 
@@ -242,8 +252,8 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others
-- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others except path-nonce
+- [Per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
 
 ## Related
 

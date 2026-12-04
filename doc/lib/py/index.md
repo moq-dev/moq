@@ -87,10 +87,7 @@ async def main():
         video = await moq.video.Producer.open(
             catalog_producer,
             moq.video.EncoderInput(format=moq.video.PixelFormat.rgba(), width=1280, height=720, framerate=moq.video.FrameRate(numerator=30000, denominator=1001)),
-            moq.video.EncoderOutput(
-                codec=moq.video.Codec.h264(),
-                backend=moq.video.EncoderBackend.AUTO(),  # pyright: ignore[reportArgumentType]
-            ),
+            moq.video.EncoderOutput(codec=moq.video.Codec.h264()),
             track="camera",
         )
         await video.write(moq.video.Frame(timestamp=catalog_producer.now(), data=rgba))

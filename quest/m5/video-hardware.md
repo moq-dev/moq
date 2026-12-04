@@ -30,6 +30,14 @@ whole hardware set is on hand).
   arrives and the last leaves. NV12 delivery from MJPEG and YUY2 cameras,
   and the ignored `mediafoundation_camera_texture` encode test, which needs
   a camera and a GPU.
+- **Windows.Graphics.Capture beyond one monitor**: run `just rs wgc` on a
+  machine with two monitors and on a hybrid-GPU laptop (a monitor on each
+  adapter), checking that `display:N` follows `moq devices` and that the
+  monitor on the integrated GPU captures. Unplug a captured monitor: WGC
+  raised no `Closed` for a destroyed window on Windows 11 25H2, and displays
+  have no poll to fall back on, so confirm the stream fails rather than
+  repeating its last frame. On a Windows 10 2004+ machine, confirm the
+  yellow capture border appears (no borderless access there).
 - **A GPU export on a Mac**: the [studio](https://github.com/moq-dev/studio),
   the export's main consumer, confirms in its own repository that its Output
   panel reports no readback on an Apple Silicon Mac.

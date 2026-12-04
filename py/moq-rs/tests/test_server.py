@@ -246,6 +246,45 @@ async def test_server_close_releases_port():
         assert rebound.local_addr == addr
 
 
+@pytest.mark.parametrize("fail_during_handshake", [True, False])
+async def test_serve_reaps_session_tasks(monkeypatch, fail_during_handshake):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Request:
+        def __init__(self, fails: bool):
+            self.fails = fails
+
+        async def accept(self):
+            if self.fails and fail_during_handshake:
+                raise RuntimeError("handshake failed")
+            return self
+
+        async def closed(self):
+            if self.fails:
+                raise RuntimeError("session failed")
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+    async def requests(_server):
+        yield Request(fails=True)
+        yield Request(fails=False)
+        # Keep accepting until the second task is running and needs cancellation.
+        await started.wait()
+
+    errors: list[dict[str, object]] = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", errors.append)
+    monkeypatch.setattr(moq.Server, "__aiter__", requests)
+
+    await moq.Server().serve()
+
+    assert stopped.is_set(), "serve returned before its cancelled session task finished"
+    assert not errors
+
+
 async def test_nested_enter_is_refused():
     """Entering a server or client that is already entered raises, leaving the outer context live."""
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:

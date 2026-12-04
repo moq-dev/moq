@@ -4863,22 +4863,21 @@ fn dynamic_serves_a_request_under_a_prefix() {
 		crate::error::MOQ_ERROR_NOT_FOUND
 	);
 
-	// A hidden job route answers nobody until it announces, under the identity its claim
-	// lends.
+	// A hidden job route answers nobody until it announces, under its own identity.
 	let job = id(unsafe { moq_broadcast_request_route(request, &hidden()) });
 	assert!(
 		unsafe { moq_broadcast_request_route(request, std::ptr::null()) } < 0,
 		"request is consumed"
 	);
-	let lent = claim_identity_of(dynamic);
-	assert_eq!(identity_of(job), lent);
+	let routing = claim_identity_of(dynamic);
+	assert_ne!(identity_of(job), routing);
 	let served = id(moq_route_broadcast(job));
 	assert_eq!(moq_route_announce(job), 0);
 	assert!(req_cb.recv() > 0);
 	req_cb.recv_terminal();
-	// The answer's route is the job's to withdraw, which moves the claim on.
+	// The answer's route is the job's to withdraw, which leaves the claim as it is.
 	assert_eq!(moq_route_withdraw(job), 0);
-	assert_ne!(claim_identity_of(dynamic), lent);
+	assert_eq!(claim_identity_of(dynamic), routing);
 	assert_eq!(moq_route_free(job), 0);
 
 	assert_eq!(moq_claim_free(dynamic), 0);
@@ -9394,6 +9393,13 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the held group ended the track with {code}");
 		assert_eq!(raw_gap(code as u32).0, 0..1, "{version}");
+		// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+		// with a drop, which reads as superseded: a gap before the group above it.
+		if version == "moq-lite-06" {
+			let code = frame_cb.recv();
+			assert!(code > 0, "{version}: the track ended after the gap with {code}");
+			assert_eq!(raw_gap(code as u32).0, 1..100, "{version}");
+		}
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the track ended after the gap with {code}");
 		assert_eq!(payload(code as u32), b"next", "{version}");

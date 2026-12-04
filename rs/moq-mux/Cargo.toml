@@ -60,6 +60,8 @@ futures = { workspace = true }
 # The tests await hang's catalog subscription.
 hang = { path = "../hang", features = ["async"] }
 kio = { workspace = true, features = ["sim"] }
+# The report tests await the stats track's snapshots.
+moq-json = { workspace = true, features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
 # Mints an identity for a test, as a session of an older wire does.

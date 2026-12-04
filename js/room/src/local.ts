@@ -169,7 +169,6 @@ export class Local {
 			enabled: this.enabled,
 			name: cameraName,
 			display: cameraCapture.out.display,
-			flip: true,
 			rotation: cameraCapture.out.rotation,
 		});
 		this.#signals.cleanup(() => cameraBroadcast.close());

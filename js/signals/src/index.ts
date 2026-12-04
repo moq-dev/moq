@@ -390,15 +390,16 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 
 	#resolve(result: Settled): void {
 		this.#result = result;
-		const listeners = [...this.#listeners];
-		this.#listeners.clear();
-		for (const listener of listeners) {
+		// Settlement prevents new listeners from joining, and the live set skips disposals
+		// made by earlier callbacks.
+		for (const listener of this.#listeners) {
 			try {
 				listener(result);
 			} catch (error) {
 				console.error("signal changed error", error);
 			}
 		}
+		this.#listeners.clear();
 	}
 
 	#stop(): void {
@@ -730,7 +731,7 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 export class Effect {
 	// Catches effects that are garbage collected without being closed.
 	static #finalizer = new FinalizationRegistry<Error>((origin) => {
-		console.warn(`Signals was garbage collected without being closed:\n${origin.stack}`);
+		console.warn(`Effect was garbage collected without being closed:\n${origin.stack}`);
 	});
 
 	#fn?: (effect: Effect) => void;
@@ -1049,8 +1050,7 @@ export class Effect {
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
 	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.subscribe called when closed, running once");
-			fn(signal.peek());
+			console.warn("Effect.subscribe called when closed, ignoring");
 			return;
 		}
 
@@ -1137,7 +1137,7 @@ export class Effect {
 		options?: boolean | AddEventListenerOptions,
 	): void {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.eventListener called when closed, ignoring");
+			console.warn("Effect.event called when closed, ignoring");
 			return;
 		}
 

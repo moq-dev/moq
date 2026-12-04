@@ -402,6 +402,8 @@ Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed
 
 Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) no longer gate the 0.22.0 cut and moved from m0 to m3's ci epic; its open claim lands whenever it is done (rejected: keeping the cut on it without the `Release blockers / Quest` job; starting kixel-ai/quest's m0-gate ahead of its ordering; unparking kixel-ai/quest's stable chain). Until it lands, `release`'s queue keeps running `just gate` and `just api-diff --deny` as decided above, and the maintainer confirms at the cut that main's `quest/m0/` holds no quest. Backports and release-plz PRs into `release` get no Released wire compatibility run on that path, so a backport touching the wire runs `just test wire-compat` by hand.
 
+Decided 2026-12-03 (maintainer, `/quest-import` of [#10476](https://github.com/moq-dev/moq/issues/10476)): ✅ this cut publishes `@moq/libav` at `js/libav`'s version for the first time (npm has only `0.0.0` and `0.0.0-stage`, checked 2026-12-03), which makes `bun install` work on hosts without Nix again: `js/libav/build.ts` falls back to that npm tarball. After publication, check that `curl -s https://registry.npmjs.org/@moq/libav | jq '.versions | keys'` lists the cut's version, and that `js/common/release.ts` did not skip a first publish (rejected: a separate quest). `js/libav/build.ts` fetches only the exact version in `package.json`, so any later bump of `js/libav` that lands on `main` ahead of its publish reopens the gap on hosts without Nix until that version publishes. Every cut has the same window.
+
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
@@ -410,3 +412,7 @@ Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.c
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes
+
+## Closes
+
+- [#10476](https://github.com/moq-dev/moq/issues/10476)

@@ -296,6 +296,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
+	let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
 	let client = tokio_client(format!("https://{}/acked", endpoint.local_addr()), |session| {
 		Box::pin(async move {
 			let mut recv = session.accept_uni().await.expect("accept uni");
@@ -306,6 +307,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 				read.extend_from_slice(&buf[..n]);
 			}
 			assert_eq!(read, PAYLOAD);
+			read_tx.send(()).expect("server waits");
 			session.closed().await;
 		})
 	});
@@ -329,6 +331,11 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			)
 			.await;
 			assert!(matches!(acked, Ok(())), "{acked:?}");
+			// The ACK says the client's stack holds the payload, not that the client read it, and
+			// the reset below discards whatever it holds unread past the header.
+			within(&handle, "the client's read", read_rx)
+				.await
+				.expect("client read");
 
 			// The connection is driven on this thread, so nothing acknowledges this before the reset.
 			let written = SendStream::poll_write(&mut send, &kio::Waiter::noop(), b"more");
@@ -789,9 +796,13 @@ fn a_rejection_reaches_the_peer() {
 		.block_on(async move {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
-			within(&handle, "the rejection to be delivered", request.reject(404))
-				.await
-				.expect("reject");
+			within(
+				&handle,
+				"the rejection to be delivered",
+				request.reject(http::StatusCode::NOT_FOUND),
+			)
+			.await
+			.expect("reject");
 		})
 		.expect("worker");
 
@@ -814,8 +825,8 @@ fn a_rejection_refuses_non_error_statuses() {
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
 	let addr = endpoint.local_addr();
-	// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-	for status in [100, 200, 204, 302, 600, 99] {
+	// 600 is a valid HTTP status, but no error.
+	for status in [100, 200, 204, 302, 600] {
 		let client = tokio_client_err(format!("https://{addr}/nope"));
 		worker
 			.block_on(async {
@@ -823,7 +834,9 @@ fn a_rejection_refuses_non_error_statuses() {
 				let watch = conn.clone();
 				let request = quic::web::Request::accept(conn).await.unwrap();
 				assert!(matches!(
-					request.reject(status).now_or_never(),
+					request
+						.reject(http::StatusCode::from_u16(status).unwrap())
+						.now_or_never(),
 					Some(Err(quic::web::Error::Handshake(quic::web::HandshakeError::Status(_))))
 				));
 				watch.closed().await;
