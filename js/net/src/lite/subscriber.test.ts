@@ -1930,6 +1930,55 @@ test("lite-05: a recovery keeps owing its inclusive end group", async () => {
 	}
 });
 
+// Lite-05: an inclusive SUBSCRIBE_END arriving ahead of its end group's header leaves that group
+// deliverable, as the end is declared only once the tail settles.
+test("lite-05: an inclusive end ahead of its group's header keeps the group", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const version = Version.DRAFT_05;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const group = async (key: bigint, byte: number) => {
+		const stream = handStream(version);
+		stream.write(
+			await Writer.collect(version, async (w) => {
+				await w.u62(key);
+				await w.u53(1);
+				await w.write(new Uint8Array([byte]));
+			}),
+		);
+		stream.finish();
+		await subscriber.runGroup(new Group({ subscribe: 0n, key }), stream.reader);
+	};
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		await respond(request, version, [{ start: answer(version, 0n) }]);
+		const read = async (key: bigint, byte: number) => {
+			const received = await track.recvGroup();
+			expect(received?.start).toBe(key);
+			expect((await received?.readFrame())?.payload).toEqual(new Uint8Array([byte]));
+		};
+		await group(0n, 1);
+		await read(0n, 1);
+		// Group 1 is the last, which the end names before its header lands.
+		await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
+		await drainReactions();
+		await group(1n, 2);
+		await read(1n, 2);
+		await respond(request, version, [], true);
+		await drainReactions();
+		expect(await track.recvGroup()).toBeUndefined();
+	} finally {
+		track.close();
+		subscriber.close();
+		installed.close();
+	}
+});
+
 // Lite-06: a Group Stream still delivering past the subscription's end, each frame within the grace of
 // the one before, is waited for and finishes whole.
 test("lite-06: a group stream still delivering after the end finishes whole", async () => {

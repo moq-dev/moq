@@ -1,5 +1,5 @@
-//! Fills a copy asks of its upstream through a subscription rather than FETCH: lite-07's
-//! own, or before it, one of its own per run.
+//! Fills a copy asks of its upstream through a subscription: lite-07's own, or before it,
+//! one of its own per run.
 
 use std::{
 	collections::BTreeMap,
@@ -76,7 +76,7 @@ impl FillAsk {
 	}
 }
 
-/// Fills a lite-07 upstream serves through the subscription rather than FETCH: each held
+/// Fills a lite-07 upstream serves through the subscription: each held
 /// fill's next owed run joins the upstream ranges until its groups arrive or the publisher
 /// names them given up, and the fill answers itself from the cache.
 ///
@@ -95,7 +95,7 @@ impl FillAsk {
 ///
 /// Before lite-07 a subscription carries one range, so each run goes out on a [`Recovery`]
 /// of its own instead. Its publisher names no keys between two group starts (no GROUP_END
-/// or SUBSCRIBE_SKIP), and the keys of a timed track are its media time, so FETCHing a run
+/// or SUBSCRIBE_SKIP), and the keys of a timed track are its media time, so asking a run
 /// key by key would cost a round trip per microsecond. A SUBSCRIBE from the run's first key
 /// answers in one round trip instead: its start is the first group at or past that key, and
 /// nothing below it is delivered.
@@ -407,7 +407,7 @@ impl RangeFills {
 			}
 		}
 		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams, including a fill handed to FETCH below.
+		// rather than waiting on its other streams.
 		let mut recoveries = std::mem::take(&mut self.recoveries);
 		for recovery in &mut recoveries {
 			self.take_refused(&mut recovery.fresh, &mut recovery.released);
@@ -602,7 +602,7 @@ impl Refusal {
 		matches!(self, Self::Stale | Self::Scoped)
 	}
 
-	/// Answer `groups` of `fill`: a lost group is named dropped, as a FETCH's miss is, a skipped
+	/// Answer `groups` of `fill`: a lost group is named dropped, a skipped
 	/// one is passed over, and anything else is refused for now, recorded nowhere.
 	fn answer(&self, fill: &track::FillGroups, groups: Range<u64>) {
 		match self {
@@ -863,7 +863,7 @@ impl Recovery {
 					}
 					// TEMPORARY MIGRATION, see [`Stall`]: what is still owed once the grace passed
 					// with no progress is refused for now, as this route cannot account for it.
-					// Asked a key at a time instead, a sparse span would cost a FETCH per key.
+					// Asked a key at a time instead, a sparse span would cost a request per key.
 					if let Some(stall) = &mut self.stall {
 						let stalled = {
 							let tail = active.tail.read();

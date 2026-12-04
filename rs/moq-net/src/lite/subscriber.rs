@@ -3779,6 +3779,36 @@ mod tests {
 		assert!(fetches.held.is_empty(), "released once abandoned");
 	}
 
+	/// Two fills owing the same group from different frames, as readers of one evicted
+	/// group at different positions ask, are both held until the feed settles it.
+	#[kio::test]
+	async fn feed_fetches_of_one_group_from_different_frames_are_both_held() {
+		let start = crate::clock::Instant::now();
+		let clock = crate::clock::Deadlines::new(start);
+		let tail = kio::Producer::new(Tail::default());
+		let sub = feed_sub(&tail).await;
+		let (track, _whole, first) = feed_fetch(100);
+		let dynamic = track.requests();
+		let _partial = track.consume().fetch_group(
+			100,
+			group::Fetch {
+				frame_start: 1,
+				..Default::default()
+			},
+		);
+		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+
+		let mut fetches = FeedFetches::new(&clock);
+		fetches.push(first, &track.consume());
+		fetches.push(second, &track.consume());
+		fetches.poll(&sub, start, &kio::Waiter::noop());
+		assert_eq!(fetches.held[&100].len(), 2, "each fill waits on group 100");
+
+		arrive(&track, &tail, 100, start);
+		fetches.poll(&sub, start, &kio::Waiter::noop());
+		assert!(fetches.held.is_empty(), "the group landing settles both");
+	}
+
 	/// A bounded feed goes live at its answer alone only when its resolved ranges stop short
 	/// of Largest. One that serves Largest waits for it, so a finite read judges an old
 	/// cached group against that edge rather than against itself.
@@ -16051,8 +16081,8 @@ enum ServeMode {
 	},
 }
 
-/// Fills a pre-lite-05 upstream has no FETCH for, held while the live subscription may
-/// still deliver their groups. A group the feed delivers lands in the cache, where the fill
+/// Fills nothing on the wire asks of the upstream (any fill before lite-05, and part of a
+/// group on lite-05/06), held while the live subscription may still deliver their groups. A group the feed delivers lands in the cache, where the fill
 /// answers it.
 ///
 /// A fill waits on one group at a time, the next it still owes. Each verdict on that group
@@ -16064,8 +16094,9 @@ enum ServeMode {
 /// own their demand. The last reader leaving wakes `poll` to release the fill, so holding
 /// it adds state proportional to existing demand, not another allowance on this upstream.
 struct FeedFetches {
-	/// Each fill, by the group it waits on.
-	held: BTreeMap<u64, HeldFetch>,
+	/// Each fill, by the group it waits on. Fills from different frames of one group, as
+	/// readers at different positions in it ask, wait on that group together.
+	held: BTreeMap<u64, Vec<HeldFetch>>,
 	ready: kio::Shared<BTreeSet<u64>>,
 	arrivals: Option<track::Arrivals>,
 	/// Only gaps containing a held group arm the earliest fold.
@@ -16123,30 +16154,20 @@ impl FeedFetches {
 
 	/// Wait on the next group `fill` still owes, if any.
 	fn hold(&mut self, fill: track::FillGroups, fresh: bool) {
-		let mut next = Some((fill, fresh));
-		while let Some((fill, fresh)) = next.take() {
-			let Some(key) = fill.wanted() else {
-				continue;
-			};
-			// A replacement attempt may arrive before the poll that would see the held one's
-			// readers leave this group: that one moves on to the next group it owes, if any.
-			if let Some(previous) = self.held.remove(&key)
-				&& previous.fill.wanted().is_some()
-			{
-				next = Some((previous.fill, false));
-			}
-			let waiter = kio::Waiter::new(std::task::Waker::from(Arc::new(FetchWake {
-				key,
-				ready: self.ready.clone(),
-			})));
-			self.held.insert(key, HeldFetch { fill, waiter, fresh });
-			self.ready.lock().insert(key);
-		}
+		let Some(key) = fill.wanted() else {
+			return;
+		};
+		let waiter = kio::Waiter::new(std::task::Waker::from(Arc::new(FetchWake {
+			key,
+			ready: self.ready.clone(),
+		})));
+		self.held.entry(key).or_default().push(HeldFetch { fill, waiter, fresh });
+		self.ready.lock().insert(key);
 	}
 
 	fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
 		let Sub::Active(_) = sub else {
-			for (_, held) in std::mem::take(&mut self.held) {
+			for held in std::mem::take(&mut self.held).into_values().flatten() {
 				held.fill.drop_groups(held.fill.start().group..held.fill.end());
 			}
 			let mut ready = self.ready.lock();
@@ -16189,34 +16210,40 @@ impl FeedFetches {
 		let mut unused = Vec::new();
 		let mut settled = Vec::new();
 		for key in ready {
-			let Some(mut held) = self.held.remove(&key) else {
+			let Some(group) = self.held.remove(&key) else {
 				continue;
 			};
-			#[cfg(test)]
-			{
-				self.polled += 1;
+			let mut waiting = Vec::new();
+			for mut held in group {
+				#[cfg(test)]
+				{
+					self.polled += 1;
+				}
+				if held.fill.poll_withdrawn(&held.waiter).is_ready() {
+					unused.push(held.fill);
+					continue;
+				}
+				let verdict = arrivals.poll_group(key, now, &held.waiter);
+				if verdict.is_pending() && !held.fresh {
+					waiting.push(held);
+					continue;
+				}
+				let gone = arrivals.given_up(held.fill.start().group..held.fill.end(), now);
+				if verdict.is_pending() && gone.is_empty() {
+					held.fresh = false;
+					waiting.push(held);
+					continue;
+				}
+				// Never coming is a miss; a group given up keeps the error it was given up with.
+				let decided = match verdict {
+					Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::Stream(crate::StreamError::NotFound)))),
+					Poll::Pending => None,
+				};
+				settled.push((held.fill, decided, gone));
 			}
-			if held.fill.poll_withdrawn(&held.waiter).is_ready() {
-				unused.push(held.fill);
-				continue;
+			if !waiting.is_empty() {
+				self.held.insert(key, waiting);
 			}
-			let verdict = arrivals.poll_group(key, now, &held.waiter);
-			if verdict.is_pending() && !held.fresh {
-				self.held.insert(key, held);
-				continue;
-			}
-			let gone = arrivals.given_up(held.fill.start().group..held.fill.end(), now);
-			if verdict.is_pending() && gone.is_empty() {
-				held.fresh = false;
-				self.held.insert(key, held);
-				continue;
-			}
-			// Never coming is a miss; a group given up keeps the error it was given up with.
-			let decided = match verdict {
-				Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::Stream(crate::StreamError::NotFound)))),
-				Poll::Pending => None,
-			};
-			settled.push((held.fill, decided, gone));
 		}
 		let fold = arrivals
 			.folds()

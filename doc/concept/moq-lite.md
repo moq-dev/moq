@@ -348,7 +348,8 @@ every moq-lite version, and from moq-lite 05 also reports that group as dropped.
 Its reader ends with that error after the frames that arrived, and no later
 stream carries the rest, even for a reader of history. A reader that still
 wants the group fetches it, which returns it whole on a stream the subscriber
-opens, outside the cap.
+opens, outside the cap. Over moq-lite 05 and 06 that fetch is a subscription of its
+own, whose group stream the publisher opens under the same cap.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another
