@@ -3603,7 +3603,7 @@ mod tests {
 	async fn a_dropped_gap_is_a_missing_row() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("video", None).expect("a new track");
-		track.requests().drop_groups(0..1);
+		track.requests().drop_groups(0..1).unwrap();
 		let source = GroupTrack {
 			broadcast: broadcast.consume(),
 			track: track.consume(),

@@ -1064,7 +1064,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 			false => {
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				let key = crate::start::key(&track, Timestamp::from_millis(stamps[0]).unwrap()).unwrap();
-				requests.drop_groups(from..key);
+				requests.drop_groups(from..key).unwrap();
 				Lazy::creating(&track, &requests)
 			}
 		};

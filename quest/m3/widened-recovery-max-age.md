@@ -36,4 +36,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [A widened front reader asks stale keys again](/quest/m3/widened-front-reader-asks-stale-again.md) - resumed front reader widening
-- [Prove cache and proven-gap soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md) - lite-07 gap/expiry invariants
