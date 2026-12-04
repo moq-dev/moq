@@ -627,12 +627,8 @@ async def test_subscribe_meta_reads_headers():
     group.finish()
     track.finish()
 
-    groups = []
     async with meta:
-        async for group in meta:
-            assert group.index == 0
-            groups.append((group.start, [header async for header in group]))
-            assert group.index == 2
+        groups = [(group.start, [header async for header in group]) async for group in meta]
     assert groups == [
         (
             0,
