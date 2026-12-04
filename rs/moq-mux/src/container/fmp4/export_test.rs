@@ -3197,3 +3197,28 @@ async fn reordered_video_cut_inside_a_gop_keeps_decode_times_increasing() {
 		assert_eq!(ffprobe_warnings(file), "", "{cap:?}");
 	}
 }
+
+/// A recorder may fall a long way behind without losing anything, yet starts at the live edge:
+/// [`Delay::min`](crate::container::Delay::min) places the start and
+/// [`Delay::max`](crate::container::Delay::max) only bounds the skips. Leaving the min unstated
+/// starts as far back as the max reaches.
+#[tokio::test(start_paused = true)]
+async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
+	for (min, expected) in [(Some(std::time::Duration::ZERO), 3), (None, 30)] {
+		let mut live = Live::avc3();
+		for i in 0..30u64 {
+			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
+		}
+		live.track.end_with(None).unwrap();
+
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(
+				crate::container::Delay::default()
+					.with_min(min)
+					.with_max(RECORDING_MAX_DELAY),
+			);
+		chunk_now(&mut exporter).await.init().expect("init");
+		let samples: usize = samples_per_track(&drain_now(&mut exporter).await).values().sum();
+		assert_eq!(samples, expected, "min {min:?}");
+	}
+}

@@ -1,24 +1,27 @@
-# [S] Container export starts apart from its skip budget
+# [S] Container fMP4 and MP4 exports report samples written per track
 
 ## Goal
 
-An fMP4 or MP4 export starts at the live edge even when it is allowed to fall
-behind by a long skip budget, and reports how many samples it wrote per
-track.
+An fMP4 or MP4 export reports how many samples it wrote per track, as TS
+export's `stats()` already does, so a recorder can say what it wrote.
 
 ## Plan
 
 Decided 2026-11-05 (maintainer, on moq-dev/studio's /quest-plan): m3, since the studio is a named consumer that is not urgent.
 
-`with_delay` (`rs/moq-mux/src/container/fmp4/export.rs`, and
-`container/mp4.rs`) takes a `Delay { min, max }`, but the start still follows
-the max: the container consumer starts at the lowest group that arrived and
-skips only groups trailing the newest content by more than `max`
-(`rs/moq-mux/src/container/consumer.rs`), so it reads from the oldest group
-within that window whatever `min` says. The studio
-recorder ([moq-dev/studio#18](https://github.com/moq-dev/studio/pull/18)) sets 2 s so a disk stall loses nothing,
-and so every recording also starts up to 2 s before it was started
-(`rs/moq-studio/src/record.rs`). Only TS export reports stats today; fMP4 and
-MP4 report no sample counts, which the recorder needs to say what it wrote.
+The start half of this quest already works: `with_delay(Delay { min: Some(0), max })`
+starts at the live edge while `max` only bounds skips
+(`the_start_follows_the_min_delay_apart_from_the_skip_budget` in
+`rs/moq-mux/src/container/fmp4/export_test.rs`). The studio recorder
+([moq-dev/studio#18](https://github.com/moq-dev/studio/pull/18)) states only the max, so it
+should also set `with_min(Duration::ZERO)`.
 
-Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): [moq-dev/moq#8298](https://github.com/moq-dev/moq/pull/8298) (merged) gives fMP4, MP4, MKV, and FLV a `moq_net::track::Delay { min, max }` before the cut, so splitting the start from the skip budget is an implementation fix, not a break.
+Only TS export reports stats today (`ts::Export::stats`). `Source::stats` counts frames each
+rendition received, not samples written. fMP4 and MP4 need a public counter, whose shape is
+a maintainer decision.
+
+## Waiting
+
+- Maintainer: How should fMP4 and MP4 exports report samples written per track? This adds public moq-mux API.
+  - `Export::stats()` returning a per-rendition struct (Recommended) - mirrors `ts::Export::stats`, counts what was written, and a `#[non_exhaustive]` row can grow later
+  - Read `Source::stats()` frame counts - no new API, but counts frames received, which differ from samples written after splice drops, absorbed parameter-set frames, or an export that fails before flushing
