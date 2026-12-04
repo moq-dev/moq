@@ -18,7 +18,7 @@ use moq_net::{Version, bandwidth::Rate, origin};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 use support::mock::MockStats;
 
-const VERSIONS: [&str; 2] = ["moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: [&str; 2] = ["moq-lite-06", "moq-lite-07"];
 
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -233,7 +233,7 @@ async fn probe_follows_consumer_lifetime() {
 /// A stats tick reads the transport's wire counters and adds no sampler timer or session wake.
 #[kio::test]
 async fn wire_collection_never_arms_the_idle_sampler() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let registry = moq_net::stats::Registry::new(Default::default());
 		let polls = Arc::new(AtomicUsize::new(0));
 		let mut options = MockConnectOptions::new(version.parse().unwrap());

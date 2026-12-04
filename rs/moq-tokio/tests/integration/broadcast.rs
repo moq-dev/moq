@@ -630,7 +630,7 @@ async fn broadcast_moq_lite_06_announce_lifecycle() {
 /// keep moving.
 #[tokio::test]
 async fn broadcast_moq_lite_07_announce_lifecycle() {
-	announce_lifecycle_test("moq-lite-07-wip").await;
+	announce_lifecycle_test("moq-lite-07").await;
 }
 
 async fn announce_lifecycle_test(version: &str) {
@@ -762,7 +762,7 @@ async fn read_payloads(sub: &mut moq_net::track::Subscriber, count: usize) -> Ve
 async fn broadcast_route_migration() {
 	// Replicas of one publisher identity, and the only version that carries it.
 	let identity = moq_net::Identity::random();
-	let lite_07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite_07: moq_net::Version = "moq-lite-07".parse().unwrap();
 
 	// ── publisher A: the preferred route (cheaper) ──────────────────
 	let origin_a = moq_tokio::origin::spawn();
@@ -1302,16 +1302,16 @@ async fn route_reannounce_test(version: Option<&str>) {
 	handle.await.expect("server panicked").expect("server failed");
 }
 
-/// Route re-advertisement on the default version (lite-06: ANNOUNCE_RESTART by id).
+/// Route re-advertisement on the default version, lite-07 (an explicit ANNOUNCE_RESTART by id).
 #[tokio::test]
 async fn broadcast_route_reannounce() {
 	route_reannounce_test(None).await;
 }
 
-/// Route re-advertisement on the opt-in lite-07-wip (an explicit ANNOUNCE_RESTART by id).
+/// Route re-advertisement on lite-06 (ANNOUNCE_RESTART by id).
 #[tokio::test]
-async fn broadcast_route_reannounce_lite_07() {
-	route_reannounce_test(Some("moq-lite-07-wip")).await;
+async fn broadcast_route_reannounce_lite_06() {
+	route_reannounce_test(Some("moq-lite-06")).await;
 }
 
 // ── Raw QUIC (moqt://) – same version on both sides ─────────────────
@@ -1338,7 +1338,7 @@ async fn broadcast_moq_lite_06() {
 
 #[tokio::test]
 async fn broadcast_moq_lite_07() {
-	broadcast_test("moqt", Some("moq-lite-07-wip"), Some("moq-lite-07-wip")).await;
+	broadcast_test("moqt", Some("moq-lite-07"), Some("moq-lite-07")).await;
 }
 
 #[tokio::test]
@@ -1470,7 +1470,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 
 #[tokio::test]
 async fn broadcast_max_age() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for age in [None, Some(Duration::ZERO), Some(Duration::from_secs(30))] {
 			assert_eq!(max_age_test(version, age).await, age, "{version}");
 		}
@@ -1815,9 +1815,7 @@ async fn broadcast_websocket_fallback() {
 ///
 /// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
 /// so the regression tests below keep tracking "the newest", not a frozen value.
-/// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
-/// set, so they don't count as "the newest" here until promoted.
-const NEWEST_LITE: &str = "moq-lite-06";
+const NEWEST_LITE: &str = "moq-lite-07";
 
 /// Regression guard for the WebSocket ALPN path. Lite02 over WebSocket means
 /// the qmux subprotocol negotiation produced a bare `moql` (or no match)

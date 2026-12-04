@@ -466,7 +466,7 @@ callgrind outputs of both runs under `fanout/<revision>/<scenario>/callgrind/`;
 `python3 bench/fanout.py functions ZERO FULL UNITS` ranks functions by
 instructions per group, and `python3 bench/fanout.py compare BASE CURRENT
 SUBSCRIBERS` ranks what moved between two revisions' `callgrind/` directories. `BENCH_FANOUT_VERSION` picks the session's protocol
-version (default `moq-lite-06`; `moq-lite-07-wip` runs too).
+version (default `moq-lite-07`; `moq-lite-06` runs too).
 
 ### Heap
 

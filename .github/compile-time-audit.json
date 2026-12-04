@@ -8771,168 +8771,168 @@
 					"fat_4_mean_ns": 3464679.4403373017,
 					"thin_over_fat": 1.0487934640187995
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 98290.72165309105,
 					"thin_2_mean_ns": 100696.19497747747,
 					"thin_3_mean_ns": 99589.1341108966,
 					"fat_4_mean_ns": 98163.89693394025,
 					"thin_over_fat": 1.019499213247795
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 89893.72960994967,
 					"thin_2_mean_ns": 91003.85430894308,
 					"thin_3_mean_ns": 89796.95640534261,
 					"fat_4_mean_ns": 89369.53892179637,
 					"thin_over_fat": 1.0085770062943338
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64": {
 					"fat_1_mean_ns": 47172.181638034956,
 					"thin_2_mean_ns": 48505.99762883941,
 					"thin_3_mean_ns": 47553.5167008238,
 					"fat_4_mean_ns": 56106.341808655765,
 					"thin_over_fat": 0.930101546031942
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=1/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 55415.52860104242,
 					"thin_2_mean_ns": 57079.24281625783,
 					"thin_3_mean_ns": 56272.58168109668,
 					"fat_4_mean_ns": 56302.304683760696,
 					"thin_over_fat": 1.0146260553441442
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 863125.3330873016,
 					"thin_2_mean_ns": 883580.3969920635,
 					"thin_3_mean_ns": 875036.3470079366,
 					"fat_4_mean_ns": 864411.8292222222,
 					"thin_over_fat": 1.0179906877655391
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 873685.3028571429,
 					"thin_2_mean_ns": 889453.4025793651,
 					"thin_3_mean_ns": 890248.7106111113,
 					"fat_4_mean_ns": 876334.1208571428,
 					"thin_over_fat": 1.0169613485850295
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64": {
 					"fat_1_mean_ns": 374895.50673160166,
 					"thin_2_mean_ns": 394724.64225108223,
 					"thin_3_mean_ns": 388795.52748557,
 					"fat_4_mean_ns": 394785.6265620491,
 					"thin_over_fat": 1.017980220437236
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=16/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 582405.9254024944,
 					"thin_2_mean_ns": 641457.6989748677,
 					"thin_3_mean_ns": 596626.5960582012,
 					"fat_4_mean_ns": 588187.729021164,
 					"thin_over_fat": 1.0576550542148973
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 3611930.9596031746,
 					"thin_2_mean_ns": 5009774.847579365,
 					"thin_3_mean_ns": 3937366.7023809524,
 					"fat_4_mean_ns": 4271656.826507935,
 					"thin_over_fat": 1.134907328072495
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 4221517.741805555,
 					"thin_2_mean_ns": 4555373.7887301585,
 					"thin_3_mean_ns": 3733722.837380952,
 					"fat_4_mean_ns": 4322808.654444445,
 					"thin_over_fat": 0.9701287429456221
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64": {
 					"fat_1_mean_ns": 1689497.365198413,
 					"thin_2_mean_ns": 1730654.0739417989,
 					"thin_3_mean_ns": 1487920.5418783068,
 					"fat_4_mean_ns": 1508923.1963624337,
 					"thin_over_fat": 1.006301252093447
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=1/broadcasts=1/viewers=64/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 2533998.2109920634,
 					"thin_2_mean_ns": 3123349.256825397,
 					"thin_3_mean_ns": 2382070.784742064,
 					"fat_4_mean_ns": 2255109.789166667,
 					"thin_over_fat": 1.1495710769907441
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 98670.83835049336,
 					"thin_2_mean_ns": 100174.7001887602,
 					"thin_3_mean_ns": 99188.23495280996,
 					"fat_4_mean_ns": 97842.83402882205,
 					"thin_over_fat": 1.0144990561102285
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 88718.76310298104,
 					"thin_2_mean_ns": 90531.99764711576,
 					"thin_3_mean_ns": 89820.65948025552,
 					"fat_4_mean_ns": 89232.0664730933,
 					"thin_over_fat": 1.013497141637489
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64": {
 					"fat_1_mean_ns": 47143.13272893772,
 					"thin_2_mean_ns": 48178.90325605681,
 					"thin_3_mean_ns": 47378.742049247056,
 					"fat_4_mean_ns": 46896.26536731787,
 					"thin_over_fat": 1.0161447993052257
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=1/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 56147.81986892737,
 					"thin_2_mean_ns": 57132.166579365075,
 					"thin_3_mean_ns": 56281.08904639804,
 					"fat_4_mean_ns": 55619.28731661857,
 					"thin_over_fat": 1.0147283801260456
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 1568265.1399603176,
 					"thin_2_mean_ns": 1590498.8914947088,
 					"thin_3_mean_ns": 1569129.377910053,
 					"fat_4_mean_ns": 1542510.914761905,
 					"thin_over_fat": 1.0157041888657914
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 1880596.6322222222,
 					"thin_2_mean_ns": 2021951.910734127,
 					"thin_3_mean_ns": 1875409.7070039683,
 					"fat_4_mean_ns": 1791724.5421164022,
 					"thin_over_fat": 1.0612801638843585
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64": {
 					"fat_1_mean_ns": 725464.9789550265,
 					"thin_2_mean_ns": 753260.4132407408,
 					"thin_3_mean_ns": 729019.1535119049,
 					"fat_4_mean_ns": 714428.5168121693,
 					"thin_over_fat": 1.029436948711867
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=16/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 1368680.0387698412,
 					"thin_2_mean_ns": 1424688.340753968,
 					"thin_3_mean_ns": 1356653.3771693122,
 					"fat_4_mean_ns": 1317585.6335582011,
 					"thin_over_fat": 1.0353933888872728
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/window=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/window=64": {
 					"fat_1_mean_ns": 5285472.734603175,
 					"thin_2_mean_ns": 6107608.388531746,
 					"thin_3_mean_ns": 4804698.285753969,
 					"fat_4_mean_ns": 4534580.435357143,
 					"thin_over_fat": 1.1112268421994513
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/window=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/window=64/fetch": {
 					"fat_1_mean_ns": 5485324.636706349,
 					"thin_2_mean_ns": 5852914.272777777,
 					"thin_3_mean_ns": 5365453.927619047,
 					"fat_4_mean_ns": 4781934.136825397,
 					"thin_over_fat": 1.0926351860651424
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64": {
 					"fat_1_mean_ns": 2109963.17640873,
 					"thin_2_mean_ns": 2144936.586646826,
 					"thin_3_mean_ns": 2114416.4323015874,
 					"fat_4_mean_ns": 1854026.8903571428,
 					"thin_over_fat": 1.0745115268221448
 				},
-				"session_delivery_group_cost_cpu/moq-lite-07-wip/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/fetch": {
+				"session_delivery_group_cost_cpu/moq-lite-07/relays=1/publishers=16/broadcasts=1/viewers=64/watch=1/frame=64/fetch": {
 					"fat_1_mean_ns": 3953264.752400793,
 					"thin_2_mean_ns": 3751367.654444445,
 					"thin_3_mean_ns": 3534436.908511904,

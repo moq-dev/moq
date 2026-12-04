@@ -57,7 +57,7 @@ impl Chain {
 	}
 
 	async fn build(mesh: bool) -> Self {
-		let version: Version = "moq-lite-07-wip".parse().unwrap();
+		let version: Version = "moq-lite-07".parse().unwrap();
 		let publisher = produce_origin(1);
 		let relay_a = produce_origin(2);
 		let relay_b = produce_origin(3);

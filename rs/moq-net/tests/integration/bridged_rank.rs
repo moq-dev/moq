@@ -43,7 +43,7 @@ async fn push(publisher: &origin::Producer, relay: &origin::Producer, priority: 
 
 /// `S` dials `relay` over lite-07, pricing the link at `cost`.
 async fn dial(relay: &origin::Producer, subscriber: &origin::Producer, cost: u64) -> MockPair {
-	let lite: Version = "moq-lite-07-wip".parse().unwrap();
+	let lite: Version = "moq-lite-07".parse().unwrap();
 	let mut options = MockConnectOptions::new(lite);
 	options.server_publish = Some(relay.consume());
 	options.client_subscribe = Some(subscriber.clone());

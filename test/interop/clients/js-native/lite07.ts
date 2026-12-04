@@ -18,7 +18,7 @@ install();
 console.debug = console.error;
 console.info = console.error;
 
-const VERSION = "moq-lite-07-wip";
+const VERSION = "moq-lite-07";
 // Each group's span, and the spacing of its frames.
 const SPAN = 1000n;
 const FRAMES = [0n, 250n, 500n, 750n];

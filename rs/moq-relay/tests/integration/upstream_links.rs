@@ -98,7 +98,7 @@ fn grant(path: &str) -> Grant {
 	grant
 }
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 const LITE_06: &str = "moq-lite-06";
 
 async fn node(connect: Vec<Peer>) -> Node {

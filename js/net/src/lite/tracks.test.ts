@@ -21,7 +21,7 @@ import { StreamId } from "./stream.ts";
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo } from "./track.ts";
 import { decodeTracksEventMaybe, encodeTracksEvent, type TracksEvent, Tracks as TracksMessage } from "./tracks.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const version = Version.DRAFT_07;
@@ -152,7 +152,7 @@ test("older versions have no tracks stream", async () => {
 
 /** A lite-07 subscriber whose publisher the test plays by hand. */
 function handPlayed({ limits, grant }: { limits?: Limits; grant?: Getter<Grant | undefined> } = {}) {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const closing = spyOn(pair.client, "close");
 	const subscriber = new Subscriber(
 		pair.client,
@@ -378,7 +378,7 @@ test("a grant that stops covering a listing resets it with UNAUTHORIZED, and the
 
 /** A lite-07 publisher serving `origin`, answering TRACKS streams the test writes by hand. */
 function publisher(origin: OriginProducer) {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const closing = spyOn(pair.server, "close");
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const list = async (broadcast: string) => {
@@ -515,7 +515,7 @@ test("a local read through a covering prefix route is NOT_FOUND, and through its
 });
 
 test("a listing over a session carries each track's info, end to end", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
@@ -566,7 +566,7 @@ test("a listing over a session carries each track's info, end to end", async () 
 });
 
 test("an identity-pinned front lists its serving route's tracks", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const serverOrigin = new OriginProducer();
 	const clientOrigin = new OriginProducer();
 	const [client, server] = await Promise.all([

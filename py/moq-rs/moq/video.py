@@ -98,8 +98,9 @@ class DecoderOutput:
     far behind the live edge a stalled group may fall before it is skipped. ``min`` defaults
     to unstated, which the decoder starts as zero, and ``max`` to zero. ``start`` picks where
     to begin on a track that already holds groups,
-    ``None`` for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
-    decoder skips the cached backlog.
+    ``None`` for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    cached backlog but reaches back by the playout delay, as far as the max delay and the
+    track's max age keep groups, so a player switching renditions drops what it already showed.
     ``backend=None`` prefers a platform hardware decoder, falling back to software, and
     may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``DecoderBackend.SOFTWARE()`` to choose
     OpenH264 for H.264.
