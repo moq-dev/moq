@@ -2282,9 +2282,6 @@ impl Producer {
 		if !state.trim(size.saturating_add(metadata_bytes)) {
 			return Err(self.abort_too_large(state));
 		}
-		if declared.is_none() {
-			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
-		}
 		let inflated = if state.sized() { inflated } else { 0 };
 		let created = super::clock::now();
 		let frame = Cached {
@@ -2302,6 +2299,9 @@ impl Producer {
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
 			return Err(self.abort_conflict(state, err));
+		}
+		if declared.is_none() {
+			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		}
 		if metadata_bytes > 0 {
 			state.relay().bytes += metadata_bytes;
@@ -2578,7 +2578,6 @@ impl Producer {
 		if !state.trim(frame.size.saturating_add(metadata_bytes)) {
 			return Err(self.abort_too_large(state));
 		}
-		self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		let (buf, admission) = match state.content.as_ref().filter(|_| !scratch) {
 			Some(content) => {
 				let key = Content::key(state.next_index, header.fields.as_deref(), state.wire().is_some());
@@ -2599,6 +2598,7 @@ impl Producer {
 			}
 			None => FrameBuf::admitted(frame.size as usize, self.handle.cache.frames()),
 		};
+		self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		let now = state.charge.record_write();
 		state.partial = Some(Partial {
 			timestamp,
