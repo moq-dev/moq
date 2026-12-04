@@ -1645,11 +1645,11 @@ export class Producer {
 				return opened(group, () => group.createFrame(info));
 			},
 			dropGroups: (start, end) => {
-				// Nothing at or past the declared end exists to give up, refused as a write there is. A
-				// copy forgets a wire verdict there instead (see `#drop`), since refusing it would fail the
-				// session every broadcast on it shares.
+				// Nothing at or past the declared end exists to give up, refused as a write there is, and a
+				// mid-group end says its own group exists. A copy forgets a wire verdict there instead (see
+				// `#drop`), since refusing it would fail the session every broadcast on it shares.
 				const declared = this.#state.end.peek();
-				if (start < end && declared !== undefined && end > finalKey(declared.at)) {
+				if (start < end && declared !== undefined && end > declared.at.group) {
 					throw new Error(
 						`groups ${start}..${end} reach past the track's end ${declared.at.group}/${declared.at.frame}`,
 					);
@@ -3463,7 +3463,8 @@ export class Producer {
 	// `#keepSettled`), while a fill's are not. Mirrors the Rust `refuse_dropped_past`.
 	#refuseDropsPast(end: Position): void {
 		if (this.#copy) return;
-		const final = finalKey(end);
+		// A mid-group end says its group exists, so a drop of that group crosses it too.
+		const final = end.group;
 		const own = (start: bigint, end: bigint) => this.#produced.some((run) => run.start < end && start < run.end);
 		const past = this.#state.drops.overlapping(final, UNBOUNDED);
 		if (past.some((run) => run.reason !== "skip" && own(max(run.start, final), run.end))) {
@@ -3708,7 +3709,9 @@ export class Producer {
 		if (end > next) {
 			const kept = this.#kept(next, end);
 			for (const run of this.#state.drops.overlapping(next, end)) insertRun(kept, run.start, run.end);
-			for (const gap of runGaps(kept, next, end)) this.#settleRun(gap.start, gap.end, skipHole());
+			// Skipped outright, not through `#settleRun`: a local track keeps every drop at or above its
+			// edge, so widening `#droppedSpan` over these keys would report them lost.
+			for (const gap of runGaps(kept, next, end)) this.#drop(gap.start, gap.end, skipHole());
 		}
 		return this;
 	}

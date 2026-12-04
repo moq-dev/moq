@@ -250,6 +250,23 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	put(local, 3n);
 	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
 
+	// A mid-group end says its group exists: dropping that group crosses it either way, and a
+	// closed track still refuses the drop.
+	const mid = { group: 2n, frame: 3 };
+	const before = new TrackProducer("test");
+	put(before, 0n);
+	before.requests().dropGroups(2n, 3n);
+	expect(() => before.finishAt(mid)).toThrow(ProtocolViolation);
+	const after = new TrackProducer("test");
+	const afterRequests = after.requests();
+	put(after, 0n);
+	after.finishAt(mid);
+	expect(() => afterRequests.dropGroups(2n, 3n)).toThrow();
+	afterRequests.dropGroups(1n, 2n);
+	after.close();
+	expect(() => afterRequests.dropGroups(2n, 3n)).toThrow();
+	afterRequests.dropGroups(1n, 2n);
+
 	// A fill's miss past the newest group answers a reader that asked past what the source had,
 	// not the publisher: the end forgets it rather than refusing.
 	const missed = new TrackProducer("test");

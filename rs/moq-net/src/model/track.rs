@@ -4927,8 +4927,11 @@ impl TrackState {
 		for (run, _) in self.drops.overlapping(&(next..end)) {
 			holes.remove(run.clone());
 		}
+		// Skipped outright, not through `settle_run`: a local track keeps every drop at or above
+		// its edge (see `kept_drops`), so `dropped_span`'s guard against forgotten fill drops says
+		// nothing here, and widening it over these keys would report them lost.
 		for run in holes.iter().cloned().collect::<Vec<_>>() {
-			self.settle_run(run);
+			self.skip_groups(run);
 		}
 		Ok(())
 	}
@@ -4953,7 +4956,7 @@ impl TrackState {
 	}
 
 	/// Refuse an end this track's own publisher declares at or below a group it gave up with
-	/// [`Requests::drop_groups`]: it contradicts itself. Every other drop there is forgotten
+	/// [`Requests::drop_groups`], or inside one: it contradicts itself. Every other drop there is forgotten
 	/// instead (see [`Self::declare`]): a copy's wire verdict, since refusing it would fail the
 	/// session every broadcast on it shares, a fill's miss, which answers a reader that asked
 	/// past what the source had, and anything a teardown ending a track nobody wants finds.
@@ -4965,8 +4968,10 @@ impl TrackState {
 		// The publisher's own drops at or above `appended` are in `produced` (see
 		// `record_settled`), which holds every key at or past an end above the newest group, while
 		// a fill's are not. A group created there is refused by `declare` already.
-		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(fin)..run.end));
-		if (self.drops.overlapping(&(fin..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
+		// A mid-group end says its group exists, so a drop of that group crosses it too.
+		let from = end.group;
+		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(from)..run.end));
+		if (self.drops.overlapping(&(from..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
 			return Err(Error::ProtocolViolation);
 		}
 		Ok(())
@@ -6521,17 +6526,23 @@ impl Writer<'_> {
 
 	/// [`Self::give_up`] a drop this track's own publisher gave through
 	/// [`Requests::drop_groups`]: refused with [`Error::Closed`], recording nothing, once it
-	/// names a key at or past the declared end, where nothing exists to give up. A copy's wire
-	/// verdict there is forgotten instead (see [`TrackState::drop_groups`]), since refusing it
-	/// would fail the session every broadcast on it shares.
+	/// names a key at or past the declared end, where nothing exists to give up, or the group a
+	/// mid-group end caps, which the end says exists. A closed track records nothing but refuses
+	/// the same drops, as js/net does. A copy's wire verdict there is forgotten instead (see
+	/// [`TrackState::drop_groups`]), since refusing it would fail the session every broadcast on it
+	/// shares.
 	fn drop_local(&self, groups: ops::Range<u64>) -> Result<()> {
 		if groups.is_empty() {
 			return Ok(());
 		}
+		let past = |state: &TrackState| state.declared().is_some_and(|end| groups.end > end.group);
 		let Ok(mut state) = TrackState::modify(self.0) else {
-			return Ok(());
+			return match past(&self.0.read()) {
+				true => Err(Error::Closed),
+				false => Ok(()),
+			};
 		};
-		if state.final_key().is_some_and(|fin| groups.end > fin) {
+		if past(&state) {
 			return Err(Error::Closed);
 		}
 		state.record_settled(groups.clone());
@@ -29580,6 +29591,24 @@ mod test {
 			["group 0", "gap 1..3 (not found)", "group 3"],
 			"a refused drop records nothing"
 		);
+
+		// A mid-group end says its group exists: dropping that group crosses it either way, and a
+		// closed track still refuses the drop.
+		let producer = track_producer("test", None);
+		let requests = producer.requests();
+		put(&producer, 0, None);
+		requests.drop_groups(2..3).unwrap();
+		let mid = Position { group: 2, frame: 3 };
+		assert!(matches!(producer.clone().finish_at(mid), Err(Error::ProtocolViolation)));
+		let producer = track_producer("test", None);
+		let requests = producer.requests();
+		put(&producer, 0, None);
+		producer.clone().finish_at(mid).unwrap();
+		assert!(matches!(requests.drop_groups(2..3), Err(Error::Closed)));
+		requests.drop_groups(1..2).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		assert!(matches!(requests.drop_groups(2..3), Err(Error::Closed)), "closed");
+		requests.drop_groups(1..2).unwrap();
 	}
 
 	/// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
@@ -29636,6 +29665,32 @@ mod test {
 			assert_eq!(producer.state.read().declared(), Some(Position::group(end)), "{name}");
 			assert_eq!(items(&mut ordered), read, "{name}: ends with the handle held");
 		}
+
+		// Fill misses above the newest group widen `dropped_span`, but the keys between them the
+		// finish skips are skipped, not reported lost.
+		let producer = track_producer("test", None);
+		let requests = producer.requests();
+		let mut ordered = producer.subscribe(every()).ordered();
+		put(&producer, 0, None);
+		{
+			let mut state = producer.modify().unwrap();
+			for run in [2..3, 6..7] {
+				state.record_lost(run.clone());
+				state.drop_groups(run, Hole::Drop);
+			}
+		}
+		requests.drop_groups(8..9).unwrap();
+		let _finished = producer.clone().finish().unwrap();
+		assert_eq!(
+			items(&mut ordered),
+			[
+				"group 0",
+				"gap 2..3 (not found)",
+				"gap 6..7 (not found)",
+				"gap 8..9 (not found)"
+			],
+			"only the drops are gaps"
+		);
 
 		// A key the finish skipped is never produced: appending there is refused.
 		let producer = track_producer("test", None);

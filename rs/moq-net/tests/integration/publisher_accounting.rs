@@ -124,7 +124,8 @@ impl Publisher {
 	async fn run(&mut self, steps: &[Step]) {
 		for step in steps {
 			match step {
-				Step::Expire => kio::clock::sleep(EXPIRY + SETTLE).await,
+				// A pool polled on schedule keeps an idle group up to twice its window.
+				Step::Expire => kio::clock::sleep(2 * EXPIRY + SETTLE).await,
 				step => self.apply(*step).unwrap_or_else(|err| panic!("{step:?}: {err}")),
 			}
 		}
@@ -641,6 +642,24 @@ async fn a_range_before_every_group() {
 /// A pool that holds only the newest of these groups.
 fn small() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(3 * 64))
+}
+
+/// A group the publisher's pool expired, with no fill handler to bring it back, is a gap on
+/// every path, before and after a finish, cold or through warmed copies.
+#[kio::test]
+async fn expired_groups_read_as_the_source() {
+	check(Case {
+		name: "expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(1), Step::Append(3), Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..3 not found", "group 3"],
+		ordered: &["gap 0..3 not found", "group 3", "end"],
+		join: None,
+	})
+	.await;
 }
 
 /// Groups the publisher's cache evicted, with no fill handler to bring them back, are gaps at
@@ -1169,6 +1188,19 @@ mod parity {
 		Step::Drop,
 		Step::Expire,
 	];
+
+	/// Appends, expiry, and a finish over two groups, deep enough that a read can follow or precede
+	/// the expiry of a superseded group.
+	const EXPIRING: &[Step] = &[Step::Append(1), Step::Append(3), Step::Expire, Step::Finish];
+
+	/// Every history of up to five [`EXPIRING`] steps, read cold and warm from a publisher whose
+	/// superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an expiry, and a
+	/// read.
+	#[test]
+	fn copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, &[false, true]);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
 
 	/// Every history of up to three steps, read through cold relays as from the publisher.
 	#[test]
