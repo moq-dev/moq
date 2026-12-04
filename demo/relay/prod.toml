@@ -6,7 +6,7 @@
 # This is the default port for WebTransport
 bind = "[::]:443"
 
-# Every version, plus the opt-in moq-lite-07 that CARLA's sockets need.
+# Every default version, including the moq-lite-07 that CARLA's sockets need.
 version = [
     "moq-lite-07",
     "moq-lite-06",

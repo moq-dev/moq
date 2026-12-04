@@ -118,8 +118,8 @@ These land with the next breaking release.
   epoch after the path in `ANNOUNCE_START`, and the
   pinned identity in `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`. Older wires
   carry none, so the receiving session mints an identity per announcement:
-  default lite-06 sessions, including cluster GOAWAY redials, lose seamless
-  cross-route failover until lite-07 is the default.
+  lite-06 sessions, including cluster GOAWAY redials, lose seamless
+  cross-route failover, which lite-07, now the default, restores.
 
 - **Route cost is one value** (#4661). Upgraded nodes write lite-06's cold
   cost at 2^62-1, so an older relay that still ranks on `(warm, cold)` breaks

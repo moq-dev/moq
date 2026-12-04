@@ -1007,7 +1007,7 @@ claiming the CBR PCR-accuracy profile.
 
 The round-trip rig explicitly negotiates `moq-lite-07` on the relay,
 publisher and subscribers. Its stream identities allow acquisition to continue
-when a session is replaced. Production defaults remain unchanged: Lite-06
+when a session is replaced, as the production default does. Lite-06
 cannot prove publisher identity across session replacement and must refuse a
 pending acquisition. `rs/moq-net/tests/integration/catalog_acquisition.rs` covers both
 outcomes deterministically in Rust CI, without retries or implicit `--stitch`.

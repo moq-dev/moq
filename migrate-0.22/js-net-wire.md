@@ -203,7 +203,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
   >
   > `Track.Subscriber` and `Track.Ordered` replace `setGroups(groups)` and `withGroups(groups)` with `withRange(groups)`, which assigns both bounds and returns the reader. An omitted start is group 0, so pass the floor you want to keep; omit `end` to lift a cap.
   > `largest()` reports the track's largest only while it is within those bounds. A largest past the cap or below the floor reports nothing, and moving the bounds wakes a pending read. Unbounded readers are unchanged.
-- "Lite-07 accounts for groups with `SUBSCRIBE_DROP`": drop. `SubscribeEnd` is an internal codec type and moq-lite-07 is unpublished.
+- "Lite-07 accounts for groups with `SUBSCRIBE_DROP`": drop. `SubscribeEnd` is an internal codec type and no release published moq-lite-07.
 - "Track demand reports the wanted group (#5930)": [#9054](https://github.com/moq-dev/moq/pull/9054) made `wanted` a boolean and `refresh` an object; [#7036](https://github.com/moq-dev/moq/pull/7036) made broadcast and group demand internal, so "Broadcast and group demand keep `used` and `unused()`" is false. Folds in "Demand is read through `demand()`". Replace with:
   > ### Track demand is read through `demand()` ([#5930](https://github.com/moq-dev/moq/pull/5930), [#9054](https://github.com/moq-dev/moq/pull/9054))
   >
@@ -403,7 +403,7 @@ New package; its `## Unreleased` "First release" entry stands. What moves to it 
 
 ## wire (published protocol versions)
 
-What a peer running a published version (moq-lite-01 to 06, moq-transport drafts) sees when it talks to a 0.22 relay or client. lite-07 is still `moq-lite-07` (unpublished, opt-in) and gets no note. The hang catalog, archive, and stats formats are covered by their own packages.
+What a peer running a published version (moq-lite-01 to 06, moq-transport drafts) sees when it talks to a 0.22 relay or client. lite-07 (`moq-lite-07`) is new in 0.22, so it gets no note. The hang catalog, archive, and stats formats are covered by their own packages.
 
 ### Missing notes
 

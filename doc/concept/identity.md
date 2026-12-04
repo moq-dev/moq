@@ -97,8 +97,8 @@ order, and so does every relay deciding what to advertise.
 
 ## Routes over older wires
 
-Identities and epochs travel only over moq-lite 07 (`moq-lite-07`,
-opt-in). Older moq-lite versions and moq-transport carry neither, so the
+Identities and epochs travel only over moq-lite 07 (`moq-lite-07`).
+Older moq-lite versions and moq-transport carry neither, so the
 receiving session mints an identity for each announcement it receives, with
 epoch 0. Whether an identity was minted is a flag beside it
 (`Identity::is_minted` in Rust, `Identity.isMinted` in JavaScript) that only a

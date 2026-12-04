@@ -35,25 +35,10 @@ its origin node. A relay drops a route whose hop list names it, by its hop or
 its Node ID, since that is one of its claims coming back, so a
 rolling upgrade's mix of versions ends a withdrawn broadcast everywhere.
 
-moq-lite-07 is opt-in, and `listen.version` replaces the default list
-rather than adding to it. That list serves clients and peers alike, the cluster
-port included, so enable moq-lite-07 by listing every default too, or older
-clients and relays are refused. Dialing a peer offers `connect.version`, so
-give it the same list, or this relay's own dials never negotiate moq-lite-07:
-
-```toml
-[listen]
-version = [
-  "moq-lite-07", "moq-lite-06", "moq-lite-05", "moq-lite-04", "moq-lite-03",
-  "moq-lite-02", "moq-lite-01", "moq-transport-22", "moq-transport-20", "moq-transport-18",
-]
-
-[connect]
-version = [
-  "moq-lite-07", "moq-lite-06", "moq-lite-05", "moq-lite-04", "moq-lite-03",
-  "moq-lite-02", "moq-lite-01", "moq-transport-22", "moq-transport-20", "moq-transport-18",
-]
-```
+Relays negotiate moq-lite-07 by default, falling back to older versions with
+peers that predate it. `listen.version` and `connect.version` replace the
+default list rather than adding to it, so a relay that sets either keeps
+moq-lite-07 only by listing it.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
@@ -324,7 +309,7 @@ decides which relays receive the cluster token.
 
 Each relay has an identity that it uses for loop detection and routing, and
 declares in SETUP on moq-lite-05 and later: a Hop ID added to each route's hop
-list, or on the opt-in `moq-lite-07` a Node ID naming the route's origin,
+list, or on `moq-lite-07` a Node ID naming the route's origin,
 which it also adds to the hops of each route it forwards. It is random on every start, so a
 restarted relay is a new node to the rest of the mesh, and there is no setting
 to pin it: a moq-lite-07 Relay ID names one run of a relay.

@@ -420,7 +420,7 @@ Rewrites:
   > ### moq-transport drafts 14 through 17, 19, and 21 are removed ([#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
   >
   > The `moq-transport-14` through `-17`, `-19`, and `-21` versions no longer parse, their ALPNs are neither offered nor accepted, and a peer offering only those versions, by ALPN or in the moql SETUP, fails the handshake.
-  > Peers must speak moq-transport draft 18, 20, or 22, or moq-lite. `Versions::all()` (the default) offers those and moq-lite 01 through 06; `moq-transport-23` and `moq-lite-07` are opt-in, named explicitly.
+  > Peers must speak moq-transport draft 18, 20, or 22, or moq-lite. `Versions::all()` (the default) offers those and moq-lite 01 through 07; `moq-transport-23` is opt-in, named explicitly.
   > The moql SETUP (no ALPN, or `moql`) now negotiates only moq-lite versions.
 
 - "`Path` and `Relative` have no lifetime": its `AsPath` bullet names `publish` and `create_broadcast`, gone since [#7806](https://github.com/moq-dev/moq/pull/7806). Replace "such as `publish`, `create_broadcast`, `scope`, `mount`, and `request`" with "such as `route`, `claim`, `scope`, `mount`, `request`, and `follow`".

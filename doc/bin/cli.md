@@ -359,15 +359,14 @@ is produced, for up to 30 seconds. [Inspect a relay](/bin/inspect) walks through
 
 ## Archive
 
-Recording through our publishers and relays needs opt-in `moq-lite-07`
+Recording through our publishers and relays needs `moq-lite-07`, the default,
 on every hop for track discovery. Older moq-lite versions cannot list tracks,
-and our moq-transport publishers refuse the listing. The publisher and each
-relay must enable it too; see [Archives](/concept/archives#discover-and-record)
-for how, and for storage and serving limits.
+and our moq-transport publishers refuse the listing. See
+[Archives](/concept/archives#discover-and-record) for storage and serving limits.
 
 ```bash
 # Record every broadcast announced under `event`
-moq --connect https://relay.example.com/anon --connect-version moq-lite-07 --broadcast event export archive s3://recordings
+moq --connect https://relay.example.com/anon --broadcast event export archive s3://recordings
 
 # Replay one recorded broadcast under another name
 moq --connect https://relay.example.com/anon --broadcast event-replay.hang import archive s3://recordings/event/@<token>
