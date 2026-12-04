@@ -51,8 +51,10 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
-	// Whether the track already ended, cleanly or not, so a later finish or abort changes nothing.
+	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
 	#closed = false;
+	// The refresh failure that stopped publishing, which every later update and finish reports.
+	#failed?: Error;
 
 	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
@@ -78,14 +80,25 @@ export class Producer<T> {
 		const frame = this.#encoder.snapshot();
 		if (!frame) return;
 
-		// Nobody awaits a refresh, so a failed write has no caller to report to. Abort the track rather
+		// Nobody awaits a refresh, so a failed write has no caller to report to. Stop publishing rather
 		// than leave its newest group without the value, where a latest-value subscriber would wait.
 		try {
 			this.#write(frame, at);
 			frame.commit();
 		} catch (err) {
-			this.#close(err instanceof Error ? err : new Error(String(err)));
+			this.#fail(err instanceof Error ? err : new Error(String(err)));
 		}
+	}
+
+	// Stop publishing with a failure nobody could return. The open group is given up; the track stays
+	// until {@link close} releases it, as a publisher's stop carries no error to readers.
+	#fail(err: Error): void {
+		this.#failed = err;
+		this.#unwatch?.();
+		this.#unwatch = undefined;
+		this.#encoder.reset();
+		this.#group?.abort();
+		this.#group = undefined;
 	}
 
 	/**
@@ -119,6 +132,7 @@ export class Producer<T> {
 	 * which must pass every group the track holds, and a delta carries the open group's key.
 	 */
 	update(value: T, at: Time.Timestamp): void {
+		if (this.#failed) throw this.#failed;
 		const frame = this.#encoder.update(value);
 		if (!frame) return;
 
@@ -203,21 +217,25 @@ export class Producer<T> {
 		this.update(value, at);
 	}
 
-	/** Finish the track, closing any open group, and return it as {@link Finished}. */
+	/**
+	 * Finish the track, closing any open group, and return it as {@link Finished}. Throws the failure
+	 * that stopped a refresh instead, leaving the track for {@link close}.
+	 */
 	finish(): Finished {
-		this.#close();
+		if (this.#failed && !this.#closed) throw this.#failed;
+		this.#close(true);
 		return this;
 	}
 
 	/**
-	 * Abort the track with `err`, so readers see the cause rather than a clean end. Idempotent, and
-	 * a no-op after {@link finish}.
+	 * Release the track without finishing it, so readers see it end short rather than a clean end.
+	 * Idempotent, and a no-op after {@link finish}.
 	 */
-	abort(err: Error): void {
-		this.#close(err);
+	close(): void {
+		this.#close(false);
 	}
 
-	#close(abort?: Error): void {
+	#close(finish: boolean): void {
 		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
@@ -225,17 +243,15 @@ export class Producer<T> {
 		// Any further update fails on the closed track, but it has to fail as a track error rather
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
-		if (abort) {
-			// The track's abort ends the open group with `abort` first, so its readers see the cause.
-			this.#track.abort(abort);
-			this.#group?.abort();
-		} else {
+		if (finish) {
 			this.#group?.finish();
 			this.#track.finish();
-			this.#track.close();
+		} else {
+			this.#group?.abort();
 		}
+		this.#track.close();
 		this.#group = undefined;
-		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		// Terminal only once the track ended, so a close after a failed finish still releases it.
 		this.#closed = true;
 	}
 }

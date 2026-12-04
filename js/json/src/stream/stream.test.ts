@@ -1,6 +1,7 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
@@ -139,7 +140,7 @@ test("a failed track preserves its error", async () => {
 	const consumer = new Consumer({ track: track.subscribe() });
 	const next = consumer.next();
 	const failure = new Error("source failed");
-	track.abort(failure);
+	hooks.abortTrack(track, failure);
 	await expect(next).rejects.toBe(failure);
 });
 
@@ -269,18 +270,17 @@ test("finishing returns a log that appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
+	producer.close();
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
 });
 
 test("closing a consumer ends a pending read", async () => {
@@ -297,7 +297,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });

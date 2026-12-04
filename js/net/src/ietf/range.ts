@@ -240,7 +240,8 @@ export class RangeFetch {
 		} catch (cause) {
 			const err = error(cause);
 			this.cancel(err);
-			if (err instanceof StreamError && err.code === StreamCode.MalformedTrack) this.#track.abort(err);
+			if (err instanceof StreamError && err.code === StreamCode.MalformedTrack)
+				hooks.abortTrack(this.#track, err);
 			stream.stop(err);
 			throw err;
 		}

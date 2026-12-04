@@ -107,12 +107,12 @@ test("a legacy wire key rides beside the datagram, out of the public type", asyn
 	reader.close();
 });
 
-test("an abort or local close wakes datagram reads with its exact result", async () => {
+test("a wire reset or local close wakes datagram reads with its exact result", async () => {
 	const track = new Datagram.Producer("test", {});
 	const reader = track.consume();
 	track.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
 	const cause = new StreamError(StreamCode.Unauthorized);
-	track.abort(cause);
+	hooks.abortDatagrams(track, cause);
 	await expect(reader.recv()).rejects.toBe(cause);
 	const live = new Datagram.Producer("live", {});
 	const local = live.consume();
@@ -121,6 +121,23 @@ test("an abort or local close wakes datagram reads with its exact result", async
 	await expect(read).rejects.toBe(cause);
 	reader.close();
 	live.finish();
+});
+
+test("closing a datagram producer cancels its reads unless it finished", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	track.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
+	track.close();
+	await expect(reader.recv()).rejects.toMatchObject({ code: StreamCode.Cancel });
+
+	const finished = new Datagram.Producer("finished", {});
+	const drained = finished.consume();
+	finished.write({ timestamp: seq(0n), payload: new Uint8Array([2]) });
+	finished.finish();
+	finished.close();
+	expect((await drained.recv())?.payload).toEqual(new Uint8Array([2]));
+	expect(await drained.recv()).toBeUndefined();
+	expect(finished.closed.peek()).toBeNull();
 });
 
 test("each datagram reader owns its copy, and edits never reach the shared byte bound", async () => {

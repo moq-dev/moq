@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
@@ -541,6 +541,36 @@ test("a refresh reuses the newest timestamp", async () => {
 	expect(timestamps).toEqual([0, 30]);
 });
 
+// Nobody awaits a refresh, so its failure stops publishing: later updates and the finish report it,
+// and the track stays, its open group given up, until the producer closes it.
+test("a failed refresh stops publishing until the producer closes", async () => {
+	const track = new Track.Producer("test").accept({
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 1 },
+		maxAge: null,
+	});
+	const producer = new Producer<Value>({ track });
+	for (let n = 0; n <= 3; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 10));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(() => producer.update({ n: 4 }, Time.Timestamp.fromMillis(40))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	expect(track.closed.peek()).toBeUndefined();
+
+	producer.close();
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	joiner.close();
+});
+
 // A delta may carry its group's start, but a new group must start past it, so a refresh whose newest
 // timestamp is still the group's own start waits for a later update, then restates the value there. (Mirrors the Rust
 // `a_refresh_after_older_updates_waits_for_a_later_one`.)
@@ -803,7 +833,7 @@ test("snapshot consumer reads past any failed group and ends only with the track
 	});
 	expect((await next)?.value).toEqual({ ok: false });
 
-	track.abort(new NetError.Stream(StreamCode.Internal));
+	hooks.abortTrack(track, new NetError.Stream(StreamCode.Internal));
 	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Internal });
 });
 
@@ -915,15 +945,14 @@ test("finishing returns a value that publishes nothing", () => {
 	expect(() => finished.update({ a: 2 }, key())).toThrow();
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Value>({ track });
 	const producer = new Producer<Value>({ track });
 	producer.update({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
 });

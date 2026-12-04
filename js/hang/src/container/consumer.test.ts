@@ -2312,7 +2312,7 @@ for (const end of [
 		const consumer = new Consumer(replay(track), { format: new LegacyFormat("data") });
 		try {
 			const pending = consumer.next();
-			if (end) track.abort(end);
+			if (end) hooks.abortTrack(track, end);
 			else {
 				track.finish();
 				track.close();
@@ -2364,7 +2364,7 @@ for (const end of [
 			writeGroupWithLegacyFrames(track, 2n, [1_000_000]);
 			await flush();
 			const pending = consumer.next();
-			if (end) track.abort(end);
+			if (end) hooks.abortTrack(track, end);
 			else {
 				track.finish();
 				track.close();

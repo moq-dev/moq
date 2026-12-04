@@ -66,7 +66,7 @@ export namespace Snapshot {
 	}
 	export class Producer<T> {
 		constructor(config: Snapshot.Producer.Config<T>);
-		abort(err: Error): void;
+		close(): void;
 		cut(): void;
 		finish(): Snapshot.Finished;
 		mutate(fn: (value: T) => void, at: Time.Timestamp): void;
@@ -109,8 +109,8 @@ export namespace Stream {
 	}
 	export class Producer<T> {
 		constructor(config: Stream.Producer.Config<T>);
-		abort(err: Error): void;
 		append(value: T, at: Time.Timestamp): void;
+		close(): void;
 		finish(): Stream.Finished;
 	}
 	export class Rolled extends Error {
@@ -176,7 +176,6 @@ export namespace Window {
 		skip: Window.Span;
 	};
 	export interface Finished<T> {
-		abort(err: Error): void;
 		readonly end: number;
 		readonly offset: number;
 		readonly range: Window.Span;
@@ -195,7 +194,7 @@ export namespace Window {
 	}
 	export class Producer<T> {
 		constructor(config: Window.Producer.Config);
-		abort(err: Error): void;
+		close(): void;
 		cut(): void;
 		get end(): number;
 		finish(): Window.Finished<T>;
