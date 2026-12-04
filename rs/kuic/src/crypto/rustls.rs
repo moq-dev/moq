@@ -282,8 +282,8 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
-	/// [`multipath`]'s answer for the provider, worked out the first time it is asked, so building
-	/// a config or a handshake never derives the keys it probes
+	/// The provider's answer to `multipath`, worked out the first time it is asked, so building a
+	/// config or a handshake never derives the keys it probes
 	multipath: OnceLock<bool>,
 }
 
@@ -345,8 +345,8 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
-	/// [`multipath`]'s answer for the provider, worked out the first time it is asked, so building
-	/// a config or a handshake never derives the keys it probes
+	/// The provider's answer to `multipath`, worked out the first time it is asked, so building a
+	/// config or a handshake never derives the keys it probes
 	multipath: OnceLock<bool>,
 }
 
@@ -453,10 +453,9 @@ pub(crate) fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option
 /// RFC 10069 section 2.4's nonce needs.
 ///
 /// rustls refuses both by default and leaves them to each provider, which may implement either
-/// alone or answer only path 0, so this seals and opens on path 1, where a path-0 nonce would
-/// not do. A per-path seal that matches path 0's ignores the path, and would reuse each nonce on
-/// every path. A suite without QUIC keys is never negotiated on a QUIC connection, so it
-/// answers nothing.
+/// alone or answer only path 0, so this seals and opens on path 1. A per-path seal that matches
+/// path 0's ignores the path, and would reuse each nonce on every path. Suites without QUIC keys
+/// are skipped: rustls never negotiates them on a QUIC connection.
 fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 	let mut suites = provider
 		.cipher_suites
@@ -555,7 +554,10 @@ fn rustls_version(version: crate::Version) -> Version {
 
 #[cfg(test)]
 mod tests {
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::{
+		LazyLock,
+		atomic::{AtomicUsize, Ordering},
+	};
 
 	use proptest::prelude::*;
 	use rustls::{
@@ -997,27 +999,33 @@ mod tests {
 	}
 
 	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,
-	/// and on keys that refuse every per-path call, so it never asks for the per-path methods.
+	/// and on keys that refuse per-path calls, so it never asks for the per-path methods. The test
+	/// keys seal what rind-rustls's own keys do.
 	#[test]
 	fn path_zero_seals_as_before() {
-		let providers = [
-			moq_crypto::provider::rind(),
-			provider(|_| Paths::Default).0,
-			provider(|_| Paths::SealOnly).0,
-		];
-		for provider in providers {
-			for (name, suite) in suites(&provider) {
+		let rind: Vec<_> = suites(&moq_crypto::provider::rind())
+			.into_iter()
+			.map(|(name, suite)| {
 				let (send, recv) = key_pair(&suite);
 				let sealed = seal(&send, path::Id::ZERO, 7);
 				assert_eq!(sealed, sealed_single_path(&*send, 7), "{name:?}");
+				assert_eq!(open(&recv, path::Id::ZERO, 7, &sealed).unwrap(), PAYLOAD, "{name:?}");
+				(name, sealed)
+			})
+			.collect();
+
+		for paths in [Paths::Default, Paths::Zero, Paths::SealOnly, Paths::All] {
+			for ((name, suite), (_, expected)) in suites(&provider(|_| paths).0).into_iter().zip(&rind) {
+				let (send, recv) = key_pair(&suite);
+				let sealed = seal(&send, path::Id::ZERO, 7);
+				assert_eq!(&sealed, expected, "{name:?} on {paths:?}");
 				assert_eq!(open(&recv, path::Id::ZERO, 7, &sealed).unwrap(), PAYLOAD, "{name:?}");
 			}
 		}
 	}
 
 	/// A key seals on path 3 as its own per-path method does, which differs from path 0, and
-	/// opens it on path 3 only. Keys that cannot open per path refuse instead of panicking, and
-	/// still open path 0.
+	/// opens it on path 3 only. Keys that cannot open per path refuse it instead of panicking.
 	#[test]
 	fn seals_and_opens_on_path_3() {
 		let path = path::Id(3);
@@ -1107,8 +1115,8 @@ mod tests {
 			payload in proptest::collection::vec(any::<u8>(), 0..64),
 		) {
 			prop_assume!(path != other);
-			let (all, _) = provider(|_| Paths::All);
-			for (name, suite) in suites(&all) {
+			static ALL: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| provider(|_| Paths::All).0);
+			for (name, suite) in suites(&ALL) {
 				let (send, recv) = key_pair(&suite);
 				let mut buf = [HEADER, &payload, &[0; 16]].concat();
 				crypto::PacketKey::encrypt(&send, path::Id(path), packet, &mut buf, HEADER.len());
