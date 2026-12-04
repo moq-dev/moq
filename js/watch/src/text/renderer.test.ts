@@ -4,6 +4,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
 import { Sync } from "../sync.ts";
+import { waitFor } from "../wait-for.test-util.ts";
 import {
 	type CueStore,
 	clearCue,
@@ -305,22 +306,23 @@ describe("Renderer", () => {
 		const container = new Signal<HTMLElement | undefined>({} as HTMLElement);
 		const renderer = new Renderer({ source, sync, enabled, container });
 		try {
-			await yieldNow();
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
 
 			// Captions that are off hold nothing.
 			enabled.set(false);
-			await yieldNow();
+			await waitFor(sync.out.delay, (value) => value.isZero());
 			expect(sync.out.delay.peek()).toEqual(Duration.ZERO);
 			enabled.set(true);
 			container.set(undefined);
+			// Re-enabling without a container should leave the delay at zero.
 			await yieldNow();
 			expect(sync.out.delay.peek()).toEqual(Duration.ZERO);
 			container.set({} as HTMLElement);
-			await yieldNow();
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
 			config.set(undefined);
-			await yieldNow();
+			await waitFor(sync.out.delay, (value) => value.isZero());
 			expect(sync.out.delay.peek()).toEqual(Duration.ZERO);
 		} finally {
 			renderer.close();

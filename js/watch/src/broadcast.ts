@@ -466,17 +466,35 @@ export class Broadcast {
 		return held;
 	}
 
-	// Share one origin request across callers reading the same referenced broadcast.
 	#requestBroadcast(
+		origin: Moq.Origin.Reader,
+		path: Moq.Path.Valid,
+		follow: boolean,
+		refused: (error: Error) => void,
+	): Moq.Origin.Requesting | Moq.Origin.Following | undefined {
+		try {
+			return follow ? origin.follow(path) : origin.request(path);
+		} catch (error) {
+			refused(error instanceof Error ? error : new Error(String(error)));
+			return undefined;
+		}
+	}
+
+	// Share one origin request across callers reading the same referenced broadcast.
+	#requestReference(
 		effect: Effect,
 		origin: Moq.Origin.Reader,
 		path: Moq.Path.Valid,
+		refused: (error: Error) => void,
 	): Moq.Broadcast.Consumer | undefined {
 		const follow = effect.get(this.in.follow);
 		let entry = this.#references.get(path);
 		if (!entry || entry.origin !== origin || entry.follow !== follow) {
 			entry?.request.close();
-			entry = { origin, follow, request: follow ? origin.follow(path) : origin.request(path), users: 0 };
+			this.#references.delete(path);
+			const request = this.#requestBroadcast(origin, path, follow, refused);
+			if (!request) return undefined;
+			entry = { origin, follow, request, users: 0 };
 			this.#references.set(path, entry);
 		}
 
@@ -501,15 +519,7 @@ export class Broadcast {
 
 		const resolve = effect.get(this.#resolve);
 		if (resolve) {
-			// Like the origin request below, a path outside the origin's scope throws.
-			let active: Moq.Broadcast.Consumer | undefined;
-			try {
-				active = resolve(effect);
-			} catch (err) {
-				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-				return;
-			}
-			effect.set(this.#out.active, active, undefined);
+			effect.set(this.#out.active, resolve(effect), undefined);
 			return;
 		}
 
@@ -519,13 +529,10 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		const follow = effect.get(this.in.follow);
 
-		let request: Moq.Origin.Requesting | Moq.Origin.Following;
-		try {
-			request = follow ? origin.follow(name) : origin.request(name);
-		} catch (err) {
-			effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-			return;
-		}
+		const request = this.#requestBroadcast(origin, name, follow, (error) =>
+			effect.set(this.#out.error, error, undefined),
+		);
+		if (!request) return;
 		effect.cleanup(() => request.close());
 		let resolved = false;
 		effect.run((nested) => {
@@ -719,6 +726,14 @@ export class Broadcast {
 	 * @internal
 	 */
 	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): Moq.Broadcast.Consumer | undefined {
+		return this.#relativeBroadcast(effect, rel);
+	}
+
+	#relativeBroadcast(
+		effect: Effect,
+		rel: Path.Relative | undefined,
+		refused?: (error: Error) => void,
+	): Moq.Broadcast.Consumer | undefined {
 		const target = this.#relativeTarget(effect, rel);
 		if (!target) return undefined;
 		if (target.local) return effect.get(this.out.active);
@@ -728,7 +743,12 @@ export class Broadcast {
 		const origin = effect.get(this.in.origin);
 		if (!origin) return undefined;
 
-		return this.#requestBroadcast(effect, origin, target.path);
+		return this.#requestReference(
+			effect,
+			origin,
+			target.path,
+			refused ?? ((error) => console.warn("broadcast reference refused", target.path, error)),
+		);
 	}
 
 	/**
@@ -773,7 +793,10 @@ export class Broadcast {
 		});
 		child.#resolve.set((run) => {
 			const selected = run.get(entry);
-			return selected && this.relativeBroadcast(run, selected.broadcast);
+			return (
+				selected &&
+				this.#relativeBroadcast(run, selected.broadcast, (error) => run.set(child.#out.error, error, undefined))
+			);
 		});
 		effect.cleanup(() => child.close());
 		return child;
