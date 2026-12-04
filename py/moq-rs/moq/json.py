@@ -41,7 +41,6 @@ from . import publish, subscribe
 from ._records import Timestamp
 from ._stream import _Stream
 from .publish import BroadcastProducer, TrackDemand
-from .types import Position
 
 __all__ = [
     "SnapshotConsumer",
@@ -136,11 +135,6 @@ class StreamProducer:
         self._inner.finish()
 
 
-@dataclass
-class _SnapshotCursor:
-    position: tuple[int, int] | None = None
-
-
 class SnapshotConsumer(_Stream[Timed]):
     """Async iterator over a JSON snapshot track, yielding each state in order (lossy).
 
@@ -165,41 +159,19 @@ class SnapshotConsumer(_Stream[Timed]):
     ) -> None:
         config = MoqJsonSnapshotConsumerConfig(priority=priority, delay=delay)
         self._inner = MoqJsonSnapshotConsumer(broadcast._inner, name, config)
-        self._cursor: _SnapshotCursor | None = _SnapshotCursor()
-
-    def position(self) -> Position | None:
-        """The group and frame of the newest state yielded, or ``None`` before a yield or after cancellation."""
-        cursor = self._cursor
-        if cursor is None or cursor.position is None:
-            return None
-        group, frame = cursor.position
-        return Position(group=group, frame=frame)
 
     async def _next(self) -> Timed | None:
-        return await self._read(latest=False)
+        return Timed._from_ffi(await self._inner.next())
 
     async def latest(self) -> Timed | None:
         """Skip to the newest state, or wait for one. ``None`` once the track ends.
 
         Skipped states are gone; iteration continues after this one.
         """
-        return await self._read(latest=True)
-
-    async def _read(self, *, latest: bool) -> Timed | None:
-        snapshot = await self._inner.read(latest)
-        if snapshot is None:
-            return None
-        value = Timed._from_ffi(snapshot.value)
-        cursor = self._cursor
-        if cursor is not None:
-            position = (snapshot.position.group, snapshot.position.frame)
-            if cursor.position is None or position > cursor.position:
-                cursor.position = position
-        return value
+        return Timed._from_ffi(await self._inner.latest())
 
     def cancel(self) -> None:
         """Cancel all current and future reads."""
-        self._cursor = None
         self._inner.cancel()
 
 

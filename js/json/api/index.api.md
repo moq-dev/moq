@@ -35,7 +35,6 @@ export namespace Snapshot {
 		close(): void;
 		latest(): Promise<Timed<T> | undefined>;
 		next(): Promise<Timed<T> | undefined>;
-		get position(): Readonly<Track.Position> | undefined;
 	}
 	export class Decoder<T> {
 		constructor(config?: Pick<Snapshot.Config<T>, "schema">);

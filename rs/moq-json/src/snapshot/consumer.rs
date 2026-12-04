@@ -2,7 +2,6 @@
 
 use std::task::Poll;
 
-use moq_net::track::Position;
 use serde::de::DeserializeOwned;
 
 use super::Decoder;
@@ -55,7 +54,6 @@ pub struct Consumer<T> {
 	group: Option<moq_net::group::Consumer>,
 	decoder: Decoder<T>,
 	frames_read: usize,
-	position: Option<Position>,
 }
 
 impl<T: DeserializeOwned> Consumer<T> {
@@ -87,13 +85,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 			group: None,
 			decoder: Decoder::new(config),
 			frames_read: 0,
-			position: None,
 		}
-	}
-
-	/// The group and frame of the last state yielded, or `None` before the first yield.
-	pub fn position(&self) -> Option<Position> {
-		self.position
 	}
 
 	/// Wait for the consumer's own subscription to resolve, returning the track's info.
@@ -160,7 +152,6 @@ impl<T: DeserializeOwned> Consumer<T> {
 					// it and resync from the next group's snapshot, yielding nothing from this one.
 					// Unlike a lost group, the decoder has already discarded the state before it.
 					let start = group.start;
-					let position = Position::new(start, group.index() - 1);
 					if let Err(err) = self.apply(&frame.payload) {
 						tracing::warn!(track = self.name, group = start, error = ?err,
 							"snapshot frame refused; waiting for a newer group");
@@ -169,10 +160,13 @@ impl<T: DeserializeOwned> Consumer<T> {
 						advanced = None;
 						continue;
 					}
-					advanced = Some((frame.timestamp, position));
 					if !skip {
-						break;
+						return Poll::Ready(Ok(self.decoder.decode()?.map(|value| crate::Timed {
+							value,
+							at: frame.timestamp,
+						})));
 					}
+					advanced = Some(frame.timestamp);
 				}
 				Poll::Ready(Ok(None)) => self.group = None,
 				// A failed group is that group's gap, whatever it failed with: a later group starts
@@ -186,11 +180,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 				Poll::Pending => break,
 			}
 		}
-		if let Some((at, position)) = advanced {
-			Poll::Ready(Ok(self.decoder.decode()?.map(|value| {
-				self.position = Some(position);
-				crate::Timed { value, at }
-			})))
+		if let Some(at) = advanced {
+			Poll::Ready(Ok(self.decoder.decode()?.map(|value| crate::Timed { value, at })))
 		} else if finished {
 			Poll::Ready(Ok(None))
 		} else {

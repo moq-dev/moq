@@ -34,7 +34,6 @@ export class Consumer<T> {
 
 	#group?: Moq.Group.Consumer;
 	#framesRead = 0;
-	#position?: Moq.Track.Position;
 	#closed = false;
 	// The read in flight: reads share the group and decoder, so each starts once the last settles.
 	#reading: Promise<unknown> = Promise.resolve();
@@ -53,16 +52,10 @@ export class Consumer<T> {
 		this.#decoder = new Decoder(config);
 	}
 
-	/** The group and frame of the last state yielded, or `undefined` before a yield or after close. */
-	get position(): Readonly<Moq.Track.Position> | undefined {
-		return this.#position && { ...this.#position };
-	}
-
 	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#position = undefined;
 		this.#group?.close();
 		this.#track.close();
 	}
@@ -129,9 +122,9 @@ export class Consumer<T> {
 			}
 
 			const group = this.#group;
-			let frame: (Moq.Group.Frame & { index: number }) | undefined;
+			let frame: Moq.Group.Frame | undefined;
 			try {
-				frame = await group.readFrameIndex();
+				frame = await group.readFrame();
 			} catch {
 				if (this.#closed) return undefined;
 				// A failed group is that group's gap. Resync from the next group, which begins with
@@ -155,9 +148,9 @@ export class Consumer<T> {
 				// a gap too: yield what it held, and the next read resyncs from the next group.
 				let applied = true;
 				for (;;) {
-					let more: typeof frame | undefined;
+					let more: Moq.Group.Frame | undefined;
 					try {
-						more = group.tryReadFrameIndex();
+						more = group.tryReadFrame();
 					} catch {
 						group.close();
 						this.#group = undefined;
@@ -174,11 +167,7 @@ export class Consumer<T> {
 			}
 
 			// Every group starts with a snapshot, so a frame has been applied to one by now.
-			const value = this.#decoder.decode() as T;
-			// A user schema can close the consumer while decoding.
-			if (this.#closed) return undefined;
-			this.#position = { group: group.start, frame: frame.index };
-			return { value, at: frame.timestamp };
+			return { value: this.#decoder.decode() as T, at: frame.timestamp };
 		}
 	}
 

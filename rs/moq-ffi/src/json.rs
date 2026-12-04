@@ -17,7 +17,7 @@ use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
 use crate::media::MoqTimestamp;
-use crate::producer::{Child, Children, MoqBroadcastProducer, MoqPosition, MoqTrackProducer};
+use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
 
 /// Options for a JSON snapshot producer (lossy latest-value mode).
 ///
@@ -256,16 +256,6 @@ impl MoqJsonValue {
 	}
 }
 
-/// A reconstructed JSON snapshot and the position of its last frame.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-#[non_exhaustive]
-pub struct MoqJsonSnapshot {
-	/// The JSON value and its timestamp.
-	pub value: MoqJsonValue,
-	/// The group and frame that yielded the state.
-	pub position: MoqPosition,
-}
-
 /// Consumes a JSON snapshot track, yielding each reconstructed state or skipping to the newest.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotConsumer {
@@ -294,53 +284,26 @@ impl MoqJsonSnapshotConsumer {
 		}))
 	}
 
-	/// The group and frame of the last state read by the native consumer, or `None`
-	/// before a read or after cancellation. Use [`Self::read`] to get the position
-	/// paired with the returned value even when calls overlap or a binding drops a result.
-	pub fn position(&self) -> Option<MoqPosition> {
-		self.reads
-			.peek(moq_json::snapshot::Consumer::position)
-			.flatten()
-			.map(Into::into)
-	}
-
 	/// Get the next state in order. Returns `None` once the track ends.
 	///
 	/// Skips every group a newer one supersedes.
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
-		Ok(self.read(false).await?.map(|snapshot| snapshot.value))
+		let value = self
+			.reads
+			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.await?;
+		MoqJsonValue::new(value)
 	}
 
 	/// Skip to the newest state, or wait for one. Returns `None` once the track ends.
 	///
 	/// Skipped states are gone; a later `next()` continues after this one.
 	pub async fn latest(&self) -> Result<Option<MoqJsonValue>, MoqError> {
-		Ok(self.read(true).await?.map(|snapshot| snapshot.value))
-	}
-
-	/// Read the next or latest state with its position captured in the same read.
-	pub async fn read(&self, latest: bool) -> Result<Option<MoqJsonSnapshot>, MoqError> {
-		let (value, position) = self
+		let value = self
 			.reads
-			.wait(|consumer, waiter| {
-				let value = ready!(if latest {
-					consumer.poll_latest(waiter)
-				} else {
-					consumer.poll_next(waiter)
-				})?;
-				Poll::Ready(Ok((value, consumer.position())))
-			})
+			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?)))
 			.await?;
-		let Some(value) = MoqJsonValue::new(value)? else {
-			return Ok(None);
-		};
-		let position = position.ok_or_else(|| MoqError::Internal {
-			reason: "a yielded snapshot has no position".into(),
-		})?;
-		Ok(Some(MoqJsonSnapshot {
-			value,
-			position: position.into(),
-		}))
+		MoqJsonValue::new(value)
 	}
 
 	/// Cancel all current and future `next()` and `latest()` calls.

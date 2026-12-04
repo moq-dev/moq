@@ -259,13 +259,11 @@ test("close ends a pending read", async () => {
 	const consumer = new Consumer<Value>({ track });
 	producer.update({ a: 1 }, key());
 	expect((await consumer.latest())?.value).toEqual({ a: 1 });
-	expect(consumer.position).toBeDefined();
 
 	const pending = [consumer.latest(), consumer.next()];
 	producer.update({ a: 2 }, key());
 	consumer.close();
 	expect(await Promise.all(pending)).toEqual([undefined, undefined]);
-	expect(consumer.position).toBeUndefined();
 	// The subscription the consumer owned is gone.
 	expect(track.demand().wanted.peek()).toBe(false);
 	expect(await consumer.latest()).toBeUndefined();
@@ -841,35 +839,10 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 			{ n: 3 },
 		]);
 		// Catching up through a backlog yields nothing from the group it fails in.
-		const latest = track([[snapshot, payload, delta]]);
-		expect(await drainLatest(latest)).toEqual([]);
-		expect(latest.position).toBeUndefined();
+		expect(await drainLatest(track([[snapshot, payload, delta]]))).toEqual([]);
 		// A malformed snapshot: the delta after it is not applied as a snapshot.
 		expect(await drain(track([[payload, delta]]))).toEqual([]);
 	}
-});
-
-test("closing from the schema ends the read and clears the position", async () => {
-	const track = new Track.Producer("test");
-	const producer = new Producer<{ n: number }>({ track });
-	const schema = z.pipe(
-		z.object({ n: z.number() }),
-		z.transform((value) => {
-			if (value.n === 2) consumer.close();
-			return value;
-		}),
-	);
-	const consumer = new Consumer({ track, schema });
-
-	producer.update({ n: 1 }, key());
-	expect((await consumer.next())?.value).toEqual({ n: 1 });
-	expect(consumer.position).toBeDefined();
-
-	producer.update({ n: 2 }, key());
-	const result = await consumer.latest();
-	expect(consumer.position).toBeUndefined();
-	expect(result).toBeUndefined();
-	producer.finish();
 });
 
 test("a value that fails the schema rejects the read", async () => {
@@ -941,11 +914,8 @@ test("a scale-less state reads back with its group's key", async () => {
 
 	const consumer = new Consumer<Value>({ track });
 	const at = Time.Timestamp.unscaled(7n);
-	expect(consumer.position).toBeUndefined();
 	expect(await consumer.next()).toEqual({ value: { a: 1, b: "x".repeat(64) }, at });
-	expect(consumer.position).toEqual({ group: 7n, frame: 0 });
 	expect(await consumer.next()).toEqual({ value: { a: 2, b: "x".repeat(64) }, at });
-	expect(consumer.position).toEqual({ group: 7n, frame: 1 });
 });
 
 // Each state carries the timestamp of the frame that produced it, snapshot or delta, so a caller can
@@ -971,7 +941,6 @@ test("each state reads back with its frame's timestamp", async () => {
 	const head = await latest.latest();
 	expect(head?.value.n).toBe(3);
 	expect(head?.at?.as(Time.Timescale.MILLI)).toBe(3_000);
-	expect(latest.position).toEqual({ group: 1_000n, frame: 2 });
 });
 
 // Mirrors the Rust `snapshot::Finished` doctest: the value `finish` returns takes no update, at

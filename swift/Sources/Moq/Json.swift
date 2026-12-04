@@ -85,18 +85,11 @@ extension Json {
     /// Read side of a JSON snapshot track (lossy latest-value). Iterating yields each state in
     /// order with its timestamp: `for try await state in json { ... }`. Every group a newer one
     /// supersedes is skipped; `latest()` skips to the newest state instead.
-    public final class SnapshotConsumer<Value: Decodable & Sendable>: AsyncSequence, @unchecked Sendable {
+    public final class SnapshotConsumer<Value: Decodable & Sendable>: AsyncSequence, Sendable {
         /// The decoded snapshot state emitted by this sequence.
         public typealias Element = Timed<Value>
 
         let ffi: MoqJsonSnapshotConsumer
-        private enum State {
-            case open(Position?)
-            case cancelled
-        }
-        // A read can finish decoding while another task cancels the consumer.
-        private let lock = NSLock()
-        private var state: State = .open(nil)
 
         /// Subscribe to the track `name` on `broadcast` and read it as a JSON snapshot track.
         /// The consumer owns its subscription, at `priority` (higher first) and `delay`; a read
@@ -113,50 +106,25 @@ extension Json {
             ffi = try MoqJsonSnapshotConsumer(broadcast: broadcast.ffi, name: name, config: config)
         }
 
-        /// The group and frame of the newest state yielded, or `nil` before a yield or after cancellation.
-        public func position() -> Position? {
-            lock.withLock {
-                guard case .open(let position) = state else { return nil }
-                return position
-            }
-        }
-
         /// The next state in order, or `nil` once the track ends or is closed.
         public func next() async throws -> Timed<Value>? {
-            try await read(latest: false)
+            try Timed(try await ffi.next())
         }
 
         /// Skip to the newest state, or wait for one; `nil` once the track ends or is closed.
         /// Skipped states are gone, and `next()` continues after this one.
         public func latest() async throws -> Timed<Value>? {
-            try await read(latest: true)
-        }
-
-        private func read(latest: Bool) async throws -> Timed<Value>? {
-            guard let snapshot = try await ffi.read(latest: latest) else { return nil }
-            let value = Timed<Value>(
-                value: try decodeJson(snapshot.value.value), timestamp: snapshot.value.timestamp)
-            lock.withLock {
-                guard case .open(let last) = state else { return }
-                let next = snapshot.position
-                // Concurrent reads can finish decoding in a different order.
-                if let last, (next.group, next.frame) <= (last.group, last.frame) {
-                    return
-                }
-                state = .open(next)
-            }
-            return value
+            try Timed(try await ffi.latest())
         }
 
         /// Cancel all current and future reads.
         public func cancel() {
-            lock.withLock { state = .cancelled }
             ffi.cancel()
         }
 
         /// Create an iterator that cancels native reads when iteration ends.
         public func makeAsyncIterator() -> AsyncThrowingStream<Timed<Value>, Swift.Error>.Iterator {
-            moqStream(cancel: { [self] in cancel() }) { [self] in
+            moqStream(cancel: { [ffi] in ffi.cancel() }) { [self] in
                 try await next()
             }.makeAsyncIterator()
         }

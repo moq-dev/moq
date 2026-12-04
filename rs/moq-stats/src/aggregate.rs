@@ -15,7 +15,6 @@ use std::time::Duration;
 use kio::clock::Instant;
 use kio::{Pending, Waiter};
 use moq_net::stats::{Presence, Traffic};
-use moq_net::track::Position;
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
@@ -784,7 +783,7 @@ struct Node<S: Shape> {
 	/// One re-resolution is allowed without a route, listing, or snapshot update.
 	retry_spent: bool,
 	/// The newest snapshot accepted from the last listed track read.
-	last_snapshot: Option<(Arc<str>, (Timestamp, Position))>,
+	last_snapshot: Option<(Arc<str>, Timestamp)>,
 	/// The announced path, relative to the announce cursor: what a re-resolve
 	/// after the reader ends requests again.
 	path: Path,
@@ -836,29 +835,32 @@ impl<S: Shape> Node<S> {
 	}
 
 	/// Accept a snapshot unless the same listed track already delivered a newer one.
+	///
+	/// The timestamp totally orders a stats track's snapshots: the producer
+	/// writes one frame per drain, drains are at least a millisecond apart, and
+	/// the timescale is milliseconds (see `produce.rs`).
 	fn observe_snapshot(
 		&mut self,
-		track: Option<(Arc<str>, Position)>,
+		track: Option<Arc<str>>,
 		frame: moq_json::Timed<S::Frame>,
 		retired: &mut S::Merged,
 	) -> bool {
-		if let Some((track, position)) = track {
-			let progress = (frame.at, position);
+		if let Some(track) = track {
 			match &mut self.last_snapshot {
 				Some((last_track, last)) if *last_track == track => {
 					// A retry can join behind our last snapshot. Applying older
-					// counters would fold them as a reset. Deltas can share a timestamp.
-					if progress < *last {
+					// counters would fold them as a reset.
+					if frame.at < *last {
 						return false;
 					}
-					// An exact replay can restore live gauges, without re-arming a retry.
-					if progress > *last {
-						*last = progress;
+					// A replay of the last snapshot can restore live gauges, without re-arming a retry.
+					if frame.at > *last {
+						*last = frame.at;
 						self.retry_spent = false;
 					}
 				}
 				last_snapshot => {
-					*last_snapshot = Some((track, progress));
+					*last_snapshot = Some((track, frame.at));
 					self.retry_spent = false;
 				}
 			}
@@ -1270,7 +1272,7 @@ fn advance<S: Shape>(
 			},
 			Reader::Active(reader) => match reader.consumer.poll_latest(waiter) {
 				Poll::Ready(Ok(Some(frame))) => {
-					let track = reader.listed_name.clone().zip(reader.consumer.position());
+					let track = reader.listed_name.clone();
 					changed |= node.observe_snapshot(track, frame, retired);
 				}
 				// The subscription ended: the serving session died (a failover to
@@ -1682,20 +1684,22 @@ mod tests {
 
 		lister.remove(broadcast::Kind::Track, name.clone()).unwrap();
 		lister.add(name, timed()).unwrap();
-		// The in-process route resumes its track on the second copy, which replays the same
-		// prefix. Only a new delta at that timestamp can re-arm the retry for the third copy.
-		for (stamp, values) in [
-			(0, &[(100, true), (120, true)][..]),
-			(0, &[(100, false), (120, false), (140, true)][..]),
-			(1, &[(160, true)][..]),
+		// The relist re-arms one retry. The in-process route resumes an aborted
+		// track itself, so refusing that resume is what ends the read and spends
+		// the retry. Each newer snapshot re-arms it for one more copy; a copy
+		// holding only replays earns none.
+		for values in [
+			&[(0, 100, true)][..],
+			&[(1, 120, true)][..],
+			&[(0, 100, false), (1, 120, true)][..],
 		] {
 			assert!(poll().is_pending());
 			let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) else {
-				panic!("expected a fresh subscription for the snapshot at {stamp}");
+				panic!("expected a fresh subscription for {values:?}");
 			};
 			let track = request.accept(timed());
 			let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
-			for &(bytes, yielded) in values {
+			for &(stamp, bytes, yielded) in values {
 				let mut bucket = Bucket::default();
 				bucket.paths.entry("acme/room".into()).or_default().publisher.bytes = bytes;
 				let frame = BucketFrame {
@@ -1716,7 +1720,17 @@ mod tests {
 			track
 				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 				.unwrap();
+			assert!(poll().is_pending());
+			let Poll::Ready(Ok(resume)) = requests.poll_requested_track(&waiter) else {
+				panic!("expected the route to resume {values:?}");
+			};
+			resume.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		}
+		assert!(poll().is_pending());
+		assert!(
+			requests.poll_requested_track(&waiter).is_pending(),
+			"a replay re-armed the retry"
+		);
 	}
 
 	#[test]
@@ -1797,15 +1811,14 @@ mod tests {
 			)
 		};
 		let mut totals = BTreeMap::new();
-		let at = |group, frame| Some((track.clone(), Position::new(group, frame)));
-		assert!(node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
+		let listed = || Some(track.clone());
+		assert!(node.observe_snapshot(listed(), snapshot(2, 120), &mut totals));
 		node.depart();
 		node.retry_spent = true;
-		assert!(!node.observe_snapshot(at(1, 0), snapshot(1, 100), &mut totals));
-		assert!(!node.observe_snapshot(at(2, 0), snapshot(2, 100), &mut totals));
-		assert!(node.observe_snapshot(at(2, 1), snapshot(2, 120), &mut totals));
+		assert!(!node.observe_snapshot(listed(), snapshot(1, 100), &mut totals));
+		assert!(node.observe_snapshot(listed(), snapshot(2, 120), &mut totals));
 		assert!(node.retry_spent);
-		assert!(node.observe_snapshot(at(2, 2), snapshot(2, 140), &mut totals));
+		assert!(node.observe_snapshot(listed(), snapshot(3, 140), &mut totals));
 		assert!(!node.retry_spent);
 		node.shape.contribute(&mut totals);
 		assert_eq!(totals[""].publisher.bytes, 140);

@@ -1603,7 +1603,6 @@ async fn json_snapshot_roundtrip() {
 		"the producer takes over the track"
 	);
 	let consumer = MoqJsonSnapshotConsumer::new(&broadcast.consume().unwrap(), "meta".into(), None).unwrap();
-	assert_eq!(consumer.position(), None);
 
 	for n in 1..=4 {
 		producer.update(format!(r#"{{"a":{n}}}"#), us(n * 1000)).unwrap();
@@ -1619,7 +1618,6 @@ async fn json_snapshot_roundtrip() {
 		serde_json::json!({ "a": 1 })
 	);
 	assert_eq!(micros(value.timestamp), 1000);
-	assert_eq!(consumer.position(), Some(MoqPosition { group: 1000, frame: 0 }));
 
 	let value = kio::clock::timeout(TIMEOUT, consumer.next())
 		.await
@@ -1643,7 +1641,6 @@ async fn json_snapshot_roundtrip() {
 		serde_json::json!({ "a": 4 })
 	);
 	assert_eq!(micros(value.timestamp), 4000);
-	assert_eq!(consumer.position(), Some(MoqPosition { group: 1000, frame: 3 }));
 
 	producer.finish().unwrap();
 	assert!(matches!(
@@ -1655,8 +1652,6 @@ async fn json_snapshot_roundtrip() {
 		.expect("timed out waiting for the end of the json snapshot")
 		.unwrap();
 	assert_eq!(end, None);
-	consumer.cancel();
-	assert_eq!(consumer.position(), None);
 }
 
 /// An idle snapshot producer restates its value in a fresh group once a join finds more deltas
