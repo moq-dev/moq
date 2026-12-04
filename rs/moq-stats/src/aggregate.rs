@@ -15,8 +15,7 @@ use std::time::Duration;
 use kio::clock::Instant;
 use kio::{Pending, Waiter};
 use moq_net::stats::{Presence, Traffic};
-use moq_net::track::Resolving;
-use moq_net::{Identity, Path, broadcast, origin};
+use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
 	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
@@ -749,7 +748,7 @@ enum Reader<F> {
 	Waiting,
 	/// Awaiting the subscription handshake: the reader has subscribed, and the
 	/// track's info resolving shows whether the track exists.
-	Subscribing(Box<moq_json::snapshot::Consumer<F>>, Box<Pending<Resolving>>),
+	Subscribing(Box<moq_json::snapshot::Consumer<F>>),
 	/// Reading frames. Boxed: the snapshot consumer dwarfs the other variants,
 	/// and one lives per node in a map.
 	Active(Box<moq_json::snapshot::Consumer<F>>),
@@ -759,13 +758,26 @@ enum Reader<F> {
 	Ended,
 }
 
+struct Listing {
+	tracks: broadcast::Tracks,
+	/// The newest offer since the last subscription.
+	offered: Option<Arc<str>>,
+	/// The subscribed name, while the listing still offers it.
+	subscribed: Option<Arc<str>>,
+	/// The initial inventory can replay on re-resolution. It stops being the
+	/// only evidence once the listing syncs or withdraws our subscribed name.
+	live: bool,
+}
+
 /// One node's reader plus what it contributes to the merged view.
 struct Node<S: Shape> {
 	reader: Reader<S::Frame>,
 	/// The resolved broadcast's track listing, for a [`Shape::LISTED`] track.
-	listing: Option<broadcast::Tracks>,
-	/// The track the listing offered since the reader last subscribed.
-	offered: Option<Arc<str>>,
+	listing: Option<Listing>,
+	/// One re-resolution is allowed without a route, listing, or snapshot update.
+	retry_spent: bool,
+	/// The newest snapshot accepted from the last listed track read.
+	last_snapshot: Option<(Arc<str>, Timestamp)>,
 	/// The announced path, relative to the announce cursor: what a re-resolve
 	/// after the reader ends requests again.
 	path: Path,
@@ -790,7 +802,24 @@ impl<S: Shape> Node<S> {
 	fn depart(&mut self) -> bool {
 		self.reader = Reader::Ended;
 		self.listing = None;
-		self.offered = None;
+		self.shape.depart()
+	}
+
+	/// Wait for another offer, or retry once when the failed track is still listed.
+	fn wait_after_end(&mut self, origin: &origin::Consumer, failed: bool) -> bool {
+		if failed
+			&& !self.retry_spent
+			&& self
+				.listing
+				.as_ref()
+				.is_some_and(|listing| listing.subscribed.is_some() && listing.offered.is_none())
+		{
+			self.retry_spent = true;
+			let changed = self.depart();
+			self.reader = resolve(origin, &self.path, self.identity.clone());
+			return changed;
+		}
+		self.reader = Reader::Waiting;
 		self.shape.depart()
 	}
 
@@ -1008,10 +1037,9 @@ impl<S: Shape> Merged<S> {
 		// A route update on a node already tracked (a reprice, or another route
 		// of the same identity) keeps the live reader: existing
 		// subscriptions survive it, and the reader re-resolves through
-		// the current best route the moment it actually ends. Only an ended
-		// node re-arms here, since a fresh route is new evidence that a
-		// re-resolve could succeed. A sticky contribution carries across the
-		// re-arm, holding the total until a fresh frame replaces it.
+		// the current best route the moment it actually ends. A fresh route
+		// also re-arms an ended node or one waiting after a failed retry. A sticky
+		// contribution holds the total until a fresh frame replaces it.
 		match self.nodes.entry(key) {
 			Entry::Occupied(mut entry) => {
 				let node = entry.get_mut();
@@ -1019,16 +1047,20 @@ impl<S: Shape> Merged<S> {
 				// is the first poll since the grace elapsed.
 				node.fold_expired(&mut self.retired, self.grace, kio::clock::now());
 				node.departed = None;
-				if matches!(node.reader, Reader::Ended) {
+				if matches!(node.reader, Reader::Ended) || (node.retry_spent && matches!(node.reader, Reader::Waiting))
+				{
+					changed |= node.depart();
 					node.reader = resolve(&self.origin, &node.path, node.identity.clone());
 				}
+				node.retry_spent = false;
 			}
 			Entry::Vacant(entry) => {
 				let identity = entry.key().1.clone();
 				entry.insert(Node {
 					reader: resolve(&self.origin, path, identity.clone()),
 					listing: None,
-					offered: None,
+					retry_spent: false,
+					last_snapshot: None,
 					identity,
 					path: path.clone(),
 					shape: S::default(),
@@ -1061,7 +1093,7 @@ fn advance<S: Shape>(
 	retired: &mut S::Merged,
 ) -> bool {
 	let mut changed = false;
-	// At most one re-resolve per call: a subscription that terminates
+	// Without a listing, at most one re-resolve per call: a subscription that terminates
 	// synchronously twice in a row is done, not failing over.
 	let mut rearmed = false;
 	loop {
@@ -1069,14 +1101,17 @@ fn advance<S: Shape>(
 		// ended subscribes again once the track's next identity is listed. A
 		// listing that ends took its broadcast with it.
 		while let Some(listing) = &mut node.listing {
-			match listing.poll_next(waiter) {
+			match listing.tracks.poll_next(waiter) {
 				Poll::Ready(Ok(Some(broadcast::TracksEvent::Added {
 					name: listed,
 					info: broadcast::Listed::Track(_),
 					..
 				}))) => {
 					if parse_bucket_track(&listed).is_some_and(|(bucket, _)| bucket.as_str() == name) {
-						node.offered = Some(listed);
+						listing.offered = Some(listed);
+						if listing.live {
+							node.retry_spent = false;
+						}
 					}
 				}
 				Poll::Ready(Ok(Some(
@@ -1091,11 +1126,16 @@ fn advance<S: Shape>(
 						..
 					},
 				))) => {
-					if node.offered.as_ref() == Some(&listed) {
-						node.offered = None;
+					if listing.offered.as_ref() == Some(&listed) {
+						listing.offered = None;
+					}
+					if listing.subscribed.as_ref() == Some(&listed) {
+						listing.subscribed = None;
+						listing.live = true;
 					}
 				}
-				// SYNCED, and datagram tracks: buckets are tracks of groups.
+				Poll::Ready(Ok(Some(broadcast::TracksEvent::Synced))) => listing.live = true,
+				// Datagram tracks: buckets are tracks of groups.
 				Poll::Ready(Ok(Some(_))) => {}
 				Poll::Ready(result) => {
 					if let Err(err) = result {
@@ -1110,9 +1150,13 @@ fn advance<S: Shape>(
 		match &mut node.reader {
 			Reader::Resolving(pending) => match pending.poll_ok(waiter) {
 				Poll::Ready(Ok(broadcast)) if S::LISTED => match broadcast.tracks() {
-					Ok(listing) => {
-						node.listing = Some(listing);
-						node.offered = None;
+					Ok(tracks) => {
+						node.listing = Some(Listing {
+							tracks,
+							offered: None,
+							subscribed: None,
+							live: false,
+						});
 						node.reader = Reader::Waiting;
 					}
 					Err(err) => {
@@ -1134,7 +1178,7 @@ fn advance<S: Shape>(
 				Poll::Pending => return changed,
 			},
 			Reader::Waiting => {
-				let Some(listing) = &node.listing else {
+				let Some(listing) = &mut node.listing else {
 					// The listing ended with the broadcast: re-resolve, as for a
 					// subscription that ended.
 					changed |= node.depart();
@@ -1145,38 +1189,46 @@ fn advance<S: Shape>(
 					node.reader = resolve(origin, &node.path, node.identity.clone());
 					continue;
 				};
-				let Some(offered) = node.offered.take() else {
+				let Some(offered) = listing.offered.take() else {
 					return changed;
 				};
-				match listing.broadcast().track(&offered) {
+				let track = listing.tracks.broadcast().track(&offered);
+				listing.subscribed = Some(offered);
+				match track {
 					Ok(track) => node.reader = subscribing(track, config),
 					Err(err) => {
 						tracing::debug!(?err, name, "stats: node missing track");
-						return changed | node.depart();
+						changed |= node.wait_after_end(origin, true);
 					}
 				}
 			}
-			Reader::Subscribing(_, pending) => match pending.poll_ok(waiter) {
+			Reader::Subscribing(reader) => match reader.poll_info(waiter) {
 				Poll::Ready(Ok(_)) => {
-					let Reader::Subscribing(reader, _) = std::mem::replace(&mut node.reader, Reader::Waiting) else {
+					let Reader::Subscribing(reader) = std::mem::replace(&mut node.reader, Reader::Waiting) else {
 						unreachable!("matched above");
 					};
 					node.reader = Reader::Active(reader);
 				}
-				// The listed identity ended before the subscription landed: wait for
-				// the next one.
-				Poll::Ready(Err(err)) if node.listing.is_some() => {
-					tracing::debug!(?err, name, "stats: node subscribe failed");
-					node.reader = Reader::Waiting;
-				}
 				Poll::Ready(Err(err)) => {
 					tracing::debug!(?err, name, "stats: node subscribe failed");
-					return changed | node.depart();
+					if node.listing.is_none() {
+						return changed | node.depart();
+					}
+					changed |= node.wait_after_end(origin, true);
 				}
 				Poll::Pending => return changed,
 			},
 			Reader::Active(reader) => match reader.poll_latest(waiter) {
 				Poll::Ready(Ok(Some(frame))) => {
+					if let Some(track) = node.listing.as_ref().and_then(|listing| listing.subscribed.as_ref())
+						&& node
+							.last_snapshot
+							.as_ref()
+							.is_none_or(|(last_track, at)| track != last_track || frame.at > *at)
+					{
+						node.last_snapshot = Some((track.clone(), frame.at));
+						node.retry_spent = false;
+					}
 					node.settle_adopted(&frame.value, retired);
 					node.observe(frame.value);
 					changed = true;
@@ -1184,18 +1236,17 @@ fn advance<S: Shape>(
 				// The subscription ended: the serving session died (a failover to
 				// an identical route delivers no announce update) or the track
 				// finished. Keep the last frame with its open pairs closed, then
-				// wait for the listing's next identity or, without a listing,
+				// follow the listing's offer or, without a listing,
 				// re-resolve through the current best route; an authoritative
 				// refusal on the way ends the node instead.
 				Poll::Ready(result @ (Ok(None) | Err(_))) => {
-					if let Err(err) = result {
+					if let Err(err) = &result {
 						// One bad node must not tear down the whole merged view;
 						// re-resolve just this node and keep folding the rest.
 						tracing::debug!(?err, name, "stats: node read error");
 					}
 					if node.listing.is_some() {
-						changed |= node.shape.depart();
-						node.reader = Reader::Waiting;
+						changed |= node.wait_after_end(origin, result.is_err());
 						continue;
 					}
 					// `depart` drops the dead reader before the re-request: our
@@ -1227,9 +1278,7 @@ fn subscribing<F: serde::de::DeserializeOwned>(
 	track: moq_net::track::Consumer,
 	config: &moq_json::snapshot::consumer::Config,
 ) -> Reader<F> {
-	// The reader subscribes first, so resolving the info rides on its subscription.
-	let reader = Box::new(moq_json::snapshot::Consumer::new(track.clone(), config.clone()));
-	Reader::Subscribing(reader, Box::new(track.info()))
+	Reader::Subscribing(Box::new(moq_json::snapshot::Consumer::new(track, config.clone())))
 }
 
 #[cfg(test)]
@@ -1535,6 +1584,85 @@ mod tests {
 				.append_group(Frame::new(at, b"not json".to_vec()))
 				.expect("append group");
 			group.finish().expect("close group");
+		}
+	}
+
+	#[kio::test]
+	async fn a_listed_subscribe_retries_once_until_relisted() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::task::{Wake, Waker};
+
+		struct Woken(AtomicBool);
+		impl Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::Relaxed);
+			}
+		}
+
+		let (origin, mut driver) = origin::Producer::new(origin::Config::default());
+		let identity = "node-a".parse().unwrap();
+		let source = origin
+			.route(
+				".stats/node/a",
+				origin::RouteOptions::default().with_identity(identity, 0),
+			)
+			.unwrap();
+		let mut requests = source.broadcast().requests();
+		let lister = requests.lister().unwrap();
+		let epoch = bucket_epoch();
+		let name = crate::bucket_track(Path::from_static("acme"), &epoch);
+		lister.add(name.clone(), timed()).unwrap();
+		lister.synced();
+
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
+		let mut traffic = traffic(&agg);
+		let woken = Arc::new(Woken(AtomicBool::new(false)));
+		let waiter = Waiter::new(Waker::from(woken.clone()));
+		// Run both halves of the in-process route until they have a frame or
+		// are waiting for the publisher. No time passes between attempts.
+		let mut poll = || loop {
+			woken.0.store(false, Ordering::Relaxed);
+			driver.poll(kio::clock::now(), &waiter).unwrap();
+			let frame = traffic.inner.poll_next(&waiter);
+			if frame.is_ready() || !woken.0.load(Ordering::Relaxed) {
+				break frame;
+			}
+		};
+		for attempt in 1..=2 {
+			assert!(poll().is_pending());
+			let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) else {
+				panic!("expected subscription attempt {attempt} to the listed track");
+			};
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		}
+		assert!(poll().is_pending());
+		assert!(requests.poll_requested_track(&waiter).is_pending(), "no third attempt");
+
+		lister.remove(broadcast::Kind::Track, name.clone()).unwrap();
+		lister.add(name, timed()).unwrap();
+		// Recover on a fresh listing, then on the same listing after each newer
+		// snapshot. The listing survives each abort of its served track copy.
+		for (stamp, bytes) in [(0, 100), (1, 120), (2, 140)] {
+			assert!(poll().is_pending());
+			let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) else {
+				panic!("expected a fresh subscription for the snapshot at {stamp}");
+			};
+			let track = request.accept(timed());
+			let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
+			let mut bucket = Bucket::default();
+			bucket.paths.entry("acme/room".into()).or_default().publisher.bytes = bytes;
+			let frame = BucketFrame {
+				epoch: epoch.clone(),
+				tiers: BTreeMap::from([(String::new(), bucket)]),
+			};
+			writer.update(&frame, Timestamp::from_millis(stamp).unwrap()).unwrap();
+			let Poll::Ready(Ok(Some(frame))) = poll() else {
+				panic!("expected the snapshot at {stamp}");
+			};
+			assert_eq!(publisher(&frame)["acme/room"].bytes, bytes);
+			track
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+				.unwrap();
 		}
 	}
 
