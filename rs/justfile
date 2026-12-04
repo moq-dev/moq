@@ -142,6 +142,7 @@ windows-test:
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
+    run just rs test -p moq-cli --bin moq --no-default-features --features capture -E 'test(=devices::tests::video_enumeration_after_wasapi)'
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
     finish
 
