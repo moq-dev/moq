@@ -849,6 +849,29 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 	}
 });
 
+test("closing from the schema ends the read and clears the position", async () => {
+	const track = new Track.Producer("test");
+	const producer = new Producer<{ n: number }>({ track });
+	const schema = z.pipe(
+		z.object({ n: z.number() }),
+		z.transform((value) => {
+			if (value.n === 2) consumer.close();
+			return value;
+		}),
+	);
+	const consumer = new Consumer({ track, schema });
+
+	producer.update({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 1 });
+	expect(consumer.position).toBeDefined();
+
+	producer.update({ n: 2 }, key());
+	const result = await consumer.latest();
+	expect(consumer.position).toBeUndefined();
+	expect(result).toBeUndefined();
+	producer.finish();
+});
+
 test("a value that fails the schema rejects the read", async () => {
 	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });

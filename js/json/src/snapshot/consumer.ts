@@ -175,6 +175,8 @@ export class Consumer<T> {
 
 			// Every group starts with a snapshot, so a frame has been applied to one by now.
 			const value = this.#decoder.decode() as T;
+			// A user schema can close the consumer while decoding.
+			if (this.#closed) return undefined;
 			this.#position = { group: group.start, frame: frame.index };
 			return { value, at: frame.timestamp };
 		}
