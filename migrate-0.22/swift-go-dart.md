@@ -341,7 +341,7 @@ Replace with:
 >
 > Keep the `*Route` reachable while the broadcast should stay announced: `Cancel()`, or the collector reclaiming it, retracts it, while `BroadcastProducer.Close()` ends both.
 >
-> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity}`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
+> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity}`, building `Identity` with `moq.NewStableIdentity(id, epoch)`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
 >
 > ```go
 > route, err := origin.Route("live/cam", moq.RouteOptions{Hidden: true})

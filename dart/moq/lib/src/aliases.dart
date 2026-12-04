@@ -161,8 +161,7 @@ typedef GroupConsumer = MoqGroupConsumer;
 /// The read side of a metadata subscription: yields a track's groups in arrival order, each frame as its header alone.
 typedef MetaConsumer = MoqMetaConsumer;
 
-/// One group of a metadata subscription, yielding frame headers without payloads.
-/// Call `index()` for the next frame's index.
+/// One group of a metadata subscription: yields its frames' headers, without their payloads.
 typedef MetaGroup = MoqMetaGroup;
 
 /// A datagram payload keyed by its timestamp.

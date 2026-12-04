@@ -111,6 +111,31 @@ func ExampleClient_Route() {
 	broadcast.Close()
 }
 
+// Publish a stream whose group starts continue across restarts.
+func ExampleNewStableIdentity() {
+	ctx := context.Background()
+
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	cam, err := moq.ParseIdentity("cam")
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Raise the epoch on each run, such as from a counter persisted across restarts.
+	var epoch uint64 = 7
+	identity := moq.NewStableIdentity(cam, epoch)
+
+	route, err := client.Route("me/cam", moq.RouteOptions{Identity: &identity})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer route.Cancel()
+}
+
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
