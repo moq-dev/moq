@@ -144,13 +144,15 @@ milestones (decided 2026-10-19, updated 2026-11-05, 2026-11-09, and 2026-12-04).
   into m2, and breaking API changes and all wire changes stay in m3. Then
   apply the prerequisite clamp to every sorted quest (publication and adoption
   follow-ups included) so no quest lands earlier than its latest `Required`
-  prerequisite, with one exception: any post-publication install or archive
-  proof (and its dependents) that verifies artifacts shipped by a breaking cut
+  prerequisite, with one exception: post-publication proofs whose artifacts
+  already shipped in the completed cut release into `m1` subject to their
+  remaining prerequisites, whereas any post-publication install or archive
+  proof (and its dependents) whose artifact still awaits a future breaking cut
   must never sit in `m3` (which `/quest/m4/cycle-cut.md` requires whole); keep
-  pre-publication checks in `m3` and place post-publication proofs in `m4`
-  requiring the cut that publishes their artifact (`/quest/m4/cycle-cut.md`
-  unless an earlier on-demand API cut ships it). Give each wire-only or
-  combined API+wire quest in m3 a `## Waiting` item for
+  pre-publication checks in `m3` and place future-cut post-publication proofs
+  in `m4` requiring the cut that publishes their artifact
+  (`/quest/m4/cycle-cut.md` unless an earlier on-demand API cut ships it). Give
+  each wire-only or combined API+wire quest in m3 a `## Waiting` item for
   `Maintainer: version.json phase = "wire"` so wire changes cannot land during
   `phase = "api"`. m4 keeps its quests as later-cycle work, and m5 stays the
   deferred bucket (no m6 is created). m1 is then internal work, m2 additive
@@ -158,9 +160,11 @@ milestones (decided 2026-10-19, updated 2026-11-05, 2026-11-09, and 2026-12-04).
 - Each later cycle cut that ends a cycle defaults remaining release-execution
   quests to m1's release epic, sorts m4's quests by kind into m1 (internal),
   m2 (additive public API), and m3 (breaking API and wire), clamps every sorted
-  quest so none lands earlier than its latest `Required` prerequisite (keeping
-  post-publication artifact proofs whose prerequisites sit in `m3` out of `m3`
-  and behind the cut that ships their artifact in `m4`), gives every wire-only
+  quest so none lands earlier than its latest `Required` prerequisite
+  (releasing proofs whose artifacts shipped in the completed cut into `m1`
+  subject to their remaining prerequisites, while keeping post-publication
+  proofs whose artifacts still await a future breaking cut out of `m3` and
+  behind the cut that ships their artifact in `m4`), gives every wire-only
   or combined API+wire quest in m3 a `## Waiting` item for `version.json`
   `phase = "wire"`, leaves m4 empty for the next later cycle (other than
   `/quest/m4/cycle-cut.md` and any post-cut artifact proofs gated on it), and
