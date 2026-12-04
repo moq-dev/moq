@@ -6867,7 +6867,9 @@ impl Producer {
 			false => TailState::Local,
 		};
 		match std::mem::take(&mut state.outcome) {
-			Outcome::Open => state.refuse_dropped_past(end).and_then(|()| state.declare(end, tail, false)),
+			Outcome::Open => state
+				.refuse_dropped_past(end)
+				.and_then(|()| state.declare(end, tail, false)),
 			Outcome::Ending(declared) if declared.at == end => {
 				state.outcome = Outcome::Ending(declared);
 				Ok(())
