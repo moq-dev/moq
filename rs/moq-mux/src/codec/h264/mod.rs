@@ -175,42 +175,29 @@ impl Sps {
 			return Err(Error::SpsTooShort);
 		}
 		let sps = read_sps(nal).ok_or(Error::SpsParse)?;
-		// kodecs-h264 refuses a crop that leaves nothing visible.
-		let visible = sps.visible_rectangle();
-		let (coded_width, coded_height) = (visible.max.x - visible.min.x, visible.max.y - visible.min.y);
-		let constraints = [
-			sps.constraint_set0_flag,
-			sps.constraint_set1_flag,
-			sps.constraint_set2_flag,
-			sps.constraint_set3_flag,
-			sps.constraint_set4_flag,
-			sps.constraint_set5_flag,
-		];
 		Ok(Self {
-			profile: sps.profile_idc,
+			profile: sps.profile.value(),
 			// constraint_set0..5_flag; the two reserved bits after them stay clear.
-			constraints: constraints
-				.iter()
-				.enumerate()
-				.fold(0, |bits, (i, &set)| bits | u8::from(set) << (7 - i)),
-			level: sps.level_idc,
-			coded_width,
-			coded_height,
+			constraints: sps.constraint_flags & 0xfc,
+			level: sps.level.value(),
+			// Cropped, and kodecs-h264 refuses a crop that leaves nothing visible.
+			coded_width: sps.width,
+			coded_height: sps.height,
 		})
 	}
 }
 
 /// Parse an SPS NAL unit (header included), `None` when it is malformed.
 ///
-/// kodecs-h264 refuses the whole SPS when its VUI is cut short or breaks a constraint, but the codec
-/// string and coded size only need the fields before it. So a refused SPS is read again without
-/// its VUI, and declares nothing the VUI would have.
-fn read_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
-	kodecs_h264::Sps::parse(nal).ok().or_else(|| {
-		let sps = kodecs_h264::Sps::parse_without_vui(nal).ok()?;
-		tracing::debug!("H.264 SPS VUI refused; using the SPS without it");
-		Some(sps)
-	})
+/// [`kodecs_h264::SpsMetadata`] reads any SPS, interlaced and outside the decoder's scope
+/// included, and keeps the fields before a VUI it refuses, which then declares nothing.
+fn read_sps(nal: &[u8]) -> Option<kodecs_h264::SpsMetadata> {
+	// The caller already holds the whole unit, so its size needs no budget here.
+	let sps = kodecs_h264::SpsMetadata::parse(nal, usize::MAX).ok()?;
+	if let Err(err) = &sps.vui {
+		tracing::debug!(%err, "H.264 SPS VUI refused; using the SPS without it");
+	}
+	Some(sps)
 }
 
 /// The reordering an SPS NAL unit declares in its VUI: `max_num_reorder_frames` from the
@@ -232,7 +219,7 @@ pub(crate) fn sps_hrd(nal: &[u8]) -> Option<crate::codec::video::Hrd> {
 
 /// Whether an SPS NAL unit codes field pictures or field macroblock pairs (`frame_mbs_only_flag` 0).
 pub(crate) fn sps_interlaced(nal: &[u8]) -> Option<bool> {
-	Some(!read_sps(nal)?.frame_mbs_only_flag)
+	Some(!read_sps(nal)?.frame_mbs_only)
 }
 
 /// What an SPS VUI declares about picture timing, sample shape, and colour.
@@ -253,50 +240,44 @@ struct Vui {
 
 impl Vui {
 	/// Read the VUI of a parsed SPS (ITU-T H.264 E.1.1), `None` when it carries none.
-	fn new(sps: &kodecs_h264::Sps) -> Option<Self> {
-		if !sps.vui_parameters_present_flag {
-			return None;
-		}
-		let vui = &sps.vui_parameters;
+	fn new(sps: &kodecs_h264::SpsMetadata) -> Option<Self> {
+		let vui = sps.vui.as_ref().ok()?.as_ref()?;
 		// Table E-1: 255 is Extended_SAR, and the rest are predefined or unspecified.
-		let sample_aspect = match vui.aspect_ratio_idc {
-			_ if !vui.aspect_ratio_info_present_flag => None,
+		let sample_aspect = vui.aspect_ratio.and_then(|aspect| match aspect.idc {
 			// E.2.1: a zero in either makes the ratio unspecified.
-			255 if vui.sar_width != 0 && vui.sar_height != 0 => {
-				Some((u32::from(vui.sar_width), u32::from(vui.sar_height)))
+			255 if aspect.sar_width != 0 && aspect.sar_height != 0 => {
+				Some((u32::from(aspect.sar_width), u32::from(aspect.sar_height)))
 			}
 			255 => None,
 			idc => crate::codec::video::sample_aspect(idc),
-		};
-		let color = vui.video_signal_type_present_flag.then_some(()).and_then(|()| {
-			let (primaries, transfer, matrix) = match vui.colour_description_present_flag {
-				true => (
-					vui.colour_primaries,
-					vui.transfer_characteristics,
-					vui.matrix_coefficients,
-				),
-				false => (2, 2, 2),
-			};
-			crate::codec::color::cicp(primaries, transfer, matrix, Some(vui.video_full_range_flag))
+		});
+		let color = vui.video_signal.and_then(|signal| {
+			let (primaries, transfer, matrix) = signal
+				.colour
+				.map_or((2, 2, 2), |colour| (colour.primaries, colour.transfer, colour.matrix));
+			crate::codec::color::cicp(primaries, transfer, matrix, Some(signal.full_range))
 		});
 		// With a fixed rate, a frame lasts two ticks (E.2.1).
-		let period = (vui.timing_info_present_flag && vui.fixed_frame_rate_flag)
-			.then(|| (2 * u64::from(vui.num_units_in_tick), u64::from(vui.time_scale)));
+		let period = vui
+			.timing
+			.filter(|timing| timing.fixed_frame_rate)
+			.map(|timing| (2 * u64::from(timing.num_units_in_tick), u64::from(timing.time_scale)));
 		// The last schedule is the one a decoder conforms to (E.2.2).
-		let hrd = vui.nal_hrd_parameters_present_flag.then(|| {
-			let hrd = &vui.nal_hrd_parameters;
-			let last = usize::from(hrd.cpb_cnt_minus1);
-			crate::codec::video::Hrd {
-				bit_rate: (u64::from(hrd.bit_rate_value_minus1[last]) + 1) << (6 + hrd.bit_rate_scale),
-				cpb_size: (u64::from(hrd.cpb_size_value_minus1[last]) + 1) << (4 + hrd.cpb_size_scale),
-			}
+		let hrd = vui.nal_hrd.as_ref().and_then(|hrd| {
+			let last = hrd.cpbs.last()?;
+			Some(crate::codec::video::Hrd {
+				bit_rate: (u64::from(last.bit_rate_value_minus1) + 1) << (6 + hrd.bit_rate_scale),
+				cpb_size: (u64::from(last.cpb_size_value_minus1) + 1) << (4 + hrd.cpb_size_scale),
+			})
 		});
 		Some(Self {
 			sample_aspect,
 			color,
-			frame_only: sps.frame_mbs_only_flag,
+			frame_only: sps.frame_mbs_only,
 			period,
-			depth: vui.bitstream_restriction_flag.then_some(vui.max_num_reorder_frames),
+			depth: vui
+				.restriction
+				.map(|restriction| u32::from(restriction.max_num_reorder_frames)),
 			hrd,
 		})
 	}
@@ -735,7 +716,7 @@ mod tests {
 			0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07, 0xd0, 0x00,
 			0x01, 0xd4, 0xc0, 0x80,
 		];
-		assert!(kodecs_h264::Sps::parse(sps).is_err());
+		assert!(kodecs_h264::SpsMetadata::parse(sps, usize::MAX).unwrap().vui.is_err());
 		let parsed = Sps::parse(sps).unwrap();
 		assert_eq!((parsed.profile, parsed.constraints, parsed.level), (0x42, 0xc0, 0x1f));
 		assert_eq!((parsed.coded_width, parsed.coded_height), (1280, 720));

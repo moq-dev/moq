@@ -179,33 +179,27 @@ impl Sps {
 	}
 }
 
-/// Refuse `field` unless `valid`.
-fn ensure(valid: bool, field: &'static str) -> ReadResult<()> {
-	match valid {
-		true => Ok(()),
-		false => Err(kodecs_h264::Error::Invalid(field)),
-	}
-}
-
 /// Read `sps_seq_parameter_set_id` from an SPS RBSP (the payload after the NAL header) in layer
 /// `layer`, whose `nuh_layer_id` picks the layout (F.7.3.2.2.1).
 pub(crate) fn id(r: &mut BitReader<'_>, layer: u8) -> ReadResult<u32> {
 	r.skip_bits(4)?;
-	let max_sub_layers_minus1 = r.read_bits::<u8>(3)?;
+	let max_sub_layers_minus1 = r.read_bits(3)? as u8;
 	// MultiLayerExtSpsFlag: an enhancement layer's SPS that inherits its profile_tier_level.
 	if layer > 0 && max_sub_layers_minus1 == 7 {
-		return r.read_ue::<u32>();
+		return r.read_ue_max(15);
 	}
 	r.skip_bits(1)?;
 	r.skip_bits(96)?; // the general profile's 88 bits and general_level_idc
 	skip_sub_layers(r, max_sub_layers_minus1)?;
-	r.read_ue::<u32>()
+	r.read_ue_max(15)
 }
 
 /// Skip the sub-layer half of profile_tier_level (7.3.3), which follows `general_level_idc`.
 fn skip_sub_layers(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> ReadResult<()> {
 	// 7.4.3.2.1: at most 7 sub-layers.
-	ensure(max_sub_layers_minus1 <= 6, "sps_max_sub_layers_minus1")?;
+	if max_sub_layers_minus1 > 6 {
+		return Err(kodecs_h264::Error::Range);
+	}
 	let sub_layers = usize::from(max_sub_layers_minus1);
 	let mut present = [(false, false); 6];
 	for flags in &mut present[..sub_layers] {
@@ -281,6 +275,11 @@ mod tests {
 
 	/// The id peek agrees with the parser, and reads an enhancement layer's SPS that inherits its
 	/// profile_tier_level, whose id follows `sps_ext_or_max_sub_layers_minus1`.
+	fn read_id(nal: &[u8], layer: u8) -> ReadResult<u32> {
+		let rbsp = crate::codec::annexb::rbsp_prefix(nal, 2);
+		id(&mut BitReader::new(&rbsp)?, layer)
+	}
+
 	#[test]
 	fn ids() {
 		for nal in [
@@ -292,11 +291,11 @@ mod tests {
 			fixtures::MV_SPS,
 		] {
 			let sps = Sps::parse(nal).unwrap();
-			let id = id(&mut crate::codec::annexb::rbsp(nal, 2), 0).unwrap();
+			let id = read_id(nal, 0).unwrap();
 			assert_eq!(id, u32::from(sps.sps.seq_parameter_set_id));
 		}
 		let nal = fixtures::MV_SPS_LAYER1;
-		assert_eq!(id(&mut crate::codec::annexb::rbsp(nal, 2), 1).unwrap(), 1);
-		assert!(id(&mut crate::codec::annexb::rbsp(nal, 2), 0).is_err());
+		assert_eq!(read_id(nal, 1).unwrap(), 1);
+		assert!(read_id(nal, 0).is_err());
 	}
 }

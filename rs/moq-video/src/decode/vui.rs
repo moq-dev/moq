@@ -66,24 +66,25 @@ fn h264(nal: &[u8]) -> Option<Option<Color>> {
 	if nal.first()? & 0x9f != 7 {
 		return None;
 	}
-	let Ok(sps) = kodecs_h264::Sps::parse(nal) else {
+	// The decoder already holds the whole unit, so it needs no budget here.
+	let Ok(kodecs_h264::SpsMetadata {
+		vui: Ok(vui),
+		width,
+		height,
+		..
+	}) = kodecs_h264::SpsMetadata::parse(nal, usize::MAX)
+	else {
 		return Some(None);
 	};
-	let visible = sps.visible_rectangle();
 	// Absent, the range flag is 0 (limited) and the description unspecified (E.2.1).
-	let vui = &sps.vui_parameters;
-	let signal = sps.vui_parameters_present_flag && vui.video_signal_type_present_flag;
-	let range = range(signal && vui.video_full_range_flag);
-	let codes = (signal && vui.colour_description_present_flag).then_some(CodePoints {
-		primaries: vui.colour_primaries,
-		transfer: vui.transfer_characteristics,
-		matrix: vui.matrix_coefficients,
+	let signal = vui.and_then(|vui| vui.video_signal);
+	let range = range(signal.is_some_and(|signal| signal.full_range));
+	let codes = signal.and_then(|signal| signal.colour).map(|colour| CodePoints {
+		primaries: colour.primaries,
+		transfer: colour.transfer,
+		matrix: colour.matrix,
 	});
-	Some(Color::from_code_points(
-		codes,
-		range,
-		Size::new(visible.max.x - visible.min.x, visible.max.y - visible.min.y),
-	))
+	Some(Color::from_code_points(codes, range, Size::new(width, height)))
 }
 
 fn h265(nal: &[u8]) -> Option<Option<Color>> {
