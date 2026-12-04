@@ -118,9 +118,9 @@ pub(crate) struct MediaFoundation {
 
 /// Where the MFT stands.
 enum Phase {
-	/// Not configured yet: that happens on the first frame, since the
-	/// Direct3D11 device to bind (for zero-copy texture input) comes from the
-	/// frame itself.
+	/// Codec settings and output type set at open, to check the size: the rest
+	/// happens on the first frame, since the Direct3D11 device to bind (for
+	/// zero-copy texture input) comes from the frame itself.
 	Unstarted,
 	Streaming(Stream),
 	/// The MFT failed to start, drain, or restart, so it takes no more frames.
@@ -172,15 +172,7 @@ impl MediaFoundation {
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
 		let rate = Rate::probe(&codec_api);
 
-		tracing::info!(
-			encoder = NAME,
-			codec = format.label,
-			width = config.width,
-			height = config.height,
-			%rate,
-			"opened encoder"
-		);
-		Ok(Box::new(Self {
+		let encoder = Self {
 			transform,
 			events,
 			codec_api,
@@ -199,7 +191,26 @@ impl MediaFoundation {
 			ready: VecDeque::new(),
 			_manager: None,
 			_com: com,
-		}))
+		};
+		// Set the output type now so a size the MFT refuses (NVIDIA's refuses
+		// 144x144 and smaller) fails here, where `Backend::Auto` can still
+		// fall back, rather than at the first frame. `MFT_SET_TYPE_TEST_ONLY` is
+		// no substitute: NVIDIA's MFT passes the test and refuses the real call.
+		// The first frame sets both types again, after a texture binds its
+		// Direct3D11 device, which can change what the MFT takes. The codec
+		// settings go first: an MFT reads them when its output type is set.
+		encoder.configure_codec_api()?;
+		encoder.set_output_type()?;
+
+		tracing::info!(
+			encoder = NAME,
+			codec = format.label,
+			width = config.width,
+			height = config.height,
+			%rate,
+			"opened encoder"
+		);
+		Ok(Box::new(encoder))
 	}
 
 	/// One-time configuration, deferred to the first frame so a texture frame can
@@ -222,7 +233,6 @@ impl MediaFoundation {
 			self._manager = Some(manager);
 		}
 
-		self.configure_codec_api()?;
 		self.set_output_type()?;
 		self.set_input_type()?;
 		let output = self.read_output_info()?;
@@ -1106,6 +1116,22 @@ mod tests {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
 		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+	}
+
+	/// `Auto` encodes a size the MFT refuses (NVIDIA's refuses 64x48), which
+	/// takes the MFT refusing it at open so OpenH264 can take over.
+	#[cfg(feature = "openh264")]
+	#[test]
+	fn auto_encodes_a_refused_size() {
+		let size = crate::Size::new(64, 48);
+		let config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
+		let mut encoded = encoder.encode_all(&frame).unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		eprintln!("{size} encoded by {}", encoder.name());
+		assert!(!encoded.is_empty());
 	}
 
 	/// Reports how many encode calls hand out their own frame's access unit,
