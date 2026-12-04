@@ -19,7 +19,8 @@ pub struct Config {
 	/// Unset, the group budget is the only bound: a group holds at most
 	/// 32 MiB, compressed or not, so the
 	/// reconstructed value costs no more than that. Set it to hold a smaller document, at the cost
-	/// of re-measuring the value after every delta.
+	/// of re-measuring the value after every delta. A [`Consumer`] skips a group that exceeds it,
+	/// like any frame that fails to decode, logging a warning.
 	pub max_size: Option<usize>,
 
 	/// Delivery priority of the consumer's subscription, higher first, as
@@ -110,7 +111,9 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// Get the newest state and its timestamp, discarding superseded groups and intermediate yields.
 	///
 	/// Frames inside the newest group are still decoded in order. What this skips is gone;
-	/// a subsequent `next` resumes after it. On a scale-less track `at` is the group key.
+	/// a subsequent `next` resumes after it. On a scale-less track `at` is the group key. A frame
+	/// that fails to decode drops its whole group, frames already applied included, and the read
+	/// waits for the next snapshot.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_latest(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		self.poll_read(waiter, true)
@@ -147,6 +150,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 				Poll::Ready(Ok(Some(frame))) => {
 					// A frame that fails to decode leaves no base for the rest of its group: drop
 					// it and resync from the next group's snapshot, yielding nothing from this one.
+					// Unlike a lost group, the decoder has already discarded the state before it.
 					let start = group.start;
 					if let Err(err) = self.apply(&frame.payload) {
 						tracing::warn!(track = self.name, group = start, error = ?err,

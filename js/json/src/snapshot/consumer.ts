@@ -78,7 +78,8 @@ export class Consumer<T> {
 	 * last: a late joiner (or any consumer that has fallen behind) catches up to the head in one
 	 * step instead of replaying every superseded state. Frames are still decoded in order (the
 	 * merge patches are sequential); only the per-frame yield is skipped. Blocks
-	 * when nothing newer than the last yield has arrived.
+	 * when nothing newer than the last yield has arrived. A frame that fails to decode drops its
+	 * whole group, frames already applied included, and the read waits for the next snapshot.
 	 */
 	latest(): Promise<Timed<T> | undefined> {
 		return this.#queue(true);
@@ -160,7 +161,8 @@ export class Consumer<T> {
 					if (!applied) break;
 					frame = more;
 				}
-				// A frame that failed to decode left no state to yield; resync from the next group.
+				// A frame that failed to decode left no state to yield (unlike a lost group, the
+				// decoder already cleared it); resync from the next group.
 				if (!applied) continue;
 			}
 
