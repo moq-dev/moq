@@ -230,6 +230,18 @@ async fn peer_node_matches_the_unpinned_session() {
 		let edge = produce_declaring(hop(2));
 		let link = dial(version, &dialer, &edge).await;
 		assert_eq!(link.declared, Some(node(1)), "{version:?}: no node declared");
+		// Each end declares its node, so a session reporting the peer's declared id in
+		// place of the one it assigned shows here, whatever the routes then agree on.
+		assert_ne!(
+			link.client.peer_node(),
+			node(2),
+			"{version:?}: the dialer reports the declared node"
+		);
+		assert_ne!(
+			link.server.peer_node(),
+			node(1),
+			"{version:?}: the edge reports the declared node"
+		);
 
 		let _from_edge = edge
 			.route("from-edge", moq_net::origin::RouteOptions::default())
