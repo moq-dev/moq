@@ -136,6 +136,11 @@ class StreamProducer:
         self._inner.finish()
 
 
+@dataclass
+class _SnapshotCursor:
+    position: tuple[int, int] | None = None
+
+
 class SnapshotConsumer(_Stream[Timed]):
     """Async iterator over a JSON snapshot track, yielding each state in order (lossy).
 
@@ -160,23 +165,38 @@ class SnapshotConsumer(_Stream[Timed]):
     ) -> None:
         config = MoqJsonSnapshotConsumerConfig(priority=priority, delay=delay)
         self._inner = MoqJsonSnapshotConsumer(broadcast._inner, name, config)
+        self._cursor: _SnapshotCursor | None = _SnapshotCursor()
 
     def position(self) -> Position | None:
         """The group and frame of the last state yielded, or ``None`` before a yield or after cancellation."""
-        return self._inner.position()
+        cursor = self._cursor
+        if cursor is None or cursor.position is None:
+            return None
+        group, frame = cursor.position
+        return Position(group=group, frame=frame)
 
     async def _next(self) -> Timed | None:
-        return Timed._from_ffi(await self._inner.next())
+        return await self._read(latest=False)
 
     async def latest(self) -> Timed | None:
         """Skip to the newest state, or wait for one. ``None`` once the track ends.
 
         Skipped states are gone; iteration continues after this one.
         """
-        return Timed._from_ffi(await self._inner.latest())
+        return await self._read(latest=True)
+
+    async def _read(self, *, latest: bool) -> Timed | None:
+        snapshot = await self._inner.read(latest)
+        if snapshot is None:
+            return None
+        value = Timed._from_ffi(snapshot.value)
+        if self._cursor is not None:
+            self._cursor.position = (snapshot.position.group, snapshot.position.frame)
+        return value
 
     def cancel(self) -> None:
         """Cancel all current and future reads."""
+        self._cursor = None
         self._inner.cancel()
 
 

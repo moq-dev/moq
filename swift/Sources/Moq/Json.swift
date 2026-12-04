@@ -113,7 +113,7 @@ extension Json {
             ffi = try MoqJsonSnapshotConsumer(broadcast: broadcast.ffi, name: name, config: config)
         }
 
-        /// The group and frame of the last state yielded, or `nil` before a yield or after cancellation.
+        /// The group and frame of the newest state yielded, or `nil` before a yield or after cancellation.
         public func position() -> Position? {
             lock.withLock {
                 guard case .open(let position) = state else { return nil }
@@ -137,9 +137,13 @@ extension Json {
             let value = Timed<Value>(
                 value: try decodeJson(snapshot.value.value), timestamp: snapshot.value.timestamp)
             lock.withLock {
-                if case .open = state {
-                    state = .open(snapshot.position)
+                guard case .open(let last) = state else { return }
+                let next = snapshot.position
+                // Concurrent reads can finish decoding in a different order.
+                if let last, (next.group, next.frame) <= (last.group, last.frame) {
+                    return
                 }
+                state = .open(next)
             }
             return value
         }

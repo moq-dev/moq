@@ -807,6 +807,46 @@ async def test_json_snapshot_roundtrip():
     assert await asyncio.wait_for(consumer.latest(), timeout=5.0) is None
 
 
+async def test_json_snapshot_position_after_cancelled_read(monkeypatch):
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000))
+    producer = moq.json.SnapshotProducer(broadcast, track)
+    consumer = moq.json.SnapshotConsumer(broadcast.consume(), "status")
+    producer.update({"viewers": 1}, moq.Timestamp(0, 1_000))
+    assert (await anext(consumer)).value == {"viewers": 1}
+    assert consumer.position() == moq.Position(group=0, frame=0)
+
+    producer.update({"viewers": 2}, moq.Timestamp(1, 1_000))
+    completed = asyncio.Event()
+
+    def suspend_return(native):
+        async def read(*args):
+            value = await native(*args)
+            completed.set()
+            await asyncio.Future[None]()
+            return value
+
+        return read
+
+    with monkeypatch.context() as patch:
+        ffi = moq_ffi.MoqJsonSnapshotConsumer
+        patch.setattr(ffi, "next", suspend_return(ffi.next))
+        patch.setattr(ffi, "read", suspend_return(ffi.read))
+        pending = asyncio.create_task(anext(consumer))
+        await asyncio.wait_for(completed.wait(), timeout=5.0)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    assert consumer.position() == moq.Position(group=0, frame=0)
+    producer.update({"viewers": 3}, moq.Timestamp(2, 1_000))
+    assert await consumer.latest() == moq.json.Timed({"viewers": 3}, moq.Timestamp(2, 1_000))
+    assert consumer.position() == moq.Position(group=0, frame=2)
+    consumer.cancel()
+    assert consumer.position() is None
+    producer.finish()
+
+
 async def test_json_stream_roundtrip():
     broadcast = moq.BroadcastProducer()
     producer = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", moq.TrackInfo(timescale=1_000)))

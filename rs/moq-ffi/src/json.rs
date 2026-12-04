@@ -294,7 +294,9 @@ impl MoqJsonSnapshotConsumer {
 		}))
 	}
 
-	/// The group and frame of the last state yielded, or `None` before a yield or after cancellation.
+	/// The group and frame of the last state read by the native consumer, or `None`
+	/// before a read or after cancellation. Use [`Self::read`] to get the position
+	/// paired with the returned value even when calls overlap or a binding drops a result.
 	pub fn position(&self) -> Option<MoqPosition> {
 		self.reads
 			.peek(moq_json::snapshot::Consumer::position)

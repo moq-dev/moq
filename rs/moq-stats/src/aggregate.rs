@@ -814,6 +814,7 @@ impl<S: Shape> Node<S> {
 
 	/// Wait for another offer, or retry once when the failed track is still listed.
 	fn wait_after_end(&mut self, origin: &origin::Consumer, failed: bool) -> bool {
+		self.reader = Reader::Waiting;
 		if failed
 			&& !self.retry_spent
 			&& self
@@ -822,11 +823,10 @@ impl<S: Shape> Node<S> {
 				.is_some_and(|listing| listing.subscribed.is_some() && listing.offered.is_none())
 		{
 			self.retry_spent = true;
-			let changed = self.depart();
+			// Keep watching for new offers while the retry resolves. Only a new
+			// listing replaces the old one, which can outlive a refused request.
 			self.reader = resolve(origin, &self.path, self.identity.clone());
-			return changed;
 		}
-		self.reader = Reader::Waiting;
 		self.shape.depart()
 	}
 
@@ -1189,9 +1189,12 @@ fn advance<S: Shape>(
 		}
 
 		match &mut node.reader {
-			Reader::Resolving(pending) => match pending.poll_ok(waiter) {
-				Poll::Ready(Ok(broadcast)) if S::LISTED => match broadcast.tracks() {
-					Ok(tracks) => {
+			Reader::Resolving(pending) if S::LISTED => {
+				match pending
+					.poll_ok(waiter)
+					.map(|result| result.and_then(|broadcast| broadcast.tracks()))
+				{
+					Poll::Ready(Ok(tracks)) => {
 						node.listing = Some(Listing {
 							tracks,
 							offered: None,
@@ -1200,11 +1203,17 @@ fn advance<S: Shape>(
 						});
 						node.reader = Reader::Waiting;
 					}
-					Err(err) => {
-						tracing::debug!(?err, name, "stats: node listing refused");
-						return changed | node.depart();
+					Poll::Ready(Err(err)) => {
+						tracing::debug!(?err, name, "stats: node listing unavailable");
+						if node.listing.is_none() {
+							return changed | node.depart();
+						}
+						node.reader = Reader::Waiting;
 					}
-				},
+					Poll::Pending => return changed,
+				}
+			}
+			Reader::Resolving(pending) => match pending.poll_ok(waiter) {
 				Poll::Ready(Ok(broadcast)) => match broadcast.track(name) {
 					Ok(track) => node.reader = subscribing(track, config, None),
 					Err(err) => {
@@ -1708,6 +1717,57 @@ mod tests {
 				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 				.unwrap();
 		}
+	}
+
+	#[test]
+	fn a_failed_retry_keeps_the_live_listing() {
+		// The old broadcast may still be listing while a new route can't serve the path.
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let old = broadcast::Producer::new(broadcast::Info::default());
+		let mut requests = old.requests();
+		let lister = requests.lister().unwrap();
+		let bucket = Path::from_static("acme");
+		let track: Arc<str> = crate::bucket_track(bucket, &bucket_epoch()).into();
+		lister.add(track.clone(), timed()).unwrap();
+		lister.synced();
+		let mut tracks = old.consume().tracks().unwrap();
+		let waiter = Waiter::noop();
+		assert!(matches!(
+			tracks.poll_next(&waiter),
+			Poll::Ready(Ok(Some(broadcast::TracksEvent::Added { .. })))
+		));
+		assert!(matches!(
+			tracks.poll_next(&waiter),
+			Poll::Ready(Ok(Some(broadcast::TracksEvent::Synced)))
+		));
+
+		let mut node = Node {
+			reader: Reader::Waiting,
+			listing: Some(Listing {
+				tracks,
+				offered: None,
+				subscribed: Some(track.clone()),
+				live: true,
+			}),
+			retry_spent: false,
+			last_snapshot: None,
+			path: Path::from_static(".stats/node/a"),
+			identity: "a".parse().unwrap(),
+			shape: Bucketed::default(),
+			departed: None,
+			adopted: false,
+		};
+		let origin = origin.consume();
+		let config = Default::default();
+		let mut totals = BTreeMap::new();
+		node.wait_after_end(&origin, true);
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(matches!(node.reader, Reader::Waiting));
+
+		lister.remove(broadcast::Kind::Track, track.clone()).unwrap();
+		lister.add(track, timed()).unwrap();
+		advance(&mut node, &origin, &config, "acme", &waiter, &mut totals);
+		assert!(requests.poll_requested_track(&waiter).is_ready());
 	}
 
 	#[test]

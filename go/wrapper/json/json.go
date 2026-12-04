@@ -19,6 +19,7 @@ import (
 	stdjson "encoding/json"
 	"fmt"
 	"iter"
+	"sync"
 	"time"
 
 	"moq.dev/moq"
@@ -167,6 +168,13 @@ func timed(value *ffi.MoqJsonValue) *Timed {
 // SnapshotConsumer receives each reconstructed JSON state.
 type SnapshotConsumer struct {
 	inner *ffi.MoqJsonSnapshotConsumer
+	mu    sync.Mutex
+	// Cancel clears cursor so a read already returning cannot publish a position.
+	cursor *snapshotCursor
+}
+
+type snapshotCursor struct {
+	position *moq.Position
 }
 
 // SnapshotConsumerOptions configures a snapshot consumer's subscription.
@@ -193,35 +201,60 @@ func NewSnapshotConsumer(broadcast *moq.BroadcastConsumer, name string, options 
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotConsumer{inner: inner}, nil
+	return &SnapshotConsumer{inner: inner, cursor: &snapshotCursor{}}, nil
 }
 
-// Position returns the group and frame of the last state yielded, or nil before a yield or after cancellation.
+// Position returns the group and frame of the newest state yielded, or nil before a yield or after cancellation.
 func (c *SnapshotConsumer) Position() *moq.Position {
-	return c.inner.Position()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cursor == nil || c.cursor.position == nil {
+		return nil
+	}
+	position := *c.cursor.position
+	return &position
 }
 
 // Next returns the next state in order, or nil when the track ends. It skips
 // every group a newer one supersedes.
 func (c *SnapshotConsumer) Next(ctx context.Context) (*Timed, error) {
-	value, err := bridge.Call(ctx, nil, c.inner.Next)
-	return timed(value), err
+	return c.read(ctx, false)
 }
 
 // Latest skips to the newest state, or waits for one; nil when the track ends.
 // Skipped states are gone, and Next continues after this one.
 func (c *SnapshotConsumer) Latest(ctx context.Context) (*Timed, error) {
-	value, err := bridge.Call(ctx, nil, c.inner.Latest)
-	return timed(value), err
+	return c.read(ctx, true)
+}
+
+func (c *SnapshotConsumer) read(ctx context.Context, latest bool) (*Timed, error) {
+	snapshot, err := bridge.Call(ctx, nil, func(ctx context.Context) (*ffi.MoqJsonSnapshot, error) {
+		return c.inner.Read(ctx, latest)
+	})
+	if err != nil || snapshot == nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.cursor != nil {
+		last, next := c.cursor.position, snapshot.Position
+		if last == nil || next.Group > last.Group || (next.Group == last.Group && next.Frame > last.Frame) {
+			c.cursor.position = &next
+		}
+	}
+	c.mu.Unlock()
+	return timed(&snapshot.Value), nil
 }
 
 // All ranges over each JSON state until the track ends.
 func (c *SnapshotConsumer) All(ctx context.Context) iter.Seq2[*Timed, error] {
-	return bridge.Seq(ctx, c.inner.Cancel, c.Next)
+	return bridge.Seq(ctx, c.Cancel, c.Next)
 }
 
 // Cancel stops current and future reads.
 func (c *SnapshotConsumer) Cancel() {
+	c.mu.Lock()
+	c.cursor = nil
+	c.mu.Unlock()
 	c.inner.Cancel()
 }
 
