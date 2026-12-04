@@ -10214,14 +10214,14 @@ impl Fetching {
 
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
-		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
+		let expiry = Arc::new(group::Expiry::Fetch(FetchExpiry {
 			state: state.passive(),
 			cache,
 			reading: Reading::new(state.clone()),
 			key,
 			priority: self.priority,
 			superseded: Superseded::default(),
-		});
+		}));
 		let resolve = |group: group::Consumer| {
 			group
 				.with_range(frame_start..)
@@ -10581,7 +10581,7 @@ impl Drift {
 }
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
-struct GroupExpiry {
+pub(super) struct GroupExpiry {
 	state: kio::ConsumerPassive<TrackState>,
 	/// The track's cache account, whose wakes judge a group with nothing above it without
 	/// locking `state`.
@@ -10605,7 +10605,7 @@ enum Successors {
 }
 
 /// Keeps one fetched group tied to the publisher's max age.
-struct FetchExpiry {
+pub(super) struct FetchExpiry {
 	state: kio::ConsumerPassive<TrackState>,
 	/// See [`GroupExpiry::cache`].
 	cache: Arc<cache::Track>,
@@ -10650,8 +10650,8 @@ struct Successor {
 	fate: group::Fate,
 }
 
-impl group::Expiry for FetchExpiry {
-	fn for_track(&self, track: &Consumer) -> Arc<dyn group::Expiry> {
+impl FetchExpiry {
+	pub(super) fn for_track(&self, track: &Consumer) -> Self {
 		// A replacement copy is always one track instance; the fallback is never read.
 		let state = track.with_state(|state| state.cloned());
 		let (state, cache) = match state {
@@ -10661,28 +10661,28 @@ impl group::Expiry for FetchExpiry {
 			}
 			None => (self.state.clone(), self.cache.clone()),
 		};
-		Arc::new(Self {
+		Self {
 			reading: self.reading.moved(&state),
 			state,
 			cache,
 			key: self.key,
 			priority: self.priority,
 			superseded: Superseded::default(),
-		})
+		}
 	}
 
-	fn asking(&self) -> Asking {
+	pub(super) fn asking(&self) -> Asking {
 		Asking {
 			priority: self.priority,
 			order: Order::Ascending,
 		}
 	}
 
-	fn ended(&self) {
+	pub(super) fn ended(&self) {
 		self.reading.release();
 	}
 
-	fn aged(&self, budget: Duration, _: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool {
+	pub(super) fn aged(&self, budget: Duration, _: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool {
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return false;
 		}
@@ -10691,7 +10691,7 @@ impl group::Expiry for FetchExpiry {
 		state.poll_drifted(self.key, &Servable::ALL, budget, Some(&self.superseded), waiter)
 	}
 
-	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
+	pub(super) fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return None;
@@ -10707,8 +10707,8 @@ impl group::Expiry for FetchExpiry {
 	}
 }
 
-impl group::Expiry for GroupExpiry {
-	fn for_track(&self, track: &Consumer) -> Arc<dyn group::Expiry> {
+impl GroupExpiry {
+	pub(super) fn for_track(&self, track: &Consumer) -> Self {
 		// A replacement copy is always one track instance; the fallback is never read.
 		let state = track.with_state(|state| state.cloned());
 		let (state, cache) = match state {
@@ -10718,7 +10718,7 @@ impl group::Expiry for GroupExpiry {
 			}
 			None => (self.state.clone(), self.cache.clone()),
 		};
-		Arc::new(Self {
+		Self {
 			reading: self.reading.moved(&state),
 			state,
 			cache,
@@ -10726,10 +10726,10 @@ impl group::Expiry for GroupExpiry {
 			successors: Successors::Reader(Arc::default()),
 			key: self.key,
 			superseded: Superseded::default(),
-		})
+		}
 	}
 
-	fn asking(&self) -> Asking {
+	pub(super) fn asking(&self) -> Asking {
 		let subscription = self.subscription.read();
 		Asking {
 			priority: subscription.policy().priority,
@@ -10737,12 +10737,12 @@ impl group::Expiry for GroupExpiry {
 		}
 	}
 
-	fn ended(&self) {
+	pub(super) fn ended(&self) {
 		self.reading.release();
 	}
 
 	/// As [`Self::is_expired`], under `budget` rather than the subscription's.
-	fn aged(&self, budget: Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool {
+	pub(super) fn aged(&self, budget: Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool {
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return false;
 		}
@@ -10767,7 +10767,7 @@ impl group::Expiry for GroupExpiry {
 	/// subscription's, nor a logical reader's. Nothing it skips parking on can move it until
 	/// a group lands above, which wakes the read; a reader's preferences reach its copies
 	/// without this poll, since every update mirrors them at once.
-	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
+	pub(super) fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
 		if !self.cache.wakes().watch_landing(self.key, waiter) {
 			return None;
@@ -13456,7 +13456,7 @@ impl Cursor {
 	/// from another.
 	fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
-		group.with_expiry(Arc::new(GroupExpiry {
+		group.with_expiry(Arc::new(group::Expiry::Subscribe(GroupExpiry {
 			state: self.state.passive(),
 			cache: self.cache.clone(),
 			reading: Reading::new(self.state.clone()),
@@ -13464,7 +13464,7 @@ impl Cursor {
 			successors: Successors::Cursor(self.published.consume()),
 			key,
 			superseded: Superseded::default(),
-		}))
+		})))
 	}
 
 	/// Ask a fill for the group containing each time start the window can't resolve from the

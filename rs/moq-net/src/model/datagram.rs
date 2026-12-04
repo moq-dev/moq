@@ -160,7 +160,7 @@ struct State {
 	// Live producer-side handles: producers and an unanswered request.
 	producers: usize,
 	// Each live consumer's priority, or None for passive forwarding over an existing stream.
-	priorities: slab::Slab<Option<i8>>,
+	priorities: super::ordered::Slots<Option<i8>>,
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
 }
@@ -217,7 +217,7 @@ impl State {
 	}
 
 	fn priority(&self) -> Option<i8> {
-		self.priorities.iter().filter_map(|(_, priority)| *priority).max()
+		self.priorities.values().filter_map(|priority| *priority).max()
 	}
 }
 
@@ -521,7 +521,7 @@ pub struct Consumer {
 	name: Arc<str>,
 	state: kio::Shared<State>,
 	// This consumer's entry in `State::priorities`, or `None` for one created on an ended track.
-	slot: Option<usize>,
+	slot: Option<u64>,
 	// The absolute index of the next datagram to read.
 	cursor: u64,
 	stats: stats::Scope,

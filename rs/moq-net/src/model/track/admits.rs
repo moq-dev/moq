@@ -26,21 +26,22 @@
 //!   group it let go; each re-checks and parks again if still owed.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
 use super::{Admitted, Cover};
 use crate::cache;
 
-/// The relay front a stand-in or a reader's count belongs to, by the address of its readers'
-/// list, which lives as long as the front.
+/// The relay front a stand-in or a reader's count belongs to, unique within the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::model) struct Front(usize);
+pub(in crate::model) struct Front(u64);
 
 impl Front {
-	/// The front whose readers' list is `readers`.
-	pub(in crate::model) fn of<T>(readers: &Arc<T>) -> Self {
-		Self(Arc::as_ptr(readers) as usize)
+	/// A front no other shares.
+	pub(in crate::model) fn new() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
 	}
 }
 

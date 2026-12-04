@@ -503,11 +503,8 @@ struct Identity {
 impl Drop for FrameContent {
 	fn drop(&mut self) {
 		if let Some(identity) = self.identity.get() {
-			identity.owner.forget_frame(
-				identity.key,
-				self as *const Self as usize,
-				self.bill.get().map_or(0, cache::Extra::size),
-			);
+			let charge = self.bill.get().map_or(0, cache::Extra::size);
+			identity.owner.forget_frame(identity.key, |row| row.is(self), charge);
 		}
 	}
 }
@@ -522,8 +519,9 @@ impl SharedWeak {
 	pub(super) fn upgrade(&self) -> Option<Shared> {
 		self.0.upgrade().map(Shared)
 	}
-	pub(super) fn address(&self) -> usize {
-		self.0.as_ptr() as usize
+	/// Whether this is a handle on `content`.
+	fn is(&self, content: &FrameContent) -> bool {
+		std::ptr::eq(self.0.as_ptr(), content)
 	}
 }
 
@@ -1474,7 +1472,7 @@ pub(super) enum Source {
 /// Subscriber expiry state carried across the group-to-frame handoff.
 #[derive(Clone)]
 pub(super) struct Expiry {
-	policy: Arc<dyn group::Expiry>,
+	policy: Arc<group::Expiry>,
 	stale_stats: stats::Meter,
 	delivery: Arc<group::Delivery>,
 	tail: Range<usize>,
@@ -1483,7 +1481,7 @@ pub(super) struct Expiry {
 
 impl Expiry {
 	pub(super) fn new(
-		policy: Arc<dyn group::Expiry>,
+		policy: Arc<group::Expiry>,
 		stale_stats: stats::Meter,
 		delivery: Arc<group::Delivery>,
 	) -> Self {

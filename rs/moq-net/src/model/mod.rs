@@ -45,6 +45,7 @@ mod resume_model;
 mod spans_model;
 mod subscription;
 mod time;
+pub(crate) mod ordered;
 mod weak_cache;
 
 use request_queue::RequestQueue;

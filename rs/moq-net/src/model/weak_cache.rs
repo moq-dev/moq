@@ -1,6 +1,8 @@
 //! A keyed cache of weak handles with amortized garbage collection.
 
-use std::{borrow::Borrow, collections::hash_map::RandomState, hash::Hash};
+use std::{borrow::Borrow, hash::Hash};
+
+use super::ordered::Ordered;
 
 /// A weak handle whose liveness and identity the model can probe.
 ///
@@ -23,8 +25,7 @@ const GC_PROBE: usize = 2;
 /// no later operation arrives. Inserts and owner removals also probe a bounded
 /// window, so closed one-shot keys do not accumulate or require a whole-table scan.
 pub(super) struct WeakCache<K, V> {
-	// Preserve the standard map's hasher for peer-chosen names.
-	map: hashlink::LinkedHashMap<K, V, RandomState>,
+	map: Ordered<K, V>,
 }
 
 impl<K, V> Default for WeakCache<K, V> {
@@ -37,7 +38,7 @@ impl<K, V> Default for WeakCache<K, V> {
 
 impl<K, V> WeakCache<K, V>
 where
-	K: Eq + Hash,
+	K: Clone + Eq + Hash,
 	V: WeakEntry + Clone,
 {
 	/// Return a live handle for `key`, ignoring a closed one.
@@ -124,18 +125,19 @@ where
 	/// Probe a bounded, rotating window, unlinking closed entries in place.
 	fn gc(&mut self) {
 		for _ in 0..self.map.len().min(GC_PROBE) {
-			let Some(mut entry) = self.map.front_entry() else { break };
-			if entry.get().is_closed() {
-				entry.remove();
+			let Some((key, entry)) = self.map.front() else { break };
+			let (key, closed) = (key.clone(), entry.is_closed());
+			if closed {
+				self.map.remove(&key);
 			} else {
-				entry.to_back();
+				self.map.to_back(&key);
 			}
 		}
 	}
 }
 
 #[cfg(test)]
-impl<K, V> WeakCache<K, V> {
+impl<K: Clone + Eq + std::hash::Hash, V> WeakCache<K, V> {
 	/// Number of entries currently in the map (live or not-yet-reclaimed).
 	pub fn len(&self) -> usize {
 		self.map.len()
