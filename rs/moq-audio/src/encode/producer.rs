@@ -403,7 +403,7 @@ impl Producer {
 	}
 
 	/// Abort the track, so subscribers stop waiting on it while this producer is still held.
-	/// Readers still draining get every packet published before it.
+	/// A local reader already draining gets every packet published before it.
 	fn fail_track(&mut self) {
 		let _ = self.track.cut(None);
 		let _ = self.track.track().clone().abort(moq_net::StreamError::Internal.into());
@@ -890,31 +890,30 @@ impl Producer {
 	/// keeps the track and its catalog rendition published, and can still
 	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
 	pub fn finish(self) -> Result<Finished, Error> {
-		self.end(None)
+		self.end()
 	}
 
-	/// Publish everything still held, then abort the track with `err`, for a source that failed:
-	/// subscribers still draining get every packet published, then `err`.
+	/// Publish everything still held, then abort the track with `err` and release its catalog
+	/// rendition, for a source that failed: a local subscriber already draining gets every packet
+	/// published, then `err`.
 	#[cfg(feature = "capture")]
-	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
-		self.end(Some(err))
+	pub(crate) fn fail(mut self, err: moq_net::Error) -> Result<(), Error> {
+		let drained = self.check().and_then(|()| self.drain());
+		self.track.fail(err)?;
+		drained
 	}
 
-	/// Publish everything still held, then end the track with `err` or cleanly.
-	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
+	/// Publish everything still held, then end the track.
+	fn end(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
 			// Subscribers get an error rather than an end that would claim the source was published
-			// whole: `err` when the source failed.
-			let _ = self
-				.track
-				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));
+			// whole.
+			let _ = self.track.fail(moq_net::StreamError::Internal.into());
 			return Err(cause);
 		}
-		let track = match err {
-			None => self.track.finish()?,
-			Some(err) => self.track.fail(err)?,
-		};
-		Ok(Finished { track })
+		Ok(Finished {
+			track: self.track.finish()?,
+		})
 	}
 
 	/// Publish everything the codec, resampler, and backlog still hold.

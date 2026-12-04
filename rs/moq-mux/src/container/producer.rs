@@ -1487,13 +1487,14 @@ where
 	}
 
 	/// Flush any buffered frames, then abort the track with `err`
-	/// ([`moq_net::track::Producer::abort`]), for a source that failed after producing media.
+	/// ([`moq_net::track::Producer::abort`]) and release its catalog rendition, for a source that
+	/// failed after producing media.
 	///
-	/// Unlike [`abort`](Self::abort), the buffered frames are written first, so a reader still
-	/// draining gets them before `err`.
-	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<Finished<C, R>> {
-		self.end_with(Some(err))?;
-		Ok(Finished { producer: self })
+	/// Unlike [`abort`](Self::abort), the buffered frames are written first, so a local reader
+	/// already draining gets them before `err`. A reader joining later, or one behind a relay
+	/// whose groups were still in flight, gets `err`.
+	pub fn fail(mut self, err: moq_net::Error) -> crate::Result<()> {
+		self.end_with(Some(err))
 	}
 
 	/// Flush and end the track, cleanly or aborted with `err`, for an owner that keeps this producer.

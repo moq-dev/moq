@@ -29,6 +29,11 @@ pub(super) async fn record<S: ObjectStore>(
 ) -> Result<(String, Option<End>)> {
 	let mut track = Track::new(shared, &name, stored)?;
 	while let Some(info) = track.idle(&queue).await? {
+		// A run continues the track, so an end an earlier session stored no longer stands, even
+		// when this run stores none: one left behind could seal the archive short of what it holds.
+		if track.end.take().is_some() {
+			track.forget_end().await?;
+		}
 		track.end = track.run(&info).await?;
 	}
 	Ok((name, track.end))
@@ -122,6 +127,15 @@ impl<S: ObjectStore> Track<S> {
 				Some(Err(kio::Closed)) => return Ok(None),
 				None => self.prune().await?,
 			}
+		}
+	}
+
+	/// Delete the track's stored `end`, if any.
+	async fn forget_end(&self) -> Result<()> {
+		let path = crate::path::push(&self.dir, layout::TRACK_END)?;
+		match self.shared.store.inner().delete(&path).await {
+			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+			Err(err) => Err(err.into()),
 		}
 	}
 

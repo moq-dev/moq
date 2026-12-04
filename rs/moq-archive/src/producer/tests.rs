@@ -894,6 +894,52 @@ async fn a_completed_broadcast_records_nothing() {
 	assert!(video.subscription().is_none());
 }
 
+/// A track that runs again no longer stands on the end an earlier session stored: a later
+/// session that never sees the track must not seal the archive short of what it holds.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_track_that_aborts_drops_its_stored_end() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	subscribed(&audio).await;
+	group(&video, &[(0, "a")]);
+	let _video = video.finish().unwrap();
+	audio.abort(moq_net::Error::App(7)).unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 1, frame: 0 })));
+	assert!(!complete(&store).await);
+
+	// Video grows past its stored end, then aborts.
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	group(&video, &[(1000, "b")]);
+	settle().await;
+	video.abort(moq_net::Error::App(7)).unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert_eq!(end(&store, "video").await, None);
+
+	// Audio finishes while video is never listed again, which leaves the archive open.
+	let broadcast = broadcast::Info::new().produce();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&audio).await;
+	let _audio = audio.finish().unwrap();
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert!(end(&store, "audio").await.is_some());
+	assert!(!complete(&store).await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_track_that_ended_unseen_leaves_the_broadcast_open() {
 	let store = store();

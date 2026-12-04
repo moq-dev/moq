@@ -7424,8 +7424,8 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Resolves once the track's outcome is final: `Ok` once its declared end is reached
-	/// (its error, if declared with one), or the abort error. Every producer leaving without
+	/// Resolves once the track's outcome is final: `Ok` once its declared end is reached, or the
+	/// abort error. Every producer leaving without
 	/// either ends it cleanly at its live edge while nobody wants it, and with
 	/// [`Error::Dropped`] while a reader does and no broadcast asks for it again.
 	#[cfg_attr(feature = "async", kio::wrapper)]
