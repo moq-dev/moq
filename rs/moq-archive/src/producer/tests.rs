@@ -745,33 +745,9 @@ async fn markers_wait_for_the_listing_to_end() {
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 1000, frame: 2 }))
 	);
-	// An error end is recorded, and the broadcast still completes.
-	assert_eq!(end(&store, "audio").await, Some(End::Error(64 + 7)));
-	assert!(complete(&store).await);
-}
-
-/// A track that ends with an error records that error, though every group below the end stays.
-#[tokio::test(start_paused = true)]
-async fn an_errored_end_records_its_error() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let task = spawn(&store, &broadcast, config());
-	subscribed(&video).await;
-	group(&video, &[(0, "a")]);
-	group(&video, &[(1000, "b")]);
-	let _video = video.fail(moq_net::Error::App(7)).unwrap();
-	settle().await;
-	broadcast.close();
-	finished(task).await;
-
-	let frames: Vec<String> = contents(&objects(&store, "video", true).await)
-		.into_iter()
-		.flatten()
-		.flat_map(|(_, frames)| frames)
-		.collect();
-	assert_eq!(frames, ["0/a", "1000/b"]);
-	assert_eq!(end(&store, "video").await, Some(End::Error(64 + 7)));
+	// An aborted track records no end, so the broadcast reads as one whose producer stopped early.
+	assert_eq!(end(&store, "audio").await, None);
+	assert!(!complete(&store).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -803,7 +779,8 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
-	assert_eq!(end(&store, "video").await, Some(End::Error(64 + 3)));
+	// The first run finished, but the last one aborted, which leaves no end.
+	assert_eq!(end(&store, "video").await, None);
 }
 
 /// A re-added track that still holds the last group stored whole hands it back, since the next

@@ -402,11 +402,11 @@ impl Producer {
 		self.failed.clone().map_or(Ok(()), Err)
 	}
 
-	/// End the track with an error past everything published, so subscribers stop waiting on it
-	/// while this producer is still held. Readers keep every packet published before it.
+	/// Abort the track, so subscribers stop waiting on it while this producer is still held.
+	/// Readers still draining get every packet published before it.
 	fn fail_track(&mut self) {
 		let _ = self.track.cut(None);
-		let _ = self.track.track().clone().fail(moq_net::StreamError::Internal.into());
+		let _ = self.track.track().clone().abort(moq_net::StreamError::Internal.into());
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.
@@ -893,8 +893,8 @@ impl Producer {
 		self.end(None)
 	}
 
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed: subscribers keep
-	/// every packet published, then get `err` instead of the end of stream.
+	/// Publish everything still held, then abort the track with `err`, for a source that failed:
+	/// subscribers still draining get every packet published, then `err`.
 	#[cfg(feature = "capture")]
 	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
 		self.end(Some(err))
@@ -903,8 +903,8 @@ impl Producer {
 	/// Publish everything still held, then end the track with `err` or cleanly.
 	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
-			// Every published packet stays readable, then subscribers get an error rather than an
-			// end that would claim the source was published whole: `err` when the source failed.
+			// Subscribers get an error rather than an end that would claim the source was published
+			// whole: `err` when the source failed.
 			let _ = self
 				.track
 				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));

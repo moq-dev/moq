@@ -102,7 +102,6 @@ import {
 	hasCompression,
 	hasDatagrams,
 	hasDatagramTracks,
-	hasEndError,
 	hasGroupEnd,
 	hasLargest,
 	hasLengthFirst,
@@ -2295,8 +2294,7 @@ export class Publisher {
 			return end ? finalKey(end) : (hooks.latestKey(track) ?? -1n) + 1n;
 		};
 
-		// Declare the boundary immediately; groups below it can still be in flight. Lite-07 carries
-		// an errored end's error with it, which older versions reset with once the end is reached.
+		// Declare the boundary immediately; groups below it can still be in flight.
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
@@ -2315,11 +2313,7 @@ export class Publisher {
 					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
-			const endError = hooks.subscriberEndError(track);
-			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
-			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
-			);
+			return controls.response(encodeSubscribeResponse(stream, { end: new SubscribeEnd(end) }, this.version));
 		};
 
 		// The FIN tells the subscriber every group is accounted for, so it waits until each group
@@ -2349,14 +2343,6 @@ export class Publisher {
 				for (const close of dispose) close();
 			}
 		};
-		// Before lite-07 an errored end is only the reset at that end: a clean SUBSCRIBE_END sent
-		// early could let the subscriber settle before the reset arrives. A subscription capped
-		// short of the end is owed no error, so its boundary goes out.
-		const declareEarly = () =>
-			hasEndError(this.version) ||
-			!hooks.subscriberEndError(track) ||
-			(bounds.endGroup !== undefined && bounds.endGroup + 1n < boundary());
-
 		// One ranking for the whole subscription, shared by every group it serves.
 		const priority = new Priority(track, publisher);
 		// Lite-07: the policy and budget of the live range with Range ID `id`, as the latest update
@@ -2626,7 +2612,7 @@ export class Publisher {
 							}
 						}
 						// A declared end goes out while lower groups are still being produced.
-						if (!endSent && hooks.subscriberEnd(track) !== undefined && declareEarly()) {
+						if (!endSent && hooks.subscriberEnd(track) !== undefined) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2680,7 +2666,7 @@ export class Publisher {
 					case "boundary":
 						// The producer finished but is still holding groups above the cap.
 						// Declare the boundary, then wait for an update to release them.
-						if (!endSent && declareEarly()) {
+						if (!endSent) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2709,13 +2695,6 @@ export class Publisher {
 						await park();
 						continue;
 					case "done": {
-						const endError = hooks.subscriberEndError(track);
-						if (
-							endError &&
-							!hasEndError(this.version) &&
-							(bounds.endGroup === undefined || bounds.endGroup + 1n >= boundary())
-						)
-							throw endError;
 						// A relay's copy places a range only as its upstream would, so one its upstream has yet
 						// to answer may start below every group held: nothing it owes is final until then.
 						if (awaitsUpstream()) {

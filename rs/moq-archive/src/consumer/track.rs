@@ -267,21 +267,13 @@ impl Live {
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
 		self.close(None)?;
-		match end {
-			End::Finish(at) => {
-				self.producer.finish_at(Position::new(at.group, at.frame))?;
-				// An empty group stores no object, so the replay declares it never produces what
-				// the archive holds nothing for up to the end, and the end settles over it.
-				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next().unwrap_or(0);
-				self.requests.skip_groups(from..fin);
-			}
-			End::Error(code) => {
-				// After the newest stored sequence, keeping the history an abort would refuse.
-				let err = moq_net::StreamError::from_code(code).into();
-				drop(self.producer.clone().fail(err)?);
-			}
-		}
+		let End::Finish(at) = end;
+		self.producer.finish_at(Position::new(at.group, at.frame))?;
+		// An empty group stores no object, so the replay declares it never produces what the
+		// archive holds nothing for up to the end, and the end settles over it.
+		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
+		let from = self.reach.read().next().unwrap_or(0);
+		self.requests.skip_groups(from..fin);
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;
 		}

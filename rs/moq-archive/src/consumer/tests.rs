@@ -869,14 +869,12 @@ async fn a_store_failure_aborts_the_served_tracks() {
 	assert!(failed(&err), "{err}");
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included, and an
-/// errored track replays its stored groups, then its error.
+/// A completed archive ends each track at its recorded end, mid-group included.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.track("audio", 0, true).await;
-	archive.track("errored", 0, true).await;
 	archive.track("tail", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
@@ -884,12 +882,8 @@ async fn a_completed_archive_ends_as_recorded() {
 	archive
 		.object("audio", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
-	archive
-		.object("errored", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
-		.await;
 	archive.end("video", End::Finish(At { group: 2, frame: 0 })).await;
 	archive.end("audio", End::Finish(At { group: 1, frame: 2 })).await;
-	archive.end("errored", End::Error(64 + 7)).await;
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
@@ -903,20 +897,6 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert!(next(&mut reader).await.is_none());
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
-
-	// Every stored group, then the error the source ended with, and still fetchable after.
-	let mut reader = subscribe(&broadcast, "errored").await;
-	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
-	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
-	let end = timeout(Duration::from_secs(10), reader.next_group())
-		.await
-		.expect("the track ends");
-	let end = end.map(|group| group.map(|group| group.start));
-	assert!(
-		matches!(end, Err(moq_net::Error::Stream(moq_net::StreamError::App(7)))),
-		"{end:?}"
-	);
-	assert_eq!(fetch(&broadcast, "errored", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;
