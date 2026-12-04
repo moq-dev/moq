@@ -91,8 +91,9 @@ class DecoderOutput:
     to zero.
     ``start`` picks where to begin on a track that already holds groups, ``None``
     for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
-    cached backlog but reaches back by the playout delay plus the warmup, so a player
-    switching renditions trims at the last media it played.
+    cached backlog but reaches back by the playout delay plus the warmup, as far as the
+    max delay and the track's max age keep groups, so a player switching renditions trims
+    at the last media it played.
     """
 
     format: SampleFormat

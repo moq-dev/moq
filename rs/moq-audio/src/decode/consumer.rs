@@ -1786,7 +1786,7 @@ mod tests {
 		}
 		// Paused a minute ago.
 		producer.discontinuity().unwrap();
-		tokio::time::sleep(Duration::from_secs(60)).await;
+		kio::clock::sleep(Duration::from_secs(60)).await;
 		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
 		catalog.warmup = Some(Duration::from_millis(80));
 		let options = Options {

@@ -1589,7 +1589,8 @@ async fn play_audio<O: Output>(
 			));
 			arrived.notify_one();
 			if ended {
-				return Ok::<_, anyhow::Error>(());
+				// A switch point no frame passed is still where the timeline was last heard.
+				return Ok::<_, anyhow::Error>(resume);
 			}
 		}
 	};
@@ -1838,7 +1839,9 @@ async fn play_audio<O: Output>(
 			end,
 		})
 	};
-	let (_, tail) = tokio::try_join!(receive, play)?;
+	let (unpassed, mut tail) = tokio::try_join!(receive, play)?;
+	// A replacement that wrote nothing hands on the switch point it inherited.
+	tail.end = tail.end.or(unpassed);
 	Ok(tail)
 }
 
@@ -2170,6 +2173,40 @@ mod tests {
 			resume: None,
 		};
 		let _sink = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+	}
+
+	/// A replacement retired before it wrote anything hands on the switch point it inherited, so
+	/// the next one on the broadcast still resumes there.
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_replacement_keeps_the_switch_point() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let consumer = moq_audio::decode::Consumer::new(
+			&broadcast.consume(),
+			&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+			"audio",
+			moq_audio::decode::Options::new(),
+		)
+		.await
+		.unwrap();
+		let recorder = Recorder::default();
+		let at = Duration::from_secs(30);
+		let playback = AudioPlayback {
+			report: None,
+			delay: tokio::sync::watch::channel(None).1,
+			changed: Default::default(),
+			speaker: recorder.clone(),
+			presentation: Presentation::new(AUDIO_BUFFER_MIN),
+			playhead: Default::default(),
+			latency: AUDIO_BUFFER_MIN,
+			output: recorder,
+			stretch: Duration::ZERO,
+			resume: Some(at),
+		};
+		let tail = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+		assert_eq!(tail.end, Some(at));
 	}
 
 	#[tokio::test]

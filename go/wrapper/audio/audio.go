@@ -88,7 +88,8 @@ type DecoderOutput struct {
 	Estimate *bool
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
 	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
-	// the playout delay plus the warmup, so a player switching renditions trims at the last media it played.
+	// the playout delay plus the warmup, as far as the max delay and the track's max age keep groups,
+	// so a player switching renditions trims at the last media it played.
 	Start media.DecodeStart
 }
 

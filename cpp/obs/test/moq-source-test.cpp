@@ -1151,8 +1151,9 @@ int main()
 			write();
 			return lastAudio().speakers == SPEAKERS_5POINT1;
 		}));
-		CHECK(!g_audio_rewound);
 		destroySource(source);
+		// Read once the worker is done, since the sink sets it after publishing the buffer.
+		CHECK(!g_audio_rewound);
 		report(lead_us > 0 ? "replacement audio resumes where the old ended"
 				   : "trailing replacement audio takes over where the old ended");
 	}
@@ -1213,6 +1214,113 @@ int main()
 		destroySource(source);
 	}
 	report("failed replacement audio leaves the old playing");
+
+	// A replacement that decoded only audio the old rendition already output, then stalled while
+	// still subscribed, leaves the old one playing once the old runs further ahead of it than
+	// any join reaches.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// No catalog update, such as the new track's or a bitrate re-rank, drops the replacement.
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
+		     timestamp_us += 20'000)
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+		std::shared_ptr<Track> old;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			old = ctx->connection->audio;
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto pending = ctx->connection->pending_audio;
+			return pending && pending->decoding;
+		}));
+		// The replacement gets nothing more while the old rendition runs on, a second of media
+		// per write burst.
+		const int output = g_output_audio;
+		CHECK(WaitFor(
+			[&] {
+				for (int i = 0; i < 50; i++)
+					publisher.Write();
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				return g_output_audio >= output + 3;
+			},
+			std::chrono::seconds(10)));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->audio == old);
+			CHECK(!ctx->connection->pending_audio);
+		}
+		destroySource(source);
+	}
+	report("stalled replacement audio leaves the old playing");
+
+	// A replacement whose old rendition failed before the replacement decoded still resumes
+	// where the old one's output ended.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		uint64_t timestamp_us = 0;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			timestamp_us = conn->audio_end->at / 1000 - 300'000;
+			moq_source_subscribe_audio(ctx, conn, snapshot);
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, misaligned, audio));
+			CHECK(!conn->audio);
+		}
+		CHECK(WaitFor([&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		destroySource(source);
+		CHECK(!g_audio_rewound);
+	}
+	report("replacement audio resumes where a failed old one ended");
 
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{

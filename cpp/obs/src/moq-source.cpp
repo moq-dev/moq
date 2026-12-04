@@ -156,6 +156,8 @@ struct Track {
 	// Where the audio the rendition this one replaces output ends, in OBS nanoseconds, until a
 	// frame passes it.
 	std::optional<uint64_t> resume;
+	// Where a candidate's decoded audio ends so far, in OBS nanoseconds.
+	uint64_t decoded = 0;
 
 	// Video reads encoded frames to decode here; audio reads PCM moq-audio decoded.
 	std::shared_ptr<moq::MediaTrackConsumer> consumer;
@@ -192,8 +194,16 @@ struct Connection {
 	std::shared_ptr<Track> audio;
 	std::shared_ptr<Track> pending_video;
 	std::shared_ptr<Track> pending_audio;
-	// Where the audio output so far ends, in OBS nanoseconds, which a replacement resumes at.
-	std::optional<uint64_t> audio_end;
+	// Where the audio output so far ends, which a replacement on the same timeline resumes at,
+	// even once the track that output it has failed.
+	struct AudioEnd {
+		// In OBS nanoseconds.
+		uint64_t at;
+		// The timeline: the publisher identity and broadcast reference that output it.
+		uint64_t identity;
+		std::string broadcast;
+	};
+	std::optional<AudioEnd> audio_end;
 };
 
 struct moq_source {
@@ -894,16 +904,22 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	// output, so it resumes where that ended, fixed at its first decoded frame: the old one holds
 	// its output from then, or a candidate trailing it would never catch up. Only the same
 	// publisher's same broadcast continues that timeline; a restarted one starts its own.
-	if (track == conn->pending_audio && !track->decoding) {
+	if (track == conn->pending_audio) {
+		if (!track->decoding && conn->audio_end && conn->audio_end->identity == track->identity &&
+		    conn->audio_end->broadcast == track->audio_config->broadcast.value_or(""))
+			track->resume = conn->audio_end->at;
 		track->decoding = true;
-		if (conn->audio && conn->audio->identity == track->identity &&
-		    conn->audio->audio_config->broadcast.value_or("") == track->audio_config->broadcast.value_or(""))
-			track->resume = conn->audio_end;
+		track->decoded = timestamp + frames * 1'000'000'000 / layout.sample_rate;
 	}
-	// It still reads, so it plays on if the candidate fails before its first output.
+	// It still reads, so it plays on if the candidate fails before its first output. A candidate
+	// further behind it than any join reaches has stalled, so it plays on then too.
 	if (track == conn->audio && conn->pending_audio && conn->pending_audio->decoding) {
-		moq_source_read_audio(ctx, conn, track);
-		return false;
+		if (timestamp <= conn->pending_audio->decoded + kResumeReach) {
+			moq_source_read_audio(ctx, conn, track);
+			return false;
+		}
+		LOG_WARNING("Replacement audio track stalled, keeping the current one");
+		moq_source_discard_candidate(conn, conn->pending_audio);
 	}
 	// A frame further back than any join reaches is on a timeline that does not continue the
 	// old one, so it plays whole.
@@ -926,7 +942,9 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	audio.samples_per_sec = layout.sample_rate;
 	audio.timestamp = timestamp + skip * 1'000'000'000 / layout.sample_rate;
-	conn->audio_end = audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate;
+	conn->audio_end =
+		Connection::AudioEnd{audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate,
+				     track->identity, track->audio_config->broadcast.value_or("")};
 
 	if (track == conn->pending_audio)
 		conn->audio = std::move(conn->pending_audio);

@@ -107,7 +107,8 @@ type DecoderOutput struct {
 	Surface bool
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
 	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
-	// the playout delay, so a player switching renditions drops what it already showed.
+	// the playout delay, as far as the max delay and the track's max age keep groups, so a player
+	// switching renditions drops what it already showed.
 	Start media.DecodeStart
 	// Backend selects the decoder. Nil prefers a platform hardware decoder, falling back to
 	// software, and may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareDecoder for OpenH264.
