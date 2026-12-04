@@ -10,7 +10,7 @@ use object_store::ObjectStore;
 
 use super::Shared;
 use super::index::{self, Index, Start};
-use crate::layout::{End, Entry, Frame, Object};
+use crate::layout::{At, End, Entry, Frame, Object};
 use crate::{Error, Info, Result};
 
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
@@ -267,20 +267,19 @@ impl Live {
 	/// End the feed as the archive recorded.
 	pub fn end(&mut self, end: End) -> Result<()> {
 		self.close(None)?;
-		match end {
-			End::Finish(at) => {
-				self.producer.finish_at(Position::new(at.group, at.frame))?;
-				// An empty group stores no object, so the replay declares it never produces what
-				// the archive holds nothing for up to the end, and the end settles over it.
-				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next().unwrap_or(0);
-				self.requests.skip_groups(from..fin);
-			}
-			End::Abort(code) => {
-				let err = moq_net::StreamError::from_code(code).into();
-				self.producer.clone().abort(err)?;
-			}
-		}
+		let next = self.reach.read().next().unwrap_or(0);
+		let at = match end {
+			End::Finish(at) => at,
+			// A clean end just past the newest stored group, so every stored group stays
+			// readable: an abort takes the track out of the broadcast until
+			// https://github.com/moq-dev/moq/issues/10609 keeps it.
+			End::Abort(_) => At { group: next, frame: 0 },
+		};
+		self.producer.finish_at(Position::new(at.group, at.frame))?;
+		// An empty group stores no object, so the replay declares it never produces what the
+		// archive holds nothing for up to the end, and the end settles over it.
+		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
+		self.requests.skip_groups(next..fin);
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;
 		}

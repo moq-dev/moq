@@ -21,7 +21,8 @@
 //!   its end, a separate object contains only that end and takes the next unused frame index.
 //! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
 //!   clean end at that exclusive position or `{"abort":52}` for the stream error code it aborted
-//!   with. A later run that continues the track deletes it first. It sorts after every object
+//!   with, which replay ends cleanly just past the newest stored group. A later run that
+//!   continues the track deletes it first. It sorts after every object
 //!   key, and DVR pruning never deletes it.
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.

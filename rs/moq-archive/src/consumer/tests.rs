@@ -869,8 +869,8 @@ async fn a_store_failure_aborts_the_served_tracks() {
 	assert!(failed(&err), "{err}");
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included, and aborts a
-/// track that was recorded aborting.
+/// A completed archive ends each track at its recorded end, mid-group included, and an
+/// aborted track just past its newest stored group.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
@@ -904,14 +904,13 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
 
-	// The replay aborts the track as recorded, which takes it out of the broadcast.
-	let track = broadcast.consume().track("aborted").unwrap();
-	let subscription = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
-	let err = track.subscribe(subscription).await.err();
-	assert!(
-		matches!(err, Some(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
-		"{err:?}"
-	);
+	// An aborted track replays every stored group, then ends cleanly just past the newest.
+	let mut reader = subscribe(&broadcast, "aborted").await;
+	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
+	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
+	assert!(next(&mut reader).await.is_none());
+	assert_eq!(reader.finished().await.unwrap(), Position::group(2));
+	assert_eq!(fetch(&broadcast, "aborted", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;
