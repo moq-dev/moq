@@ -698,34 +698,21 @@ async fn fetches(
 				() = std::future::ready(()) => break,
 			}
 		}
-		// The live path's `claims` clone keeps admission open until it ends, so answer what
+		// The live path's `claims` clone keeps admission open until it ends, so refuse what
 		// arrives meanwhile, beside the drain rather than after it: a fill nobody takes would
-		// leave its fetch waiting on the open live group.
-		//
-		// A rung its catalog ends refuses at once, retryably, since its live path may yet serve
-		// the groups, and the handler drops once that path ends. A retired rung holds them
-		// instead, along with the handler, until both its live path and its drain have ended:
-		// either may still publish a requested group, which then reaches the reader from the
-		// cache, and what neither did the rung never will, so the rest is refused as not found.
-		// The handler's release then skips the keys below the newest group that no fill
-		// produced, as any last handle's does.
+		// leave its fetch waiting on the open live group. The refusal is a retryable Cancel even
+		// on a retired rung: the live path or the drain may yet publish the group, and refusing
+		// only what neither will needs per-key coverage this loop doesn't track. The handler
+		// drops once the live path ends, before `serve` ends the track, and its release skips
+		// the keys below the newest group that no fill produced, as any last handle's does.
 		let mut finishing = finishing.clone();
-		let (drained, mut done) = tokio::sync::watch::channel(false);
 		let refuse = async move {
-			let mut held = Vec::new();
 			loop {
-				let ended = async {
-					let _ = finishing.wait_for(|finished| *finished).await;
-					if retired {
-						let _ = done.wait_for(|done| *done).await;
-					}
-				};
 				tokio::select! {
 					biased;
-					() = ended => break,
+					_ = finishing.wait_for(|finished| *finished) => break,
+					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) if retired => held.push(fill),
-						// Refused for now, recording nothing: the fetch ends at once.
 						Ok(fill) => fill.refuse_groups(
 							fill.floor()..fill.end(),
 							moq_net::Error::Stream(moq_net::StreamError::Cancel),
@@ -734,13 +721,6 @@ async fn fetches(
 					},
 				}
 			}
-			for fill in held {
-				fill.refuse_groups(
-					fill.floor()..fill.end(),
-					moq_net::Error::Stream(moq_net::StreamError::NotFound),
-				);
-			}
-			drop(dynamic);
 		};
 
 		// Finish every group the handler accepted, or its producer stays open and
@@ -752,7 +732,6 @@ async fn fetches(
 					tracing::warn!(%err, "transcode fetch task panicked");
 				}
 			}
-			drained.send_replace(true);
 		};
 		tokio::join!(refuse, drain);
 	} else {
@@ -2334,10 +2313,10 @@ mod tests {
 		));
 	}
 
-	/// A fetch arriving after retirement waits until the live path ends too, since either may
-	/// still publish its group, then is refused as not found rather than cancelled.
+	/// A fetch arriving after retirement is refused at once, retryably, rather than waiting on
+	/// a live path that may never write its group.
 	#[tokio::test(start_paused = true)]
-	async fn a_retired_rung_holds_a_late_fetch_until_its_paths_end() {
+	async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 		let (rung, _source, retire) = idle_rung();
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output
@@ -2351,22 +2330,17 @@ mod tests {
 		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
 
 		let consumer = track.consume();
-		let mut fetching = tokio::spawn(async move { consumer.fetch_group(5, None).await.map(drop) });
 		let wait = std::time::Duration::from_secs(5);
+		let fetched = kio::clock::timeout(wait, consumer.fetch_group(5, None))
+			.await
+			.expect("refused while the live path still runs")
+			.map(drop);
 		assert!(
-			kio::clock::timeout(wait, &mut fetching).await.is_err(),
-			"held while the live path may still publish it"
+			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
+			"refused retryably: {fetched:?}"
 		);
 
 		finished.send(true).unwrap();
-		let fetched = kio::clock::timeout(wait, fetching)
-			.await
-			.expect("answered once both paths end")
-			.unwrap();
-		assert!(
-			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
-			"refused as never produced: {fetched:?}"
-		);
 		kio::clock::timeout(wait, &mut running)
 			.await
 			.expect("the drain finishes")
