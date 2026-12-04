@@ -97,7 +97,7 @@ func ParseIdentity(text string) (*Identity, error) {
 	return ffi.MoqIdentityParse(text)
 }
 
-// NewStableIdentity names the stream id served by publisher run epoch, raised on each restart. It panics if id is nil.
+// NewStableIdentity pairs the stream id with the publisher's epoch, which the caller raises on each restart. It panics if id is nil.
 func NewStableIdentity(id *Identity, epoch uint64) StableIdentity {
 	if id == nil {
 		panic("moq: NewStableIdentity with a nil identity")
