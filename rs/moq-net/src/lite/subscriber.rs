@@ -7645,7 +7645,7 @@ mod tests {
 					start: Some(3),
 					largest: lite::Edge::Unknown,
 				}),
-				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 3, error: None }),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 3 }),
 			],
 		);
 		let Recovering {
