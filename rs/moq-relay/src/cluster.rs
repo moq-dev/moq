@@ -3146,7 +3146,7 @@ mod tests {
 		let cluster = new_cluster(Config::default()).expect("cluster");
 		let everything = || moq_net::Prefixes::all();
 		let mut grant = moq_auth::Grant::new(everything(), everything());
-		grant.exclude_hidden.push("robot/d".into());
+		grant.publish.exclude_hidden = "robot/d".parse::<moq_net::Prefix>().unwrap().into();
 		let token = auth::Granted::new("/pid", &grant).unwrap();
 		let publisher = cluster.publisher(&token).expect("publish grant");
 		let options = moq_net::origin::RouteOptions::hidden;
