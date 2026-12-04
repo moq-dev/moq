@@ -752,7 +752,9 @@ impl<S: Stream> Export<S> {
 	/// starts, and [`Delay::max`] how late a group may fall before it is skipped.
 	///
 	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
-	/// Defaults to zero for both (start at the live edge, skip aggressively).
+	/// Defaults to a zero max with min unset, which starts at the live edge and skips
+	/// aggressively. An unset min starts as far back as the max reaches, so a nonzero max
+	/// alone starts up to that far behind the live edge; set the min too to start nearer.
 	pub fn with_delay(mut self, delay: Delay) -> Self {
 		self.delay = delay;
 		self

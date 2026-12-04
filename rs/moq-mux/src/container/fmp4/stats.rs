@@ -12,8 +12,8 @@ fn is_zero(value: &u64) -> bool {
 ///
 /// Take one with [`Export::stats`](super::Export::stats) or
 /// [`mp4::Export::stats`](crate::container::mp4::Export::stats). Counts are cumulative and
-/// cover only fragments handed to the caller, so media read but still buffered, or lost to
-/// a failed export, is not counted.
+/// cover only fragments the fMP4 export handed out, so media read but still buffered is not
+/// counted. Once an export fails, its counts are no longer meaningful.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 #[non_exhaustive]
