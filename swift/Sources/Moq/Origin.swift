@@ -72,7 +72,9 @@ public final class BroadcastRequest: Sendable {
     /// stream and the claim keeps its identity. A reader that resolved the path through the
     /// claim meets the job's identity as a new stream. Created visible, it announces now and
     /// releases the waiting requesters, which resolve the job; created `hidden`, they wait
-    /// until `Route.announce()`, so the job can fill its catalog first.
+    /// until `Route.announce()`, so the job can fill its catalog first. At the claim's own
+    /// prefix the job may cost no more than the claim: a pricier one throws `Unroutable` and
+    /// refuses the requesters.
     public func route(
         hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
@@ -120,7 +122,9 @@ public final class Route: Sendable {
         try ffi.withdraw()
     }
 
-    /// Re-price the route in place: lower wins among routes covering the same prefix.
+    /// Re-price the route in place: lower wins among routes covering the same prefix. A job's
+    /// route throws `Unroutable` when it would cost more than its visible claim at the claim's
+    /// own prefix.
     public func setCost(_ cost: UInt64) throws {
         try ffi.setCost(cost: cost)
     }
@@ -171,7 +175,8 @@ public final class Claim: AsyncSequence, Sendable {
         try ffi.withdraw()
     }
 
-    /// Re-price the claim in place: lower wins among routes covering the same prefix.
+    /// Re-price the claim in place: lower wins among routes covering the same prefix. Throws
+    /// `Unroutable` when the claim would cost less than a visible job's route at its own prefix.
     public func setCost(_ cost: UInt64) throws {
         try ffi.setCost(cost: cost)
     }

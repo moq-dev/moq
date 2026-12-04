@@ -500,7 +500,8 @@ impl MoqRoute {
 
 	/// Re-price the route in place: lower wins among routes covering the same prefix. A
 	/// hidden route keeps the price for when it next announces. Errors with `Closed` once its
-	/// broadcast closed.
+	/// broadcast closed, and with `Unroutable` when a job's route would cost more than its
+	/// visible claim at the claim's own prefix.
 	pub fn set_cost(&self, cost: u64) -> Result<(), MoqError> {
 		self.with(|route| route.set_cost(cost))
 	}
@@ -579,7 +580,8 @@ impl MoqClaim {
 	}
 
 	/// Re-price the claim in place: lower wins among routes covering the same prefix. A
-	/// hidden claim keeps the price for when it next announces.
+	/// hidden claim keeps the price for when it next announces. Errors with `Unroutable` when
+	/// the claim would cost less than a visible job's route at its own prefix.
 	pub fn set_cost(&self, cost: u64) -> Result<(), MoqError> {
 		self.with(|claim| claim.set_cost(cost))
 	}
@@ -642,7 +644,8 @@ impl MoqBroadcastRequest {
 	/// announces now and releases the waiting requesters, which resolve the job; created
 	/// hidden, they wait until [`MoqRoute::announce`], so the job can fill its catalog
 	/// first, and cancelling the route before then refuses them. Ending the route withdraws
-	/// only this path.
+	/// only this path. At the claim's own prefix the job may cost no more than the claim:
+	/// a pricier one errors with `Unroutable` and refuses the requesters.
 	pub fn route(&self, options: MoqRouteOptions) -> Result<Arc<MoqRoute>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let (options, visible) = MoqRoute::options(options)?;

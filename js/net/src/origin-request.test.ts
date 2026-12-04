@@ -4,7 +4,7 @@ import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error";
 import { toHop, WireRoute } from "./hop";
 import * as Identity from "./identity.ts";
-import { type Following, Producer, type Requesting } from "./origin";
+import { type Claim, type Following, Producer, type Requesting, type Route } from "./origin";
 import * as Path from "./path";
 import { readsFrom } from "./resume.test-util";
 import { Timestamp } from "./time.ts";
@@ -461,6 +461,73 @@ test("closing a hidden job route refuses the request and closes its broadcast", 
 	expect(request.closed.peek()).toBeInstanceOf(Error);
 	expect(job.broadcast.closed.peek()).toBeDefined();
 	claim.close();
+	origin.close();
+});
+
+// A job at its claim's own prefix ranks in the claim's tier, where cost comes first, so it may
+// never cost more than the claim: the claim would keep winning the path and ask for another job.
+// Creating a pricier one refuses its requesters, and neither may be re-priced past the other. A
+// job beneath a broader claim is more specific and costs what it likes. Mirrors the Rust
+// `a_job_never_costs_more_than_its_claim_at_the_claims_path`.
+test("a job never costs more than its claim at the claim's prefix", async () => {
+	const origin = new Producer();
+	const path = Path.from("room/alice");
+	const claim = origin.claim(path, { cost: 5n });
+	const requests = claim.requested();
+	const next = async () => {
+		const request = (await requests.next()).value;
+		if (!request) throw new Error("expected a request");
+		return request;
+	};
+
+	for (const hidden of [false, true]) {
+		const refused = origin.request(path);
+		const request = await next();
+		expect(() => request.route({ cost: 6n, hidden })).toThrow("unroutable");
+		await settle();
+		expect(refused.closed.peek()).toBeInstanceOf(StreamError);
+		expect(() => request.reject(new Error("again"))).not.toThrow();
+		refused.close();
+	}
+
+	const reader = origin.request(path);
+	const job = (await next()).route({ cost: 5n });
+	await settle();
+	expect(reader.active.peek()?.identity).toBe(job.identity);
+	expect(() => job.setCost(6n)).toThrow("unroutable");
+	// Typed as either handle, so the overload for a route's advertisement applies.
+	const advertised: Route | Claim = job;
+	expect(wireOf(advertised).info?.cost).toBe(5n);
+	expect(() => claim.setCost(4n)).toThrow("unroutable");
+	expect(wireOf(claim).info?.cost).toBe(5n);
+
+	// Hidden, the job keeps a price for its next announce, which checks it again.
+	job.withdraw();
+	claim.setCost(4n);
+	expect(() => job.setCost(6n)).toThrow("unroutable");
+	job.setCost(4n);
+	job.announce();
+	// So does a hidden claim, and a job priced up meanwhile keeps it from announcing.
+	claim.withdraw();
+	expect(() => claim.setCost(3n)).toThrow("unroutable");
+	job.setCost(6n);
+	expect(() => claim.announce()).toThrow("unroutable");
+	expect(claim.announced).toBe(false);
+	claim.setCost(6n);
+	claim.announce();
+
+	// Under a broader claim, the job is more specific and wins whatever it costs.
+	const broad = origin.claim(Path.from("room"));
+	const broadRequests = broad.requested();
+	const bobReader = origin.request(Path.from("room/bob"));
+	const bobRequest = (await broadRequests.next()).value;
+	if (!bobRequest) throw new Error("expected a request");
+	const bob = bobRequest.route({ cost: 9n });
+	await settle();
+	expect(bobReader.active.peek()?.identity).toBe(bob.identity);
+	bob.setCost(10n);
+
+	for (const handle of [reader, bobReader, job, bob, claim, broad]) handle.close();
 	origin.close();
 });
 

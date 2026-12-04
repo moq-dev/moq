@@ -2495,7 +2495,8 @@ pub extern "C" fn moq_route_withdraw(route: u32) -> i32 {
 /// Re-price a route in place: lower wins among routes covering the same prefix.
 ///
 /// A hidden route keeps the price for when it next announces. Fails once its broadcast
-/// closed. Returns zero on success, or a negative code on failure.
+/// closed, and when a job's route would cost more than its visible claim at the claim's own
+/// prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_set_cost(route: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2581,8 +2582,9 @@ pub extern "C" fn moq_claim_withdraw(claim: u32) -> i32 {
 
 /// Re-price a claim in place: lower wins among routes covering the same prefix.
 ///
-/// A hidden claim keeps the price for when it next announces. Returns zero on success, or
-/// a negative code on failure.
+/// A hidden claim keeps the price for when it next announces. Fails when the claim would cost
+/// less than a visible job's route at its own prefix. Returns zero on success, or a negative
+/// code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_set_cost(claim: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2675,8 +2677,9 @@ pub extern "C" fn moq_broadcast_request_serve(request: u32, broadcast: u32) -> i
 /// claim meets the job's identity as a new stream. Created visible, it announces now and
 /// releases the waiting requesters, which resolve the job; created hidden, they wait until
 /// [moq_route_announce], so the job can fill its catalog first, and freeing the route before
-/// then refuses them. Ending the route withdraws only
-/// this path. Unreadable `options` fail without consuming the request.
+/// then refuses them. Ending the route withdraws only this path. At the claim's own prefix
+/// the job may cost no more than the claim: a pricier one fails, refusing the requesters.
+/// Unreadable `options` fail without consuming the request.
 ///
 /// # Safety
 /// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.

@@ -446,6 +446,28 @@ class ServeState {
 	 * `ServeState::publishing`.
 	 */
 	publishes: (path: Path.Valid) => boolean = () => false;
+	/**
+	 * The claim's cost while it is announced at its own {@link prefix}, where a job answering it
+	 * ranks in the claim's tier, cost first. See {@link Request.route}.
+	 */
+	cost: () => Cost | undefined = () => undefined;
+	/** The announced cost of each job's route at the claim's own {@link prefix}, undefined while hidden. */
+	readonly jobs = new Set<() => Cost | undefined>();
+
+	/** Whether `cost` prices a job at the claim's own prefix above the announced claim. */
+	exceeds(cost: Cost): boolean {
+		const claim = this.cost();
+		return claim !== undefined && cost > claim;
+	}
+
+	/** Whether `cost` prices the claim below one of its announced jobs at its own prefix. */
+	undercuts(cost: Cost): boolean {
+		for (const job of this.jobs) {
+			const priced = job();
+			if (priced !== undefined && priced > cost) return true;
+		}
+		return false;
+	}
 	onChange: (path: Path.Valid) => void = () => {};
 	onReject: (path: Path.Valid, err: Error) => void = () => {};
 
@@ -1722,6 +1744,13 @@ export class Producer implements Table {
 			cost: options.cost,
 			auth: options.auth,
 		});
+		// A job at its claim's own prefix ranks in the claim's tier, cost first: priced above the
+		// claim, it would lose its path to the claim, which would ask for another job.
+		const claim = request && jobServer(request).prefix === path ? jobServer(request) : undefined;
+		if (claim?.exceeds(info.cost)) {
+			rejectJob(request as Request, unroutable());
+			throw unroutable();
+		}
 
 		const producer = new broadcast.Producer();
 		hooks.stampPath(producer, path);
@@ -1738,12 +1767,15 @@ export class Producer implements Table {
 
 		// The request a job's route releases when it first announces.
 		let pending = request;
+		const priced = () => (announced() ? info.cost : undefined);
+		claim?.jobs.add(priced);
 		// Drop the route when its broadcast closes, unless a recreate already replaced it: a
 		// stale broadcast closing must not unpublish the live one. Clearing `created` also stops
 		// a later announce. A job's unanswered request can never be answered now.
 		const release = this.#hold(() => {
 			stop();
 			retract();
+			claim?.jobs.delete(priced);
 			if (created.get(path) === entry) created.delete(path);
 			retire(entry);
 			const job = pending;
@@ -1757,13 +1789,14 @@ export class Producer implements Table {
 			if (producer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 			const job = pending;
 			if (!job) {
+				if (claim?.exceeds(info.cost)) throw unroutable();
 				this.#advertiseExact(path, front, info);
 				return;
 			}
 			pending = undefined;
 			try {
 				// A request released meanwhile can never be answered, so this route never announces.
-				if (!jobPending(job)) throw unroutable();
+				if (!jobPending(job) || claim?.exceeds(info.cost)) throw unroutable();
 				this.#advertiseExact(path, front, info);
 			} catch (err) {
 				release();
@@ -1776,6 +1809,7 @@ export class Producer implements Table {
 		const change = (next: WireRoute) => {
 			if (producer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 			if (this.#state.closed.peek() !== undefined) throw new Error("origin is closed");
+			if (claim?.exceeds(next.cost)) throw unroutable();
 			info = next;
 			if (announced()) this.#advertiseExact(path, front, info);
 		};
@@ -1909,9 +1943,13 @@ export class Producer implements Table {
 			inserted = false;
 			throw new Error("origin is closed");
 		};
+		// Only a claim filed at its own prefix shares a tier with a job there.
+		const own = filed.some(({ below }) => below === 0n);
+		server.cost = () => (own && inserted && this.#state.closed.peek() === undefined ? current.cost : undefined);
 		const insert = () => {
 			open();
 			if (inserted) return;
+			if (own && server.undercuts(current.cost)) throw unroutable();
 			this.#state.routes.mutate((routes) => {
 				for (const { at, entry } of filed) {
 					const entries = routes.get(at);
@@ -2002,7 +2040,11 @@ export class Producer implements Table {
 					remove(() => server.reset());
 				},
 				announced: () => inserted && this.#state.closed.peek() === undefined,
-				change: (changed) => update(WireRoute.normalize({ ...current, ...changed })),
+				change: (changed) => {
+					const next = WireRoute.normalize({ ...current, ...changed });
+					if (own && server.undercuts(next.cost)) throw unroutable();
+					update(next);
+				},
 				close: release,
 				end: () => {
 					lost = false;
@@ -2237,6 +2279,7 @@ let setRequestPublisher: (request: Request, publisher: Producer | undefined) => 
 let jobPending: (request: Request) => boolean;
 let releaseJob: (request: Request) => void;
 let rejectJob: (request: Request, err: Error) => void;
+let jobServer: (request: Request) => ServeState;
 
 /**
  * An owned request for one publisher identity at a broadcast path; see {@link Consumer.request}.
@@ -3298,6 +3341,8 @@ export class Route {
 	 * this route, under its own identity, unless pinned to the claim's. Throws once the route or its
 	 * broadcast closed, and, announcing nothing, with {@link StreamCode | StreamCode.Unroutable} when
 	 * a job's request was released or its claim retracted meanwhile: that route can never announce.
+	 * A job's route priced above its visible claim at the claim's own prefix (see
+	 * {@link Request.route}) throws the same way, and its first announce can never be retried.
 	 */
 	announce(): void {
 		this.#control.announce();
@@ -3321,7 +3366,9 @@ export class Route {
 	/**
 	 * Re-price the route: lower wins among routes covering the same prefix and anonymity. A
 	 * visible route changes in place, as an update to its readers; a hidden one announces at
-	 * this price. Throws once the route or its broadcast closed.
+	 * this price. Throws once the route or its broadcast closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, keeping the old price, when a job's route would
+	 * cost more than its visible claim at the claim's own prefix (see {@link Request.route}).
 	 */
 	setCost(cost: Cost): void {
 		this.#control.change({ cost });
@@ -3391,7 +3438,9 @@ export class Claim {
 
 	/**
 	 * Make the claim visible, or keep it so. Idempotent. Visible to local consumers before it
-	 * returns. Throws once the claim or the origin closed.
+	 * returns. Throws once the claim or the origin closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, staying hidden, when it would cost less than a
+	 * visible job's route at its own prefix (see {@link Request.route}).
 	 */
 	announce(): void {
 		this.#control.announce();
@@ -3414,7 +3463,9 @@ export class Claim {
 	/**
 	 * Re-price the claim: lower wins among routes covering the same prefix and anonymity. A
 	 * visible claim changes in place, as an update to its readers; a hidden one announces at
-	 * this price. Throws once the claim or the origin closed.
+	 * this price. Throws once the claim or the origin closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, keeping the old price, when the claim would cost
+	 * less than a visible job's route at its own prefix (see {@link Request.route}).
 	 */
 	setCost(cost: Cost): void {
 		this.#control.change({ cost });
@@ -3485,6 +3536,7 @@ export class Request {
 		// which would keep serving it after that exact route is withdrawn.
 		releaseJob = (request) => request.#server.release(request);
 		rejectJob = (request, err) => request.#server.reject(request, err);
+		jobServer = (request) => request.#server;
 		finishRequest = (request, err) => {
 			request.#state = "withdrawn";
 			if (request.#unwanted.peek() === undefined) request.#unwanted.set(true);
@@ -3515,14 +3567,25 @@ export class Request {
 	 * they wait until {@link Route.announce}, so the job can fill its catalog first; closing the
 	 * route or its broadcast before then refuses them.
 	 *
+	 * At the claim's own prefix, the job may cost no more than the claim: both rank in one tier,
+	 * where cost comes first, so a pricier job would lose its path to the claim, which would ask for
+	 * another job. Neither may be re-priced past the other while both are visible.
+	 *
 	 * Throws {@link StreamCode | StreamCode.Unroutable} on a request a session forwarded, which can
-	 * only {@link serve} its peer's broadcast, and, announcing nothing, once the request was
+	 * only {@link serve} its peer's broadcast, when `options` price the job above its claim at the
+	 * claim's own prefix, refusing the requesters, and, announcing nothing, once the request was
 	 * released or its claim retracted. Otherwise it throws as {@link Producer.route} does.
 	 */
 	route(options: RouteOptions = {}): Route {
 		if (this.#state !== "pending") throw new Error("request is closed");
 		if (!this.#publisher) throw unroutable();
-		const route = exactRoute(this.#publisher, this.path, options, this);
+		let route: Route;
+		try {
+			route = exactRoute(this.#publisher, this.path, options, this);
+		} finally {
+			// Refused for its price, the request is answered: its requesters were refused.
+			if (!jobPending(this)) this.#state = "answered";
+		}
 		this.#state = "answered";
 		return route;
 	}

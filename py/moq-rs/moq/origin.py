@@ -128,7 +128,8 @@ class BroadcastRequest:
         announces now and releases the waiting requesters, which resolve the job; created
         ``hidden``, they wait until :meth:`Route.announce`, so the job can fill its catalog
         first, and cancelling the route before then refuses them. Ending the route withdraws
-        only this path.
+        only this path. At the claim's own prefix the job may cost no more than the claim: a
+        pricier one raises ``Unroutable`` and refuses the requesters.
         """
         return Route(self._inner.route(MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
@@ -189,7 +190,8 @@ class Route:
         """Re-price the route in place: lower wins among routes covering the same prefix.
 
         A hidden route keeps the price for when it next announces. Raises
-        ``moq.Error.Closed`` once its broadcast closed.
+        ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable`` when a job's
+        route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.set_cost(cost)
 
@@ -244,7 +246,8 @@ class Claim(_Stream[BroadcastRequest]):
     def set_cost(self, cost: int) -> None:
         """Re-price the claim in place: lower wins among routes covering the same prefix.
 
-        A hidden claim keeps the price for when it next announces.
+        A hidden claim keeps the price for when it next announces. Raises ``Unroutable``
+        when the claim would cost less than a visible job's route at its own prefix.
         """
         self._inner.set_cost(cost)
 

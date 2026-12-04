@@ -276,6 +276,51 @@ async fn a_restarted_job_is_another_stream() {
 	.expect("timed out");
 }
 
+/// `W -> R -> E` on lite-07, with `W` claiming `pool/p` at cost 0 and answering with a job at
+/// that same path at cost 1. Ranked in one tier, cost first, the claim would keep winning the
+/// path its job answers at every hop and ask for another job, which looped. The job is refused
+/// where it is created instead, so the worker is asked once and the edge reads nothing. The
+/// handler stops at a second ask, so a regression fails rather than spins.
+#[kio::test]
+async fn a_job_priced_above_its_claim_is_refused_across_relays() {
+	kio::clock::timeout(TEST_TIMEOUT, async {
+		let worker = produce_origin(1);
+		let claim = Rc::new(worker.claim("pool/p", origin::RouteOptions::default()).unwrap());
+		let asked = Rc::new(RefCell::new(Vec::new()));
+		let (handler, answers) = (claim.clone(), asked.clone());
+		drop(kio::clock::sim::spawn(async move {
+			while let Some(request) = handler.requested().await {
+				let job = request.route(origin::RouteOptions::default().with_cost(1));
+				answers.borrow_mut().push(job.err());
+				if answers.borrow().len() > 1 {
+					break;
+				}
+			}
+		}));
+		let relay = produce_origin(2);
+		let edge = produce_origin(3);
+		let _upstream = link(lite07(), &worker, &relay, 1).await;
+		let _downstream = link(lite07(), &relay, &edge, 1).await;
+		settle().await;
+
+		// A carried route's refusal strands the edge's subscription until another route serves
+		// the path, so the reader reads nothing, waiting rather than asking again.
+		let broadcast = edge.consume().request("pool/p", None).await.unwrap();
+		let read = kio::clock::timeout(Duration::from_secs(10), async {
+			let mut subscription = broadcast.track("video")?.subscribe(None).await?;
+			subscription.recv_group().await
+		})
+		.await;
+		assert!(!matches!(read, Ok(Ok(Some(_)))), "the reader read a job");
+		settle().await;
+		let asked = asked.borrow();
+		assert_eq!(asked.len(), 1, "the worker was asked for another job");
+		assert!(matches!(asked[0], Some(Error::Unroutable)), "{:?}", asked[0]);
+	})
+	.await
+	.expect("timed out");
+}
+
 /// Two workers claim `pool` on `R`, each with its own identity. `R`'s reader resolved through
 /// the cheaper one reads that worker's answer, and the other is never asked.
 #[kio::test]

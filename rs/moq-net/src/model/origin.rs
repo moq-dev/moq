@@ -1589,6 +1589,9 @@ struct RouteEntry {
 	/// serves content on demand (a [`Claim`]). `None` for an advertise-only
 	/// announcement ([`Producer::announce`]) and for a local broadcast.
 	server: Option<kio::Shared<ServeState>>,
+	/// The queue of the claim whose request this exact route answers, when it is a job's
+	/// ([`Request::route`]). See [`AnnounceProducer::inverts`].
+	job: Option<kio::Shared<ServeState>>,
 	/// The broadcast published on this origin at exactly `prefix`, when the
 	/// entry is one: requests resolve to it directly, and the newest one at a
 	/// path wins through [`route_order`].
@@ -2714,10 +2717,16 @@ impl Producer {
 			options.info(),
 			Serving {
 				server: None,
+				job: request.as_ref().map(|request| request.home.clone()),
 				source: Some(source.consume()),
 				advertised: false,
 			},
 		)?;
+		// A job priced above its claim at the claim's own path would lose that path to it;
+		// refused here, the request drops and its requesters are refused.
+		if request.is_some() {
+			entry.priced(options.cost)?;
+		}
 		let hidden = options.hidden;
 		let control = RouteControl::new(options, &entry, request);
 		let route = Route {
@@ -2789,6 +2798,7 @@ impl Producer {
 			route,
 			Serving {
 				server: None,
+				job: None,
 				source: None,
 				advertised: true,
 			},
@@ -2929,6 +2939,7 @@ impl Producer {
 			info,
 			Serving {
 				server: Some(serve.clone()),
+				job: None,
 				source: None,
 				advertised,
 			},
@@ -3193,6 +3204,7 @@ impl Announcing {
 				draining: route.draining,
 				available: route.available,
 				server: serving.server.clone(),
+				job: serving.job.clone(),
 				source: serving.source.clone(),
 				advertised: serving.advertised,
 				stale,
@@ -3219,6 +3231,7 @@ impl Announcing {
 /// What a route entry serves and whether cursors see it.
 struct Serving {
 	server: Option<kio::Shared<ServeState>>,
+	job: Option<kio::Shared<ServeState>>,
 	source: Option<broadcast::Consumer>,
 	advertised: bool,
 }
@@ -3363,7 +3376,7 @@ impl RouteState {
 		// One rollback for both failures: closed before the check, or between it and the update.
 		let result = match self.announcement.is_live() {
 			Ok(true) => self.announcement.update_if(control.info(), |_| true).map(drop),
-			Ok(false) => Ok(()),
+			Ok(false) => self.announcement.priced(control.options.cost),
 			Err(err) => Err(err),
 		};
 		if result.is_err() {
@@ -3394,7 +3407,8 @@ impl Route {
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
 	/// [`Driver`] was dropped, and with [`Error::Unroutable`], announcing nothing, when a
 	/// job's request was released or its claim retracted meanwhile: that route can never
-	/// announce.
+	/// announce. A job's route priced above its visible claim at the claim's own path (see
+	/// [`Request::route`]) fails the same way, and its first announce can never be retried.
 	pub fn announce(&self) -> Result<(), Error> {
 		let mut control = self.state.control.lock();
 		let info = control.info();
@@ -3453,7 +3467,9 @@ impl Route {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped.
+	/// [`Driver`] was dropped, and with [`Error::Unroutable`], keeping the old price, when a
+	/// job's route would cost more than its visible claim at the claim's own path (see
+	/// [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
 		self.state.change(|options| options.cost = cost)
@@ -3504,7 +3520,9 @@ impl Claim {
 	/// Make the claim visible, or keep it so. Idempotent. Visible to local consumers
 	/// before it returns.
 	///
-	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped.
+	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
+	/// [`Error::Unroutable`], staying hidden, when it would cost less than a visible job's
+	/// route at the claim's own path (see [`Request::route`]).
 	pub fn announce(&self) -> Result<(), Error> {
 		let control = self.state.control.lock();
 		self.state.announcement.update_if(control.info(), |_| true).map(|_| ())
@@ -3526,7 +3544,9 @@ impl Claim {
 	/// A visible claim changes in place, as an update to its readers; a hidden one
 	/// keeps the price for when it next announces.
 	///
-	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped.
+	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
+	/// [`Error::Unroutable`], keeping the old price, when the claim would cost less than a
+	/// visible job's route at the claim's own path (see [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
 		self.state.change(|options| options.cost = cost)
@@ -3723,6 +3743,9 @@ impl AnnounceProducer {
 		{
 			return Err(Error::Closed);
 		}
+		if self.inverts(&shared, route.cost) {
+			return Err(Error::Unroutable);
+		}
 		if !admit(&shared) {
 			return Ok(false);
 		}
@@ -3794,6 +3817,45 @@ impl AnnounceProducer {
 			}
 		}
 		Ok(true)
+	}
+
+	/// Whether advertising `cost` would price a job's route above its claim at the claim's
+	/// own path, or the claim below one of its live jobs there. Both rank in one tier, where
+	/// cost comes before a broadcast published here, so the claim would keep winning the path
+	/// its job answers and ask its handler for another job, on this origin and at every relay.
+	/// A job beneath a broader claim is more specific and wins whatever it costs.
+	fn inverts(&self, table: &OriginState, cost: Cost) -> bool {
+		self.entries.iter().any(|(prefix, id)| {
+			let Some(entry) = table.routes.entry(prefix, *id) else {
+				return false;
+			};
+			let depth = prefix.parts().count();
+			let mut at = table.routes.at(prefix).filter(|other| other.id != *id && other.live());
+			match (&entry.job, &entry.server) {
+				(Some(claim), _) => at.any(|other| {
+					other.server.as_ref().is_some_and(|server| server.is_clone(claim))
+						&& other.specificity() == depth
+						&& cost > other.cost
+				}),
+				(None, Some(server)) if entry.specificity() == depth => {
+					at.any(|other| other.job.as_ref().is_some_and(|claim| claim.is_clone(server)) && other.cost > cost)
+				}
+				_ => false,
+			}
+		})
+	}
+
+	/// Refuse `cost` with [`Error::Unroutable`] where it [inverts](Self::inverts) a job and its
+	/// claim, for a hidden route that keeps the price until it next announces, which checks again.
+	fn priced(&self, cost: Cost) -> Result<(), Error> {
+		let shared = self.shared.lock();
+		if shared.closed {
+			return Err(Error::Closed);
+		}
+		match self.inverts(&shared, cost) {
+			true => Err(Error::Unroutable),
+			false => Ok(()),
+		}
 	}
 
 	/// The identity and epoch the entries carry, or `None` once they are gone.
@@ -7276,10 +7338,16 @@ impl Request {
 	/// [`Route::announce`], so the job can fill its catalog first; dropping the route
 	/// before then refuses them.
 	///
+	/// At the prefix route's own path, the job may cost no more than the prefix route: both
+	/// rank in one tier, where cost comes first, so a pricier job would lose its path to the
+	/// prefix route, which would ask for another job. Neither may be re-priced past the other
+	/// while both are visible.
+	///
 	/// Fails with [`Error::Unroutable`] on a request a session forwarded, which can only
-	/// [`serve`](Self::serve) its peer's broadcast, and, announcing nothing, once the
-	/// request was released or its prefix route retracted. Otherwise it fails as
-	/// [`Producer::route`] does.
+	/// [`serve`](Self::serve) its peer's broadcast, when `options` price the job above its
+	/// prefix route at that route's own path, refusing the requesters, and, announcing
+	/// nothing, once the request was released or its prefix route retracted. Otherwise it
+	/// fails as [`Producer::route`] does.
 	pub fn route(self, options: RouteOptions) -> Result<Route, Error> {
 		let publisher = self.publisher.clone().ok_or(Error::Unroutable)?;
 		let path = self.path.clone();
@@ -7346,6 +7414,9 @@ enum RequestState {
 	// Unroutable at request time: resolves immediately with this error. Baked in so
 	// `request` itself stays infallible.
 	Failed(Error),
+	// The selected claim refused at request time: resolves immediately with
+	// [`Error::Unroutable`], final as a front's refusal is.
+	Refused,
 	// Joined a front: resolves with the front's broadcast once its verdict is in, held
 	// from the moment of joining so the front cannot retire under the requester.
 	Pending {
@@ -7357,6 +7428,10 @@ enum RequestState {
 impl Lookup {
 	fn failed(error: Error) -> Self {
 		Self::new(RequestState::Failed(error))
+	}
+
+	fn refused() -> Self {
+		Self::new(RequestState::Refused)
 	}
 
 	fn queued(front: kio::Consumer<PendingFront>, broadcast: broadcast::Consumer) -> Self {
@@ -7402,6 +7477,7 @@ impl Lookup {
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<broadcast::Consumer, Error>> {
 		match &self.inner {
 			RequestState::Failed(error) => Poll::Ready(Err(error.clone())),
+			RequestState::Refused => Poll::Ready(Err(Error::Unroutable)),
 			RequestState::Pending { front, broadcast } => Poll::Ready(
 				match ready!(front.poll(waiter, |state| match &state.resolved {
 					Some(result) => Poll::Ready(result.clone()),
@@ -7489,6 +7565,7 @@ impl Requesting {
 						// unrelated changes a prepared answer makes to the table.
 						let refused = match &request.inner {
 							RequestState::Pending { front, .. } => front.read().refused,
+							RequestState::Refused => true,
 							RequestState::Failed(_) => false,
 						};
 						if refused {
@@ -8447,9 +8524,9 @@ impl Consumer {
 		// Nothing serves the path: no announced broadcast and no served route.
 		// Checked before joining a front, so a front still draining after its
 		// route retracted takes no newcomers.
-		let Some((winner, winning, local)) = state
+		let Some((winner, winning)) = state
 			.best_route(&absolute, horizon, &HashSet::new(), |_| true)
-			.map(|best| (best.identity.clone(), best.epoch, best.local))
+			.map(|best| (best.identity.clone(), best.epoch))
 		else {
 			return kio::Pending::new(Lookup::failed(Error::Unroutable));
 		};
@@ -8460,10 +8537,14 @@ impl Consumer {
 			None => (winner, winning),
 			Some(pin) => match state.best_route(&absolute, horizon, &HashSet::new(), |entry| entry.identity == *pin) {
 				// An application claim refuses a pin to it while a broadcast this origin publishes
-				// wins the path (see [`Claim::poll_requested`]), so the request joins no front
-				// still holding an answer the claim gave before.
-				Some(entry) if local && entry.server.as_ref().is_some_and(|server| server.lock().publishing) => {
-					return kio::Pending::new(Lookup::failed(Error::Unroutable));
+				// wins the path origin-wide, whatever this consumer's horizon shows (see
+				// [`Claim::poll_requested`]), so the request joins no front still holding an answer
+				// the claim gave before. That refusal is the claim's verdict, not a route miss.
+				Some(entry)
+					if entry.server.as_ref().is_some_and(|server| server.lock().publishing)
+						&& publishes(&state, &absolute, pin) =>
+				{
+					return kio::Pending::new(Lookup::refused());
 				}
 				Some(entry) => (pin.clone(), entry.epoch),
 				None => return kio::Pending::new(Lookup::failed(Error::Unroutable)),
@@ -15070,6 +15151,117 @@ mod tests {
 		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let pinned = consumer.request("room/alice", routing).await;
 		assert!(matches!(pinned, Err(Error::Unroutable)));
+	}
+
+	/// A pin to an application claim is refused only while a broadcast this origin publishes
+	/// wins the path origin-wide, as the claim's handler judges it: a local view that hides a
+	/// cheaper peer route still asks the claim, which answers.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_local_pin_to_a_claim_is_asked_while_a_peer_route_wins_origin_wide() {
+		let producer = origin(1).produce();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let routing = claim.identity();
+		let _published = producer
+			.route("room/alice", RouteOptions::default().with_cost(5))
+			.unwrap();
+		let _peer = producer
+			.clone()
+			.with_link(Link::Peer)
+			.forward(
+				"room/alice",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[7]))
+					.with_via(origin(7)),
+			)
+			.unwrap();
+
+		let pinned = producer.consume().local().request("room/alice", routing.clone());
+		let held = broadcast::Info::default().produce();
+		queued(&claim).await.serve(held.consume());
+		let resolved = pinned.await.expect("the claim answers its pin");
+		assert_eq!(resolved.info().identity, Some(routing));
+	}
+
+	/// A pin to an application claim refused because this origin publishes the path is the
+	/// claim's verdict: a pinned follower gets it at once rather than wait for the routes to move.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_pinned_follower_is_refused_at_once_while_this_origin_publishes_its_path() {
+		let producer = origin(1).produce();
+		let claim = producer.claim("room", RouteOptions::default()).unwrap();
+		let _published = producer.route("room/alice", RouteOptions::default()).unwrap();
+
+		let mut following = producer.consume().follow("room/alice", claim.identity()).unwrap();
+		let first = kio::clock::timeout(Duration::from_secs(1), following.available())
+			.await
+			.expect("the refusal waited for a route change");
+		assert!(matches!(first, Err(Error::Unroutable)), "got {:?}", first.err());
+	}
+
+	/// A job at its claim's own path ranks in the claim's tier, where cost comes first, so it
+	/// may never cost more than the claim: a pricier one would lose its path to the claim,
+	/// which would ask its handler for another. Creating one is refused, along with its
+	/// requesters, and so is re-pricing either past the other. A job beneath a broader claim
+	/// is more specific and costs what it likes.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_job_never_costs_more_than_its_claim_at_the_claims_path() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let claim = producer
+			.claim("room/alice", RouteOptions::default().with_cost(5))
+			.unwrap();
+
+		let pending = consumer.request("room/alice", None);
+		let refused = queued(&claim).await.route(RouteOptions::default().with_cost(6));
+		assert!(matches!(refused, Err(Error::Unroutable)), "a pricier job was created");
+		assert!(matches!(pending.await, Err(Error::Unroutable)));
+
+		let pending = consumer.request("room/alice", None);
+		let refused = queued(&claim).await.route(RouteOptions::hidden().with_cost(6));
+		assert!(
+			matches!(refused, Err(Error::Unroutable)),
+			"a pricier hidden job was created"
+		);
+		assert!(matches!(pending.await, Err(Error::Unroutable)));
+
+		let pending = consumer.request("room/alice", None);
+		let job = queued(&claim)
+			.await
+			.route(RouteOptions::default().with_cost(5))
+			.unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(job.identity()));
+		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		assert_eq!(job.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
+		assert!(matches!(claim.set_cost(4), Err(Error::Unroutable)));
+		assert_eq!(claim.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
+
+		// Hidden, the job keeps a price for its next announce, which checks it again.
+		job.withdraw();
+		claim.set_cost(4).unwrap();
+		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		job.set_cost(4).unwrap();
+		job.announce().unwrap();
+		// So does a hidden claim, and a job priced up meanwhile keeps it from announcing.
+		claim.withdraw();
+		assert!(matches!(claim.set_cost(3), Err(Error::Unroutable)));
+		job.set_cost(6).unwrap();
+		assert!(matches!(claim.announce(), Err(Error::Unroutable)));
+		assert!(claim.route().is_none(), "the claim announced below its job");
+		claim.set_cost(6).unwrap();
+		claim.announce().unwrap();
+
+		// Under a broader claim, the job is more specific and wins whatever it costs.
+		let broad = producer.claim("room", RouteOptions::default()).unwrap();
+		let pending = consumer.request("room/bob", None);
+		let bob = queued(&broad)
+			.await
+			.route(RouteOptions::default().with_cost(9))
+			.unwrap();
+		assert_eq!(pending.await.unwrap().info().identity, Some(bob.identity()));
+		bob.set_cost(10).unwrap();
 	}
 
 	/// Once a job ends, a request pinned to its identity is refused without asking the

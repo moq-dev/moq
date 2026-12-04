@@ -122,7 +122,9 @@ func (r *Route) Withdraw() error {
 }
 
 // SetCost re-prices the route in place: lower wins among routes covering the
-// same prefix. A hidden route keeps the price for when it next announces.
+// same prefix. A hidden route keeps the price for when it next announces. A
+// job's route fails Unroutable when it would cost more than its visible claim at
+// the claim's own prefix.
 func (r *Route) SetCost(cost uint64) error {
 	return r.inner.SetCost(cost)
 }
@@ -171,7 +173,9 @@ func (c *Claim) Withdraw() error {
 }
 
 // SetCost re-prices the claim in place: lower wins among routes covering the
-// same prefix. A hidden claim keeps the price for when it next announces.
+// same prefix. A hidden claim keeps the price for when it next announces. It
+// fails Unroutable when the claim would cost less than a visible job's route at
+// its own prefix.
 func (c *Claim) SetCost(cost uint64) error {
 	return c.inner.SetCost(cost)
 }
@@ -225,7 +229,8 @@ func (r *BroadcastRequest) Path() (string, error) {
 // through the claim meets the job's identity as a new stream. Created visible,
 // it announces now and releases the waiting requesters, which resolve the job;
 // created hidden, they wait until [Route.Announce], so the job can fill its
-// catalog first.
+// catalog first. At the claim's own prefix the job may cost no more than the
+// claim: a pricier one fails Unroutable and refuses the requesters.
 func (r *BroadcastRequest) Route(options RouteOptions) (*Route, error) {
 	inner, err := r.inner.Route(options)
 	if err != nil {

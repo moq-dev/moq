@@ -207,6 +207,11 @@ A hidden job route is unannounced until it announces, and dropping it before
 then refuses the request. Its identity is minted when it is created, unless
 named, so a signer can be built from it at once. Ending a job's route withdraws
 its path, and the claim keeps its identity and keeps answering later requests.
+A job at the claim's own path, such as a claim of `room/alice` answering
+`room/alice`, may cost no more than the claim. Both rank at the same
+specificity, where cost comes first, so a pricier job would keep losing its
+path to the claim. Creating one fails as unroutable, and so does re-pricing
+either past the other.
 
 A lazy job's lifecycle, as a viewer of `transcode/alice` sees it through a relay:
 
