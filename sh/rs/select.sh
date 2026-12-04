@@ -185,8 +185,8 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), `benches-examples` for benches and examples, or `all` for
-# `--all-targets`.
+# (`.test`), `benches-examples` for benches and examples, `bins-examples` for
+# binaries and examples, or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -196,6 +196,7 @@ required_features() {
         | .targets[]
         | select(
             $which == "all"
+            or ($which == "bins-examples" and (.kind // [] | any(. == "bin" or . == "example")))
             or ($which == "tests" and .test)
             or ($which == "benches-examples" and (.kind // [] | any(. == "bench" or . == "example")))
         )
@@ -212,6 +213,19 @@ has_benches_or_examples() {
             .packages[];
             (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
             and any(.targets[]; .kind // [] | any(. == "bench" or . == "example"))
+        )'
+}
+
+# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# has a library target, else `false`. `cargo clippy --lib` fails on a selection
+# of bin-only crates, such as moq-cli, rather than skipping them.
+has_lib() {
+    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+        ($names | split(" ") | map(select(. != ""))) as $want
+        | any(
+            .packages[];
+            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
         )'
 }
 
@@ -394,19 +408,22 @@ case "$action" in
         # moq-cli anyway.
         features=()
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
-        # `--all-targets` skips a target whose required features are off, such
-        # as moq-boy's binary without `openh264`, so turn those on for the
-        # selected crates, as the test build does. moq-gst is never built here.
+        # Cargo skips a target whose required features are off, such as moq-boy's
+        # binary without `openh264`, so turn those on for the selected crates,
+        # as the test build does. moq-gst is never built here. `cross` skips
+        # test targets (sh/rs/cross-lint.sh), so only `platform` needs theirs.
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
-            required_features "$building" all
+            required_features "$building" "$([[ "$action" == cross ]] && echo bins-examples || echo all)"
         )
         for feature in $required; do
             [[ "$feature" == moq-gst/* || " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
         if [[ "$action" == cross ]]; then
+            # cross-lint.sh adds the bin and example targets.
+            if [[ "$(has_lib "$building")" == true ]]; then flags+=(--lib); fi
             sh/rs/cross-lint.sh "${flags[@]}"
         else
             cargo check --locked "${flags[@]}" --all-targets

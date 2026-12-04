@@ -4,6 +4,11 @@
 # native lanes. The selection comes from `sh/rs/select.sh cross`; the targets
 # are the Mac runner's and the one release-binary.yml ships for Windows.
 #
+# Lints library, binary, and example targets only: test targets made up most of
+# this check's CPU, and the Nightly macOS and Windows lanes run them natively.
+# The caller adds `--lib` when a selected crate has a library, since cargo
+# rejects it for a selection of bin-only crates.
+#
 # Usage: sh/rs/cross-lint.sh CARGO_ARGS...
 set -euo pipefail
 
@@ -36,4 +41,4 @@ done
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
 
 # Both targets in one build share its host build scripts and proc macros.
-cargo clippy --locked --target-dir "$target_dir" "${targets[@]/#/--target=}" --all-targets "$@" -- -D warnings
+cargo clippy --locked --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
