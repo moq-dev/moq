@@ -34,6 +34,7 @@ effect.event(window, "pagehide", () => effect.close());
 document.body.append(centerPlay(effect, watch), unsupportedIndicator(effect, watch));
 effect.run((effect) => {
 	document.body.dataset.audioError = effect.get(audio.out.error)?.name ?? "";
+	document.body.dataset.video = effect.get(video.out.track) ?? "";
 });
 effect.event(document.querySelector("#video") as HTMLButtonElement, "click", () =>
 	catalog.update((c) => ({

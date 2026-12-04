@@ -28,7 +28,9 @@ test("an audio-only broadcast the browser can't decode shows the notice in place
 
 		// Playable video carries the broadcast, so the audio failure alone no longer blocks playback.
 		await page.getByRole("button", { name: "Add video", exact: true }).click();
-		await play.waitFor();
+		// Wait for the video probe to accept vp8, so the button can't be showing only while it's pending.
+		await page.locator('body[data-video="picture"]').waitFor();
+		expect(await play.isVisible()).toBe(true);
 		expect(await notice.isVisible()).toBe(false);
 		expect(errors).toEqual([]);
 	} finally {
