@@ -7304,6 +7304,33 @@ test("a received copy's cutoff ends the read there", async () => {
 	}
 });
 
+// A cutoff is its publisher's word whatever its error and whether the copy delivered: an
+// `Unroutable` one strands nothing, and one with no group is no refusal. Mirrors
+// `a_cutoff_cuts_the_track_off_unless_a_switch_continues_it` in rs/moq-net/src/model/front.rs.
+for (const [error, delivered] of [
+	[new StreamError(StreamCode.Unroutable), true],
+	[new StreamError(StreamCode.app(7)), false],
+] as const) {
+	test(`a ${delivered ? "delivering" : "silent"} copy's ${error.message} cutoff ends the read there`, async () => {
+		const { active, a, close } = await setup();
+		const ta = copy(a);
+		const sub = active.track("seq").subscribe();
+		try {
+			if (delivered) {
+				ta.write(0n);
+				expect(drain(sub)).toEqual([0n]);
+			}
+			const at = { group: delivered ? 1n : 0n, frame: 0 };
+			ta.producer.abortAt(at, error);
+			await expect(sub.recvGroup()).rejects.toBe(error);
+			expect(hooks.subscriberCutoff(sub)).toEqual({ at, error });
+		} finally {
+			sub.close();
+			close();
+		}
+	});
+}
+
 // Awaiting only the end, with no group read, still ends at a received copy's settled cutoff.
 test("finished settles at a received copy's cutoff without a group read", async () => {
 	const front = new Front();
