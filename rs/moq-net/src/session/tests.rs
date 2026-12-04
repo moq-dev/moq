@@ -212,7 +212,7 @@ async fn a_datagram_burst_crosses_the_session_whole() {
 	const BURST: u64 = 150;
 	const SIZE: usize = 1000;
 
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let Setup {
 			pair: _pair,
 			track: _track,
