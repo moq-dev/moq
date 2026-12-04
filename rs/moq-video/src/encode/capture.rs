@@ -1662,7 +1662,13 @@ mod tests {
 		/// A frame that only the drain at a source end returns can still move the rendition to a
 		/// new track, and capture follows it there rather than watching the ended one.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_drained_frame_that_moves_the_track_is_followed() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = crate::encode::backend::probe::exclusive();
 			tokio::task::LocalSet::new()
 				.run_until(async {
 					let kind = encoder::Backend::Named(crate::encode::backend::probe::PIPELINED.into());
@@ -2485,19 +2491,29 @@ mod tests {
 					run.await
 				);
 
+				// The drain runs on the codec thread, which nothing above waits for: the rendition
+				// takes the next frame only once it finishes, so wait for it to open its fresh encoder
+				// on this frame before pushing the one after, which it would take instead.
+				let opens = probe::pipelined_opens();
 				let mut viewer = watch(&consumer, "video/sd").await;
 				push(&camera, &run, 12_000_000).await;
+				until(|| {
+					assert!(!run.is_finished(), "the capture ended");
+					probe::pipelined_opens() > opens
+				})
+				.await;
 				camera.push_native(surface(), us(14_000_000));
-				let mut starts = Vec::new();
-				while starts.last() != Some(&(first + 12_000_000)) {
-					starts.push(viewer.recv_group().await.unwrap().expect("a group").start);
-				}
-				assert!(
-					starts
-						.iter()
-						.all(|start| !(first + 6_000_000..first + 12_000_000).contains(start)),
-					"the lost frame or an unwatched one was published: {starts:?}"
-				);
+				// The live backlog replays the group written before the drain; the first after it
+				// must be the fresh encoder's, not the lost frame or an unwatched one.
+				let mut before = Vec::new();
+				let start = loop {
+					let start = viewer.recv_group().await.unwrap().expect("a group").start;
+					if start >= first + 6_000_000 {
+						break start;
+					}
+					before.push(start);
+				};
+				assert_eq!(start, first + 12_000_000, "after the backlog {before:?}");
 
 				assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
 				run.abort();
@@ -2682,7 +2698,13 @@ mod tests {
 		/// A camera that ends drains the encoder into the track before dropping it, so the
 		/// frame a pipelining backend still holds is published rather than lost.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_source_end_publishes_the_frames_the_encoder_holds() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = probe::exclusive();
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let track = broadcast

@@ -47,6 +47,10 @@ static FAIL_OPENS: Mutex<u32> = Mutex::new(0);
 /// Whether the next flush fails, standing in for a codec that loses its tail.
 static LOSE_TAIL: Mutex<bool> = Mutex::new(false);
 
+/// How many [`Pipelined`] encoders opened.
+#[cfg(feature = "openh264")]
+static PIPELINED_OPENS: Mutex<u32> = Mutex::new(0);
+
 /// Serializes the tests that read [`LOG`], which is process-wide. nextest gives
 /// each test its own process, but `cargo test` does not, and a shared log that
 /// only holds up under one runner is a trap for whoever adds the next test.
@@ -60,6 +64,10 @@ pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 	REFUSE.lock().unwrap().take();
 	*FAIL_OPENS.lock().unwrap() = 0;
 	*LOSE_TAIL.lock().unwrap() = false;
+	#[cfg(feature = "openh264")]
+	{
+		*PIPELINED_OPENS.lock().unwrap() = 0;
+	}
 	guard
 }
 
@@ -129,6 +137,13 @@ fn opened() -> Result<(), Error> {
 /// Fail the next flush, losing the frame held back.
 pub(crate) fn lose_tail() {
 	*LOSE_TAIL.lock().unwrap() = true;
+}
+
+/// How many [`Pipelined`] encoders opened, so a test can tell a rendition took a frame that
+/// opens one: the codec thread opens it, which no await on the test's side waits for.
+#[cfg(feature = "openh264")]
+pub(crate) fn pipelined_opens() -> u32 {
+	*PIPELINED_OPENS.lock().unwrap()
 }
 
 pub(crate) struct Probe {
@@ -228,8 +243,10 @@ pub(crate) struct Pipelined {
 impl Pipelined {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		gate_open();
+		let inner = super::openh264::Openh264::open(config)?;
+		*PIPELINED_OPENS.lock().unwrap() += 1;
 		Ok(Box::new(Self {
-			inner: super::openh264::Openh264::open(config)?,
+			inner,
 			held: None,
 			ready: VecDeque::new(),
 		}))
