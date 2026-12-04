@@ -62,16 +62,16 @@ select_packages() {
     # directory is its deepest prefix, so a nested crate such as kio-macros (at
     # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
     local owned
-    owned=$(jq -nr --rawfile list "$list" --arg readers "$readers" --argjson metadata "$metadata" '
-        ($metadata.workspace_root | sub("/?$"; "/")) as $root
-        | [$metadata.packages[] | {name, dir: (.manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml"))}]
+    owned=$(jq -r --rawfile list "$list" --arg readers "$readers" '
+        (.workspace_root | sub("/?$"; "/")) as $root
+        | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml"))}]
         | sort_by(-(.dir | length)) as $crates
         | ($readers | split("\n") | map(select(. != "") | split(" ")
             | select(.[0] + "/" as $dir | any($crates[]; .dir == $dir)) | .[1])) as $sources
         | ($list | split("\n") | map(select(. != "")) + $sources)[]
         | . as $path
         | first($crates[] | select(.dir as $dir | $path | startswith($dir))) // empty
-        | "\(.name) \(if .dir as $dir | $path | ltrimstr($dir) | test("^(benches|tests|examples)/") then "target" else "library" end)"')
+        | "\(.name) \(if .dir as $dir | $path | ltrimstr($dir) | test("^(benches|tests|examples)/") then "target" else "library" end)"' <<<"$metadata")
     targets=$(sed -n 's/ target$//p' <<<"$owned" | sort -u)
     # A target can also sit outside its crate, as moq-interop's clients
     # under test/interop/clients/rust/ do, so a change in the directory of a
