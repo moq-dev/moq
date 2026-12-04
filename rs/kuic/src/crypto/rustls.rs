@@ -477,15 +477,18 @@ fn seals_per_path(suite: &Suite) -> bool {
 	const PATH: u32 = 1;
 	const PACKET: u64 = 0;
 	let key = suite.keys(&[0; 8], rustls::Side::Client, Version::V1).local.packet;
-	let (Ok(tag), Ok(zero)) = (
-		key.encrypt_in_place_for_path(PATH, PACKET, &[], &mut []),
-		key.encrypt_in_place(PACKET, &[], &mut []),
-	) else {
+	let Ok(tag) = key.encrypt_in_place_for_path(PATH, PACKET, &[], &mut []) else {
 		return false;
 	};
-	// An empty payload seals to its tag alone.
+	let Ok(zero) = key.encrypt_in_place(PACKET, &[], &mut []) else {
+		return false;
+	};
+	// An empty payload seals to its tag alone, and opens to nothing.
 	let mut sealed = tag.as_ref().to_vec();
-	sealed != zero.as_ref() && key.decrypt_in_place_for_path(PATH, PACKET, &[], &mut sealed).is_ok()
+	sealed != zero.as_ref()
+		&& key
+			.decrypt_in_place_for_path(PATH, PACKET, &[], &mut sealed)
+			.is_ok_and(<[u8]>::is_empty)
 }
 
 fn no_initial_suite() -> rustls::Error {
@@ -738,7 +741,8 @@ mod tests {
 		Default,
 		/// Seals and opens on every path with RFC 10069's nonce
 		All,
-		/// Seals and opens per path only on path 0, as rind-rustls's `fips` build does
+		/// Seals per path only on path 0 but opens on every path, as rind-rustls's `fips` build
+		/// does
 		Zero,
 		/// Seals on every path, but keeps rustls's default refusal to open
 		SealOnly,
@@ -810,10 +814,9 @@ mod tests {
 			payload: &'a mut [u8],
 		) -> Result<&'a [u8], rustls::Error> {
 			match self.paths {
-				Paths::All => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
-				Paths::Zero if path == 0 => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
+				Paths::All | Paths::Zero => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
-				Paths::Default | Paths::Zero | Paths::SealOnly => Err(rustls::Error::DecryptError),
+				Paths::Default | Paths::SealOnly => Err(rustls::Error::DecryptError),
 			}
 		}
 
@@ -993,6 +996,31 @@ mod tests {
 		assert!(!multipath(&tls12), "a provider without QUIC suites");
 	}
 
+	/// rind-rustls's provider, which `moq_crypto` installs as the process default, seals and opens
+	/// per path on every suite, as both configs report.
+	#[test]
+	fn rind_rustls_supports_multipath() {
+		assert!(multipath(&moq_crypto::provider::rind()));
+
+		let identity = identity();
+		let server = QuicServerConfig::inner(
+			vec![identity.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		assert!(crypto::ServerConfig::multipath(&QuicServerConfig::new(Arc::new(
+			server
+		))));
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(rustls::RootCertStore::empty())
+			.with_no_client_auth();
+		assert!(crypto::ClientConfig::multipath(&QuicClientConfig::new(Arc::new(
+			client
+		))));
+	}
+
 	/// The configs ask the provider once, when first asked: building them and starting sessions
 	/// on them derive no keys, so a handshake never pays for the probe.
 	#[test]
@@ -1059,12 +1087,14 @@ mod tests {
 	}
 
 	/// A key seals on path 3 as its own per-path method does, which differs from path 0, and
-	/// opens it on path 3 only. Keys that cannot open per path refuse it instead of panicking.
+	/// opens it on path 3 only, on rind-rustls's provider and the test key alike. Keys that cannot
+	/// open per path refuse it instead of panicking, and a key that seals per path only on path 0
+	/// still opens it.
 	#[test]
 	fn seals_and_opens_on_path_3() {
 		let path = path::Id(3);
-		let (all, _) = provider(|_| Paths::All);
-		for (name, suite) in suites(&all) {
+		let providers = [moq_crypto::provider::rind(), provider(|_| Paths::All).0];
+		for (name, suite) in providers.iter().flat_map(|provider| suites(provider)) {
 			let (send, recv) = key_pair(&suite);
 			let sealed = seal(&send, path, 9);
 			let mut payload = PAYLOAD.to_vec();
@@ -1078,11 +1108,21 @@ mod tests {
 			}
 			assert!(open(&recv, path, 10, &sealed).is_err(), "{name:?} as another packet");
 
-			for paths in [Paths::Default, Paths::Zero, Paths::SealOnly] {
-				let (refusing, _) = provider(|_| paths);
-				let (_, recv) = key_pair(&suites(&refusing).into_iter().find(|(s, _)| *s == name).unwrap().1);
-				assert!(open(&recv, path, 9, &sealed).is_err(), "{name:?} on {paths:?}");
+			let receiver = |paths| {
+				let (provider, _) = provider(|_| paths);
+				key_pair(&suites(&provider).into_iter().find(|(s, _)| *s == name).unwrap().1).1
+			};
+			for paths in [Paths::Default, Paths::SealOnly] {
+				assert!(
+					open(&receiver(paths), path, 9, &sealed).is_err(),
+					"{name:?} on {paths:?}"
+				);
 			}
+			assert_eq!(
+				open(&receiver(Paths::Zero), path, 9, &sealed).unwrap(),
+				PAYLOAD,
+				"{name:?}"
+			);
 		}
 	}
 
@@ -1126,7 +1166,7 @@ mod tests {
 		expand(b"quic iv", &mut iv);
 		let key: Box<dyn PacketKey> = Box::new(TestKey {
 			key: rind::aead::Key::new(&rind::aead::AES_128_GCM, &key).unwrap(),
-			iv: Iv::new(iv),
+			iv: Iv::from(iv),
 			paths: Paths::All,
 		});
 
@@ -1138,35 +1178,49 @@ mod tests {
 		assert_eq!(payload, PAYLOAD);
 	}
 
+	/// A path ID, drawing 0, 1, and the largest as often as any other
+	fn path_id() -> impl Strategy<Value = u32> {
+		prop_oneof![Just(0), Just(1), Just(u32::MAX), any::<u32>()]
+	}
+
 	proptest! {
 		/// kuic seals on any path exactly as the key's method for it does: path 0 as the
 		/// single-path method, any other path as the per-path method, and opens only on that path.
+		/// rind-rustls's keys and the test key, anchored to picoquic's vector, seal the same bytes
+		/// and open each other's.
 		#[test]
 		fn dispatches_by_path(
-			path: u32,
-			other: u32,
-			packet in 0..1u64 << 62,
+			path in path_id(),
+			other in path_id(),
+			packet in prop_oneof![Just(0), Just((1u64 << 62) - 1), 0..1u64 << 62],
 			payload in proptest::collection::vec(any::<u8>(), 0..64),
 		) {
 			prop_assume!(path != other);
 			static ALL: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| provider(|_| Paths::All).0);
-			for (name, suite) in suites(&ALL) {
-				let (send, recv) = key_pair(&suite);
-				let mut buf = [HEADER, &payload, &[0; 16]].concat();
-				crypto::PacketKey::encrypt(&send, path::Id(path), packet, &mut buf, HEADER.len());
+			let rind = moq_crypto::provider::rind();
+			for ((name, real), (_, test)) in suites(&rind).into_iter().zip(suites(&ALL)) {
+				let real = key_pair(&real);
+				let test = key_pair(&test);
+				let mut sealed = Vec::new();
+				for (send, recv) in [(&real.0, &test.1), (&test.0, &real.1)] {
+					let mut buf = [HEADER, &payload, &[0; 16]].concat();
+					crypto::PacketKey::encrypt(send, path::Id(path), packet, &mut buf, HEADER.len());
 
-				let mut expected = payload.clone();
-				let tag = match path {
-					0 => send.encrypt_in_place(packet, HEADER, &mut expected),
-					path => send.encrypt_in_place_for_path(path, packet, HEADER, &mut expected),
+					let mut expected = payload.clone();
+					let tag = match path {
+						0 => send.encrypt_in_place(packet, HEADER, &mut expected),
+						path => send.encrypt_in_place_for_path(path, packet, HEADER, &mut expected),
+					}
+					.unwrap();
+					prop_assert_eq!(&buf[HEADER.len()..], &[&expected[..], tag.as_ref()].concat()[..], "{:?}", name);
+
+					let mut opened = BytesMut::from(&buf[HEADER.len()..]);
+					prop_assert!(crypto::PacketKey::decrypt(recv, path::Id(other), packet, HEADER, &mut opened.clone()).is_err());
+					crypto::PacketKey::decrypt(recv, path::Id(path), packet, HEADER, &mut opened).unwrap();
+					prop_assert_eq!(&opened[..], &payload[..]);
+					sealed.push(buf);
 				}
-				.unwrap();
-				prop_assert_eq!(&buf[HEADER.len()..], &[&expected[..], tag.as_ref()].concat()[..], "{:?}", name);
-
-				let mut sealed = BytesMut::from(&buf[HEADER.len()..]);
-				prop_assert!(crypto::PacketKey::decrypt(&recv, path::Id(other), packet, HEADER, &mut sealed.clone()).is_err());
-				crypto::PacketKey::decrypt(&recv, path::Id(path), packet, HEADER, &mut sealed).unwrap();
-				prop_assert_eq!(&sealed[..], &payload[..]);
+				prop_assert_eq!(&sealed[0], &sealed[1], "{:?}: rind-rustls against the test key", name);
 			}
 		}
 	}
