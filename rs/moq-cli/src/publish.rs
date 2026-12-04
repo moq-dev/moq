@@ -731,9 +731,8 @@ async fn capture(
 	// subscribed and audio retains raw PCM until then. Both run on this task rather
 	// than a spawn: on macOS the audio future holds ObjC handles
 	// across an await, so it is `!Send`.
-	// Boxed once at creation: a debug build otherwise copies each inline future through
-	// this frame's stack at every move, and on Windows it runs on the main thread's 1 MiB.
-	let mut video_fut = Box::pin({
+	// Built on the heap: see `crate::boxed`.
+	let mut video_fut = crate::boxed(|| {
 		let broadcast = broadcast.clone();
 		let catalog = catalog.clone();
 		async move {
@@ -746,7 +745,7 @@ async fn capture(
 			}
 		}
 	});
-	let mut audio_fut = Box::pin(async move {
+	let mut audio_fut = crate::boxed(|| async move {
 		match audio {
 			Some(audio) => publish_audio(broadcast, catalog, audio).await,
 			None => Ok(Ok(())),
@@ -756,7 +755,7 @@ async fn capture(
 	// A video failure ends the publish. An audio failure that outlasted its reopens
 	// ends only the audio track: the video keeps publishing, and the command reports
 	// the audio failure once the video ends.
-	let capture = Box::pin(async move {
+	let capture = crate::boxed(|| async move {
 		tokio::select! {
 			result = &mut video_fut => {
 				result?;

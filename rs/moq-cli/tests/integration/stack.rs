@@ -27,6 +27,7 @@ async fn a_listening_import_fits_a_one_mebibyte_main_stack() {
 	};
 	// The guard on host timers is for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("RUST_LOG");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
 	for (var, _) in std::env::vars_os() {
 		if var.to_string_lossy().starts_with("MOQ_") {
@@ -55,14 +56,15 @@ async fn a_listening_import_fits_a_one_mebibyte_main_stack() {
 		.spawn()
 		.expect("spawn moq");
 
+	// Written beside the wait, which drains stderr, so a chatty child never blocks the write.
 	let mut stdin = child.stdin.take().expect("stdin");
-	stdin.write_all(BBB).await.expect("write stdin");
-	drop(stdin);
-
-	let output = kio::clock::timeout(TIMEOUT, child.wait_with_output())
+	let write = async move {
+		stdin.write_all(BBB).await.expect("write stdin");
+	};
+	let (output, ()) = kio::clock::timeout(TIMEOUT, async { tokio::join!(child.wait_with_output(), write) })
 		.await
-		.expect("moq exits at stdin EOF")
-		.expect("wait for moq");
+		.expect("moq exits at stdin EOF");
+	let output = output.expect("wait for moq");
 	assert!(
 		output.status.success(),
 		"moq exited with {}: {}",
