@@ -163,11 +163,11 @@ export type PlayerInput = {
 	origin: Signals.Getter<Net.Origin.Reader | undefined>;
 	paused: Signals.Getter<boolean>;
 	stretch: Signals.Getter<Clock.Duration>;
-	sync: Signals.Getter<Sync | undefined>;
 	text: {
 		container: Signals.Getter<HTMLElement | undefined>;
 		target: Signals.Getter<string | undefined>;
 	};
+	timeline: Signals.Getter<Timeline | undefined>;
 	video: {
 		backend: Signals.Getter<Video.Backend>;
 		canvas: Signals.Getter<Video.Canvas | undefined>;
@@ -197,22 +197,19 @@ export class Sync {
 }
 
 export type SyncInput = {
-	cap: Signals.Getter<Clock.Duration>;
 	clock: Signals.Getter<Hang.Catalog.Clock | null | undefined>;
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;
-	sync: Signals.Getter<Sync | undefined>;
-	video: Signals.Getter<boolean>;
+	timeline: Signals.Getter<Timeline | undefined>;
 };
 
 export type SyncOutput = {
 	buffered: Signals.Getter<boolean>;
 	delay: Signals.Getter<Clock.Duration>;
-	error: Signals.Getter<Error | undefined>;
 	instant: Signals.Getter<boolean>;
 	maxDelay: Signals.Getter<Clock.Duration>;
-	outOfSync: Signals.Getter<boolean>;
+	timeline: Signals.Getter<TimelineState>;
 	timestamp: Signals.Getter<Clock.Duration | undefined>;
 };
 
@@ -253,6 +250,30 @@ export namespace Text {
 	export type SourceProps = Signals.Inputs<Text.SourceInput>;
 	export function renderable(config: Hang.Catalog.TextConfig): boolean;
 }
+
+export class Timeline {
+	constructor(props?: TimelineProps);
+	close(): void;
+	readonly in: Signals.Readonlys<TimelineInput>;
+}
+
+export type TimelineDelay = "auto" | Clock.Duration;
+
+export type TimelineInput = {
+	cap: Signals.Getter<Clock.Duration>;
+	delay: Signals.Getter<TimelineDelay>;
+};
+
+export type TimelineProps = Signals.Inputs<TimelineInput>;
+
+export type TimelineState = {
+	kind: "none";
+} | {
+	kind: "joined";
+} | {
+	error?: Error;
+	kind: "apart";
+};
 
 export namespace Video {
 	export { Backend } from "@moq/video";

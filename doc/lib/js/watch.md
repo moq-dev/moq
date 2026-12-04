@@ -45,7 +45,7 @@ in sync at the latency you ask for.
 
 Every attribute but `out-of-sync` is also a reactive property, and property or UI
 changes reflect back into the attributes. `out-of-sync` reflects
-`watch.sync.out.outOfSync`, which scripts read instead. An invalid value is refused rather than defaulted: the
+`watch.sync.out.timeline` being `apart`, which scripts read instead. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
@@ -150,11 +150,12 @@ tile follows the playhead without moving it,
 showing its catch-up frames as they land, so one tile's backlog doesn't stall a
 wall that is already playing. While a wall starts, before any tile has settled,
 every tile places the playhead from its first frames. While a restarting tile
-receives nothing, the others play at their own pace. Members
-showing video, with a decoder that hasn't failed, place the playhead; one
-playing only audio follows it when it can and plays alone otherwise, and members
-playing audio place it only when none shows video. One with a `sync.clock`
-showing only captions follows it once another member has placed it. A member that dropped out comes back only once it fits with a tenth
+receives nothing, the others play at their own pace. Members whose video is
+arriving place the playhead; one playing only audio follows it when it can and
+plays alone otherwise, and members playing audio place it only when none has
+video arriving, settling first as video does. One whose publisher finished, or
+with a `sync.clock` showing only captions, follows it once another member has
+placed it. A member that dropped out comes back only once it fits with a tenth
 of its slack under the cap to spare, and, where coming back would move the
 others' delay, only once they keep that much too, so one hovering at the cap
 doesn't flicker in and out or drag the wall with it. The group compares the members' `sync.clock`s with each other only,
@@ -165,8 +166,10 @@ nothing.
 there, it reports an `error` event and the last valid value stays in force. A
 `<moq-watch>` inside one with `delay="instant"` or a `lookahead` reports a
 browser `error` event, as invalid markup does, and plays alone until it drops
-them or leaves, since a shared timeline can honor neither. A `<moq-sync>` whose
-`delay` exceeds its `cap` fits no one, so its members report an `error` too.
+them or leaves, since a shared timeline can honor neither. `cap` must be above
+zero and at most 10 s, the longest delay a lone player holds. A `<moq-sync>`
+whose `delay` exceeds its `cap` fits no one, so its members report an `error`
+too.
 
 The cap also bounds how far a wrong camera clock can move the wall. The group
 places one playhead, where the most members can play, and a member stays in step
@@ -184,10 +187,12 @@ told, so the one linked to the group first keeps its place: a `<moq-watch>`
 links when it connects inside a `<moq-sync>`, so in static markup that is
 document order, and you can put the camera you trust first.
 
-Without the element, pass one shared `Watch.Sync` as `sync` to each
-[`Player`](#without-the-element). `player.sync` stays the player's own clock,
-which links to the shared one; `player.sync.out.outOfSync` and
-`player.sync.out.error` report the same as the attribute and the event.
+Without the element, pass one `Watch.Timeline` (`delay`, `cap`) as `timeline`
+to each [`Player`](#without-the-element). `player.sync.out.timeline` reports
+where the player stands: `joined` while the timeline's delay applies, `apart`
+while it plays alone (with an `error` when refused, as the event reports), and
+`none` when linked to no open timeline. A `<moq-sync>` hands its own as
+`el.timeline`, a fresh one once it connects again after `close()`.
 
 ## Binding from a framework
 
