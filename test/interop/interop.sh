@@ -670,11 +670,12 @@ build_cargo() {
     MOQ="$HARNESS_RUN/bin/moq"
     # A CLI publisher ends on stdin EOF, after its subscribers are done, so it closes at once
     # rather than serving its finished broadcast for the default 30 s linger.
-    # TEMPORARY migration, delete once the released CLI takes `import --linger`: before it, an
-    # import lingers for its max-age (1-5 s here) and refuses the flag.
-    local help
-    help=$("$MOQ" import --help 2>&1) || true
-    if [[ "$help" == *--linger* ]]; then CLI_LINGER=(--linger 0s); fi
+    CLI_LINGER=(--linger 0s)
+    # TEMPORARY migration, delete this probe (keeping the flag) once the released CLI takes
+    # `import --linger`: before it, an import lingers for its max-age (1-5 s here) and refuses it.
+    if [[ "$IN_TREE" -eq 0 && "$("$MOQ" import --help 2>&1 || true)" != *--linger* ]]; then
+        CLI_LINGER=()
+    fi
     if [[ -n "${INTEROP_SUB_MOQ:-}" ]]; then
         harness_stage bin/moq-sub "$INTEROP_SUB_MOQ"
         INTEROP_SUB_MOQ="$HARNESS_RUN/bin/moq-sub"
@@ -1213,7 +1214,7 @@ start_publisher() {
 # Stop a publisher the way a real one ends, so it closes its session and the idle-out check
 # below counts only real stalls. A stdin-fed client finishes once ffmpeg exits and its input
 # ends; the browser driver and the native JS client close on SIGTERM. Whatever is still
-# running after the wait is killed and fails the run.
+# running after the wait is killed and fails an in-tree run.
 stop_publisher() {
     local pid="$1" lang="$2" deadline=$((SECONDS + 10))
     case "$lang" in
@@ -1226,9 +1227,14 @@ stop_publisher() {
         sleep 0.1
     done
     if ! harness_exited "$pid"; then
-        echo "  FAIL  publisher '$lang' was still running 10 s after it was stopped; killing it"
-        record fail case="publisher stop" publisher="$lang" detail="still running 10 s after it was stopped"
-        overall=1
+        if [[ "$IN_TREE" -eq 1 ]]; then
+            echo "  FAIL  publisher '$lang' was still running 10 s after it was stopped; killing it"
+            record fail case="publisher stop" publisher="$lang" detail="still running 10 s after it was stopped"
+            overall=1
+        else
+            # A released publisher may not close cleanly; see IN_TREE.
+            echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
+        fi
     fi
     harness_reap "$pid"
 }
@@ -2859,9 +2865,10 @@ fi
 if [[ "$IN_TREE" -eq 1 ]]; then
     unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
     if [[ -n "$unfinished" ]]; then
-        echo "  FAIL  a track::Producer was dropped without finish() or abort(), in:"
-        while IFS= read -r log; do echo "        $log"; done <<<"$unfinished"
-        record fail case="unfinished producer" detail="track::Producer dropped without finish() or abort()"
+        while IFS= read -r log; do
+            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
+            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
+        done <<<"$unfinished"
         overall=1
     fi
 fi
