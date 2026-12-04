@@ -3835,6 +3835,9 @@ type Drift = {
 	// below a gap before that run, these groups stop short of the whole track, and the max age
 	// judges against the whole track too; see `Subscriber.#maxAgePast`.
 	openFrom?: bigint;
+	// The whole track's drift, resolved on the first candidate that needs it, so one walk answers
+	// a whole read, as the Rust `WholeEdge` does.
+	whole?: Drift;
 };
 
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
@@ -4111,7 +4114,9 @@ export class Subscriber {
 	#drift(
 		scope = this.#fetch ? WHOLE : undefined,
 		end = scope ? undefined : this.#cursor.peek().end,
-		openFrom = scope !== undefined ? 0n : this.#window.openFrom(),
+		// Where the run reaching past every group starts: a scope's caller names its own, which may
+		// be none, so it is wrapped rather than defaulted when undefined.
+		open: { from: bigint | undefined } = { from: scope === undefined ? this.#window.openFrom() : 0n },
 	): Drift {
 		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
 		// newer group outside its one-group window still supersedes it. A moved group's scope
@@ -4142,7 +4147,7 @@ export class Subscriber {
 			presentation,
 			end,
 			scope,
-			openFrom,
+			openFrom: open.from,
 		};
 	}
 
@@ -4265,7 +4270,9 @@ export class Subscriber {
 	#maxAgePast(key: bigint, drift: Drift): Drift | undefined {
 		if (drift.bound === undefined) return undefined;
 		const short = drift.end !== undefined || drift.openFrom === undefined || key + 1n < drift.openFrom;
-		return short ? this.#driftFetched() : undefined;
+		if (!short) return undefined;
+		drift.whole ??= this.#driftFetched();
+		return drift.whole;
 	}
 
 	// {@link #staleAt} within `drift` alone. A fill's stretches judge only this: a stretch shares
@@ -6375,7 +6382,7 @@ export class Subscriber {
 			if (within) {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
-					const own = subscriber.#drift(within.contains, within.end(), within.openFrom());
+					const own = subscriber.#drift(within.contains, within.end(), { from: within.openFrom() });
 					const named = within.budget();
 					return { ...own, budget: named.clamped(own.bound), named };
 				};

@@ -2213,7 +2213,8 @@ fn poll_retired(claim: &kio::Consumer<Claim>, waiter: &kio::Waiter) -> Poll<()> 
 /// A segment is listed once a later one starts, which bounds its groups and its `EXTINF`, once its
 /// newest group's GROUP_END reaches the next line, or once the track ends. A later one starts with
 /// the group after it, as soon as a frame of that group passes the next line, so the newest group's
-/// frames are read as they arrive. A watcher joining mid-segment can't know the groups before its
+/// frames are read as they arrive. That group is taken only once the one before it ended or was
+/// given up, so a segment it completes has the content end its fragment reads. A watcher joining mid-segment can't know the groups before its
 /// first, so it lists nothing before the first segment it knows whole (see [`grid::Slot::Media`]):
 /// another edge lists that segment whole, and the same URL must name the same bytes everywhere.
 struct WatchMedia {
