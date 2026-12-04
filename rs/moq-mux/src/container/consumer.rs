@@ -730,15 +730,26 @@ impl<F: Container> Consumer<F> {
 
 		let woken = Arc::new(Woken(AtomicBool::new(false)));
 		let waiter = kio::Waiter::new(woken.clone().into());
-		// The first poll moves the groups the subscription queued into `pending`, so the bound is
-		// taken once it returns. Each held group can still take a wake, a stop marker and a group
-		// end, and the track's end follows them. A group arriving after that is past all of it.
-		let mut budget = None::<usize>;
+		// The first poll moves the groups the subscription queued into `pending`, so the snapshot is
+		// taken once it returns. Each held group can still yield one item per wire frame left unread
+		// and per marker already decoded, plus a wake and its group end or cut; a wake and the
+		// track's end follow them. A group arriving after the snapshot is past the last held one.
+		let mut snapshot = None::<(usize, Option<u64>)>;
 		let mut marked = false;
 		loop {
 			let polled = self.poll_item(&waiter);
-			match budget.get_or_insert(3 * self.pending.len() + 2).checked_sub(1) {
-				Some(left) => budget = Some(left),
+			let (budget, last) = snapshot.get_or_insert_with(|| {
+				let held = self.pending.iter().map(|group| {
+					let unread = group.group.frame_count().saturating_sub(group.group.index() as usize);
+					unread + group.markers.len() + 2
+				});
+				(held.sum::<usize>() + 2, self.pending.back().map(|group| group.start))
+			});
+			if last.is_none_or(|last| self.current > last) && !self.pending.is_empty() {
+				return false;
+			}
+			match budget.checked_sub(1) {
+				Some(left) => *budget = left,
 				None => return false,
 			}
 			match polled {
@@ -4607,6 +4618,34 @@ mod tests {
 		write_group(&mut frames, &[ts(0)]);
 		let _frames = frames.finish().unwrap();
 		assert!(!unread.drained(), "a frame is left to read");
+	}
+
+	/// A group holds as many duration markers as its publisher wrote, so the check reads all those
+	/// already held rather than a fixed number per group.
+	#[kio::test]
+	async fn drained_reads_every_held_duration_marker() {
+		let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let subscription =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Video));
+		let mut group = Lazy::new(&track);
+		let frame = |timestamp: u64, payload| Frame {
+			timestamp: ts(timestamp),
+			decode: None,
+			payload,
+			keyframe: timestamp == 0,
+			duration: None,
+		};
+		let mut frames = vec![frame(0, Bytes::from_static(&[1]))];
+		frames.extend((1..=6).map(|i| frame(i * 33_000, Bytes::new())));
+		Wire::legacy(crate::container::Kind::Video)
+			.write(&mut group.writer(), &frames)
+			.unwrap();
+		group.finish().unwrap();
+		let _track = track.finish().unwrap();
+
+		assert!(reader.read_frame().await.unwrap().is_some());
+		assert!(reader.drained(), "only duration markers and the end are left");
 	}
 
 	/// LOC video consumers skip an empty payload: it is the duration marker, not media.
