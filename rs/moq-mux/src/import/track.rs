@@ -927,25 +927,23 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	/// Dropping an importer retires its rendition. A reader that still holds its track is
-	/// handed to the broadcast's handler as a fresh request; once nobody does, the track ends
+	/// Dropping an importer retires its rendition. A reader that still holds a track it was served
+	/// from a request is handed to the broadcast's handler as a fresh request; once nobody does, the track ends
 	/// cleanly and a later lookup asks for it afresh.
 	#[tokio::test(start_paused = true)]
 	async fn a_dropped_importer_hands_its_reader_to_the_next_request() {
 		let (broadcast, catalog) = new_broadcast();
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
-		let mut import = Track::audio(
-			broadcast.reserve_track("audio").unwrap(),
-			catalog.reserve(),
-			AudioInit::new(AudioFormat::Opus, opus_head()),
-		)
-		.unwrap();
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let reading = consumer.track("audio").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut import = Track::audio(request, catalog.reserve(), AudioInit::new(AudioFormat::Opus, opus_head())).unwrap();
 		import
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
 
-		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
+		let track = reading.await.unwrap();
 		drop(import);
 		assert!(!catalog.snapshot().audio.renditions.contains_key("audio"));
 		let again = requests.requested_track().await.unwrap();

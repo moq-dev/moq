@@ -845,7 +845,8 @@ async fn a_gapped_continuation_drops_the_open_group() {
 	);
 }
 
-/// A store failure ends the replay and drops every served track, the open newest group included.
+/// A store failure ends the replay, closes the broadcast, then drops every served track, the
+/// open newest group included: a reader looks for another route.
 #[tokio::test(start_paused = true)]
 async fn a_store_failure_drops_the_served_tracks() {
 	let archive = Archive::new();
@@ -867,7 +868,7 @@ async fn a_store_failure_drops_the_served_tracks() {
 	let Err(err) = reader.next_group().await else {
 		panic!("the track is dropped");
 	};
-	assert!(matches!(err, moq_net::Error::Dropped), "{err}");
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
 /// A completed archive ends each track at its recorded end, mid-group included, and a track

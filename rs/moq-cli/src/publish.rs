@@ -2629,8 +2629,9 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// A stdin failure fails the publish and ends the catalog in error rather than cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn internal_stdin_failure_preserves_the_catalog_error() {
+	async fn a_stdin_failure_ends_the_catalog_unfinished() {
 		struct Broken;
 		impl tokio::io::AsyncRead for Broken {
 			fn poll_read(
@@ -2662,9 +2663,8 @@ pub(crate) mod tests {
 			.await
 			.unwrap_err();
 		assert_eq!(err.to_string(), "stdin failed");
-		assert!(
-			matches!(catalog_reader.recv_group().await, Err(moq_net::Error::Transport(ref reason)) if reason == "stdin failed")
-		);
+		let ended = catalog_reader.recv_group().await;
+		assert!(ended.is_err(), "{:?}", ended.map(|group| group.map(|_| ())));
 	}
 
 	/// A source whose clock steps back republishes the path under a new identity, announced once

@@ -1661,8 +1661,8 @@ mod tests {
 		}
 	}
 
-	/// Dropping a track nobody wants ends it cleanly, and a reader that joined before the drop
-	/// is handed to the broadcast's handler as a fresh request rather than failing.
+	/// Dropping a track nobody wants ends it cleanly, and a reader that joined a served track
+	/// before the drop is handed to the broadcast's handler as a fresh request rather than failing.
 	#[kio::test]
 	async fn dropping_an_unwanted_track_serves_a_late_reader_again() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -1679,7 +1679,11 @@ mod tests {
 		drop(snapshot);
 		assert!(matches!(demand.closed().await, Ok(())));
 
-		let mut snapshot = Snapshot::<Frame<u64>>::new(broadcast.create_track("t.json", info()).unwrap(), config());
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let first = consumer.track("t.json").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(request.accept(info()), config());
+		drop(first.await.unwrap());
 		snapshot.update(&frame(1), stamp(1)).unwrap();
 		assert!(snapshot.unwanted());
 		// Joins after the unwanted reading the drain acted on.
@@ -3873,8 +3877,8 @@ mod tests {
 		);
 	}
 
-	/// One bucket's frame outgrowing the cache drops that bucket's track alone: its reader is
-	/// handed back to the broadcast's handler, which refuses it.
+	/// One bucket's frame outgrowing the cache drops that bucket's track alone: a bucket track is
+	/// created upfront, so its reader reads it dropped rather than asking for it again.
 	#[tokio::test(start_paused = true)]
 	async fn an_oversize_bucket_leaves_other_buckets_readable() {
 		let registry = Registry::new(moq_net::stats::Config::new());
@@ -3918,9 +3922,7 @@ mod tests {
 		assert!(
 			matches!(
 				end,
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
-					moq_net::StreamError::NotFound
-				))))
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Dropped)))
 			),
 			"{end:?}"
 		);

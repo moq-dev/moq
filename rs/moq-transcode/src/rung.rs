@@ -2333,8 +2333,9 @@ mod tests {
 			.unwrap();
 	}
 
-	/// A retired rung gives up its track with NotFound rather than a cancel, so a reader (an HLS
-	/// segment) answers what it never produced as missing rather than as a server error.
+	/// A retired rung drops its track, and the handler refuses the retired name when the reader
+	/// asks for it again, so a reader (an HLS segment) answers what it never produced as missing
+	/// rather than as a server error.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_rung_ends_its_track_as_not_found() {
 		let (rung, _source, retire) = idle_rung();
@@ -2352,6 +2353,9 @@ mod tests {
 			.expect("a retired rung ends")
 			.unwrap()
 			.unwrap();
+		// As the ladder answers a name it retired.
+		let again = dynamic.requested_track().await.unwrap();
+		again.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(matches!(
 			track.recv_group().await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
