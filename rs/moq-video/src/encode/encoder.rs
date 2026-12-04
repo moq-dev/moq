@@ -189,8 +189,10 @@ impl Applied {
 ///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
 ///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
 /// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
-///   where the encoder supports them. A bound set here outside the range the
-///   encoder advertises fails at open.
+///   where the encoder supports them. A ceiling or a floor other than 24
+///   outside the range the encoder advertises fails at open. A floor of 24,
+///   the default, is never checked, even when set, so it opens wherever the
+///   default always has.
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
 /// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
