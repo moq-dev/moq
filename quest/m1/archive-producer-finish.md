@@ -1,4 +1,4 @@
-# [M] moq-archive producers finish on request and keep `.info` alive under lifecycle expiry
+# [M] moq-archive producers finish on request and keep .info alive under lifecycle expiry
 
 ## Goal
 
