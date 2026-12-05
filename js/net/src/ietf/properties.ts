@@ -32,7 +32,7 @@ const DEFAULT_PUBLISHER_GROUP_ORDER = 0x22n;
  * DEFAULT_PUBLISHER_GROUP_ORDER's descending value: the newest group first, which is what
  * we serve, matching moq-lite.
  */
-export const DESCENDING = 0x02;
+const DESCENDING = 0x02;
 
 /** The most Track Properties one message may carry, as in Rust. */
 const MAX_PROPERTIES = 64;
