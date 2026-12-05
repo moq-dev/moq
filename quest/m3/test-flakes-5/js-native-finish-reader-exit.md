@@ -43,11 +43,8 @@ names its side. With that line, the hang is in teardown: take a native stack of 
 [moq-dev/web-transport](https://github.com/moq-dev/web-transport) or Node. Without it, the close
 never completed: find what the transport's `closed` waits on.
 
-A stack cannot be taken by hand after the fact: the harness runs Node under `timeout -k 3` and
-reports `exited 124` only once Node is dead (`test/interop/interop.sh`). Add an opt-in diagnostic
-to the harness first: for a js-native-node finish reader, run `eu-stack -p` on the Node PID just
-before the deadline signal and append it to the reader's log, so the next `exited 124` already
-carries the stack (found re-reviewing [moq-dev/moq#9812](https://github.com/moq-dev/moq/pull/9812)).
+A stack cannot be taken by hand after the timeout verdict because the harness has already stopped
+Node (found re-reviewing [moq-dev/moq#9812](https://github.com/moq-dev/moq/pull/9812)).
 
 Recurred 2026-12-04 on [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492)'s branch
 at `096a781780` ([moq-dev/moq#10562](https://github.com/moq-dev/moq/issues/10562)): `finish go ->
@@ -57,6 +54,17 @@ completed and the hang is in native exit teardown. Three serial reruns passed. D
 stack upstream to [moq-dev/web-transport](https://github.com/moq-dev/web-transport) or Node
 (rejected: a `process.exit` watchdog after the marker, which hides the teardown hang instead of
 fixing it).
+
+The opt-in diagnostic landed in [moq-dev/moq#10653](https://github.com/moq-dev/moq/pull/10653).
+On Linux with elfutils on `PATH`, run:
+
+```sh
+just test interop --finish --publishers go --subscribers js-native-node --finish-node-stack
+```
+
+On the next natural timeout, use the `eu-stack` output in the reader's case log to identify and
+fix the native teardown hang. Report the stack and the reproducer upstream if the fix belongs
+there.
 
 Public API: none. Wire: none.
 
