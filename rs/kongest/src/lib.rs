@@ -7,7 +7,9 @@
 //! table of its own. Every controller, built in or an application's own, reads the same public
 //! counters and stamps.
 
-use kio::clock::Instant;
+/// The clock [`Controller`]'s methods and events read, re-exported so an implementation needs no
+/// matching `kio` dependency of its own.
+pub use kio::clock::Instant;
 use std::time::Duration;
 
 use std::sync::Arc;

@@ -495,7 +495,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 	transport.limits.receive_window = NonZeroU64::new(quic.receive_window);
 	transport.limits.stream_receive_window = NonZeroU64::new(quic.stream_receive_window);
 	transport.limits.send_window = NonZeroU64::new(quic.send_window);
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	Ok(transport)
 }
 

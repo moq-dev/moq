@@ -192,7 +192,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
-		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
+		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0.clone());
 		quic.qlog = config.qlog.map(Into::into);
 		quic.keylog = config
 			.keylog

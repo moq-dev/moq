@@ -1,6 +1,6 @@
 # kongest
 
-BBR3, Cubic, and Unlimited congestion controllers, consumed by kuic and the native transport drivers. Applications pick one through `moq_tokio::quic::CongestionControl`, by algorithm name: `bbr` (BBR3, the default), `cubic`, or `unlimited`.
+BBR3, Cubic, and Unlimited congestion controllers, consumed by kuic and the native transport drivers. Applications pick one through `moq_tokio::quic::CongestionControl`, by algorithm name: `bbr` (BBR3, the default), `cubic`, or `unlimited`. An application may instead implement `Factory` (and `Controller`) itself and install it as `CongestionControl::Custom`, whose `build` the transport calls whenever it needs a fresh controller; `kongest::Instant` re-exports the clock the trait names.
 
 Candidates still under test compile only with the `lab` test-support feature, which kuic's comparisons enable as a dev-dependency: the `gcc` and `scream` modules, and BBR3's delay bound (`bbr3::Config::delay_bound`), which brakes when the peer's receive timestamps show the bottleneck queue growing. A winner joins `CongestionControl` as a new variant, or BBR3 as an option, and leaves the feature.
 
