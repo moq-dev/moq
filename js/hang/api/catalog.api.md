@@ -1021,7 +1021,7 @@ export function u53(value: number): U53;
 
 export function u8(value: number): U8;
 
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Date;
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Net.Clock.Wall;
 
 export function watch(broadcast: Net.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Net.Timed<Root>>;
 ```

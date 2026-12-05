@@ -1327,9 +1327,13 @@ impl<R: Route> Conn<R> {
 		self.app_limited =
 			rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
 		if self.app_limited {
-			self.path.congestion.on_app_limited(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_app_limited(self.path.in_flight.bytes, &mut self.path.delivery);
 		} else if probe_filled {
-			self.path.congestion.on_probe_filled(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_probe_filled(self.path.in_flight.bytes, &mut self.path.delivery);
 		}
 
 		if cwnd_blocked {
@@ -2118,7 +2122,8 @@ impl<R: Route> Conn<R> {
 		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
 		let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
 		event.app_limited = self.app_limited;
-		self.path.congestion.on_ack(event);
+		self.path.delivery.on_ack(&event);
+		self.path.congestion.on_ack(event, &mut self.path.delivery);
 		self.acked = acked;
 
 		if self.peer_completed_address_validation() {
@@ -2548,7 +2553,8 @@ impl<R: Route> Conn<R> {
 				self.stats.path.congestion_events += 1;
 				let mut event = congestion::Loss::new(now, &lost, self.path.in_flight.bytes);
 				event.persistent = in_persistent_congestion;
-				self.path.congestion.on_loss(event);
+				self.path.delivery.on_loss(&event);
+				self.path.congestion.on_loss(event, &self.path.delivery);
 			}
 		}
 
@@ -3436,7 +3442,8 @@ impl<R: Route> Conn<R> {
 					let acked = [acked];
 					let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
 					event.app_limited = self.app_limited;
-					self.path.congestion.on_ack(event);
+					self.path.delivery.on_ack(&event);
+					self.path.congestion.on_ack(event, &mut self.path.delivery);
 				};
 
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials

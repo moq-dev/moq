@@ -1,9 +1,11 @@
 //! Congestion controllers that any transport can drive.
 //!
 //! A transport reports what it sends, what the peer acknowledges, and what it declares lost, and
-//! asks the controller how much may be in flight and when the next packet may leave. Each sent
-//! packet's [`Packet`] state is stored by the transport and handed back on ACK or loss, so a
-//! controller keeps no per-packet table of its own.
+//! asks the controller how much may be in flight and when the next packet may leave. Beside each
+//! controller it keeps that path's [`Delivery`] counters, which stamp each sent packet with a
+//! [`Packet`] the transport stores and hands back on ACK or loss, so neither keeps a per-packet
+//! table of its own. Every controller, built in or an application's own, reads the same public
+//! counters and stamps.
 
 use kio::clock::Instant;
 use std::time::Duration;
@@ -22,16 +24,17 @@ mod rate;
 pub mod scream;
 mod unlimited;
 
-pub use rate::Packet;
+pub use rate::{Delivery, Packet};
 pub use unlimited::Unlimited;
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
-    /// A packet counted in flight was just sent.
+    /// A packet counted in flight was just sent, and [`Delivery::on_sent`] stamped it `packet`.
     ///
-    /// The transport stores the returned state with the packet and hands it back in [`Acked`] or
-    /// [`Lost`]. A packet sent before the controller was built, or rebuilt, is never handed back.
-    fn on_sent(&mut self, sent: Sent) -> Packet;
+    /// The transport stores the stamp with the packet and hands it back in [`Acked`] or [`Lost`].
+    /// A controller may write its own fields of it, such as GCC's probe cluster. A packet sent
+    /// before the controller was built, or rebuilt, is never handed back.
+    fn on_sent(&mut self, sent: Sent, packet: &mut Packet);
 
     /// The connection had data to send but was blocked by the congestion window
     ///
@@ -44,36 +47,41 @@ pub trait Controller: Send + Sync {
     /// Reports the spec's `CheckIfApplicationLimited` event with `in_flight` bytes outstanding,
     /// including after a partial send. Congestion, pacing, and the local send window are sender
     /// limits. Receiver credit counts as application-limited: for MoQ, peer flow control is a
-    /// configuration limit rather than a measure of path capacity.
+    /// configuration limit rather than a measure of path capacity. A controller that agrees marks
+    /// `delivery` with [`Delivery::mark_app_limited`].
     #[allow(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_app_limited(&mut self, in_flight: u64) {}
+    fn on_app_limited(&mut self, in_flight: u64, delivery: &mut Delivery) {}
 
     /// A transmit poll drained the source, then filled the rest with bandwidth-probe duplicates
     /// or was held back by [`Metrics::probe_inflight`] or the probe's own pace.
     ///
     /// Reports the poll [`Controller::on_app_limited`] would have reported without the probe,
     /// with `in_flight` bytes outstanding. A controller that probes decides which of its
-    /// decisions the duplicates may inform.
+    /// decisions the duplicates may inform, marking `delivery` for those they may not.
     #[allow(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_probe_filled(&mut self, in_flight: u64) {}
+    fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {}
 
-    /// An ACK newly acknowledged packets.
+    /// An ACK newly acknowledged packets, which [`Delivery::on_ack`] already counted in
+    /// `delivery`.
     ///
     /// Comes after [`Controller::on_loss`] for the losses the same ACK revealed, as RFC 9002's
-    /// OnAckReceived orders them, so a loss response shapes this ACK's processing.
-    fn on_ack(&mut self, ack: Ack<'_>);
+    /// OnAckReceived orders them, so a loss response shapes this ACK's processing. A controller
+    /// whose own state starts an application-limited phase, as BBR3's ProbeRTT does, marks
+    /// `delivery` before the next packet is stamped.
+    fn on_ack(&mut self, ack: Ack<'_>, delivery: &mut Delivery);
 
-    /// Loss detection declared packets lost.
+    /// Loss detection declared packets lost, which [`Delivery::on_loss`] already counted in
+    /// `delivery`.
     ///
     /// Losses an ACK revealed come before its [`Controller::on_ack`], with the same `now`. Losses
     /// a timer declared come with no ACK after them, so the response must take effect here.
-    fn on_loss(&mut self, loss: Loss<'_>);
+    fn on_loss(&mut self, loss: Loss<'_>, delivery: &Delivery);
 
     /// An ACK reported newly CE-marked packets, after its [`Controller::on_ack`].
     fn on_ce(&mut self, ce: Ce);
@@ -221,7 +229,7 @@ pub struct Acked {
     pub sent: Instant,
     /// Its size in bytes.
     pub bytes: u16,
-    /// The state [`Controller::on_sent`] returned for it.
+    /// Its stamp from when it was sent.
     pub packet: Packet,
     /// When the peer received it, if the peer reports receive timestamps.
     ///
@@ -278,7 +286,7 @@ pub struct Lost {
     pub sent: Instant,
     /// Its size in bytes.
     pub bytes: u16,
-    /// The state [`Controller::on_sent`] returned for it.
+    /// Its stamp from when it was sent.
     pub packet: Packet,
 }
 
@@ -374,6 +382,21 @@ pub trait Factory {
 }
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
+
+/// Sends a packet through a controller that keeps no use for [`Delivery`], as the tests of
+/// controllers other than BBR3 do.
+#[cfg(test)]
+pub(crate) trait StampSent: Controller {
+    /// [`Controller::on_sent`] with an empty stamp, returned with whatever the controller wrote.
+    fn stamp_sent(&mut self, sent: Sent) -> Packet {
+        let mut packet = Packet::default();
+        self.on_sent(sent, &mut packet);
+        packet
+    }
+}
+
+#[cfg(test)]
+impl<T: Controller + ?Sized> StampSent for T {}
 
 #[cfg(test)]
 mod tests {

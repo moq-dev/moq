@@ -362,8 +362,7 @@ async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 		} as never,
 		capture: capture as never,
 		enabled,
-		codec,
-		join,
+		config: { codec, join },
 	});
 
 	const config = await configuring;
@@ -952,13 +951,13 @@ test("the catalog bitrate only rises", async () => {
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(64_000);
 
 	let reconfigured = configured();
-	encoder.codec.set({ mime: "opus", bitrate: 32_000 });
+	encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 32_000 } }));
 	expect((await reconfigured).bitrate).toBe(32_000);
 	await settle();
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(64_000);
 
 	reconfigured = configured();
-	encoder.codec.set({ mime: "opus", bitrate: 96_000 });
+	encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 96_000 } }));
 	expect((await reconfigured).bitrate).toBe(96_000);
 	await settle();
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(96_000);
@@ -1021,7 +1020,7 @@ test("settles when the codec settings can't resolve", async () => {
 	};
 	const encoder = new Encoder("audio", {
 		capture: capture as never,
-		codec: { mime: "opus", frameDuration: Duration.millis(15) },
+		config: { codec: { mime: "opus", frameDuration: Duration.millis(15) } },
 	});
 
 	try {
@@ -1032,7 +1031,7 @@ test("settles when the codec settings can't resolve", async () => {
 
 		// A valid duration resolves, and the config keeps it settled.
 		const ready = encoder.out.catalog.changed();
-		encoder.codec.set({ mime: "opus", frameDuration: Duration.millis(20) });
+		encoder.config.update((config) => ({ ...config, codec: { mime: "opus", frameDuration: Duration.millis(20) } }));
 		await ready;
 		await settle();
 		expect(encoder.out.catalog.peek()).toBeDefined();
@@ -1058,14 +1057,14 @@ test("refuses a join that is not a positive duration", async () => {
 			},
 			blocked: new Signal(false),
 		};
-		const encoder = new Encoder("audio", { capture: capture as never, join });
+		const encoder = new Encoder("audio", { capture: capture as never, config: { join } });
 		try {
 			await settle();
 			expect(encoder.out.catalog.peek()).toBeUndefined();
 			expect(encoder.settled.peek()).toBe(true);
 
 			const ready = encoder.out.catalog.changed();
-			encoder.join.set(Duration.millis(20));
+			encoder.config.update((config) => ({ ...config, join: Duration.millis(20) }));
 			await ready;
 			expect(encoder.out.catalog.peek()).toBeDefined();
 		} finally {
@@ -1090,13 +1089,13 @@ test("a refused join withdraws its group spacing", async () => {
 	const encoder = new Encoder("audio", {
 		broadcast,
 		capture: fakeCapture(new Feed()) as never,
-		join: Duration.millis(30),
+		config: { join: Duration.millis(30) },
 	});
 	try {
 		await settle();
 		expect(broadcast.out.join.peek()).toEqual(Duration.millis(40));
 
-		encoder.join.set(Duration.millis(0));
+		encoder.config.update((config) => ({ ...config, join: Duration.millis(0) }));
 		name.set(Moq.Path.from("renamed.hang"));
 		await settle();
 		expect(broadcast.out.join.peek()).toEqual(Duration.millis(20));
@@ -1284,7 +1283,7 @@ test("an audio failure without demand still recovers under a fresh track name", 
 		expect(failed.closed.peek()).toBeDefined();
 		failed.close();
 		const reconfiguring = configured();
-		encoder.codec.set({ mime: "opus", bitrate: 64_000 });
+		encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 64_000 } }));
 		await reconfiguring;
 		await settle();
 		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
@@ -1321,9 +1320,11 @@ test.each(["failure first", "config first"])(
 			const live = FakeAudioEncoder.instances.at(-1);
 			if (!live) throw new Error("expected idle audio encoder");
 			const reconfiguring = configured();
-			if (order === "config first") encoder.codec.set({ mime: "opus", bitrate: 64_000 });
+			if (order === "config first")
+				encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 64_000 } }));
 			live.fail(new Error("idle encoder failed"));
-			if (order === "failure first") encoder.codec.set({ mime: "opus", bitrate: 64_000 });
+			if (order === "failure first")
+				encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 64_000 } }));
 			await reconfiguring;
 			await settle();
 			catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
@@ -1415,7 +1416,11 @@ test("an audio-only broadcast declares its group spacing as the join interval", 
 	const feed = new Feed();
 	const configuring = configured();
 	// 20 ms Opus frames start a group every two frames for a 30 ms join.
-	const encoder = new Encoder("audio", { broadcast, capture: fakeCapture(feed) as never, join: Duration.millis(30) });
+	const encoder = new Encoder("audio", {
+		broadcast,
+		capture: fakeCapture(feed) as never,
+		config: { join: Duration.millis(30) },
+	});
 	let catalog: Json.Snapshot.Consumer<Catalog.Root> | undefined;
 	try {
 		await configuring;
@@ -1682,7 +1687,7 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 	const encoder = new Encoder("audio", {
 		broadcast,
 		capture: fakeCapture(feed) as never,
-		join: Duration.millis(100),
+		config: { join: Duration.millis(100) },
 	});
 	let viewer: Moq.Track.Subscriber | undefined;
 	let fetched: Moq.Group.Consumer | undefined;
@@ -1746,7 +1751,7 @@ test("subscription churn with no new audio owes one group end", async () => {
 	const encoder = new Encoder("audio", {
 		broadcast,
 		capture: fakeCapture(feed) as never,
-		join: Duration.millis(100),
+		config: { join: Duration.millis(100) },
 	});
 	using cut = spyOn(Container.Legacy.Producer.prototype, "cut");
 	let viewer: Moq.Track.Subscriber | undefined;

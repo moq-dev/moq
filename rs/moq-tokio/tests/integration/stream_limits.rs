@@ -24,7 +24,10 @@ fn client(url: &url::Url, mode: &str) -> std::io::Result<tokio::process::Child> 
 }
 
 async fn relay() -> anyhow::Result<()> {
-	let relay = moq_tokio::origin::spawn();
+	let mut cache = moq_net::origin::Config::default();
+	// A relay carries what it learned on to its other peers (moq-lite-07).
+	cache.proxy = true;
+	let relay = moq_tokio::origin::spawn_config(cache);
 	let ws = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse()?).await?;
 	let url: url::Url = format!("http://{}/", ws.local_addr()?).parse()?;
 	let mut config = moq_tokio::server::Config::default();
