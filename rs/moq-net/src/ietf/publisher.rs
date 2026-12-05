@@ -4011,15 +4011,14 @@ impl Publisher {
 	) -> Poll<(crate::Path, Result<Answer, Error>)> {
 		// Registered before the take, so a wake landing between them is not lost.
 		*woken.owner.lock().unwrap() = Some(waiter.waker().clone());
-		let mut suffixes = std::mem::take(&mut *woken.suffixes.lock().unwrap());
-		// Each stream bounds the GOAWAYs it skips per poll; this bounds the streams per pass.
-		let mut budget = kio::coop::Budget::new(32);
+		// Each stream bounds the GOAWAYs it skips per poll; a pass takes at most 32 streams,
+		// leaving the rest queued for the next.
+		let mut suffixes = {
+			let mut queued = woken.suffixes.lock().unwrap();
+			let rest = queued.len().saturating_sub(32);
+			queued.split_off(rest)
+		};
 		while let Some(suffix) = suffixes.pop() {
-			if budget.poll_yield(waiter).is_pending() {
-				suffixes.push(suffix);
-				woken.suffixes.lock().unwrap().append(&mut suffixes);
-				return Poll::Pending;
-			}
 			let Some(request) = requests.get_mut(&suffix) else {
 				continue;
 			};
@@ -4078,6 +4077,9 @@ impl Publisher {
 			if current {
 				return Poll::Ready((suffix, Ok(Answer::Late)));
 			}
+		}
+		if !woken.suffixes.lock().unwrap().is_empty() {
+			waiter.waker().wake_by_ref();
 		}
 		Poll::Pending
 	}
