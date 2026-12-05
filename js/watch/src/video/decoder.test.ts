@@ -1267,7 +1267,7 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 	const samples = (RATE * STEP) / 1000;
 	const ring = new AudioRingBuffer({ rate: RATE, channels: 1, latency: STEP });
 	const follow = new Effect();
-	follow.subscribe(playback.sync.out.delay, (delay) => {
+	follow.watch(playback.sync.out.delay, (delay) => {
 		ring.setLatency((ringSamples(RATE, delay) / RATE) * 1000);
 	});
 
