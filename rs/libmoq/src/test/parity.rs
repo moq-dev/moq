@@ -291,10 +291,8 @@ fn session_tokens_and_grants() {
 
 #[test]
 fn audio_encoder_without_a_broadcast() {
-	let codec = b"opus";
 	let output = moq_audio_encoder_output {
-		codec: codec.as_ptr().cast(),
-		codec_len: codec.len(),
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
 		sample_rate: 0,
 		channels: 0,
 		bitrate: 0,
