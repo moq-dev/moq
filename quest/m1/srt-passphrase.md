@@ -16,10 +16,16 @@ Decided 2026-12-01 (maintainer, /quest-import of
 keep encryption in the [SRT fork](/quest/m3/srt-fork.md) (rejected: dropping
 the passphrase; the fork's earlier trim, which deleted encryption).
 
+Decided 2026-12-05 (maintainer, on a consumer's PR waiting on this): ✅ pull
+it forward to land next, in m1 (rejected: leaving it in m3 behind the
+`0.22.0` cut). It is in-flight additive work a consumer waits on, with its
+code already written. This is newer than the README's pre-cut rule that only
+work claimed before 2026-11-28 stays in m1, and overrides it for this quest.
+
 Resume from branch `feat/srt-passphrase` (closed draft
 [moq-dev/moq#10127](https://github.com/moq-dev/moq/pull/10127)): the code
 and tests are written and only `/quest-review` is missing. Merge `main` into
-it, drop its `quest/m3/srt-fork.md` edit (this import made it), and review.
+it and review.
 If [SRT handshake panics](/quest/m1/srt-handshake-panics.md) landed first,
 port the keying onto `kodecs-srt` and its private driver instead, add no
 `srt-protocol` dependency, and drop the listener guards the fork makes
