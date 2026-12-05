@@ -24344,43 +24344,45 @@ mod compression_tests {
 		}
 
 		// A bounded subscription stopping at Object 0 of the final group (which holds Objects 0
-		// and 33) must not emit a standalone END_OF_TRACK past its object cap.
-		let mut track = track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"video",
-			track::Info::timed().with_timescale(Timescale::MILLI),
-		);
-		let mut group = track.append_empty(Timestamp::from_millis(1000).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"a".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1033).unwrap(), b"b".as_slice()))
-			.unwrap();
-		group.finish().unwrap();
-		track.finish_at(track::Position { group: 1000, frame: 2 }).unwrap();
+		// and 33) must not emit a standalone END_OF_TRACK past its object cap, whether the track
+		// ends inside that group or at the next one.
+		let inside = track::Position { group: 1000, frame: 2 };
+		let next = track::Position { group: 1001, frame: 0 };
+		for (finish, capped_end) in [(inside, track::Position { group: 1000, frame: 34 }), (next, next)] {
+			let mut track = track::Producer::new(
+				Arc::new(crate::broadcast::Info::default()),
+				"video",
+				track::Info::timed().with_timescale(Timescale::MILLI),
+			);
+			let mut group = track.append_empty(Timestamp::from_millis(1000).unwrap()).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"a".as_slice()))
+				.unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(1033).unwrap(), b"b".as_slice()))
+				.unwrap();
+			group.finish().unwrap();
+			track.finish_at(finish).unwrap();
 
-		for (cap, expect_end) in [
-			(Some(0), None),
-			(Some(33), Some(track::Position { group: 1000, frame: 34 })),
-		] {
-			let log = Log::default();
-			let mut serve = TrackServe::new(
-				crate::driver::Transport::new(SinkSession::new(log)),
-				track.subscribe(None),
-				RequestId(2),
-				Version::Draft23,
-				ServeRange {
-					start: None,
-					end: Some(ietf::EndLocation {
-						group: 1000,
-						object: cap,
-					}),
-				},
-			)
-			.timed(true);
-			serve.phase = ServePhase::Draining(Some(track::Position { group: 1000, frame: 2 }));
-			assert_eq!(serve.end(), expect_end, "cap={cap:?}");
+			for (cap, expect_end) in [(Some(0), None), (Some(33), Some(capped_end))] {
+				let log = Log::default();
+				let mut serve = TrackServe::new(
+					crate::driver::Transport::new(SinkSession::new(log)),
+					track.subscribe(None),
+					RequestId(2),
+					Version::Draft23,
+					ServeRange {
+						start: None,
+						end: Some(ietf::EndLocation {
+							group: 1000,
+							object: cap,
+						}),
+					},
+				)
+				.timed(true);
+				serve.phase = ServePhase::Draining(Some(finish));
+				assert_eq!(serve.end(), expect_end, "finish {finish:?} cap={cap:?}");
+			}
 		}
 	}
 

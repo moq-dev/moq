@@ -16254,9 +16254,10 @@ mod stitch_tests {
 	/// them and their marks, its properties, and its END_OF_GROUP status object.
 	#[kio::test]
 	async fn passthrough_keeps_gaps_properties_and_the_end_across_two_relays() {
-		let objects: [(u64, &[u8], Option<u64>); 3] = [
+		let objects: [(u64, &[u8], Option<u64>); 4] = [
 			(6, &[0x3e, 6, 0x22, 1], None),
-			(9, &[0x3e, 2], None),
+			(7, &[], None),
+			(9, &[0x3e, 1], None),
 			(10, &[], Some(super::super::object::END_OF_GROUP)),
 		];
 		for version in [Version::Draft22, Version::Draft23] {
