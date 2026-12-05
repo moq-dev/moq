@@ -11597,3 +11597,114 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 	}
 	server.cancel();
 }
+
+/// Raw reads of a broadcast a peer resolved through a cold on-demand claim follow the claim onto
+/// the job it starts, then stay on that job: once it ends, a read neither follows the path nor
+/// starts another job.
+#[tokio::test(start_paused = true)]
+async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
+	let (worker, viewer) = memory_pair("moq-lite-07").await;
+	let claim = worker.publish().claim("live".into(), MoqRouteOptions::default()).unwrap();
+	let (started, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+	let _handler = {
+		let claim = claim.clone();
+		tokio::spawn(async move {
+			let mut number = 0;
+			while let Ok(Some(request)) = claim.requested().await {
+				let job = request.route(hidden()).unwrap();
+				let track = job.broadcast().publish_track("data".into(), Some(timed_info())).unwrap();
+				number += 1;
+				let number = number - 1;
+				let group = track.append_group(frame(us(0), format!("job{number}").as_bytes())).unwrap();
+				group.finish().unwrap();
+				job.announce().unwrap();
+				if started.send((job, track)).is_err() {
+					return;
+				}
+			}
+		})
+	};
+
+	let broadcast = kio::clock::timeout(TIMEOUT, viewer.consume().request("live/cam".into(), None))
+		.await
+		.expect("the path resolves")
+		.unwrap();
+	let fetched = kio::clock::timeout(TIMEOUT, broadcast.fetch_group("data".into(), 0, None))
+		.await
+		.expect("the fetch answers")
+		.expect("the fetch follows onto the job");
+	let read = fetched.read_frame().await.unwrap().expect("the group's frame");
+	assert_eq!(read.payload, b"job0".to_vec());
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+		.await
+		.expect("the subscription answers")
+		.expect("the subscription reads the same job");
+	let read = kio::clock::timeout(TIMEOUT, reader.read_frame())
+		.await
+		.expect("the job's frame arrives")
+		.unwrap()
+		.expect("the job's frame");
+	assert_eq!(read.payload, b"job0".to_vec());
+
+	let (job, track) = jobs.recv().await.expect("one job started");
+	track.finish().unwrap();
+	job.broadcast().close().unwrap();
+	job.cancel();
+	drop((reader, fetched));
+	kio::clock::timeout(TIMEOUT, broadcast.closed())
+		.await
+		.expect("the broadcast ends with the job its reads settled on")
+		.unwrap();
+	let again = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+		.await
+		.expect("the read settles rather than waiting on the path");
+	assert!(again.is_err(), "a read after the job ended followed the path");
+	assert!(jobs.try_recv().is_err(), "a read after the job ended started another");
+	claim.cancel();
+}
+
+/// A broadcast requested without an identity ends only once nothing serves its path: when the
+/// identity it resolved closes, as a cold claim's does once its job announces through a relay, it
+/// follows the identity that took the path over. One requested by identity ends with it.
+#[tokio::test(start_paused = true)]
+async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
+	let (publisher, viewer) = memory_pair("moq-lite-07").await;
+	let origin = publisher.publish();
+	let old = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
+	let consumer = viewer.consume();
+	let routed = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), None))
+		.await
+		.expect("the path resolves")
+		.unwrap();
+	let pinned = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), Some(old.identity())))
+		.await
+		.expect("the identity resolves")
+		.unwrap();
+	let new = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
+	let track = new.broadcast().publish_track("data".into(), Some(timed_info())).unwrap();
+
+	old.broadcast().close().unwrap();
+	old.cancel();
+	kio::clock::timeout(TIMEOUT, pinned.closed())
+		.await
+		.expect("a broadcast requested by identity ends with it")
+		.unwrap();
+	assert!(
+		kio::clock::timeout(TIMEOUT, routed.closed()).await.is_err(),
+		"the identity that took the path over still serves"
+	);
+	// Reads follow it too.
+	let reader = kio::clock::timeout(TIMEOUT, routed.subscribe_track("data".into(), None))
+		.await
+		.expect("the subscription answers")
+		.expect("the subscription reads the replacement");
+
+	track.finish().unwrap();
+	new.broadcast().close().unwrap();
+	new.cancel();
+	kio::clock::timeout(TIMEOUT, routed.closed())
+		.await
+		.expect("nothing serves the path any more")
+		.unwrap();
+	drop(reader);
+}
