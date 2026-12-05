@@ -214,13 +214,6 @@ impl Media {
 		}
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Video(track) => track.abort(err),
-			Self::Audio(track) => track.abort(err),
-		}
-	}
-
 	/// Publish a video track's config.
 	fn configure(&mut self, config: VideoConfig) -> crate::Result<()> {
 		match self {
@@ -1032,7 +1025,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
-		Ok(Finished { import: self })
+		Ok(Finished { _import: self })
 	}
 
 	fn finish_in_place(&mut self) -> Result<()> {
@@ -1060,7 +1053,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
-			// aborts with the cause, so none is left open.
+			// is given up, so none is left taking frames.
 			result = result.and(track.track.end());
 		}
 		match &result {
@@ -1070,21 +1063,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
 		}
 		result
-	}
-
-	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
-	/// cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		// The frame a block was streaming into is held through its track's abort, which ends its
-		// group with `err` too.
-		let block = self.block.take();
-		for track in std::mem::take(&mut self.tracks).into_values() {
-			track.track.abort(err.clone());
-		}
-		drop(block);
 	}
 
 	/// Give up the frame a block was streaming into, which holds its track's group.
@@ -1101,7 +1079,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 }
 
 /// An MKV import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -1112,29 +1090,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
+	/// Held so the tracks stay published until this drops.
+	_import: Import<E>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
-		// A frame cut short fails its group before the track ends.
+		// A frame cut short fails its group before the track drops.
 		self.abort_block();
-		for mut track in std::mem::take(&mut self.tracks).into_values() {
-			let ended = track.track.end();
+		for track in std::mem::take(&mut self.tracks).into_values() {
 			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped MKV track");
-			}
 		}
 	}
 }
@@ -2368,19 +2335,14 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn an_abort_fails_the_frame_cut_short() {
-		for drop in [false, true] {
-			let (mut import, catalog, consumer) = import();
-			import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
-			import.decode(&simple_block(1, 1024)).unwrap();
-			import.decode(&[4; 512]).unwrap();
-			let mut frame = first_frame(&catalog, &consumer).await;
-			match drop {
-				true => std::mem::drop(import),
-				false => import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
-			}
-			let read = kio::clock::timeout(WAIT, frame.read_all()).await.unwrap();
-			assert!(read.is_err(), "a frame cut short must not read as complete: {read:?}");
-		}
+	async fn a_drop_fails_the_frame_cut_short() {
+		let (mut import, catalog, consumer) = import();
+		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
+		import.decode(&simple_block(1, 1024)).unwrap();
+		import.decode(&[4; 512]).unwrap();
+		let mut frame = first_frame(&catalog, &consumer).await;
+		drop(import);
+		let read = kio::clock::timeout(WAIT, frame.read_all()).await.unwrap();
+		assert!(read.is_err(), "a frame cut short must not read as complete: {read:?}");
 	}
 }

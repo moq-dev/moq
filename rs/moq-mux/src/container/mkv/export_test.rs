@@ -60,7 +60,7 @@ async fn a_declared_depth_bounds_malformed_video_by_count_and_payload() {
 					frame.payload = bytes.into();
 					live.track.write(frame).unwrap();
 				}
-				live.track.end_with(None).unwrap();
+				live.track.finish_in_place().unwrap();
 				live.catalog.finish().unwrap();
 				let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 					.with_fragment_duration(std::time::Duration::ZERO)
@@ -109,7 +109,7 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 		}
 		audio.write(raw_frame(start, b"audio", true)).unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -500,7 +500,7 @@ async fn export_derives_video_geometry_before_header() {
 			true,
 		))
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
 	let header = kio::clock::timeout(std::time::Duration::from_secs(1), exporter.next())
@@ -648,7 +648,7 @@ async fn export_avc3_source_synthesizes_avcc_and_length_prefixes() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(raw_frame(33_000, PSLICE_ANNEXB, false)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
@@ -981,7 +981,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		}
 		audio.write(raw_frame(20_000, b"old", true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
-		audio.abort(moq_net::Error::Transport("audio device lost".into()));
+		drop(audio);
 		live.track.write(video_frame(100_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let mut replacement = replacement.unwrap_or_else(|| add_aac(&mut live));
@@ -993,7 +993,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		live.catalog.modify(None).unwrap().audio.renditions.remove(&failed);
 		live.track.write(video_frame(300_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = replacement.finish().unwrap();
 		live.catalog.finish().unwrap();
 		while let Some(chunk) = exporter.next().await.unwrap() {
@@ -1038,7 +1038,7 @@ async fn a_continued_track_wakes_the_export() {
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = Box::pin(exporter.next());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
-	live.track.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(live.track);
 	assert!(woken.take(), "the failure woke the export");
 	assert!(next.as_mut().poll(&mut cx).is_pending());
 	replacement.write(raw_frame(200_000, b"new", true)).unwrap();
@@ -1070,7 +1070,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		drain_now(&mut exporter).await.unwrap().is_empty(),
 		"the header waits on the video"
 	);
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	live.track.write(raw_frame(20_000, b"aud", true)).unwrap();
 	let out = drain_now(&mut exporter).await.unwrap();
 	assert!(
@@ -1108,16 +1108,16 @@ async fn a_spare_rendition_fails_once_its_kind_ends_cleanly() {
 	);
 }
 
-/// With nothing else reading, a failed track still fails the export.
+/// With nothing else reading, a track dropped unfinished still fails the export.
 #[tokio::test(start_paused = true)]
-async fn the_last_failed_track_fails_the_export() {
+async fn the_last_dropped_track_fails_the_export() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
 	drain_now(&mut exporter).await.unwrap();
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	let err = drain_now(&mut exporter).await.unwrap_err();
-	assert!(err.to_string().contains("camera lost"), "{err:?}");
+	assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err:?}");
 }
 
 /// The header's TrackEntry carries the rendition's first avcC, which a move to a track
@@ -1360,7 +1360,7 @@ async fn delay_drops_late_frames_and_drains_the_final_frame() {
 	live.track.write(raw_frame(20_000, b"expired", true)).unwrap();
 	// Sent a delay ahead: any further would be a step in its timeline, which re-acquires.
 	live.track.write(raw_frame(300_000, b"final", true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	let final_frame = export.next().await.unwrap().unwrap();
 	assert!(final_frame.windows(5).any(|part| part == b"final"));
@@ -1430,7 +1430,7 @@ async fn reordered_video_uses_decode_deadlines_but_keeps_block_pts() {
 		live.track.write(video_frame(timestamp * 1000, index == 0)).unwrap();
 	}
 	audio.write(raw_frame(1_060_000, b"audio", true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -1645,7 +1645,7 @@ async fn live_reordered_video_keeps_every_frame() {
 			count(chunk.unwrap().unwrap());
 		}
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	while let Some(chunk) = export.next().await.unwrap() {
 		count(chunk);

@@ -129,8 +129,9 @@ class TrackDemand:
         """Wait for ``wanted`` to change and return it. The first call returns at once.
 
         End a track nobody wants by dropping every reference to its producer (``del producer``)
-        once this returns ``False``: a reader that joined since is served by the next request
-        for the track while a request handler is live.
+        once this returns ``False``: a reader that joined since reads ``Dropped``, unless the
+        producer served a track request and a request handler is live, which the next request
+        for the track then serves.
         """
         return await self._inner.wanted_changed()
 
@@ -196,15 +197,21 @@ class TrackProducer:
 
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
 
-    def abort(self, error_code: int) -> None:
-        """Abort this track with an application error code."""
-        self._inner.abort(error_code)
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        A track nobody wants ends cleanly, and a reader that still does reads ``Dropped`` unless
+        this track served a request, which the broadcast's next request for it then serves while a
+        request handler is live. A finished track lives on in its broadcast. Later calls raise
+        ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
         The end lands past the highest group ``requests().drop_groups`` gave up above the
-        newest one. The handle remains so :meth:`abort` can still run.
+        newest one. The handle remains for groups below the end until :meth:`close`.
         """
         self._inner.finish()
 
@@ -358,10 +365,10 @@ class TrackRequests(_Stream[Fill]):
     async def requested_fill(self) -> Fill | None:
         """Wait for the next fill.
 
-        Raises the abort's error once the track is aborted. ``None`` is for a track no reader
-        can ask a fill of again, which this handler never sees yet: it holds the track open, so
-        a finished or released track keeps asking while readers do. Call :meth:`cancel` to stop
-        serving it.
+        Raises the abort's error once the track is aborted. ``None`` once the track ends: when
+        its producer closes unfinished, or for a finished track, which its broadcast keeps for
+        late readers, when the broadcast closes. This handler doesn't keep the track open, so a
+        fill loop ends with it. Call :meth:`cancel` to stop serving it sooner.
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)

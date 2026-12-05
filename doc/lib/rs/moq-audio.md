@@ -44,7 +44,7 @@ subscribers want, from a live join's lag (its playout delay plus the codec's war
 bounded by its max delay, before continuing live when someone subscribes. A join with
 no lag limit, as every join before moq-lite-07 is, gets the retained audio within its max delay. With an unlimited `max_age` it keeps at most 30 seconds
 (about 11.5 MB for 48 kHz stereo f32). Dropping an encoder leaves the shared capture running. A device
-failure aborts the track at once, discarding the retained history, and the encoder returns the error. Opus packs 20 ms per packet by default,
+failure drops the track at once, discarding the retained history, and the encoder returns the error. Opus packs 20 ms per packet by default,
 or 10 ms with a shorter `frame_duration`. Groups carry at least 100 ms by default,
 so a relay keeps one stream per 100 ms rather than one per packet. `encode::Options::join`
 changes that minimum; a join shorter than a packet puts every packet in its own

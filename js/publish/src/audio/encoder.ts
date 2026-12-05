@@ -475,8 +475,8 @@ export class Encoder {
 			const capture = effect.get(this.in.capture);
 			const format = capture ? effect.get(capture.out.format) : undefined;
 			const track = effect.get(rendition.track);
-			// A dead encoder can't serve anyone: the broadcast aborts its track with the real error, so
-			// the current subscriber and every later one get it rather than a track that stays silent.
+			// A dead encoder can't serve anyone: the broadcast closes its track, so the current subscriber
+			// and every later one see it end rather than a track that stays silent.
 			const fatal = effect.get(this.#out.error);
 
 			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
@@ -697,7 +697,7 @@ export class Encoder {
 	}
 
 	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
-	// track's lifetime, so this never closes it; a fatal encoder error aborts only the live track.
+	// track's lifetime, so this never closes it; a fatal encoder error closes only the live track.
 	#encode(order: Order, format: Format, retention: Duration, effect: Effect): void {
 		// The parent owns the config subscription before the async codec scope is opened.
 		const resolved = this.#config.peek();
@@ -986,7 +986,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		this.#live?.track.abort(cause);
+		this.#live?.track.close();
 	}
 
 	/** Stop and release everything this holds. */

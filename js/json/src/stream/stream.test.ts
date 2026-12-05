@@ -1,6 +1,7 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
@@ -140,7 +141,7 @@ test("a failed track preserves its error", async () => {
 	const consumer = new Consumer({ track: track.subscribe() });
 	const next = consumer.next();
 	const failure = new Error("source failed");
-	track.abort(failure);
+	hooks.abortTrack(track, failure);
 	await expect(next).rejects.toBe(failure);
 });
 
@@ -271,18 +272,45 @@ test("a finished log appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+// Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
+// without turning the completed log into a failed one.
+test("appending after finish fails without failing the log", async () => {
+	const track = new Track.Producer("test");
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.finish();
+
+	expect(() => producer.append({ n: 1 }, key())).toThrow("track is closed");
+	expect(() => producer.finish()).not.toThrow();
+	expect(await drain(track.subscribe())).toEqual([0]);
+});
+
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
+	producer.close();
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+});
+
+// Mirrors the Rust `a_rejected_record_does_not_open_a_group`: a record that can't be encoded ends the
+// log, releasing the track so a reader waiting for the first record ends, and every later call
+// reports the cause.
+test("a record that fails to encode ends the log and reports its cause", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<unknown>({ track: track.subscribe() });
+	const producer = new Producer<unknown>({ track });
+	const next = consumer.next();
+
+	expect(() => producer.append({ n: 1n }, key())).toThrow(TypeError);
+	await expect(next).rejects.toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.append({ n: 2 }, key())).toThrow(TypeError);
+	expect(() => producer.finish()).toThrow(TypeError);
 });
 
 test("closing a consumer ends a pending read", async () => {
@@ -299,7 +327,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });

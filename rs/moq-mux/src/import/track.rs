@@ -463,7 +463,7 @@ impl Track {
 	/// Finish the importer, flushing any buffered data, and return the [`Finished`] track, which
 	/// keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
@@ -473,10 +473,7 @@ impl Track {
 			TrackKind::Av01 { split, import } => import.decode(split.flush(None)?),
 			_ => Ok(()),
 		})();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = match self.kind {
 			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
 			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
@@ -489,12 +486,6 @@ impl Track {
 			TrackKind::Flac(import) => FinishedKind::Audio(import.finish()?),
 		};
 		Ok(Finished { inner })
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		import!(self.kind, import => import.abort(err))
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -784,13 +775,10 @@ impl TrackStream {
 	/// Finish the importer, publishing the access unit still waiting for a following start code,
 	/// and return the [`Finished`] track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		let flushed = (|| stream!(&mut self.kind, split, import => publish!(self.gate, import, split.flush(None)?)))();
-		if let Err(err) = flushed {
-			self.abort(err.reason());
-			return Err(err);
-		}
+		flushed?;
 		let inner = stream!(self.kind, _, import => FinishedKind::Video(import.finish()?));
 		Ok(Finished { inner })
 	}
@@ -827,12 +815,6 @@ impl TrackStream {
 		Ok(())
 	}
 
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		stream!(self.kind, _, import => import.abort(err))
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		stream!(&mut self.kind, _, import => import.cut(end))
@@ -849,7 +831,7 @@ impl TrackStream {
 }
 
 /// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can
-/// still be aborted, but not written to.
+/// still be read, but not written to.
 ///
 /// Dropping it releases the track and its catalog rendition, as dropping the importer does.
 ///
@@ -875,15 +857,6 @@ impl Finished {
 		match &self.inner {
 			FinishedKind::Video(track) => track.name(),
 			FinishedKind::Audio(track) => track.name(),
-		}
-	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.inner {
-			FinishedKind::Video(track) => track.abort(err),
-			FinishedKind::Audio(track) => track.abort(err),
 		}
 	}
 }
@@ -949,16 +922,19 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	/// Dropping an importer retires its rendition. A reader that still holds its track is
-	/// handed to the broadcast's handler as a fresh request; once nobody does, the track ends
+	/// Dropping an importer retires its rendition. A reader that still holds a track it was served
+	/// from a request is handed to the broadcast's handler as a fresh request; once nobody does, the track ends
 	/// cleanly and a later lookup asks for it afresh.
 	#[tokio::test(start_paused = true)]
 	async fn a_dropped_importer_hands_its_reader_to_the_next_request() {
 		let (broadcast, catalog) = new_broadcast();
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let reading = consumer.track("audio").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
 		let mut import = Track::audio(
-			broadcast.reserve_track("audio").unwrap(),
+			request,
 			catalog.reserve(),
 			AudioInit::new(AudioFormat::Opus, opus_head()),
 		)
@@ -967,7 +943,7 @@ mod tests {
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
 
-		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
+		let track = reading.await.unwrap();
 		drop(import);
 		assert!(!catalog.snapshot().audio.renditions.contains_key("audio"));
 		let again = requests.requested_track().await.unwrap();
@@ -1826,10 +1802,10 @@ mod tests {
 		assert_eq!(frame.payload.as_ref(), init.as_slice(), "{format}");
 	}
 
-	/// A finish whose flushed access unit fails ends the track with that failure, so a reader
-	/// sees the publisher fail rather than the track dropped unfinished.
+	/// A finish whose flushed access unit fails leaves the track unfinished, so a reader sees it
+	/// dropped rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_finish_aborts_the_track() {
+	async fn a_failed_finish_drops_the_track() {
 		let (broadcast, catalog) = new_broadcast();
 		let consumer = broadcast.consume();
 		let mut stream = TrackStream::video(
@@ -1848,10 +1824,7 @@ mod tests {
 		let Err(err) = read.expect("the track carried on") else {
 			panic!("the track ended without a cause");
 		};
-		assert!(
-			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
-			"{err:?}"
-		);
+		assert!(matches!(err, moq_net::Error::Dropped), "{err:?}");
 	}
 
 	#[tokio::test(start_paused = true)]

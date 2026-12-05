@@ -1102,7 +1102,8 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	let mut at_p = reader(&p, "live", start).await;
 	let mut at_r = reader(&r, "live", start).await;
 	feed.run(2 * FRAMES).await;
-	track.abort(Error::Dropped).unwrap();
+	// The feed holds a clone, so the track drops only once both are gone.
+	drop((feed, track));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let ended =
 		|rx: &mut mpsc::UnboundedReceiver<Got>| std::iter::from_fn(|| rx.try_recv().ok()).find_map(|got| got.err());

@@ -317,7 +317,7 @@ export namespace Datagram {
 	}
 	export class Producer {
 		constructor(name: string, properties: Partial<Datagram.Info>);
-		abort(error: Error): void;
+		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Datagram.Consumer;
 		finish(): void;
@@ -757,7 +757,6 @@ export namespace Track {
 		wantedChanged(): Promise<bigint | undefined>;
 	}
 	export interface Finished {
-		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
 		info(): Promise<Track.Info>;
@@ -828,7 +827,6 @@ export namespace Track {
 	}
 	export class Producer {
 		constructor(name: string);
-		abort(error: Error): void;
 		accept(info?: Track.InfoInit): this;
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
