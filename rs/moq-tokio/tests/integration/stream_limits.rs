@@ -66,7 +66,7 @@ async fn relay() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test stream-limits in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn javascript_over_websocket() {
 	kio::clock::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
 }

@@ -2267,7 +2267,7 @@ test("fill: a fill answers what the cache holds whole without the handler", asyn
 		holds: (key) => key === 2n,
 		cached: () => undefined,
 		closed: () => false,
-		released: new Once<unknown>(),
+		released: new Once<NonNullable<unknown> | null>(),
 		...unwritable,
 	});
 	const requests = requestsOf(state);

@@ -3159,10 +3159,9 @@ async fn read_cues(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 /// a source by dropping a `.ts` in `test_data/scte35/` and listing it here.
 ///
 /// The cues are independently valid SCTE-35: TSDuck (the authoritative toolkit) decodes every
-/// section in every fixture with CRC32 OK. That decode is checked in next to each clip as
-/// `<fixture>_tsduck.txt`; regenerate it via the `moq-tsduck` image (cue PID 0x21 for the injected
-/// fixtures, 0x14d for the Kyrion capture):
-/// `tsp -I file test_data/scte35/<fixture>.ts -P tables --pid <pid> -O drop > <fixture>_tsduck.txt`.
+/// section in every fixture with CRC32 OK. Check it via the `moq-tsduck` image (cue PID 0x21 for
+/// the injected fixtures, 0x14d for the Kyrion capture):
+/// `tsp -I file test_data/scte35/<fixture>.ts -P tables --pid <pid> -O drop`.
 #[tokio::test(start_paused = true)]
 async fn scte35_fixtures_survive_roundtrip() {
 	// The corpus proves byte-exact survival across sources that each cover an axis no other does;

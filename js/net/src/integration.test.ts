@@ -3038,7 +3038,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 // A qmux session pair negotiating `protocol` over an in-memory socket at the `qmux` draft, the client
 // letting the server open `maxStreams` streams of each kind. The client opens every bidirectional
 // stream, so a small limit bounds only the server's group streams.
-function qmuxPair(protocol: string, maxStreams: bigint, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
+function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
 	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
 		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
 		return {
@@ -3073,7 +3073,7 @@ test.each(["qmux-01", "qmux-02"])(
 			throw new Error(`${what} never settled`);
 		};
 		// One unidirectional stream of credit, so a newer group's open must reset the older one.
-		const pair = qmuxPair(Lite.ALPN_07, 1n, qmux);
+		const pair = qmuxPair(Lite.ALPN_07, 1, qmux);
 		// The server learns the negotiated protocol once its socket opens.
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
@@ -3136,7 +3136,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 			for (let i = 0; i < 100; i++) if (await settlesWithin(work, clock, Duration.millis(10))) return work;
 			throw new Error(`${what} never settled`);
 		};
-		const pair = qmuxPair(alpn, 1n);
+		const pair = qmuxPair(alpn, 1);
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
 		const [client, server] = await Promise.all([
