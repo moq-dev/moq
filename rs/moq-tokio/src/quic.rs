@@ -107,8 +107,8 @@ pub enum CongestionControl {
 	Cubic,
 	/// No congestion control and no pacing, for tests and controlled links.
 	Unlimited,
-	/// An application's own controller, built by its [`kongest::Factory`] for each connection path,
-	/// including a new path after migration.
+	/// An application's own controller, which the transport builds through its
+	/// [`kongest::Factory`] whenever it needs a fresh one.
 	///
 	/// Rust only: it has no CLI, TOML, or environment spelling, and serializing a config
 	/// holding it fails. Two values are equal, and hash alike, only when they hold the same
