@@ -2,7 +2,17 @@ import { expect, test } from "bun:test";
 import { StreamCode, Stream as StreamError } from "../error.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
-import { decode, encode, forwarded, MAX_FORWARDED, type Properties, type Property } from "./properties.ts";
+import {
+	type Described,
+	decode,
+	encode,
+	forwarded,
+	MAX_FORWARDED,
+	type Properties,
+	type Property,
+	refused,
+	UnsupportedExtension,
+} from "./properties.ts";
 import { type IetfVersion, Version, versionName } from "./version.ts";
 
 const VERSIONS = Object.values(Version) as IetfVersion[];
@@ -105,48 +115,95 @@ test("a message with more than 64 Track Properties is malformed", async () => {
 	await expect(parse(pairs(65), version)).rejects.toThrow("too many Track Properties");
 });
 
-// A hop forwards what it does not understand unless it cannot do so faithfully, refusing the track as
-// Rust does. Mirrors the Rust `TrackProperties::refused` and `track_properties` egress cases.
-test("forwarding refuses what no hop may carry", () => {
-	const restated: Properties = { timescale: Timescale(1000), priority: 128 };
-	const notSupported = (run: () => unknown) => {
-		try {
-			run();
-		} catch (err) {
-			expect(err).toBeInstanceOf(StreamError);
-			expect((err as StreamError).code).toBe(StreamCode.NotSupported);
-			return;
-		}
-		throw new Error("not refused");
+// Ingress refuses a track it could not process or forward faithfully, as Rust's `refused` does.
+test("ingress refuses what no hop may carry", () => {
+	const [d18, d22] = [Version.DRAFT_18, Version.DRAFT_22];
+	const info = (...properties: Property[]): Described => ({
+		timescale: Timescale(1000),
+		priority: -1,
+		ietf: d22,
+		properties,
+	});
+	const verdict = (properties: Properties, described = info(...(properties.unknown ?? []))) =>
+		refused(properties, described);
+	const notSupported = (err: Error | undefined) => {
+		expect(err).toBeInstanceOf(StreamError);
+		expect(err).not.toBeInstanceOf(UnsupportedExtension);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
 	};
-	const varint = (v: number | bigint) => encodeVarint(v, Version.DRAFT_22);
+	const varint = (v: number | bigint) => encodeVarint(v, d22);
 	const block = (...pairs: [number, number][]): Property => ({
 		id: 0x0bn,
 		value: concat(pairs.flatMap(([delta, value]) => [varint(delta), varint(value)])),
 	});
 	const loc: Property = { id: 0x08n, value: 90000n };
-	const [d18, d22] = [Version.DRAFT_18, Version.DRAFT_22];
 
-	expect(forwarded([loc], d22, d18, restated)).toEqual([loc]);
-	// A sealed value the hop restates the same is fine; another value contradicts the track.
-	expect(forwarded([block([0x0e, 128])], d22, d22, restated)).toHaveLength(1);
-	notSupported(() => forwarded([block([0x0e, 7])], d22, d22, restated));
-	notSupported(() => forwarded([block([0x40b70, 90000])], d22, d22, restated));
-	notSupported(() => forwarded([block([0x30, 1])], d22, d22, restated));
-	// Advisory: the hop serves its own order and cache lifetime.
-	expect(forwarded([block([0x04, 10], [0x22 - 0x04, 1])], d22, d22, restated)).toHaveLength(1);
+	expect(verdict({ unknown: [loc] })).toBeUndefined();
+	// Compression is never negotiated here.
+	expect(verdict({ compress: true })).toBeInstanceOf(UnsupportedExtension);
 	// Mandatory, mutable or sealed.
-	notSupported(() => forwarded([{ id: 0x4000n, value: 1n }], d22, d22, restated));
-	notSupported(() => forwarded([block([0x4000, 1])], d22, d22, restated));
+	expect(verdict({ unknown: [{ id: 0x4000n, value: 1n }] })).toBeInstanceOf(UnsupportedExtension);
+	expect(verdict({ unknown: [block([0x4000, 1])] })).toBeInstanceOf(UnsupportedExtension);
+	// A sealed value the hop restates the same is fine; another value contradicts the track.
+	expect(verdict({ unknown: [block([0x0e, 128])] })).toBeUndefined();
+	notSupported(verdict({ unknown: [block([0x0e, 7])] }));
+	notSupported(verdict({ unknown: [block([0x40b70, 90000])] }));
+	// Dynamic groups are never served here, so only a sealed 0 agrees.
+	expect(verdict({ unknown: [block([0x30, 0])] })).toBeUndefined();
+	notSupported(verdict({ unknown: [block([0x30, 1])] }));
+	// Advisory: the hop serves its own order and cache lifetime.
+	expect(verdict({ unknown: [block([0x04, 10], [0x22 - 0x04, 1])] })).toBeUndefined();
 	// No more than leaves room for the restated ones.
 	const many = (count: number) =>
 		Array.from({ length: count }, (_, i) => ({ id: 0x40n + 2n * BigInt(i), value: 1n }));
-	expect(forwarded(many(MAX_FORWARDED), d22, d22, restated)).toHaveLength(MAX_FORWARDED);
-	notSupported(() => forwarded(many(MAX_FORWARDED + 1), d22, d22, restated));
-	// 0x06 means something else between draft-18 and later drafts: dropped mutable, refused sealed.
+	expect(verdict({ unknown: many(MAX_FORWARDED) })).toBeUndefined();
+	notSupported(verdict({ unknown: many(MAX_FORWARDED + 1) }));
+	// Nor more than one moq-lite message carries beside the draft's Version.
+	const bytes = (length: number): Property => ({ id: 0x09n, value: new Uint8Array(length) });
+	expect(verdict({ unknown: [bytes(65_000)] })).toBeUndefined();
+	notSupported(verdict({ unknown: [bytes(65_530)] }));
+	expect(verdict({ unknown: [loc] }, { ...info(loc), ietf: d18 })).toBeUndefined();
+});
+
+// 0x06 means something else between draft-18 and later drafts, as in Rust's `track_properties`.
+test("egress drops a mutable 0x06 across draft-18 and refuses a sealed one", () => {
+	const [d18, d22] = [Version.DRAFT_18, Version.DRAFT_22];
+	const loc: Property = { id: 0x08n, value: 90000n };
 	const six: Property = { id: 0x06n, value: 3n };
-	expect(forwarded([six, loc], d22, d22, restated)).toEqual([six, loc]);
-	expect(forwarded([six, loc], d18, d22, restated)).toEqual([loc]);
-	expect(forwarded([six, loc], d22, d18, restated)).toEqual([loc]);
-	notSupported(() => forwarded([block([0x06, 3])], d18, d22, restated));
+	const sealed: Property = { id: 0x0bn, value: concat([encodeVarint(0x06, d18), encodeVarint(3, d18)]) };
+	expect(forwarded([six, loc], d22, d22)).toEqual([six, loc]);
+	expect(forwarded([six, loc], d18, d22)).toEqual([loc]);
+	expect(forwarded([six, loc], d22, d18)).toEqual([loc]);
+	expect(forwarded([sealed], d18, d18)).toEqual([sealed]);
+	try {
+		forwarded([sealed], d18, d22);
+		throw new Error("not refused");
+	} catch (err) {
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	}
+});
+
+// Each understood property holds one valid value across the mutable and sealed lists, as Rust's `known`.
+test("understood properties are validated and held once", async () => {
+	const version = Version.DRAFT_22;
+	const varint = (v: number | bigint) => encodeVarint(v, version);
+	const pair = (id: number, value: number) => [varint(id), varint(value)];
+	const sealed = (...pairs: Uint8Array[]) => {
+		const body = concat(pairs);
+		return [varint(0x0b), varint(body.byteLength), body];
+	};
+	expect((await parse(concat(pair(0x30, 1)), version)).dynamicGroups).toBe(true);
+	expect((await parse(concat(pair(0x30, 0)), version)).dynamicGroups).toBe(false);
+	await expect(parse(concat(pair(0x30, 2)), version)).rejects.toThrow("invalid dynamic groups");
+	expect((await parse(concat(pair(0x40b6c, 1)), version)).compress).toBe(true);
+	await expect(parse(concat(pair(0x40b6c, 0)), version)).rejects.toThrow("unknown compression");
+	// Once, whether mutable or sealed: the delta to 0x30 inside the block restarts from 0.
+	await expect(parse(concat([...sealed(...pair(0x30, 0), ...pair(0, 0))]), version)).rejects.toThrow(
+		"repeated property",
+	);
+	await expect(parse(concat([...sealed(...pair(0x40b6c, 1)), ...pair(0x40b6c - 0x0b, 1)]), version)).rejects.toThrow(
+		"repeated property",
+	);
+	// An odd value is bounded before it is read.
+	await expect(parse(concat([varint(0x09), varint(0x10000)]), version)).rejects.toThrow("too long");
 });

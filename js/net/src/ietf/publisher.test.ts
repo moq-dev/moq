@@ -23,7 +23,7 @@ import { createMockTransportPair, manual, SessionBroadcast, settlesWithin } from
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
-import { Cursor, Reader, Stream, Writer } from "../stream.ts";
+import { Cursor, concat, encodeVarint, Reader, Stream, Writer } from "../stream.ts";
 import { topPolicy } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
@@ -3173,6 +3173,41 @@ test("a received track's unknown Track Properties cross every pair of drafts", a
 			expect(ok.properties.timescale, `${from} -> ${version}`).toBe(Timescale.MILLI);
 			fx.close();
 		}
+	}
+});
+
+// A sealed 0x06 would change meaning across draft-18, so both requests are refused with a
+// REQUEST_ERROR before any answer, as Rust's `track_properties` refuses them.
+test("a sealed 0x06 that cannot cross drafts refuses SUBSCRIBE and TRACK_STATUS with NOT_SUPPORTED", async () => {
+	const sealed = {
+		id: 0x0bn,
+		value: concat([encodeVarint(0x06, Version.DRAFT_22), encodeVarint(3, Version.DRAFT_22)]),
+	};
+	for (const [from, version] of [
+		[Version.DRAFT_22, Version.DRAFT_18],
+		[Version.DRAFT_18, Version.DRAFT_23],
+	] as const) {
+		const label = `${from} -> ${version}`;
+		const fx = fixture(version);
+		defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, ietf: from, properties: [sealed] }));
+		const client = await Stream.open(fx.pair.client, { version });
+		const server = await Stream.accept(fx.pair.server, version);
+		if (!server) throw new Error("publisher never accepted the subscribe stream");
+		const msg = new Subscribe({
+			requestId: 7n,
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			subscriberPriority: 0,
+		});
+		void fx.pub.runSubscribe(msg, server);
+		expect(await refusalCode(client.reader, version), label).toBe(
+			toRequestCode("not_supported", "subscribe", version),
+		);
+
+		const { stream, wire } = requestStream(version);
+		await fx.pub.runTrackStatusRequest(trackStatus("test"), stream);
+		expect(await refusalCode(wire(), version), label).toBe(toRequestCode("not_supported", "track_status", version));
+		fx.close();
 	}
 });
 

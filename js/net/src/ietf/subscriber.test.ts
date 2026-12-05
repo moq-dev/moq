@@ -8,7 +8,7 @@ import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { concat, encodeVarint, Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -19,7 +19,7 @@ import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
-import type { Properties } from "./properties.ts";
+import { type Properties, UnsupportedExtension } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
 import { NativeSession } from "./session.ts";
@@ -865,6 +865,33 @@ test.each(VERSIONS)("%p: a received track keeps the Track Properties it does not
 	expect(info.properties).toEqual([loc]);
 	expect(info.ietf).toBe(version);
 	track.close();
+});
+
+// A Mandatory Track Property, mutable or sealed, is one this package does not understand, so the
+// track is neither processed nor forwarded: refused before any reader sees it, as in Rust.
+test.each(VERSIONS)("%p: a track with a Mandatory Track Property is refused", async (version) => {
+	const varint = (v: number) => encodeVarint(v, version);
+	const sealed = { id: 0x0bn, value: concat([varint(0x4000), varint(1)]) };
+	for (const unknown of [[{ id: 0x4000n, value: 1n }], [sealed]]) {
+		const { track, pair } = await subscribeTrack({ version, properties: { unknown } });
+		expect(await track.closed).toBeInstanceOf(UnsupportedExtension);
+		await expect(track.info()).rejects.toBeInstanceOf(UnsupportedExtension);
+		track.close();
+		pair.client.close();
+	}
+
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+	const info = subscriber.consume(Path.from("room")).track("video").info();
+	const peer = await nextStream(pair.client);
+	peer.reader.version = version;
+	peer.writer.version = version;
+	expect(await peer.reader.u53()).toBe(TrackStatusRequest.id);
+	await TrackStatusRequest.decode(peer.reader, version);
+	await peer.writer.u53(TrackStatusOk.id);
+	await new TrackStatusOk({ properties: { unknown: [sealed] } }).encode(peer.writer, version);
+	await expect(info).rejects.toBeInstanceOf(UnsupportedExtension);
+	pair.client.close();
 });
 
 test.each(VERSIONS)(

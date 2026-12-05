@@ -1,7 +1,10 @@
 import { StreamCode, Stream as StreamError } from "../error.ts";
-import { Cursor, type Reader, type StreamVersion, type Writer } from "../stream.ts";
+import { MAX_MESSAGE_SIZE } from "../lite/message.ts";
+import { Version as Lite } from "../lite/version.ts";
+import { Cursor, encodeVarint, type Reader, type StreamVersion, type Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
+import { toWire } from "./priority.ts";
 import { type IetfVersion, Version } from "./version.ts";
 
 // ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
@@ -33,6 +36,9 @@ export const DESCENDING = 0x02;
 
 /** The most Track Properties one message may carry, as in Rust. */
 const MAX_PROPERTIES = 64;
+
+/** The longest odd property value, as in Rust. */
+const MAX_KVP_VALUE_LEN = 0xffff;
 
 /**
  * The Track Properties moq-net acts on itself, which a hop restates from the track's info rather
@@ -75,6 +81,12 @@ export interface Properties {
 	///
 	/// `undefined` means the draft default, Ascending.
 	groupOrder?: number;
+
+	/** Whether the track takes NEW_GROUP_REQUEST (DYNAMIC_GROUPS = 1), mutable or sealed. Decoded only: never served here. */
+	dynamicGroups?: boolean;
+
+	/** Whether the track's groups are DEFLATE-compressed (COMPRESSION = 1). Decoded only: never negotiated here. */
+	compress?: boolean;
 
 	/** Everything else, Immutable Properties included, forwarded as the publisher sent it. */
 	unknown?: readonly Property[];
@@ -158,6 +170,15 @@ export async function decode(r: Reader): Promise<Properties> {
 				throw new Error(`unknown group order: ${value}`);
 			}
 			properties.groupOrder = Number(value);
+		} else if (abs === DYNAMIC_GROUPS) {
+			once(abs);
+			if (value > 1n) throw new Error(`invalid dynamic groups: ${value}`);
+			properties.dynamicGroups = value === 1n;
+		} else if (abs === COMPRESSION) {
+			once(abs);
+			// The draft defines only DEFLATE (1).
+			if (value !== 1n) throw new Error(`unknown compression: ${value}`);
+			properties.compress = true;
 		}
 		return UNDERSTOOD.has(abs);
 	};
@@ -179,7 +200,9 @@ export async function decode(r: Reader): Promise<Properties> {
 			continue;
 		}
 		// Odd type: length-prefixed bytes, copied so a kept one does not pin the message's buffer.
-		const bytes = (await r.read(await r.u53())).slice();
+		const length = await r.u53();
+		if (length > MAX_KVP_VALUE_LEN) throw new Error(`Track Property too long: ${length} bytes`);
+		const bytes = (await r.read(length)).slice();
 		unknown.push({ id: abs, value: bytes });
 		if (abs !== IMMUTABLE) continue;
 		// One block, never nested, as in Rust: a second would leave the sealed keys ambiguous.
@@ -216,41 +239,105 @@ function sealed(values: readonly Property[], version: StreamVersion): Property[]
 	return out;
 }
 
+/**
+ * A track this endpoint must neither process nor forward, because it holds a Mandatory Track
+ * Property (or a negotiated extension) it does not understand: Rust's `UnsupportedExtension`. No
+ * stream code says so, so it resets as internal, and a moq-transport hop refuses with
+ * UNSUPPORTED_EXTENSION.
+ *
+ * @internal
+ */
+export class UnsupportedExtension extends StreamError {
+	constructor(message: string) {
+		super(StreamCode.Internal, { message: `unsupported extension: ${message}` });
+		this.name = "UnsupportedExtension";
+	}
+}
+
 const hasDeliveryTimeout = (version: IetfVersion) => version !== Version.DRAFT_18;
 
-/**
- * The unknown Track Properties a track received from a `from` publisher forwards to a `to`
- * subscriber beside the `restated` ones, as Rust's ingress and egress judge them together: a track
- * whose properties no hop may forward is refused with NOT_SUPPORTED.
- *
- * Refused: a Mandatory Track Property (0x4000-0x7FFF), which this package does not understand; a
- * sealed property this hop restates at another value; more than {@link MAX_FORWARDED}; and a sealed
- * 0x06 between draft-18 and a later draft, where it means something else. A mutable 0x06 is dropped
- * there instead.
- */
-export function forwarded(
-	values: readonly Property[],
-	from: IetfVersion,
-	to: IetfVersion,
-	restated: Properties,
-): Property[] {
-	const refuse = (message: string): never => {
-		throw new StreamError(StreamCode.NotSupported, { message });
+/** What a track's info says that its Track Properties restate or forward. */
+export interface Described {
+	timescale?: Timescale | null;
+	/** The model's priority, higher first. */
+	priority: number;
+	/** The original moq-transport publisher's draft. */
+	ietf?: IetfVersion;
+	/** The Track Properties this package does not act on, as {@link ietf}'s draft serialized them. */
+	properties?: readonly Property[];
+}
+
+/** The understood Track Properties a hop restates from a track's `info` rather than forwarding: Rust's `Properties::restated`. */
+export function restated(info: Described): Properties {
+	return {
+		// An untimed track declares none, so it stays untimed downstream.
+		timescale: info.timescale ?? undefined,
+		priority: toWire(info.priority),
+		// The publisher's default, newest first.
+		groupOrder: DESCENDING,
+		// No MAX_CACHE_DURATION: our max age expires only superseded groups, while that
+		// property expires every object, the newest included, after the given time.
 	};
-	const seal = sealed(values, from);
-	const mandatory = (property: Property) => property.id >= 0x4000n && property.id <= 0x7fffn;
-	if (values.some(mandatory) || seal.some(mandatory)) refuse("a Mandatory Track Property is not understood");
-	for (const { id, value } of seal) {
-		const differs =
+}
+
+const mandatory = (property: Property) => property.id >= 0x4000n && property.id <= 0x7fffn;
+
+/**
+ * Why a track a moq-transport publisher answered with `properties`, accepted as `info`, is neither
+ * processed nor forwarded, if it is not: Rust's ingress `refused`. Compression is never negotiated
+ * here, and a Mandatory Track Property (0x4000-0x7FFF) is one this package does not understand,
+ * so both are an {@link UnsupportedExtension}. A sealed property egress would restate at another
+ * value, more than {@link MAX_FORWARDED}, or a list one hop message cannot carry is NOT_SUPPORTED.
+ */
+export function refused(properties: Properties, info: Described): Error | undefined {
+	if (properties.compress) return new UnsupportedExtension("compression was not negotiated");
+	const values = info.properties;
+	if (!values?.length || info.ietf === undefined) return undefined;
+	const seal = sealed(values, info.ietf);
+	if (values.some(mandatory) || seal.some(mandatory))
+		return new UnsupportedExtension("a Mandatory Track Property is not understood");
+	const unsupported = (message: string) => new StreamError(StreamCode.NotSupported, { message });
+	// Egress forwards a sealed value in place of restating `info`, so the two must agree.
+	if (contradicts(seal, restated(info))) return unsupported("a sealed Track Property contradicts the track");
+	if (values.length > MAX_FORWARDED) return unsupported("too many Track Properties to forward");
+	if (!fits(values, info.ietf)) return unsupported("the Track Properties do not fit one message");
+	return undefined;
+}
+
+// Whether a sealed property this package understands holds another value than the `restated` one.
+// MAX_CACHE_DURATION and DEFAULT_PUBLISHER_GROUP_ORDER are advisory, forwarded as sent.
+function contradicts(seal: readonly Property[], restated: Properties): boolean {
+	return seal.some(
+		({ id, value }) =>
 			(id === TIMESCALE && (value === 0n ? undefined : Number(value)) !== restated.timescale) ||
 			(id === DEFAULT_PUBLISHER_PRIORITY && Number(value) !== restated.priority) ||
-			// Neither is ever served, so only a sealed 0 agrees.
-			((id === DYNAMIC_GROUPS || id === COMPRESSION) && value !== 0n);
-		if (differs) refuse(`sealed Track Property ${id} contradicts the track`);
+			// Neither is ever served here, so only a sealed 0 agrees.
+			((id === DYNAMIC_GROUPS || id === COMPRESSION) && value !== 0n),
+	);
+}
+
+// Whether a moq-lite hop's TRACK_PROPERTIES carries `values`, as `from` serialized them, beside
+// the draft's Version: Rust's `lite::ietf::fits`.
+function fits(values: readonly Property[], from: IetfVersion): boolean {
+	const size = (v: number | bigint) => encodeVarint(v, from).byteLength;
+	let total = encodeVarint(from, Lite.DRAFT_07).byteLength;
+	let prior = 0n;
+	for (const { id, value } of values) {
+		total += size(id - prior);
+		prior = id;
+		total += typeof value === "bigint" ? size(value) : size(value.byteLength) + value.byteLength;
 	}
-	if (values.length > MAX_FORWARDED) refuse("too many Track Properties to forward");
+	return total <= MAX_MESSAGE_SIZE;
+}
+
+/**
+ * The unknown Track Properties, received from a `from` publisher, that egress forwards to a `to`
+ * subscriber: Rust's `track_properties`. Between draft-18 and a later draft, 0x06 means something
+ * else, so a mutable one is dropped and a sealed one is refused with NOT_SUPPORTED.
+ */
+export function forwarded(values: readonly Property[], from: IetfVersion, to: IetfVersion): Property[] {
 	if (hasDeliveryTimeout(from) === hasDeliveryTimeout(to)) return [...values];
-	if (seal.some((property) => property.id === DELIVERY_TIMEOUT))
-		refuse("a sealed 0x06 changes meaning across drafts");
+	if (sealed(values, from).some((property) => property.id === DELIVERY_TIMEOUT))
+		throw new StreamError(StreamCode.NotSupported, { message: "a sealed 0x06 changes meaning across drafts" });
 	return values.filter((property) => property.id !== DELIVERY_TIMEOUT);
 }

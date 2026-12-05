@@ -325,6 +325,7 @@ interface RunFill {
 // verdict stays one, so the peer is never invited to retry it.
 function refusedAs(err: Error): RequestCondition {
 	if (err instanceof SubscribeRefused) return err.condition;
+	if (err instanceof Properties.UnsupportedExtension) return "unsupported_extension";
 	if (err instanceof SessionError) {
 		switch (err.code) {
 			case SessionCode.Unauthorized:
@@ -347,6 +348,8 @@ function refusedAs(err: Error): RequestCondition {
 				return "malformed_track";
 			case StreamCode.GoingAway:
 				return "going_away";
+			case StreamCode.NotSupported:
+				return "not_supported";
 			case StreamCode.NotFound:
 			case StreamCode.Unroutable:
 				return "does_not_exist";
@@ -584,8 +587,13 @@ export class Publisher {
 			}
 			return selected.info;
 		};
+		// The properties are settled before answering, so one no hop may carry is refused.
+		const answered = async () => {
+			const info = await resolve();
+			return { info, properties: trackProperties(info, msg.propertiesWanted, version) };
+		};
 		try {
-			const info = await resolve().catch(async (err) => {
+			const resolved = await answered().catch(async (err) => {
 				if (left.signal.aborted) request.abort(cancel);
 				else {
 					const refusal = this.#failed(err, rendezvous, true);
@@ -595,7 +603,7 @@ export class Publisher {
 				}
 				return undefined;
 			});
-			if (!info) return;
+			if (!resolved) return;
 			datagrams ??= datagramOf();
 			// Every subscription a resume makes counts toward the same PUBLISH_DONE.
 			const streams: StreamCount = { opened: 0 };
@@ -603,7 +611,7 @@ export class Publisher {
 				msg,
 				request,
 				track,
-				info,
+				...resolved,
 				streams,
 				datagrams,
 				datagramDemand: wireOf(broadcast).localDatagrams,
@@ -624,9 +632,9 @@ export class Publisher {
 				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
 				suppressed = false;
 				datagrams = datagramOf();
-				let resumed: Info;
+				let resumed: Awaited<ReturnType<typeof answered>>;
 				try {
-					resumed = await resolve();
+					resumed = await answered();
 					datagrams ??= datagramOf();
 					// A resume answers with the live edge, which only a granted subscriber learns.
 					if (!this.#gate.allows(name)) throw unauthorized(name);
@@ -643,7 +651,7 @@ export class Publisher {
 					msg,
 					request,
 					track,
-					info: resumed,
+					...resumed,
 					streams,
 					answer,
 					datagrams,
@@ -746,6 +754,7 @@ export class Publisher {
 		request,
 		track,
 		info,
+		properties,
 		streams = { opened: 0 },
 		answer,
 		datagrams,
@@ -756,6 +765,8 @@ export class Publisher {
 		request: RequestStream;
 		track: TrackSubscriber;
 		info: Awaited<ReturnType<TrackSubscriber["info"]>>;
+		/** The Track Properties the answer carries. */
+		properties: Properties.Properties;
 		/** The data streams opened over every time the subscription forwarded. */
 		streams?: StreamCount;
 		/** The update a resumed SUBSCRIBE answers with REQUEST_OK instead of SUBSCRIBE_OK. */
@@ -821,7 +832,6 @@ export class Publisher {
 
 			const ranked = new Priority(track, info.priority);
 			ranking = ranked;
-			const properties = trackProperties(info, msg.propertiesWanted, version);
 
 			if (answer) {
 				// The resuming update learns where the subscription now joins.
@@ -2643,18 +2653,11 @@ export function trackProperties(info: Info, wanted: boolean, version: IetfVersio
 	// INCLUDE_PROPERTIES=0. The block stays present but empty.
 	if (!wanted) return {};
 	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
-	const restated: Properties.Properties = {
-		// An untimed track declares none, so it stays untimed downstream.
-		timescale: info.timescale ?? undefined,
-		priority: toWire(info.priority),
-		// The publisher's default, newest first.
-		groupOrder: Properties.DESCENDING,
-		// No MAX_CACHE_DURATION: our max age expires only superseded groups, while that
-		// property expires every object, the newest included, after the given time.
-	};
-	// The moq-transport publisher's other properties, such as LOC's TIMESCALE (0x08), go on as it sent them.
+	const restated = Properties.restated(info);
+	// The moq-transport publisher's other properties, such as LOC's TIMESCALE (0x08), go on as it
+	// sent them. Ingress refused any no hop may carry.
 	if (!info.properties?.length || info.ietf === undefined) return restated;
-	return { ...restated, unknown: Properties.forwarded(info.properties, info.ietf, version, restated) };
+	return { ...restated, unknown: Properties.forwarded(info.properties, info.ietf, version) };
 }
 
 /** Read within a fixed filter, ending at its cap once the track itself finishes. */
