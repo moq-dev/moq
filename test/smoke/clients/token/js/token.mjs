@@ -6,11 +6,26 @@
 //
 // @moq/auth ships no CLI, so this adapter calls its API. token.sh runs it under both node
 // and bun against the installed package, never the in-tree source.
+import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Claims, Key } from "@moq/auth";
 
 const [command, ...rest] = process.argv.slice(2);
+
+// TODO(0.22): delete once npm latest is a 0.22 @moq/auth. Releases before it ship a
+// `moq-auth` bin with these same flags and lack this API's `Claims.authorize`, so run that bin
+// under this runtime instead. The manifest is read off disk because @moq/auth's exports map
+// doesn't expose ./package.json, which Node's strict ESM resolver refuses.
+const pkgDir = new URL("./node_modules/@moq/auth/", import.meta.url);
+const legacyBin = JSON.parse(readFileSync(new URL("package.json", pkgDir), "utf8")).bin?.["moq-auth"];
+if (legacyBin) {
+	const result = spawnSync(process.execPath, [new URL(legacyBin, pkgDir).pathname, command, ...rest], {
+		stdio: "inherit",
+	});
+	process.exit(result.status ?? 1);
+}
+
+const { Claims, Key } = await import("@moq/auth");
 const { values } = parseArgs({
 	args: rest,
 	options: {
