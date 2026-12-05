@@ -753,7 +753,11 @@ mod tests {
 				};
 				let floor_key = CFString::from_static_str(MIN_QP);
 				match supports(&encoder.session, &floor_key).unwrap() {
-					true => assert_eq!(read_number(&encoder.session, &floor_key), floor, "{codec:?} {qp:?}"),
+					true => assert_eq!(
+						read_number(&encoder.session, &floor_key),
+						i32::from(floor),
+						"{codec:?} {qp:?}"
+					),
 					// Before macOS 13 there is no floor to set.
 					false => assert!(
 						!controls.contains(&format!("QP {floor}-")),
