@@ -101,7 +101,7 @@ The broadcast clock is advertised as `sync.clock` rather than a root `clock`.
 `catalog.json.z` is gone: `catalog::Producer` publishes one `catalog.json` with `Compression::Deflate` (the MSF `catalog` stays uncompressed).
 `CatalogFormat::HangZ` and `catalog::hang::Consumer::compressed` are removed; read `CatalogFormat::Hang` with `catalog::Consumer::new`, which reads a compressed track like a plain one.
 `json::Config::compression` and `with_compression` are removed: create the track with `moq_net::track::Info::default().with_compression(moq_net::track::Compression::Deflate)` instead. `Error::UnsupportedCompression` and `Error::Binary` are gone with them.
-The `binary` module and `catalog::Producer::binary_snapshot` and `binary_stream` are deleted, along with the moq-binary dependency: publish opaque bytes on a plain track, or JSON through `json_snapshot` and `json_stream`. moq-binary is retired.
+The `binary` module and `catalog::Producer::binary_snapshot` and `binary_stream` are deleted, along with the moq-binary dependency: publish opaque bytes on a plain track, or JSON through `json_snapshot` and `json_stream`. moq-binary is retired ([moq-net's guide](../moq-net/MIGRATE.md#retired-packages)).
 
 ### `catalog::Producer::new` returns `moq_mux::Error`
 

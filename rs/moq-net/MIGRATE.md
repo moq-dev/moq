@@ -992,6 +992,14 @@ moq-binary 0.1 is the last release: an opaque payload is an ordinary moq-net tra
 
 Readers no longer inflate, so move a track's publisher and readers together.
 
+#### moq-room is retired ([#8450](https://github.com/moq-dev/moq/pull/8450))
+
+The Rust `moq-room` crate (`Room`, `Event`, `chat`, `claims`, and the path helpers) is deleted and gets no 0.22 release; 0.2.25 stays on crates.io. There is no Rust replacement: a room is a path prefix, so follow its participants with `origin::Consumer::announced` under that prefix and subscribe to each participant broadcast with moq-net and hang directly. Accept both spellings 0.2.25 did, a last segment of `camera` or `screen` with or without a `.hang` suffix, and subscribe to the path as announced. `@moq/room` remains the JavaScript room API.
+
+#### MoQ Boy is a demo, no longer published ([#8446](https://github.com/moq-dev/moq/pull/8446))
+
+The `@moq/boy` npm package (with its `@moq/boy/element` entrypoint) and the `moq-boy` crate are no longer published; 0.4.1 and 0.5.28 are their last releases. The code moved to the private `demo/boy` package (the `<moq-boy>` element and viewer UI) and the unpublished `rs/moq-boy` binary that the hosted demo runs. There is no migration path: copy what you need from https://github.com/moq-dev/moq/tree/main/demo/boy and `rs/moq-boy`, or pin the last release. The Nix flake still builds the `moq-boy` package.
+
 ## 0.2 -> 0.3
 
 ### Origins (#3400, #3804)

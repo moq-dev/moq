@@ -307,10 +307,10 @@ mostly be upgraded in any order, apart from these:
 
 - **Max age and max delay count wall-clock time too** (#5548). A superseded
   group is stale once its successor arrived a full budget ago, as well as by
-  media time, so an untimed track is no longer exempt. With the default zero
-  budget (a live range's `max` in the APIs), an untimed subscriber starts at
-  the latest group and skips each superseded one; give it a budget to replay
-  or tolerate reordering.
+  media time, so an untimed track is no longer exempt. With the default
+  subscription (`Start::LATEST`) and a publisher's default zero max age, an
+  untimed subscriber starts at the latest group and skips each superseded one;
+  give it a live budget to replay or tolerate reordering.
 
 ## Released
 

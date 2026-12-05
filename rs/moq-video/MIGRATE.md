@@ -162,3 +162,40 @@ Capture tracks now advertise `refresh: Some(2)` when every backend the selection
 ### `Surface::to_bgra` is gone ([#8461](https://github.com/moq-dev/moq/pull/8461))
 
 `Surface::to_bgra` and `convert::Bgra` are removed. Use `to_rgba` and swap the red and blue bytes.
+
+### Retired packages
+
+The GPU and capture crates moved to [moq-dev/kodecs](https://github.com/moq-dev/kodecs) and get no 0.22 release here.
+
+#### moq-nvenc is now kodecs-nvenc ([#10055](https://github.com/moq-dev/moq/pull/10055), [#9363](https://github.com/moq-dev/moq/pull/9363), [#8693](https://github.com/moq-dev/moq/pull/8693), [#8461](https://github.com/moq-dev/moq/pull/8461))
+
+Replace `moq-nvenc = "0.1"` with `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `kodecs_nvenc::` ([its guide](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md)). Against `moq-nvenc` 0.1.2, `kodecs-nvenc` 0.1.0 also:
+
+- Binds sessions and their buffers to one thread: `Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`. Create the `Session` and its buffers on the thread that encodes with them.
+- Makes `Session::register_cuda_resource` `unsafe` (the caller vouches that `pitch` is the row stride in bytes and that the allocation covers every plane of the session's format at that stride, e.g. 1.5 × `pitch` × height for NV12), and has `Session::encode_picture` and `end_of_stream` take `&mut self`; `encode_picture`'s error is `Rejected<I>`, which hands back `.input` and `.output` to retry after `EncoderBusy`. Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
+- No longer maps a resource when registering it: call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
+- Drops Windows: it no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`, and loading fails there with `LoadError`, as on macOS.
+
+#### moq-v4l is now kodecs-v4l ([#10052](https://github.com/moq-dev/moq/pull/10052), [#7459](https://github.com/moq-dev/moq/pull/7459), [#9366](https://github.com/moq-dev/moq/pull/9366))
+
+Replace `moq-v4l = "0.1"` with `kodecs-v4l = "0.1"` and `moq_v4l::` with `kodecs_v4l::` ([its guide](https://github.com/moq-dev/kodecs/blob/main/kodecs-v4l/MIGRATE.md)). Against `moq-v4l` 0.1.0, `kodecs-v4l` 0.1.0 also:
+
+- Removes `control`, `Control`, `Device::{query_controls, control, set_control, set_controls}`, and the empty `v4l2::videodev` module. Use the raw `v4l2` ioctl layer for controls.
+- Spells `buffer::Type::VbiCaputre` as `VbiCapture` (still value 4).
+- Returns `io::Result<OwnedFd>` from `v4l2::open` and removes `v4l2::close`: keep the `OwnedFd`, drop it to close, and pass `fd.as_raw_fd()` to `ioctl` and `mmap`.
+- Drops `io::mmap::Stream`'s lifetime parameter: write `Stream` for `Stream<'_>` or `Stream<'static>`. Output mmap streams now stream, and `with_buffers` fails on zero buffers.
+
+#### moq-vaapi is now kodecs-vaapi ([#10406](https://github.com/moq-dev/moq/pull/10406), [#8235](https://github.com/moq-dev/moq/pull/8235), [#8921](https://github.com/moq-dev/moq/pull/8921), [#9367](https://github.com/moq-dev/moq/pull/9367))
+
+Replace `moq-vaapi = "0.2"` with `kodecs-vaapi = "0.3"` and `moq_vaapi::` with `kodecs_vaapi::`. Against `moq-vaapi` 0.2.1, `kodecs-vaapi` 0.3 also ([its guide](https://github.com/moq-dev/kodecs/blob/main/kodecs-vaapi/MIGRATE.md)):
+
+- Exports only the H.264 and H.265 `encode`, `decode`, `vpp`, and `dmabuf` drivers and the types they take. Everything else leaves the public API; there is no replacement in this crate, so depend on a libva bindings crate directly for raw access:
+  - `color::{Color, Matrix}` is `kodecs_vaapi::{Color, Matrix}`, and `codec::Codec` is `kodecs_vaapi::Codec`.
+  - The raw libva bindings (`VA*`, `_VA*`, and `VA_*` constants) are gone, except `VAEntrypoint`, `VAImage`, `VAImageFormat`, `VAProfile`, and the `VA_FOURCC_*`/`VA_RT_FORMAT_*` constants moq-video uses. Name `VAImage` and `VAImageFormat`, not `_VAImage` and `_VAImageFormat`.
+  - `buffer`, `bitstream_utils`, `codec::{h264, h265}`, `Context`, `Config`, `Picture`, `GenericValue`, `MemoryType`, `SurfaceMemoryDescriptor`, `Resolution`, and the `dmabuf::drm` fourccs are gone, as are the AV1, VP8, VP9, MPEG-2, and JPEG buffer types.
+  - `Display::{handle, get_config_attributes, create_context, create_config}` and `Surface::{id, as_id_vec, query_status, query_error}` are private.
+- Logs through `tracing` instead of `log`.
+- Takes `&mut Surface` in `Image::derive_from`, and drops `Picture::derive_image`: pass `&mut surface`, or use `Image::create_from` from a shared borrow.
+- No longer implements `AsMut<[u8]>` for `Image`. To upload, write through `ImageMut`: `let mut image = ImageMut::create_uninitialized(&mut surface, format)?;`, write `image.as_mut()`, then `image.put()?`. Dropping it without `put` discards the writes, and its bytes start unspecified.
+- Makes `encode::Config` `#[non_exhaustive]`: keep building it with `Config::new(width, height, framerate, bitrate, gop)`, then assign the fields you change, such as `config.codec` and the `config.qp` range. `gop` is a `NonZeroU32`.
+- Fails `Encoder::new` for an odd or zero width or height.

@@ -209,9 +209,9 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`moq-transcode` (`0.1.24` -> `0.22.0`)**:
   - Clockless source catalog mirroring (`#9714`); from `#9923`: `Config` nested under `decoder.*` / `encoder.*` / `resize`, `Error: Clone`, `active::Update: Clone + Debug + #[non_exhaustive]`, `ladder::Error` uses `Rate`.
 - **`moq-nvenc` / `moq-v4l` / `moq-vaapi`**:
-  - `moq-nvenc` left this repository as `kodecs-nvenc` (moq-dev/kodecs), which gets no 0.22 release; its breaks since 0.1.2 (`#9363`, `#8693`, `#8461`) go in the cut's top-level release notes (`migrate-0.22/media-apps.md`), since `kodecs-nvenc`'s `MIGRATE.md` covers `#9363` and `#8693` but not `#8461`, and the cut writes no `moq-nvenc` MIGRATE section.
+  - `moq-nvenc` left this repository as `kodecs-nvenc` (moq-dev/kodecs), which gets no 0.22 release; its breaks since 0.1.2 (`#9363`, `#8693`, `#8461`) are in `rs/moq-video/MIGRATE.md`'s Retired packages, since `kodecs-nvenc`'s `MIGRATE.md` covers `#9363` and `#8693` but not `#8461`.
   - `moq-v4l` is now `kodecs-v4l` from moq-dev/kodecs, which gets no 0.22 release.
-  - `moq-vaapi` is now `kodecs-vaapi` from moq-dev/kodecs, which gets no 0.22 release; its breaks since 0.2.1 (`#8235`, `#8921`, `#9367`) go in the cut's top-level release notes (`migrate-0.22/media-apps.md`), since `kodecs-vaapi`'s `MIGRATE.md` covers only the rename and the encoder `Config` literal.
+  - `moq-vaapi` is now `kodecs-vaapi` from moq-dev/kodecs, which gets no 0.22 release; its breaks since 0.2.1 (`#8235`, `#8921`, `#9367`) are in `rs/moq-video/MIGRATE.md`'s Retired packages, since `kodecs-vaapi`'s `MIGRATE.md` covers only the rename and the encoder `Config` literal.
   - Soundness fixes (`#9363`, `#9366`, `#9367`) and API trimming (`#8921`: `moq-vaapi` exports only what `moq-video` uses, explaining its 1,538-line diff of removed raw bindgen items). **Justification**: eliminates UB and massive bindgen leakage.
 - **`moq-gst` (`0.4.28` -> `0.22.0`)**:
   - `tls-disable-verify` becomes `connect-tls-insecure` ([#9360](https://github.com/moq-dev/moq/pull/9360)), and the `encoder` request pad property is removed. `quic-keep-alive` becomes `quic-ping-interval`. A value of `0` now derives the PING interval from the idle timeout. `api-diff` checks Rust symbols, so these GObject property changes require a separate migration note.
@@ -261,7 +261,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 ### 3.10 Auto-Trait Regressions (`just api-diff`)
 
-`cargo-semver-checks` reported these auto-trait losses between crates.io and `main` (tracked in [quest/m3/release/migrate-audit.md](/quest/m3/release/migrate-audit.md)):
+`cargo-semver-checks` reported these auto-trait losses between crates.io and `main` (documented in each package's `MIGRATE.md`):
 
 - **`Send` lost**:
   - `kio::waiter::Hold` (`Send` + `Sync`): intentional (holds `!Send` thread-local waiter registration).
@@ -274,12 +274,12 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 ## 4. `MIGRATE.md` Cut Generation Checklist
 
-The landed-so-far pass (2026-11-30) audited every break through `18ec1af051`, by then including `#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`, `#9956`, `#9967`, and `#9970`, and wrote its corrections and missing notes per package in [`/migrate-0.22/`](/migrate-0.22/README.md), which resolves the drift listed below. The cut's delta pass starts there; see [the audit quest](/quest/m3/release/migrate-audit.md).
+The landed-so-far pass (2026-11-30) audited every break through `18ec1af051`, by then including `#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`, `#9956`, `#9967`, and `#9970`, and its delta pass wrote every break, the drift listed below included, into each package's `MIGRATE.md` transition section ([moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757)).
 
 When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `## <prev> -> <next>` section in each changed package's `MIGRATE.md` (58 files total), using each package's actual candidate version (`0.22` for shared-minor packages, no new section for `kio` unless it changed after its published 0.7.0, `0.8` for `qmux`, `0.4` for `@moq/qmux`, and the experimental version for `moq-archive` and `dart/moq`), from:
 
 1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `#9969`, `binding-zero-timeouts.md`, `#9967`, and `#9956` settle.
-2. **Known `MIGRATE.md` drift to clean up** (tracked in `quest/m3/release/migrate-audit.md` and `quest/m3/release/cut.md`):
+2. **Known `MIGRATE.md` drift to clean up** (resolved in each package's `MIGRATE.md`):
    - Collapse overturned `## Unreleased` entries (`used` -> `wanted` in `rs/moq-json` and `js/net`; drop dead `moq_auth::mesh`/`moq_crypto::sign` in `rs/moq-auth`; drop `route_key`/`export_keying_material` in `rs/moq-net`; update `#5803` moq-transport timestamp check; drop rind 0.3 `UnsupportedCpu` entries across 7 crates).
    - Add unmarked breaks: `#9529` (default `recv_group`/`recvGroup` order flipped to newest-first), `#6522` (`moq-cli`/`moq-gst` renames), `#7343`/`#8924` (NixOS `cluster.rootUrl` -> `cluster.connect`), removed `moq-transport` drafts (`14`-`17`, `19`, `21`), `moq-gst` removed `encoder` pad property, `moq-relay` removed `moq_relay_stale_datagrams_total`, `moq-cli` `--connect-once` removal & `MOQ_LISTEN_TLS_*` -> `MOQ_HLS_TLS_*`, `moq-webrtc` title/dead `wire::Source`, `moq-archive` v2 format (`#8932`), `rs/libmoq` & `c/moq` stale `moq_origin_route_prefix` names.
    - Rewrite `rs/moq-net`'s unreleased "Frames carry their arrival time" entry: `Frame::arrived()` became the public field `Frame::created` (`#9967`, `#10034`), so a struct literal names `created` (`Instant::ZERO` until a group write stamps it); mention `group::Consumer::created()` and `@moq/net`'s `created`.

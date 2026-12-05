@@ -191,8 +191,8 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
 - **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
   re-create the [API shape review](/quest/m3/release/api-review.md), the
   [feature review](/quest/m3/release/feature-review.md), the [Cargo feature
-  review](/quest/m3/release/feature-flags.md), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m1's release epic, each keeping
+  review](/quest/m3/release/feature-flags.md), and the migration
+  audit (`quest/m3/release/migrate-audit.md` at `6e8e6ea43f`) in m1's release epic, each keeping
   its Goal and recurrence paragraph, scoped to what changed since the last
   breaking cut and requiring nothing, and add them to the cut's `Required`.
   Then advance the shared minor with `just version`.
@@ -442,10 +442,14 @@ Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.c
 
 Decided 2026-12-03 (maintainer, `/quest-import` of [#10476](https://github.com/moq-dev/moq/issues/10476)): ✅ this cut publishes `@moq/libav` at `js/libav`'s version for the first time (npm has only `0.0.0` and `0.0.0-stage`, checked 2026-12-03), which makes `bun install` work on hosts without Nix again: `js/libav/build.ts` falls back to that npm tarball. After publication, check that `curl -s https://registry.npmjs.org/@moq/libav | jq '.versions | keys'` lists the cut's version, and that `js/common/release.ts` did not skip a first publish (rejected: a separate quest). `js/libav/build.ts` fetches only the exact version in `package.json`, so any later bump of `js/libav` that lands on `main` ahead of its publish reopens the gap on hosts without Nix until that version publishes. Every cut has the same window.
 
+Stubs for this cut's top-level release notes, from the [migration audit](https://github.com/moq-dev/moq/pull/10757); the maintainer writes the copy:
+
+- Known limitation: a first-party `request(path)` holder can fail on a cold on-demand claim's first job ([#10521](https://github.com/moq-dev/moq/issues/10521), [quest](/quest/m3/cold-claim-refusal.md)).
+- Retired packages: the GPU and capture crates moved to moq-dev/kodecs (`rs/moq-video/MIGRATE.md`'s Retired packages), and moq-pattern, moq-flate, moq-binary, Rust moq-room, and MoQ Boy (`rs/moq-net/MIGRATE.md` and `js/net/MIGRATE.md`).
+
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed

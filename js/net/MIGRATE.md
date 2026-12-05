@@ -503,6 +503,10 @@ Readers no longer inflate, so frames a publisher compressed itself read as compr
 
 Readers no longer inflate, so move a track's publisher and readers together.
 
+#### MoQ Boy is a demo, no longer published ([#8446](https://github.com/moq-dev/moq/pull/8446))
+
+The `@moq/boy` npm package (with its `@moq/boy/element` entrypoint) and the `moq-boy` crate are no longer published; 0.4.1 and 0.5.28 are their last releases. The code moved to the private `demo/boy` package (the `<moq-boy>` element and viewer UI) and the unpublished `rs/moq-boy` binary that the hosted demo runs. There is no migration path: copy what you need from https://github.com/moq-dev/moq/tree/main/demo/boy and `rs/moq-boy`, or pin the last release. The Nix flake still builds the `moq-boy` package.
+
 ## 0.3 -> 0.4
 
 ### One `Connection` (#3614, #3636)

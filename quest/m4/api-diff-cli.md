@@ -20,7 +20,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Migration audit](/quest/m3/release/migrate-audit.md) - currently diffs CLI/env/config manually
 - [API diff for GStreamer plugin](/quest/m5/api-diff-gst.md) - separate GStreamer surface
 
 ## Closes
