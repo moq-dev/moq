@@ -1860,7 +1860,7 @@ test("integration: a republish is not served from the previous generation's cach
 	clientOrigin.close();
 });
 
-// #3363: an `invisible muted` <moq-publish> unpublishes and republishes the same path on one
+// #3363: a hidden and muted <moq-publish> unpublishes and republishes the same path on one
 // session every time it is toggled. Each generation is a new producer under the old name, and the
 // gap between them can be a single microtask, so the announce loop has to key the path on which
 // producer holds it rather than on the path alone.

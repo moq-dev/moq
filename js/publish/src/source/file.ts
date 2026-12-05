@@ -1,16 +1,16 @@
 import { now } from "@moq/clock";
 import * as Util from "@moq/hang/util";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";
 import * as MediaClock from "../media-clock.ts";
 import { decodedStream, pace } from "./pace.ts";
 import { Timeline } from "./timeline.ts";
-import type { Media } from "./types.ts";
+import { ended, type Media, OFF, type State } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {
-	// Whether to decode the file. Defaults to true. When false the decode stops and `out.source` clears.
+	// Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`.
 	enabled: Getter<boolean>;
 };
 
@@ -22,10 +22,10 @@ export interface FileProps extends Inputs<FileInput> {
 
 /** Signals the file source derives. */
 export type FileOutput = {
-	// The sources decoded from the file, undefined while disabled or undecodable.
+	// The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded.
+	state: Getter<State>;
+	// The sources decoded from the file, otherwise undefined.
 	source: Getter<Media | undefined>;
-	/** Why the selected file could not be decoded. */
-	error: Getter<Error | undefined>;
 };
 
 // Image, video, and audio files we know how to decode (see #decode).
@@ -52,9 +52,10 @@ export class File {
 	/** The file to decode. Written by {@link prompt}, or set it directly. */
 	readonly file: Signal<globalThis.File | undefined>;
 
+	readonly #state = new Signal<State>(OFF);
 	readonly #out = {
-		source: new Signal<Media | undefined>(undefined),
-		error: new Signal<Error | undefined>(undefined),
+		state: this.#state,
+		source: new Derived([this.#state], (state) => (state.kind === "live" ? state.media : undefined)),
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<FileOutput> = this.#out;
@@ -72,11 +73,12 @@ export class File {
 			if (!values) return;
 			const [file] = values;
 
+			effect.set(this.#state, { kind: "prompting" }, OFF);
 			const signal = effect.abort;
 			const onError = (err: unknown) => {
 				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
-				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
+				this.#state.set(ended(err));
 			};
 			const decode = file.type.startsWith("image/")
 				? this.#decodeImage(file, effect, onError)
@@ -128,7 +130,7 @@ export class File {
 			onError,
 		);
 
-		effect.set(this.#out.source, { video: { frames, frameRate: IMAGE_FRAME_RATE } }, undefined);
+		this.#state.set({ kind: "live", media: { video: { frames, frameRate: IMAGE_FRAME_RATE } } });
 	}
 
 	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown) => void) {
@@ -208,12 +210,13 @@ export class File {
 		};
 
 		if (signal.aborted) return;
-		effect.set(this.#out.source, source, undefined);
+		this.#state.set({ kind: "live", media: source });
 	}
 
 	/** Stop decoding and release the file. */
 	close() {
 		this.#signals.close();
+		this.#state.set(OFF);
 	}
 }
 

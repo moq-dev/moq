@@ -47,6 +47,8 @@ back into the attributes. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
+Removing the element only suspends it, so a reattached element resumes; call
+`el.close()` to release its connection and media for good.
 The overlay adds play/pause, volume, fullscreen, a quality selector, a
 buffering indicator, and a stats panel.
 
