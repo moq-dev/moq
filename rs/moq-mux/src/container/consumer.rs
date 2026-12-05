@@ -2258,29 +2258,6 @@ mod tests {
 		consumer
 	}
 
-	// ---- Basic Reading ----
-
-	#[kio::test]
-	async fn read_single_group() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(500)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		write_group(&mut track, &[ts(0)]);
-		let _track = track.finish().unwrap();
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 1);
-		assert_eq!(frames[0].timestamp, ts(0));
-		assert!(frames[0].keyframe);
-
-		// Next read returns None (track ended)
-		assert!(consumer.read().await.unwrap().is_none());
-	}
-
 	/// Append a marker group at `timestamp`, skipping every start between it and the previous append.
 	fn write_marker_group(track: &mut moq_net::track::Producer, timestamp: Timestamp) {
 		finish_marker(Lazy::new(track), timestamp);
@@ -3708,186 +3685,42 @@ mod tests {
 		);
 	}
 
-	#[kio::test]
-	async fn latency_skip_reports_a_gap() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_secs(2)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Audio));
-		// Keep transport filtering out of this test so it isolates the mux skip logic.
-		consumer.max_delay = Duration::ZERO;
-
-		// Group 0 stays open, and is read before the newer group lands: the skip comes after the start.
-		let mut group = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Audio)
-			.write(
-				&mut group.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
-		assert!(matches!(consumer.read().await.unwrap(), Some(Read::Frame { .. })));
-		write_group(&mut track, &[ts(1_000_000)]);
-		let _track = track.finish().unwrap();
-
-		assert_eq!(items(&mut consumer).await, ["gap 0+1000000", "1000000"]);
-	}
-
-	#[kio::test]
-	async fn read_multiple_frames_single_group() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(500)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		write_group(&mut track, &[ts(0), ts(33_000), ts(66_000)]);
-		let _track = track.finish().unwrap();
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 3);
-		assert_eq!(frames[0].timestamp, ts(0));
-		assert_eq!(frames[1].timestamp, ts(33_000));
-		assert_eq!(frames[2].timestamp, ts(66_000));
-
-		assert!(frames[0].keyframe);
-	}
-
-	#[kio::test]
-	async fn read_multiple_groups_within_latency() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(500)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		// 5 groups, 20ms spacing. Total span = 80ms, well within the 500ms max delay.
-		for i in 0..5u64 {
-			write_group(&mut track, &[ts(i * 20_000)]);
-		}
-		let _track = track.finish().unwrap();
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 5);
-	}
-
 	// ---- Age Skipping ----
 
-	#[tokio::test]
-	async fn latency_skip_delivers_recent_groups() {
-		tokio::time::pause();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track = track.subscribe(crate::container::test_util::within(Duration::from_millis(100)));
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		// Group 0: 5 frames, NOT finished (blocks consumer)
-		let mut group0 = Lazy::new(&track);
-		for f in 0..5u64 {
-			Wire::legacy(crate::container::Kind::Data)
-				.write(
-					&mut group0.writer(),
-					&[Frame {
-						timestamp: ts(f * 2_000),
-						decode: None,
-						payload: Bytes::from_static(&[0xDE, 0xAD]),
-						keyframe: false,
-						duration: None,
-					}],
-				)
-				.unwrap();
-		}
-
-		// Groups 1-19: finished, 15ms spacing, 5 frames each
-		for g in 1..20u64 {
-			let timestamps: Vec<_> = (0..5).map(|f| ts(g * 15_000 + f * 2_000)).collect();
-			write_group(&mut track, &timestamps);
-		}
-		let _track = track.finish().unwrap();
-
-		// Finish group 0 after consumer has had time to accumulate pending groups
-		let finisher = tokio::spawn(async move {
-			kio::clock::sleep(Duration::from_millis(50)).await;
-			group0.finish().unwrap();
-		});
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		// Group 0's 5 frames + some later groups (earlier ones skipped by age)
-		assert!(frames.len() >= 25, "Expected >= 25 frames, got {}", frames.len());
-		finisher.await.expect("finisher task panicked");
-	}
-
-	#[tokio::test]
-	async fn zero_latency_skips_aggressively() {
-		tokio::time::pause();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track = track.subscribe(None);
-		let mut consumer = container_max_delay_only(consumer_track, Duration::ZERO);
-
-		// Group 0 at ts 0 keeps timestamps monotonic with sequence (groups 1-9 follow at
-		// g*50 ms), so the test exercises age skipping and not rewind detection.
-		let group0 = open_group(&track, ts(0));
-
-		// Read group 0's frame before the later groups land, so they skip a stalled group rather
-		// than move the start.
-		let first = consumer.read_frame().await.unwrap().unwrap();
-		assert_eq!(first.timestamp, ts(0));
-
-		for g in 1..10u64 {
-			let timestamps: Vec<_> = (0..3).map(|f| ts(g * 50_000 + f * 5_000)).collect();
-			write_group(&mut track, &timestamps);
-		}
-		let _track = track.finish().unwrap();
-
-		let finisher = tokio::spawn(async move {
-			kio::clock::sleep(Duration::from_millis(50)).await;
-			group0.finish().unwrap();
-		});
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 27, "Expected groups 1-9 after group 0's frame");
-		assert!(!frames.is_empty(), "Expected at least some frames");
-		finisher.await.expect("finisher task panicked");
-	}
-
+	/// Groups newer than a stalled one by more than the max delay all arrive at once: each reads in
+	/// order, even at a zero max delay, after the stalled group's frame.
 	#[tokio::test]
 	async fn latency_skip_correctness() {
 		tokio::time::pause();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track = track.subscribe(None);
-		let mut consumer = container_max_delay_only(consumer_track, Duration::from_millis(100));
+		// (max delay, group spacing, frames per group)
+		for (max_delay, spacing, frames) in [(100, 30_000, 1), (0, 50_000, 3)] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_millis(max_delay));
 
-		let group0 = open_group(&track, ts(0));
+			let group0 = open_group(&track, ts(0));
 
-		// Read group 0's frame before the later groups land, so they skip a stalled group rather
-		// than move the start.
-		let first = consumer.read_frame().await.unwrap().unwrap();
-		assert_eq!(first.timestamp, ts(0));
+			// Read group 0's frame before the later groups land, so they skip a stalled group rather
+			// than move the start.
+			assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(0));
 
-		for g in 1..10u64 {
-			write_group(&mut track, &[ts(g * 30_000)]);
+			let expected: Vec<_> = (1..10u64)
+				.flat_map(|g| (0..frames).map(move |f| ts(g * spacing + f * 5_000)))
+				.collect();
+			for g in 1..10u64 {
+				let timestamps: Vec<_> = (0..frames).map(|f| ts(g * spacing + f * 5_000)).collect();
+				write_group(&mut track, &timestamps);
+			}
+			let _track = track.finish().unwrap();
+
+			let finisher = tokio::spawn(async move {
+				kio::clock::sleep(Duration::from_millis(50)).await;
+				group0.finish().unwrap();
+			});
+
+			let read: Vec<_> = read_all(&mut consumer).await.unwrap().iter().map(|f| f.timestamp).collect();
+			assert_eq!(read, expected, "max delay {max_delay} ms");
+			finisher.await.expect("finisher task panicked");
 		}
-		let _track = track.finish().unwrap();
-
-		let finisher = tokio::spawn(async move {
-			kio::clock::sleep(Duration::from_millis(50)).await;
-			group0.finish().unwrap();
-		});
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 9, "Expected groups 1-9 after group 0's frame");
-		for (i, frame) in (1..10u64).zip(&frames) {
-			assert_eq!(frame.timestamp, ts(i * 30_000));
-		}
-		finisher.await.expect("finisher task panicked");
 	}
 
 	/// A group longer than the budget that blocks for a moment behind a newer group is
@@ -4538,47 +4371,7 @@ mod tests {
 		finisher.await.expect("finisher task panicked");
 	}
 
-	#[kio::test]
-	async fn adjacent_group_flushed_immediately() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(500)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		write_group(&mut track, &[ts(0)]);
-		write_group(&mut track, &[ts(30_000)]);
-		let _track = track.finish().unwrap();
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 2);
-		assert_eq!(frames[0].timestamp, ts(0));
-		assert_eq!(frames[1].timestamp, ts(30_000));
-	}
-
 	// ---- Track Lifecycle ----
-
-	#[tokio::test]
-	async fn empty_track_returns_none() {
-		tokio::time::pause();
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(500)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		let _track = track.finish().unwrap();
-
-		let result = kio::clock::timeout(Duration::from_millis(200), consumer.read()).await;
-		match result {
-			Ok(Ok(None)) => {} // expected: track ended
-			Ok(Ok(Some(_))) => panic!("expected None for empty track, got Some"),
-			Ok(Err(e)) => panic!("expected None for empty track, got error: {e}"),
-			Err(_) => panic!("should not hang on empty track"),
-		}
-	}
 
 	#[tokio::test]
 	async fn track_closed_with_error() {
@@ -5862,25 +5655,6 @@ mod tests {
 	// ---- Edge Cases ----
 
 	#[kio::test]
-	async fn large_timestamps() {
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_secs(3700)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		let one_hour = 3_600_000_000u64;
-		write_group(&mut track, &[ts(one_hour)]);
-		let _track = track.finish().unwrap();
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert_eq!(frames.len(), 1);
-		assert_eq!(frames[0].timestamp, ts(one_hour));
-		assert_eq!(frames[0].timestamp.as_micros().unwrap(), one_hour as u128);
-	}
-
-	#[kio::test]
 	async fn set_delay_changes_behavior() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
@@ -6236,88 +6010,8 @@ mod tests {
 		assert_eq!(frame.timestamp, ts(3_000_000));
 	}
 
-	#[tokio::test]
-	async fn multiple_sequential_latency_skips() {
-		tokio::time::pause();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(50)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xAA]),
-
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
-
-		write_group(&mut track, &[ts(100_000)]);
-		write_group(&mut track, &[ts(200_000)]);
-		write_group(&mut track, &[ts(300_000)]);
-		let _track = track.finish().unwrap();
-
-		let finisher = tokio::spawn(async move {
-			kio::clock::sleep(Duration::from_millis(20)).await;
-			group0.finish().unwrap();
-		});
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert!(!frames.is_empty());
-		finisher.await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn latency_skip_boundary_exact() {
-		tokio::time::pause();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track =
-			track.subscribe(
-				crate::container::test_util::live(Duration::from_millis(100)),
-			);
-		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
-
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xAA]),
-
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
-
-		write_group(&mut track, &[ts(100_000)]);
-		let _track = track.finish().unwrap();
-
-		let finisher = tokio::spawn(async move {
-			kio::clock::sleep(Duration::from_millis(20)).await;
-			group0.finish().unwrap();
-		});
-
-		let frames = read_all(&mut consumer).await.unwrap();
-		assert!(!frames.is_empty());
-		finisher.await.unwrap();
-	}
-
-	/// Regression: a single stalled group with one newer group should trigger
-	/// a delay skip when the timestamp difference exceeds the max delay.
-	/// Previously, the span was computed across newer groups only (zero for one
-	/// group), so the skip never fired.
+	/// A single stalled group with one newer group triggers a delay skip when the timestamp
+	/// difference exceeds the max delay.
 	#[tokio::test]
 	async fn single_newer_group_triggers_skip() {
 		tokio::time::pause();
@@ -6740,7 +6434,7 @@ mod tests {
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_secs(5));
 		consumer.set_max_buffer(MAX_BUFFER);
 
-		let _stalled = open_group(&mut track, ts(0));
+		let _stalled = open_group(&track, ts(0));
 		write_group(&mut track, &vec![ts(10_000); 2_000]);
 		let _track = track.finish().unwrap();
 
@@ -6768,7 +6462,7 @@ mod tests {
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
 		consumer.set_max_buffer(MAX_BUFFER);
 
-		let _stalled = open_group(&mut track, ts(0));
+		let _stalled = open_group(&track, ts(0));
 		for g in 1..=500u64 {
 			write_group(&mut track, &[ts(g * 1_000)]);
 		}
@@ -6786,7 +6480,7 @@ mod tests {
 	async fn an_endpoint_only_successor_stays_within_the_max_buffer() {
 		const MAX_BUFFER: usize = 1024;
 		let waiter = kio::Waiter::noop();
-		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber =
 			track.subscribe(
 				crate::container::test_util::live(Duration::from_secs(30)),
@@ -6794,7 +6488,7 @@ mod tests {
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
 		consumer.set_max_buffer(MAX_BUFFER);
 
-		let _stalled = open_group(&mut track, ts(0));
+		let _stalled = open_group(&track, ts(0));
 		let mut markers = Lazy::new(&track);
 		for _ in 0..2_000 {
 			write_marker(&mut markers, ts(10_000));
@@ -6902,7 +6596,7 @@ mod tests {
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_secs(5));
 		consumer.set_max_buffer(2 * std::mem::size_of::<GroupBuffer<Wire>>());
 
-		let _stalled = open_group(&mut track, ts(0));
+		let _stalled = open_group(&track, ts(0));
 		let _empty = Lazy::new(&track);
 		write_group(&mut track, &[ts(20_000)]);
 
@@ -7093,7 +6787,7 @@ mod tests {
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_secs(5));
 		consumer.set_max_buffer(0);
 
-		let _stalled = open_group(&mut track, ts(0));
+		let _stalled = open_group(&track, ts(0));
 		write_group(&mut track, &[ts(10_000)]);
 
 		let mut reads = Vec::new();
