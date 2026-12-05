@@ -8,6 +8,7 @@
 // and bun against the installed package, never the in-tree source.
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const [command, ...rest] = process.argv.slice(2);
@@ -19,7 +20,7 @@ const [command, ...rest] = process.argv.slice(2);
 const pkgDir = new URL("./node_modules/@moq/auth/", import.meta.url);
 const legacyBin = JSON.parse(readFileSync(new URL("package.json", pkgDir), "utf8")).bin?.["moq-auth"];
 if (legacyBin) {
-	const result = spawnSync(process.execPath, [new URL(legacyBin, pkgDir).pathname, command, ...rest], {
+	const result = spawnSync(process.execPath, [fileURLToPath(new URL(legacyBin, pkgDir)), command, ...rest], {
 		stdio: "inherit",
 	});
 	process.exit(result.status ?? 1);
