@@ -23,7 +23,7 @@ import { createMockTransportPair, manual, SessionBroadcast, settlesWithin } from
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
-import { Cursor, concat, encodeVarint, Reader, Stream, Writer } from "../stream.ts";
+import { Cursor, Reader, Stream, Writer } from "../stream.ts";
 import { topPolicy } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
@@ -3140,79 +3140,6 @@ test.each([[Version.DRAFT_18, GroupOrder.Descending]] as const)(
 	},
 );
 
-/**
- * A track received over moq-transport serves the Track Properties this package does not act on
- * onward as its publisher sent them, LOC's TIMESCALE (0x08) included, on every pair of drafts. 0x06
- * means something else between draft-18 and later drafts, so a mutable one stays behind there.
- * Mirrors the Rust `track_property_0x08_crosses_every_draft`.
- */
-test("a received track's unknown Track Properties cross every pair of drafts", async () => {
-	const loc = { id: 0x08n, value: 90000n };
-	const six = { id: 0x06n, value: 3n };
-	for (const from of IETF_VERSIONS) {
-		for (const version of IETF_VERSIONS) {
-			const fx = fixture(version);
-			hooks.acceptReceived(defined(fx.broadcast.createTrack("video")), {
-				timescale: Timescale.MILLI,
-				ietf: from,
-				properties: [six, loc],
-			});
-			const { ok } = await runSubscribe(
-				fx,
-				new Subscribe({
-					requestId: 7n,
-					trackNamespace: Path.from("test"),
-					trackName: "video",
-					subscriberPriority: 0,
-				}),
-			);
-			const across = (from === Version.DRAFT_18) !== (version === Version.DRAFT_18);
-			expect(ok.properties.unknown, `${from} -> ${version}`).toEqual(across ? [loc] : [six, loc]);
-			expect(ok.properties.timescale, `${from} -> ${version}`).toBe(Timescale.MILLI);
-			fx.close();
-		}
-	}
-});
-
-// A sealed 0x06 would change meaning across draft-18, so both requests are refused with a
-// REQUEST_ERROR before any answer, as Rust's `track_properties` refuses them.
-test("a sealed 0x06 that cannot cross drafts refuses SUBSCRIBE and TRACK_STATUS with NOT_SUPPORTED", async () => {
-	const sealed = {
-		id: 0x0bn,
-		value: concat([encodeVarint(0x06, Version.DRAFT_22), encodeVarint(3, Version.DRAFT_22)]),
-	};
-	for (const [from, version] of [
-		[Version.DRAFT_22, Version.DRAFT_18],
-		[Version.DRAFT_18, Version.DRAFT_23],
-	] as const) {
-		const label = `${from} -> ${version}`;
-		const fx = fixture(version);
-		hooks.acceptReceived(defined(fx.broadcast.createTrack("video")), {
-			timescale: Timescale.MILLI,
-			ietf: from,
-			properties: [sealed],
-		});
-		const client = await Stream.open(fx.pair.client, { version });
-		const server = await Stream.accept(fx.pair.server, version);
-		if (!server) throw new Error("publisher never accepted the subscribe stream");
-		const msg = new Subscribe({
-			requestId: 7n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-		});
-		void fx.pub.runSubscribe(msg, server);
-		expect(await refusalCode(client.reader, version), label).toBe(
-			toRequestCode("not_supported", "subscribe", version),
-		);
-
-		const { stream, wire } = requestStream(version);
-		await fx.pub.runTrackStatusRequest(trackStatus("test"), stream);
-		expect(await refusalCode(wire(), version), label).toBe(toRequestCode("not_supported", "track_status", version));
-		fx.close();
-	}
-});
-
 /** A track with units declares TIMESCALE in SUBSCRIBE_OK, the units of its Group IDs, and stamps no object. */
 test("a timed track declares TIMESCALE and sends no Timestamp", async () => {
 	for (const version of IETF_VERSIONS) {
@@ -5465,7 +5392,6 @@ test("a max age is never sent as MAX_CACHE_DURATION", () => {
 			refresh: { ratio: null, interval: null },
 		},
 		true,
-		Version.DRAFT_22,
 	);
 	expect(properties.maxCacheDuration).toBeUndefined();
 });

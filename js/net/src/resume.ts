@@ -162,8 +162,8 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
-// Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf`
-// and `properties` are compared, like Rust's moq-transport `properties`.
+// Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
+// compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
 	compression: true,
 	timescale: true,
@@ -171,7 +171,6 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 	refresh: true,
 	ietf: true,
-	properties: true,
 } satisfies Record<keyof track.Info, true>) as (keyof track.Info)[];
 
 /** Two copies claiming the same content must agree on all of it, like Rust's `Info` equality. */
@@ -179,20 +178,7 @@ function compatible(a: track.Info, b: track.Info): boolean {
 	return INFO_FIELDS.every((field) => {
 		const [l, r] = [a[field], b[field]];
 		if (field === "refresh") return sameRefresh(a.refresh, b.refresh);
-		if (field === "properties") return sameProperties(a.properties, b.properties);
 		return Duration.is(l) && Duration.is(r) ? l.eq(r) : l === r;
-	});
-}
-
-function sameProperties(a: track.Info["properties"], b: track.Info["properties"]): boolean {
-	if (a === b) return true;
-	if (a === undefined || b === undefined || a.length !== b.length) return false;
-	return a.every((property, index) => {
-		const other = b[index];
-		if (other?.id !== property.id) return false;
-		const [l, r] = [property.value, other.value];
-		if (typeof l === "bigint" || typeof r === "bigint") return l === r;
-		return l.length === r.length && l.every((byte, at) => byte === r[at]);
 	});
 }
 

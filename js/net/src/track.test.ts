@@ -5399,29 +5399,14 @@ test("an endless track with gaps remembers only those within the budget", () => 
 });
 
 // A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
-// Only a track received over moq-transport carries its provenance: an author's info, even one
-// spread from a received info with its timescale changed, never serves a sealed copy that
-// contradicts it.
-test("an author's info drops moq-transport provenance", async () => {
-	const received = { ietf: IetfVersion.DRAFT_22, properties: [{ id: 0x08n, value: 90000n }] };
-	const info = authoredInfo({ ...received, timescale: Timescale.MILLI });
-	expect(info.ietf).toBeUndefined();
-	expect(info.properties).toBeUndefined();
-	const producer = new TrackProducer("authored").accept({ ...received, priority: 3 });
-	const committed = await producer.info();
-	expect(committed.ietf).toBeUndefined();
-	expect(committed.properties).toBeUndefined();
-	producer.close();
-});
-
 test("IETF provenance survives normalization and keeps the rewind check", () => {
 	const extra = { ietf: IetfVersion.DRAFT_22 };
 	for (const timescale of [null, Timescale.MILLI]) {
-		const info = authoredInfo({ ...extra, timescale }, true);
+		const info = authoredInfo({ ...extra, timescale });
 		expect(info).toMatchObject(extra);
 		expect(info.timescale).toBe(timescale);
 	}
-	const producer = hooks.acceptReceived(new TrackProducer("rewind"), { timescale: Timescale.MILLI, ...extra });
+	const producer = new TrackProducer("rewind").accept({ timescale: Timescale.MILLI, ...extra });
 	try {
 		stampGroup(producer, 0n, 1000);
 		expect(() => stampGroup(producer, 1n, 500)).toThrow(TimestampMismatch);

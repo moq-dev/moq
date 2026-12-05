@@ -65,7 +65,6 @@ import {
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
-import * as Properties from "./properties.ts";
 import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
 import { type AdvertParams, type PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RangeFetch } from "./range.ts";
@@ -76,7 +75,7 @@ import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, isDraft23 } from "./version.ts";
+import { isDraft23 } from "./version.ts";
 
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
@@ -144,22 +143,6 @@ type Filter = { prefix: Path.Valid; hidden: boolean; covering: boolean };
 
 /** A local announce reader: its filter, and what settles once its request is off the wire. */
 type Asking = Filter & { gone?: Promise<void> };
-
-/** The info a `version` publisher's Track Properties describe its track with: Rust's `accepted_info`. */
-function accepted(properties: Properties.Properties, version: IetfVersion) {
-	const cache = properties.maxCacheDuration;
-	if (cache !== undefined && cache > BigInt(Number.MAX_SAFE_INTEGER))
-		throw new RangeError("max cache duration exceeds safe milliseconds");
-	return {
-		// No TIMESCALE means no timeline, and the track must not claim one when served onward.
-		timescale: properties.timescale,
-		priority: fromWire(properties.priority ?? DEFAULT_WIRE),
-		// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
-		maxAge: cache === undefined ? null : Duration.millis(Number(cache)),
-		ietf: version,
-		...(properties.unknown && { properties: properties.unknown }),
-	} satisfies track.InfoInit & Properties.Described;
-}
 
 /** Whether a reader with `filter` sees an announcement at `path`; never one holding a `*`, which no origin accepts. */
 function sees(filter: Filter, path: Path.Valid): boolean {
@@ -1139,11 +1122,16 @@ export class Subscriber {
 			);
 			stream?.close();
 			if (this.#denied(broadcast)) throw unauthorized(broadcast);
-			const info = accepted(ok.properties, this.#session.version);
-			// A track it describes with what we cannot process stays refused, as in Rust.
-			const refused = Properties.refused(ok.properties, info);
-			if (refused) throw refused;
-			const staged = hooks.stageRequest(request, info);
+			const cache = ok.properties.maxCacheDuration;
+			if (cache !== undefined && cache > BigInt(Number.MAX_SAFE_INTEGER))
+				throw new RangeError("max cache duration exceeds safe milliseconds");
+			const staged = hooks.stageRequest(request, {
+				timescale: ok.properties.timescale,
+				priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
+				// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
+				maxAge: cache === undefined ? null : Duration.millis(Number(cache)),
+				ietf: this.#session.version,
+			});
 			producer = staged.producer;
 			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
@@ -1672,21 +1660,24 @@ export class Subscriber {
 
 		const ok = await SubscribeOk.decode(response.reader, version);
 		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
-		let info: ReturnType<typeof accepted>;
-		try {
-			info = accepted(ok.properties, version);
-			// A track that needs what we cannot process, or carries more than we could forward, is
-			// neither processed nor forwarded: the subscription is cancelled and its readers refused.
-			const refused = Properties.refused(ok.properties, info);
-			if (refused) throw refused;
-		} catch (err) {
+		const maxCacheDuration = ok.properties.maxCacheDuration;
+		if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
 			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
 			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
-			throw err;
+			throw new RangeError("max cache duration exceeds safe milliseconds");
 		}
 		// Staged until the answer is written in below, so no reader sees the track before its
 		// Largest and start.
-		const staged = known ? undefined : hooks.stageRequest(request, info);
+		const staged = known
+			? undefined
+			: hooks.stageRequest(request, {
+					// No TIMESCALE means no timeline, and the track must not claim one when served onward.
+					timescale: ok.properties.timescale,
+					priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
+					// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
+					maxAge: maxCacheDuration === undefined ? null : Duration.millis(Number(maxCacheDuration)),
+					ietf: version,
+				});
 		const producer = known ?? staged?.producer;
 		if (!producer) throw new Error("subscription has no track");
 		hooks.receiveTrack(producer);

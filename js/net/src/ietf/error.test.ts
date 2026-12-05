@@ -27,7 +27,6 @@ const CONDITIONS: RequestCondition[] = [
 	"uninterested",
 	"malformed_track",
 	"going_away",
-	"unsupported_extension",
 ];
 
 /**
@@ -93,15 +92,6 @@ test("going away is 0x6 on every request", () => {
 		for (const version of ALL) {
 			expect(toRequestCode("going_away", kind, version)).toBe(0x6);
 			expect(fromRequestCode(0x6, kind, version)).toBe("going_away");
-		}
-	}
-});
-
-test("unsupported extension is 0x33 on every request, as in Rust", () => {
-	for (const kind of KINDS) {
-		for (const version of ALL) {
-			expect(toRequestCode("unsupported_extension", kind, version)).toBe(0x33);
-			expect(fromRequestCode(0x33, kind, version)).toBe("unsupported_extension");
 		}
 	}
 });

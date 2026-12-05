@@ -3,12 +3,12 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { ProtocolViolation, Retry, retry, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { concat, encodeVarint, Reader, Stream } from "../stream.ts";
+import { Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -20,7 +20,7 @@ import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
-import { type Properties, UnsupportedExtension } from "./properties.ts";
+import type { Properties } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
 import { NativeSession } from "./session.ts";
@@ -856,68 +856,29 @@ test("a track without TIMESCALE arrives untimed, even if an object carries a Tim
 	track.close();
 });
 
-// The publisher's Track Properties this package does not act on, such as LOC's TIMESCALE (0x08),
-// stay on the received track's info, so a hop serving it onward forwards them.
-test.each(VERSIONS)("%p: a received track keeps the Track Properties it does not act on", async (version) => {
-	const loc = { id: 0x08n, value: 90000n };
-	const { track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO, unknown: [loc] } });
-	const info = await track.info();
-	expect(info.timescale).toBe(Timescale.MICRO);
-	expect(info.properties).toEqual([loc]);
-	expect(info.ietf).toBe(version);
-	track.close();
-});
-
-// A Mandatory Track Property, mutable or sealed, is one this package does not understand, so the
-// track is neither processed nor forwarded: refused before any reader sees it, as in Rust.
-test.each(VERSIONS)("%p: a track with a Mandatory Track Property is refused", async (version) => {
-	const varint = (v: number) => encodeVarint(v, version);
-	const sealed = { id: 0x0bn, value: concat([varint(0x4000), varint(1)]) };
-	for (const unknown of [[{ id: 0x4000n, value: 1n }], [sealed]]) {
-		const { track, pair } = await subscribeTrack({ version, properties: { unknown } });
-		const refused = await track.closed;
-		expect(refused).toBeInstanceOf(UnsupportedExtension);
-		// Final, as Rust's: asking again gets the same track.
-		expect(retry(refused)).toBe(Retry.Never);
-		await expect(track.info()).rejects.toBeInstanceOf(UnsupportedExtension);
-		track.close();
-		pair.client.close();
-	}
-
-	// A group that overtook the refused SUBSCRIBE_OK is dropped as a straggler, not left waiting.
-	{
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
-		const track = subscriber.consume(Path.from("room")).track("video").subscribe();
-		const peer = await nextStream(pair.client);
-		peer.reader.version = version;
-		peer.writer.version = version;
-		expect(await peer.reader.u53()).toBe(Subscribe.id);
-		await Subscribe.decode(peer.reader, version);
-		const reader = new Reader(undefined, encodeObjects([0]), version);
-		const stop = spyOn(reader, "stop");
-		const early = subscriber.handleGroup(stampedGroup(0n), reader);
-		await peer.writer.u53(SubscribeOk.id);
-		await new SubscribeOk({ trackAlias: ALIAS, properties: { unknown: [sealed] } }).encode(peer.writer, version);
-		await early;
-		expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(RetiredTrackAlias);
-		stop.mockRestore();
-		track.close();
-		pair.client.close();
-	}
-
+// A SUBSCRIBE_OK refused before its alias is bound (here, a cache window past safe milliseconds)
+// retires the alias, so a group that overtook it is dropped as a straggler rather than left waiting
+// for a binding that never comes, or handed to the next track reusing the alias.
+test("a group that overtook a refused SUBSCRIBE_OK is dropped", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
-	const info = subscriber.consume(Path.from("room")).track("video").info();
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
 	const peer = await nextStream(pair.client);
-	peer.reader.version = version;
-	peer.writer.version = version;
-	expect(await peer.reader.u53()).toBe(TrackStatusRequest.id);
-	await TrackStatusRequest.decode(peer.reader, version);
-	await peer.writer.u53(TrackStatusOk.id);
-	await new TrackStatusOk({ properties: { unknown: [sealed] } }).encode(peer.writer, version);
-	await expect(info).rejects.toBeInstanceOf(UnsupportedExtension);
-	pair.client.close();
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
+	const reader = new Reader(undefined, encodeObjects([0]), VERSION);
+	const stop = spyOn(reader, "stop");
+	const early = subscriber.handleGroup(stampedGroup(0n), reader);
+	await peer.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: ALIAS, properties: { maxCacheDuration: 1n << 60n } }).encode(
+		peer.writer,
+		VERSION,
+	);
+	await early;
+	expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(RetiredTrackAlias);
+	expect(await track.closed).toBeInstanceOf(RangeError);
+	stop.mockRestore();
+	track.close();
 });
 
 test.each(VERSIONS)(

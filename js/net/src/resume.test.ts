@@ -3573,9 +3573,8 @@ for (const [name, before, after] of [
 ] as const) {
 	test(`a replacement claiming different ${name} is refused once the old copy runs out`, async () => {
 		const { a, b, swap, active, close } = await setup();
-		// Received over moq-transport, the only way a track carries its provenance.
-		const old = hooks.acceptReceived(defined(a.createTrack("seq")), before);
-		hooks.acceptReceived(defined(b.createTrack("seq")), after);
+		const old = defined(a.createTrack("seq", before));
+		defined(b.createTrack("seq", after));
 		const sub = active.track("seq").subscribe();
 		expect(await sub.info()).toMatchObject(before);
 		await swap();

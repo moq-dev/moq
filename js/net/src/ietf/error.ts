@@ -94,9 +94,7 @@ export type RequestCondition =
 	/** A well-formed AUTHORIZATION TOKEN this endpoint cannot use, such as a repeat. */
 	| "malformed_auth_token"
 	/** A GOAWAY is draining the session, so no new request is accepted. */
-	| "going_away"
-	/** The track holds a Mandatory Track Property this endpoint does not understand. */
-	| "unsupported_extension";
+	| "going_away";
 
 /** An implementation-specific error. Assigned by every draft, for every request. */
 const INTERNAL_ERROR = 0x0;
@@ -113,8 +111,6 @@ const UNINTERESTED = 0x20;
 
 /** FETCH-only errors. Draft-22 has no INVALID_JOINING_REQUEST_ID. */
 const INVALID_RANGE = 0x11;
-/** Every draft, for every request. */
-const UNSUPPORTED_EXTENSION = 0x33;
 const INVALID_JOINING_REQUEST_ID = 0x32;
 
 /** Draft-22 added it. */
@@ -168,8 +164,6 @@ export function toRequestCode(condition: RequestCondition, kind: RequestKind, ve
 			return MALFORMED_AUTH_TOKEN;
 		case "going_away":
 			return GOING_AWAY;
-		case "unsupported_extension":
-			return UNSUPPORTED_EXTENSION;
 	}
 }
 
@@ -199,7 +193,6 @@ export function fromRequestCode(code: number, kind: RequestKind, version: IetfVe
 	if (code === UNINTERESTED) return "uninterested";
 	if (code === MALFORMED_TRACK) return "malformed_track";
 	if (code === GOING_AWAY) return "going_away";
-	if (code === UNSUPPORTED_EXTENSION) return "unsupported_extension";
 	return undefined;
 }
 
