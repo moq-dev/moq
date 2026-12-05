@@ -577,6 +577,15 @@ impl Lease {
 		}
 	}
 
+	/// Whether `reason`, from [`ended`](Self::ended), asks the session to drain: the
+	/// connection lease revoked with [`lease::Reason::Reconnect`]. An in-band credential
+	/// revoked with it is only withdrawn, like any other revocation.
+	pub(crate) fn reconnects(&self, reason: &lease::Reason) -> bool {
+		use futures::FutureExt;
+
+		*reason == lease::Reason::Reconnect && self.consumer.closed().now_or_never() == Some(lease::Reason::Reconnect)
+	}
+
 	/// Resolve once the lease has ended and the decider heard; see
 	/// [`moq_auth::lease::Consumer::reported`]. Take it before [`close`](Self::close).
 	pub(crate) fn reported(&self) -> impl Future<Output = ()> + Send + 'static {

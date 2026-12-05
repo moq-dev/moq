@@ -468,9 +468,9 @@ impl Lifecycle {
 ///
 /// The lease is the decider's live word on the grant: a re-check re-authorizes the
 /// session in place, narrower or wider, and when it stops covering the session
-/// ([`auth::Lease::ended`]) the session closes with the reason, except that
-/// [`Reconnect`](moq_auth::lease::Reason::Reconnect) drains it as a shutdown would,
-/// while the relay keeps running. The session's own
+/// ([`auth::Lease::ended`]) the session closes with the reason, except that a
+/// connection lease revoked with [`Reconnect`](moq_auth::lease::Reason::Reconnect)
+/// drains it as a shutdown would, while the relay keeps running. The session's own
 /// close is reported back through the lease as the `end` event, and this returns only
 /// once the decider heard it (bounded by the auth client's request timeout). Either
 /// way, a relay shutdown drains the session with a GOAWAY instead of cutting it off,
@@ -508,9 +508,9 @@ pub fn supervise(
 					break Err(err.into());
 				}
 				why = lease.ended() => {
-					if why == moq_auth::lease::Reason::Reconnect {
+					if lease.reconnects(&why) {
 						// The session keeps its grant until the peer leaves or the deadline
-						// closes it, as a shutdown drain does.
+						// closes it, as a shutdown drain does, even past the grant's expiry.
 						tracing::info!("lease asks the session to reconnect; draining session");
 						serving.reconnect(&session).await;
 					} else {

@@ -35,9 +35,10 @@ pub enum Reason {
 	/// The relay is shutting down.
 	Shutdown,
 	/// The decider asked the session to move to a fresh one, such as when a bound on
-	/// its lifetime is reached or its credential must be presented again. The relay
-	/// drains it with a GOAWAY back to itself instead of cutting it off, so the client
-	/// reconnects within the relay's drain timeout while still served.
+	/// its lifetime is reached or its credential must be presented again. For a
+	/// connection's lease, the relay drains the session with a GOAWAY back to itself
+	/// instead of cutting it off, so the client reconnects within the relay's drain
+	/// timeout while still served; an in-band credential's lease is only withdrawn.
 	Reconnect,
 	/// The session ended for its own reason, named by whoever closed it.
 	Session(String),
