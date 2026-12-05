@@ -62,6 +62,24 @@ struct Closing {
 	end: moq_net::Timestamp,
 }
 
+/// Finish at the known content end or the successor's start, whichever is earlier.
+/// A bound below a published frame cannot describe this group.
+pub(super) fn finish_group(
+	group: moq_net::group::Producer,
+	end: Option<moq_net::Timestamp>,
+	next: Option<u64>,
+) -> crate::Result<Option<moq_net::Timestamp>> {
+	let end = end
+		.map(|end| (end, next.map_or(end.value(), |next| next.min(end.value()))))
+		.filter(|(_, bound)| *bound >= group.start && group.latest().is_none_or(|latest| latest.value() <= *bound))
+		.and_then(|(end, bound)| moq_net::Timestamp::new(bound, end.scale()?).ok());
+	match end {
+		Some(end) => drop(group.finish_at(end.value())?),
+		None => drop(group.finish()?),
+	}
+	Ok(end)
+}
+
 /// A group a keyframe opened, which the track creates with the container's first frame.
 struct Open {
 	/// The group on the track, `None` until its first frame is written.
@@ -505,6 +523,34 @@ where
 		}
 	}
 
+	fn publish_estimate(&mut self) -> crate::Result<()> {
+		let reading = self.estimator.reading();
+		if let Some(member) = self.member.as_mut() {
+			member.report(reading.interval);
+		}
+		if let Some(rendition) = self.rendition.as_mut() {
+			rendition.estimate(reading)?;
+		}
+		Ok(())
+	}
+
+	/// The catalog key owned by this producer.
+	pub fn name(&self) -> &str {
+		self.rendition
+			.as_ref()
+			.map_or(self.inner.name(), |rendition| rendition.name())
+	}
+
+	/// A watch-only handle to this track's subscriber demand.
+	pub fn demand(&self) -> moq_net::track::Demand {
+		self.inner.demand()
+	}
+}
+
+impl<C: Container, R: crate::catalog::Published> Producer<C, R>
+where
+	crate::Error: From<C::Error>,
+{
 	/// Publish or replace this track's catalog config.
 	///
 	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
@@ -546,29 +592,6 @@ where
 			Some(pts) => rendition.timestamp(Some(pts)),
 			None => Ok(crate::start::next(&self.inner, rendition.timestamp(None)?)?.1),
 		}
-	}
-
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
-		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
-		}
-		if let Some(rendition) = self.rendition.as_mut() {
-			rendition.estimate(reading)?;
-		}
-		Ok(())
-	}
-
-	/// The catalog key owned by this producer.
-	pub fn name(&self) -> &str {
-		self.rendition
-			.as_ref()
-			.map_or(self.inner.name(), |rendition| rendition.name())
-	}
-
-	/// A watch-only handle to this track's subscriber demand.
-	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.demand()
 	}
 }
 
@@ -1261,15 +1284,11 @@ where
 		}
 	}
 
-	/// Finish `closing` at `start`, where the group after it starts, when that is below its End and
-	/// not below its frames, else at its End, and record where it ended.
+	/// Settle a buffered group's end and record it once the group's successor is known.
 	fn finish_closing(&mut self, Closing { group, end }: Closing, start: Option<u64>) -> crate::Result<()> {
-		let lowered = start
-			.filter(|&start| start < end.value() && group.latest().is_none_or(|latest| latest.value() <= start))
-			.and_then(|start| moq_net::Timestamp::new(start, end.scale()?).ok());
-		let end = lowered.unwrap_or(end);
-		group.finish_at(end.value())?;
-		self.ended = Some(end);
+		if let Some(end) = finish_group(group, Some(end), start)? {
+			self.ended = Some(end);
+		}
 		Ok(())
 	}
 

@@ -567,10 +567,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// FLV stores DTS in the tag; PTS is DTS plus the composition offset.
 		let pts_ms = (dts as i64) + (composition_time as i64);
 		if pts_ms < 0 {
-			return Err(crate::Error::NegativeFlvPts {
+			return Err(crate::Error::Flv(crate::container::flv::Error::NegativePts {
 				dts_ms: dts,
 				composition_time_ms: composition_time,
-			});
+			}));
 		}
 		if !self.video.contains_key(&track_id) {
 			tracing::debug!("video frame before sequence header, dropping");

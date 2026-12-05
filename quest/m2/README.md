@@ -18,7 +18,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan` of the final pre-`0.22.0` API audi
 
 Decided 2026-12-04 (maintainer, on
 [moq-dev/moq#10607](https://github.com/moq-dev/moq/pull/10607)): ✅
-[hls-group-end-timing](/quest/m3/hls-group-end-timing.md) no longer gates the
+[hls-group-end-timing](https://github.com/moq-dev/moq/pull/10690) no longer gates the
 0.22 cut and moves to m3; it lands in `0.22.0` if in time, else `0.22.x`. That
 PR finishes its exporter and `moq-net` parts, leaving the quest the fMP4
 passthrough importer's GROUP_END.

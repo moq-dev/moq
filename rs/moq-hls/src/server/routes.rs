@@ -401,13 +401,11 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::copy_from_slice(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			bytes::Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	/// A catalog config declaring a two-second join interval up front, so its renditions are listed.
@@ -851,7 +849,7 @@ mod tests {
 		let rendition = catalog.snapshot().video.renditions["video0"].clone();
 		drop((track, media));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions

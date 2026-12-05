@@ -477,7 +477,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &rendition.codec else {
 			panic!("expected H.264, got {}", rendition.codec)
 		};
-		assert!(h264.inline, "an avc3 track carries its parameter sets in band");
+		assert!(h264.in_band, "an avc3 track carries its parameter sets in band");
 		assert_eq!(rendition.coded_width, Some(1920));
 		assert_eq!(rendition.coded_height, Some(1080));
 		// Neither is in the bitstream, so both come from the config that was probed.
@@ -619,7 +619,7 @@ mod finished {
 			let consumer = broadcast.consume();
 
 			let rendition = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::H264(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x64,
 				constraints: 0,
 				level: 0x1f,

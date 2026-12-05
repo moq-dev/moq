@@ -1028,6 +1028,7 @@ mod test {
 	use std::time::Duration;
 
 	use super::*;
+	use crate::catalog::Stream as _;
 	use crate::catalog::hang::Wire;
 	use crate::container::Consumer;
 	use crate::container::ts::fixture::{Flags, MS, Mux};

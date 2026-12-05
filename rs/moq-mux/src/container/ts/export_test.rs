@@ -389,7 +389,7 @@ async fn export_skips_a_disabled_rendition() {
 		cfg.container = Container::Legacy;
 		cfg.enabled = enabled;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -573,11 +573,11 @@ async fn export_lead_audio() -> BytesMut {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -596,7 +596,7 @@ async fn export_lead_audio() -> BytesMut {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -730,15 +730,10 @@ async fn export_avc3_preserves_multiple_pps() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -789,16 +784,11 @@ async fn export_avc1_out_of_band_reassembles() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -867,12 +857,7 @@ async fn export_import_h265_keeps_suffix_sei_on_its_picture() {
 		// hev1: the config comes from the SPS the keyframe carries inline.
 		let mut cfg = crate::codec::h265::config(&annexb(&units[0])).unwrap();
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -993,20 +978,15 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 	let track = broadcast
 		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(
-			"video".into(),
-			VideoConfig::new(H264 {
-				profile: 0x42,
-				constraints: 0xc0,
-				level: 0x1f,
-				inline: true,
-			}),
-		);
+	catalog.modify(None).unwrap().video.renditions.insert(
+		"video".into(),
+		VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: true,
+		}),
+	);
 	let format = HangWire::legacy(Kind::Video);
 	// Appended groups follow on with nothing between; the last is created past a lost run, which
 	// the fill handler held here leaves a hole rather than skipped.
@@ -1080,20 +1060,15 @@ async fn export_trims_leading_pictures_after_a_late_drop() {
 	let track = broadcast
 		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(
-			"video".into(),
-			VideoConfig::new(H264 {
-				profile: 0x42,
-				constraints: 0xc0,
-				level: 0x1f,
-				inline: true,
-			}),
-		);
+	catalog.modify(None).unwrap().video.renditions.insert(
+		"video".into(),
+		VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: true,
+		}),
+	);
 	let mut video = Producer::new(track, HangWire::legacy(Kind::Video));
 	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
 		.await
@@ -1165,7 +1140,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1177,7 +1152,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 	let mut entry = tscat::Track::new(PLACED_PID);
 	entry.pes_packet = Some(tscat::PesPacket::new(0x02));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -1330,11 +1305,11 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.reorder = Some(reorder);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1540,7 +1515,7 @@ async fn export_pcr_wraps_below_zero_at_start() {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1634,13 +1609,13 @@ async fn export_pcr_respects_every_rendition() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc.clone());
 		cfg.jitter = jitter;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1717,12 +1692,12 @@ async fn export_pcr_backfills_a_coarse_cadence() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1813,7 +1788,7 @@ async fn export_scte35_roundtrip() {
 			pes_packet: None,
 		};
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -1960,7 +1935,7 @@ async fn assert_unknown_stream_type(pes: bool) {
 		}
 	};
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -2056,7 +2031,7 @@ async fn export_pes_packet_roundtrip() {
 		let mut track = tscat::Track::new(DATA_PID);
 		track.pes_packet = Some(tscat::PesPacket::new(0x06));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -2641,7 +2616,7 @@ async fn aac_program_config_follows_each_table() {
 	cfg.container = Container::Legacy;
 	cfg.description = Some(Bytes::from(quad.clone()));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2740,7 +2715,7 @@ async fn aac_program_config_leads_a_packed_pes() {
 		cfg.container = Container::Legacy;
 		cfg.description = Some(Bytes::from(quad.clone()));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -2825,7 +2800,7 @@ async fn aac_program_config_follows_a_revision() {
 		cfg.container = Container::Legacy;
 		cfg.description = Some(Bytes::from(quad.clone()));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -2957,7 +2932,7 @@ async fn description_less_aac_refuses_raw_payloads() {
 		let mut cfg = AudioConfig::new(AAC { profile }, 48_000, channel_count);
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -3734,12 +3709,12 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 			))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut cfg = VideoConfig::new(H264 {
 				profile: 0x64,
 				constraints: 0,
 				level: 0x1f,
-				inline: false,
+				in_band: false,
 			});
 			cfg.container = Container::Legacy;
 			cfg.description = Some(avcc);
@@ -3864,12 +3839,12 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 		.unwrap();
 
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -3974,7 +3949,7 @@ async fn inline_si_form_is_re_emitted() {
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description = Some(avcc);
@@ -4092,7 +4067,7 @@ async fn export_rejects_si_pid_on_the_pmt() {
 		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.audio.renditions.insert(name, cfg);
 		guard.ext.mpegts.program = Some(tscat::Program {
 			transport_stream_id: 1,
@@ -4151,7 +4126,7 @@ async fn export_rejects_si_pid_on_an_elementary_stream() {
 			let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 			cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			cfg.container = Container::Legacy;
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions.insert(name.clone(), cfg);
 			guard.ext.mpegts.tracks.insert(name, tscat::Track::new(pid));
 			guard.ext.mpegts.si.entry(pid).or_default().insert(
@@ -4207,7 +4182,7 @@ fn publish_sdt(
 		))
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -4246,7 +4221,7 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
@@ -4421,12 +4396,12 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -4493,12 +4468,12 @@ async fn discontinuity_flags_the_break_once_across_tracks() {
 		)
 		.unwrap();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut video = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video.container = Container::Legacy;
 		video.description = Some(avcc);
@@ -4983,7 +4958,8 @@ async fn an_sdt_revision_dropping_the_service_retires_it() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5036,7 +5012,8 @@ async fn a_corrupt_sdt_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5082,7 +5059,8 @@ async fn a_partial_sdt_revision_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5133,7 +5111,8 @@ async fn a_selection_filters_eit_schedule() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5369,12 +5348,12 @@ async fn stale_si_entry_does_not_block_output() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -5457,12 +5436,7 @@ async fn opus_export_import_roundtrip() {
 	{
 		let mut cfg = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().audio.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -5551,7 +5525,7 @@ async fn export_opus_track(channel_count: u32, description: Option<Bytes>) -> Re
 	cfg.container = Container::Legacy;
 	cfg.description = description;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -5733,7 +5707,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 		let mut track = broadcast.create_track(format!("clock-{table_id}"), timed()).unwrap();
 		write_si(&mut track, Bytes::from(make_short_section(table_id, &[0; 5])));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -5764,13 +5738,13 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5789,7 +5763,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -5993,13 +5967,13 @@ impl Interleave {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -6016,7 +5990,7 @@ impl Interleave {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -6577,12 +6551,12 @@ async fn repointed_si_entry_resubscribes() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -6632,7 +6606,7 @@ async fn repointed_si_entry_resubscribes() {
 
 	// Repoint the entry at the replacement track.
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -6709,12 +6683,12 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -6821,12 +6795,12 @@ async fn si_cadence_rig((pid, table_id): (u16, u8), interval: Duration, info: mo
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -7038,7 +7012,7 @@ async fn final_clock_revision_is_due_when_audio_outlasts_video() {
 async fn final_clock_slot(audio_ms: u64, stamp: Timestamp) -> Timestamp {
 	let mut rig = si_cadence_rig((0x14, 0x70), Duration::ZERO, timed()).await;
 	rig.catalog
-		.modify(rig.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -7102,7 +7076,7 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 			)
 			.await;
 			rig.catalog
-				.modify(rig.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -7238,7 +7212,7 @@ async fn si_anchor_survives_a_zero_interval_reorder() {
 	// The catalog raises the interval to 2s, a 1s repeat. The grid slot must be the 3s
 	// anchor's, not the reordered 2.9s emission's.
 	rig.catalog
-		.modify(rig.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -7464,11 +7438,11 @@ async fn export_cbr_video() -> Vec<Frame> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -7528,13 +7502,13 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		// Each DTS is an earlier frame's PTS.
 		cfg.jitter = Some(Duration::from_millis(80));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -7825,13 +7799,13 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 40,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -8027,18 +8001,13 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 		)
 		.unwrap();
 	let name = track.name().to_string();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.insert(name.clone(), {
-			let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-			cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-			cfg.container = Container::Legacy;
-			cfg
-		});
-	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.mux_rate = Some(i64::MAX as u64);
+	catalog.modify(None).unwrap().audio.renditions.insert(name.clone(), {
+		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		cfg.container = Container::Legacy;
+		cfg
+	});
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(i64::MAX as u64);
 
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 	// Ten seconds of small frames: the media alone never approaches the refused rate.
@@ -8285,17 +8254,12 @@ impl Reordered {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(pps)]).unwrap());
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 		let video = Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 
 		let track = broadcast
@@ -8308,7 +8272,7 @@ impl Reordered {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -8376,7 +8340,7 @@ impl Reordered {
 	}
 
 	fn publish_jitter(&mut self, jitter: Duration) {
-		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut catalog = self.catalog.modify(None).unwrap();
 		catalog.video.renditions.get_mut(&self.name).unwrap().jitter = Some(jitter);
 	}
 
@@ -8714,7 +8678,7 @@ async fn a_skipped_group_flags_the_clock() {
 				cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 				cfg.container = Container::Legacy;
 				catalog
-					.modify(catalog.next_timestamp())
+					.modify(None)
 					.unwrap()
 					.audio
 					.renditions
@@ -8861,7 +8825,7 @@ async fn a_timeline_restarting_at_zero_fails_the_export() {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -8967,7 +8931,7 @@ fn aac_rendition<E: crate::catalog::hang::CatalogExt>(
 	cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 	cfg.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -9144,7 +9108,7 @@ async fn a_rendition_moved_to_another_aac_configuration_fails() {
 	assert!(!drain_frames(&mut export).await.is_empty(), "the PMT went out");
 
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let config = guard.audio.renditions.get_mut("main").unwrap();
 		config.track = Some("next".to_string());
 		config.sample_rate = 44_100;
@@ -9188,12 +9152,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 	// would make the rest late.
 	let mut frames = poll_frames(&mut export);
 
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.remove("b.aac");
+	catalog.modify(None).unwrap().audio.renditions.remove("b.aac");
 	for ms in (200..300).step_by(20) {
 		write_aac(&mut kept, ms);
 		write_aac(&mut leaving, ms);
@@ -9242,12 +9201,7 @@ async fn a_failed_rendition_is_replaced_while_the_rest_plays_on() {
 		write_aac(&mut kept, ms);
 		write_aac(&mut replacement, ms);
 	}
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.remove("0.aac");
+	catalog.modify(None).unwrap().audio.renditions.remove("0.aac");
 	let _finished = kept.finish().unwrap();
 	let _finished = replacement.finish().unwrap();
 	catalog.finish().unwrap();
@@ -9276,11 +9230,11 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	cfg.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -9341,13 +9295,13 @@ fn h264_rendition<E: crate::catalog::hang::CatalogExt>(
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
 		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -9448,7 +9402,7 @@ async fn same_identity_returns(finish: bool) {
 	// catalog listing the track only in its second snapshot.
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let (broadcast, mut catalog) = publish_live::<()>(&origin, route());
-	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+	std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 	let back = origin
 		.consume()
 		.follow("live", None)
@@ -9728,7 +9682,7 @@ async fn a_switch_moving_the_pmt_advances_the_pat() {
 	let publish = |pmt_pid: u16| {
 		let (broadcast, mut catalog) = publish_live::<tscat::Ext>(&origin, route());
 		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.program = Some(tscat::Program {
+		catalog.modify(None).unwrap().ext.mpegts.program = Some(tscat::Program {
 			transport_stream_id: 7,
 			program_number: 1,
 			pmt_pid,
@@ -9849,13 +9803,13 @@ async fn export_liveness(sample: u64, stop: u64) -> (stats::Export, stats::Expor
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
 		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -10046,7 +10000,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 			)
 			.unwrap();
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -10070,7 +10024,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 		let producer = producer.finish().unwrap();
 		producers.push(producer);
 	}
-	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts = config;
+	catalog.modify(None).unwrap().ext.mpegts = config;
 	let mut exporter = open_ts(
 		crate::source::announced(&broadcast.consume()).await,
 		Default::default(),
@@ -10949,7 +10903,7 @@ async fn a_midstream_stitch_awaits_the_replacement_catalog() {
 		);
 		assert!(!follower.export().cataloged(), "follow={follow:?}");
 
-		std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+		std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 		assert!(
 			waits(&mut follower, Duration::from_secs(1)).await,
 			"nothing to mux, follow={follow:?}"
@@ -11037,7 +10991,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 
 		let identity = moq_net::Identity::random();
 		let (_third, mut catalog) = publish_bare(&origin, Some(&identity));
-		std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+		std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 		catalog.finish().unwrap();
 		let end = kio::clock::timeout(follow * 2, follower.next())
 			.await
@@ -11113,7 +11067,7 @@ async fn a_nested_stitch_keeps_awaiting_the_pending_replacement() {
 		"awaiting the second replacement's catalog again"
 	);
 
-	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+	std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux");
 	assert!(
 		follower.export().cataloged(),
@@ -11209,7 +11163,7 @@ async fn a_repointed_si_entry_never_reads_a_replacement() {
 	let _a = si_track(&mut old.broadcast().clone(), "a.si", &sdt_a);
 	let _b = si_track(&mut old.broadcast().clone(), "b.si", &sdt_b);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -11238,7 +11192,7 @@ async fn a_repointed_si_entry_never_reads_a_replacement() {
 	let new = origin.route("live", Default::default()).unwrap();
 	let _new_b = si_track(&mut new.broadcast().clone(), "b.si", &sdt_new);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -11374,14 +11328,7 @@ async fn stalled_presentation_time_keeps_the_export_bounded() {
 	let backward: fn(u64) -> u64 = |index| 10_000_000 - index * 10_000;
 	for (name, pts, lookahead) in [("flat", flat, jitter), ("backward", backward, deepest)] {
 		let mut live = Live::avc3();
-		for config in live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-		{
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 			config.jitter = Some(jitter);
 		}
 		let mut export = open_export(live.source().await, delay).await.unwrap();
@@ -11451,13 +11398,13 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -11476,7 +11423,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		)
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -11490,7 +11437,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		)
 		.unwrap();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.ext.mpegts.tracks.insert(track.name().to_string(), placed.entry);
 		if placed.rendition {
 			guard.audio.renditions.insert(track.name().to_string(), aac);
@@ -11928,7 +11875,7 @@ async fn a_track_renamed_on_its_pid_across_returns_retires_the_one_before() {
 	                 name: &str| {
 		let track = aac_rendition(broadcast, catalog, name);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -11994,7 +11941,7 @@ async fn a_track_renamed_on_its_pid_across_a_return_is_quiet_from_its_listing() 
 	                 name: &str| {
 		let track = aac_rendition(broadcast, catalog, name);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -12074,7 +12021,7 @@ async fn a_switch_follows_the_last_table_out() {
 		}
 		let mut frames = drain_frames(&mut export).await;
 		{
-			let mut guard = old_catalog.modify(old_catalog.next_timestamp()).unwrap();
+			let mut guard = old_catalog.modify(None).unwrap();
 			if moved {
 				guard.ext.mpegts.program = Some(tscat::Program {
 					transport_stream_id: 1,
@@ -13100,7 +13047,7 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 	let mut config = AudioConfig::new(AudioCodec::Mp2, 48_000, 2);
 	config.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions

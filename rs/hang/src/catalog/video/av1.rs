@@ -15,10 +15,10 @@ pub struct AV1 {
 	pub profile: u8,
 	/// AV1 level (determines resolution and bitrate constraints)
 	pub level: u8,
-	/// Tier ('M' for Main, 'H' for High)
-	pub tier: char,
+	/// Tier (`M` or `H` in the codec string).
+	pub tier: crate::catalog::Tier,
 	/// Bit depth (8, 10, or 12 bits per sample)
-	pub bitdepth: u8,
+	pub bit_depth: u8,
 	/// Whether the stream is monochrome (grayscale)
 	pub mono_chrome: bool,
 	/// Horizontal chroma subsampling
@@ -49,14 +49,20 @@ impl std::fmt::Display for AV1 {
 		write!(
 			f,
 			"av01.{:01}.{:02}{}.{:02}",
-			self.profile, self.level, self.tier, self.bitdepth
+			self.profile,
+			self.level,
+			match self.tier {
+				crate::catalog::Tier::Main => 'M',
+				crate::catalog::Tier::High => 'H',
+			},
+			self.bit_depth
 		)?;
 
 		let short = AV1 {
 			profile: self.profile,
 			level: self.level,
 			tier: self.tier,
-			bitdepth: self.bitdepth,
+			bit_depth: self.bit_depth,
 			..Default::default()
 		};
 
@@ -102,8 +108,11 @@ impl std::str::FromStr for AV1 {
 		let mut av1 = AV1 {
 			profile,
 			level: (tens - b'0') * 10 + (ones - b'0'),
-			tier: char::from(*tier),
-			bitdepth: number(fields.next(), 2, 99)?,
+			tier: match tier {
+				b'H' => crate::catalog::Tier::High,
+				_ => crate::catalog::Tier::Main,
+			},
+			bit_depth: number(fields.next(), 2, 99)?,
 			..Default::default()
 		};
 
@@ -137,8 +146,8 @@ impl Default for AV1 {
 		Self {
 			profile: 0,
 			level: 0,
-			tier: 'M',
-			bitdepth: 8,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 8,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -165,8 +174,8 @@ mod test {
 		let decoded = AV1 {
 			profile: 0,
 			level: 4,
-			tier: 'M',
-			bitdepth: 10,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -191,8 +200,8 @@ mod test {
 		let decoded = AV1 {
 			profile: 0,
 			level: 1,
-			tier: 'M',
-			bitdepth: 8,
+			tier: crate::catalog::Tier::Main,
+			bit_depth: 8,
 			..Default::default()
 		}
 		.into();

@@ -64,11 +64,14 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
   > The broadcast clock is advertised as `sync.clock` rather than a root `clock`.
   > `container::fmp4::Muxer::fragment` takes a third argument, where the content ends, which times the last sample when neither its codec nor a duration marker does; pass `None` to keep the old behavior.
 
-- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
-  > ### JSON snapshot deltas move to `json::Options`
+- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`, and `json::Options` is merged back into `json::Config`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
+  > ### JSON snapshot `delta_ratio` is `deltas`
   >
-  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Options::deltas` and `with_deltas` (default `true`), passed as the third argument to `catalog::Producer::json_snapshot`. Pass `json::Options::default()`, or `json::Options::default().with_deltas(false)` where you called `with_delta_ratio(0)`.
+  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Config::deltas` and `with_deltas` (default `true`). `catalog::Producer::json_snapshot(track, config)` takes no third argument. Call `json::Config::default().with_deltas(false)` where you called `with_delta_ratio(0)`. A custom catalog entry always publishes with deltas.
   > Snapshot groups roll on joiner demand: create the track with `track::Info::default().with_refresh(track::Refresh::default().with_ratio(n))` and drive `json::Snapshot::refresh` (or `poll_refresh`) beside your updates.
+
+- "The catalog consumer is opaque (#5630)": `catalog::hang::Consumer` is private now, so the `.into()` conversion is gone. Replace the first sentence with:
+  > Construct `catalog::Consumer` with `Consumer::new(broadcast, format).await`, poll a `catalog::Subscribing` from code that can't await, or read a hang catalog track you already hold with `Consumer::hang(track)`; `catalog::Producer::consume` returns one too. Read it through `catalog::Stream`. `catalog::hang::Consumer` and `catalog::msf::Consumer` are private.
 
 - "`Programs::finish` returns the program broadcasts": the snippet no longer compiles; `finish` consumes the `Programs` and returns `programs::Finished` ([#8395](https://github.com/moq-dev/moq/pull/8395)). Replace with:
   > `ts::Programs::finish(&mut self) -> anyhow::Result<()>` is `finish(self) -> Result<ts::programs::Finished>`. Hand its broadcasts, with the handle that owns their tracks, to `moq_mux::Linger` to keep the finished programs up for a fixed time:
@@ -160,11 +163,11 @@ A payload that fails to decode ends `container::Consumer` with that error instea
 
 #### TS import returns `ts::Error` ([#8939](https://github.com/moq-dev/moq/pull/8939))
 
-`ts::Import::decode`, `ts::Programs`, and the TS exports return `ts::Error` (inside `moq_mux::Error::Ts`) instead of `anyhow::Error`. `Error::Other` and `From<anyhow::Error> for Error` are removed. `codec::length_prefixed_to_annexb` returns `moq_mux::Result` instead of `anyhow::Result`. `?` into `anyhow` still works.
+`ts::Import::decode`, `ts::Programs`, and the TS exports return `ts::Error` (inside `moq_mux::Error::Ts`) instead of `anyhow::Error`. `Error::Other` and `From<anyhow::Error> for Error` are removed. `codec::length_prefixed_to_annexb` is removed. `?` into `anyhow` still works.
 
 #### `import::ContainerStream` is gone ([#6449](https://github.com/moq-dev/moq/pull/6449))
 
-Build `import::Demuxer::new(broadcast, reserved, &ContainerInit::new(format, Bytes::new()))` and push every byte through `decode`. `Demuxer::cut` returns a `Result`. The `"m2ts"` alias no longer parses.
+Build `import::Demuxer::new(broadcast, reserved, &ContainerInit::new(format, Bytes::new()))` and push every byte through `decode`. `Demuxer::cut` returns a `Result`. The `"m2ts"` alias no longer parses. A TS import records the `mpegts` section (verbatim PIDs such as SCTE-35 cues) only when the init opts in with `.with_mpegts()`, for an extension implementing `ts::Catalog`.
 
 #### `catalog::hang::Container` is the opaque `catalog::hang::Wire` ([#9923](https://github.com/moq-dev/moq/pull/9923))
 

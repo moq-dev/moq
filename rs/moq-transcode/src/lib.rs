@@ -40,6 +40,8 @@ mod rung;
 #[cfg(test)]
 mod testing;
 
+use moq_mux::catalog::Stream as _;
+
 pub use config::{Config, Decoder, Encoder, Sessions};
 pub use ladder::{Ladder, Rung};
 
@@ -131,7 +133,7 @@ impl Transcoder {
 		// The source catalog drives everything; wait for a snapshot with a usable
 		// video rendition (the first may precede the source publishing its video),
 		// and for its track's timescale, which a newer snapshot supersedes.
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(source.track(hang::Catalog::DEFAULT_NAME)?);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(source.track(hang::Catalog::DEFAULT_NAME)?);
 		let mut decoders = catalog::Decoders::new(config.decoder());
 		let prologue = async {
 			let mut next = catalogs.next().await?;
@@ -348,7 +350,7 @@ mod tests {
 
 		fn publish(&mut self, width: u32, height: u32, description: Option<bytes::Bytes>) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -360,7 +362,7 @@ mod tests {
 			video.description = description;
 			self.size = (width, height);
 
-			let mut guard = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+			let mut guard = self.catalog.modify(None).unwrap();
 			guard.video = hang::catalog::Video::default();
 			guard.video.insert("video", video).unwrap();
 		}
@@ -414,7 +416,7 @@ mod tests {
 		/// Publish a catalog advertising `clock` and a picture of `width` x `height`.
 		fn publish(&mut self, clock: Option<hang::catalog::Clock>, width: u32, height: u32) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -453,7 +455,7 @@ mod tests {
 		source: &RawSource,
 	) -> (
 		tokio::task::JoinHandle<Result<(), Error>>,
-		moq_mux::catalog::hang::Consumer<()>,
+		moq_mux::catalog::Consumer<()>,
 	) {
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -473,7 +475,7 @@ mod tests {
 		let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
 		let track = consumer.track(hang::Catalog::DEFAULT_NAME).unwrap();
 		let transcoder = tokio::spawn(transcoder.run());
-		(transcoder, moq_mux::catalog::hang::Consumer::<()>::new(track))
+		(transcoder, moq_mux::catalog::Consumer::<()>::hang(track))
 	}
 
 	/// A source catalog with no `sync.clock` is mirrored as is, with no wall clock invented for the
@@ -555,7 +557,7 @@ mod tests {
 	/// Read derived catalog snapshots until one satisfies `ready`, so a test
 	/// doesn't race the transcoder's own catalog writes.
 	async fn await_catalog(
-		catalogs: &mut moq_mux::catalog::hang::Consumer<()>,
+		catalogs: &mut moq_mux::catalog::Consumer<()>,
 		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 	) -> moq_mux::catalog::hang::Catalog {
 		await_timed(catalogs, ready).await.value
@@ -563,7 +565,7 @@ mod tests {
 
 	/// [`await_catalog`], with the timestamp the update was published at.
 	async fn await_timed(
-		catalogs: &mut moq_mux::catalog::hang::Consumer<()>,
+		catalogs: &mut moq_mux::catalog::Consumer<()>,
 		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 	) -> moq_json::Timed<moq_mux::catalog::hang::Catalog> {
 		loop {
@@ -644,7 +646,7 @@ mod tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -653,12 +655,7 @@ mod tests {
 		video.coded_height = Some(240);
 		video.bitrate = Some(1_000_000);
 		video.framerate = Some(30.0);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.insert("video", video)
-			.unwrap();
+		catalog.modify(None).unwrap().video.insert("video", video).unwrap();
 
 		let track = broadcast.create_track("video", info).unwrap();
 		for sequence in 0..groups {
@@ -815,7 +812,7 @@ mod tests {
 		}
 
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -828,7 +825,7 @@ mod tests {
 	#[cfg(feature = "vaapi")]
 	fn vaapi_decoder_available() -> bool {
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1001,7 +998,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p") && snapshot.video.renditions.contains_key("video/60p")
 		})
@@ -1058,7 +1055,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1115,7 +1112,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1181,7 +1178,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1252,7 +1249,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1324,8 +1321,7 @@ mod tests {
 		// A viewer who came and went leaves its rung idle.
 		drop(subscribe(&consumer, "video/60p").await);
 		let mut rung = subscribe(&consumer, "video/120p").await;
-		let mut catalogs =
-			moq_mux::catalog::hang::Consumer::<()>::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 		let group = media_group(&source._track, Open::Append, frames(0, 1));
 		let mut output = rung.recv_group().await.unwrap().expect("the rung's first group");
 
@@ -1391,7 +1387,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		// The catalog track exists from the start but may open empty; the rung
 		// appears once the transcoder has read the source catalog.
 		let derived = loop {
@@ -1478,7 +1474,7 @@ mod tests {
 					video.track = Some("video".to_string());
 					catalog.video.renditions.insert("main".to_string(), video);
 				},
-				source.catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 
@@ -1506,7 +1502,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1640,7 +1636,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 
 		let derived = await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
@@ -1725,7 +1721,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 
 		let derived = await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/360p")
@@ -1834,7 +1830,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1907,7 +1903,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1985,7 +1981,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2080,7 +2076,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2182,7 +2178,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2258,7 +2254,7 @@ mod tests {
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2339,7 +2335,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2444,7 +2440,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2530,7 +2526,7 @@ mod tests {
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2583,7 +2579,7 @@ mod tests {
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2661,7 +2657,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2672,7 +2668,7 @@ mod tests {
 		moved.track = Some("withheld".into());
 		source
 			.catalog
-			.modify(source.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2710,7 +2706,7 @@ mod tests {
 		moved.track = Some("withheld".into());
 		source
 			.catalog
-			.modify(source.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2779,7 +2775,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2837,7 +2833,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -2846,7 +2842,7 @@ mod tests {
 		hevc.bitrate = Some(6_000_000);
 
 		let mut avc = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -2855,7 +2851,7 @@ mod tests {
 		avc.coded_height = Some(360);
 		avc.bitrate = Some(1_000_000);
 
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.video.insert("hevc", hevc).unwrap();
 		guard.video.insert("avc", avc).unwrap();
 		guard.commit().unwrap();
@@ -2904,7 +2900,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
 
 		// Sized against the 640x360 H.264 rendition: no room for 720p, and 120p is
@@ -2990,7 +2986,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		catalogs.next().await.unwrap().unwrap();
 
 		// Drop the source: the catalog track ends and the broadcast closes, so
@@ -3028,7 +3024,7 @@ mod tests {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
 
 		source.broadcast.close();

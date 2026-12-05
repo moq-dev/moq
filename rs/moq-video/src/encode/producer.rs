@@ -885,7 +885,7 @@ mod tests {
 	/// timestamp instead, which publishes nothing, so the declared shape never gets corrected.
 	fn rendition() -> hang::catalog::VideoConfig {
 		hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::H264(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,

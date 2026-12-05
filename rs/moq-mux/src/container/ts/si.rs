@@ -541,9 +541,10 @@ impl Clock {
 /// SI PID and every PCR, and calls [`flush`](Self::flush) once per decode batch.
 /// Dropping it removes the advertised entries from the catalog, mirroring the verbatim
 /// tracks.
-pub(super) struct Capture<E: catalog::Catalog> {
+pub(super) struct Capture<E: crate::catalog::hang::CatalogExt> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
+	mpegts: catalog::Access<E>,
 	entries: BTreeMap<(u16, u8), Entry>,
 	clock: Clock,
 	/// The latest [`Clock`] reading, independent of host time and media PTS. Monotonic:
@@ -554,11 +555,16 @@ pub(super) struct Capture<E: catalog::Catalog> {
 	program: Option<u16>,
 }
 
-impl<E: catalog::Catalog> Capture<E> {
-	pub fn new(broadcast: moq_net::broadcast::Producer, catalog: crate::catalog::Producer<E>) -> Self {
+impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
+	pub fn new(
+		broadcast: moq_net::broadcast::Producer,
+		catalog: crate::catalog::Producer<E>,
+		mpegts: catalog::Access<E>,
+	) -> Self {
 		Self {
 			broadcast,
 			catalog,
+			mpegts,
 			entries: BTreeMap::new(),
 			clock: Clock::default(),
 			now: Duration::ZERO,
@@ -670,7 +676,7 @@ impl<E: catalog::Catalog> Capture<E> {
 
 		if self.entries.values().any(|e| e.advertised != e.populated) {
 			let mut guard = self.catalog.edit()?;
-			let Some(mpegts) = guard.ext.mpegts_mut() else {
+			let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
 				bail!("catalog extension no longer carries an mpegts section");
 			};
 			for ((pid, table_id), entry) in self.entries.iter_mut() {
@@ -716,7 +722,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		let Ok(mut guard) = self.catalog.edit() else {
 			return;
 		};
-		let Some(mpegts) = guard.ext.mpegts_mut() else {
+		let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
 			return;
 		};
 		for ((pid, table_id), entry) in self.entries.iter_mut() {
@@ -748,7 +754,7 @@ fn retract(si: &mut BTreeMap<u16, BTreeMap<u8, catalog::SiEntry>>, pid: u16, tab
 	}
 }
 
-impl<E: catalog::Catalog> Drop for Capture<E> {
+impl<E: crate::catalog::hang::CatalogExt> Drop for Capture<E> {
 	fn drop(&mut self) {
 		self.unadvertise();
 	}
@@ -868,7 +874,10 @@ mod tests {
 			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
 		)
 		.unwrap();
-		(Capture::new(broadcast, catalog.clone()), catalog)
+		(
+			Capture::new(broadcast, catalog.clone(), catalog::Catalog::mpegts_mut),
+			catalog,
+		)
 	}
 
 	fn section(table: u8, id: u16, version: u8, last: u8) -> Bytes {
@@ -1133,7 +1142,7 @@ mod tests {
 				config.with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
 			)
 			.unwrap();
-			let mut capture = Capture::new(broadcast, catalog);
+			let mut capture = Capture::new(broadcast, catalog, catalog::Catalog::mpegts_mut);
 			let input = Input::new(&mut capture);
 			input.section(&mut capture, 0x14, Bytes::from(vec![0x70, 0x70, 5, 0, 0, 0, 0, 0]));
 			capture.flush(Timestamp::ZERO, true).unwrap();

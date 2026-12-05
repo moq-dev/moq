@@ -631,13 +631,13 @@ mod tests {
 							false => &[0x31, 0x00, 0x00],
 						};
 						video
-							.write(moq_mux::container::Frame {
-								timestamp: catalog.timestamp(None).unwrap(),
-								decode: None,
-								payload: bytes::Bytes::copy_from_slice(payload),
-								keyframe,
-								duration: None,
-							})
+							.write(
+								moq_mux::container::Frame::new(
+									catalog.timestamp(None).unwrap(),
+									bytes::Bytes::copy_from_slice(payload),
+								)
+								.with_keyframe(keyframe),
+							)
 							.unwrap();
 					}
 					kio::clock::sleep(Duration::from_millis(20)).await;

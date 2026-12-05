@@ -1036,7 +1036,7 @@ pub(crate) fn in_band_dimensions(
 	payload: &[u8],
 ) -> crate::Result<Option<(u32, u32)>> {
 	let (h265, length_size) = match codec {
-		VideoCodec::H264(h264) if h264.inline => (false, crate::codec::h264::avcc_params(description)?.0),
+		VideoCodec::H264(h264) if h264.in_band => (false, crate::codec::h264::avcc_params(description)?.0),
 		VideoCodec::H265(h265) if h265.in_band => (true, crate::codec::h265::hvcc_params(description)?.0),
 		_ => return Ok(None),
 	};
@@ -1116,7 +1116,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());

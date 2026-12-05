@@ -201,7 +201,7 @@ fn in_band_entries_without_parameter_sets_keep_visual_dimensions() {
 			(None, None)
 		);
 		assert!(
-			matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.inline)
+			matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.in_band)
 				|| matches!(&config.codec, hang::catalog::VideoCodec::H265(h265) if h265.in_band)
 		);
 	}
@@ -1449,6 +1449,51 @@ async fn video_drops_the_samples_before_its_edit() {
 	}
 }
 
+/// The first kept picture spans the decode-time gap left by the discarded leading picture.
+#[kio::test]
+async fn a_passthrough_group_ends_at_the_rewritten_fragment_reach() {
+	let (_, (id, timescale), _) = bbb_init();
+	let tick = timescale.as_u64() / 24;
+	let init = bbb_init_with_edits(id, vec![media_edit(10 * tick)]);
+	let fragment = video_fragment(
+		id,
+		0,
+		tick,
+		&[
+			(10 * tick, 0, 0xA),
+			(0, 0x10000, 0xB),
+			(8 * tick + tick / 2, 0x10000, 0xC),
+		],
+	);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve()).with_cmaf(true);
+	import.decode(&init).unwrap();
+	import.decode(&fragment).unwrap();
+	let _finished = import.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut group = track.recv_group().await.unwrap().unwrap();
+	let frame = group.read_frame().await.unwrap().unwrap();
+	let kept = super::decode(
+		frame.payload,
+		Some(frame.timestamp),
+		super::Track::new(timescale, super::Kind::Video),
+	)
+	.unwrap();
+	assert_eq!(kept.len(), 2);
+	assert_eq!(kept[0].duration.unwrap().value(), 2 * tick);
+	let reach = kept
+		.iter()
+		.map(|sample| sample.timestamp.checked_add(sample.duration.unwrap()).unwrap().value())
+		.max()
+		.unwrap();
+	assert_eq!(group.end(), Some(reach));
+}
+
 /// A video track joined mid-GOP, at the start or after a `rejoin`, publishes nothing before its next
 /// sync sample, passthrough or unwrapped, even when that sample sits inside a fragment, so no group
 /// opens on a frame its decoder cannot use.
@@ -1828,7 +1873,7 @@ fn avc3_imports_in_band() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.coded_width = Some(320);
 	config.coded_height = Some(240);
@@ -1858,7 +1903,7 @@ fn avc3_imports_in_band() {
 	let VideoCodec::H264(h264) = &video.codec else {
 		panic!("expected H.264, got {}", video.codec);
 	};
-	assert!(h264.inline, "avc3 carries its parameter sets in band");
+	assert!(h264.in_band, "avc3 carries its parameter sets in band");
 	assert_eq!(video.codec.to_string(), "avc3.42c01f");
 	assert_eq!(video.description.as_deref(), Some(AVCC));
 	assert_eq!((video.coded_width, video.coded_height), (Some(320), Some(240)));
@@ -3191,7 +3236,7 @@ async fn a_moov_with_nothing_selected_releases_its_reservation() {
 					hang::catalog::JsonConfig::new(hang::catalog::Mode::Snapshot),
 				);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	assert_eq!(clocks.drain().len(), 1, "no reservation still gates the catalog");
@@ -4146,7 +4191,7 @@ fn avc1_init(sps: &'static [u8], color: Option<hang::catalog::Color>) -> bytes::
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x0a,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = Some(64);
 	config.coded_height = Some(64);

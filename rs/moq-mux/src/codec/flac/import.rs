@@ -78,16 +78,12 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Publish one FLAC frame, stamping `pts` or a wall clock when absent.
+	/// Publish one FLAC frame, stamping `pts` or a wall clock when absent, returning the frame's
+	/// timestamp and how long it plays, if known.
 	///
 	/// FLAC is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
 	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
-	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.write(frame.into_bytes(), pts).map(|_| ())
-	}
-
-	/// [`decode`](Self::decode), returning the frame's timestamp and how long it plays, if known.
 	pub(crate) fn write(&mut self, payload: bytes::Bytes, pts: Option<moq_net::Timestamp>) -> crate::Result<Written> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts

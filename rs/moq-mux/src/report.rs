@@ -107,7 +107,7 @@ impl<X: serde::Serialize + Default> Stats<X> {
 	) -> crate::Result<Self> {
 		let stats = Self::create(broadcast, catalog.sent.clone())?;
 		let mut catalog = catalog.clone();
-		let mut guard = catalog.modify(catalog.next_timestamp())?;
+		let mut guard = catalog.modify(None)?;
 		guard.stats = Some(hang::catalog::Stats::new(hang::stats::TRACK));
 		guard.commit()?;
 		Ok(stats)

@@ -36,7 +36,7 @@ pub mod producer;
 
 pub use consumer::Consumer;
 pub use decoder::Decoder;
-pub use encoder::{Config, Encoder, Pending};
+pub use encoder::{Config, Encoder};
 pub use producer::{Finished, Producer};
 
 #[cfg(test)]

@@ -124,11 +124,11 @@ impl Import {
 				.map(|op| op.seq_tier)
 				.unwrap_or(false)
 			{
-				'H'
+				hang::catalog::Tier::High
 			} else {
-				'M'
+				hang::catalog::Tier::Main
 			},
-			bitdepth: seq_header.color_config.bit_depth as u8,
+			bit_depth: seq_header.color_config.bit_depth as u8,
 			mono_chrome: seq_header.color_config.mono_chrome,
 			chroma_subsampling_x: seq_header.color_config.subsampling_x,
 			chroma_subsampling_y: seq_header.color_config.subsampling_y,
@@ -151,8 +151,8 @@ impl Import {
 		let config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
 			profile: 0,
 			level: 0,
-			tier: 'M',
-			bitdepth: 8,
+			tier: hang::catalog::Tier::Main,
+			bit_depth: 8,
 			mono_chrome: false,
 			chroma_subsampling_x: true, // 4:2:0
 			chroma_subsampling_y: true,
