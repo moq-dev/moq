@@ -710,9 +710,9 @@ None.
   - Updated callers of `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/clock`, or `@moq/pattern` changes, with no `@moq/watch` API change: #9924, #9848, #9800, #9719, #9553, #9720, #9409, #9316, #9265, #9251, #9150, #9151, #9054, #9027, #8955, #8938, #8960, #8638, #8434, #8375, #8366, #8292, #8266, #8063, #7806, #7678, #7736, #7729, #7753, #7681, #7476, #7597, #7489, #7311, #7266, #7077, #7173, #6648, #6753, #6752, #6751, #6750, #6827, #6795, #6496, #6054, #6222, #5678, #5466, #5288, #5314, #5099, #5087, #5070, #4826, #4968, #4916, #4384, #4261, #4032.
   - Unchanged public behavior from internal or tooling work: #8671 (bundle size), #8078 (test timer guard), #6906 and #6477 (API report tooling).
 
-## js/video (@moq/video unpublished -> 0.22.0)
+## js/video (@moq/video, private)
 
-First publish; no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package that `@moq/watch` and `@moq/publish` bundle, so no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
 
 ### Corrections to `## Unreleased`
 
@@ -803,7 +803,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
 - `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
-- `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
+- `@moq/obs` and `@moq/libav` are first publishes; `@moq/ui`, `@moq/video`, and `@moq/browser` are private ([#10683](https://github.com/moq-dev/moq/pull/10683)).
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.
 - Three breaks have no PR number and are dispositioned by commit: `fd114eb41f` (moq-video `Control::cut`), `8e7e612d3e` (capture handles), `8c62e88b27` (track demand via `demand()`).

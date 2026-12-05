@@ -1,5 +1,6 @@
+import * as Browser from "@moq/browser";
 import { Duration, now, wall } from "@moq/clock";
-import * as Util from "@moq/hang/util";
+import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import { Fanout } from "../fanout.ts";
@@ -208,7 +209,7 @@ export class Capture {
 
 		// Nothing guarantees a gesture has happened yet: a pre-granted microphone reaches here on page
 		// load. A context built then starts suspended and renders nothing until one arrives.
-		const running = Util.Gesture.unlock(effect, context);
+		const running = Browser.Gesture.unlock(effect, context);
 
 		// A context starts suspended even after a gesture, until it resumes a moment later; only one
 		// still waiting on the page's first gesture may wait indefinitely.
@@ -367,5 +368,5 @@ function requestedChannelCount(track: MediaStreamTrack): number | undefined {
 // we would, and which keeps the catalog off a rate Opus cannot decode.
 function pickCaptureRate(reported: number | undefined): number {
 	if (reported === undefined || !Number.isFinite(reported) || reported <= 0) return DEFAULT_SAMPLE_RATE;
-	return Util.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
+	return Catalog.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
 }

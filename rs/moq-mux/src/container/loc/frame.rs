@@ -1,4 +1,4 @@
-//! Wire encoding for the Low Overhead Container (LOC) defined in
+//! Frame encoding for the Low Overhead Container (LOC) defined in
 //! [draft-ietf-moq-loc-04](https://www.ietf.org/archive/id/draft-ietf-moq-loc-04.html).
 //!
 //! A LOC frame is laid out as:
@@ -25,14 +25,8 @@
 //!
 //! Varint encoding is QUIC-style throughout via [`moq_net::varint`].
 
-#![warn(missing_docs)]
-
 use bytes::{Buf, Bytes, BytesMut};
 use moq_net::{BoundsExceeded, DecodeError, EncodeError, Timescale, varint};
-
-/// Test support for the `fuzz/` harness: the target body and its seeds.
-#[cfg(any(test, feature = "fuzz"))]
-pub mod fuzz;
 
 /// Property IDs recognized by this implementation.
 const PROP_TIMESCALE: u64 = 0x08;
@@ -49,6 +43,7 @@ const PROP_TIMESTAMP_DRAFT03: u64 = 0x06;
 
 /// A decoded LOC frame.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Frame {
 	/// Presentation timestamp, in units determined by the active timescale.
 	pub timestamp: u64,
@@ -61,6 +56,17 @@ pub struct Frame {
 
 	/// Codec bitstream payload (the bytes after the properties block).
 	pub payload: Bytes,
+}
+
+impl Frame {
+	/// A frame at `timestamp` in the catalog's default timescale, with no per-frame override.
+	pub fn new(timestamp: u64, payload: Bytes) -> Self {
+		Self {
+			timestamp,
+			timescale: None,
+			payload,
+		}
+	}
 }
 
 /// Errors from LOC frame encode/decode.

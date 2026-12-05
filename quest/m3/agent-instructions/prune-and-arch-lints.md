@@ -16,7 +16,7 @@ Implementation guidance:
   - QUIC stack boundary (forbid new/deepened `quinn*`, `noq*`, or `web-transport*` deps beyond the existing narrow allowlist).
   - No `[[bin]]` target ending in `-cli`.
   - `kio` / `kio-macros` depend on no `moq-*` or `hang` crate.
-  - `moq-relay` depends on no media/payload crate (`hang`, `moq-mux`, `moq-video`, `moq-audio`, `moq-transcode`, `moq-loc`, `moq-msf`).
+  - `moq-relay` depends on no media/payload crate (`hang`, `moq-mux`, `moq-video`, `moq-audio`, `moq-transcode`, `moq-msf`).
   - `moq-net` has no normal `tokio*` dependency and no `tokio::` calls in `rs/moq-net/src/`.
   - `rs/kio/verify/Cargo.toml` and `rs/moq-net/verify-verus/Cargo.toml` non-`vstd` deps stay in sync with their parent crate's non-optional `[dependencies]`.
   - 1-for-1 wire JSON field parity between Rust `rs/moq-auth/src/wire.rs::Scope` and JS `js/auth/src/claims.ts::ScopeSchema`.
