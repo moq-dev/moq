@@ -35,12 +35,14 @@ pub struct Capture {
 	pub capture: capture::Consumer,
 	/// The track's stable codec and encode settings.
 	pub encode: Options,
-	/// Retain raw audio up to the track's `max_age` and encode only while subscribed.
+	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
+	/// meanwhile.
 	///
-	/// On by default. Capture stays open, and a subscriber encodes the retained past before
-	/// continuing live. Tracks with an unlimited `max_age` keep 30 seconds, the default media max age.
-	/// Set false to encode continuously instead.
-	pub retain: bool,
+	/// Off by default: the track encodes for the whole publish. On, capture stays open, and a
+	/// subscriber encodes the retained past before continuing live, so it reaches the same history
+	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
+	/// default media max age.
+	pub on_demand: bool,
 }
 
 impl Capture {
@@ -49,7 +51,7 @@ impl Capture {
 		Self {
 			capture,
 			encode: Options::default(),
-			retain: true,
+			on_demand: false,
 		}
 	}
 }
@@ -145,7 +147,7 @@ pub fn publish_capture<E: CatalogExt>(
 		_reservation: reservation,
 		producer: Some(producer),
 		capture: options.capture,
-		retain: options.retain,
+		on_demand: options.on_demand,
 		clock,
 		state,
 		level,
@@ -245,7 +247,7 @@ pub struct Driver {
 	_reservation: moq_net::bandwidth::Reservation,
 	producer: Option<Producer>,
 	capture: capture::Consumer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
@@ -329,7 +331,7 @@ impl Driver {
 		let track = producer.track().clone();
 		let mut retention = Retention {
 			track: track.clone(),
-			retain: self.retain,
+			on_demand: self.on_demand,
 			clock: self.clock.clone(),
 			state: &self.state,
 			level: &self.level,
@@ -421,7 +423,7 @@ struct Retention<'a> {
 	/// the replay. Other demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch,
 	/// keeps the audio retained for the subscription that follows rather than replaying all of it.
 	track: moq_net::track::Producer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: &'a kio::Producer<Published>,
 	level: &'a kio::Producer<Level>,
@@ -430,7 +432,7 @@ struct Retention<'a> {
 impl Retention<'_> {
 	/// Expire retained history, then encode one retained frame if wanted.
 	fn refresh(&self, producer: &mut Producer) -> Result<(), Error> {
-		let active = !self.retain || self.track.subscription().is_some();
+		let active = !self.on_demand || self.track.subscription().is_some();
 		producer.set_active(active, self.clock.now())?;
 		publish_state(self.state, if active { Status::Live } else { Status::Waiting });
 		Ok(())
@@ -491,11 +493,11 @@ mod tests {
 		epoch: Instant,
 	}
 
-	fn fixture(retain: bool) -> Fixture {
-		fixture_codec(retain, Codec::Pcm)
+	fn fixture(on_demand: bool) -> Fixture {
+		fixture_codec(on_demand, Codec::Pcm)
 	}
 
-	fn fixture_codec(retain: bool, codec: Codec) -> Fixture {
+	fn fixture_codec(on_demand: bool, codec: Codec) -> Fixture {
 		let (capture, samples) = capture::test_source();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -511,7 +513,7 @@ mod tests {
 		let mut options = Capture::new(capture.consume());
 		options.encode.track = Some("audio".into());
 		options.encode.config.codec = codec;
-		options.retain = retain;
+		options.on_demand = on_demand;
 		let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
 		Fixture {
 			capture,
@@ -592,10 +594,11 @@ mod tests {
 					.unwrap();
 				let wanted = video.demand();
 
-				// Audio retains its PCM until wanted, the capture default.
+				// On demand, audio retains its PCM until wanted.
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
-				assert!(options.retain, "retained by default");
+				assert!(!options.on_demand, "continuous by default");
+				options.on_demand = true;
 				let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
