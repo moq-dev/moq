@@ -5485,6 +5485,15 @@ async fn opus_export_import_roundtrip() {
 
 	let ts = drain(consumer).await;
 
+	// Opus rides private_stream_1, a PES per packet on the 90 kHz clock.
+	let mut pes = PesPacketReader::new(TsPacketReader::new(Cursor::new(ts.as_ref())));
+	let mut pts = Vec::new();
+	while let Some(packet) = pes.read_pes_packet().unwrap() {
+		assert_eq!(packet.header.stream_id.as_u8(), mpeg2ts::es::StreamId::PRIVATE_STREAM_1);
+		pts.push(packet.header.pts.expect("PES carried no PTS").as_u64());
+	}
+	assert_eq!(pts, (0..4).map(|i| i * 20 * 90).collect::<Vec<u64>>());
+
 	// Re-import the TS we just produced.
 	let mut imported = moq_net::broadcast::Info::new().produce();
 	let imported_consumer = imported.consume();
