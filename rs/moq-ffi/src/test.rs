@@ -11604,7 +11604,10 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 #[tokio::test(start_paused = true)]
 async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 	let (worker, viewer) = memory_pair("moq-lite-07").await;
-	let claim = worker.publish().claim("live".into(), MoqRouteOptions::default()).unwrap();
+	let claim = worker
+		.publish()
+		.claim("live".into(), MoqRouteOptions::default())
+		.unwrap();
 	let (started, mut jobs) = tokio::sync::mpsc::unbounded_channel();
 	let _handler = {
 		let claim = claim.clone();
@@ -11612,10 +11615,15 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 			let mut number = 0;
 			while let Ok(Some(request)) = claim.requested().await {
 				let job = request.route(hidden()).unwrap();
-				let track = job.broadcast().publish_track("data".into(), Some(timed_info())).unwrap();
+				let track = job
+					.broadcast()
+					.publish_track("data".into(), Some(timed_info()))
+					.unwrap();
 				number += 1;
 				let number = number - 1;
-				let group = track.append_group(frame(us(0), format!("job{number}").as_bytes())).unwrap();
+				let group = track
+					.append_group(frame(us(0), format!("job{number}").as_bytes()))
+					.unwrap();
 				group.finish().unwrap();
 				job.announce().unwrap();
 				if started.send((job, track)).is_err() {
@@ -11681,7 +11689,10 @@ async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
 		.expect("the identity resolves")
 		.unwrap();
 	let new = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
-	let track = new.broadcast().publish_track("data".into(), Some(timed_info())).unwrap();
+	let track = new
+		.broadcast()
+		.publish_track("data".into(), Some(timed_info()))
+		.unwrap();
 
 	old.broadcast().close().unwrap();
 	old.cancel();

@@ -281,8 +281,12 @@ impl Source {
 			.open(
 				format.track(),
 				(
-					move |_: &moq_net::broadcast::Consumer, track| crate::catalog::Subscribing::<E>::track(track, format),
-					|subscribing: &mut crate::catalog::Subscribing<E>, waiter: &kio::Waiter| subscribing.poll_ok(waiter),
+					move |_: &moq_net::broadcast::Consumer, track| {
+						crate::catalog::Subscribing::<E>::track(track, format)
+					},
+					|subscribing: &mut crate::catalog::Subscribing<E>, waiter: &kio::Waiter| {
+						subscribing.poll_ok(waiter)
+					},
 				),
 			)
 			.await?;
@@ -1343,7 +1347,10 @@ mod tests {
 		// answers what it asked for.
 		let mut subscribing = binding.subscribe("video", None);
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
-		let video = kio::clock::timeout(timeout, requests.requested_track()).await.unwrap().unwrap();
+		let video = kio::clock::timeout(timeout, requests.requested_track())
+			.await
+			.unwrap()
+			.unwrap();
 		let video = video.accept(None);
 		let mut demand = video.demand();
 		wanted(&mut demand, true).await;
@@ -1352,7 +1359,10 @@ mod tests {
 
 		let mut querying = binding.track("audio");
 		assert!(querying.poll_ok(&kio::Waiter::noop()).is_pending());
-		let audio = kio::clock::timeout(timeout, requests.requested_track()).await.unwrap().unwrap();
+		let audio = kio::clock::timeout(timeout, requests.requested_track())
+			.await
+			.unwrap()
+			.unwrap();
 		let audio = audio.accept(None);
 		let mut demand = audio.demand();
 		wanted(&mut demand, true).await;
@@ -1374,10 +1384,16 @@ mod tests {
 		let frame = moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), b"kept".to_vec());
 		track.append_group(frame).unwrap().finish().unwrap();
 		broadcast.close();
-		assert!(broadcast.consume().track("video").is_err(), "the closed broadcast refuses lookups");
+		assert!(
+			broadcast.consume().track("video").is_err(),
+			"the closed broadcast refuses lookups"
+		);
 
 		let (_, video) = querying.await.expect("the track answered");
-		let mut group = video.fetch_group(0, None).await.expect("the answering instance serves it");
+		let mut group = video
+			.fetch_group(0, None)
+			.await
+			.expect("the answering instance serves it");
 		let frame = group.read_frame().await.unwrap().expect("a frame");
 		assert_eq!(frame.payload.as_ref(), b"kept");
 	}

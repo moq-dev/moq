@@ -156,12 +156,13 @@ async fn fetch_from<C>(
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
 		let binding = moq_mux::Source::new(consumer, broadcast).bind(None)?;
-		let (mut group, _feed) = fetch_group(&binding, &args.track, args.group)
-			.await
-			.with_context(|| match args.group {
-				Some(start) => format!("group {start} of `{}` not found", args.track),
-				None => format!("no group of `{}` found", args.track),
-			})?;
+		let (mut group, _feed) =
+			fetch_group(&binding, &args.track, args.group)
+				.await
+				.with_context(|| match args.group {
+					Some(start) => format!("group {start} of `{}` not found", args.track),
+					None => format!("no group of `{}` found", args.track),
+				})?;
 
 		let start = group.start;
 		let mut index = 0;

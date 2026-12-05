@@ -1034,10 +1034,9 @@ mod tests {
 	/// asking it for anything, though the claim it resolved through is named.
 	#[tokio::test(start_paused = true)]
 	async fn a_named_server_refuses_a_cold_claims_minted_job_unasked() {
-		let cold = Cold::new(|| {
-			moq_net::origin::RouteOptions::hidden().with_identity(moq_net::fuzz::minted_identity(), 0)
-		})
-		.await;
+		let cold =
+			Cold::new(|| moq_net::origin::RouteOptions::hidden().with_identity(moq_net::fuzz::minted_identity(), 0))
+				.await;
 		let config = Config {
 			named: true,
 			..Default::default()
@@ -1049,7 +1048,10 @@ mod tests {
 		assert_eq!(refused.err(), Some(Unserved::Minted));
 		assert_eq!(cold.jobs.lock().unwrap().len(), 1, "the claim started its job");
 		settle().await;
-		assert!(cold.asked.lock().unwrap().is_empty(), "the minted job was asked for a track");
+		assert!(
+			cold.asked.lock().unwrap().is_empty(),
+			"the minted job was asked for a track"
+		);
 	}
 
 	/// How long a path stays followed without a request, and a little more.

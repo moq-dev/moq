@@ -1979,7 +1979,8 @@ impl MoqMediaCatalogConsumer {
 							move |_: &moq_net::broadcast::Consumer, track| {
 								Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay))
 							},
-							|consumer: &mut Option<hang::catalog::Consumer<hang::catalog::Extra>>, waiter: &kio::Waiter| {
+							|consumer: &mut Option<hang::catalog::Consumer<hang::catalog::Extra>>,
+							 waiter: &kio::Waiter| {
 								ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;
 								Poll::Ready(Ok(consumer.take().expect("answers once")))
 							},

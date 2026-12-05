@@ -750,9 +750,10 @@ impl<O: Output> Media<O> {
 				let (_, subscriber) = binding
 					.subscribe(
 						hang::catalog::Reference::track(&config, &name),
-						playout.subscription(moq_net::track::Subscription::default().with_ranges([
-							moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
-						])),
+						playout
+							.subscription(moq_net::track::Subscription::default().with_ranges([
+								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
+							])),
 					)
 					.await?;
 				let format = catalog::hang::Wire::try_from(&config)?;

@@ -732,7 +732,9 @@ impl Producer {
 			let Ok(binding) = source.bind(broadcast.as_ref()) else {
 				continue;
 			};
-			let owner = self.fanout.spawn(Hold::Opening(binding.open(track, Unmetered).into_inner()));
+			let owner = self
+				.fanout
+				.spawn(Hold::Opening(binding.open(track, Unmetered).into_inner()));
 			waiting.insert(key, (held, owner));
 		}
 	}
