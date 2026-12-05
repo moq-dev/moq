@@ -7329,8 +7329,7 @@ test("an ordered lite-07 reader names the gap when it ages out a deferred fill r
 });
 
 // A fill asked for a kept-out key is withdrawn once the reader's range moves: what the new range
-// still owes is asked again only once that read would otherwise end. Mirrors the Rust
-// `a_kept_out_fill_is_withdrawn_when_the_range_moves`.
+// still owes is asked again only once that read would otherwise end.
 test("a kept-out fill is withdrawn when the range moves", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
@@ -7950,8 +7949,7 @@ function putWhole(producer: TrackProducer, key: bigint, millis: number) {
 
 // A group the cache let go of that landed late keeps the stretch below it owed, whichever way a fill's
 // stale give-up reaches the stretch: judged when the fill is asked, or when the one out for it ages. The
-// stretch above it is judged by its own, older successor. Mirrors the Rust
-// `a_departed_late_group_keeps_its_stretch_of_a_stalled_fill`.
+// stretch above it is judged by its own, older successor.
 test("a departed late group keeps its stretch of a stalled fill", async () => {
 	for (const when of ["before", "asked", "after"] as const) {
 		const clock = new Manual();

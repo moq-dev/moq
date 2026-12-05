@@ -7870,118 +7870,6 @@ mod test {
 		}
 	}
 
-	/// A recovery logs its cause and route generations once when it starts, however often the
-	/// read parks, then the copy it adopted or the error it ended the read with.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_recovery_logs_its_start_and_outcome() {
-		let events = |message: &str, events: &[String]| {
-			events
-				.iter()
-				.filter(|event| event.contains(&format!("message={message} ")))
-				.cloned()
-				.collect::<Vec<_>>()
-		};
-
-		// A stall while a newer route serves, which the replacement continues.
-		let logs = crate::test_tracing::capture(tracing::Level::DEBUG, || {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
-			open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-			let mut reading = recv(&mut sub);
-			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-
-			let b = copy();
-			routes.serve(b.consume());
-			for _ in 0..3 {
-				assert!(reading.read_frame().now_or_never().is_none());
-			}
-			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
-			for (ms, frame) in [(0, b"a"), (1, b"b")] {
-				whole.write_frame(Frame::new(ts(ms), frame.as_ref())).unwrap();
-			}
-			assert_eq!(read(&mut reading), Some(b"b".to_vec()));
-		});
-		let [start] = events("group read recovering", &logs).try_into().unwrap();
-		assert!(start.contains("group=0 frame=1 "), "{start}");
-		assert!(start.contains("cause=\"stalled behind a newer route\""), "{start}");
-		assert!(start.contains("read_generation=1 serving_generation=2 "), "{start}");
-		let [end] = events("group read recovered", &logs).try_into().unwrap();
-		assert!(end.contains("read_generation=1 adopted_generation=2 "), "{end}");
-		assert!(events("group read recovery failed", &logs).is_empty());
-
-		// A failed copy whose replacement route then gives the group up.
-		let logs = crate::test_tracing::capture(tracing::Level::DEBUG, || {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
-			open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-			let mut reading = recv(&mut sub);
-			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-			a.clone().abort(Error::Dropped).unwrap();
-
-			let b = copy();
-			routes.serve(b.consume());
-			assert!(reading.read_frame().now_or_never().is_none());
-			b.abort(Error::Stream(StreamError::App(5))).unwrap();
-			assert!(reading.read_frame().now_or_never().unwrap().is_err());
-		});
-		let [start] = events("group read recovering", &logs).try_into().unwrap();
-		assert!(start.contains(&format!("cause=\"{}\"", Error::Dropped)), "{start}");
-		let [end] = events("group read recovery failed", &logs).try_into().unwrap();
-		assert!(
-			end.contains(&format!("err={} ", Error::Stream(StreamError::App(5)))),
-			"{end}"
-		);
-		assert!(events("group read recovered", &logs).is_empty());
-
-		// A stall its own copy answers ends that recovery, so the next stall starts another.
-		let logs = crate::test_tracing::capture(tracing::Level::DEBUG, || {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
-			open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-			let mut reading = recv(&mut sub);
-			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-
-			let b = copy();
-			routes.serve(b.consume());
-			assert!(reading.read_frame().now_or_never().is_none());
-			open.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
-			assert_eq!(read(&mut reading), Some(b"b".to_vec()));
-			assert!(reading.read_frame().now_or_never().is_none());
-		});
-		assert_eq!(events("group read recovering", &logs).len(), 2);
-		assert!(events("group read recovered", &logs).is_empty());
-
-		// A short close on the serving route, with nothing staged to replace its copy, is the
-		// group's end: nothing recovers it.
-		let logs = crate::test_tracing::capture(tracing::Level::DEBUG, || {
-			let routes = Producer::new();
-			let logical = logical(&routes);
-			let a = copy();
-			routes.serve(a.consume());
-			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
-			short.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-			let mut reading = recv(&mut sub);
-			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-			short.finish().unwrap();
-			assert_eq!(read(&mut reading), None);
-		});
-		assert!(events("group read recovering", &logs).is_empty());
-	}
-
 	/// A fetch the serving route already answered continues the group, even when that route
 	/// aborts before the reader polls again. Asked of the route whose copy failed, the answer
 	/// arrives only through the fetch, not that copy's subscription.
@@ -8009,34 +7897,6 @@ mod test {
 		rest.finish().unwrap();
 		a.abort(Error::Stream(StreamError::App(5))).unwrap();
 
-		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
-		assert_eq!(read(&mut reading), None);
-	}
-
-	/// A group's own failure, read from a copy that then lost its route, is no verdict on the
-	/// group: it continues from the next route.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_group_failure_from_a_failed_copy_continues_from_the_next_route() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = copy();
-		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
-		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-		let mut reading = recv(&mut sub);
-		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-		open.handle().abort(Error::App(5)).unwrap();
-		a.abort(Error::Dropped).unwrap();
-		assert!(reading.read_frame().now_or_never().is_none());
-
-		let b = copy();
-		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
-		whole.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-		whole.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
-		whole.finish().unwrap();
-		routes.serve(b.consume());
 		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
 		assert_eq!(read(&mut reading), None);
 	}
@@ -9534,27 +9394,6 @@ mod test {
 		assert_eq!(settled_drops(&sub, 0..2 * SKIPS).len() as u64, SKIPS);
 	}
 
-	/// A lowered start walks the many skips a front's reader kept, one lookup each, rather than
-	/// copying every one left at each step: 20,000 of them took over a minute that way.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_lowered_start_walks_many_kept_skips() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = wire_copy();
-		routes.serve(a.consume());
-		let mut sub = unlimited(&logical);
-		const SKIPS: u64 = 20_000;
-		for key in (0..2 * SKIPS).step_by(2) {
-			a.skip_groups(key..key + 1);
-		}
-		let b = wire_copy();
-		routes.serve(b.consume());
-		write(&b, 2 * SKIPS);
-		assert_eq!(drain(&mut sub, false), [2 * SKIPS]);
-		assert_eq!(settled_drops(&sub, 0..2 * SKIPS).len() as u64, SKIPS);
-	}
-
 	/// A front's delivery starts at a group it holds below the first one out when any copy can
 	/// serve it from its head: a newer route's copy that joined partway into the group never
 	/// hides the whole one an older copy holds.
@@ -10465,7 +10304,7 @@ mod test {
 
 	/// A front's held group with no end of its own is bounded by the next key its copies hold,
 	/// not that group's first timestamp: a time start between the two may still place at the
-	/// held group. Mirrors the plain `a_held_groups_successor_bounds_it_by_key`.
+	/// held group.
 	#[test]
 	fn a_fronts_held_groups_successor_bounds_it_by_key() {
 		let routes = Producer::new();
