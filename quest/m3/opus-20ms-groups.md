@@ -57,10 +57,13 @@ on the lite-06 path only: per-group streams or headers, newest-first delivery, t
 per-group fill and skip verdicts, or the relay's per-group bookkeeping.
 
 1. Dispatch Nightly's `Audio quality` at 20 ms groups (lower `Join::DEFAULT`, trim Nightly to
-   that job as `kixel-bisect/*` branches do) with the players forced to lite-06 as above, on
-   `3717c893a9` to confirm the baseline still passes on today's runner, then bisect
-   `3717c893a9..main` on the opus mild row, which no budget widening confounds. Run each step
-   at least twice: single runs vary by 100 ms of target p95.
+   that job as `kixel-bisect/*` branches do) with the players forced to lite-06 as above and the
+   publishers pinned to lite-07 at every step (`moq-lite-07-wip` before
+   [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595), `moq-lite-07` after), since
+   the publishers' default switched to lite-07 inside the range. Run it on `3717c893a9` to
+   confirm the baseline still passes on today's runner, then bisect `3717c893a9..main` on the
+   opus mild row, which no budget widening confounds. Run each step at least twice: single runs
+   vary by 100 ms of target p95.
 2. Fix the cause in the layer the bisect names, in Rust and JS where it has a counterpart.
 3. In the PR, ask the maintainer whether 20 ms groups become a Nightly variant once they pass,
    since nothing else keeps them from regressing again.
