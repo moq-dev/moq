@@ -14,6 +14,7 @@ import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import type { RequestKind } from "./error.ts";
@@ -32,6 +33,9 @@ import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
 import { type IetfVersion, versionName } from "./version.ts";
+
+/** Shared by every session, so many reading GOAWAYs at once still yield. */
+const goawayBudget = new Budget();
 
 // The PADDING stream type (draft-18+): bytes a peer sends to probe for bandwidth.
 const PADDING = 0x132b3e28n;
@@ -573,6 +577,9 @@ export class Connection implements Session {
 						throw malformed(err, "setup stream message");
 					});
 					if (this.#goaway.peek() === undefined) this.#goaway.set(msg.drain());
+					// A peer may send any number of GOAWAYs, so reading them must not hold the host.
+					const pause = goawayBudget.poll();
+					if (pause !== undefined) await pause;
 				}
 			};
 			const stopped = controlStream.writer.closed.then(() => {
