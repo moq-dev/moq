@@ -11,8 +11,6 @@ use std::{
 	time::Duration,
 };
 
-use rand::RngExt;
-
 use super::{
 	RequestQueue, WeakCache, WeakEntry,
 	announced::AnnounceConsumer,
@@ -60,10 +58,10 @@ impl Hop {
 		NonZeroU64::new(id).map(Self::from)
 	}
 
-	/// Generate a fresh hop with a random non-zero id; see [`random_id`].
+	/// Generate a fresh hop with a random non-zero id; see [`crate::NodeId::random`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn random() -> Self {
-		Self::from(random_id())
+		Self::from(crate::NodeId::random())
 	}
 
 	/// Return the hop's wire id.
@@ -190,7 +188,7 @@ pub(super) mod lite06_churn {
 	/// whose withdrawals hunt through stale paths: the only routes these mitigations
 	/// hold. A moq-lite-07 route names the node claiming it, whose withdrawal is final,
 	/// and one published here crossed no hop.
-	pub(super) fn hunts(hops: &super::Hops, node: Option<crate::route::NodeId>) -> bool {
+	pub(super) fn hunts(hops: &super::Hops, node: Option<crate::route::NodeName>) -> bool {
 		node.is_none() && !hops.is_empty()
 	}
 
@@ -240,9 +238,9 @@ impl Config {
 	/// Behind the `test-support` feature: a test's door, not an API. A Node ID kept across
 	/// runs would merge them on lite-07.
 	#[cfg(any(test, feature = "test-support"))]
-	pub fn new(node: NonZeroU64) -> Self {
+	pub fn new(node: impl Into<crate::NodeId>) -> Self {
 		Self {
-			node: Some(node),
+			node: Some(node.into().into()),
 			..Self::default()
 		}
 	}
@@ -265,18 +263,17 @@ impl Config {
 	}
 }
 
-/// A fresh random hop id, which names one run of an origin or peer.
-///
-/// Older `@moq/lite` clients decode the exclude hop as a JavaScript number and reject
-/// values above 2^53-1, so generated ids stay in that range.
-pub(crate) fn random_id() -> NonZeroU64 {
-	NonZeroU64::MIN.saturating_add(kio::clock::rng().random_range(0..(1u64 << 53) - 1))
-}
-
 impl From<NonZeroU64> for Hop {
 	/// A local hop: its non-zero id can be excluded for loop detection.
 	fn from(id: NonZeroU64) -> Self {
 		Self { id: id.get() }
+	}
+}
+
+impl From<crate::NodeId> for Hop {
+	/// The hop a node stamps: its non-zero id can be excluded for loop detection.
+	fn from(node: crate::NodeId) -> Self {
+		Self { id: node.get() }
 	}
 }
 
@@ -568,7 +565,7 @@ pub struct RouteInfo {
 	/// advertise the route unnamed. Swapping it is an update that renews the request with
 	/// REQUEST_UPDATE. A handle passed to
 	/// `Client::with_auth` presents it on every session it backs, so the route keeps it
-	/// across a reconnect. Local, like [`Self::source`]: a relay never forwards it.
+	/// across a reconnect. Local, like [`Self::peer_node`]: a relay never forwards it.
 	pub(crate) auth: Option<crate::auth::Credential>,
 
 	/// The announcing session's declared or assigned identity.
@@ -578,14 +575,15 @@ pub struct RouteInfo {
 	/// session withheld an identity (hop 0). Never forwarded.
 	pub(crate) via: Hop,
 
-	/// Where the route entered this origin; see [`Self::source`]. Never forwarded.
-	pub(crate) source: Source,
+	/// The id this end assigned the session the route arrived on, or `None` for a route
+	/// no session landed; see [`Self::peer_node`]. Never forwarded.
+	pub(crate) peer_node: Option<crate::NodeId>,
 
 	/// The forwarding node whose claim the route follows, for a route the lite-07 route
 	/// layer serves: a request resolved through it reaches that node's claim. `None`
 	/// for a route this node serves itself, published here or learned over an older
 	/// version.
-	pub(crate) node: Option<crate::route::NodeId>,
+	pub(crate) node: Option<crate::route::NodeName>,
 
 	/// How the route layer ranks the route among those of its claim; see [`Lane`].
 	pub(crate) lane: Lane,
@@ -614,7 +612,7 @@ impl RouteInfo {
 			cost: Cost::default(),
 			auth: None,
 			via: Hop::UNKNOWN,
-			source: Source::Local,
+			peer_node: None,
 			node: None,
 			lane: Lane::default(),
 			draining: false,
@@ -654,22 +652,6 @@ impl Default for Lane {
 			lifecycle: 0,
 		}
 	}
-}
-
-/// Where a route entered an origin: here, or from a cluster peer.
-///
-/// Origin bookkeeping, not a chain fact: the hop chain cannot say it, since a
-/// client and a peer relay each append one hop. The origin records it from the
-/// handle that announced the route; see [`Producer::with_link`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum Source {
-	/// Announced on this origin: by an in-process producer or a client session.
-	#[default]
-	Local,
-	/// Learned from a cluster peer, named by the hop id the announcing session declared
-	/// or was assigned. 0 when the announcing handle named none: a peer handle in-process,
-	/// or a session whose peer declared no hop and was assigned none.
-	Peer(u64),
 }
 
 impl RouteInfo {
@@ -750,9 +732,17 @@ impl RouteInfo {
 		self
 	}
 
+	/// Attribute the route to the session it arrived on, by the id this end assigned the
+	/// peer; see [`Self::peer_node`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_peer_node(mut self, node: crate::NodeId) -> Self {
+		self.peer_node = Some(node);
+		self
+	}
+
 	/// The forwarding node whose claim a route-layer route follows.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn with_node(mut self, node: Option<crate::route::NodeId>) -> Self {
+	pub(crate) fn with_node(mut self, node: Option<crate::route::NodeName>) -> Self {
 		self.node = node;
 		self
 	}
@@ -797,22 +787,24 @@ impl RouteInfo {
 		self.hops.iter().any(|hop| *hop == Hop::UNKNOWN)
 	}
 
-	/// Where the route entered this origin.
-	#[cfg(test)]
-	pub(crate) fn source(&self) -> Source {
-		self.source
-	}
-
-	/// The hop id of the session the route entered this origin from, 0 when that session
-	/// named none, or `None` for a route announced here.
+	/// Returns the node id of the session the route entered this origin through, or `None`
+	/// for a route that entered here.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
-	pub fn entered_from(&self) -> Option<u64> {
-		match self.source {
-			Source::Local => None,
-			Source::Peer(hop) => Some(hop),
-		}
+	/// This is the id the session assigned its peer, which `Session::peer_node` reports,
+	/// so a caller compares the two directly: the node passed to `Client::with_peer_node`
+	/// or `server::Handshake::with_peer_node`, else a fresh random one per session. It is
+	/// never the id the peer declares (`server::Handshake::declared_node`), so it reads the
+	/// same on every protocol version. Two sessions report the same id only when
+	/// given the same node, such as two sessions to one peer that are both pinned to it.
+	///
+	/// Only a route that arrived on a [`Link::Peer`] or [`Link::Upstream`] handle is
+	/// attributed: a client session on the default [`Link::Local`] subscriber origin reads
+	/// `None`, as a route published in-process does, and so does a route a peer handle
+	/// announced in-process, with no session behind it. Readers see only the selected route
+	/// of each prefix, so a standby route through one session is not delivered while
+	/// another session's route is selected.
+	pub fn peer_node(&self) -> Option<crate::NodeId> {
+		self.peer_node
 	}
 }
 
@@ -1033,16 +1025,16 @@ fn route_rank(entry: &RouteEntry) -> RouteRank {
 /// The key [`route_rank`] ranks an entry by: lower wins.
 type RouteRank = (bool, bool, bool, Reverse<Priority>, bool, Cost, bool, usize);
 
-/// The `(hops, cost, source, identity, epoch, auth, node, available, above, standing)`
+/// The `(hops, cost, peer_node, identity, epoch, auth, node, available, above, standing)`
 /// metadata an announce cursor delivers alongside a prefix.
 type RouteMeta = (
 	Hops,
 	Cost,
-	Source,
+	Option<crate::NodeId>,
 	Identity,
 	u64,
 	Option<crate::auth::Credential>,
-	Option<crate::route::NodeId>,
+	Option<crate::route::NodeName>,
 	bool,
 	u8,
 	Standing,
@@ -1517,7 +1509,7 @@ impl OriginConsumerState {
 				hops: meta.0,
 				cost: meta.1,
 				via: Hop::UNKNOWN,
-				source: meta.2,
+				peer_node: meta.2,
 				identity: Some(meta.3),
 				epoch: meta.4,
 				auth: meta.5,
@@ -1570,6 +1562,8 @@ struct RouteEntry {
 	/// matches this as well as [`Self::hops`], so an anonymous hop 0 still
 	/// cannot echo back to the session it came from.
 	via: Hop,
+	/// The id this end assigned the announcing session; see [`RouteInfo::peer_node`].
+	peer_node: Option<crate::NodeId>,
 	/// Whether this is a broadcast published on this origin, which wins a cost tie and
 	/// keeps its own cache.
 	local: bool,
@@ -1578,7 +1572,7 @@ struct RouteEntry {
 	/// The route crossed a marked link before it; see [`RouteInfo::marked`].
 	marked: bool,
 	/// The forwarding node whose claim the route follows; see [`RouteInfo::node`].
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	/// The route layer's route it follows; see [`RouteInfo::lane`].
 	lane: Lane,
 	/// Whether the route ranks below every other available one; see [`RouteInfo::draining`].
@@ -1648,11 +1642,16 @@ impl RouteEntry {
 		self.hops.iter().any(|hop| *hop == Hop::UNKNOWN)
 	}
 
-	/// Where the entry entered this origin.
-	fn entered(&self) -> Source {
+	/// The session the entry entered this origin through: the one that landed it on a peer
+	/// or upstream handle, or `None` for one that entered here or that no session landed.
+	///
+	/// Origin bookkeeping, not a chain fact: the hop chain cannot say it, since a client
+	/// and a peer relay each append one hop. The origin reads it from the handle that
+	/// announced the route; see [`Producer::with_link`].
+	fn entered(&self) -> Option<crate::NodeId> {
 		match self.link {
-			Link::Local => Source::Local,
-			Link::Peer | Link::Upstream => Source::Peer(self.via.id()),
+			Link::Local => None,
+			Link::Peer | Link::Upstream => self.peer_node,
 		}
 	}
 
@@ -1680,10 +1679,10 @@ impl RouteEntry {
 
 	/// Whether [`Self::meta`] would equal `meta`, without building it.
 	fn delivers(&self, meta: &RouteMeta, ranked: bool) -> bool {
-		let (hops, cost, source, identity, epoch, auth, node, available, above, standing) = meta;
+		let (hops, cost, peer_node, identity, epoch, auth, node, available, above, standing) = meta;
 		*hops == self.hops
 			&& *cost == self.cost
-			&& *source == self.entered()
+			&& *peer_node == self.entered()
 			&& *identity == self.identity
 			&& *epoch == self.epoch
 			&& *auth == self.auth
@@ -1832,11 +1831,11 @@ pub(crate) enum NodeFilter {
 		not(feature = "async"),
 		allow(dead_code, reason = "only the async session names a node")
 	)]
-	Route { node: crate::route::NodeId },
+	Route { node: crate::route::NodeName },
 }
 
 impl NodeFilter {
-	fn admits(self, node: Option<crate::route::NodeId>) -> bool {
+	fn admits(self, node: Option<crate::route::NodeName>) -> bool {
 		match self {
 			Self::Any => true,
 			Self::Own => node.is_none(),
@@ -2464,7 +2463,7 @@ impl Producer {
 		let shared = SendCell::new(kio::Shared::new(OriginState::new(config.update_hold)));
 		let pool = config.pool.clone();
 		let producer = Self {
-			node: config.node.unwrap_or_else(random_id),
+			node: config.node.unwrap_or_else(|| crate::NodeId::random().into()),
 			max_hops: config.max_hops.min(MAX_HOP_LIMIT),
 			scope: scope.clone(),
 			root: Path::default(),
@@ -2585,15 +2584,15 @@ impl Producer {
 		}
 	}
 
-	/// This origin's Node ID, random for each run.
-	pub fn node(&self) -> NonZeroU64 {
-		self.node
+	/// Returns this origin's Node ID, random for each run.
+	pub fn node(&self) -> crate::NodeId {
+		self.node.into()
 	}
 
 	/// Whether `id`, as a peer declared it, names this origin: its node id, which is also
 	/// the relay its moq-lite-07 Node ID names.
-	pub fn is_own(&self, id: NonZeroU64) -> bool {
-		id == self.node
+	pub fn is_own(&self, id: crate::NodeId) -> bool {
+		id == self.node()
 	}
 
 	// Sessions enforce the policy configured once on the origin.
@@ -2612,7 +2611,7 @@ impl Producer {
 		// ever be queued on the detached submission handle.
 		let (tasks, _) = TaskSet::new();
 		Self {
-			node: random_id(),
+			node: crate::NodeId::random().into(),
 			scope: OriginScope::empty(),
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
@@ -3199,6 +3198,7 @@ impl Announcing {
 				auth: route.auth.clone(),
 				priority: self.priority,
 				via,
+				peer_node: route.peer_node,
 				local: self.local,
 				link: self.link,
 				marked: route.marked,
@@ -3792,6 +3792,7 @@ impl AnnounceProducer {
 			entry.cost = route.cost;
 			entry.auth = route.auth.clone();
 			entry.via = route.via;
+			entry.peer_node = route.peer_node;
 			entry.node = route.node;
 			entry.lane = Lane {
 				above: route.lane.above.saturating_add(entry.below),
@@ -3898,7 +3899,7 @@ impl AnnounceProducer {
 			cost: entry.cost,
 			auth: entry.auth.clone(),
 			via: entry.via,
-			source: entry.entered(),
+			peer_node: entry.peer_node,
 			node: entry.node,
 			lane: Lane {
 				above: entry.lane.above.saturating_sub(entry.below),
@@ -7825,9 +7826,9 @@ impl Consumer {
 		}
 	}
 
-	/// This origin's Node ID, random for each run.
-	pub fn node(&self) -> NonZeroU64 {
-		self.node
+	/// Returns this origin's Node ID, random for each run.
+	pub fn node(&self) -> crate::NodeId {
+		self.node.into()
 	}
 
 	/// A clone that never serves the given peer its own data: routes whose hop
@@ -7849,7 +7850,7 @@ impl Consumer {
 	/// confines the peer to part of the tree. `None` for every other session, which
 	/// exchanges claims and no routes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeId> {
+	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeName> {
 		let whole = |root: &Path, scope: &OriginScope| {
 			root.is_empty()
 				&& scope.allowed.matches("")
@@ -7914,7 +7915,7 @@ impl Consumer {
 		};
 		// Built before taking the lock, since opening a cursor takes it.
 		// Whether the origin forwards is fixed in its config, so every handle agrees here.
-		let node = crate::route::Node::origin(self.node(), self.proxy, self.timers.clone());
+		let node = crate::route::Node::origin(self.node, self.proxy, self.timers.clone());
 		let claims = OwnClaims {
 			routes: own(false).routes(),
 			downstream: own(true).routes(),
@@ -9342,6 +9343,10 @@ mod tests {
 		Hop::new(id).unwrap()
 	}
 
+	fn node(id: u64) -> crate::NodeId {
+		crate::NodeId::new(id).unwrap()
+	}
+
 	/// One publisher identity, shared by every route in a test that resumes across them.
 	fn identity() -> crate::Identity {
 		"01900000-0000-7000-8000-000000000001".parse().unwrap()
@@ -9380,8 +9385,8 @@ mod tests {
 	}
 
 	/// The forwarding node of the relay `relay`.
-	fn node_id(relay: u64) -> crate::route::NodeId {
-		crate::route::NodeId { relay, marked: false }
+	fn node_id(relay: u64) -> crate::route::NodeName {
+		crate::route::NodeName { relay, marked: false }
 	}
 
 	fn hops(ids: &[u64]) -> Hops {
@@ -14060,34 +14065,65 @@ mod tests {
 		assert!(pending.now_or_never().is_none());
 	}
 
+	/// A route reports the session it entered through: none for one that entered here, a
+	/// client session's included, and for one a peer or upstream handle landed, the id the
+	/// session was assigned rather than the hop it arrived from, none when no session landed it.
 	#[kio::test]
 	async fn routes_report_where_they_entered() {
 		let producer = origin(1).produce();
 		let peer = producer.clone().with_link(Link::Peer);
+		let upstream = producer.clone().with_link(Link::Upstream);
 		let mut announced = producer.consume().routes();
 
 		let _ingest = producer
-			.forward("client", RouteInfo::new().with_hops(hops(&[5])).with_via(origin(5)))
+			.forward(
+				"client",
+				RouteInfo::new()
+					.with_hops(hops(&[5]))
+					.with_via(origin(5))
+					.with_peer_node(node(6)),
+			)
 			.unwrap();
 		let _gateway = producer.route("gateway", RouteOptions::default()).unwrap();
 		let _forwarded = peer
 			.forward(
 				"forwarded",
-				RouteInfo::new().with_hops(hops(&[5, 7])).with_via(origin(7)),
+				RouteInfo::new()
+					.with_hops(hops(&[5, 7]))
+					.with_via(origin(7))
+					.with_peer_node(node(9)),
 			)
 			.unwrap();
+		let _upstream = upstream
+			.forward(
+				"upstream",
+				RouteInfo::new()
+					.with_hops(hops(&[8]))
+					.with_via(origin(8))
+					.with_peer_node(node(8)),
+			)
+			.unwrap();
+		let _unnamed = peer.route("unnamed", RouteOptions::default()).unwrap();
 
-		assert_eq!(announced.expect_next_active("client").await.source(), Source::Local);
-		assert_eq!(announced.expect_next_active("gateway").await.source(), Source::Local);
+		assert_eq!(announced.expect_next_active("client").await.peer_node(), None);
+		assert_eq!(announced.expect_next_active("gateway").await.peer_node(), None);
 		assert_eq!(
-			announced.expect_next_active("forwarded").await.source(),
-			Source::Peer(7)
+			announced.expect_next_active("forwarded").await.peer_node(),
+			crate::NodeId::new(9)
 		);
+		assert_eq!(
+			announced.expect_next_active("upstream").await.peer_node(),
+			crate::NodeId::new(8)
+		);
+		assert_eq!(announced.expect_next_active("unnamed").await.peer_node(), None);
 
 		// The mark survives narrowing the handle.
 		let scoped = peer.scope("room", &Prefixes::all()).unwrap();
-		let _nested = scoped.forward("x", RouteInfo::new().with_via(origin(8))).unwrap();
-		assert_eq!(announced.expect_next_active("room/x").await.source(), Source::Peer(8));
+		let _nested = scoped.forward("x", RouteInfo::new().with_peer_node(node(8))).unwrap();
+		assert_eq!(
+			announced.expect_next_active("room/x").await.peer_node(),
+			crate::NodeId::new(8)
+		);
 	}
 
 	/// A caller that only polls with `try_next` still gets a held update once its
@@ -14527,9 +14563,13 @@ mod tests {
 		let route = RouteInfo::new()
 			.with_identity(identity(), 0)
 			.with_hops(hops(&[7]))
-			.with_via(origin(7));
+			.with_via(origin(7))
+			.with_peer_node(node(7));
 		let _forwarded = peer.forward("room", route.clone()).unwrap();
-		assert_eq!(announced.expect_next_active("room").await.source(), Source::Peer(7));
+		assert_eq!(
+			announced.expect_next_active("room").await.peer_node(),
+			crate::NodeId::new(7)
+		);
 
 		// The newest identical route wins, so the local twin takes over.
 		let local = producer.forward("room", route).unwrap();
@@ -14537,12 +14577,15 @@ mod tests {
 			RouteEvent {
 				kind: RouteKind::Update,
 				announce,
-			} => assert_eq!(announce.route.source(), Source::Local),
+			} => assert_eq!(announce.route.peer_node(), None),
 			other => panic!("should be an update: got {other:?}"),
 		}
 
 		drop(local);
-		assert_eq!(announced.expect_next_active("room").await.source(), Source::Peer(7));
+		assert_eq!(
+			announced.expect_next_active("room").await.peer_node(),
+			crate::NodeId::new(7)
+		);
 	}
 
 	#[kio::test]
@@ -14568,7 +14611,7 @@ mod tests {
 				RouteInfo::new().with_hops(hops(&[5])).with_via(origin(5)).with_cost(9),
 			)
 			.unwrap();
-		assert_eq!(local.expect_next_active("both").await.source(), Source::Local);
+		assert_eq!(local.expect_next_active("both").await.peer_node(), None);
 		drop(ingest);
 		local.expect_next_offline("both").await;
 
@@ -14604,15 +14647,21 @@ mod tests {
 		let mut everyone = producer.consume().routes();
 
 		let _core = core
-			.forward("core", RouteInfo::new().with_hops(hops(&[7])).with_via(origin(7)))
+			.forward("core", RouteInfo::new().with_hops(hops(&[7])).with_peer_node(node(7)))
 			.unwrap();
-		assert_eq!(everyone.expect_next_active("core").await.source(), Source::Peer(7));
+		assert_eq!(
+			everyone.expect_next_active("core").await.peer_node(),
+			crate::NodeId::new(7)
+		);
 		toward_core.assert_next_wait();
 
 		let _mesh = peer
-			.forward("mesh", RouteInfo::new().with_hops(hops(&[8])).with_via(origin(8)))
+			.forward("mesh", RouteInfo::new().with_hops(hops(&[8])).with_peer_node(node(8)))
 			.unwrap();
-		assert_eq!(toward_core.expect_next_active("mesh").await.source(), Source::Peer(8));
+		assert_eq!(
+			toward_core.expect_next_active("mesh").await.peer_node(),
+			crate::NodeId::new(8)
+		);
 
 		// A path both an upstream and a mesh peer reach: the upstream route is
 		// cheaper, yet the upstream view selects the mesh peer's.
@@ -14622,10 +14671,16 @@ mod tests {
 		let mesh = peer
 			.forward(
 				"both",
-				RouteInfo::new().with_hops(hops(&[8])).with_via(origin(8)).with_cost(9),
+				RouteInfo::new()
+					.with_hops(hops(&[8]))
+					.with_peer_node(node(8))
+					.with_cost(9),
 			)
 			.unwrap();
-		assert_eq!(toward_core.expect_next_active("both").await.source(), Source::Peer(8));
+		assert_eq!(
+			toward_core.expect_next_active("both").await.peer_node(),
+			crate::NodeId::new(8)
+		);
 		drop(mesh);
 		toward_core.expect_next_offline("both").await;
 

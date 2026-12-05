@@ -29,7 +29,7 @@ use crate::Path;
 pub(crate) use node::Node;
 #[cfg(feature = "async")]
 pub(crate) use prefix::{ancestors, heads, within, within_any, within_set};
-pub(crate) use relay::NodeId;
+pub(crate) use relay::NodeName;
 
 /// A claim's attributes as the router carries them down a stream.
 pub(crate) trait Item: Clone + Eq + fmt::Debug {

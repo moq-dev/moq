@@ -203,7 +203,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
   >
   > `Track.Subscriber` and `Track.Ordered` replace `setGroups(groups)` and `withGroups(groups)` with `withRange(groups)`, which assigns both bounds and returns the reader. An omitted start is group 0, so pass the floor you want to keep; omit `end` to lift a cap.
   > `largest()` reports the track's largest only while it is within those bounds. A largest past the cap or below the floor reports nothing, and moving the bounds wakes a pending read. Unbounded readers are unchanged.
-- "Lite-07 accounts for groups with `SUBSCRIBE_DROP`": drop. `SubscribeEnd` is an internal codec type and moq-lite-07-wip is unpublished.
+- "Lite-07 accounts for groups with `SUBSCRIBE_DROP`": drop. `SubscribeEnd` is an internal codec type and no release published moq-lite-07.
 - "Track demand reports the wanted group (#5930)": [#9054](https://github.com/moq-dev/moq/pull/9054) made `wanted` a boolean and `refresh` an object; [#7036](https://github.com/moq-dev/moq/pull/7036) made broadcast and group demand internal, so "Broadcast and group demand keep `used` and `unused()`" is false. Folds in "Demand is read through `demand()`". Replace with:
   > ### Track demand is read through `demand()` ([#5930](https://github.com/moq-dev/moq/pull/5930), [#9054](https://github.com/moq-dev/moq/pull/9054))
   >
@@ -347,7 +347,7 @@ The `@zod/mini` peer dependency is gone: install `zod` 4.5 or later, and pass `r
 - Covered by `## Unreleased` (as corrected above): #9965, #9954, #9847, #9719, #9720, #9409, #9316, #9265, #9329, #9223, #9150, #9054, #8962, #8638, #8295, #8293, #8292, #8276, #8088, #8007, #7959, #7939, #7884, #7883, #7846, #7806, #7793, #7729, #7702, #7681, #7678, #7609, #9151, #8961, #7597, #7489, #7476, #7403, #7266, #7173, #7081, #7077, #7037, #7036, #6996, #6978, #6949, #6927, #6795, #6753, #6754, #6752, #6751, #6750, #6744, #6648, #6502, #6496, #6470, #6445, #6441, #6428, #6142, #6138, #6111, #5979, #5930, #5924, #5725, #5706, #5548, #5466, #5314, #5087, #5070, #5068, #4982, #4968, #4942, #4917, #4904, #4708, #4661, #4384, #4261, #4242, #4152, the unnumbered "watch track demand through demand() alone", #6781, #8953
 - Covered by the Missing notes above: #9848, #9800, #9529, #9251, #9038, #9027, #8955, #8954, #8929, #8618, #8478, #8296, #8265, #7411, #6756, #6669, #6612
 - No note needed:
-  - moq-lite-07-wip wire or internal codec only: #9687, #9686, #9565, #9444, #9357, #9155, #9082, #9053, #8987, #8965, #8908, #8840, #8838, #8837, #8835, #8827, #8732, #8731, #8699, #8616, #8615, #8545, #8457, #8443, #8375, #8366, #8063, #7872, #7675, #7670, #7435, #6994, #6233, #5983, #9586, #9467
+  - moq-lite-07 wire or internal codec only: #9687, #9686, #9565, #9444, #9357, #9155, #9082, #9053, #8987, #8965, #8908, #8840, #8838, #8837, #8835, #8827, #8732, #8731, #8699, #8616, #8615, #8545, #8457, #8443, #8375, #8366, #8063, #7872, #7675, #7670, #7435, #6994, #6233, #5983, #9586, #9467
   - API added and changed or removed on `main`, never in 0.4.8: #9967 (`arrived`; `created` is additive), #9979 and #9515 (`Connection.Dials`), #9490 (`Track.Live`), #9228 and #7696 (`requests()`, `FillGroups`), #9196 (`Subscriber.start`, `nextInRange`), #9029, #8772, #8741, #8115 (sockets), #8516, #6109, #5695, #6177 (`Auth`), #8444, #7239 (internal `extensions`), #7894, #7854 (`OpenOptions`, `Track.Anchor`), #7349 (`finishAt` error argument), #6747, #6660, #6151 (`Broadcast.finish`), #6446, #5678 (`Prepared`), #6440 (`Track.Producer.largest`), #4916 (announce `live` marker), #4032, #8266 (`compression` is additive), #6614 (`HopSchema`, then removed)
   - additive or internal: #7951, #7557, #7090, #6904, #7257, #6419, #6026, #4876, #8330, #8396, #7753, #6906, #6477
   - behavior fixes with no migration: #9495, #8881, #8595, #6608, #6467, #6452, #6530 (covered by the discovery entry), #4741, #4437, #5083 (Rust timescale default), #4820 (new `TooManyRequests` code, in the codes note), #4969, #6828 and #3939 (wire section), #9794 (lite-07 and draft-23 only; the in-group check is in the rewind entry)
@@ -403,7 +403,7 @@ New package; its `## Unreleased` "First release" entry stands. What moves to it 
 
 ## wire (published protocol versions)
 
-What a peer running a published version (moq-lite-01 to 06, moq-transport drafts) sees when it talks to a 0.22 relay or client. lite-07 is still `moq-lite-07-wip` (unpublished, opt-in) and gets no note. The hang catalog, archive, and stats formats are covered by their own packages.
+What a peer running a published version (moq-lite-01 to 06, moq-transport drafts) sees when it talks to a 0.22 relay or client. lite-07 (`moq-lite-07`) is new in 0.22, so it gets no note. The hang catalog, archive, and stats formats are covered by their own packages.
 
 ### Missing notes
 
@@ -420,7 +420,7 @@ moq-lite-05 and 06 number groups by sequence and carry no trusted media time, si
 What the other side sees:
 
 - A lite-05/06 subscriber of a 0.22 relay gets real timestamps for a timed track (local, or received over lite-07 or a timed moq-transport track). An untimed track, which lite-05/06 cannot declare, goes out declared in milliseconds with every frame stamped 0. That includes every track the relay received over moq-lite-01 to 06 or over moq-transport without a timescale, which a released relay forwarded with their original or arrival-stamped times.
-- A raw track that relies on the transport timestamp (raw `moq-ffi` tracks, hang's `raw` and `cts` containers) loses it across any lite-05/06 hop. Containers that carry their own time in the payload (legacy, LOC, CMAF) are unaffected. To keep transport time, connect publishers and every relay hop with moq-lite-07, which is opt-in (`moq-lite-07-wip`).
+- A raw track that relies on the transport timestamp (raw `moq-ffi` tracks, hang's `raw` and `cts` containers) loses it across any lite-05/06 hop. Containers that carry their own time in the payload (legacy, LOC, CMAF) are unaffected. To keep transport time, keep publishers and every relay hop on moq-lite-07, the default.
 - An untimed subscriber with the default zero max delay starts at the newest group and skips each superseded one; ask for a nonzero max age to replay or ride out reordering.
 
 #### Group IDs are group starts ([#8638](https://github.com/moq-dev/moq/pull/8638), [#9848](https://github.com/moq-dev/moq/pull/9848), [#8918](https://github.com/moq-dev/moq/pull/8918))
@@ -468,7 +468,7 @@ A released node collapsed malformed paths; a 0.22 node refuses them:
 
 - Covered by the Missing notes above: #6753, #6754, #9954, #6996 (superseded by the untimed note), #4822, #5548, #8638, #9848, #9265, #9965, #7752, #7846, #7959, #4982, #6142, #5087, #4942, #4661, #6648, #7037, #6927, #8962, #6843 (its 16 KiB bound is now 4096 bytes), #4820, #6612, #6828
 - No note needed:
-  - lite-07-wip only: #9719, #9720, #9687, #9686, #9565, #9490, #9444, #9467, #9409, #9316, #9155, #9082, #9054, #9053, #8987, #8965, #8908, #8835, #8827, #8840, #8837, #8838, #8731, #8732, #8699, #8616, #8615, #8545, #8457, #8487, #8458, #8366, #8293 (older encodings unchanged), #8220, #8063, #7670, #7764, #7872, #7675, #7597, #7489, #7435, #7349, #6994, #6233, #5983
+  - lite-07 only: #9719, #9720, #9687, #9686, #9565, #9490, #9444, #9467, #9409, #9316, #9155, #9082, #9054, #9053, #8987, #8965, #8908, #8835, #8827, #8840, #8837, #8838, #8731, #8732, #8699, #8616, #8615, #8545, #8457, #8487, #8458, #8366, #8293 (older encodings unchanged), #8220, #8063, #7670, #7764, #7872, #7675, #7597, #7489, #7435, #7349, #6994, #6233, #5983
   - moq-transport-23 (new, opt-in) and lite-07 only: #9794
   - never released on any published version: #8444 (moq-transport in-band AUTH), #6228 (moq-transport FLATE, additive)
   - compatible with published peers: #6177 (the first token still rides the URL query for lite before 07), #6465 (subscribers send Frame Start 0; publishers still honor frame bounds), #6168 (bounds only timestamps lite-05/06 could not carry), #6614 (a hop past 2^62-1 goes out as 0 on lite-01..06; loop detection only), #4969 (relays stop stamping a random hop; no format change), #4242 (no publisher limit encoded as 2^53-1 on lite-05/06, which older readers read as finite), #7729 (wire unchanged; API default, other packages), #4917 (naming only), #4741 (relay resume behavior; no format change), #8375 (announcement availability; no format change), #6452 (relay tie-break), #5770 (datagram scheduling; no wire change), #4032 (API only)

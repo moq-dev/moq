@@ -146,7 +146,9 @@ public final class TrackRequests: AsyncSequence, Sendable {
     /// Declare that groups `start` up to the exclusive `end`, below the newest group or not, will
     /// not be produced: each drops as not found, so readers move past it. Unlike a skip it says
     /// nothing of whether a group ever existed, and a drop is not final: `createGroup` may create
-    /// one again. A group already written keeps what it is.
+    /// one again, though a reader the drop already moved past never sees it. A group already
+    /// written keeps what it is. Once the track's end is declared, naming a group at or past it
+    /// throws and records nothing.
     public func dropGroups(start: UInt64, end: UInt64) throws {
         try ffi.dropGroups(start: start, end: end)
     }

@@ -54,8 +54,8 @@ const GROUP_INTERVAL_MS = 100;
 const HANDOVER = Duration.millis(2000);
 
 const path = Moq.Path.from("drain");
-// Publisher identities travel on the work-in-progress moq-lite-07 only, which nothing offers by default.
-const versions = ["moq-lite-07-wip"];
+// Publisher identities travel on moq-lite-07 only, so pin it rather than allow a fallback.
+const versions = ["moq-lite-07"];
 const trackName = "seq";
 
 function log(message: string) {

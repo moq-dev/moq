@@ -21,7 +21,7 @@ const BUDGET: Duration = Duration::from_millis(500);
 
 /// IETF peers negotiate the same superseded-group budget as Lite peers.
 const VERSIONS: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -141,7 +141,7 @@ async fn a_stalled_group_is_never_cached_downstream_as_finished() {
 		// Lite-07 says a group is whole with its end, which a closed one never has; earlier
 		// versions can't tell a closed group from a whole one, so only an error is safe.
 		let finished = matches!(
-			(&ended, version == &"moq-lite-07-wip"),
+			(&ended, version == &"moq-lite-07"),
 			(Some((_, Some(_))), _) | (Some((Ok(_), None)), false)
 		);
 		if finished {

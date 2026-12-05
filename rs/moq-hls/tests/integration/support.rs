@@ -27,7 +27,7 @@ pub struct Pair {
 impl Pair {
 	/// Connect on moq-lite-07: HLS reads segments by time, which a moq-lite-05/06 copy refuses.
 	pub async fn connect() -> Self {
-		Self::new("moq-lite-07-wip".parse().unwrap(), Default::default()).await
+		Self::new("moq-lite-07".parse().unwrap(), Default::default()).await
 	}
 
 	/// Connect on `version`, with the publisher's origin built from `config`.

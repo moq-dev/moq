@@ -18,4 +18,4 @@
 
 ## Related
 
-- [Fuzz draft-23](/quest/m4/fuzz-ietf-draft23.md) - fuzz coverage of the same codec
+- [Fuzz draft-23](/quest/m3/fuzz-ietf-draft23.md) - fuzz coverage of the same codec

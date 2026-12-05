@@ -608,12 +608,15 @@ impl MoqTrackRequests {
 	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
 	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
 	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
-	/// again. A group already written keeps what it is.
+	/// again, though a reader the drop already moved past never sees it. A group already
+	/// written keeps what it is. Once the track's end is declared, naming a group at or past
+	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
 			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -1041,7 +1044,8 @@ impl MoqTrackProducer {
 		Ok(())
 	}
 
-	/// End the track at the live edge.
+	/// End the track at the live edge, or past the highest group
+	/// [`MoqTrackRequests::drop_groups`] gave up above it.
 	///
 	/// [`finish_at`](Self::finish_at) declares the boundary ahead of time, so this keeps
 	/// that boundary. The handle remains so a later [`abort`](Self::abort) can still run, and
@@ -1070,8 +1074,10 @@ impl MoqTrackProducer {
 	/// Declare the exclusive final group start, possibly ahead of the live edge.
 	///
 	/// Groups below `final_start` may still be created afterwards. Groups at or
-	/// above it are rejected. The producer remains open for groups below the boundary;
-	/// call [`finish`](Self::finish) after producing the remaining groups.
+	/// above it are rejected. A boundary at or below a group
+	/// [`MoqTrackRequests::drop_groups`] gave up fails with a protocol violation. The producer
+	/// remains open for groups below the boundary; call [`finish`](Self::finish) after producing
+	/// the remaining groups.
 	pub fn finish_at(&self, final_start: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();

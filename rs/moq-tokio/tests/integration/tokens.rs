@@ -93,8 +93,8 @@ async fn next(server: &mut Server) -> Seen {
 /// lite-07 carries the credential in SETUP, so the URL stays as the caller wrote it.
 #[tokio::test]
 async fn lite_07_presents_the_token_in_setup() {
-	let mut server = serve("moq-lite-07-wip", "refused").await;
-	let client = client("moq-lite-07-wip", &["credential"]);
+	let mut server = serve("moq-lite-07", "refused").await;
+	let client = client("moq-lite-07", &["credential"]);
 	let url: url::Url = format!("moqt://localhost:{}/room", server.port).parse().unwrap();
 	let _connection = client.connect(url);
 	assert_eq!(
@@ -131,8 +131,8 @@ async fn lite_05_presents_the_token_in_the_url() {
 /// even for a credential the client has since replaced: the app reconnects with it.
 #[tokio::test]
 async fn a_refused_first_session_ends_the_connection() {
-	let mut server = serve("moq-lite-07-wip", "old").await;
-	let client = client("moq-lite-07-wip", &["old"]);
+	let mut server = serve("moq-lite-07", "old").await;
+	let client = client("moq-lite-07", &["old"]);
 	let url: url::Url = format!("moqt://localhost:{}/", server.port).parse().unwrap();
 	let connection = client.connect(url);
 	assert_eq!(next(&mut server).await.token.as_deref(), Some("old"));
@@ -149,7 +149,7 @@ async fn a_refused_first_session_ends_the_connection() {
 /// A refused credential is the tokens' answer.
 #[tokio::test]
 async fn a_refused_credential_answers_the_tokens() {
-	refused_credential_answers(config("moq-lite-07-wip", &["old"])).await;
+	refused_credential_answers(config("moq-lite-07", &["old"])).await;
 }
 
 /// Without AUTH, a refusal after the session went live is still the answer, never a grant.

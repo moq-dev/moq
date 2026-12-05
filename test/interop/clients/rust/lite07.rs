@@ -25,7 +25,7 @@ use moq_net::{
 };
 use tokio::io::AsyncBufReadExt;
 
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 /// Each group's span, and the spacing of its frames.
 const SPAN: u64 = 1000;
 const FRAMES: [u64; 4] = [0, 250, 500, 750];

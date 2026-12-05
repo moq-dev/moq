@@ -472,7 +472,7 @@ macro_rules! handover_tests {
 // Only an identity lets `R` resume onto another route; older wires end the subscription
 // with its route instead (see `route_change`).
 handover_tests! {
-	lite_07: "moq-lite-07-wip",
+	lite_07: "moq-lite-07",
 }
 
 macro_rules! fetch_tests {
@@ -503,5 +503,5 @@ macro_rules! fetch_tests {
 // and still answers from the open group it can no longer feed, and a lite-05/06 copy refuses
 // a fetch by key.
 fetch_tests! {
-	fetch_lite_07: "moq-lite-07-wip",
+	fetch_lite_07: "moq-lite-07",
 }

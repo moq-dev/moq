@@ -61,7 +61,7 @@ group's start, which shows where the frames split.
 `fetch` takes the track name literally. `/fetch` splits its path on the last
 `/`, so it cannot reach a track whose name contains one. Both give up after 30
 seconds, and `moq fetch` exits non-zero when the broadcast or group is missing. A
-group past the live edge of a track fed over `moq-lite-07-wip` is waited for
+group past the live edge of a track fed over `moq-lite-07` is waited for
 until it is produced.
 
 ## Stats

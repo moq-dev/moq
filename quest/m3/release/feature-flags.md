@@ -10,9 +10,11 @@ integration, forwarded by dependents under the same name; a feature that only
 trims compile time is removed in favor of always-compiled code. The scope
 covers the defaults and `full` sets of shipped binaries, and the feature lists
 the bindings and packaging builds pass. Each change the maintainer approves is
-a quest that lands before the cut. A feature that matches a reason the Plan's
-Kept list records (the poll-first `async` design, a test or harness hook, an
-optional `serde`, or a layering split) also stays.
+filed by kind for the first cut whose phase permits it to land (deferring wire
+or combined API+wire changes found during an optional mid-cycle API cut to the
+wire/cycle cut unless the maintainer converts that cut). A feature that matches
+a reason the Plan's Kept list records (the poll-first `async` design, a test or
+harness hook, an optional `serde`, or a layering split) also stays.
 
 ## Plan
 
@@ -26,7 +28,17 @@ Decided 2026-11-12 (maintainer, /quest-audit): a first pass on `main` as it
 stood, then this delta pass, interim now and re-checked after m2. Like the [API shape
 review](/quest/m3/release/api-review.md), it changes no code: it proposes
 each change with a recommendation and files each approved change as a quest
-in m2.
+(in m2 before the `0.22.0` cut; after `0.22.0`, filed by kind in m1 internal,
+m2 additive public API, or m3 breaking API/wire per
+[quest/README.md](/quest/README.md)) targeting the first cut whose phase
+permits it to land (so during an optional mid-cycle API cut, a wire-changing or
+combined API+wire change defers to the wire/cycle cut unless the maintainer
+converts that cut). Reserve `Required` links on a cut for follow-ups in the
+same or an earlier milestone (as [quest/README.md](/quest/README.md) requires);
+for an on-demand `m1` API cut whose approved API breaks sit in `m3`, record a
+`## Waiting` / readiness check on the active review or `/quest/m1/release/cut.md`
+verifying those named `m3` follow-ups have landed before cutting, never an
+`m1 -> m3` `Required` link.
 
 What the first pass ([moq-dev/moq#8765](https://github.com/moq-dev/moq/pull/8765))
 judged, so this pass reads only the difference:
@@ -90,7 +102,7 @@ What to check first in this pass:
   moq-audio's `capture` and `playback` no longer need a system library to
   build, and their premise needs re-judging.
 
-Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
+Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs (cache-gap-soundness (finished in [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
 ## Related
 

@@ -116,7 +116,7 @@ fn ended(paths: &[&str]) -> Vec<(bool, String)> {
 /// where only an ANNOUNCE says it went.
 fn lost(version: Version, paths: &[&str]) -> Vec<(bool, String)> {
 	match version.to_string().as_str() {
-		"moq-lite-07-wip" => paths.iter().map(|path| (false, format!("offline {path}"))).collect(),
+		"moq-lite-07" => paths.iter().map(|path| (false, format!("offline {path}"))).collect(),
 		_ => ended(paths),
 	}
 }
@@ -212,7 +212,7 @@ async fn claimed(version: &str, mounted: bool) {
 
 	let events = drain(&mut routes).await;
 	assert_eq!(kinds(&events), [("start", answer.to_string())], "{version}");
-	if version.to_string() == "moq-lite-07-wip" {
+	if version.to_string() == "moq-lite-07" {
 		assert_eq!(events[0].2, worker.job(), "{version}");
 	}
 
@@ -237,7 +237,7 @@ async fn claimed(version: &str, mounted: bool) {
 async fn a_claim_above_the_target_outranks_a_claim_above_the_mount_point() {
 	use crate::claim_jobs::{Worker, settle, watch};
 
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let root = Worker::new(1, "", "root");
 	let rival = Worker::new(3, "tenant-b/x", "rival");
 	let relay = produce_origin(2);
@@ -272,13 +272,13 @@ macro_rules! mounted_tests {
 
 mounted_tests! {
 	mounted_lite06: mounted("moq-lite-06"),
-	mounted_lite07: mounted("moq-lite-07-wip"),
+	mounted_lite07: mounted("moq-lite-07"),
 	rooted_inside_lite06: rooted_inside("moq-lite-06"),
-	rooted_inside_lite07: rooted_inside("moq-lite-07-wip"),
+	rooted_inside_lite07: rooted_inside("moq-lite-07"),
 	relayed_lite06: relayed("moq-lite-06"),
-	relayed_lite07: relayed("moq-lite-07-wip"),
+	relayed_lite07: relayed("moq-lite-07"),
 	claimed_unmounted_lite06: claimed("moq-lite-06", false),
-	claimed_unmounted_lite07: claimed("moq-lite-07-wip", false),
+	claimed_unmounted_lite07: claimed("moq-lite-07", false),
 	claimed_beneath_the_mount_lite06: claimed("moq-lite-06", true),
-	claimed_beneath_the_mount_lite07: claimed("moq-lite-07-wip", true),
+	claimed_beneath_the_mount_lite07: claimed("moq-lite-07", true),
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use moq_mux::catalog::Stream;
 use moq_net::{Identity, Timestamp, origin, track};
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 struct Relay {
 	url: url::Url,
@@ -315,7 +315,7 @@ macro_rules! versions {
 }
 
 versions! {
-	lite07: "moq-lite-07-wip",
+	lite07: "moq-lite-07",
 	ietf22: "moq-transport-22",
 }
 

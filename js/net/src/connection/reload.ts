@@ -48,7 +48,7 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  *
  * The delays carry jitter, so a fleet of tabs knocked offline together doesn't reconnect in
  * lockstep. Nothing retries until a session to the current URL has been established: the peer
- * accepts the connection credential (its SETUP, or on moq-lite-07-wip the AUTH_OK to the
+ * accepts the connection credential (its SETUP, or on moq-lite-07 the AUTH_OK to the
  * connection's own credential) or drains the session with a GOAWAY, which no refusal sends. On
  * moq-lite 03/04, which answer the credential with nothing, staying up past
  * {@link Backoff.healthy} establishes it too; a version with an answer waits for it however long
