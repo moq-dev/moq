@@ -60,6 +60,13 @@ function parse(jwks: string): KeySet {
 	}
 }
 
+/** A set of `keys`, throwing when two share a `kid`. */
+function from(keys: Key[]): KeySet {
+	const result = KeySetSchema.safeParse({ keys });
+	if (!result.success) throw new Error(`Invalid key set: ${result.error.message}`);
+	return result.data;
+}
+
 /** Strip the private material from every key in the set. Throws on a symmetric (oct) key, which has no public half, and on a key that cannot verify. */
 function toPublic(set: KeySet): PublicKeySet {
 	return { keys: set.keys.map(Key.public) };
@@ -121,6 +128,8 @@ async function verify(set: KeySet, token: string): Promise<Claims> {
 export const KeySet = {
 	/** Parse a JWK Set from JSON. Throws when the JSON or any key in it is invalid. */
 	parse,
+	/** A set of `keys`, throwing when two share a `kid`. */
+	from,
 	/** Strip the private material from every key in the set. Throws on a symmetric (oct) key, which has no public half, and on a key that cannot verify. */
 	public: toPublic,
 	/** The key with the given `kid`, or undefined when the set has no such key. */

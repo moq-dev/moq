@@ -458,6 +458,7 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 
 export const KeySet: {
 	find: (set: KeySet, kid: string) => Key | undefined;
+	from: (keys: Key[]) => KeySet;
 	parse: (jwks: string) => KeySet;
 	public: (set: KeySet) => PublicKeySet;
 	sign: (set: KeySet, claims: ClaimsInput) => Promise<string>;
