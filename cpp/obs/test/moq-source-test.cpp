@@ -1760,7 +1760,7 @@ int main()
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			const auto &pending = ctx->connection->pending_audio;
-			if (!pending || !pending->audio_consumer)
+			if (!pending)
 				return false;
 			candidate = pending;
 			std::lock_guard<std::mutex> failure_lock(g_candidate_mutex);
@@ -1810,7 +1810,7 @@ int main()
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			pending = ctx->connection->pending_audio;
-			return pending && pending->audio_consumer;
+			return pending != nullptr;
 		}));
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
