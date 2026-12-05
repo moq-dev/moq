@@ -1022,11 +1022,9 @@ impl Controller for Cluster {
 	}
 
 	fn metrics(&self) -> congestion::Metrics {
-		congestion::Metrics {
-			congestion_window: self.window(),
-			probe_inflight: Some(Self::INFLIGHT),
-			..Default::default()
-		}
+		let mut metrics = congestion::Metrics::new(self.window());
+		metrics.probe_inflight = Some(Self::INFLIGHT);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

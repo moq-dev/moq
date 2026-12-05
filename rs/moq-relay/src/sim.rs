@@ -172,7 +172,7 @@ impl Net {
 			// Past what the pool counts in milliseconds, so it never expires idle groups.
 			duration: Some(Duration::MAX.into()),
 			// No governor either: its timer would keep the mesh from settling.
-			headroom: Some("0".to_string()),
+			headroom: Some(crate::Size::NONE),
 			..Default::default()
 		};
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));

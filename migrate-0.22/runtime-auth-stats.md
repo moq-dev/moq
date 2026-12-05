@@ -156,10 +156,10 @@ if producer.close().is_err() { inspect(&producer.read()); }
   > endpoint instead of one per connection.
 - "Workers are unpinned by default (#5688)": `with_pin` is removed. Replace the second sentence and the example with:
   > Set the `pin` field to keep pinning; `worker::Config::auto()` sizes the group to the
-  > process's cores.
+  > process's cores. The count is a `NonZeroU16` ([#10684](https://github.com/moq-dev/moq/pull/10684)).
   >
   > ```rust
-  > let mut workers = moq_tokio::worker::Config::new(8);
+  > let mut workers = moq_tokio::worker::Config::new(std::num::NonZeroU16::new(8).unwrap());
   > workers.pin = true;
   > ```
 - "Accepted sessions return their driver task (#5562)": drop. `server::Request::ok()` returns `Session` again ([#6529](https://github.com/moq-dev/moq/pull/6529)), as in 0.19.38.
@@ -197,7 +197,8 @@ available. The default features are now `env-filter`, `toml`, and `watch`.
 #### `Client::connect` returns `Connecting`, and `Status` is gone ([#9979](https://github.com/moq-dev/moq/pull/9979), [#9150](https://github.com/moq-dev/moq/pull/9150), [#8370](https://github.com/moq-dev/moq/pull/8370), [#8954](https://github.com/moq-dev/moq/pull/8954))
 
 `Client::connect` returns a `Connecting` that resolves to the `Connection` once the first
-session is established, and `Client::publish` and `consume` return `Option<Connecting>`.
+session is established. `Client::publish` and `consume` are removed: call
+`client.with_publisher(origin).connect(url)` or `client.with_subscriber(origin).connect(url)`.
 `Connection::established()` and `poll_established()` are removed. Take a monitor or a
 persistent handle (`allocator()`, `tokens()`, ...) from the `Connecting` before awaiting it,
 and call `Connecting::abort` to stop the dial.
@@ -211,7 +212,8 @@ let connection = client.connect(url).await?;
 
 `Status`, `Connection::status()`, and `poll_status()` are removed. Watch
 `connection.monitor().state_changed(revision)` and match `connection::Phase`, whose variants
-carry their data (`Phase::Connected { transport, version }`, `Phase::Disconnected { failure }`).
+carry their data (`Phase::Connected { transport, version, .. }`, `Phase::Disconnected { failure, .. }`).
+`Phase` and its variants are `#[non_exhaustive]`, so a match also needs a `_` arm.
 
 `Restart` is `moq_net::reconnect::Restart`, re-exported: `Restart::Wait` is removed, so use
 `Restart::Handoff` or `Redial`. `connection::Goaway` is `connection::Handover`, the type of
@@ -605,10 +607,10 @@ tokio::spawn(driver);
 `ws::Server` does. With none set, it accepts only the bare `qmux-0X` ALPNs. Move ALPNs you set
 on the rustls config to those builders.
 
-#### `TcpStats` is Linux and macOS only ([#6855](https://github.com/moq-dev/moq/pull/6855))
+#### `TcpStats` is replaced by `tcp::stats` ([#6855](https://github.com/moq-dev/moq/pull/6855), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`qmux::TcpStats` was on every Unix; it now exists only on Linux and macOS. Elsewhere, omit
-socket statistics or supply your own `SocketStats`.
+`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)`, given a tokio `TcpStream`, returns the same statistics
+as a `SharedSocketStats` on every platform: `Some` on Linux and macOS, `None` elsewhere.
 
 ### Disposition
 

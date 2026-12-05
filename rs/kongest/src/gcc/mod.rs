@@ -503,8 +503,9 @@ impl Controller for Gcc {
         true
     }
 
-    fn on_probe_target(&mut self, bytes_per_second: u64) {
-        self.probe_target = Some(bytes_per_second);
+    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {
+        // No target allocates nothing, so GoogCC stops probing toward one
+        self.probe_target = Some(bytes_per_second.map_or(0, std::num::NonZeroU64::get));
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {

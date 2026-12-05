@@ -648,8 +648,8 @@ fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::dem
 		"moq_relay_demux_dropped",
 		"Datagrams the QUIC port dropped, by reason.",
 		moq_tokio::quic::demux::Discard::ALL
-			.into_iter()
-			.map(|reason| ([("reason", reason.as_str())], counters.get(reason))),
+			.iter()
+			.map(|&reason| ([("reason", reason.as_str())], counters.get(reason))),
 	)
 }
 
@@ -1209,7 +1209,7 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 		let rows = snaps
 			.iter()
 			.enumerate()
-			.map(|(worker, snap)| ([("worker", worker)], Distribution(field(snap))));
+			.map(|(worker, snap)| ([("worker", worker)], Distribution::from(field(snap))));
 		family(encoder, name, help, MetricType::Histogram, rows)?;
 	}
 	Ok(())
@@ -1225,15 +1225,33 @@ fn encode_uring(_encoder: &mut DescriptorEncoder, _workers: &[UringWorker]) -> s
 /// An io_uring worker's histogram, whose cumulative buckets the encoder takes as
 /// per-bucket counts.
 #[cfg(uring)]
-struct Distribution(moq_uring::metrics::Histogram);
+struct Distribution {
+	/// Inclusive bucket bounds, `None` for infinity.
+	bounds: &'static [Option<u64>],
+	/// Cumulative counts at each of `bounds`.
+	buckets: Vec<u64>,
+	sum: u64,
+}
+
+#[cfg(uring)]
+impl From<moq_uring::metrics::Histogram> for Distribution {
+	fn from(histogram: moq_uring::metrics::Histogram) -> Self {
+		Self {
+			bounds: moq_uring::metrics::Histogram::bounds(),
+			buckets: histogram.buckets().to_vec(),
+			sum: histogram.sum(),
+		}
+	}
+}
 
 #[cfg(uring)]
 impl EncodeMetric for Distribution {
 	fn encode(&self, mut encoder: prometheus_client::encoding::MetricEncoder) -> std::fmt::Result {
 		let mut below = 0;
-		let buckets: Vec<(f64, u64)> = moq_uring::metrics::Histogram::BOUNDS
-			.into_iter()
-			.zip(self.0.buckets)
+		let buckets: Vec<(f64, u64)> = self
+			.bounds
+			.iter()
+			.zip(self.buckets.iter().copied())
 			.map(|(bound, cumulative)| {
 				// The encoder writes `f64::INFINITY` as `+Inf`. Bucket reads may be a few
 				// operations apart, so a later bucket can read below an earlier one.
@@ -1246,8 +1264,9 @@ impl EncodeMetric for Distribution {
 			})
 			.collect();
 		encoder.encode_histogram::<prometheus_client::encoding::NoLabelSet>(
-			self.0.sum as f64,
-			self.0.count(),
+			self.sum as f64,
+			// The last bucket is unbounded, so it counts every observation.
+			self.buckets.last().copied().unwrap_or_default(),
 			&buckets,
 			None,
 		)
@@ -1570,12 +1589,13 @@ mod tests {
 	#[cfg(uring)]
 	#[test]
 	fn uring_histograms_keep_cumulative_buckets() {
-		let histogram = moq_uring::metrics::Histogram {
-			buckets: [1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
-			sum: 40,
-		};
-		let body = render(move |encoder| {
-			let rows = [([("worker", 0)], Distribution(histogram))];
+		let body = render(|encoder| {
+			let histogram = Distribution {
+				bounds: moq_uring::metrics::Histogram::bounds(),
+				buckets: vec![1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
+				sum: 40,
+			};
+			let rows = [([("worker", 0)], histogram)];
 			family(encoder, "h", "A histogram.", MetricType::Histogram, rows)
 		});
 		for line in [
@@ -1698,8 +1718,8 @@ mod tests {
 	#[tokio::test]
 	async fn cache_metrics_read_the_cluster_pool() {
 		let config = crate::cache::Config {
-			capacity: Some("1MiB".to_string()),
-			headroom: Some("0".to_string()),
+			capacity: Some("1MiB".parse().unwrap()),
+			headroom: Some(crate::Size::NONE),
 			..Default::default()
 		};
 		let cache = config.init().unwrap();
