@@ -821,7 +821,7 @@ export class Publisher {
 
 			const ranked = new Priority(track, info.priority);
 			ranking = ranked;
-			const properties = trackProperties(info, msg.propertiesWanted);
+			const properties = trackProperties(info, msg.propertiesWanted, version);
 
 			if (answer) {
 				// The resuming update learns where the subscription now joins.
@@ -2410,7 +2410,7 @@ export class Publisher {
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
 					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
-					properties: trackProperties(info, msg.propertiesWanted),
+					properties: trackProperties(info, msg.propertiesWanted, version),
 				});
 			} catch (err: unknown) {
 				if (hold.signal.reason === cancel) {
@@ -2639,11 +2639,11 @@ function untilGivenUp(group: group.Consumer, signal: AbortSignal): { signal: Abo
  *
  * @internal Exported for tests.
  */
-export function trackProperties(info: Info, wanted: boolean): Properties.Properties {
+export function trackProperties(info: Info, wanted: boolean, version: IetfVersion): Properties.Properties {
 	// INCLUDE_PROPERTIES=0. The block stays present but empty.
 	if (!wanted) return {};
 	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
-	return {
+	const restated: Properties.Properties = {
 		// An untimed track declares none, so it stays untimed downstream.
 		timescale: info.timescale ?? undefined,
 		priority: toWire(info.priority),
@@ -2652,6 +2652,9 @@ export function trackProperties(info: Info, wanted: boolean): Properties.Propert
 		// No MAX_CACHE_DURATION: our max age expires only superseded groups, while that
 		// property expires every object, the newest included, after the given time.
 	};
+	// The moq-transport publisher's other properties, such as LOC's TIMESCALE (0x08), go on as it sent them.
+	if (!info.properties?.length || info.ietf === undefined) return restated;
+	return { ...restated, unknown: Properties.forwarded(info.properties, info.ietf, version, restated) };
 }
 
 /** Read within a fixed filter, ending at its cap once the track itself finishes. */

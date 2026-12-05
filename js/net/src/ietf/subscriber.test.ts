@@ -855,6 +855,18 @@ test("a track without TIMESCALE arrives untimed, even if an object carries a Tim
 	track.close();
 });
 
+// The publisher's Track Properties this package does not act on, such as LOC's TIMESCALE (0x08),
+// stay on the received track's info, so a hop serving it onward forwards them.
+test.each(VERSIONS)("%p: a received track keeps the Track Properties it does not act on", async (version) => {
+	const loc = { id: 0x08n, value: 90000n };
+	const { track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO, unknown: [loc] } });
+	const info = await track.info();
+	expect(info.timescale).toBe(Timescale.MICRO);
+	expect(info.properties).toEqual([loc]);
+	expect(info.ietf).toBe(version);
+	track.close();
+});
+
 test.each(VERSIONS)(
 	"%p: a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE",
 	async (version) => {

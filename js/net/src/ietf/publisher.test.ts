@@ -3140,6 +3140,42 @@ test.each([[Version.DRAFT_18, GroupOrder.Descending]] as const)(
 	},
 );
 
+/**
+ * A track received over moq-transport serves the Track Properties this package does not act on
+ * onward as its publisher sent them, LOC's TIMESCALE (0x08) included, on every pair of drafts. 0x06
+ * means something else between draft-18 and later drafts, so a mutable one stays behind there.
+ * Mirrors the Rust `track_property_0x08_crosses_every_draft`.
+ */
+test("a received track's unknown Track Properties cross every pair of drafts", async () => {
+	const loc = { id: 0x08n, value: 90000n };
+	const six = { id: 0x06n, value: 3n };
+	for (const from of IETF_VERSIONS) {
+		for (const version of IETF_VERSIONS) {
+			const fx = fixture(version);
+			defined(
+				fx.broadcast.createTrack("video", {
+					timescale: Timescale.MILLI,
+					ietf: from,
+					properties: [six, loc],
+				}),
+			);
+			const { ok } = await runSubscribe(
+				fx,
+				new Subscribe({
+					requestId: 7n,
+					trackNamespace: Path.from("test"),
+					trackName: "video",
+					subscriberPriority: 0,
+				}),
+			);
+			const across = (from === Version.DRAFT_18) !== (version === Version.DRAFT_18);
+			expect(ok.properties.unknown, `${from} -> ${version}`).toEqual(across ? [loc] : [six, loc]);
+			expect(ok.properties.timescale, `${from} -> ${version}`).toBe(Timescale.MILLI);
+			fx.close();
+		}
+	}
+});
+
 /** A track with units declares TIMESCALE in SUBSCRIBE_OK, the units of its Group IDs, and stamps no object. */
 test("a timed track declares TIMESCALE and sends no Timestamp", async () => {
 	for (const version of IETF_VERSIONS) {
@@ -5392,6 +5428,7 @@ test("a max age is never sent as MAX_CACHE_DURATION", () => {
 			refresh: { ratio: null, interval: null },
 		},
 		true,
+		Version.DRAFT_22,
 	);
 	expect(properties.maxCacheDuration).toBeUndefined();
 });

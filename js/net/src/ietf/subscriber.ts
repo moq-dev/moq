@@ -1131,6 +1131,7 @@ export class Subscriber {
 				// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
 				maxAge: cache === undefined ? null : Duration.millis(Number(cache)),
 				ietf: this.#session.version,
+				...(ok.properties.unknown && { properties: ok.properties.unknown }),
 			});
 			producer = staged.producer;
 			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
@@ -1675,6 +1676,7 @@ export class Subscriber {
 					// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
 					maxAge: maxCacheDuration === undefined ? null : Duration.millis(Number(maxCacheDuration)),
 					ietf: version,
+					...(ok.properties.unknown && { properties: ok.properties.unknown }),
 				});
 		const producer = known ?? staged?.producer;
 		if (!producer) throw new Error("subscription has no track");

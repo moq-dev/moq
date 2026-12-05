@@ -262,6 +262,8 @@ function timedId(state: GroupState, timescale: Timescale, index: number): bigint
 		memo.index <= index &&
 		frames.at(memo.index) === held;
 	let prior = resume ? memo.id : undefined;
+	// The last queued frame derived, published once the scan ends: one weak reference per lookup.
+	let last: { index: number; frame: Frame; id: bigint } | undefined;
 	for (let at = resume ? memo.index + 1 : 0; at <= index; at++) {
 		const frame = frames.at(at);
 		// The open DEFLATE frame's header counts at its index before the frame enters the queue.
@@ -269,8 +271,9 @@ function timedId(state: GroupState, timescale: Timescale, index: number): bigint
 		const stamp = frame?.timestamp ?? header?.info.timestamp;
 		if (stamp?.scale === undefined) return undefined;
 		prior = timestampObjectId(state.start, prior, BigInt(floorAt(stamp, timescale))).id;
-		if (frame) state.timedLast.current = { timescale, index: at, frame: new WeakRef(frame), id: prior };
+		if (frame) last = { index: at, frame, id: prior };
 	}
+	if (last) state.timedLast.current = { timescale, index: last.index, frame: new WeakRef(last.frame), id: last.id };
 	return prior;
 }
 

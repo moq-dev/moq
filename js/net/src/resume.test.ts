@@ -19,6 +19,7 @@ import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Front, routeFailed } from "./resume.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { unwanted } from "./util/demand.ts";
@@ -193,6 +194,30 @@ async function setup() {
 		},
 	};
 }
+
+// A routed reader's join reads the live group's moq-timestamp Object ID from a route copy's cached
+// group, never replaying it into a mirror, and agrees with what a mirror of it derives.
+test("a routed join reads the cached timed Object ID without mirroring the group", async () => {
+	const fx = await setup();
+	const source = defined(fx.a.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const reader = fx.active.track("video").subscribe({ ranges: [{}] });
+	await settle();
+	const group = hooks.createEmpty(source, 1000n);
+	const ids: (bigint | undefined)[] = [];
+	for (const [index, ms] of [1000, 1033, 1033, 1100].entries()) {
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		await settle();
+		const direct = hooks.cachedTimedId(reader, 1000n, index, Timescale.MILLI);
+		const mirrored = defined(hooks.cachedGroup(reader, 1000n));
+		expect(direct).toBe(hooks.groupTimedId(mirrored, index, Timescale.MILLI));
+		mirrored.close();
+		ids.push(direct);
+	}
+	expect(ids).toEqual([0n, 33n, 34n, 100n]);
+	group.finish();
+	reader.close();
+	fx.close();
+});
 
 test("returning to a route reuses its subscription and held group", async () => {
 	const clock = new Manual();

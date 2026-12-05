@@ -85,8 +85,8 @@ These land with the next breaking release.
 - **Timed tracks carry timestamps in their Object IDs on every moq-transport
   draft.** A timed track declares `ID_TIMESCALE` (`0x40B70`) and numbers its
   objects by [moq-timestamp](/draft/moq-timestamp) on drafts 18, 20, and 22 as
-  well as 23, and `TIMESCALE` (`0x08`) is LOC's, which a Rust relay passes
-  through opaquely and a JavaScript republisher drops. A
+  well as 23, and `TIMESCALE` (`0x08`) is LOC's, which relays pass through
+  opaquely. A
   0.3.24 peer still declares `0x08` with consecutive Object IDs on those drafts,
   so its timed tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber
   stamps a 0.22 node's objects with their arrival time. It also expects

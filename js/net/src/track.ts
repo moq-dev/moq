@@ -24,6 +24,7 @@ import { type Asker, FillState, type Lookup, type Requests, requestsOf } from ".
 import { encodable } from "./flate/group.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
+import type { Property as TrackProperty } from "./ietf/properties.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import {
 	type Ask,
@@ -194,6 +195,11 @@ export interface Info {
 	refresh: Refresh;
 	/** The original moq-transport publisher's draft. @internal */
 	ietf?: IetfVersion;
+	/**
+	 * The moq-transport Track Properties this package does not act on, as {@link ietf}'s draft
+	 * serialized them, which a moq-transport hop forwards. @internal
+	 */
+	properties?: readonly TrackProperty[];
 }
 
 /**
@@ -264,6 +270,7 @@ export function authoredInfo(init: InfoInit = {}): Info {
 		priority: priorityValue(init.priority ?? DEFAULT_PRIORITY),
 		refresh: authoredRefresh(init.refresh),
 		...(init.ietf === undefined ? {} : { ietf: init.ietf }),
+		...(init.properties === undefined ? {} : { properties: init.properties }),
 	};
 }
 
@@ -6436,17 +6443,11 @@ export class Subscriber {
 			return producer && cachedMirror(producer, key, from);
 		};
 		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
+			if (subscriber.#resume) return subscriber.#resume.cachedTimedId(key, index, timescale);
 			// The group itself, not a mirror of it: mirroring replays every frame it holds.
-			const source = !subscriber.#resume && subscriber.#state.producer;
-			const group = source ? cachedSource(source, key) : undefined;
-			if (group) return hooks.groupSourceTimedId(group, index, timescale);
-			const cached = hooks.cachedGroup(subscriber, key);
-			if (!cached) return undefined;
-			try {
-				return hooks.groupTimedId(cached, index, timescale);
-			} finally {
-				cached.close();
-			}
+			const producer = subscriber.#state.producer;
+			const group = producer && cachedSource(producer, key);
+			return group && hooks.groupSourceTimedId(group, index, timescale);
 		};
 		hooks.judgedGroup = (subscriber, key) => {
 			if (subscriber.#resume) return subscriber.#resume.judgedGroup(key);
