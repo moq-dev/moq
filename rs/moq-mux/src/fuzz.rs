@@ -1,5 +1,5 @@
 //! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches, plus their seeds.
+//! untrusted publisher reaches and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
@@ -32,6 +32,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("cmaf", cmaf),
 	("annexb", annexb),
 	("catalog", catalog),
+	("mp4_repair", mp4_repair),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -262,6 +263,67 @@ fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {
 	video.chain(audio).all(|container| container.is_ok())
 }
 
+/// The chapters [`mp4_repair`] finishes with when its leading byte is odd.
+fn repair_chapters(selector: u8) -> Vec<crate::container::mp4::Chapter> {
+	if selector & 1 == 0 {
+		return Vec::new();
+	}
+	let chapter = |millis, title: &str| crate::container::mp4::Chapter {
+		time: moq_net::Timestamp::from_millis(millis).expect("a fixed time"),
+		title: title.to_string(),
+	};
+	vec![chapter(0, "First"), chapter(40, "Second")]
+}
+
+/// A recording left on disk after a crash, as `moq repair` finishes it: a selector byte whose
+/// low bit finishes with chapters, then the file.
+///
+/// A repair that rebuilds a finish leaves a file that repairs as already finished, whose boxes
+/// all decode and end with the `moov` it appended.
+pub fn mp4_repair(data: &[u8]) -> bool {
+	use crate::container::mp4;
+	use mp4_atom::DecodeMaybe;
+
+	let Some((&selector, file)) = data.split_first() else {
+		return false;
+	};
+	let chapters = repair_chapters(selector);
+	let Ok(finish) = mp4::repair(&mut std::io::Cursor::new(file), &chapters) else {
+		return false;
+	};
+	let Some(finish) = finish else {
+		return true;
+	};
+	let mut repaired = file.to_vec();
+	finish.write_to(&mut repaired).expect("memory takes every write");
+
+	let again = mp4::repair(&mut std::io::Cursor::new(&repaired[..]), &chapters)
+		.unwrap_or_else(|err| panic!("a repaired file does not repair: {err}"));
+	assert!(again.is_none(), "a repaired file is not finished");
+
+	let mut cursor = std::io::Cursor::new(&repaired[..]);
+	let mut last = None;
+	while let Some(atom) =
+		mp4_atom::Any::decode_maybe(&mut cursor).unwrap_or_else(|err| panic!("a repaired file does not decode: {err}"))
+	{
+		last = Some(atom);
+	}
+	assert!(
+		matches!(last, Some(mp4_atom::Any::Moov(_))),
+		"a repaired file does not end with its moov"
+	);
+	true
+}
+
+/// bbb.mp4's first four fragments as a recording that crashed: its `ftyp`, the reserved `free`
+/// box, then the fragmented `moov` and the fragments.
+fn crashed_recording() -> Vec<u8> {
+	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
+	// The ftyp is bbb.mp4's first 28 bytes.
+	let (ftyp, rest) = bbb.split_at(28);
+	[ftyp, &crate::container::mp4::FREE[..], rest].concat()
+}
+
 /// One input to start a target from.
 pub struct Seed {
 	/// The target it feeds, a key of [`TARGETS`].
@@ -358,6 +420,23 @@ pub fn seeds() -> Vec<Seed> {
 	}
 	add(0, &[include_bytes!("../../hang/fixtures/catalog-clock.json")]);
 	add(0, &[include_bytes!("../../hang/fixtures/catalog-stats-echo.json")]);
+
+	let crashed = crashed_recording();
+	for selector in [0, 1] {
+		// Whole, cut mid-fragment, and finished.
+		let mut finished = crashed.clone();
+		crate::container::mp4::repair(&mut std::io::Cursor::new(&crashed[..]), &repair_chapters(selector))
+			.expect("the recording repairs")
+			.expect("the recording is unfinished")
+			.write_to(&mut finished)
+			.expect("memory takes every write");
+		for file in [&crashed[..], &crashed[..crashed.len() - 20], &finished] {
+			seeds.push(Seed {
+				target: "mp4_repair",
+				data: [&[selector][..], file].concat(),
+			});
+		}
+	}
 
 	seeds
 }

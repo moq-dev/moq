@@ -329,7 +329,7 @@ impl<'a> Message<'a> for TrackProperties {
 		if properties
 			.values
 			.iter()
-			.any(|property| crate::ietf::properties::understood(property.id, version))
+			.any(|property| crate::ietf::properties::understood(property.id))
 		{
 			return Err(DecodeError::InvalidValue);
 		}
@@ -570,15 +570,13 @@ mod tests {
 			decode(&wire(&[opaque(0x40B70)], draft18)).is_err(),
 			"an understood property"
 		);
-		// A draft-18..22 track's timescale is `0x08`, which TRACK_INFO carries; on draft-23 it is opaque.
-		assert!(
-			decode(&wire(&[opaque(0x08)], draft18)).is_err(),
-			"a draft-18..22 timescale"
-		);
-		assert!(
-			decode(&wire(&[opaque(0x08)], code(Draft::Draft23))).is_ok(),
-			"an opaque 0x08 on draft-23"
-		);
+		// LOC's TIMESCALE (0x08) is opaque from every draft.
+		for draft in [Draft::Draft18, Draft::Draft20, Draft::Draft22, Draft::Draft23] {
+			assert!(
+				decode(&wire(&[opaque(0x08)], code(draft))).is_ok(),
+				"an opaque 0x08 on {draft}"
+			);
+		}
 		assert!(
 			decode(&wire(&[opaque(0x40)], 0)).is_err(),
 			"properties on a moq-lite track"

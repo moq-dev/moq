@@ -78,6 +78,9 @@
 
 pub mod consumer;
 mod error;
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
 /// The `.info` object holding a track's immutable properties.
 pub mod info;
 mod layout;

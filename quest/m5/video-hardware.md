@@ -20,7 +20,7 @@ by [VA-API external images](/quest/m5/vaapi-vulkan-import.md).
 
 Decided 2026-11-15 (maintainer, /quest-complete): ✅ split the items the
 `windows` host (RTX 2070, no camera) can run today, the Windows GPU probes and
-the two dx12 export tests, into [Windows GPU tests](/quest/m4/windows-gpu-tests.md)
+the two dx12 export tests, into [Windows GPU tests](/quest/m3/windows-gpu-tests.md)
 (rejected: splitting them into the lab; keeping everything here until the
 whole hardware set is on hand).
 
@@ -94,6 +94,6 @@ is not a bug any amount of review finds.
 
 ## Related
 
-- [Windows GPU tests](/quest/m4/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
+- [Windows GPU tests](/quest/m3/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
 - [#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
 - [Embedded video path](/quest/m5/video-embedded.md) - presenting on a Pi, which is a different gap

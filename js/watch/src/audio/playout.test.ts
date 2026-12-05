@@ -114,8 +114,8 @@ async function measure(t: Arrival[], budget: (target: Duration) => Duration): Pr
 				group.finish();
 			}
 
-			// A macrotask boundary, so the group readers have observed everything written above.
-			await new Promise((resolve) => setImmediate(resolve));
+			// Drain readers at the group's recorded arrival time before measuring its effect.
+			await clock.advance(Duration.ZERO);
 
 			const current = target({ measured: consumer.spread.peek(), frame: Duration.millis(CHUNK_MS) });
 			result.targets.push(current.asMillis());
