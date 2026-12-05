@@ -610,8 +610,10 @@ async fn a_configured_token_is_the_connection_credential() {
 
 		let mut config = moq_tokio::connect::Config::default();
 		config.version = versions.iter().map(|version| version.parse().unwrap()).collect();
-		config.tokens = vec!["credential".parse().unwrap()];
-		let client = config.init(Default::default()).unwrap();
+		let client = config
+			.init(Default::default())
+			.unwrap()
+			.with_credentials(vec!["credential".parse().unwrap()]);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/room").parse().unwrap();
 		let session = kio::clock::timeout(
 			TIMEOUT,
