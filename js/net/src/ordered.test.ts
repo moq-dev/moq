@@ -706,7 +706,6 @@ test("a closed track releases the groups past a held group its live join never p
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
-// Mirrors the Rust `a_held_group_drains_before_the_tracks_abort`.
 test("a held group drains before the track's abort", async () => {
 	const producer = anchoredTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -737,7 +736,6 @@ test("a held group's successor rules out a time start past it", () => {
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
-// Mirrors the Rust `a_held_groups_successor_bounds_it_by_key`.
 test("a held group's successor bounds it by key, not by its first frame's time", () => {
 	const producer = anchoredTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -775,7 +773,6 @@ test("a group held behind a gap is passed once an update's waiting time start li
 	expect(items(ordered)).toEqual(["group 10"]);
 });
 
-// Mirrors the Rust `a_held_group_an_answered_time_start_placed_past_is_passed`.
 test("a group held behind a gap is passed once upstream answers an update's time start past it", () => {
 	const producer = receivedTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();

@@ -177,14 +177,12 @@ const INFO_FIELDS = Object.keys({
 function compatible(a: track.Info, b: track.Info): boolean {
 	return INFO_FIELDS.every((field) => {
 		const [l, r] = [a[field], b[field]];
-		if (field === "refresh") return sameRefresh(a.refresh, b.refresh);
+		if (field === "refresh") {
+			const [x, y] = [a.refresh.interval, b.refresh.interval];
+			return a.refresh.ratio === b.refresh.ratio && (x === null || y === null ? x === y : x.eq(y));
+		}
 		return Duration.is(l) && Duration.is(r) ? l.eq(r) : l === r;
 	});
-}
-
-function sameRefresh(a: track.Refresh, b: track.Refresh): boolean {
-	const interval = a.interval === null || b.interval === null ? a.interval === b.interval : a.interval.eq(b.interval);
-	return a.ratio === b.ratio && interval;
 }
 
 /**
@@ -485,13 +483,9 @@ interface Copy {
 	 * One past the highest group the reader's window dropped from it, which it no longer offers
 	 * though a widened window may name it again: a resume point, as {@link Copy.floor} is.
 	 *
-	 * The Rust reader has no counterpart, since it never reaches this shape. Its front keeps a track
-	 * being read on its source until that copy ends, so a copy it replaced has stopped placing the
-	 * window by the time the next one subscribes. That copy subscribes with the window's resolution,
-	 * so its own ranges hold back what the window leaves out, still cached for a widening to offer.
-	 * This front moves a track being read as soon as a better route of its identity answers. A copy
-	 * it replaced, still delivering, can then place the window after the serving copy subscribed with
-	 * nothing resolved, and that copy offers a group the window leaves out: the reader takes it.
+	 * The Rust reader has no counterpart: its front moves a track only once the old copy ends. This
+	 * one moves as soon as a better route answers, so a replaced copy still delivering can place the
+	 * window after the serving copy subscribed with nothing resolved, offering a group it leaves out.
 	 */
 	dropped?: bigint;
 	/**

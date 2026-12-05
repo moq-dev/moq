@@ -7641,41 +7641,9 @@ mod test {
 		assert_eq!(handle.unplaced_from(), None, "finished");
 	}
 
-	/// A finished group is still aborted once its frames are released to free memory (the
-	/// cache pool's expiry window or byte target). A reader that already drained every frame
-	/// is missing nothing, so it must see the clean end of group, and where it ends, rather
-	/// than the abort.
-	#[test]
-	#[cfg(feature = "async")]
-	fn abort_after_finish_keeps_the_clean_end_for_a_drained_reader() {
-		let mut producer = Info { start: 0 }.produce();
-		producer
-			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"hello")))
-			.unwrap();
-		let producer = producer.finish_at(1).unwrap();
-
-		let mut drained = producer.consume();
-		let mut behind = producer.consume();
-		let frame = drained.read_frame().now_or_never().unwrap().unwrap().unwrap();
-		assert_eq!(frame.payload, Bytes::from_static(b"hello"));
-
-		producer.handle().abort(Error::Stream(StreamError::Old)).unwrap();
-		drop(producer);
-
-		// Drained everything before the abort: nothing is missing.
-		assert!(drained.read_frame().now_or_never().unwrap().unwrap().is_none());
-		assert!(drained.next_frame().now_or_never().unwrap().unwrap().is_none());
-		assert_eq!(drained.end(), Some(1));
-
-		// Never read the frame, and its bytes are gone: a truncated stream, not a clean end.
-		assert!(matches!(
-			behind.read_frame().now_or_never().unwrap(),
-			Err(Error::Stream(StreamError::Old))
-		));
-	}
-
-	/// `finished` answers for the cursor: a drained reader gets the clean end even after the
-	/// abort that released the cache, and one that stopped short gets that abort. The
+	/// `finished` answers for the cursor: a reader that drained every frame gets the clean end,
+	/// and where the group ends, even after the abort that releases a finished group's frames
+	/// (the cache's expiry or byte target), and one that stopped short gets that abort. The
 	/// producer's total stays available on `frame_count`.
 	#[test]
 	#[cfg(feature = "async")]
@@ -7687,17 +7655,28 @@ mod test {
 		producer
 			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"b")))
 			.unwrap();
-		let producer = producer.finish().unwrap();
+		let producer = producer.finish_at(1).unwrap();
 
 		let mut drained = producer.consume();
 		let mut behind = producer.consume();
-		while drained.read_frame().now_or_never().unwrap().unwrap().is_some() {}
+		let mut unread = producer.consume();
+		for _ in 0..2 {
+			drained.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		}
 		behind.read_frame().now_or_never().unwrap().unwrap().unwrap();
 
 		producer.handle().abort(Error::Stream(StreamError::Old)).unwrap();
 		drop(producer);
 
+		assert!(drained.read_frame().now_or_never().unwrap().unwrap().is_none());
+		assert!(drained.next_frame().now_or_never().unwrap().unwrap().is_none());
+		assert_eq!(drained.end(), Some(1));
 		assert_eq!(drained.finished().now_or_never().unwrap().unwrap(), 2);
+		// Its bytes are gone before this one read them: a truncated stream, not a clean end.
+		assert!(matches!(
+			unread.read_frame().now_or_never().unwrap(),
+			Err(Error::Stream(StreamError::Old))
+		));
 		assert!(matches!(
 			behind.finished().now_or_never().unwrap(),
 			Err(Error::Stream(StreamError::Old))

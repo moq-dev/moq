@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
@@ -11,7 +10,7 @@ import { type Asker, FillState, requestsOf } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair } from "./mock.ts";
+import { createMockTransportPair, manual } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
@@ -763,138 +762,118 @@ test("fill: a group arriving live answers the fill", async () => {
 });
 
 test("fill: an ordered reader stops waiting on an unanswered fill once the max age convicts the hole", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		// The publisher's max age bounds history, so it convicts the holes below group 5.
-		const { broadcast, track } = resumed(5n, Duration.millis(1000));
-		const requests = track.requests();
-		const reader = track.subscribe(everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" }));
-		const next = reader.ordered().nextGroup();
-		// The handler takes the fill for the missing groups and never answers.
-		const fill = await requests.requestedFill();
-		expect([fill?.start, fill?.end]).toEqual([0n, 5n]);
+	using clock = manual();
+	// The publisher's max age bounds history, so it convicts the holes below group 5.
+	const { broadcast, track } = resumed(5n, Duration.millis(1000));
+	const requests = track.requests();
+	const reader = track.subscribe(everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" }));
+	const next = reader.ordered().nextGroup();
+	// The handler takes the fill for the missing groups and never answers.
+	const fill = await requests.requestedFill();
+	expect([fill?.start, fill?.end]).toEqual([0n, 5n]);
 
-		// Group 5 arrived when the reader asked, so the max age gives up the holes below a second on.
-		await clock.advance(Duration.millis(1001));
-		expect((await next)?.start).toBe(5n);
+	// Group 5 arrived when the reader asked, so the max age gives up the holes below a second on.
+	await clock.advance(Duration.millis(1001));
+	expect((await next)?.start).toBe(5n);
 
-		fill?.close();
-		reader.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
-	}
+	fill?.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
 });
 
 test("fill: an arrival-order reader stops waiting on an unanswered fill once the max age convicts the hole", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const { broadcast, track } = resumed(5n, Duration.millis(1000));
-		track.finish();
-		const requests = track.requests();
-		const reader = track.subscribe({ ranges: [{ start: 0n }] });
-		expect((await reader.recvGroup())?.start).toBe(5n);
-		const next = reader.recvGroup();
-		const fill = await requests.requestedFill();
-		expect([fill?.start, fill?.end]).toEqual([0n, 5n]);
+	using clock = manual();
+	const { broadcast, track } = resumed(5n, Duration.millis(1000));
+	track.finish();
+	const requests = track.requests();
+	const reader = track.subscribe({ ranges: [{ start: 0n }] });
+	expect((await reader.recvGroup())?.start).toBe(5n);
+	const next = reader.recvGroup();
+	const fill = await requests.requestedFill();
+	expect([fill?.start, fill?.end]).toEqual([0n, 5n]);
 
-		// The fill never answers; the holes go past the max age, and the finished track ends the read.
-		await clock.advance(Duration.millis(1001));
-		expect(await next).toBeUndefined();
-		// The reader gave the stale holes up, so the handler hears it no longer waits on them.
-		expect(fill?.wanted()).toBeUndefined();
-		expect(fill?.isWanted(0n)).toBe(false);
+	// The fill never answers; the holes go past the max age, and the finished track ends the read.
+	await clock.advance(Duration.millis(1001));
+	expect(await next).toBeUndefined();
+	// The reader gave the stale holes up, so the handler hears it no longer waits on them.
+	expect(fill?.wanted()).toBeUndefined();
+	expect(fill?.isWanted(0n)).toBe(false);
 
-		fill?.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
-	}
+	fill?.close();
+	requests.close();
+	broadcast.close();
 });
 
 test("fill: a handler hears that a reader stopped wanting what it handed out past", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const { broadcast, track } = resumed(5n, Duration.millis(1000));
-		const requests = track.requests();
-		const reader = track.subscribe(everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" }));
-		const next = reader.ordered().nextGroup();
-		const fill = await requests.requestedFill();
-		if (!fill) throw new Error("no fill of groups");
-		expect(await fill.wantedChanged()).toBe(0n);
-		const changed = fill.wantedChanged();
-		const unwanted = fill.unwanted(0n);
+	using clock = manual();
+	const { broadcast, track } = resumed(5n, Duration.millis(1000));
+	const requests = track.requests();
+	const reader = track.subscribe(everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" }));
+	const next = reader.ordered().nextGroup();
+	const fill = await requests.requestedFill();
+	if (!fill) throw new Error("no fill of groups");
+	expect(await fill.wantedChanged()).toBe(0n);
+	const changed = fill.wantedChanged();
+	const unwanted = fill.unwanted(0n);
 
-		// Past the max age the reader takes group 5, leaving the holes below it for good.
-		await clock.advance(Duration.millis(1001));
-		expect((await next)?.start).toBe(5n);
-		expect(await changed).toBeUndefined();
-		await unwanted;
-		expect(fill.isWanted(0n)).toBe(false);
+	// Past the max age the reader takes group 5, leaving the holes below it for good.
+	await clock.advance(Duration.millis(1001));
+	expect((await next)?.start).toBe(5n);
+	expect(await changed).toBeUndefined();
+	await unwanted;
+	expect(fill.isWanted(0n)).toBe(false);
 
-		fill.close();
-		reader.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
-	}
+	fill.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
 });
 
 test("fill: a bounded reader keeps waiting on a fresh fill once an older one goes stale", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const broadcast = new BroadcastProducer();
-		const track = defined(broadcast.createTrack("video", { maxAge: null }));
-		const write = (key: bigint) => {
-			const group = hooks.createEmpty(track, key);
-			group.writeFrame({
-				payload: enc.encode(`live ${key}`),
-				timestamp: Timestamp.unscaled(group.start),
-			});
-			group.finish();
-		};
-		// Holes 0-1 wait on group 2, which arrives first; holes 3-4 on group 5, half a second later.
-		write(2n);
-		await clock.advance(Duration.millis(500));
-		write(5n);
-		const requests = track.requests();
-		const reader = track.subscribe(
-			withMax({ order: "ascending", ranges: [{ start: 0n, end: 5n }], delay: { max: Duration.millis(1000) } }),
-		);
-		expect((await reader.recvGroup())?.start).toBe(2n);
-		expect((await reader.recvGroup())?.start).toBe(5n);
-		const next = reader.recvGroup();
-		const fills: FillGroups[] = [];
-		for (let i = 0; i < 2; i++) {
-			const fill = await requests.requestedFill();
-			if (fill) fills.push(fill);
-		}
-		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([
-			[0n, 2n],
-			[3n, 5n],
-		]);
-
-		// Holes 0-1 are past the budget now, but 3-4 are not: the read waits on them.
-		await clock.advance(Duration.millis(600));
-		const late = defined(fills[1].accept(3n));
-		late.writeFrame({ payload: enc.encode("old 3"), timestamp: Timestamp.unscaled(late.start) });
-		late.finish();
-		expect((await next)?.start).toBe(3n);
-
-		for (const fill of fills) fill.close();
-		expect(await reader.recvGroup()).toBeUndefined();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(track, key);
+		group.writeFrame({
+			payload: enc.encode(`live ${key}`),
+			timestamp: Timestamp.unscaled(group.start),
+		});
+		group.finish();
+	};
+	// Holes 0-1 wait on group 2, which arrives first; holes 3-4 on group 5, half a second later.
+	write(2n);
+	await clock.advance(Duration.millis(500));
+	write(5n);
+	const requests = track.requests();
+	const reader = track.subscribe(
+		withMax({ order: "ascending", ranges: [{ start: 0n, end: 5n }], delay: { max: Duration.millis(1000) } }),
+	);
+	expect((await reader.recvGroup())?.start).toBe(2n);
+	expect((await reader.recvGroup())?.start).toBe(5n);
+	const next = reader.recvGroup();
+	const fills: FillGroups[] = [];
+	for (let i = 0; i < 2; i++) {
+		const fill = await requests.requestedFill();
+		if (fill) fills.push(fill);
 	}
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([
+		[0n, 2n],
+		[3n, 5n],
+	]);
+
+	// Holes 0-1 are past the budget now, but 3-4 are not: the read waits on them.
+	await clock.advance(Duration.millis(600));
+	const late = defined(fills[1].accept(3n));
+	late.writeFrame({ payload: enc.encode("old 3"), timestamp: Timestamp.unscaled(late.start) });
+	late.finish();
+	expect((await next)?.start).toBe(3n);
+
+	for (const fill of fills) fill.close();
+	expect(await reader.recvGroup()).toBeUndefined();
+	requests.close();
+	broadcast.close();
 });
 
 test("fill: a reader joining a wider fill is owed only its own ranges", async () => {
@@ -1145,29 +1124,6 @@ test("fill: a group the track gives up elsewhere answers the fill", async () => 
 	broadcast.close();
 });
 
-// A received stale run that does not settle a reader is unknown to it, so its fill is still asked:
-// here the upstream judged it under an open range, while the reader is capped. Mirrors the Rust
-// `Misses::unclaimed`.
-test("fill: a stale run that does not settle the reader is still asked for", async () => {
-	const { broadcast, track } = resumed(2n);
-	const requests = track.requests();
-	hooks.dropTrackGroups(track, 0n, 2n, staleHole(60_000));
-	const reader = track.subscribe(
-		withMax({
-			ranges: [{ start: 0n, end: 1n }],
-			delay: { max: Duration.millis(500) },
-		}),
-	);
-	void drain(reader);
-	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
-	expect(fill && [fill.start, fill.end]).toEqual([0n, 2n]);
-
-	fill?.close();
-	reader.close();
-	requests.close();
-	broadcast.close();
-});
-
 // The stale runs above the newest group a reader cannot trust are memoized, and what the track
 // gives up after a probe is judged on the next: a run given up later is asked too. Mirrors the
 // Rust `Misses::unknown`.
@@ -1216,6 +1172,8 @@ test("fill: a stale run that does not settle the reader leaves its own refusal r
 	const first = reader.recvGroup();
 	const fill = await requests.requestedFill();
 	if (!fill) throw new Error("no fill of groups");
+	// A received stale run that does not settle a reader is unknown to it, so its fill is still asked.
+	expect([fill.start, fill.end]).toEqual([0n, 2n]);
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(0n, 2n, refusal);
 	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, reason: "drop" });
@@ -1488,43 +1446,38 @@ test("fill: a refused head gives its group up, and the bounded reader moves past
 // out group 3 first, then ends; an ordered one waits on group 2 before it. Mirrors the Rust
 // `an_ordered_read_gives_up_a_head_still_asked_past_its_budget`.
 test.each(["arrival", "sequence"])("fill: a %s read gives up a head still asked past its budget", async (mode) => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const { broadcast, track } = headless();
-		const requests = track.requests();
-		const reader = track.subscribe({
-			ranges: [{ start: { live: { min: null, max: Duration.millis(100) } }, end: 3n }],
-		});
-		const ordered = mode === "sequence" ? reader.ordered() : undefined;
-		const next = () => (ordered ? ordered.nextGroup() : reader.recvGroup());
-		if (!ordered) expect((await next())?.start).toBe(3n);
-		// Null until the read resolves: cast, since TypeScript would narrow it to null for good.
-		let took = null as bigint | undefined | null;
-		const read = next().then((group) => {
-			took = group?.start;
-		});
-		let fill = await requests.requestedFill();
-		// The join reaches back past the oldest group held, which an ordered read asks a fill for
-		// first: none exists.
-		if (ordered && fill?.start === 0n) {
-			fill.dropGroups(fill.start, fill.end);
-			fill.close();
-			fill = await requests.requestedFill();
-		}
-		expect([fill?.start, fill?.end]).toEqual([2n, 3n]);
-		await yieldNow();
-		expect(took).toBeNull();
-
-		await clock.advance(Duration.millis(200));
-		await read;
-		expect(took).toBe(ordered ? 3n : undefined);
-
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
+	using clock = manual();
+	const { broadcast, track } = headless();
+	const requests = track.requests();
+	const reader = track.subscribe({
+		ranges: [{ start: { live: { min: null, max: Duration.millis(100) } }, end: 3n }],
+	});
+	const ordered = mode === "sequence" ? reader.ordered() : undefined;
+	const next = () => (ordered ? ordered.nextGroup() : reader.recvGroup());
+	if (!ordered) expect((await next())?.start).toBe(3n);
+	// Null until the read resolves: cast, since TypeScript would narrow it to null for good.
+	let took = null as bigint | undefined | null;
+	const read = next().then((group) => {
+		took = group?.start;
+	});
+	let fill = await requests.requestedFill();
+	// The join reaches back past the oldest group held, which an ordered read asks a fill for
+	// first: none exists.
+	if (ordered && fill?.start === 0n) {
+		fill.dropGroups(fill.start, fill.end);
+		fill.close();
+		fill = await requests.requestedFill();
 	}
+	expect([fill?.start, fill?.end]).toEqual([2n, 3n]);
+	await yieldNow();
+	expect(took).toBeNull();
+
+	await clock.advance(Duration.millis(200));
+	await read;
+	expect(took).toBe(ordered ? 3n : undefined);
+
+	requests.close();
+	broadcast.close();
 });
 
 test.each([
@@ -1686,95 +1639,85 @@ test("fill: a time start no held group resolves is looked up, and the range star
 });
 
 test("fill: a lookup answered below the eviction watermark starts the range there", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const broadcast = new BroadcastProducer();
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		const requests = track.requests();
-		const times = lookups(requests, (ms) => ms);
-		for (let n = 0n; n < 3n; n++) {
-			const group = hooks.createEmpty(track, n);
-			group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
-			group.finish();
-		}
-		// Idle past the cache window, so the next write evicts every group but the new edge: the
-		// answer and the fills below it land at or below the watermark, unverified.
-		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		const edge = hooks.createEmpty(track, 5n);
-		edge.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
-		edge.finish();
-
-		const reader = track.subscribe(fromTime(2n));
-		const ordered = reader.ordered();
-		const got: bigint[] = [];
-		for (let i = 0; i < 4; i++) got.push((await ordered.nextGroup())?.start ?? -1n);
-		expect(got).toEqual([2n, 3n, 4n, 5n]);
-		expect(times).toEqual([2n]);
-
-		reader.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const times = lookups(requests, (ms) => ms);
+	for (let n = 0n; n < 3n; n++) {
+		const group = hooks.createEmpty(track, n);
+		group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
+		group.finish();
 	}
+	// Idle past the cache window, so the next write evicts every group but the new edge: the
+	// answer and the fills below it land at or below the watermark, unverified.
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	const edge = hooks.createEmpty(track, 5n);
+	edge.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
+	edge.finish();
+
+	const reader = track.subscribe(fromTime(2n));
+	const ordered = reader.ordered();
+	const got: bigint[] = [];
+	for (let i = 0; i < 4; i++) got.push((await ordered.nextGroup())?.start ?? -1n);
+	expect(got).toEqual([2n, 3n, 4n, 5n]);
+	expect(times).toEqual([2n]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
 });
 
 // As in Rust: a key a reader is owed is never lost to the cache, so an answer evicted before the
 // reader takes it is asked again however often, never given up after one refill.
 test("fill: an answer evicted again before its reader takes it is asked again", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const broadcast = new BroadcastProducer();
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		const requests = track.requests();
-		let edge = 4n;
-		const write = (group: GroupProducer) => {
-			group.writeFrame({
-				payload: enc.encode(`g${group.start}`),
-				timestamp: Timestamp.fromMillis(Number(group.start)),
-			});
-			group.finish();
-		};
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		const evict = () => {
-			clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-			write(hooks.createEmpty(track, ++edge));
-		};
-		for (let n = 0n; n <= edge; n++) write(hooks.createEmpty(track, n));
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	let edge = 4n;
+	const write = (group: GroupProducer) => {
+		group.writeFrame({
+			payload: enc.encode(`g${group.start}`),
+			timestamp: Timestamp.fromMillis(Number(group.start)),
+		});
+		group.finish();
+	};
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	const evict = () => {
+		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+		write(hooks.createEmpty(track, ++edge));
+	};
+	for (let n = 0n; n <= edge; n++) write(hooks.createEmpty(track, n));
+	evict();
+	const reader = track.subscribe(
+		everyRange({ ...history, ranges: [{ start: 0n, end: 4n }] }, topPolicy(history) ?? {}),
+	);
+	const ordered = reader.ordered();
+	const next = ordered.nextGroup();
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.end]).toEqual([0n, 5n]);
+
+	// The reader waits on group 0 while the answer for 3 is evicted, twice over.
+	write(defined(fill.accept(3n)));
+	for (let round = 0; round < 2; round++) {
 		evict();
-		const reader = track.subscribe(
-			everyRange({ ...history, ranges: [{ start: 0n, end: 4n }] }, topPolicy(history) ?? {}),
-		);
-		const ordered = reader.ordered();
-		const next = ordered.nextGroup();
-		const fill = defined(await requests.requestedFill());
-		expect([fill.start, fill.end]).toEqual([0n, 5n]);
-
-		// The reader waits on group 0 while the answer for 3 is evicted, twice over.
-		write(defined(fill.accept(3n)));
-		for (let round = 0; round < 2; round++) {
-			evict();
-			await yieldNow();
-			const again = defined(await requests.requestedFill());
-			expect([again.start, again.end]).toEqual([3n, 4n]);
-			write(defined(again.accept(3n)));
-			again.close();
-		}
-		expect(hooks.tryDrop(reader)).toBeUndefined();
-		for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) write(defined(fill.accept(key)));
-		fill.close();
-		const got = [(await next)?.start];
-		for (let n = 1; n < 5; n++) got.push((await ordered.nextGroup())?.start);
-		expect(got).toEqual([0n, 1n, 2n, 3n, 4n]);
-
-		reader.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
+		await yieldNow();
+		const again = defined(await requests.requestedFill());
+		expect([again.start, again.end]).toEqual([3n, 4n]);
+		write(defined(again.accept(3n)));
+		again.close();
 	}
+	expect(hooks.tryDrop(reader)).toBeUndefined();
+	for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) write(defined(fill.accept(key)));
+	fill.close();
+	const got = [(await next)?.start];
+	for (let n = 1; n < 5; n++) got.push((await ordered.nextGroup())?.start);
+	expect(got).toEqual([0n, 1n, 2n, 3n, 4n]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
 });
 
 // A time in the pause past a whole group starts where it would with that group cached: the handler
@@ -2131,52 +2074,47 @@ test("fill: a subscriber closing mid-lookup stops wanting the looked-up group", 
 });
 
 test("fill: a time start dropped after its floor's group is evicted starts at that group", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const broadcast = new BroadcastProducer();
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		const requests = track.requests();
-		const write = (n: bigint) => {
-			const group = hooks.createEmpty(track, n);
-			group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
-			group.finish();
-		};
-		write(1n);
-		write(9n);
-		const reader = track.subscribe(
-			withMax({
-				ranges: [{ start: 7n, end: 7n }],
-				delay: { max: null },
-				order: "ascending",
-			}),
-		);
-		const next = reader.ordered().nextGroup();
-		const first = defined(await requests.requestedFill());
-		expect([first.start, first.floor]).toEqual([7n, 2n]);
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		write(10n);
-		// The index says 1 holds the time, below the floor: nothing from 2 does. Mirrors the Rust
-		// `a_time_start_is_answered_by_the_group_below_it`: the reader starts at 1 whatever the cache
-		// holds now, asking it back as a miss rather than the time again.
-		first.dropGroups(2n, 8n);
-		first.close();
-		const miss = defined(await requests.requestedFill());
-		expect([miss.start, miss.floor]).toEqual([1n, 1n]);
-		const found = defined(miss.accept(1n));
-		found.writeFrame({ payload: enc.encode("g1"), timestamp: Timestamp.fromMillis(1) });
-		found.finish();
-		miss.dropGroups(2n, 8n);
-		miss.close();
-		expect((await next)?.start).toBe(1n);
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const write = (n: bigint) => {
+		const group = hooks.createEmpty(track, n);
+		group.writeFrame({ payload: enc.encode(`g${n}`), timestamp: Timestamp.fromMillis(Number(n)) });
+		group.finish();
+	};
+	write(1n);
+	write(9n);
+	const reader = track.subscribe(
+		withMax({
+			ranges: [{ start: 7n, end: 7n }],
+			delay: { max: null },
+			order: "ascending",
+		}),
+	);
+	const next = reader.ordered().nextGroup();
+	const first = defined(await requests.requestedFill());
+	expect([first.start, first.floor]).toEqual([7n, 2n]);
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	write(10n);
+	// The index says 1 holds the time, below the floor: nothing from 2 does. Mirrors the Rust
+	// `a_time_start_is_answered_by_the_group_below_it`: the reader starts at 1 whatever the cache
+	// holds now, asking it back as a miss rather than the time again.
+	first.dropGroups(2n, 8n);
+	first.close();
+	const miss = defined(await requests.requestedFill());
+	expect([miss.start, miss.floor]).toEqual([1n, 1n]);
+	const found = defined(miss.accept(1n));
+	found.writeFrame({ payload: enc.encode("g1"), timestamp: Timestamp.fromMillis(1) });
+	found.finish();
+	miss.dropGroups(2n, 8n);
+	miss.close();
+	expect((await next)?.start).toBe(1n);
 
-		reader.close();
-		requests.close();
-		broadcast.close();
-	} finally {
-		installed.close();
-	}
+	reader.close();
+	requests.close();
+	broadcast.close();
 });
 
 test("fill: a lookup's answer is read at once, before its first frame: its key is its start", async () => {

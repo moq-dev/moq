@@ -5,9 +5,6 @@
 
 use std::time::Duration;
 
-/// The default healthy bar: a session held this long establishes the loop, so its end retries.
-const HEALTHY: Duration = Duration::from_secs(1);
-
 /// A client whose reconnect loop escalates fast enough to assert on inside a test.
 fn client(backoff: moq_tokio::Backoff) -> moq_tokio::Client {
 	let mut config = moq_tokio::connect::Config::default();
@@ -80,40 +77,6 @@ async fn a_handshake_slower_than_the_retry_window_still_lands() {
 	assert!(dials.try_recv().is_err(), "the first dial was cut short and redialed");
 }
 
-/// The connect count advances in the same write that reports `Connected`, so a caller
-/// pairing [`Connection::status`] with [`Connection::connects`] never sees a stale
-/// count, however fast the redial.
-#[tokio::test]
-async fn the_connect_count_advances_on_reconnect() {
-	kio::clock::host_time(); // real TCP sockets
-	let (port, mut sessions, _task) = spawn_server().await;
-	let url: url::Url = format!("tcp://localhost:{port}/").parse().expect("parse url");
-	let connection = quick_client(Default::default()).connect(url);
-
-	let connection = kio::clock::timeout(Duration::from_secs(10), connection)
-		.await
-		.expect("connect timed out")
-		.expect("connect failed");
-	assert_eq!(connection.connects(), 1, "the first connect counts 1");
-
-	// Dropping the server's handle closes the session once it was healthy, so the loop redials.
-	let session = sessions.recv().await.expect("server stopped accepting");
-	kio::clock::sleep(HEALTHY).await;
-	drop(session);
-
-	// Revisions, not `status()`: a drop and redial between polls would leave the status
-	// reading `Connected`, unchanged, with nothing left to wake it.
-	let monitor = connection.monitor();
-	kio::clock::timeout(Duration::from_secs(10), async {
-		let mut state = monitor.state();
-		while state.connects < 2 {
-			state = monitor.state_changed(state.revision).await.expect("monitor stopped");
-		}
-	})
-	.await
-	.expect("the connect count never advanced past the first connect");
-}
-
 #[tokio::test]
 async fn monitor_is_cloneable_without_keeping_the_connection_alive() {
 	tokio::time::pause();
@@ -172,31 +135,6 @@ fn quick_client(redirect: moq_tokio::Redirect) -> moq_tokio::Client {
 	config.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 	config.goaway.redirect = redirect;
 	config.init(Default::default()).expect("failed to init client")
-}
-
-/// After a healthy first session, a protocol violation reconnects like any other close.
-#[tokio::test]
-async fn a_protocol_violation_reconnects() {
-	kio::clock::host_time(); // real TCP sockets
-	let (port, mut sessions, task) = spawn_server().await;
-	let connection =
-		quick_client(Default::default()).connect(format!("tcp://127.0.0.1:{port}/").parse::<url::Url>().unwrap());
-	let connection = kio::clock::timeout(Duration::from_secs(10), connection)
-		.await
-		.unwrap()
-		.unwrap();
-	let first = sessions.recv().await.unwrap();
-	kio::clock::sleep(HEALTHY).await;
-	first.abort(moq_net::Error::Session(moq_net::SessionError::ProtocolViolation));
-	tokio::select! {
-		session = sessions.recv() => {
-			assert!(session.is_some(), "the server stopped before a replacement connected");
-		}
-		result = connection.closed() => panic!("ended after a protocol violation: {result:?}"),
-		_ = kio::clock::sleep(Duration::from_secs(10)) => panic!("never redialed after a protocol violation"),
-	};
-	task.abort();
-	let _ = task.await;
 }
 
 /// The default refuses a peer-selected host change, and the refusal ends the

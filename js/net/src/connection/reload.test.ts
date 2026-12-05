@@ -1,6 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, type Instant, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import { Session as Qmux, type WebSocketStreamLike } from "@moq/qmux";
 import { Effect, type Getter, Signal } from "@moq/signals";
 import * as Announce from "../announced.ts";
@@ -26,6 +26,16 @@ import { Connection, resetShared } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
 import type { Session } from "./session.ts";
 
+afterEach(() => mock.restore());
+
+const realTransport = globalThis.WebTransport;
+
+// Stub `new WebTransport(...)` until the test finishes.
+function stubTransport(stub: unknown) {
+	globalThis.WebTransport = stub as typeof WebTransport;
+	onTestFinished(() => (globalThis.WebTransport = realTransport));
+}
+
 function accept(transport: WebTransport, url: URL, props: Omit<AcceptProps, "transport" | "url"> = {}) {
 	return acceptSession({ transport, url, ...props });
 }
@@ -41,7 +51,6 @@ async function settle() {
 }
 
 test("equivalent URL identities do not restart a pending connection", async () => {
-	const original = globalThis.WebTransport;
 	let connects = 0;
 
 	class PendingWebTransport {
@@ -55,7 +64,7 @@ test("equivalent URL identities do not restart a pending connection", async () =
 		close() {}
 	}
 
-	globalThis.WebTransport = PendingWebTransport as unknown as typeof WebTransport;
+	stubTransport(PendingWebTransport);
 	const reload = new Reload({
 		enabled: true,
 		url: new URL("https://example.com/broadcast"),
@@ -75,34 +84,22 @@ test("equivalent URL identities do not restart a pending connection", async () =
 		expect(connects).toBe(2);
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
-test("ReloadProps excludes signal", () => {
-	const withSignal = { signal: new AbortController().signal };
+test("ReloadProps excludes signal, transport, and viewers", () => {
+	const viewers = new Viewers();
 	// @ts-expect-error signal is not part of ReloadProps
-	const props: ReloadProps = withSignal;
-	expect(props.enabled).toBeUndefined();
-});
-
-test("ReloadProps excludes transport", () => {
-	const withTransport = { transport: {} as WebTransport };
+	const signal: ReloadProps = { signal: new AbortController().signal };
 	// @ts-expect-error transport is not part of ReloadProps
-	const props: ReloadProps = withTransport;
-	expect(props.enabled).toBeUndefined();
-});
-
-test("ReloadProps excludes viewers", () => {
-	const withViewers = { viewers: new Viewers() };
+	const transport: ReloadProps = { transport: {} as WebTransport };
 	// @ts-expect-error a reload owns its viewers registry
-	const props: ReloadProps = withViewers;
-	expect(props.enabled).toBeUndefined();
-	withViewers.viewers.close();
+	const owned: ReloadProps = { viewers };
+	expect([signal.enabled, transport.enabled, owned.enabled]).toEqual([undefined, undefined, undefined]);
+	viewers.close();
 });
 
 test("closing mid-connect aborts the pending attempt", async () => {
-	const original = globalThis.WebTransport;
 	let closes = 0;
 
 	class PendingWebTransport {
@@ -114,28 +111,23 @@ test("closing mid-connect aborts the pending attempt", async () => {
 		}
 	}
 
-	globalThis.WebTransport = PendingWebTransport as unknown as typeof WebTransport;
+	stubTransport(PendingWebTransport);
 	const reload = new Reload({
 		enabled: true,
 		url: new URL("https://example.com/broadcast"),
 		websocket: { enabled: false },
 	});
 
-	try {
-		await settle();
-		expect(closes).toBe(0);
+	await settle();
+	expect(closes).toBe(0);
 
-		reload.close();
-		await settle();
-		expect(closes).toBe(1);
-	} finally {
-		globalThis.WebTransport = original;
-	}
+	reload.close();
+	await settle();
+	expect(closes).toBe(1);
 });
 
 test("a peer that severs immediately keeps escalating the backoff", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 	let attempts = 0;
 	const stub = function StubWebTransport() {
@@ -145,7 +137,7 @@ test("a peer that severs immediately keeps escalating the backoff", async () => 
 		void accept(pair.server, url).then((server) => server.abort());
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	// Every session dies well within `initial`, so the backoff has to keep escalating
 	// and the retry window has to expire. Resetting either on each successful connect
@@ -180,13 +172,11 @@ test("a peer that severs immediately keeps escalating the backoff", async () => 
 		expect(attempts).toBeGreaterThan(givenUp);
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("an explicitly undefined backoff field falls back to its default", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 	let dials = 0;
 	const stub = function StubWebTransport() {
@@ -195,7 +185,7 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 		void accept(pair.server, url).then((server) => server.abort());
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	// What a caller building options from optional values produces. Spreading this over the
 	// defaults would take the undefined as the answer, and a NaN backoff redials as fast as
@@ -212,7 +202,6 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 		expect(dials).toBe(1);
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -244,7 +233,6 @@ async function waitUntil(pred: () => boolean): Promise<void> {
 
 test("a follower follows the reconnect on the same handle", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 
 	// Every connect attempt gets a fresh session, whose server publishes the path once the
@@ -261,7 +249,7 @@ test("a follower follows the reconnect on the same handle", async () => {
 		});
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		enabled: true,
@@ -286,12 +274,10 @@ test("a follower follows the reconnect on the same handle", async () => {
 		clientOrigin.close();
 		for (const broadcast of published) broadcast.close();
 		for (const session of sessions) session.abort();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("an ended auth handle gives up instead of retrying", async () => {
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 	const servers: Promise<{ abort(): void }>[] = [];
 	const stub = function StubWebTransport() {
@@ -299,9 +285,8 @@ test("an ended auth handle gives up instead of retrying", async () => {
 		servers.push(accept(pair.server, url));
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
-	const clock = new Manual();
-	const installed = clock.install();
+	stubTransport(stub);
+	using clock = manual();
 	// Bounded by task turns rather than wall time, advancing the clock a millisecond per turn
 	// so a reconnect, if the loop tried one, would be dialed well within the bound.
 	const until = async (done: () => boolean) => {
@@ -319,7 +304,7 @@ test("an ended auth handle gives up instead of retrying", async () => {
 		websocket: { enabled: false },
 		backoff: { initial: Duration.millis(1), multiplier: 2, max: Duration.millis(1), timeout: null },
 	});
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	spyOn(console, "warn").mockImplementation(() => {});
 	try {
 		await until(() => reload.established.peek() !== undefined);
 		await clock.advance(Duration.millis(1000));
@@ -331,15 +316,11 @@ test("an ended auth handle gives up instead of retrying", async () => {
 		expect(reload.error.peek()).toBe(aborted);
 		expect(servers.length).toBe(1);
 	} finally {
-		warned.mockRestore();
 		reload.close();
-		installed.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("a page hide after give-up does not retry the failed URL", async () => {
-	const original = globalThis.WebTransport;
 	const previousWindow = globalThis.window;
 	const previousDocument = globalThis.document;
 	const win = new EventTarget();
@@ -355,7 +336,7 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		enabled: true,
@@ -383,7 +364,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
@@ -391,7 +371,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, SessionCode.Expired]) {
 	test(`a healthy session rejected with ${code} surfaces the code and redials`, async () => {
 		using clock = manual();
-		const original = globalThis.WebTransport;
 		const url = new URL("https://example.com/");
 		const closes: (Error | null)[] = [];
 		let server: MockTransport | undefined;
@@ -403,7 +382,7 @@ for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, Se
 			void accept(pair.server, url);
 			return pair.client;
 		};
-		globalThis.WebTransport = stub as unknown as typeof WebTransport;
+		stubTransport(stub);
 
 		const reload = new Reload({
 			enabled: true,
@@ -437,7 +416,6 @@ for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, Se
 		} finally {
 			watch.close();
 			reload.close();
-			globalThis.WebTransport = original;
 		}
 	});
 }
@@ -468,10 +446,9 @@ function refusing(refused: string, release: Promise<void>) {
 
 test("a first session refused before its credential is accepted stops the URL, even for replaced tokens", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const { promise: release, resolve } = Promise.withResolvers<void>();
 	const { dialed, stub } = refusing("old", release);
-	globalThis.WebTransport = stub;
+	stubTransport(stub);
 
 	const tokens = new Signal<readonly string[]>(["old"]);
 	const reload = new Reload({
@@ -501,13 +478,11 @@ test("a first session refused before its credential is accepted stops the URL, e
 	} finally {
 		unsubscribe();
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("a first session dropped right after the peer accepted its credential redials", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const dials = new Signal(0);
 	let first: ReturnType<typeof createMockTransportPair> | undefined;
 	const accepted = Promise.withResolvers<void>();
@@ -518,7 +493,7 @@ test("a first session dropped right after the peer accepted its credential redia
 		void accept(pair.server, new URL(target)).then(() => accepted.resolve());
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		url: new URL("https://example.com/"),
@@ -536,16 +511,14 @@ test("a first session dropped right after the peer accepted its credential redia
 		expect(reload.error.peek()).toBeUndefined();
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("a refused credential keeps redialing until the tokens change", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const { promise: release, resolve } = Promise.withResolvers<void>();
 	const { dialed, served, stub } = refusing("old", release);
-	globalThis.WebTransport = stub;
+	stubTransport(stub);
 
 	const tokens = new Signal<readonly string[]>(["ok"]);
 	const reload = new Reload({
@@ -576,12 +549,10 @@ test("a refused credential keeps redialing until the tokens change", async () =>
 		expect(reload.error.peek()).toBeUndefined();
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("an unauthorized session close during the first setup stops retrying", async () => {
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 	let attempts = 0;
 	const stub = function StubWebTransport() {
@@ -601,7 +572,7 @@ test("an unauthorized session close during the first setup stops retrying", asyn
 		})();
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		enabled: true,
@@ -630,7 +601,6 @@ test("an unauthorized session close during the first setup stops retrying", asyn
 		await waitUntil(() => attempts >= 2);
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -639,7 +609,6 @@ test("an unauthorized session close during the first setup stops retrying", asyn
 // an auth rejection and suppress reconnect for the life of the page.
 test("a setup stream reset is not mistaken for an unauthorized session", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/");
 	const attempts = new Signal(0);
 	let dials = 0;
@@ -664,7 +633,7 @@ test("a setup stream reset is not mistaken for an unauthorized session", async (
 		})();
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		enabled: true,
@@ -683,13 +652,11 @@ test("a setup stream reset is not mistaken for an unauthorized session", async (
 		expect(reload.error.peek()).toBeUndefined();
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 test("origins span reconnects: local re-announces, remote re-populates", async () => {
 	using clock = manual();
-	const original = globalThis.WebTransport;
 	const url = new URL("https://example.com/origins");
 
 	// What the client publishes (persistent) and what it discovers (per session).
@@ -714,7 +681,7 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 		});
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const reload = new Reload({
 		enabled: true,
@@ -751,7 +718,6 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 		reload.close();
 		publishOrigin.close();
 		subscribeOrigin.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -829,7 +795,6 @@ const teardowns = {
 
 for (const [name, teardown] of Object.entries(teardowns)) {
 	test(`teardown by ${name} ${teardown.drains ? "drains" : "aborts"} the session`, async () => {
-		const original = globalThis.WebTransport;
 		const previousWindow = globalThis.window;
 		const previousDocument = globalThis.document;
 		const win = new EventTarget();
@@ -837,8 +802,7 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 		Object.assign(globalThis, { window: win, document: doc });
 		// The linger and close deadline pass only when the test advances them, so the held FIN
 		// can't race the deadline.
-		const clock = new Manual();
-		const installed = clock.install();
+		using clock = manual();
 
 		// Only the first session matters: the subscription lives on it.
 		const url = new URL("https://example.com/");
@@ -855,7 +819,7 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			dials.push({ server: accept(pair.server, url), quic: pair.server });
 			return pair.client;
 		};
-		globalThis.WebTransport = stub as unknown as typeof WebTransport;
+		stubTransport(stub);
 
 		// GOAWAY tuning takes a private loop; the rest share the pool, closing when the linger ends.
 		const handle = new Connection(
@@ -914,8 +878,6 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			resetShared();
 			for (const dial of dials) (await dial.server).abort();
 			broadcast.close();
-			installed.close();
-			globalThis.WebTransport = original;
 			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
@@ -933,13 +895,11 @@ const drainEnds = {
 
 for (const [name, drainEnd] of Object.entries(drainEnds)) {
 	test(`a URL change connects the replacement while the old session drains until ${name}`, async () => {
-		const original = globalThis.WebTransport;
 		const previousWindow = globalThis.window;
 		const previousDocument = globalThis.document;
 		const win = new EventTarget();
 		Object.assign(globalThis, { window: win, document: Object.assign(new EventTarget(), { hidden: false }) });
-		const clock = new Manual();
-		const installed = clock.install();
+		using clock = manual();
 		const dials: { server: Promise<Session>; closed: boolean }[] = [];
 		const stub = function StubWebTransport(dialed: string | URL) {
 			const pair = createMockTransportPair(Lite.ALPN_06);
@@ -950,7 +910,7 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			dials.push(dial);
 			return pair.client;
 		};
-		globalThis.WebTransport = stub as unknown as typeof WebTransport;
+		stubTransport(stub);
 
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(Path.from("room"));
@@ -988,8 +948,6 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			producer.close();
 			broadcast.close();
 			origin.close();
-			installed.close();
-			globalThis.WebTransport = original;
 			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
@@ -997,9 +955,7 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 
 // Retiring a GOAWAY predecessor early drains it, but never past its handover window.
 test("a retired GOAWAY predecessor still closes by its handover cap", async () => {
-	const original = globalThis.WebTransport;
-	const clock = new Manual();
-	const installed = clock.install();
+	using clock = manual();
 	const dials: { server: Promise<Session>; quic: WebTransport; closed: boolean }[] = [];
 	const stub = function StubWebTransport(dialed: string | URL) {
 		const pair = createMockTransportPair(Lite.ALPN_06);
@@ -1010,7 +966,7 @@ test("a retired GOAWAY predecessor still closes by its handover cap", async () =
 		dials.push(dial);
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room"));
@@ -1054,17 +1010,13 @@ test("a retired GOAWAY predecessor still closes by its handover cap", async () =
 		producer.close();
 		broadcast.close();
 		origin.close();
-		installed.close();
-		globalThis.WebTransport = original;
 	}
 });
 
 // A publication only a token's grant covers keeps that grant while the session drains, so
 // closing the loop ends the tokens after the drain rather than cutting the final group.
 test("closing the loop keeps the tokens until the session drains", async () => {
-	const original = globalThis.WebTransport;
-	const clock = new Manual();
-	const installed = clock.install();
+	using clock = manual();
 	const url = new URL("https://example.com/");
 	const dials: { server: Promise<Session>; quic: WebTransport }[] = [];
 	const fin = { hold: undefined as ReturnType<typeof holdFins> | undefined, closed: false };
@@ -1091,7 +1043,7 @@ test("closing the loop keeps the tokens until the session drains", async () => {
 		dials.push({ server, quic: pair.server });
 		return pair.client;
 	};
-	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	stubTransport(stub);
 
 	const origin = new OriginProducer();
 	const reload = new Reload({ url, websocket: { enabled: false }, publish: origin.consume() });
@@ -1129,8 +1081,6 @@ test("closing the loop keeps the tokens until the session drains", async () => {
 		for (const dial of dials) (await dial.server).abort();
 		broadcast.close();
 		origin.close();
-		installed.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -1162,7 +1112,6 @@ test("closing an announce consumer during upstream teardown does not append retr
 		consumer.close();
 		pump.close();
 		producer.close();
-		errors.mockRestore();
 	}
 });
 
@@ -1178,11 +1127,10 @@ test("announced refuses a starred prefix up front, before any session exists", (
 });
 
 test("a listing the origin's root pushes past the wire limits ends with why", async () => {
-	const original = globalThis.WebTransport;
 	// Never dialed through: the origin is in place before any session.
-	globalThis.WebTransport = function StubWebTransport() {
+	stubTransport(function StubWebTransport() {
 		return createMockTransportPair(Lite.ALPN_06).client;
-	} as unknown as typeof WebTransport;
+	});
 	const origin = new OriginProducer();
 	const deepest = origin.scope(Path.from(Array(32).fill("a").join("/")), Path.Prefixes.all());
 	const connection = new Connection({
@@ -1197,7 +1145,6 @@ test("a listing the origin's root pushes past the wire limits ends with why", as
 	} finally {
 		connection.close();
 		origin.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -1215,7 +1162,6 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		[Lite.ALPN_06, false],
 		[IetfALPN.DRAFT_18, false],
 	] as const) {
-		const original = globalThis.WebTransport;
 		const url = new URL("https://example.com/");
 
 		const serverOrigin = new OriginProducer();
@@ -1228,7 +1174,7 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 			});
 			return pair.client;
 		};
-		globalThis.WebTransport = stub as unknown as typeof WebTransport;
+		stubTransport(stub);
 
 		const clientOrigin = new OriginProducer();
 		const props = {
@@ -1267,7 +1213,6 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 			for (const broadcast of published) broadcast.close();
 			serverOrigin.close();
 			for (const session of sessions) session.abort();
-			globalThis.WebTransport = original;
 		}
 	}
 });
@@ -1342,7 +1287,6 @@ async function elapse(clock: Manual, pred: () => boolean): Promise<number> {
 // Stub WebTransport so each dial either hangs, as one placed on a dead target does, or
 // connects to a relay that accepts it, which `drop` severs.
 function dialPlan(plan: (dial: number) => "hang" | "ok") {
-	const original = globalThis.WebTransport;
 	const origin = new OriginProducer();
 	const servers: Promise<{ abort(): void }>[] = [];
 	let dials = 0;
@@ -1354,20 +1298,19 @@ function dialPlan(plan: (dial: number) => "hang" | "ok") {
 			hungCloses++;
 		}
 	}
-	globalThis.WebTransport = function StubWebTransport(target: string | URL) {
+	stubTransport(function StubWebTransport(target: string | URL) {
 		const dial = dials++;
 		if (plan(dial) === "hang") return new Hung();
 		const pair = createMockTransportPair(Lite.ALPN_06);
 		servers.push(accept(pair.server, new URL(target), { publish: origin.consume() }));
 		return pair.client;
-	} as unknown as typeof WebTransport;
+	});
 	return {
 		dials: () => dials,
 		hungCloses: () => hungCloses,
 		// Sever the latest accepted session from the server.
 		drop: async () => (await servers.at(-1))?.abort(),
 		restore: () => {
-			globalThis.WebTransport = original;
 			origin.close();
 		},
 	};
@@ -1384,9 +1327,8 @@ async function outlive(clock: Manual, reload: Reload, plan: ReturnType<typeof di
 }
 
 test("a URL's first attempt failing stops it until the URL changes", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
 	const plan = dialPlan((dial) => (dial === 0 ? "hang" : "ok"));
 	const reload = new Reload({
 		url: new URL("https://relay.example/room"),
@@ -1413,14 +1355,11 @@ test("a URL's first attempt failing stops it until the URL changes", async () =>
 	} finally {
 		reload.close();
 		plan.restore();
-		warned.mockRestore();
-		installed.close();
 	}
 });
 
 test("an attempt that outlives the connect timeout is retried after the backoff", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	using clock = manual();
 	const url = new URL("https://relay.example/room");
 	// Scaled down: the attempt times out before a WebTransport hedge would dial.
 	const plan = dialPlan((dial) => (dial === 1 ? "hang" : "ok"));
@@ -1449,7 +1388,6 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 		unsubscribe();
 		reload.close();
 		plan.restore();
-		installed.close();
 	}
 });
 
@@ -1476,11 +1414,10 @@ const windows: [string, Backoff, number, number][] = [
 ];
 for (const [name, backoff, gaveUp, hung] of windows) {
 	test(`retry window: ${name}`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		using clock = manual();
 		// Full delay every time, so the waits are exact.
-		const random = spyOn(Math, "random").mockReturnValue(1);
-		const warned = spyOn(console, "warn").mockImplementation(() => {});
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
 		const url = new URL("https://relay.example/room");
 		const plan = dialPlan((dial) => (dial === 0 ? "ok" : "hang"));
 		const reload = new Reload({
@@ -1499,9 +1436,6 @@ for (const [name, backoff, gaveUp, hung] of windows) {
 		} finally {
 			reload.close();
 			plan.restore();
-			warned.mockRestore();
-			random.mockRestore();
-			installed.close();
 		}
 	});
 }
@@ -1509,10 +1443,9 @@ for (const [name, backoff, gaveUp, hung] of windows) {
 // The window is checked again when the backoff ends: a timer that fires late, as after the
 // device slept, gives up instead of dialing past the window.
 test("retry window: a backoff that fires past the window gives up", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	const random = spyOn(Math, "random").mockReturnValue(1);
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
 	const url = new URL("https://relay.example/room");
 	const plan = dialPlan((dial) => (dial === 0 ? "ok" : "hang"));
 	const reload = new Reload({
@@ -1541,9 +1474,6 @@ test("retry window: a backoff that fires past the window gives up", async () => 
 	} finally {
 		reload.close();
 		plan.restore();
-		warned.mockRestore();
-		random.mockRestore();
-		installed.close();
 	}
 });
 
@@ -1567,19 +1497,17 @@ const backoffs: [string, Backoff, number[]][] = [
 ];
 for (const [name, backoff, gaps] of backoffs) {
 	test(`backoff: ${name}`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		using clock = manual();
 		// Full delay every time, so the waits are exact.
-		const random = spyOn(Math, "random").mockReturnValue(1);
-		const warned = spyOn(console, "warn").mockImplementation(() => {});
-		const original = globalThis.WebTransport;
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
 		const url = new URL("https://relay.example/room");
 		const servers: Promise<{ abort(): void }>[] = [];
-		globalThis.WebTransport = function StubWebTransport() {
+		stubTransport(function StubWebTransport() {
 			const pair = createMockTransportPair(Lite.ALPN_06);
 			servers.push(accept(pair.server, url));
 			return pair.client;
-		} as unknown as typeof WebTransport;
+		});
 		const reload = new Reload({
 			url,
 			websocket: { enabled: false },
@@ -1596,10 +1524,6 @@ for (const [name, backoff, gaps] of backoffs) {
 			expect(waited).toEqual([...gaps]);
 		} finally {
 			reload.close();
-			globalThis.WebTransport = original;
-			warned.mockRestore();
-			random.mockRestore();
-			installed.close();
 		}
 	});
 }
@@ -1608,18 +1532,16 @@ for (const [name, backoff, gaps] of backoffs) {
 // does, rather than failing the loop. The 1e301 ms wait itself is never fired: at that
 // instant a 100 ms poll no longer advances the clock.
 test("backoff: an uncapped delay saturates instead of overflowing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
 	const failed = spyOn(console, "error");
-	const original = globalThis.WebTransport;
 	const url = new URL("https://relay.example/room");
 	const servers: Promise<{ abort(): void }>[] = [];
-	globalThis.WebTransport = function StubWebTransport() {
+	stubTransport(function StubWebTransport() {
 		const pair = createMockTransportPair(Lite.ALPN_06);
 		servers.push(accept(pair.server, url));
 		return pair.client;
-	} as unknown as typeof WebTransport;
+	});
 	const reload = new Reload({
 		url,
 		websocket: { enabled: false },
@@ -1638,10 +1560,6 @@ test("backoff: an uncapped delay saturates instead of overflowing", async () => 
 		expect(reload.error.peek()).toBeUndefined();
 	} finally {
 		reload.close();
-		globalThis.WebTransport = original;
-		failed.mockRestore();
-		warned.mockRestore();
-		installed.close();
 	}
 });
 
@@ -1798,7 +1716,7 @@ test("a redirect from the draining WebSocket fallback is followed", async () => 
 		servers.push(transport.ready.then(() => accept(transport, url)));
 	});
 
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	spyOn(console, "warn").mockImplementation(() => {});
 	const reload = new Reload({ url, versions: [Lite.ALPN_06], backoff: { initial: Duration.millis(5_000) } });
 	try {
 		for (let i = 0; i < 10 && reload.established.peek()?.transport !== "websocket"; i++) {
@@ -1825,7 +1743,6 @@ test("a redirect from the draining WebSocket fallback is followed", async () => 
 		expect(dialed.map((to) => new URL(to).port)).toEqual(["", elsewhere.port]);
 	} finally {
 		reload.close();
-		warned.mockRestore();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
 		globalThis.WebTransport = originalWebTransport;
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
@@ -1867,7 +1784,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 		servers.push(transport.ready.then(() => accept(transport, url)));
 	});
 
-	const warned = spyOn(console, "warn").mockImplementation(() => {});
+	spyOn(console, "warn").mockImplementation(() => {});
 	const reload = new Reload({
 		url,
 		versions: [Lite.ALPN_06],
@@ -1897,7 +1814,6 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 		expect(dialed.map((to) => new URL(to).port)).toEqual(["", elsewhere.port]);
 	} finally {
 		reload.close();
-		warned.mockRestore();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
 		globalThis.WebTransport = originalWebTransport;
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
