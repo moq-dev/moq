@@ -77,11 +77,7 @@ export class Publish {
 		await params.encode(w, version);
 
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(
-			w,
-			this.properties ?? { groupOrder: this.groupOrder, priority: this.priority },
-			version,
-		);
+		await Properties.encode(w, this.properties ?? { groupOrder: this.groupOrder, priority: this.priority });
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -98,7 +94,7 @@ export class Publish {
 		const trackAlias = await r.u62();
 
 		const params = await Parameters.decode(r, version, "publish");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 		// GROUP_ORDER is legal here from draft-22; draft-18 closes the session.
 		const groupOrder = properties.groupOrder ?? params.groupOrder ?? 0x02;
 		const forward = params.forward ?? true;

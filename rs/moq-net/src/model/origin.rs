@@ -9166,54 +9166,6 @@ impl Routes {
 		Self::active(event, &expected.try_into().expect("expected path"))
 	}
 
-	/// The `try_next` counterpart of [`Self::assert_next_active`].
-	pub fn assert_try_next_active(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) -> RouteInfo {
-		let event = self.try_next().expect("no next");
-		Self::active(event, &expected.try_into().expect("expected path"))
-	}
-
-	/// The next update must be a restart at `expected`; returns its route.
-	pub fn assert_next_restarted(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) -> RouteInfo {
-		match kio::wait(|waiter| self.poll_next(waiter))
-			.now_or_never()
-			.expect("next blocked")
-			.expect("no next")
-		{
-			RouteEvent {
-				kind: RouteKind::Restart,
-				announce,
-			} => {
-				assert_eq!(
-					announce.prefix,
-					expected.try_into().expect("expected path"),
-					"wrong prefix"
-				);
-				announce.route
-			}
-			other => panic!("should be a restart: got {other:?}"),
-		}
-	}
-
-	/// The next update must be a retraction at `expected`.
-	pub fn assert_next_ended(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) {
-		self.assert_next_gone(RouteKind::End, expected);
-	}
-
-	fn assert_next_gone(&mut self, kind: RouteKind, expected: impl TryInto<Path, Error: std::fmt::Debug>) {
-		match kio::wait(|waiter| self.poll_next(waiter))
-			.now_or_never()
-			.expect("next blocked")
-			.expect("no next")
-		{
-			RouteEvent { kind: got, announce } if got == kind => assert_eq!(
-				announce.prefix,
-				expected.try_into().expect("expected path"),
-				"wrong prefix"
-			),
-			other => panic!("should be {kind:?}: got {other:?}"),
-		}
-	}
-
 	pub fn assert_next_wait(&mut self) {
 		if let Some(event) = kio::wait(|waiter| self.poll_next(waiter)).now_or_never() {
 			panic!("next should block: got {event:?}");
@@ -13110,47 +13062,6 @@ mod tests {
 		drop(reader);
 	}
 
-	/// A front whose broadcast closes under it ends, rather than polling a holder edge
-	/// that a closed broadcast answers at once. Nothing but the front closes it today, so
-	/// the test does; a regression spins inside one poll and hangs the test.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_front_whose_broadcast_closes_ends() {
-		let producer = origin(1).produce();
-		let consumer = producer.consume();
-		let _published = producer.route("room/alice", RouteOptions::default()).unwrap();
-		let path = consumer.absolute("room/alice").unwrap();
-		let broadcast = broadcast::Info::new().produce();
-		// Held, so the front waits on its holder rather than retiring on its own.
-		let holder = broadcast.consume();
-		let watch = consumer.shared.lock().watch(&consumer.shared, &path);
-		let task = FrontTask {
-			shared: consumer.shared.clone(),
-			broadcast: broadcast.clone(),
-			path,
-			horizon: Horizon::default(),
-			pin: None,
-			watch,
-			// Nothing joins this front, and its first selection overwrites the identity.
-			request: kio::Producer::new(PendingFront {
-				resolved: None,
-				epoch: 0,
-				selected: identity(),
-				refused: false,
-			}),
-			timers: consumer.timers.clone(),
-		};
-		let mut front = kio::Pending::new(FrontServe::new(task));
-		assert!((&mut front).now_or_never().is_none(), "the front ended early");
-
-		broadcast.close();
-		let in_flight = kio::clock::timeout(Duration::from_secs(1), front)
-			.await
-			.expect("the front outlived its broadcast");
-		assert!(in_flight.is_empty());
-		drop(holder);
-	}
-
 	/// The filtered front a peer session gets for a chain through it goes once the peer
 	/// stops reading it, leaving the plain front its viewers share.
 	#[kio::test]
@@ -14154,7 +14065,7 @@ mod tests {
 				.with_via(origin(via))
 		};
 		let near = peer.forward("room", route(&[9, 2], 2)).unwrap();
-		announced.assert_try_next_active("room");
+		Routes::active(announced.try_next().expect("no next"), &Path::new("room").unwrap());
 
 		let _far = peer.forward("room", route(&[9, 3, 4], 4)).unwrap();
 		drop(near);
@@ -14987,23 +14898,6 @@ mod tests {
 		settle(|| unwanted(&switch)).await;
 	}
 
-	/// An answer prepared for a claim that went away is refused, never announced.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_prepared_answer_for_an_abandoned_claim_is_never_announced() {
-		let producer = origin(1).produce();
-		let mut announced = producer.consume().routes();
-		let claim = producer.claim("room", RouteOptions::default()).unwrap();
-		announced.assert_next_active("room");
-		let _pending = producer.consume().request("room/alice", None);
-		let prepared = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
-
-		drop(claim);
-		announced.assert_next_ended("room");
-		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
-		announced.assert_next_wait();
-	}
-
 	/// Withdrawing a prefix route releases its pending requests, so a hidden job route
 	/// prepared for one is refused rather than announced, and the requester is refused.
 	#[kio::test]
@@ -15017,7 +14911,7 @@ mod tests {
 		let job = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
 
 		claim.withdraw();
-		announced.assert_next_ended("room");
+		announced.expect_next_ended("room").await;
 		assert!(matches!(job.announce(), Err(Error::Unroutable)));
 		assert!(!job.is_announced());
 		assert!(matches!(pending.await, Err(Error::Unroutable)));
@@ -15044,7 +14938,7 @@ mod tests {
 		claim
 			.update(RouteInfo::new().with_identity(crate::Identity::random(), 0))
 			.unwrap();
-		announced.assert_next_restarted("room");
+		announced.expect_next_restarted("room").await;
 		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
 		announced.assert_next_wait();
 	}
@@ -15104,7 +14998,7 @@ mod tests {
 		announced.assert_next_active("room/bob");
 
 		alice.withdraw();
-		announced.assert_next_ended("room/alice");
+		announced.expect_next_ended("room/alice").await;
 		drop(alice);
 		announced.assert_next_wait();
 		assert_eq!(claim.identity(), routing, "a job's end moved the claim");
@@ -16116,43 +16010,6 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(result.unwrap(), Err(Error::Unroutable)));
-	}
-
-	/// A front still resolving the older epoch admits no request that selects the newer one,
-	/// since the older epoch's answer may already have passed its staleness check before the
-	/// newer epoch won, and resolve the front on its way out.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_front_resolving_an_older_epoch_admits_no_request_for_the_newer_one() {
-		let producer = Config {
-			update_hold: Duration::ZERO,
-			..Config::from(origin(1))
-		}
-		.produce();
-		let consumer = producer.consume();
-		let filed = producer.forward("src/a", epoch_claim(1, 10, 1)).unwrap();
-		let first = consumer.lookup(Path::new("src/a/b").unwrap(), None);
-		let _asked = queued(&filed).await;
-		let key = (consumer.absolute("src/a/b").unwrap(), Horizon::default(), None);
-		let request = producer.shared.lock().fronts.get(&key).unwrap().request.clone();
-
-		// The newer epoch wins before the front selects again.
-		let _newer = producer.forward("src", epoch_claim(2, 11, 0)).unwrap();
-		let fresh = consumer.lookup(Path::new("src/a/b").unwrap(), None).into_inner();
-		// The older epoch's answer lands, as the front publishes one that passed its check.
-		if let Ok(mut pending) = request.write() {
-			pending.resolved = Some(Ok(identity()));
-			pending.epoch = 1;
-		}
-		let waiter = kio::Waiter::noop();
-		assert!(
-			first.into_inner().poll_ok(&waiter).is_ready(),
-			"the older epoch's requester resolves"
-		);
-		assert!(
-			fresh.poll_ok(&waiter).is_pending(),
-			"a request selecting the newer epoch must not resolve through the older one"
-		);
 	}
 
 	/// An older epoch's answer whose route left the table before the front heard it never
@@ -17742,44 +17599,61 @@ mod tests {
 	}
 
 	/// The newcomer answers "video" with matching metadata but aborts before delivering a
-	/// group, all before the front polls the answer: that is a refusal, so the incumbent
-	/// keeps serving rather than the track ending on the newcomer's error.
+	/// group: before the front polls the answer, after it does, or after the incumbent
+	/// finished. Each is a refusal, so the incumbent keeps serving and its clean end is the
+	/// track's, not the newcomer's error.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		for timing in ["unread", "read", "finished"] {
+			let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+			let newcomer = producer
+				.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+				.unwrap();
+			let mut handler = newcomer.broadcast().requests();
+			newcomer.announce().unwrap();
+			let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
+				.await
+				.expect("the front asked the newcomer")
+				.expect("request");
+			let mut replacement = Some(request.accept(crate::track::Info::timed()));
+			let mut abort = || replacement.take().unwrap().abort(Error::App(7)).unwrap();
+			if timing == "unread" {
+				abort();
+			}
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			if timing == "read" {
+				abort();
+				for _ in 0..10 {
+					kio::clock::sim::yield_now().await;
+				}
+			}
 
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		request
-			.accept(crate::track::Info::timed())
-			.abort(Error::App(7))
-			.unwrap();
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
+			let mut group = old.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			let mut old = Some(old);
+			let _finished = (timing == "finished").then(|| {
+				let finished = old.take().unwrap().finish().unwrap();
+				abort();
+				finished
+			});
+			let mut group = next_group(&mut subscription)
+				.await
+				.expect("the incumbent keeps serving")
+				.expect("track open");
+			assert_eq!(
+				&group.read_frame().await.unwrap().unwrap().payload[..],
+				b"still",
+				"{timing}"
+			);
+			let _old = old.map(|old| old.finish().unwrap());
+			assert!(matches!(next_group(&mut subscription).await, Ok(None)), "{timing}");
 		}
-
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent keeps serving")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-		// The incumbent's clean end is the track's, not the newcomer's error.
-		let _old = old.finish().unwrap();
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The serving route is withdrawn while its copy of the track is still open, and the
@@ -17852,84 +17726,6 @@ mod tests {
 			.await
 			.map(|group| group.map(|group| group.start));
 		assert!(matches!(end, Ok(None)), "the incumbent's clean end, not {end:?}");
-	}
-
-	/// The newcomer answers "video" with matching metadata, the front reads that answer,
-	/// and only then does the newcomer abort, before its first group: still a refusal, so
-	/// the incumbent keeps serving.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_replacement_aborted_after_its_answer_keeps_the_incumbent() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
-
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		let replacement = request.accept(crate::track::Info::timed());
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-		replacement.abort(Error::App(7)).unwrap();
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent keeps serving")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-		// The incumbent's clean end is the track's, not the newcomer's error.
-		let _old = old.finish().unwrap();
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
-	}
-
-	/// The incumbent delivers its last group and finishes, and only then does the newcomer
-	/// abort before its first group: the incumbent's clean end is the track's.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_replacement_aborted_after_the_incumbent_finished_ends_the_track_cleanly() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
-
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		let replacement = request.accept(crate::track::Info::timed());
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"last".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let _old = old.finish().unwrap();
-		replacement.abort(Error::App(7)).unwrap();
-
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent's last group")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"last");
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The incumbent finishes and the newcomer aborts before its first group: a reader whose

@@ -172,6 +172,15 @@ impl TextConfig {
 			delay: None,
 		}
 	}
+
+	/// Whether both configs use the same cue format and container.
+	///
+	/// A publisher that changes either field needs a new track name so subscribers can still parse
+	/// retained cues using the original configuration. See the draft's
+	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
+	pub fn same_identity(&self, other: &Self) -> bool {
+		self.format == other.format && self.container == other.container
+	}
 }
 
 #[cfg(test)]

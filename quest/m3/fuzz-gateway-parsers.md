@@ -5,8 +5,8 @@
 Each parser that reads bytes from a peer or a file outside the relay has a
 cargo-fuzz target asserting an invariant, in Nightly's fuzz matrix with its
 regressions replayed in `just check`: moq-webrtc's STUN, SDP, and RTP
-depacketizers, moq-rtsp, moq-srt, moq-hls playlists, moq-json, moq-loc,
-moq-msf, and the hang catalog. A parser left out is listed with the reason.
+depacketizers, moq-rtsp, moq-srt, moq-hls playlists, moq-json, moq-msf, and
+the hang catalog (moq-loc's `loc` target already covers LOC frames). A parser left out is listed with the reason.
 
 ## Plan
 

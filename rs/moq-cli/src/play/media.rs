@@ -4063,6 +4063,8 @@ mod tests {
 
 	/// The 61-frame tune-in burst from #3946 must reach the clock before the
 	/// window drains its first picture, regardless of the raw queue's capacity.
+	// OpenH264 is the only software H.264 codec, and this test pins both ends to software.
+	#[cfg(feature = "openh264")]
 	#[tokio::test]
 	async fn a_wide_delay_observes_the_whole_tune_in_burst() {
 		tokio::time::pause();

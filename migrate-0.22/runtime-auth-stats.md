@@ -419,8 +419,10 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
 
 `quic::Connection::send_datagram` returns `quic::datagram::Error { TooLarge, Unsupported,
 Connection }`, and `quic::send::Error` has no datagram variants. A lost connection is
-`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports it
-as `web::Error::Datagram`.
+`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports a
+session or application close as the close itself, `web::Error::Closed` (or `web::Error::Http3`
+for an HTTP/3 code naming no WebTransport code), and any other connection loss as
+`web::Error::Datagram`.
 
 #### Smaller removals ([#8247](https://github.com/moq-dev/moq/pull/8247), [#5843](https://github.com/moq-dev/moq/pull/5843))
 

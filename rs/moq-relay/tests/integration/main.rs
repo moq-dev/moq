@@ -48,6 +48,8 @@ mod smoke;
 #[cfg(feature = "test-support")]
 mod stack;
 #[cfg(feature = "test-support")]
+mod stalled_reader;
+#[cfg(feature = "test-support")]
 mod stats_cache;
 mod tenant_matrix;
 #[cfg(feature = "test-support")]
