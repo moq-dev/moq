@@ -14,17 +14,18 @@ use serde_with::{DeserializeAs, SerializeAs};
 /// truncating advertises 23; anything under a millisecond truncates to 0, which reads as
 /// "flushed immediately" rather than "a little".
 ///
-/// The optional implementation is for jitter and delay, where zero decodes as absent and cannot
-/// be written, and `null` is refused. Fields such as warmup, where zero is meaningful, use
-/// `NotNull<MillisCeil>`.
-/// A `delay` of zero is a publisher stating it trails nothing, so that field skips it with
-/// [`no_delay`] instead of refusing it.
+/// The optional implementation is for jitter, delay, and the sync interval: zero decodes as
+/// absent and is never written, and `null` is refused. Fields such as warmup, where zero is
+/// meaningful, use `NotNull<MillisCeil>`.
+///
+/// A stated zero `jitter` or `delay` is a publisher pinning it (so it is never measured); the
+/// field skips it with [`absent`], since a consumer reads zero and absent the same way.
 pub(crate) struct MillisCeil;
 
-/// Whether a `delay` is left off the wire: absent, or a stated zero, which a consumer reads the
-/// same way.
-pub(crate) fn no_delay(delay: &Option<Duration>) -> bool {
-	delay.is_none_or(|delay| delay.is_zero())
+/// Whether a `jitter` or `delay` is left off the wire: absent, or a stated zero, which a
+/// consumer reads the same way.
+pub(crate) fn absent(duration: &Option<Duration>) -> bool {
+	duration.is_none_or(|duration| duration.is_zero())
 }
 
 impl SerializeAs<Duration> for MillisCeil {
@@ -50,7 +51,7 @@ impl SerializeAs<Option<Duration>> for MillisCeil {
 
 		if duration.is_zero() {
 			return Err(S::Error::custom(
-				"a duration of 0 has no meaning here; omit the field for a track flushed immediately",
+				"a duration of 0 has no meaning here; omit the field",
 			));
 		}
 
@@ -108,36 +109,31 @@ mod test {
 		assert!(json.contains(r#""jitter":20"#), "{json}");
 	}
 
-	/// A stated zero delay is omitted, since absent already means the rendition trails nothing,
-	/// and reads back as absent.
+	/// A stated zero jitter or delay is omitted, since absent already means the same to a consumer,
+	/// and reads back as absent. Both fields follow the one rule.
 	#[test]
-	fn zero_delay_is_omitted() {
+	fn zero_is_omitted() {
 		let mut catalog = Catalog::<()>::default();
 		let mut config = crate::catalog::AudioConfig::new(crate::catalog::AudioCodec::Opus, 48_000, 2);
+		config.jitter = Some(std::time::Duration::ZERO);
 		config.delay = Some(std::time::Duration::ZERO);
 		catalog.audio.renditions.insert("audio".to_string(), config);
 		let json = catalog.to_json().unwrap();
-		assert!(!json.contains("delay"), "{json}");
-		assert_eq!(
-			Catalog::<()>::from_str(&json).unwrap().audio.renditions["audio"].delay,
-			None
-		);
+		assert!(!json.contains("delay") && !json.contains("jitter"), "{json}");
+		let parsed = &Catalog::<()>::from_str(&json).unwrap().audio.renditions["audio"];
+		assert_eq!((parsed.jitter, parsed.delay), (None, None));
 
-		catalog.audio.renditions.get_mut("audio").unwrap().delay = Some(std::time::Duration::from_micros(500));
-		assert!(catalog.to_json().unwrap().contains(r#""delay":1"#));
+		let config = catalog.audio.renditions.get_mut("audio").unwrap();
+		config.jitter = Some(std::time::Duration::from_micros(500));
+		config.delay = Some(std::time::Duration::from_micros(500));
+		let json = catalog.to_json().unwrap();
+		assert!(json.contains(r#""delay":1"#) && json.contains(r#""jitter":1"#), "{json}");
 	}
 
-	/// Zero is not a value the field carries. A publisher stating it is refused; a catalog
-	/// carrying it (a publisher that truncated a sub-millisecond value) reads as absent, which is
-	/// the same thing it meant to say.
+	/// A catalog carrying zero (a publisher that truncated a sub-millisecond value) reads as
+	/// absent, which is the same thing it meant to say.
 	#[test]
 	fn zero_is_absent() {
-		let err = audio(Some(std::time::Duration::ZERO))
-			.to_json()
-			.unwrap_err()
-			.to_string();
-		assert!(err.contains("omit the field"), "{err}");
-
 		let json =
 			r#"{"audio":{"renditions":{"audio":{"codec":"opus","sampleRate":48000,"numberOfChannels":2,"jitter":0}}}}"#;
 		let catalog = Catalog::<()>::from_str(json).unwrap();

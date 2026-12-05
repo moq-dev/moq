@@ -5,7 +5,7 @@ use std::task::Poll;
 use hang::Catalog;
 use serde::{Deserialize, Serialize};
 
-use super::{CatalogExt, Extra};
+use super::Extra;
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Scte35Ext {
@@ -17,8 +17,6 @@ struct Scte35Ext {
 struct Scte35 {
 	splice_id: u32,
 }
-
-impl CatalogExt for Scte35Ext {}
 
 #[test]
 fn extension_roundtrip() {

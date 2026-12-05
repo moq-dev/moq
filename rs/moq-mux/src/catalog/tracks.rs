@@ -18,14 +18,13 @@ use super::hang::{Catalog, CatalogExt};
 /// # use std::collections::BTreeMap;
 /// # use hang::catalog::{JsonConfig, Mode};
 /// # use moq_mux::catalog::{Estimate, RenditionConfig};
-/// # use moq_mux::catalog::hang::{Catalog, CatalogExt};
+/// # use moq_mux::catalog::hang::Catalog;
 /// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize, Clone, Default)]
 /// struct Ext {
 ///     #[serde(rename = "com.example.mavlink", default)]
 ///     mavlink: BTreeMap<String, Mavlink>,
 /// }
-/// impl CatalogExt for Ext {}
 ///
 /// #[derive(Serialize, Deserialize, Clone)]
 /// struct Mavlink {
@@ -1470,7 +1469,6 @@ mod tests {
 			solo.serialize(serializer)
 		}
 
-		impl CatalogExt for TelemetryExt {}
 
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Telemetry {

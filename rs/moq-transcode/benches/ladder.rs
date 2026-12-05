@@ -175,7 +175,7 @@ impl Source {
 	/// Republish the rendition at `size`, as an importer does when the picture changes.
 	fn publish(&mut self, size: moq_video::Size) {
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

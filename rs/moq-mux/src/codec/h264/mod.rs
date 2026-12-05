@@ -446,7 +446,7 @@ pub(crate) fn build_avcc(sps_nals: &[Bytes], pps_nals: &[Bytes]) -> Result<Bytes
 /// decoding. Every other profile leaves chroma format or bit depth to the SPS, so the
 /// record has to wait for one.
 pub(crate) fn catalog_avcc(h264: &hang::catalog::H264) -> Option<Bytes> {
-	if !h264.inline {
+	if !h264.in_band {
 		return None;
 	}
 	let ext = match h264.profile {
@@ -1049,7 +1049,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		};
 		let avcc = decode_avcc(&catalog_avcc(&h264).unwrap());
 		assert_eq!(avcc.avc_profile_indication, 0x42);
@@ -1067,7 +1067,7 @@ mod tests {
 			profile: 100,
 			constraints: 0,
 			level: 0x28,
-			inline: true,
+			in_band: true,
 		};
 		let avcc = decode_avcc(&catalog_avcc(&h264).unwrap());
 		assert_eq!(avcc.avc_profile_indication, 100);
@@ -1090,7 +1090,7 @@ mod tests {
 				profile,
 				constraints: 0,
 				level: 0x1f,
-				inline: true,
+				in_band: true,
 			};
 			assert!(catalog_avcc(&h264).is_none(), "profile {profile}");
 		}
@@ -1098,7 +1098,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		};
 		assert!(catalog_avcc(&out_of_band).is_none());
 	}

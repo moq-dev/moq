@@ -2310,7 +2310,7 @@ mod tests {
 			);
 
 			let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0xc0,
 				level: 0x1f,

@@ -80,7 +80,7 @@ impl Live {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -226,7 +226,7 @@ impl Moving {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);

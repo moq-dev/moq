@@ -63,7 +63,7 @@ impl annexb::Codec for Codec {
 			None => None,
 			Some(avcc) => {
 				let params = super::Avcc::parse(avcc)?;
-				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.inline)
+				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.in_band)
 					&& (params.sps.is_empty() || params.pps.is_empty())
 				{
 					return Err(super::Error::MissingParamSets {
@@ -115,7 +115,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -362,7 +362,7 @@ mod tests {
 			let hang::catalog::VideoCodec::H264(codec) = &mut config.codec else {
 				unreachable!()
 			};
-			codec.inline = in_band;
+			codec.in_band = in_band;
 			let broadcast = moq_net::broadcast::Info::new().produce();
 			let track = broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))

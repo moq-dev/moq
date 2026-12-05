@@ -1519,7 +1519,7 @@ mod tests {
 		let source = moq_net::broadcast::Info::default().produce();
 		let broadcast = source.consume();
 		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

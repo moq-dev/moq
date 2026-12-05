@@ -136,7 +136,7 @@ impl Live {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =

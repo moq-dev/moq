@@ -261,7 +261,7 @@ async fn prepare_video(
 		profile: 100,
 		constraints: 0,
 		level: 10,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = Some(64);
 	config.coded_height = Some(64);

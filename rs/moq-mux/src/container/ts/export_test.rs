@@ -616,7 +616,7 @@ async fn export_lead_audio() -> BytesMut {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
@@ -773,7 +773,7 @@ async fn export_avc3_preserves_multiple_pps() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
@@ -832,7 +832,7 @@ async fn export_avc1_out_of_band_reassembles() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -1047,7 +1047,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 				profile: 0x42,
 				constraints: 0xc0,
 				level: 0x1f,
-				inline: true,
+				in_band: true,
 			}),
 		);
 	let format = HangWire::legacy(Kind::Video);
@@ -1134,7 +1134,7 @@ async fn export_trims_leading_pictures_after_a_late_drop() {
 				profile: 0x42,
 				constraints: 0xc0,
 				level: 0x1f,
-				inline: true,
+				in_band: true,
 			}),
 		);
 	let mut video = Producer::new(track, HangWire::legacy(Kind::Video));
@@ -1373,7 +1373,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.reorder = Some(reorder);
 	catalog
@@ -1677,7 +1677,7 @@ async fn export_pcr_respects_every_rendition() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc.clone());
@@ -1760,7 +1760,7 @@ async fn export_pcr_backfills_a_coarse_cadence() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -3783,7 +3783,7 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 				profile: 0x64,
 				constraints: 0,
 				level: 0x1f,
-				inline: false,
+				in_band: false,
 			});
 			cfg.container = Container::Legacy;
 			cfg.description = Some(avcc);
@@ -3913,7 +3913,7 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -4018,7 +4018,7 @@ async fn inline_si_form_is_re_emitted() {
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description = Some(avcc);
@@ -4470,7 +4470,7 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -4542,7 +4542,7 @@ async fn discontinuity_flags_the_break_once_across_tracks() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video.container = Container::Legacy;
 		video.description = Some(avcc);
@@ -5418,7 +5418,7 @@ async fn stale_si_entry_does_not_block_output() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -5909,7 +5909,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
@@ -6177,7 +6177,7 @@ impl Interleave {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
@@ -6766,7 +6766,7 @@ async fn repointed_si_entry_resubscribes() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -6898,7 +6898,7 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -7010,7 +7010,7 @@ async fn si_cadence_rig((pid, table_id): (u16, u8), interval: Duration, info: mo
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -7675,7 +7675,7 @@ async fn export_cbr_video() -> Vec<Frame> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
@@ -7739,7 +7739,7 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		// Each DTS is an earlier frame's PTS.
@@ -8036,7 +8036,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 40,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
@@ -8513,7 +8513,7 @@ impl Reordered {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
@@ -9521,7 +9521,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	cfg.container = Container::Legacy;
 	catalog
@@ -9586,7 +9586,7 @@ fn h264_rendition<E: crate::catalog::hang::CatalogExt>(
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
@@ -10094,7 +10094,7 @@ async fn export_liveness(sample: u64, stop: u64) -> (stats::Export, stats::Expor
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
@@ -11802,7 +11802,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =

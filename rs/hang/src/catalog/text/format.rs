@@ -1,5 +1,3 @@
-use crate::Error;
-
 use derive_more::Display;
 use std::str::FromStr;
 
@@ -41,7 +39,7 @@ pub enum TextFormat {
 }
 
 impl FromStr for TextFormat {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {
@@ -77,7 +75,7 @@ pub enum TextRole {
 }
 
 impl FromStr for TextRole {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {

@@ -2085,7 +2085,7 @@ fn video_caps(config: &hang::catalog::VideoConfig) -> Result<gst::Caps> {
 			let mut builder = gst::Caps::builder("video/x-h264").field("alignment", "au");
 			if let Some(description) = &config.description {
 				builder = builder
-					.field("stream-format", if h264.inline { "avc3" } else { "avc" })
+					.field("stream-format", if h264.in_band { "avc3" } else { "avc" })
 					.field("codec_data", gst::Buffer::from_slice(description.clone()));
 			} else {
 				builder = builder.field("stream-format", "byte-stream");
@@ -2655,7 +2655,7 @@ mod session_tests {
 			profile: 0x42,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config

@@ -559,7 +559,7 @@ fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, 
 			profile: 0x42,
 			constraints: 0xc0,
 			level: description[3],
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config.description = Some(Bytes::from(description.clone()));
@@ -884,7 +884,7 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	config.coded_width = Some(640);
@@ -912,7 +912,7 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description.clone()));
@@ -975,7 +975,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	config.coded_width = Some(640);
@@ -996,7 +996,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description.clone()));
@@ -1119,7 +1119,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	catalog
@@ -1146,7 +1146,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description));
@@ -1245,7 +1245,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1347,7 +1347,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1497,7 +1497,7 @@ async fn a_reorder_declared_after_the_header_raises_the_shift() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(avcc()));
@@ -1653,7 +1653,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1739,7 +1739,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.container = Container::Legacy;
 		video_config.description = Some(Bytes::from(avcc()));
@@ -1841,7 +1841,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -2007,7 +2007,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	catalog
@@ -2053,7 +2053,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(avcc()));

@@ -3458,7 +3458,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config
@@ -3753,7 +3753,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -3815,7 +3815,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.container = Container::Loc;
 
@@ -3876,7 +3876,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.description = Some(Bytes::from_static(&[0x01, 0x02, 0x03]));
 		video_config.coded_width = Some(1920);
@@ -3907,7 +3907,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x28,
-			inline: false,
+			in_band: false,
 		});
 		video_config.coded_width = Some(1920);
 		video_config.coded_height = Some(1080);
@@ -3936,7 +3936,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -3987,7 +3987,7 @@ mod test {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		});

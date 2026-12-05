@@ -678,7 +678,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		});
 		escaped_video.broadcast = Some(Relative::new("../../source").unwrap());
 		catalog.video.renditions.insert("h264".to_string(), escaped_video);
@@ -717,7 +717,7 @@ mod tests {
 				profile: 0x42,
 				constraints: 0,
 				level: 0x1e,
-				inline: false,
+				in_band: false,
 			});
 			config.coded_width = Some(height * 16 / 9);
 			config.coded_height = Some(height);
@@ -769,7 +769,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		h264.coded_width = Some(1280);
 		h264.coded_height = Some(720);

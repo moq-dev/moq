@@ -502,8 +502,6 @@ pub struct Ext {
 	pub mpegts: Mpegts,
 }
 
-impl CatalogExt for Ext {}
-
 /// An extension that can carry an `mpegts` catalog section.
 ///
 /// Implement this for an application extension to compose MPEG-TS carriage with

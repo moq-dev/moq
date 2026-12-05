@@ -550,7 +550,7 @@ async fn avc_keyframe_decides_where_parameter_sets_live() {
 		let VideoCodec::H264(codec) = &video.codec else {
 			panic!("{:?}", video.codec);
 		};
-		assert_eq!(codec.inline, inline, "{}", video.codec);
+		assert_eq!(codec.in_band, inline, "{}", video.codec);
 		assert_eq!(video.description.as_deref(), Some(avcc().as_slice()));
 	}
 }

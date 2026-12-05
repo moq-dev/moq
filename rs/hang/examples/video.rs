@@ -52,7 +52,7 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 		profile: 0x4D, // Main profile
 		constraints: 0,
 		level: 0x28,  // Level 4.0
-		inline: true, // SPS/PPS inline in bitstream (avc3)
+		in_band: true, // SPS/PPS inline in bitstream (avc3)
 	});
 	video_config.coded_width = Some(1920);
 	video_config.coded_height = Some(1080);

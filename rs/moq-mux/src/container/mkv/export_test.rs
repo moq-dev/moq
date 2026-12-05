@@ -29,7 +29,7 @@ fn declared_avc() -> Live {
 			profile: 100,
 			constraints: 0,
 			level: 10,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
@@ -630,7 +630,7 @@ async fn export_rejects_cmaf_track() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(640);
 		config.coded_height = Some(480);

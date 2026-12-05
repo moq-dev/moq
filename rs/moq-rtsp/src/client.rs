@@ -1194,7 +1194,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &video.codec else {
 			panic!("expected H.264, got {:?}", video.codec);
 		};
-		assert!(h264.inline, "parameter sets ride in band");
+		assert!(h264.in_band, "parameter sets ride in band");
 		assert_eq!((h264.profile, h264.level), (0x42, 0x0d));
 		assert_eq!((video.coded_width, video.coded_height), (Some(320), Some(240)));
 		let audio = snapshot.audio.renditions.values().next().unwrap();

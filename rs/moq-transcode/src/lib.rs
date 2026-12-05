@@ -359,7 +359,7 @@ mod tests {
 
 		fn publish(&mut self, width: u32, height: u32, description: Option<bytes::Bytes>) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -425,7 +425,7 @@ mod tests {
 		/// Publish a catalog advertising `clock` and a picture of `width` x `height`.
 		fn publish(&mut self, clock: Option<hang::catalog::Clock>, width: u32, height: u32) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -655,7 +655,7 @@ mod tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -826,7 +826,7 @@ mod tests {
 		}
 
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -839,7 +839,7 @@ mod tests {
 	#[cfg(feature = "vaapi")]
 	fn vaapi_decoder_available() -> bool {
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -2836,7 +2836,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -2845,7 +2845,7 @@ mod tests {
 		hevc.bitrate = Some(6_000_000);
 
 		let mut avc = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

@@ -5338,7 +5338,7 @@ pub(super) mod test {
 	// is a cue announces.
 	#[tokio::test(start_paused = true)]
 	async fn a_composed_extension_publishes_a_cue_only_catalog() {
-		use crate::catalog::hang::{Catalog, CatalogExt};
+		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::{Catalog as TsCatalog, Mpegts};
 
 		#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
@@ -5348,7 +5348,6 @@ pub(super) mod test {
 			#[serde(default, skip_serializing_if = "Option::is_none")]
 			app: Option<u32>,
 		}
-		impl CatalogExt for Composed {}
 		impl TsCatalog for Composed {
 			fn mpegts_mut(&mut self) -> Option<&mut Mpegts> {
 				Some(&mut self.mpegts)

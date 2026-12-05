@@ -271,7 +271,7 @@ async fn dimensionless_video_rejects_a_malformed_description() {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.description = Some(bytes::Bytes::from_static(&[1]));
 		config.container = Container::Legacy;
@@ -368,8 +368,8 @@ async fn av1_source_to_cmaf_export_synthesizes_av01() {
 		let mut config = VideoConfig::new(AV1 {
 			profile: 0,
 			level: 8,
-			tier: 'M',
-			bitdepth: 10,
+			tier: hang::catalog::Tier::Main,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -709,7 +709,7 @@ async fn ntsc_tail_uses_a_representable_catalog_cadence() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -2112,7 +2112,7 @@ async fn a_changed_catalog_description_fails() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config.description = Some(avcc(PPS));
@@ -2264,7 +2264,7 @@ async fn split_h265_parameter_sets_keep_the_sync_point() {
 				profile_space: 0,
 				profile_idc: 1,
 				profile_compatibility_flags: [0x60, 0, 0, 0],
-				tier_flag: false,
+				tier: hang::catalog::Tier::Main,
 				level_idc: 93,
 				constraint_flags: [0x90, 0, 0, 0, 0, 0],
 			});
@@ -2496,7 +2496,7 @@ async fn hevc_main10_is_described_from_its_sps() {
 			profile_space: 0,
 			profile_idc: 2,
 			profile_compatibility_flags: [0x20, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x1e,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -2748,7 +2748,7 @@ async fn avc3_with_a_record_exports_as_avc3() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -2843,7 +2843,7 @@ async fn annexb_without_dimensions_waits_for_the_sps() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.framerate = Some(30.0);
@@ -2882,7 +2882,7 @@ async fn hevc_main_inits_from_the_catalog() {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
