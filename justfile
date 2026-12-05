@@ -135,10 +135,6 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Report the native platform suites before installing their toolchains.
-ci-select-platform $BASE="":
-    sh/dispatch.sh ci-platform "$BASE" --query
-
 # Check every supported source file; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
