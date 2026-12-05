@@ -25,7 +25,7 @@ name: Nightly
 # nightly it competes with nothing, and a regression surfaces a day late against
 # a budget that still means something. The recorded-trace replays are the
 # exception: deterministic and seconds long, so `just ci` gates every diff that
-# can move them, and audio-quality.yml reruns them here.
+# can move them, and the `gate` job below reruns them over every package.
 #
 # `Mesh replay` runs real relays meshed over shaped links through link reopens, a
 # crash, and a roll between the newest release and this commit, about ten minutes a
@@ -107,9 +107,6 @@ jobs:
 
   cpp:
     uses: ./.github/workflows/cpp.yml
-
-  audio-replay:
-    uses: ./.github/workflows/audio-quality.yml
 
   oss-scanner:
     uses: ./.github/workflows/oss-scanner.yml
