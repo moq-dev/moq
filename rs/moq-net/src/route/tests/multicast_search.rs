@@ -16,8 +16,7 @@
 //! waits to flush, and no debounce runs, each relay shows exactly the claims a path of
 //! open sessions carries, every request reaches its publisher, every route leads to its
 //! forwarding node, and nothing about a closed session is left (QuietIsSettled). Requests
-//! may loop while news is in flight, which the bake-off measures, so loops are checked
-//! once quiet.
+//! may loop while news is in flight, so loops are checked once quiet.
 
 use std::{
 	collections::{BTreeSet, HashSet, VecDeque, hash_map::DefaultHasher},

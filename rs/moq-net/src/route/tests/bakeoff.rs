@@ -264,7 +264,7 @@ impl Failure {
 pub(super) struct Row {
 	pub cost: Cost,
 	pub faults: Faults,
-	/// Dead hops, doubts, and suspected nodes left once it settled.
+	/// Dead hops and draining nodes left once it settled.
 	pub pending: usize,
 	/// The hops every relay's request crosses once it settled, summed.
 	pub hops: usize,

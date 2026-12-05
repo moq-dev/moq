@@ -7,6 +7,6 @@ cd "$(git rev-parse --show-toplevel)"
 export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
 # One run, so the long growth sweeps share the runner's cores instead of queueing:
 # - the multicast router's cost per event and how its floors grow;
-# - warmth's path joins, asking, advertising, and ranked readers over fixed shapes, 400 churned meshes per arm on three kinds of mesh, and growth over cores, edges per core, drones, and up to 4096 broadcasts;
+# - warmth's path joins, asking, advertising, and ranked readers over fixed shapes, 400 churned meshes per arm on three kinds of mesh, and growth over cores, edges per core, drones, and up to 4096 broadcasts.
 # The tables are the output, so a passing test prints them too, each as it finishes.
 just rs test --profile=sweep -p moq-net --release --run-ignored only --success-output immediate -E 'test(/^route::tests::(multicast|multicast_cost|warmth)::benchmark_/)'

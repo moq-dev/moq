@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use super::multi::{Broadcast, MultiSim, Suspect, Tie, Tune};
+use super::multi::{Broadcast, MultiSim, Tie, Tune};
 use super::multicast::RelaySim;
 use super::*;
 
@@ -26,11 +26,8 @@ pub(super) enum Arm {
 impl Arm {
 	/// The epic's rule with what the bake-off found worth adding.
 	pub const TUNED: Self = Self::Multi(Tune {
-		suspect: Suspect::Never,
-		quiet: false,
 		floor: true,
 		batch: true,
-		agree: false,
 		drain: true,
 		claimed: false,
 		epoch: false,
@@ -40,11 +37,8 @@ impl Arm {
 	pub const KEPT: Self = Self::Multi(Self::TUNE);
 	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, drain, and claimed.
 	pub const TUNE: Tune = Tune {
-		suspect: Suspect::Never,
-		quiet: false,
 		floor: true,
 		batch: true,
-		agree: false,
 		drain: true,
 		claimed: true,
 		epoch: true,
@@ -60,12 +54,8 @@ impl Arm {
 			Self::Relay(_) => return "relay".into(),
 		};
 		let parts = [
-			(tune.suspect == Suspect::Flagged, "+suspect"),
-			(tune.suspect == Suspect::Local, "+local"),
-			(tune.quiet, "+quiet"),
 			(tune.floor, "+floor"),
 			(tune.batch, "+batch"),
-			(tune.agree, "+agree"),
 			(tune.drain, "+drain"),
 			(tune.claimed, "+claimed"),
 			(tune.epoch, "+epoch"),
@@ -90,7 +80,7 @@ pub(super) struct Held {
 	pub offers: usize,
 	/// Claims, in every copy a node keeps.
 	pub claims: usize,
-	/// What waits on another node: dead hops, doubts, and suspected nodes.
+	/// What waits on another node: dead hops and draining nodes.
 	pub pending: usize,
 }
 
