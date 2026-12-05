@@ -45,7 +45,10 @@ CARLA demo ([#8011](https://github.com/moq-dev/moq/pull/8011),
 
 moq-e2ee stays on its own experimental 0.0.x line, so the cut writes no
 section for it: [its guide](/rs/moq-e2ee/MIGRATE.md) says how to move from
-crates.io's 0.0.26 to the finished `moq-e2ee-01` format.
+crates.io's 0.0.26 to the finished `moq-e2ee-01` format. Its line saying
+`track::Producer::abort` and `datagram::Producer::abort` take a `moq_net::Error`
+is stale since [#10616](https://github.com/moq-dev/moq/pull/10616) deleted both:
+the cut replaces it with "drop the producer to stop a track unfinished".
 
 The maintainer decided this pass's open questions on 2026-12-01; each file's `## Decisions` and the audit quest's Plan record them. No
 code block here was compiled; the cut's compile check covers them.

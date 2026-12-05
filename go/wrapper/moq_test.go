@@ -602,6 +602,8 @@ func TestWriteDatagramAndLargest(t *testing.T) {
 	if err := track.Finish(); err != nil {
 		t.Fatal(err)
 	}
+	track.Close()
+	track.Close() // closing again does nothing
 	if err := broadcast.Close(); err != nil {
 		t.Fatal(err)
 	}

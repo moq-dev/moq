@@ -349,9 +349,10 @@ class TrackRequests(_Stream[Fill]):
     async def requested_fill(self) -> Fill | None:
         """Wait for the next fill.
 
-        Raises the abort's error once the track is aborted. ``None`` once the track's producer
-        closed, finished or not: this handler doesn't keep the track open, so a fill loop ends
-        with it. Call :meth:`cancel` to stop serving it sooner.
+        Raises the abort's error once the track is aborted. ``None`` once the track ends: when
+        its producer closes unfinished, or for a finished track, which its broadcast keeps for
+        late readers, when the broadcast closes. This handler doesn't keep the track open, so a
+        fill loop ends with it. Call :meth:`cancel` to stop serving it sooner.
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)

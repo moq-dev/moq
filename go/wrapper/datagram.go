@@ -3,6 +3,7 @@ package moq
 import (
 	"context"
 	"iter"
+	"sync"
 
 	ffi "moq.dev/moq-ffi/moq"
 	"moq.dev/moq/internal/bridge"
@@ -27,7 +28,10 @@ func (b *BroadcastConsumer) Datagrams(name string) (*DatagramConsumer, error) {
 }
 
 // DatagramProducer writes datagrams keyed by their timestamp, with no cache.
-type DatagramProducer struct{ inner *ffi.MoqDatagramProducer }
+type DatagramProducer struct {
+	inner *ffi.MoqDatagramProducer
+	close sync.Once
+}
 
 // Name is the datagram track's name within its broadcast.
 func (p *DatagramProducer) Name() (string, error) { return p.inner.Name() }
@@ -62,10 +66,13 @@ func (p *DatagramProducer) Finish() error { return p.inner.Finish() }
 
 // Close releases the producer on the calling goroutine without finishing its track: readers
 // end with ErrDropped, and a pending PriorityChanged returns. The producer is unusable afterwards.
+// Closing again does nothing.
 func (p *DatagramProducer) Close() {
-	// A pending PriorityChanged retains the native object past Destroy, so release the track first.
-	p.inner.Close()
-	p.inner.Destroy()
+	p.close.Do(func() {
+		// A pending PriorityChanged retains the native object past Destroy, so release the track first.
+		p.inner.Close()
+		p.inner.Destroy()
+	})
 }
 
 // DatagramConsumer reads live datagrams in arrival order from its own cursor.

@@ -34,7 +34,9 @@ impl State {
 ///
 /// A failure no caller can be handed (a guard's publish on drop, a log's first record) would
 /// otherwise leave the track open, and its readers waiting on a publisher that never writes
-/// again, until every clone of the producer drops. Releasing it ends them as dropping it does.
+/// again, until every clone of the producer drops. Releasing it ends them as dropping it does: a
+/// track a broadcast's request handler served, while still read, is asked of that handler again,
+/// so a log or window serving it must continue past its predecessor rather than start over.
 pub(crate) enum Raw {
 	Held(moq_net::track::Producer),
 	Released(Released),

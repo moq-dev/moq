@@ -291,7 +291,9 @@ impl Children {
 		let family = std::mem::replace(&mut *self.family.lock().unwrap(), Family::Closed);
 		if let Family::Open { open, kept, .. } = family {
 			// Outside the lock: a child's own finish keeps into it while holding the child's lock.
-			for child in open.iter().filter_map(std::sync::Weak::upgrade) {
+			// Newest first, so a request handler taken from a producer is cancelled before that
+			// producer's release can end its wait with the track's verdict.
+			for child in open.iter().rev().filter_map(std::sync::Weak::upgrade) {
 				child.close();
 			}
 			drop(kept);
@@ -573,8 +575,9 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// `None` once the track's last producer closed or dropped, finished or not: this handler
-	/// doesn't keep the track open, so a fill loop ends with it. Errors with the abort once the
+	/// `None` once the track's last producer closed or dropped, finished or not; the broadcast
+	/// holds a finished track for late readers until it closes. This handler doesn't keep the
+	/// track open, so a fill loop ends with it. Errors with the abort once the
 	/// track is aborted. Once its broadcast closes, it ends with `Cancelled` or `None`, whichever
 	/// it sees first. Call `cancel()` to stop serving it sooner.
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {

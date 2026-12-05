@@ -81,7 +81,7 @@ while let Some(decoded) = decoder.receive()? {
 
 #### `encode::Producer` has no type parameter, and `finish` returns `Finished` ([#6398](https://github.com/moq-dev/moq/pull/6398), [#8395](https://github.com/moq-dev/moq/pull/8395))
 
-`encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change. `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name`, `demand`, and `abort`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
+`encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change. `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name` and `demand`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
 
 #### Volume and peak are on the sink's `Control` ([#8269](https://github.com/moq-dev/moq/pull/8269))
 
