@@ -34,22 +34,33 @@ of each pair is target p95):
 | drop floor, rerun | [46530165421](https://github.com/moq-dev/moq/actions/runs/46530165421) | 402 / pass | 362 / pass | 442 / pass | pass / 306 | all four fail target p95, 173 to 412, trimmed 0 |
 | drop floor, lite-07 publishers, lite-06 players | [46530170138](https://github.com/moq-dev/moq/actions/runs/46530170138) | 762 / 560 | 522 / 367 | 582 / pass | 822 / 369 | all four fail, target p95 732 to 812 |
 
+Measured 2026-12-04 on `main` with lite-07 the default ([moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595)), chromium only:
+
+| Variant | Run | bursty (400 / 280) | mild (200 / 280) | step (200 / 280) | wide (620 / 280) |
+| --- | --- | --- | --- | --- | --- |
+| lite-07 players | [47414638572](https://github.com/moq-dev/moq/actions/runs/47414638572) | pass (222 / 0) | pass (102 / 0) | pass (142 / 0) | pass (242 / 0) |
+| lite-06 players, sparse-join fix ([moq-dev/moq#10635](https://github.com/moq-dev/moq/pull/10635)) | [47458960976](https://github.com/moq-dev/moq/actions/runs/47458960976) | pass (342 / 0) | 242 / pass | 402 / pass | pass (402 / 0) |
+
+The lite-07 rows now pass at 20 ms (native opus too, target p95 212 on bursty), so what is left
+is lite-06 players' mild and step target p95, with no trimming and no drop bursts. That applies
+only to lite-07 publishers reaching lite-06 players through a relay (0.21 clients during a
+rollout); decided 2026-12-04 (maintainer, on [moq-dev/moq#10635](https://github.com/moq-dev/moq/pull/10635)):
+✅ accept those rows there and defer them to this quest (rejected: holding #10635 until they pass). Bisect with
+the players forced to lite-06 (`watch.setAttribute("versions", "moq-lite-06")` in the harness
+page, `--connect-version moq-lite-06` for native):
+the default lite-07 players pass on `main`.
+
 Native budgets: target p95 350 (bursty), 150 (mild), 170 (step), 300 (wide); trimmed 110.
 
-The lite-07 variants fail about as badly as main, though lite-07 has no lite-05/06 drop scan, so
-look for a per-group cost that grows five times with 20 ms groups: per-group streams or
-headers, the player's per-group fill and skip verdicts, or the relay's per-group bookkeeping.
+Since lite-07 players pass, look for a per-group cost that grows five times with 20 ms groups
+on the lite-06 path only: per-group streams or headers, newest-first delivery, the player's
+per-group fill and skip verdicts, or the relay's per-group bookkeeping.
 
 1. Dispatch Nightly's `Audio quality` at 20 ms groups (lower `Join::DEFAULT`, trim Nightly to
-   that job as `kixel-bisect/*` branches do) on `3717c893a9` to confirm the baseline still
-   passes on today's runner, then bisect `3717c893a9..main` on the opus mild row, which no
-   budget widening confounds. Run each step at least twice: single runs vary by 100 ms of
-   target p95.
+   that job as `kixel-bisect/*` branches do) with the players forced to lite-06 as above, on
+   `3717c893a9` to confirm the baseline still passes on today's runner, then bisect
+   `3717c893a9..main` on the opus mild row, which no budget widening confounds. Run each step
+   at least twice: single runs vary by 100 ms of target p95.
 2. Fix the cause in the layer the bisect names, in Rust and JS where it has a counterpart.
 3. In the PR, ask the maintainer whether 20 ms groups become a Nightly variant once they pass,
    since nothing else keeps them from regressing again.
-
-## Related
-
-- [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) - its Validation reruns 20 ms
-  groups on the finalized lite-07 default
