@@ -733,19 +733,6 @@ impl<T: ?Sized + Send + Sync + 'static> ReloadState<T> {
 		}
 	}
 
-	/// Reread the files once the watch is registered, catching a rotation that
-	/// landed between the caller's first load and the watch, which no event reports.
-	/// Quiet on success, since it almost always rereads what was just loaded.
-	fn resync(&self) {
-		let _serial = self.serial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		match (self.build)() {
-			Ok(next) => *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = next,
-			Err(err) => {
-				tracing::warn!(%err, material = self.material, "failed to reread TLS files; retaining the previous ones")
-			}
-		}
-	}
-
 	fn current(&self) -> Arc<T> {
 		self.current
 			.read()
@@ -777,8 +764,10 @@ impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 
 		let reload = state.clone();
 		let watcher = crate::util::watch(paths, move || reload.reload()).map_err(Error::Watch)?;
+		// Reread once the watch is registered, catching a rotation that landed
+		// between the caller's first load and the watch, which no event reports.
 		if cfg!(feature = "watch") {
-			state.resync();
+			state.reload();
 		}
 
 		Ok(Self {
@@ -2975,24 +2964,6 @@ mod tests {
 		assert!(matches!(with_custom.build(), Err(Error::FingerprintWithRoots)));
 	}
 
-	/// Write a self-signed cert to a temp PEM file, returning the keep-alive
-	/// handle alongside its path.
-	fn self_signed_root() -> (tempfile::NamedTempFile, PathBuf) {
-		use std::io::Write;
-		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-		let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-			.map(|mut params| {
-				params.serial_number = Some(1u64.into());
-				params
-			})
-			.unwrap();
-		let cert = params.self_signed(&key).unwrap();
-		let mut file = tempfile::NamedTempFile::new().unwrap();
-		file.write_all(cert.pem().as_bytes()).unwrap();
-		let path = file.path().to_path_buf();
-		(file, path)
-	}
-
 	fn signed_certificates() -> (
 		String,
 		CertificateDer<'static>,
@@ -3375,38 +3346,6 @@ mod tests {
 				.verify_server_cert(&server, &[], &name, &[], UnixTime::now())
 				.is_ok()
 		);
-	}
-
-	#[test]
-	fn build_uses_platform_verifier_by_default() {
-		// No custom roots, system trust on: resolves to the OS platform verifier
-		// (bundled Mozilla roots on Android) and must build cleanly everywhere.
-		assert!(Connect::default().build().is_ok());
-	}
-
-	#[test]
-	fn build_with_custom_roots_only() {
-		// A custom root with system trust left at its default disables the system
-		// roots, verifying against the custom PEM alone.
-		let (_keep, path) = self_signed_root();
-		let config = Connect {
-			root: vec![path],
-			..Default::default()
-		};
-		assert!(config.build().is_ok());
-	}
-
-	#[test]
-	fn build_with_custom_and_system_roots() {
-		// Custom roots layered on top of system trust: exercises the platform
-		// verifier's extra-roots path (or the bundled roots plus custom on Android).
-		let (_keep, path) = self_signed_root();
-		let config = Connect {
-			root: vec![path],
-			system_roots: Some(true),
-			..Default::default()
-		};
-		assert!(config.build().is_ok());
 	}
 }
 

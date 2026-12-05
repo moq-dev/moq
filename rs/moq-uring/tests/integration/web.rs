@@ -7,7 +7,7 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
@@ -16,17 +16,6 @@ use std::task::Poll;
 use moq_net::origin;
 use moq_net::transport::poll::SendStream as _;
 use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring web test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 /// The moq version negotiated as a WebTransport subprotocol.
 const PROTO: &str = "moq-lite-05";
@@ -112,7 +101,7 @@ async fn write_finish(mut send: quic::web::send::Stream, mut buf: &[u8]) {
 /// and the `CloseWebTransportSession` capsule.
 #[test]
 fn webtransport_echo_end_to_end() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -209,7 +198,7 @@ fn webtransport_echo_end_to_end() {
 
 #[test]
 fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -245,7 +234,7 @@ fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
 /// A FIN closes a receive stream without reading, and a finished sender observes its ACK.
 #[test]
 fn a_clean_finish_closes_a_stream() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -292,7 +281,7 @@ fn a_clean_finish_closes_a_stream() {
 fn an_offset_stays_acknowledged_through_a_reset() {
 	use moq_net::transport::poll::SendStream;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -358,7 +347,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 /// stream's header waits for room with its data, so an open waits only for stream credit.
 #[test]
 fn an_open_waits_only_for_stream_credit() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -438,7 +427,7 @@ fn an_open_waits_only_for_stream_credit() {
 /// A datagram that names no session, or another one, is dropped rather than ending the session.
 #[test]
 fn a_stray_datagram_is_dropped() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -492,7 +481,7 @@ fn an_unread_lease_holds_the_close_watch_off() {
 	use bytes::Buf as _;
 	use std::task::Poll;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -557,7 +546,7 @@ fn an_unread_lease_holds_the_close_watch_off() {
 /// browser-to-relay path end to end.
 #[test]
 fn lite_session_over_webtransport() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -668,24 +657,6 @@ fn lite_session_over_webtransport() {
 	origins.join().expect("origin driver");
 }
 
-/// Await `future`, failing rather than hanging if it takes too long.
-///
-/// Everything here is a stall or a leak, so the failure mode without the fix
-/// is a test that never finishes.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, std::time::Duration::from_secs(5));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return std::task::Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
-}
-
 /// A client whose CONNECT is expected to fail, reporting how it failed.
 fn tokio_client_err(url: String) -> std::thread::JoinHandle<moq_tokio::quic::web::Error> {
 	std::thread::spawn(move || {
@@ -720,7 +691,7 @@ fn tokio_client_err(url: String) -> std::thread::JoinHandle<moq_tokio::quic::web
 /// offers, so answering with one it did not is a path it controls.
 #[test]
 fn an_abandoned_handshake_closes_the_connection() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -757,7 +728,7 @@ fn an_abandoned_handshake_closes_the_connection() {
 /// passed, still closes the connection.
 #[test]
 fn an_unpolled_handshake_closes_the_connection() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -784,7 +755,7 @@ fn an_unpolled_handshake_closes_the_connection() {
 /// error, so tearing them down would show an H3 failure instead of the 404.
 #[test]
 fn a_rejection_reaches_the_peer() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -820,7 +791,7 @@ fn a_rejection_reaches_the_peer() {
 #[test]
 fn a_rejection_refuses_non_error_statuses() {
 	use futures::FutureExt;
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -853,7 +824,7 @@ fn a_rejection_refuses_non_error_statuses() {
 /// path: unmapped, a browser reads it as an HTTP/3 stream error instead.
 #[test]
 fn a_dropped_stream_carries_a_webtransport_code() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -961,7 +932,7 @@ async fn read_more(recv: &mut quic::recv::Stream, out: &mut Vec<u8>) {
 /// stream it cannot place: uring to tokio, and back.
 #[test]
 fn a_reset_stream_keeps_its_header() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -1023,7 +994,7 @@ fn a_reset_stream_keeps_its_header() {
 fn a_stream_reset_before_its_header_fits_never_reaches_the_session() {
 	use std::task::Poll;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let endpoint = h3_endpoint(&handle, &certs);
@@ -1113,7 +1084,7 @@ fn the_last_web_session_drop_delivers_a_close_capsule() {
 fn dropped_session_delivers_close(explicit: bool) {
 	use bytes::Buf as _;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let server = h3_endpoint(&handle, &certs);
@@ -1236,7 +1207,7 @@ fn dropped_session_delivers_close(explicit: bool) {
 fn a_close_waits_for_the_peer_to_reset_its_streams() {
 	const WT_SESSION_GONE: u64 = 0x170d7b68;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let server = h3_endpoint(&handle, &certs);
@@ -1385,7 +1356,7 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 /// hand the bytes it read past the headers to the capsule reader.
 #[test]
 fn a_capsule_pipelined_with_the_connect_closes_the_session() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let server = h3_endpoint(&handle, &certs);
@@ -1454,7 +1425,7 @@ fn a_capsule_pipelined_with_the_connect_closes_the_session() {
 /// A pending HTTP/3 handshake owns the connection even before it has read
 /// SETTINGS or CONNECT. Both suspension points must close on cancellation.
 fn cancelling_a_pending_web_handshake(send_settings: bool) {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let server = h3_endpoint(&handle, &certs);
@@ -1539,7 +1510,7 @@ fn cancelling_while_awaiting_connect_closes_the_connection() {
 /// Stalled headers hold stream credit while ready streams and fragmented tails still arrive.
 #[test]
 fn partial_headers_do_not_block_ready_streams() {
-	let Some(worker) = worker() else {
+	let Some(worker) = worker("web") else {
 		return;
 	};
 	drop(worker);

@@ -9,22 +9,11 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 
 use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring qlog test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 const ALPN: &str = "moq-uring-test";
 
@@ -42,7 +31,7 @@ fn records(path: &std::path::Path) -> Vec<serde_json::Value> {
 /// A handshake with a sink configured leaves a parseable trace behind.
 #[test]
 fn a_connection_writes_a_trace() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("qlog") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let dir = tempfile::tempdir().expect("temp dir");

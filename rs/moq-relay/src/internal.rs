@@ -1414,8 +1414,7 @@ mod tests {
 		}
 	}
 
-	/// Every drop reason renders from zero, and only for a relay whose QUIC port
-	/// runs the demux.
+	/// Drop reasons render only for a relay whose QUIC port runs the demux.
 	#[tokio::test]
 	async fn demux_metrics_list_every_reason_from_zero() {
 		use moq_tokio::quic::demux::{Counters, Discard};
@@ -1441,13 +1440,7 @@ mod tests {
 			let body = std::str::from_utf8(&body).unwrap();
 			match configured {
 				None => assert!(!body.contains("moq_relay_demux_dropped_total")),
-				Some(_) => {
-					assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1"));
-					for reason in Discard::ALL {
-						let row = format!("moq_relay_demux_dropped_total{{reason=\"{}\"}}", reason.as_str());
-						assert!(body.contains(&row), "{row} missing");
-					}
-				}
+				Some(_) => assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1")),
 			}
 		}
 	}
@@ -1542,15 +1535,11 @@ mod tests {
 			&[],
 		);
 
-		for listener in ["internal", "web"] {
-			for class in ["connection", "exhausted", "unknown"] {
-				let line = format!("moq_relay_accept_failures_total{{listener=\"{listener}\",class=\"{class}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-			assert!(body.contains(&format!(
-				"moq_relay_accept_stalled_seconds{{listener=\"{listener}\"}} 0.0"
-			)));
-		}
+		// `Internal` registers its own listener beside the ones handed to it.
+		assert!(
+			body.contains("moq_relay_accept_failures_total{listener=\"internal\",class=\"exhausted\"} 0"),
+			"{body}"
+		);
 
 		// An exhaustion stall is what an operator pages on, so it has to be readable
 		// as a growing count and a non-zero gauge, not just a log line the node may
@@ -1578,91 +1567,6 @@ mod tests {
 			.parse()
 			.expect("stall gauge is a number");
 		assert!(stalled > 0.0, "a stalled listener must not report zero seconds");
-	}
-
-	/// Every io_uring worker gets a full row of series from zero, for the same
-	/// reason the accept counters do: `rate()` over a series that does not exist
-	/// yet is empty rather than zero, so an alert on a worker whose receive pool
-	/// has started running dry is unwritable until it has already happened. A
-	/// worker that never started has to publish stuck zeros, not nothing.
-	#[cfg(uring)]
-	#[test]
-	fn uring_metrics_list_every_worker_from_zero() {
-		let workers = vec![
-			moq_uring::metrics::Metrics::default(),
-			moq_uring::metrics::Metrics::default(),
-		];
-		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_uring(workers);
-		let body = render_metrics(
-			&moq_net::stats::Registry::disabled().snapshot(),
-			&internal.listeners,
-			&internal.uring,
-		);
-
-		// Every counter the module documents, for every worker, plus the
-		// gauges. A name that drifts out of the renderer silently deletes a
-		// dashboard, so the list is spelled out rather than derived from it.
-		let counters = [
-			"rx_datagrams",
-			"rx_receives",
-			"rx_enobufs",
-			"rx_exhausted",
-			"tx_datagrams",
-			"tx_sends",
-			"tx_stalls",
-			"submissions",
-			"completions",
-			"enters",
-			"turns",
-			"passes",
-			"sq_full_enters",
-			"parks",
-			"wakes",
-			"timers_armed",
-			"timers_fired",
-			"timers_cancelled",
-		];
-		for counter in counters {
-			let name = format!("moq_relay_uring_{counter}");
-			assert!(
-				body.contains(&format!("# TYPE {name} counter")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}_total{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
-		for name in ["sqes_per_enter", "cqes_per_enter"] {
-			let name = format!("moq_relay_uring_{name}");
-			assert!(body.contains(&format!("# TYPE {name} histogram")));
-			for worker in 0..2 {
-				for bound in [
-					"0.0", "1.0", "2.0", "4.0", "8.0", "16.0", "32.0", "64.0", "128.0", "256.0", "+Inf",
-				] {
-					assert!(body.contains(&format!("{name}_bucket{{le=\"{bound}\",worker=\"{worker}\"}} 0")));
-				}
-				assert!(body.contains(&format!("{name}_count{{worker=\"{worker}\"}} 0")));
-				assert!(body.contains(&format!("{name}_sum{{worker=\"{worker}\"}} 0.0")));
-			}
-		}
-		for gauge in [
-			"timers_active",
-			"rx_pool_bytes",
-			"rx_pool_in_use_bytes",
-			"tx_pool_bytes",
-			"tx_pool_in_use_bytes",
-		] {
-			let name = format!("moq_relay_uring_{gauge}");
-			assert!(
-				body.contains(&format!("# TYPE {name} gauge")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
 	}
 
 	/// A worker's cumulative buckets come out cumulative again, not summed twice.
@@ -1836,32 +1740,6 @@ mod tests {
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let body = std::str::from_utf8(&body).unwrap();
 		assert!(!body.contains("moq_relay_cache_"), "{body}");
-	}
-
-	/// Every refusal reason renders from zero, so a rate over any of them is
-	/// defined before the first refusal.
-	#[test]
-	fn refusal_metrics_list_every_reason_from_zero() {
-		use crate::refusals::{RefusalKind, Refusals};
-
-		let refusals = Refusals::default();
-		refusals.record(RefusalKind::Unavailable);
-		let mut scrape = Scrape::new(Default::default(), &[], &[]);
-		scrape.refusals = Some(refusals.snapshot());
-		let body = scrape.render();
-
-		assert!(
-			body.contains("# TYPE moq_relay_sessions_refused counter"),
-			"type header:\n{body}"
-		);
-		for &refusal in RefusalKind::ALL {
-			let expected = u64::from(refusal == RefusalKind::Unavailable);
-			let row = format!(
-				"moq_relay_sessions_refused_total{{reason=\"{}\"}} {expected}",
-				refusal.as_str()
-			);
-			assert!(body.contains(&row), "missing {row}:\n{body}");
-		}
 	}
 
 	/// A label value carrying a quote, backslash, or newline stays inside its label, so

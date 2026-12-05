@@ -14,11 +14,16 @@ pub enum Bind {
 }
 
 impl Bind {
-	/// The socket address this names, resolving a host now.
+	/// The socket address this names, resolving a host now to its first address,
+	/// since the listener binds one UDP socket.
 	pub fn resolve(&self) -> std::io::Result<std::net::SocketAddr> {
+		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			Self::Host(host, port) => crate::util::resolve(Some(&format!("{host}:{port}")), ""),
+			Self::Host(host, port) => (host.as_str(), *port)
+				.to_socket_addrs()?
+				.next()
+				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses resolved")),
 		}
 	}
 }
@@ -797,6 +802,13 @@ mod tests {
 		assert_eq!(decoded.bind, expected);
 
 		assert!("relay.example.com:443:8443".parse::<Bind>().is_err());
+	}
+
+	#[test]
+	fn bind_host_resolves_dns() {
+		let addr = Bind::Host("localhost".to_string(), 0).resolve().unwrap();
+		assert!(addr.ip().is_loopback());
+		assert_eq!(addr.port(), 0);
 	}
 
 	#[test]
