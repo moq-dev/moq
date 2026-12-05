@@ -1,4 +1,4 @@
-import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
@@ -343,39 +343,6 @@ test("TRACK_STATUS outside the grant is refused on every draft", async () => {
 		grant.set(nothing());
 		await task;
 		expect(await refusalCode(narrowed.wire(), version)).toBe(unauthorized);
-
-		await requests.return?.();
-		origin.close();
-	}
-});
-
-// Nothing answers a SUBSCRIBE while its broadcast resolves, yet the request stream is still
-// read: a second GOAWAY then closes the session at once, not once an answer goes out.
-test("a second GOAWAY on an unanswered SUBSCRIBE closes the session", async () => {
-	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
-		const pair = createMockTransportPair(ALPNS[version]);
-		const session = new NativeSession(pair.server, version, true);
-		const { pub, origin } = publisher(pair.server, { session });
-		const requests = origin.claim(Path.from("room")).requested();
-
-		const held = requestStream(version);
-		const task = pub.runSubscribe(
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("room"),
-				trackName: "video",
-				subscriberPriority: 0,
-			}),
-			held.stream,
-		);
-		expect((await requests.next()).value?.path).toBe(Path.from("room"));
-		// GOAWAY with no new session and no timeout, twice.
-		held.send(Uint8Array.of(0x10, 0, 2, 0, 0, 0x10, 0, 2, 0, 0));
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(SessionCode.ProtocolViolation);
-		await task;
-		expect(held.written).toEqual([]);
 
 		await requests.return?.();
 		origin.close();
@@ -4466,30 +4433,6 @@ test("a counted answer names the NAMESPACEs that follow it", async () => {
 		origin.close();
 	}
 });
-
-/** ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE, so one on any other REQUEST_OK is a violation. */
-test.each([0, Number.MAX_SAFE_INTEGER + 2])(
-	"an ACTIVE_COUNT of %p answering a PUBLISH_NAMESPACE closes the session",
-	async (count) => {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const { pub, origin } = publisher(pair.server, { activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-		void pub.runPublishNamespaces();
-		publish(origin, Path.from("a"));
-
-		const stream = await nextStream(pair.client);
-		expect(await readPublishNamespace(stream)).toBe(Path.from("a"));
-		const parameters = new Parameters();
-		parameters.activeCount = count;
-		await stream.writer.u53(RequestOk.id);
-		await new RequestOk({ parameters }).encode(stream.writer, VERSION);
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(new ProtocolViolation("").code);
-		origin.close();
-	},
-);
 
 test("draft-22: a range update replaces the live subscription bounds", async () => {
 	const fx = fixture();

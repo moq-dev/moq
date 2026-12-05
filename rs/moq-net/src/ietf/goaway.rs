@@ -164,7 +164,7 @@ mod tests {
 	}
 
 	/// Draft-18 added an optional trailing Request ID (#1559). A peer that emits
-	/// one must not break our decoder; we keep it for the parity check.
+	/// one must not break our decoder.
 	#[test]
 	fn test_goaway_v18_drains_optional_request_id() {
 		// Hand-construct a draft-18 GOAWAY body that includes the optional Request ID.

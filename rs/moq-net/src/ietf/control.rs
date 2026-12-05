@@ -1,8 +1,6 @@
 use crate::{Error, SessionError, ietf::RequestId};
 
 struct ControlState {
-	/// Our own role.
-	client: bool,
 	request_id_next: RequestId,
 	/// One past the highest ID the peer has used, of its parity.
 	///
@@ -24,18 +22,12 @@ impl Control {
 	pub fn new(client: bool) -> Self {
 		Self {
 			state: kio::Shared::new(ControlState {
-				client,
 				request_id_next: if client { RequestId(0) } else { RequestId(1) },
 				// The peer takes the other parity: a client's IDs are even, a server's odd.
 				peer_next: u64::from(client),
 				going_away: false,
 			}),
 		}
-	}
-
-	/// Whether we opened the session.
-	pub fn client(&self) -> bool {
-		self.state.lock().client
 	}
 
 	/// Freeze admission and name the first peer ID past every one it has used.

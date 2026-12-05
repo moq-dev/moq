@@ -1613,12 +1613,8 @@ impl Subscriber {
 
 					tracing::debug!(prefix = %request.prefix, ?count, "subscribe_namespace ok");
 
-					// MoQ Active Count says how many NAMESPACE messages make up the initial set. A
-					// count the negotiation did not promise, or a missing one it did, is the peer
-					// breaking the extension. Without it, the answer is the best boundary there is.
-					if declared.active_count != count.is_some() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
-					}
+					// MoQ Active Count says how many NAMESPACE messages make up the initial set.
+					// Without it, the answer is the best boundary there is.
 					let initial = count.unwrap_or(0);
 					if initial == 0 {
 						*snapshot = None;
@@ -1736,8 +1732,6 @@ impl Subscriber {
 				match ready!(Self::poll_namespace_message(request, live, waiter))? {
 					Some(Some(message)) => message,
 					None => return Poll::Ready(Ok(namespaces::Ended::Local)),
-					// A stream ending inside the counted set cut it short.
-					Some(None) if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 					Some(None) => return Poll::Ready(Ok(namespaces::Ended::Peer)),
 				};
 			let prefix = &request.prefix;
@@ -1800,8 +1794,6 @@ impl Subscriber {
 						}
 					}
 				}
-				// Only NAMESPACE may come before the counted set is in.
-				ietf::NamespaceDone::ID if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 				ietf::NamespaceDone::ID => {
 					let msg = ietf::NamespaceDone::decode_msg(&mut data, self.version)?;
 					let path = prefix.join(&msg.suffix)?;
@@ -1879,7 +1871,7 @@ impl NamespaceSubscription {
 	) -> Self {
 		let request = NamespaceRequest {
 			stream: stream.with_stats(this.origin.stats()),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			prefix,
 			request_id: None,
 			live: HashMap::new(),
@@ -2634,7 +2626,7 @@ impl PublishNamespaceUpdates {
 			peer,
 			admission,
 			renewal: request_update::Renewal::default(),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			finished: false,
 			spent: std::collections::HashSet::new(),
 			budget: kio::coop::Budget::new(32),
@@ -2727,19 +2719,6 @@ impl PublishNamespaceUpdates {
 							return Poll::Ready(Err(err));
 						}
 						spent.insert(update_id);
-						// Decoded on arrival too, so a session-fatal update still closes the session
-						// when a withdrawal drops the queue. A token refusal only refuses this
-						// announce, which waits for the update's turn.
-						let mut data = body.decoder(this.version);
-						match ietf::PublishNamespaceUpdate::decode_msg(&mut data, this.version) {
-							Err(err) if super::token::refuses_request(&err) => {}
-							msg => {
-								msg?;
-							}
-						}
-						if !data.is_empty() {
-							return Poll::Ready(Err(Error::WrongSize));
-						}
 					}
 					match renewal.queue((id, body), this.version) {
 						Ok(()) => continue,
@@ -2838,17 +2817,10 @@ impl PublishNamespaceUpdates {
 			// Cluster parameters and a token renewal can ride the same update, so apply the
 			// routing first, for every update that carries it, before dealing with the token.
 			// A different original publisher applies in place too: the origin drains what the
-			// old one already serves and never splices the two. The parameters exist only on a
-			// session that negotiated the extension; anywhere else they are the peer's violation.
-			let carries_cluster = msg.hops.is_some() || msg.cost.is_some();
-			*held = match &*held {
-				Some(current) => Some(msg.apply(current)),
-				None if carries_cluster => {
-					tracing::warn!(%path, "cluster parameters on a session that negotiated none");
-					return Poll::Ready(Err(Error::ProtocolViolation));
-				}
-				None => None,
-			};
+			// old one already serves and never splices the two. The parameters mean nothing on a
+			// session that negotiated no extension, so they are ignored there.
+			let carries_cluster = held.is_some() && (msg.hops.is_some() || msg.cost.is_some());
+			*held = held.as_ref().map(|current| msg.apply(current));
 
 			// Re-route only when the update actually changes the route (an omitted parameter
 			// keeps its value, so a token-only update leaves it untouched). A path that now runs
@@ -4218,7 +4190,7 @@ impl SubscribeOnce {
 			}
 		};
 		let id = this.control.next_request_id();
-		let messages = super::request_stream::Messages::new(this.session.clone(), this.control.client());
+		let messages = super::request_stream::Messages::new(this.session.clone());
 		let fill = self.register(this, broadcast_path, track_name, &target, id, false);
 		Flow::Next(OnceStep::Write {
 			target,
@@ -5413,7 +5385,7 @@ impl Subscriber {
 			fill,
 			progress: state.clone(),
 			validity: self.validity.start(),
-			messages: super::request_stream::Messages::new(self.session.clone(), self.control.client()),
+			messages: super::request_stream::Messages::new(self.session.clone()),
 			step: JoinStep::Open(Default::default()),
 		};
 		Some(JoiningTask {
@@ -5860,7 +5832,7 @@ impl LearnTrackStatus {
 			validity: this.validity.start(),
 			timing,
 			fetched: crate::util::Learning::new(),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			step: LearnStep::Open {
 				asked: Asked {
 					dynamic: request.requests(),
@@ -7559,7 +7531,7 @@ impl FetchRun {
 			last: run.end - 1,
 			start,
 			draft20: Filter::is_draft20(this.version),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			this,
 			broadcast,
 			name,
@@ -8902,8 +8874,7 @@ mod tests {
 		let session = ScriptedSession::eof(responses);
 		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
 		let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), Version::Draft18);
-		let mut messages =
-			crate::ietf::request_stream::Messages::new(crate::driver::Transport::new(session.clone()), true);
+		let mut messages = crate::ietf::request_stream::Messages::new(crate::driver::Transport::new(session.clone()));
 		let mut done = ReadPublishDone::default();
 		let result =
 			kio::wait(|waiter| done.poll(waiter, &mut reader, Version::Draft18, &mut 0, &mut messages, |_| {})).await;
@@ -9391,70 +9362,6 @@ mod tests {
 		);
 	}
 
-	/// MoQ Active Count is negotiated, so a REQUEST_OK that breaks the negotiation
-	/// either way is the peer's fault: a count we cannot rely on, or one missing where we
-	/// would otherwise wait on it forever.
-	#[kio::test]
-	async fn a_count_the_negotiation_did_not_promise_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		for (negotiated, count) in [(true, None), (false, Some(0))] {
-			let log = crate::lite::test_transport::Log::default();
-			let mut writer = crate::coding::Writer::new(
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone())),
-				VERSION,
-			);
-			writer.varint(ietf::RequestOk::ID).await.unwrap();
-			writer
-				.encode(&ietf::RequestOk {
-					largest: None,
-					active: count,
-				})
-				.await
-				.unwrap();
-			let response = log.writes.lock().unwrap().clone();
-
-			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-			let session = crate::lite::test_transport::ScriptedSession::new(response);
-			let (tasks, _task_set) = crate::util::TaskSet::new();
-			let peer_setup = peer::PeerSetup::default();
-			peer_setup.set(peer::Peer {
-				active_count: negotiated,
-				..Default::default()
-			});
-			let mut subscriber = Subscriber::new(
-				crate::clock::sim(),
-				crate::driver::Transport::new(session.clone()),
-				origin,
-				Control::new(false),
-				crate::NodeId::TEST_PEER,
-				peer_setup,
-				crate::Hop::new(1).unwrap(),
-				None,
-				VERSION,
-				tasks,
-				Default::default(),
-			);
-
-			let (_live, live) = live();
-			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-				.await
-				.unwrap();
-			let res = subscriber
-				.run_subscribe_namespace(
-					stream,
-					crate::Path::from_static(""),
-					crate::model::Snapshot::landed(),
-					live,
-				)
-				.await;
-			assert!(
-				matches!(res, Err(Error::ProtocolViolation)),
-				"negotiated {negotiated}, count {count:?}: {res:?}"
-			);
-		}
-	}
-
 	/// The peer's REQUEST_OK carrying `active`, then a NAMESPACE per suffix, or a
 	/// NAMESPACE_DONE for one prefixed with `-`.
 	async fn counted_response(version: Version, active: Option<u64>, entries: &[&str]) -> Vec<u8> {
@@ -9573,28 +9480,6 @@ mod tests {
 			settle().await;
 		}
 		assert!(cursor.is_synced());
-	}
-
-	/// A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault.
-	#[kio::test]
-	async fn a_counted_set_cut_short_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-		for (entries, fin) in [(&["a", "-a"][..], false), (&["a"][..], true)] {
-			let session =
-				crate::lite::test_transport::ScriptedSession::new(counted_response(VERSION, Some(2), entries).await);
-			if fin {
-				session.close(crate::lite::test_transport::Close::Fin);
-			}
-			let (mut subscriber, _consumer, snapshot) = counted_subscriber(VERSION, true, session.clone());
-			let (_live, live) = live();
-			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-				.await
-				.unwrap();
-			let res = subscriber
-				.run_subscribe_namespace(stream, crate::Path::from_static(""), snapshot, live)
-				.await;
-			assert!(matches!(res, Err(Error::ProtocolViolation)), "{entries:?}: {res:?}");
-		}
 	}
 
 	#[test]
@@ -14894,86 +14779,6 @@ mod tests {
 			control.goaway().unwrap(),
 			RequestId(7),
 			"the queued update's request ID was left unspent"
-		);
-	}
-
-	/// An update queued behind a pending renewal is decoded on arrival, so a session-fatal one
-	/// still closes the session when the peer withdraws before the queue drains.
-	#[kio::test]
-	async fn a_queued_malformed_update_is_fatal_despite_a_withdrawal() {
-		const VERSION: Version = Version::Draft18;
-		let queued = {
-			let log = crate::lite::test_transport::Log::default();
-			let mut writer = crate::coding::Writer::new(
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone())),
-				VERSION,
-			);
-			writer.varint(ietf::PublishNamespaceUpdate::ID).await.unwrap();
-			writer
-				.encode(&ietf::PublishNamespaceUpdate {
-					request_id: RequestId(5),
-					hops: None,
-					cost: None,
-					authorization_token: Some(crate::ietf::token::RequestToken(crate::setup::Token {
-						kind: 0,
-						value: Vec::new(),
-					})),
-				})
-				.await
-				.unwrap();
-			let bytes = log.writes.lock().unwrap().clone();
-			// Rewrite the by-value token (length 2: USE_VALUE, type 0) as a reference to alias 7,
-			// which was never registered.
-			let at: Vec<_> = bytes
-				.windows(3)
-				.enumerate()
-				.filter(|(_, w)| *w == [0x02, 0x03, 0x00])
-				.collect();
-			assert_eq!(at.len(), 1, "the token parameter is found once");
-			let at = at[0].0;
-			[&bytes[..at], &[0x02, 0x02, 0x07], &bytes[at + 3..]].concat()
-		};
-		let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![
-			[publish_namespace_update_with_token(VERSION).await, queued].concat(),
-		]);
-		let (mut subscriber, mut requests, _cred, _consumer, session) =
-			auth_announce_harness_on(VERSION, session.clone());
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-			.await
-			.unwrap();
-		let acceptor = async move {
-			let first = requests.next().await.expect("a request");
-			let _issued = first.accept(crate::auth::Grant::all());
-			let _never_answered = requests.next().await.expect("a renewal");
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-			stream,
-			token_publish_namespace(),
-			cluster::Peer::default(),
-			None,
-		));
-		let mut ended = None;
-		for _ in 0..500 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if let Poll::Ready(result) = futures::poll!(run.as_mut()) {
-				ended = Some(result);
-				break;
-			}
-			settle().await;
-		}
-		let Some(result) = ended else {
-			panic!("closing the stream ends the announce");
-		};
-		assert!(
-			matches!(
-				result,
-				Err(Error::Decode(DecodeError::Session(
-					crate::ietf::error::session::UNKNOWN_AUTH_TOKEN_ALIAS
-				)))
-			),
-			"the queued update's unknown alias closes the session: {result:?}"
 		);
 	}
 
