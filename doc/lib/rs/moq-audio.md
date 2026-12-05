@@ -52,7 +52,10 @@ group, and zero is refused. Longer groups
 mean fewer streams per relay but coarser loss. An encode of `Kind::Voice`, as
 `moq import capture` makes of a microphone, sends nothing while its talker is
 silent: libopus decides when speech stops, the track declares the end as a
-push-to-talk mute does, and players fill the pause with comfort noise. There is no AAC encoder, so an
+push-to-talk mute does, and players fill the pause with comfort noise.
+`encode::Publication::set_muted` declares that end on any capture encode: subscribers stay
+subscribed, nothing captured while muted is encoded or retained, the level keeps measuring the
+input, and the unmuted audio resumes at its capture instant. There is no AAC encoder, so an
 AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
 
 Playback writes never block: samples that do not fit are dropped and
