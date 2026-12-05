@@ -55,16 +55,19 @@ impl VideoTransform {
 	}
 }
 
+/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast reference) to
+/// resolve, then for [`Target::track`]'s subscription to (the publisher's SUBSCRIBE_OK),
+/// following a cold claim onto its job.
+struct Requesting {
+	binding: crate::Binding,
+	start: Start,
+	subscribing: Option<crate::source::Lookup<Box<kio::Pending<moq_net::track::Subscribing>>>>,
+}
+
 /// A subscription that resolves on first poll, then the live consumer.
 enum SourceState {
-	/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast
-	/// reference) to resolve, then for [`Target::track`]'s subscription to (the publisher's
-	/// SUBSCRIBE_OK), following a cold claim onto its job.
-	Requesting {
-		binding: crate::Binding,
-		start: Start,
-		subscribing: Option<crate::source::Lookup<Box<kio::Pending<moq_net::track::Subscribing>>>>,
-	},
+	/// Waiting for the track's subscription to answer, boxed like [`SourceState::Active`].
+	Requesting(Box<Requesting>),
 	/// The resolved consumer, reading frames. Boxed because it's much larger than
 	/// the other variants (clippy `large_enum_variant`).
 	Active(Box<Active>),
@@ -113,7 +116,7 @@ impl Target {
 	}
 
 	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
-		SourceState::Requesting {
+		SourceState::Requesting(Box::new(Requesting {
 			binding: source.request_path(&self.path),
 			subscribing: None,
 			start: Start {
@@ -122,7 +125,7 @@ impl Target {
 				floor: Bound::Unbounded,
 				reached: Reached::default(),
 			},
-		}
+		}))
 	}
 }
 
@@ -513,7 +516,7 @@ impl ExportSource {
 	/// moved out of [`SourceState::Requesting`], since only the constructors hand one out.
 	fn start(&mut self) -> &mut Start {
 		match &mut self.state {
-			SourceState::Requesting { start, .. } => start,
+			SourceState::Requesting(requesting) => &mut requesting.start,
 			_ => unreachable!("configured after polling"),
 		}
 	}
@@ -702,12 +705,12 @@ impl ExportSource {
 	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
 		// reading any frames.
-		if let SourceState::Requesting {
-			binding,
-			start,
-			subscribing,
-		} = &mut self.state
-		{
+		if let SourceState::Requesting(requesting) = &mut self.state {
+			let Requesting {
+				binding,
+				start,
+				subscribing,
+			} = &mut **requesting;
 			// A reference that cannot resolve fails the export.
 			ready!(binding.poll_broadcast(waiter))?;
 			let subscription =
@@ -740,18 +743,15 @@ impl ExportSource {
 			};
 			let identity = binding.sibling().then_some(broadcast);
 			let priority = self.source.control(track.control())?;
-			let SourceState::Requesting {
-				start: Start {
-					media,
-					live,
-					floor,
-					reached,
-				},
-				..
-			} = std::mem::replace(&mut self.state, SourceState::Ended)
-			else {
+			let SourceState::Requesting(requesting) = std::mem::replace(&mut self.state, SourceState::Ended) else {
 				unreachable!("just matched Requesting");
 			};
+			let Start {
+				media,
+				live,
+				floor,
+				reached,
+			} = requesting.start;
 			let bill = match self.source.billed() {
 				true => track.bill(),
 				false => Default::default(),
@@ -922,11 +922,10 @@ impl ExportSource {
 	#[cfg(test)]
 	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
 		let identity = match &self.state {
-			SourceState::Requesting {
-				binding,
-				subscribing: Some(crate::source::Lookup::Opening { broadcast, .. }),
-				..
-			} if binding.sibling() => Some(broadcast),
+			SourceState::Requesting(requesting) if requesting.binding.sibling() => match &requesting.subscribing {
+				Some(crate::source::Lookup::Opening { broadcast, .. }) => Some(broadcast),
+				_ => None,
+			},
 			SourceState::Active(active) => active.identity.as_ref(),
 			_ => None,
 		};
