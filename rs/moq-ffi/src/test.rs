@@ -3191,22 +3191,19 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	);
 
 	media
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(1_000_000).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::from_static(b"keyframe"),
-			keyframe: true,
-			duration: None,
-		})
+		.write(
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(1_000_000).unwrap(),
+				bytes::Bytes::from_static(b"keyframe"),
+			)
+			.with_keyframe(true),
+		)
 		.unwrap();
 	media
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(1_020_000).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::from_static(b"delta"),
-			keyframe: false,
-			duration: None,
-		})
+		.write(moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(1_020_000).unwrap(),
+			bytes::Bytes::from_static(b"delta"),
+		))
 		.unwrap();
 	let _finished = media.finish().unwrap();
 
@@ -3278,13 +3275,11 @@ async fn fetch_media_group_decodes_multiple_cmaf_samples() {
 		(2_020_000, bytes::Bytes::from_static(b"delta"), false),
 	] {
 		media
-			.write(moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
-				decode: None,
-				payload,
-				keyframe,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-			})
+			.write(
+				moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(timestamp_us).unwrap(), payload)
+					.with_keyframe(keyframe)
+					.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap())),
+			)
 			.unwrap();
 	}
 	let _finished = media.finish().unwrap();
@@ -4378,13 +4373,13 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		media
-			.write(moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				payload: bytes::Bytes::from_static(payload),
-				keyframe: true,
-				duration: None,
-			})
+			.write(
+				moq_mux::container::Frame::new(
+					moq_net::Timestamp::from_micros(0).unwrap(),
+					bytes::Bytes::from_static(payload),
+				)
+				.with_keyframe(true),
+			)
 			.unwrap();
 		media
 	};

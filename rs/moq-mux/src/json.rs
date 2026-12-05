@@ -91,16 +91,31 @@ use hang::catalog::{JsonConfig, Mode};
 use crate::catalog::hang::CatalogExt;
 use crate::catalog::{IntoRendition, Listing, RenditionConfig};
 
-/// Everything a JSON track declares about itself, beyond its mode and name.
+/// A JSON track's settings: what it declares about itself beyond its mode and name, and how a
+/// [`Snapshot`] encodes its frames.
 ///
 /// Start from [`default`](Default::default) and chain the setters. The mode is not in here: it is
 /// fixed by which producer you create. To list the track in an application's own catalog section
 /// instead of `json`, pass that section's entry (see [`IntoRendition`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// An optional identifier for the shape of each value, typically a JSON Schema URL.
 	pub schema: Option<String>,
+
+	/// Whether a [`Snapshot`]'s changes ride as merge-patch deltas (see
+	/// [`moq_json::snapshot::Config::deltas`]). Defaults to `true`. Not written into the catalog
+	/// entry: every consumer decodes the frames the same way. Ignored by a [`Stream`].
+	pub deltas: bool,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			schema: None,
+			deltas: true,
+		}
+	}
 }
 
 impl Config {
@@ -109,28 +124,7 @@ impl Config {
 		self.schema = Some(schema.into());
 		self
 	}
-}
 
-/// How a [`Snapshot`] encodes its frames, beyond what its catalog entry declares.
-///
-/// Start from [`default`](Default::default) and chain the setters. None of this is written into
-/// the catalog entry: every consumer decodes the frames the same way, so a reader needs nothing
-/// from the entry to follow them.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct Options {
-	/// Whether changes ride as merge-patch deltas (see [`moq_json::snapshot::Config::deltas`]).
-	/// Defaults to `true`.
-	pub deltas: bool,
-}
-
-impl Default for Options {
-	fn default() -> Self {
-		Self { deltas: true }
-	}
-}
-
-impl Options {
 	/// Set [`deltas`](Self::deltas) (a builder, since the struct is `#[non_exhaustive]`).
 	pub fn with_deltas(mut self, deltas: bool) -> Self {
 		self.deltas = deltas;
@@ -146,6 +140,10 @@ impl<E: CatalogExt> IntoRendition<E, JsonConfig> for Config {
 		let mut entry = JsonConfig::new(Mode::Snapshot);
 		entry.schema = self.schema;
 		entry
+	}
+
+	fn deltas(&self) -> bool {
+		self.deltas
 	}
 }
 
@@ -181,10 +179,10 @@ impl<T: Serialize> Snapshot<T> {
 		track: moq_net::track::Producer,
 		rendition: crate::catalog::Rendition<E, C>,
 		mut config: C,
-		options: Options,
+		deltas: bool,
 	) -> crate::Result<Self> {
 		prepare(&track, &mut config, Mode::Snapshot)?;
-		let json = moq_json::snapshot::Config::default().with_deltas(options.deltas);
+		let json = moq_json::snapshot::Config::default().with_deltas(deltas);
 		let inner = moq_json::snapshot::Producer::new(track, json);
 		let listing = Listing::new(rendition, config)?;
 		Ok(Self { inner, listing })
@@ -591,7 +589,7 @@ mod test {
 	fn a_snapshot_track_roundtrips() {
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 
 		let entry = entry(&catalog, "status");
@@ -612,7 +610,7 @@ mod test {
 	fn an_importer_joins_the_data_tracks_clock() {
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 		let mut chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -656,14 +654,10 @@ mod test {
 	fn the_deltas_option_reaches_the_encoder() {
 		let (mut broadcast, catalog) = catalog();
 		let mut full = catalog
-			.json_snapshot::<Value>(
-				track(&mut broadcast, "full"),
-				JsonConfig::new(Mode::Snapshot),
-				Options::default().with_deltas(false),
-			)
+			.json_snapshot::<Value>(track(&mut broadcast, "full"), Config::default().with_deltas(false))
 			.unwrap();
 		let mut delta = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "delta"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "delta"), Config::default())
 			.unwrap();
 
 		let mut full_track = full.consume();
@@ -749,7 +743,7 @@ mod test {
 			at_wake: Default::default(),
 		});
 		let status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 		let _reader = status.consume();
 		let waiter = kio::Waiter::new(std::task::Waker::from(listed.clone()));
@@ -811,7 +805,7 @@ mod test {
 		let mut supplied = JsonConfig::new(Mode::Stream);
 		supplied.bitrate = Some(4_200);
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), supplied, Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), supplied)
 			.unwrap();
 
 		// 40ms records of 500 bytes: 100 kbps, over more than the bitrate window.
@@ -835,7 +829,7 @@ mod test {
 			.json_stream::<Value>(track(&mut broadcast, "gps"), Config::default())
 			.unwrap();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 		let second = moq_net::Timestamp::from_micros(1_000_000).unwrap();
 		let value = serde_json::json!({ "armed": true });
@@ -871,7 +865,7 @@ mod test {
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
 			.unwrap();
 		let _status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 
 		let snapshot = catalog.snapshot();
@@ -997,7 +991,7 @@ mod test {
 			)))
 		));
 		assert!(matches!(
-			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default(), Options::default()),
+			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default()),
 			Err(crate::Error::Moq(moq_net::Error::Stream(
 				moq_net::StreamError::TimestampMismatch
 			)))

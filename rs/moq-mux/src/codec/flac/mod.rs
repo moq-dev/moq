@@ -1,14 +1,14 @@
 //! FLAC.
 //!
 //! Parse and serialize the FLAC `STREAMINFO` metadata block (RFC 9639 §8.2),
-//! the codec's configuration record. [`Config::description`] builds the
+//! the codec's configuration record. `Config::description` builds the
 //! WebCodecs `description` (the `fLaC` stream marker followed by the STREAMINFO
 //! block) so a browser can initialize a decoder from the catalog alone.
-//! [`Import`] publishes raw FLAC frames to a moq broadcast.
+//! `Import` publishes raw FLAC frames to a moq broadcast.
 
 mod import;
 
-pub use import::*;
+pub(crate) use import::*;
 
 use bytes::{Buf, BufMut, Bytes};
 
@@ -42,7 +42,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Typed FLAC configuration mirroring the fields of a STREAMINFO metadata block
 /// (RFC 9639 §8.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
 	/// Minimum block size in samples.
 	pub min_block_size: u16,
 	/// Maximum block size in samples.

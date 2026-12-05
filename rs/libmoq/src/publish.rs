@@ -460,7 +460,7 @@ impl Publish {
 		let result = (|| {
 			// Retire caller-authored entries while the catalog track is still open.
 			{
-				let mut guard = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+				let mut guard = broadcast.catalog.modify(None)?;
 				for name in broadcast.video.keys() {
 					guard.video.renditions.remove(name);
 				}
@@ -745,7 +745,7 @@ impl Publish {
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
 		broadcast.video.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+		let mut catalog = broadcast.catalog.modify(None)?;
 		catalog.video.renditions.insert(name.to_string(), config);
 		catalog.commit()?;
 		Ok(())
@@ -766,7 +766,7 @@ impl Publish {
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
 		broadcast.audio.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+		let mut catalog = broadcast.catalog.modify(None)?;
 		catalog.audio.renditions.insert(name.to_string(), config);
 		catalog.commit()?;
 		Ok(())
@@ -780,7 +780,7 @@ impl Publish {
 	pub fn video_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if broadcast.video.remove(name).is_some() {
-			let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+			let mut catalog = broadcast.catalog.modify(None)?;
 			catalog.video.renditions.remove(name);
 			catalog.commit()?;
 		}
@@ -793,7 +793,7 @@ impl Publish {
 	pub fn audio_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if broadcast.audio.remove(name).is_some() {
-			let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
+			let mut catalog = broadcast.catalog.modify(None)?;
 			catalog.audio.renditions.remove(name);
 			catalog.commit()?;
 		}
@@ -803,7 +803,7 @@ impl Publish {
 	/// Replace the properties shared by every video rendition as one catalog update.
 	pub fn video_properties(&mut self, broadcast: Id, properties: hang::catalog::VideoProperties) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut catalog = catalog.modify(catalog.next_timestamp())?;
+		let mut catalog = catalog.modify(None)?;
 		catalog.video.set_properties(properties)?;
 		catalog.commit()?;
 		Ok(())
@@ -818,7 +818,7 @@ impl Publish {
 	/// automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut guard = catalog.modify(catalog.next_timestamp())?;
+		let mut guard = catalog.modify(None)?;
 		guard.set_section(name.to_string(), value)?;
 		guard.commit()?;
 		Ok(())
@@ -829,7 +829,7 @@ impl Publish {
 	/// A no-op if no section with that name exists. Republishes the catalog if it did.
 	pub fn catalog_section_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut guard = catalog.modify(catalog.next_timestamp())?;
+		let mut guard = catalog.modify(None)?;
 		guard.remove_section(name);
 		guard.commit()?;
 		Ok(())
@@ -1406,16 +1406,10 @@ impl Publish {
 	/// With deltas on, the track carries a refresh ratio of 8: a join after more than eight
 	/// snapshots' worth of deltas asks for the value restated in a fresh group, which a task
 	/// answers until the track is finished.
-	pub fn json_snapshot(
-		&mut self,
-		broadcast: Id,
-		name: &str,
-		config: moq_mux::json::Config,
-		options: moq_mux::json::Options,
-	) -> Result<Id, Error> {
-		let refresh = options.deltas.then_some(8);
+	pub fn json_snapshot(&mut self, broadcast: Id, name: &str, config: moq_mux::json::Config) -> Result<Id, Error> {
+		let refresh = config.deltas.then_some(8);
 		let data = self.data_track(broadcast, name, refresh, |catalog, track| {
-			catalog.json_snapshot(track, config, options)
+			catalog.json_snapshot(track, config)
 		})?;
 		self.refreshed(
 			data,
@@ -1794,10 +1788,7 @@ mod children_tests {
 			.unwrap();
 		let consumer = state.publish.broadcast(broadcast).unwrap().producer.consume();
 		let json = moq_mux::json::Config::default;
-		let json_snapshot = state
-			.publish
-			.json_snapshot(broadcast, "json-snapshot", json(), Default::default())
-			.unwrap();
+		let json_snapshot = state.publish.json_snapshot(broadcast, "json-snapshot", json()).unwrap();
 		let json_stream = state.publish.json_stream(broadcast, "json-stream", json()).unwrap();
 		let mut readers = Vec::new();
 		for name in ["json-snapshot", "json-stream"] {

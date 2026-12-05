@@ -109,8 +109,9 @@ pub enum Read {
 ///
 /// `payload` is the raw codec bitstream that gets handed to the decoder.
 /// The exact shape depends on the codec (Annex B for H.264/H.265, OBU for
-/// AV1, and so on).
+/// AV1, and so on). Build one with [`Frame::new`] and its `with_*` setters.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Frame {
 	/// Presentation timestamp.
 	///
@@ -158,6 +159,37 @@ pub struct Frame {
 	/// is the only source: the bit marks the group boundary the publisher
 	/// drew, never a per-sample sync flag.
 	pub keyframe: bool,
+}
+
+impl Frame {
+	/// A frame presented and decoded at `timestamp`, with no known duration, that opens no group.
+	pub fn new(timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) -> Self {
+		Self {
+			timestamp,
+			decode: None,
+			duration: None,
+			payload: payload.into(),
+			keyframe: false,
+		}
+	}
+
+	/// Set whether this frame opens a group, or is a video keyframe.
+	pub fn with_keyframe(mut self, keyframe: bool) -> Self {
+		self.keyframe = keyframe;
+		self
+	}
+
+	/// Set the decode timestamp, when it differs from the presentation one.
+	pub fn with_decode(mut self, decode: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.decode = decode.into();
+		self
+	}
+
+	/// Set the sample duration, in the frame's own scale.
+	pub fn with_duration(mut self, duration: impl Into<Option<moq_net::Timestamp>>) -> Self {
+		self.duration = duration.into();
+		self
+	}
 }
 
 /// A media timestamp's time since its track's zero, or `None` when [unscaled](moq_net::Timestamp::unscaled).

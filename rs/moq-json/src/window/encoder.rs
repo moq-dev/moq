@@ -295,7 +295,7 @@ impl<T> Encoder<T> {
 	fn emit_header(&mut self, bytes: Vec<u8>) -> Result<Encoded> {
 		let payload = Bytes::from(bytes);
 		if payload.len() as u64 > self.max_group_bytes {
-			return Err(Error::Json("window header exceeds the group cache limit".into()));
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 
 		self.group_bytes = payload.len() as u64;
@@ -467,7 +467,13 @@ mod test {
 		let record = "x".repeat(BUDGET as usize);
 
 		let err = encoder.push(&record).err().expect("oversized header should fail");
-		assert!(err.to_string().contains("group cache limit"));
+		assert!(
+			matches!(
+				err,
+				Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))
+			),
+			"{err}"
+		);
 		assert!(encoder.window().is_empty());
 
 		let frame = encoder.push(&"ok".to_string()).unwrap();
