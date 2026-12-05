@@ -53,15 +53,20 @@ struct GroupRequest {
 }
 
 /// Withdraws a group request handed to C once its serving task moves on or is dropped, unless C
-/// already answered or freed it. Matched by fill and start, so an ID reused since is left alone.
+/// already answered or freed it, or an explicit cancel left it answerable. Matched by fill and
+/// start, so an ID reused since is left alone.
 struct Withdraw<'a> {
 	id: Id,
 	fill: &'a Arc<moq_net::track::FillGroups>,
 	start: u64,
+	cancelled: &'a std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Withdraw<'_> {
 	fn drop(&mut self) {
+		if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+			return;
+		}
 		let mut state = State::lock();
 		let ours = state
 			.publish
@@ -1028,6 +1033,8 @@ impl Publish {
 	) -> Result<(), Error> {
 		// Each fill hands out its groups one at a time, alongside the other fills.
 		let mut fills = kio::Tasks::new();
+		// Set by an explicit cancel, which leaves group requests already delivered answerable.
+		let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let ended = match &dynamic {
 			Dynamic::Track(_, ended) => Some(ended.clone()),
 			_ => None,
@@ -1038,7 +1045,10 @@ impl Publish {
 			// ends with its broadcast.
 			let res = tokio::select! {
 				biased;
-				_ = &mut close => return Ok(()),
+				_ = &mut close => {
+					cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+					return Ok(());
+				}
 				_ = kio::wait(|waiter| match &ended {
 					Some(ended) => ended.poll_closed(waiter),
 					None => std::task::Poll::Pending,
@@ -1074,7 +1084,7 @@ impl Publish {
 				Request::Track(request) => State::lock().publish.track_request.insert(*request)?,
 				Request::Datagram(request) => State::lock().publish.datagram_request.insert(request)?,
 				Request::Fill(fill) => {
-					let mut serve = Box::pin(Self::serve_fill(callback, Arc::new(fill)));
+					let mut serve = Box::pin(Self::serve_fill(callback, Arc::new(fill), cancelled.clone()));
 					fills.push(move |waiter: &kio::Waiter| waiter.poll_future(serve.as_mut()));
 					continue;
 				}
@@ -1085,7 +1095,11 @@ impl Publish {
 
 	/// Hand `fill` to C a group at a time, each once the one before it reached a reader or
 	/// nobody reads it any more, until every group is answered or nobody waits on the fill.
-	async fn serve_fill(callback: OnStatus, fill: Arc<moq_net::track::FillGroups>) {
+	async fn serve_fill(
+		callback: OnStatus,
+		fill: Arc<moq_net::track::FillGroups>,
+		cancelled: Arc<std::sync::atomic::AtomicBool>,
+	) {
 		let mut changes = (*fill).clone();
 		while let Some(start) = changes.wanted_changed().await {
 			let (pending, answered) = oneshot::channel();
@@ -1097,9 +1111,14 @@ impl Publish {
 			let Ok(id) = State::lock().publish.group_request.insert(request) else {
 				return;
 			};
-			// Withdrawn as an unread request is if the handler ends first, dropping this task
+			// Withdrawn as an unread request is if the track ends first, dropping this task
 			// before C answers: nothing would watch for its reader leaving any more.
-			let _withdraw = Withdraw { id, fill: &fill, start };
+			let _withdraw = Withdraw {
+				id,
+				fill: &fill,
+				start,
+				cancelled: &cancelled,
+			};
 			callback.call(id);
 			let unwanted = kio::wait(|waiter| fill.poll_unwanted(start, waiter));
 			tokio::select! {

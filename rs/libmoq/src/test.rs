@@ -6128,12 +6128,21 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A handler that ends with a group request still unanswered withdraws it, as it would once its
-/// reader left: nothing watches for that reader any more, and the request would hold its fill.
-#[test]
-fn an_ended_handler_withdraws_its_unanswered_group_request() {
+/// A track's handler with an unanswered group request outstanding: the request ID, and what
+/// keeps the request wanted.
+struct Outstanding {
+	origin: u32,
+	broadcast: u32,
+	track: u32,
+	dynamic: u32,
+	group_cb: Callback,
+	reader: moq_net::track::Subscriber,
+	request: u32,
+}
+
+fn outstanding_group_request(path: &[u8]) -> Outstanding {
 	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"track-dynamic-withdrawn");
+	let broadcast = publish_broadcast(origin, path);
 	let name = b"data";
 	let info = moq_track_info {
 		priority: 0,
@@ -6168,20 +6177,51 @@ fn an_ended_handler_withdraws_its_unanswered_group_request() {
 		group.finish().unwrap();
 		reader
 	};
-	let first = id(group_cb.recv_reading(&mut reader));
+	let request = id(group_cb.recv_reading(&mut reader));
+	Outstanding {
+		origin,
+		broadcast,
+		track,
+		dynamic,
+		group_cb,
+		reader,
+		request,
+	}
+}
 
-	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
-	assert_eq!(group_cb.recv_terminal(), 0);
+/// A handler that ends with its track withdraws a group request still unanswered, as it would
+/// once its reader left: nothing watches for that reader any more, and the request would hold its
+/// fill.
+#[test]
+fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
+	let outstanding = outstanding_group_request(b"track-dynamic-withdrawn");
+	assert_eq!(moq_publish_track_free(outstanding.track), 0);
+	assert_eq!(outstanding.group_cb.recv_terminal(), 0);
 	let mut start = 0u64;
 	assert!(
-		unsafe { moq_group_request_start(first, &mut start) } < 0,
+		unsafe { moq_group_request_start(outstanding.request, &mut start) } < 0,
 		"withdrawn with its handler"
 	);
+	drop(outstanding.reader);
+	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
+	assert_eq!(moq_origin_close(outstanding.origin), 0);
+}
 
-	drop(reader);
-	assert_eq!(moq_publish_track_finish(track), 0);
-	assert_eq!(moq_publish_close(broadcast), 0);
-	assert_eq!(moq_origin_close(origin), 0);
+/// An explicit cancel rejects only requests not yet delivered: one C already holds stays
+/// answerable for the reader still waiting on it.
+#[test]
+fn a_cancelled_handler_keeps_its_delivered_group_request() {
+	let outstanding = outstanding_group_request(b"track-dynamic-cancelled");
+	assert_eq!(moq_publish_requests_cancel(outstanding.dynamic), 0);
+	assert_eq!(outstanding.group_cb.recv_terminal(), 0);
+	let mut start = 0u64;
+	assert_eq!(unsafe { moq_group_request_start(outstanding.request, &mut start) }, 0);
+	assert_eq!(start, 7);
+	assert_eq!(moq_group_request_free(outstanding.request), 0);
+	drop(outstanding.reader);
+	assert_eq!(moq_publish_track_finish(outstanding.track), 0);
+	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
+	assert_eq!(moq_origin_close(outstanding.origin), 0);
 }
 
 /// A C handler knows its groups only by key, so freeing a reader's time start says no group
