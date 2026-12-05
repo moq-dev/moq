@@ -3487,7 +3487,7 @@ impl Handle {
 
 	/// Cap the group at `frames`, for a track end inside it, or lift the cap with `None`:
 	/// later writes past the cap are [`Error::Closed`]. A frame already at or past the cap is
-	/// [`SessionError::ProtocolViolation`]. An aborted group gets no more frames, so it takes no cap.
+	/// [`Error::ProtocolViolation`]. An aborted group gets no more frames, so it takes no cap.
 	pub(super) fn limit(&self, frames: Option<u64>) -> Result<()> {
 		let Ok(mut state) = self.state.write() else {
 			return Ok(());

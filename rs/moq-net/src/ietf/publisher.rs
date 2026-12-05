@@ -2318,9 +2318,7 @@ impl RunSubscription {
 							// Below draft 22 no limit is negotiated, so this is a local memory guard:
 							// end this request, never the session.
 							Err(request_update::Overflow::Request) => {
-								return Poll::Ready(Some(Served::Track(Err(Error::Session(
-									crate::SessionError::ProtocolViolation,
-								)))));
+								return Poll::Ready(Some(Served::Track(Err(Error::ProtocolViolation))));
 							}
 						},
 						Turn::Update(update)

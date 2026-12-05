@@ -2804,9 +2804,7 @@ mod tests {
 			Verdict::Settled
 		);
 		assert_eq!(
-			verdict(Error::MoqNet(moq_net::Error::Session(
-				moq_net::SessionError::ProtocolViolation
-			))),
+			verdict(Error::MoqNet(moq_net::Error::ProtocolViolation)),
 			Verdict::Retry
 		);
 		assert_eq!(verdict(Error::MoqNet(moq_net::Error::Expired)), Verdict::Retry);

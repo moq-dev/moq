@@ -509,7 +509,7 @@ impl Session {
 	///
 	/// # Errors
 	///
-	/// Returns [`SessionError::ProtocolViolation`] when a client names a redirect URI, which
+	/// Returns [`Error::ProtocolViolation`] when a client names a redirect URI, which
 	/// the peer would be required to close the session over (draft-22 section 9.2), or
 	/// when the URI exceeds the 8,192-byte wire cap.
 	///
@@ -1372,7 +1372,7 @@ impl Slots {
 			.saturating_sub(self.live.load(std::sync::atomic::Ordering::Acquire))
 	}
 
-	/// Take one slot until the returned guard drops, or [`SessionError::TooManyRequests`] at the cap.
+	/// Take one slot until the returned guard drops, or [`Error::TooManyRequests`] at the cap.
 	///
 	/// A peer whose own request runs past its limits loses the session.
 	pub(crate) fn acquire(&self) -> Result<Slot, Error> {

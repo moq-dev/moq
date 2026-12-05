@@ -2164,9 +2164,7 @@ mod tests {
 				let result = accept.await.unwrap();
 				assert!(matches!(
 					result,
-					Err(crate::Error::MoqNet(moq_net::Error::Session(
-						moq_net::SessionError::ProtocolViolation
-					)))
+					Err(crate::Error::MoqNet(moq_net::Error::ProtocolViolation))
 				));
 				let error = client.closed().await;
 				assert_eq!(moq_net::transport::Error::session_error(&error).unwrap().0, 3);

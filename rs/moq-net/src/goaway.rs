@@ -263,7 +263,7 @@ impl Protocol {
 	///
 	/// # Errors
 	///
-	/// Returns [`SessionError::ProtocolViolation`] on a second GOAWAY, which both drafts
+	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which both drafts
 	/// require the session be closed over (draft-22 section 9.2). Keeping the first
 	/// payload instead would leave an observer acting on a URI the peer has since
 	/// replaced, with no way to tell.

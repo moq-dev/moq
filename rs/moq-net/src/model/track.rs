@@ -6961,14 +6961,14 @@ impl Producer {
 	/// Groups and frames below `end` may still be created afterwards; anything at or past
 	/// it is rejected ([`Error::Closed`]). An end that would orphan a group or frame that
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
-	/// [`SessionError::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
+	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
 	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
 	/// boundary it falls just before (a peer may name only the boundary first). Any other
-	/// second end is [`SessionError::ProtocolViolation`].
+	/// second end is [`Error::ProtocolViolation`].
 	///
 	/// On a copy a session received, groups below the end may still be in flight:
 	/// readers wait for a missing one until a grace passes, the subscription's max delay

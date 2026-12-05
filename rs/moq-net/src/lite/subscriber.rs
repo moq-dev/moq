@@ -2656,7 +2656,7 @@ impl AnnouncePrefix {
 		}
 	}
 
-	/// Fails the session on any error, [`SessionError::TooManyRequests`] included: a peer
+	/// Fails the session on any error, [`Error::TooManyRequests`] included: a peer
 	/// announcing more than the session allows loses the session.
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		self.poll_run(waiter)
@@ -10260,9 +10260,7 @@ mod tests {
 			serving.serving.clone().abort(Error::ProtocolViolation).unwrap();
 			assert!(matches!(
 				serving.poll(&h.serve, &kio::Waiter::noop()),
-				Poll::Ready(ServeEnd::GiveBack(Error::Session(
-					crate::SessionError::ProtocolViolation
-				)))
+				Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation))
 			));
 		}
 	}
@@ -13984,7 +13982,7 @@ impl Announced {
 	/// Only valid on a prefix the peer does not already hold, which the caller establishes
 	/// with [`Self::contains`]. Overwriting an attached route is [`Self::declined`]'s job.
 	///
-	/// Fails with [`SessionError::TooManyRequests`] once the session holds as many as it allows.
+	/// Fails with [`Error::TooManyRequests`] once the session holds as many as it allows.
 	fn reserve(&mut self, path: Path, identity: Option<(crate::Identity, u64)>) -> Result<(), Error> {
 		debug_assert!(!self.routes.contains_key(&path), "reserved a prefix already advertised");
 		self.held.push(self.slots.acquire()?);
@@ -17133,9 +17131,7 @@ impl ServeLoop {
 									// track's end: with SUBSCRIBE_END from lite-05, which lite-07
 									// reads into the tail without a FIN.
 									if serve.subscriber.version.has_track_stream() && active.end.is_none() {
-										return Poll::Ready(ServeEnd::GiveBack(Error::Session(
-											crate::SessionError::ProtocolViolation,
-										)));
+										return Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation));
 									}
 									tracing::debug!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscribe complete");
 									// Upstream FIN'd the subscription: the publisher only FINs
@@ -17154,9 +17150,7 @@ impl ServeLoop {
 								// left meanwhile. A reset gives up the subscription with its reason.
 								Recv::Malformed(err) => {
 									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
-									return Poll::Ready(ServeEnd::GiveBack(Error::Session(
-										crate::SessionError::ProtocolViolation,
-									)));
+									return Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation));
 								}
 								Recv::Reset(err) => {
 									let Sub::Active(active) = &mut self.sub else {
