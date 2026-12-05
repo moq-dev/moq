@@ -15,7 +15,7 @@
 		"@types/bun": "^1.4.5",
 		"@types/node": "^26.6.7",
 		"moq-doc-api": "workspace:*",
-		"typescript": "7.0.2",
+		"typescript": "7.1.1-rc",
 		"vitepress": "^1.6.4",
 		"vitepress-plugin-llms": "^1.15.0",
 		"vue": "^3.5.45",
