@@ -206,7 +206,7 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		event: z.literal("end"),
 		/** The attached credential that ended; absent when the connection did. */
 		auth: z.optional(z.string()),
-		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, or the session's own classification. */
+		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, `reconnect`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
 		duration: z.number().check(z.nonnegative()),

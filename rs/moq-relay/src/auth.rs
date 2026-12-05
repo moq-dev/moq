@@ -577,6 +577,19 @@ impl Lease {
 		}
 	}
 
+	/// Whether `reason`, from [`ended`](Self::ended), asks the session to drain: the
+	/// connection lease revoked with [`lease::Reason::Reconnect`]. An in-band credential
+	/// revoked with it is only withdrawn, like any other revocation, and so is one
+	/// that ends with it after the connection lease already left the session.
+	pub(crate) fn reconnects(&self, reason: &lease::Reason) -> bool {
+		*reason == lease::Reason::Reconnect
+			&& match &self.refresh {
+				Some(refresh) => refresh.reconnecting(),
+				// A gateway's only credential is the connection lease.
+				None => true,
+			}
+	}
+
 	/// Resolve once the lease has ended and the decider heard; see
 	/// [`moq_auth::lease::Consumer::reported`]. Take it before [`close`](Self::close).
 	pub(crate) fn reported(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -627,12 +640,12 @@ fn join(prefixes: &Prefixes) -> String {
 }
 
 /// The session failure a lease end exposes to a client, which is also how the session's
-/// stats count it: `expired` for an expired grant, a clean close for a shutdown, and
-/// `application` for any other reason.
+/// stats count it: `expired` for an expired grant, a clean close for a shutdown or a
+/// reconnect, and `application` for any other reason.
 pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
-		lease::Reason::Shutdown => moq_net::Error::GoingAway,
+		lease::Reason::Shutdown | lease::Reason::Reconnect => moq_net::Error::GoingAway,
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
