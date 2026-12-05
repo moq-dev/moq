@@ -21,6 +21,6 @@ mod decoded;
 mod decoder;
 
 pub use backpressure::Backpressure;
-pub use consumer::{Consumer, Delay, Options, Output, Read, Start};
+pub use consumer::{Consumer, Delay, Options, Output, Read, Start, Stats};
 pub use decoded::Decoded;
 pub use decoder::{Backend, Config, Decoder};

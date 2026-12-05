@@ -511,6 +511,9 @@ export class Obs {
 	// coalesces a quick STARTING then STOPPED back into the value it started at.
 	async #transition(request: string, target: "STARTED" | "STOPPED") {
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		// A STOPPED event can reject this while the request is in flight, or after the connection
+		// closing has already settled the race; either way the error reaches the caller elsewhere.
+		promise.catch(() => {});
 		const dispose = this.#session.on("StreamStateChanged", (data) => {
 			const state = StreamStateChanged.safeParse(data).data?.outputState;
 			if (state === `OBS_WEBSOCKET_OUTPUT_${target}`) resolve();
@@ -563,30 +566,41 @@ export class Obs {
 		effect.spawn(async () => {
 			let previous: { bytes: number; at: ReturnType<typeof now> } | undefined;
 			while (!abort.aborted) {
-				const [status, obs] = await Promise.all([
+				// Finish both requests before polling again so a failing RPC cannot
+				// pile up requests behind a slow one.
+				const [stream, stats] = await Promise.allSettled([
 					this.#session.request("GetStreamStatus").then((data) => StreamStatus.parse(data)),
 					this.#session.request("GetStats").then((data) => ObsStats.parse(data)),
-				]).catch(() => [undefined, undefined] as const);
-				if (!status || !obs || abort.aborted) return;
+				]);
+				if (abort.aborted) return;
 
-				const at = now();
-				this.#skippedBase ??= obs.outputSkippedFrames;
-				// The byte count restarts when OBS reconnects the output.
-				const sent =
-					previous && status.outputBytes >= previous.bytes ? status.outputBytes - previous.bytes : undefined;
-				const seconds = previous ? at.since(previous.at).asSecs() : 0;
-				this.#stats.set({
-					bytes: status.outputBytes,
-					// Absent rather than `undefined` until a sample pair exists, so `"bitrate" in stats` narrows.
-					...(sent !== undefined && seconds > 0 ? { bitrate: (sent * 8) / seconds } : {}),
-					congestion: status.outputCongestion,
-					frames: {
-						total: status.outputTotalFrames,
-						dropped: status.outputSkippedFrames,
-						skipped: obs.outputSkippedFrames - this.#skippedBase,
-					},
-				});
-				previous = { bytes: status.outputBytes, at };
+				if (stream.status === "fulfilled" && stats.status === "fulfilled") {
+					const status = stream.value;
+					const obs = stats.value;
+					const at = now();
+					this.#skippedBase ??= obs.outputSkippedFrames;
+					// The byte count restarts when OBS reconnects the output.
+					const sent =
+						previous && status.outputBytes >= previous.bytes
+							? status.outputBytes - previous.bytes
+							: undefined;
+					const seconds = previous ? at.since(previous.at).asSecs() : 0;
+					this.#stats.set({
+						bytes: status.outputBytes,
+						// Absent rather than `undefined` until a sample pair exists, so `"bitrate" in stats` narrows.
+						...(sent !== undefined && seconds > 0 ? { bitrate: (sent * 8) / seconds } : {}),
+						congestion: status.outputCongestion,
+						frames: {
+							total: status.outputTotalFrames,
+							dropped: status.outputSkippedFrames,
+							skipped: obs.outputSkippedFrames - this.#skippedBase,
+						},
+					});
+					previous = { bytes: status.outputBytes, at };
+				} else {
+					this.#stats.set(undefined);
+					previous = undefined;
+				}
 				await sleep(POLL, { signal: abort }).catch(() => {});
 			}
 		});

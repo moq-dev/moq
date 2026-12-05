@@ -3147,6 +3147,32 @@ async fn finished_waits_keep_the_terminal_outcome() {
 	}
 }
 
+/// A datagram sent once the connection is lost reports the loss, whether closed locally,
+/// still owing the peer its CONNECTION_CLOSE, or by the peer.
+#[tokio::test]
+async fn a_lost_connection_fails_datagrams_with_its_reason() {
+	use crate::quic::driver::{connection, datagram};
+
+	let endpoint = endpoint();
+	let (conn, peer) = connect_self(&endpoint).await;
+	conn.close(7u32.into(), "bye");
+	let sent = conn.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(&sent, Err(datagram::Error::Connection(connection::Error::LocallyClosed { code, .. })) if *code == 7u32.into()),
+		"got {sent:?}"
+	);
+
+	wait_closed(&peer).await;
+	let sent = peer.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(
+			&sent,
+			Err(datagram::Error::Connection(connection::Error::ApplicationClosed(_)))
+		),
+		"got {sent:?}"
+	);
+}
+
 /// A local close resolves `closed` once the driver has sent the CONNECTION_CLOSE, as on the
 /// other backends, so a caller that exits the moment it resolves still tells the peer.
 #[tokio::test]
@@ -3171,6 +3197,32 @@ async fn closed_waits_for_the_close_to_be_sent() {
 		wait_closed(&server).await,
 		crate::quic::driver::connection::Error::ApplicationClosed(_)
 	));
+}
+
+/// An endpoint's close is the first close of each of its connections, so a connection closed
+/// after it, before its driver ran to take the endpoint's, still sends the endpoint's reason.
+#[tokio::test]
+async fn an_endpoint_close_wins_over_a_later_connection_close() {
+	let _guard = subscribe();
+	let factory = EndpointFactory::new();
+	let client = factory.endpoint();
+	let server = factory.endpoint();
+	let (conn, peer) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+
+	// Neither driver runs between these: the test's runtime has one thread.
+	let closing = client.close(3u32.into(), "endpoint");
+	conn.close(7u32.into(), "connection");
+	closing.await;
+
+	match wait_closed(&peer).await {
+		crate::quic::driver::connection::Error::ApplicationClosed(close) => {
+			assert_eq!((close.error_code, close.reason.as_str()), (3u32.into(), "endpoint"));
+		}
+		other => panic!("the peer saw {other:?}, not the endpoint's close"),
+	}
 }
 
 /// Observing a reset frees nothing: the bytes before it stay readable, and the stream keeps its

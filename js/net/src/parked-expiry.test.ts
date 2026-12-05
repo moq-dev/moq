@@ -10,7 +10,7 @@ import { ALPN, Version as Ietf } from "./ietf/version.ts";
 import { hooks, NO_MAX_DELAY } from "./internal.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { decodeSubscribeResponse, Subscribe as LiteSubscribe } from "./lite/subscribe.ts";
-import { ALPN_05, ALPN_07_WIP, Version as Lite } from "./lite/version.ts";
+import { ALPN_05, ALPN_07, Version as Lite } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as Origin } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -19,7 +19,7 @@ import { Timescale, Timestamp } from "./time.ts";
 
 const protocols = [
 	{ kind: "lite", version: Lite.DRAFT_05, alpn: ALPN_05 },
-	{ kind: "lite", version: Lite.DRAFT_07, alpn: ALPN_07_WIP },
+	{ kind: "lite", version: Lite.DRAFT_07, alpn: ALPN_07 },
 	{ kind: "ietf", version: Ietf.DRAFT_18, alpn: ALPN.DRAFT_18 },
 	{ kind: "ietf", version: Ietf.DRAFT_22, alpn: ALPN.DRAFT_22 },
 ] as const;

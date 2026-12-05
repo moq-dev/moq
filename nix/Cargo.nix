@@ -150,6 +150,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-archive-fuzz" = rec {
+      packageId = "moq-archive-fuzz";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-archive-fuzz";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-audio" = rec {
       packageId = "moq-audio";
       build = internal.buildRustCrateWithFeatures {
@@ -274,16 +284,6 @@ rec {
       packageId = "moq-json";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-json";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-loc" = rec {
-      packageId = "moq-loc";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-loc";
       };
 
       # Debug support which might change between releases.
@@ -16138,13 +16138,11 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2024";
-        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        sha256 = "04chjz5p18blbkifhjwxqgyy7yl2wnpns98x5x055w2a1csj2pgv";
         libName = "kodecs_h264";
         authors = [
-          "The ChromiumOS Authors"
-          "Discord"
           "Luke Curley <kixelated@gmail.com>"
         ];
         dependencies = [
@@ -16157,9 +16155,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.1.0";
+        version = "0.2.2";
         edition = "2024";
-        sha256 = "19abck8riw00miyszql9d925d8bhh7m5dv6r9qhdg6w98pjsihjr";
+        sha256 = "0dpp4ns1jwr4v6jhdz3ryf8yr1gqg9439z5y8naxpqnjmgb9dj83";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16236,9 +16234,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.1.0";
+        version = "0.2.1";
         edition = "2024";
-        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        sha256 = "17xhsy721g6c9sdyxng3j0zs5l81lwbmyxxykh4d7alcsqvnnw21";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16253,10 +16251,6 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "kio";
-            packageId = "kio";
-          }
-          {
             name = "rand";
             packageId = "rand 0.10.4";
           }
@@ -16268,13 +16262,6 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "sim" ];
           }
         ];
         features = {
@@ -16300,9 +16287,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2021";
-        sha256 = "0m865hcfk6cwr83pqh8x7dbdrbfy42lrlsa47s5fhmb9dzy3q1yc";
+        sha256 = "0wx941va3nazcvfdliashpzf1v3dmzn5vdcmbbvl97mrnp4n7g21";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -17143,10 +17130,6 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
-          }
-          {
-            name = "moq-loc";
-            packageId = "moq-loc";
           }
           {
             name = "moq-tokio";
@@ -18225,6 +18208,36 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
+          }
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "fuzz" ];
+      };
+      "moq-archive-fuzz" = rec {
+        crateName = "moq-archive-fuzz";
+        version = "0.0.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "archive";
+            path = "fuzz_targets/archive.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-archive/fuzz;
+        };
+        dependencies = [
+          {
+            name = "libfuzzer-sys";
+            packageId = "libfuzzer-sys";
+          }
+          {
+            name = "moq-archive";
+            packageId = "moq-archive";
+            features = [ "fuzz" ];
           }
         ];
 
@@ -20152,40 +20165,6 @@ rec {
           "default"
         ];
       };
-      "moq-loc" = rec {
-        crateName = "moq-loc";
-        version = "0.2.19";
-        edition = "2024";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-loc;
-        };
-        libName = "moq_loc";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-msf" = rec {
         crateName = "moq-msf";
         version = "0.5.1";
@@ -20286,10 +20265,6 @@ rec {
           {
             name = "moq-json";
             packageId = "moq-json";
-          }
-          {
-            name = "moq-loc";
-            packageId = "moq-loc";
           }
           {
             name = "moq-msf";
@@ -20484,8 +20459,18 @@ rec {
             requiredFeatures = [ ];
           }
           {
+            name = "loc";
+            path = "fuzz_targets/loc.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "mkv";
             path = "fuzz_targets/mkv.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "mp4_repair";
+            path = "fuzz_targets/mp4_repair.rs";
             requiredFeatures = [ ];
           }
           {
@@ -21553,6 +21538,10 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "srt-protocol";
+            packageId = "srt-protocol";
+          }
+          {
             name = "srt-tokio";
             packageId = "srt-tokio";
           }
@@ -21580,10 +21569,6 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
           }
           {
             name = "tracing-subscriber";
@@ -21976,11 +21961,6 @@ rec {
               "manual"
               "sim"
             ];
-          }
-          {
-            name = "kongest";
-            packageId = "kongest";
-            features = [ "lab" ];
           }
           {
             name = "moq-shaper";

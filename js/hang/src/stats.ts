@@ -6,11 +6,16 @@
 import * as z from "zod/mini";
 import { u53Schema } from "./catalog/integers.ts";
 import { durationMeasurementSchema, measurementSchema, renditionsSchema, toWire } from "./snapshot.ts";
+
+/** The publisher snapshot track a broadcast names in its catalog's `stats` section. */
+export const TRACK = "stats.json";
+
 /** Transport gauges and cumulative loss counters known to the observer. */
 export const TransportSchema = z.object({
 	// Latest round-trip time, in milliseconds on the wire.
 	rtt: durationMeasurementSchema,
-	// Latest estimated connection bitrate in bits per second.
+	// Latest estimated connection bitrate in the direction the reported media crosses it, in bits per
+	// second: a publisher's send rate, a viewer's receive rate.
 	rate: measurementSchema,
 	// Cumulative bytes reported lost by the transport.
 	lostBytes: measurementSchema,

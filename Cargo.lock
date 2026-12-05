@@ -3703,18 +3703,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
+checksum = "fb5d21350b4af052402f1d256dafe582fae3fdc39d4be8e25c74a170cb979011"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.1.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59c2a8e545899bd7204ed9ec56ea8170a156446a89e2af7dac00f098d1644ba5"
+checksum = "03c996d6abd2e2db9545befc34487af885ec91f379fc06a5d9247319b425f736"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -3745,13 +3745,12 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c4db2e42bd2a834247403ca335e167a7332fd81ec06ee17cffd192cb7edfbd"
+checksum = "41706b37d68caad3089cbe775f17a701d1a23f90e3d9ee9b4eccbc208ed7b09f"
 dependencies = [
  "byteorder",
  "bytes",
- "kio",
  "rand 0.10.4",
  "rind",
  "thiserror 2.0.21",
@@ -3769,9 +3768,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc073cfc6f6955e88a3e44699aa920deaddc563b1d417c07ca9c99e9182c0655"
+checksum = "41bc63c9b5b99e44f75a95b55decaf6dece0fe855a45dadc665fd9a17620a973"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -3984,7 +3983,6 @@ dependencies = [
  "kio",
  "moq-audio",
  "moq-json",
- "moq-loc",
  "moq-mux",
  "moq-net",
  "moq-tokio",
@@ -4270,6 +4268,14 @@ dependencies = [
  "tokio",
  "tracing",
  "workspace-hack",
+]
+
+[[package]]
+name = "moq-archive-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "moq-archive",
 ]
 
 [[package]]
@@ -4617,16 +4623,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-msf"
 version = "0.5.1"
 dependencies = [
@@ -4657,7 +4653,6 @@ dependencies = [
  "libc",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-mux",
  "moq-net",

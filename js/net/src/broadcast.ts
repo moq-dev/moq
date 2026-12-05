@@ -331,9 +331,9 @@ function largest(state: BroadcastState, name: string, meta = false, timescale?: 
 // Fetch one group as a one-range subscription: the cached group at once, or else one the track's
 // {@link track.Requests} handler answers, asked at once whether the group was written yet or not,
 // as the Rust `fetch_group` does. A group the producer writes meanwhile answers it too. With no
-// handler open, a miss fails at once with `NotFound`. The default for a produced broadcast; the
-// consuming wire layer overrides it to fetch over the network (or to reject when the transport has
-// no FETCH).
+// handler open, a miss fails at once with `NotFound`. The default for a produced broadcast and a
+// lite-05/06 session's, whose copies ask their misses upstream; other wire layers override it to
+// fetch over the network, or to reject on a version that cannot fetch.
 async function fetchGroup(
 	state: BroadcastState,
 	name: string,
@@ -345,8 +345,7 @@ async function fetchGroup(
 	const range: track.Range = { start: key, end: key };
 	if (options.priority !== undefined) range.priority = options.priority;
 	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
-	// The lite publisher serving a FETCH from a later frame takes a copy holding that frame on.
-	hooks.fetchFrom(subscriber, (options as FetchFrom).frameStart);
+	hooks.asFetch(subscriber);
 	try {
 		// Judged in this turn when the track is known, so a cached group is taken before anything
 		// else can change it. A track requested on demand opens its handler once accepted, so its
@@ -365,17 +364,14 @@ async function fetchGroup(
 					// now: an in-progress group must keep receiving frames for its lifetime
 					// (mirrors Rust poll_fetch), and a failed group's unread frames stay in the
 					// cache's reach, expirable, until the caller lets them go.
-					void (
-						(options as FetchFrom).held ? hooks.groupReleased(recv.group) : hooks.groupDone(recv.group)
-					).then(() => subscriber.close());
+					void hooks.groupDone(recv.group).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
 					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
 					// the group, so a caller may ask again or elsewhere.
 					if (recv.failed && recv.reason === "drop")
 						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
-					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
-					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
+					// Rethrown with its own reason, so a stale verdict stays OLD.
 					if (recv.refusal) {
 						// A wire-backed fill can return a delivery failure through the same path.
 						if (!state.unheld) (options as FetchFrom).refused?.(recv.refusal);
@@ -396,19 +392,11 @@ async function fetchGroup(
 }
 
 /**
- * A FETCH's first frame, which the lite publisher passes to {@link fetchGroup} beside its public
- * options. An application always fetches a group from frame 0, as in Rust.
+ * What a route passes to {@link fetchGroup} beside its public options.
  *
  * @internal
  */
 export interface FetchFrom {
-	frameStart?: number;
-	/**
-	 * Keep the fetch's subscription, which judges the group's budget, until the reader releases
-	 * the group rather than once it reads the end: a publisher still owed an acknowledgement
-	 * resets a response that goes stale meanwhile.
-	 */
-	held?: boolean;
 	/** Report an application fill's explicit refusal to the route issuing this fetch. */
 	refused?: (error: Error) => void;
 }

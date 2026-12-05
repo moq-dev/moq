@@ -259,10 +259,11 @@ caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what, so path-nonce can start at once):
-[per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
+waits for what, so packet-keys can start at once; path-nonce also waits on a
+rind-rustls release and can land any time before the protocol):
 [per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
+[per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

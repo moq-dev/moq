@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
-	udp_transmit,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot,
+	send, udp_transmit,
 };
 pub use kuic::connection::{Error, Stats};
 use kuic::{
@@ -449,6 +449,7 @@ impl Connection {
 	/// the CONNECTION_CLOSE frame.
 	///
 	/// `error_code` and `reason` are not interpreted, and are provided directly to the peer.
+	/// The first close stands: once the endpoint began closing, the peer gets its close instead.
 	///
 	/// `reason` will be truncated to fit in a single packet with overhead; to improve odds that it
 	/// is preserved in full, it should be kept under 1KiB.
@@ -489,16 +490,16 @@ impl Connection {
 	///
 	/// # Panics
 	/// - when `options.group` belongs to another connection
-	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
+	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		let options = options.to_quic(&self.0.0);
 		let conn = &mut *self.0.state.lock();
-		if let Some(x) = conn.error() {
-			return Err(send::Error::Connection(x));
-		}
 		match conn.inner.datagrams().send(data, options) {
 			Ok(()) => Ok(()),
-			Err(kuic::datagram::Error::TooLarge) => Err(send::Error::TooLarge),
-			Err(_) => Err(send::Error::Unsupported),
+			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
+			Err(kuic::datagram::Error::Unsupported) => Err(datagram::Error::Unsupported),
+			Err(kuic::datagram::Error::ConnectionLost) => Err(datagram::Error::Connection(conn.lost())),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
 	}
 
@@ -962,6 +963,15 @@ impl State {
 	}
 
 	fn close(&mut self, error_code: VarInt, reason: String) {
+		// The endpoint's close was sent before this one, so it is the first close and its code
+		// and reason stand, though this driver may have yet to take it.
+		let (error_code, reason) = match self.conn_events.close() {
+			Some(endpoint) => {
+				self.close_seen = true;
+				endpoint
+			}
+			None => (error_code, reason),
+		};
 		// kuic fails pending operations now, with the close's own code and reason.
 		self.inner.close(Instant::now(), error_code, reason);
 	}

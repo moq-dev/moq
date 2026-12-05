@@ -9,7 +9,7 @@ use std::time::Duration;
 use moq_mux::catalog::Stream;
 use moq_net::{Identity, Timestamp, origin, track};
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 
 struct Relay {
 	url: url::Url,
@@ -98,7 +98,7 @@ fn publish(origin: &origin::Producer, identity: &Identity, tag: &str) -> Publish
 				audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 				catalog.audio.renditions.insert("audio".into(), audio);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	Published {
@@ -216,7 +216,7 @@ async fn replacement(version: &str) {
 		.catalog
 		.mutate(
 			|catalog| catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(64_000),
-			first.catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	let later = catalog.next().await.unwrap().unwrap().value;
@@ -315,7 +315,7 @@ macro_rules! versions {
 }
 
 versions! {
-	lite07: "moq-lite-07-wip",
+	lite07: "moq-lite-07",
 	ietf22: "moq-transport-22",
 }
 
@@ -356,7 +356,7 @@ impl Worker {
 									audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 									catalog.audio.renditions.insert("audio".into(), audio);
 								},
-								catalog.next_timestamp(),
+								None,
 							)
 							.unwrap();
 						(Some(catalog), None)
@@ -390,16 +390,44 @@ impl Worker {
 	}
 }
 
-/// A player's first catalog read through a worker's claim continues on the job's exact route
-/// over a real lite-07 relay, and the catalog's pinned media resolves through the claim to the
-/// media job under the same identity. Once that media job ends the claim moves on, so the
-/// held pin is refused rather than answered by a restarted job.
+/// Wake the worker for `path` through the claim and wait for the job's own route to reach the
+/// viewer. The job carries another identity than the claim's, so the first subscription
+/// through the claim is reset rather than read: a player holding one stream requests again.
+async fn wake(viewer: &origin::Consumer, routes: &mut origin::Routes, path: &str, track: &str) {
+	let cold = viewer.request(path, None).await.unwrap();
+	let first = cold.track(track).unwrap().subscribe(None).await;
+	if let Ok(mut first) = first {
+		assert!(
+			kio::clock::timeout(Duration::from_secs(10), first.recv_group())
+				.await
+				.expect("the first subscription hung")
+				.is_err(),
+			"the first subscription through the claim read the job"
+		);
+	}
+	loop {
+		match routes.next().await.unwrap() {
+			origin::RouteEvent {
+				kind: origin::RouteKind::Start,
+				announce,
+				..
+			} if announce.prefix.as_str() == path => break,
+			_ => {}
+		}
+	}
+}
+
+/// A player reads a worker's jobs over a real lite-07 relay once each job's own route has
+/// reached it: the catalog and its pinned media each restart the first request through the
+/// claim onto the job, under the job's identity, never the claim's. Once the media job ends,
+/// the claim keeps its identity and the held pin is refused rather than answered by a
+/// restarted job.
 #[tokio::test]
-async fn a_player_reads_through_a_claim_on_its_first_request() {
+async fn a_player_reads_a_claims_jobs_under_their_own_identities() {
 	let relay = relay().await;
 	let worker_origin = moq_tokio::origin::spawn();
 	let worker = Worker::new(&worker_origin);
-	let lent = worker.claim.identity();
+	let routing = worker.claim.identity();
 	let _worker_connection = client(LITE_07)
 		.with_publisher(&worker_origin)
 		.connect(relay.url.clone())
@@ -421,6 +449,10 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 		})
 	));
 
+	wake(&viewer, &mut routes, "live/catalog.hang", hang::Catalog::DEFAULT_NAME).await;
+	wake(&viewer, &mut routes, "live/media", "audio").await;
+	assert_eq!(worker.answered(), ["live/catalog.hang", "live/media"]);
+
 	let held = viewer.request("live/catalog.hang", None).await.unwrap();
 	let source = moq_mux::Source::new(viewer.clone(), held);
 	let mut catalog = source
@@ -430,16 +462,22 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let pinned = source.resolve(reference.broadcast.as_ref()).await.unwrap();
-	assert_eq!(
-		pinned.info().identity.as_ref(),
-		Some(&lent),
-		"the job serves the claim's identity"
-	);
+	let media_identity = worker
+		.jobs
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|job| job.media.is_some())
+		.unwrap()
+		.route
+		.identity();
+	assert_eq!(pinned.info().identity.as_ref(), Some(&media_identity));
+	assert_ne!(media_identity, routing, "the job serves the claim's identity");
 	let mut subscription = pinned.track("audio").unwrap().subscribe(None).await.unwrap();
 	assert_eq!(read(&mut subscription).await, "job:0");
 	assert_eq!(worker.answered(), ["live/catalog.hang", "live/media"]);
 
-	// The media job ends: the claim moves on, and nothing answers the old pin again.
+	// The media job ends: only its path ends, and nothing answers the old pin again.
 	let media = {
 		let mut jobs = worker.jobs.lock().unwrap();
 		let index = jobs.iter().position(|job| job.media.is_some()).unwrap();
@@ -447,7 +485,7 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	};
 	media.route.broadcast().close();
 	drop(media);
-	assert_ne!(worker.claim.identity(), lent);
+	assert_eq!(worker.claim.identity(), routing, "the job's end moved the claim");
 	loop {
 		match routes.next().await.unwrap() {
 			origin::RouteEvent {
@@ -459,7 +497,7 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 		}
 	}
 	assert!(
-		viewer.request("live/media", lent).await.is_err(),
+		viewer.request("live/media", media_identity).await.is_err(),
 		"a request pinned to the ended job resolved"
 	);
 	assert_eq!(

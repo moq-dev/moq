@@ -205,11 +205,10 @@ impl PacketBuilder {
 			cap.charge(size.into());
 		}
 		let congestion = (size != 0).then(|| {
-			conn.path.congestion.on_sent(congestion::Sent {
-				now,
-				bytes: size,
-				in_flight: conn.path.in_flight.bytes + u64::from(size),
-			})
+			let sent = congestion::Sent::new(now, size, conn.path.in_flight.bytes + u64::from(size));
+			let mut packet = conn.path.delivery.on_sent(sent);
+			conn.path.congestion.on_sent(sent, &mut packet);
+			packet
 		});
 
 		let packet = SentPacket {

@@ -1,6 +1,7 @@
 //! HLS endpoints: pull a remote playlist into MoQ (import), or serve HLS and
 //! DASH over HTTP from MoQ broadcasts (export), fetching media groups on demand.
 
+use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -218,11 +219,14 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.
 	let finished = importer.finish()?;
+	// The other tracks finished, so they still linger; the failed ones fail the import after.
+	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
 	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
 		.wait()
 		.await;
+	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
 
@@ -231,7 +235,7 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 /// Fails when the playlist ends without the catalog ever naming a track.
 async fn run_announced(
 	importer: &mut moq_hls::import::Import,
-	listed: &mut moq_mux::catalog::hang::Consumer,
+	listed: &mut moq_mux::catalog::Consumer,
 	route: &moq_net::origin::Route,
 ) -> anyhow::Result<()> {
 	let run = importer.run();
@@ -401,7 +405,7 @@ mod test {
 	) -> anyhow::Result<(
 		tempfile::TempDir,
 		moq_hls::import::Import,
-		moq_mux::catalog::hang::Consumer,
+		moq_mux::catalog::Consumer,
 		moq_net::origin::Route,
 	)> {
 		let dir = tempfile::tempdir()?;
@@ -501,13 +505,12 @@ mod test {
 		.unwrap();
 		std::fs::write(dir.path().join("init.mp4"), muxer.init().unwrap().unwrap()).unwrap();
 		for (index, micros) in [5_000_000, 0].into_iter().enumerate() {
-			let frame = Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				decode: None,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-				payload: bytes::Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
-				keyframe: true,
-			};
+			let frame = Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				bytes::Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap()));
 			let fragment = muxer.fragment(index as u32, &[frame], None).unwrap();
 			std::fs::write(dir.path().join(format!("{index}.m4s")), fragment).unwrap();
 		}

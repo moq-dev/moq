@@ -163,6 +163,7 @@ export namespace Health {
 export * as Net from "@moq/net";
 
 export namespace Report {
+	export type Direction = "send" | "receive";
 	export const INTERVAL: Net.Clock.Duration;
 	export class Writer<T, I = T> {
 		constructor(broadcast: Net.Broadcast.Producer, name: string, schema: ZodMiniType<T, I>);
@@ -170,7 +171,7 @@ export namespace Report {
 		readonly track: Net.Track.Producer;
 		update(value: I): void;
 	}
-	export function transport(started: Net.Clock.Instant, probe?: Net.Connection.Probe, sample?: Net.Connection.Sample): Stats.SnapshotInput["transport"];
+	export function transport(direction: Report.Direction, started: Net.Clock.Instant, probe?: Net.Connection.Probe, sample?: Net.Connection.Sample): Stats.SnapshotInput["transport"];
 }
 
 export * as Signals from "@moq/signals";
@@ -205,6 +206,7 @@ export namespace Stats {
 			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
 		}, $strip>>;
 	}, $loose>;
+	export const TRACK: "stats.json";
 	export type Transport = infer<typeof Stats.TransportSchema>;
 	export const TransportSchema: ZodMiniObject<{
 		age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;

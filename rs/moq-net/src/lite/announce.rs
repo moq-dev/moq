@@ -7,7 +7,7 @@ use crate::{
 	route::{
 		self,
 		node::{Attr, Claim},
-		relay::{Hop as RouteHop, NodeId, Offer},
+		relay::{Hop as RouteHop, NodeName, Offer},
 	},
 };
 
@@ -113,9 +113,9 @@ pub enum AnnounceBroadcast {
 	RouteEnd { id: u64 },
 	/// DEAD (lite-07+): the session `hop` names closed, at the node `far` at its other
 	/// end, which ends every route the sender offered through it.
-	Dead { hop: RouteHop, far: NodeId },
+	Dead { hop: RouteHop, far: NodeName },
 	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks below every available one.
-	Drain { node: NodeId },
+	Drain { node: NodeName },
 	/// ANNOUNCE_FLOOR (lite-07+): closes the batch of claim messages since the last
 	/// one, which change the claims of the node the route with this id leads to, and
 	/// are complete as of that node's `revision`.
@@ -132,7 +132,7 @@ const UNAVAILABLE: u8 = 0x1;
 const CLAIM_MARKED: u8 = 0x4;
 
 /// Encode a Node ID: its relay and Marked. No node names itself 0.
-pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeId) -> Result<(), EncodeError> {
+pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeName) -> Result<(), EncodeError> {
 	if node.relay == 0 {
 		return Err(EncodeError::InvalidState);
 	}
@@ -142,17 +142,17 @@ pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeId) -> Result<(), Encod
 }
 
 /// Decode a Node ID. A relay of 0, or a Marked other than 0 or 1, fails the stream.
-pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeId, DecodeError> {
+pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	let relay = match r.varint()? {
 		0 => return Err(DecodeError::InvalidValue),
 		relay => relay,
 	};
 	let marked = r.bool()?;
-	Ok(NodeId { relay, marked })
+	Ok(NodeName { relay, marked })
 }
 
 /// Decode the Node ID of a node that holds sessions, which is never a marked one.
-fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeId, DecodeError> {
+fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	match decode_node(r)? {
 		node if node.marked => Err(DecodeError::InvalidValue),
 		node => Ok(node),

@@ -216,7 +216,7 @@ Replace with:
 > - `Audio.DecoderOutput.maxAgeUs` and `Video.DecoderOutput.maxAgeUs` are `delay: Delay?` (`Delay(min: nil, max: old / 1_000_000)`); `delay.min` is the playout delay where a cold join starts. `Audio.DecoderOutput` gains `estimate: Bool = true`; set `false` with a stated `min` for a fixed playout delay.
 > - `Video.DecoderOutput.format` is gone: `Video.DecodedFrame` is an object with `timestamp()`, `width()`, `height()`, `pixels(format:)`, and `surface()`. Call `try frame.pixels(format: .rgba())` instead of reading `data`, and set `surface: true` on the output to keep the decoder's native surface.
 > - `Audio.EncoderOutput.frameDurationUs` is `frameDuration: TimeInterval?`: pass `nil` for the codec's own frame.
-> - `Video.EncoderOutput.gop` is `join: TimeInterval?`, the group duration (a zero is refused), and `kind: VideoEncoderKind` is `backend: Video.EncoderBackend` with the same cases.
+> - `Video.EncoderOutput.gop` is `join: TimeInterval?`, the group duration (a zero is refused), and `kind: VideoEncoderKind` is `backend: Video.EncoderBackend?` without `.auto`: leave it `nil` for automatic selection.
 > - `Video.EncoderInput.framerate` is `Video.FrameRate(numerator:denominator:)`, such as `Video.FrameRate(numerator: 30000, denominator: 1001)`.
 > - `Video.Producer`'s initializer and `requested(...)` are `async throws`, and its `write`, `cut`, `setBitrate`, and `finish` are `async`: await each before the next.
 > - `AudioProducer.resetEpoch()` is `Audio.Producer.reanchor()`.
@@ -341,7 +341,7 @@ Replace with:
 >
 > Keep the `*Route` reachable while the broadcast should stay announced: `Cancel()`, or the collector reclaiming it, retracts it, while `BroadcastProducer.Close()` ends both.
 >
-> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity}`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
+> `moq.Route` (`Hops`, `Cost`, `Cold`) is split: what you announce is `RouteOptions{Hidden, Cost, Identity}`, building `Identity` with `moq.NewStableIdentity(id, epoch)`, and what announcements report is `RouteInfo{Cost, Identity, Available}`. The origin builds hop chains, and `Cold` is gone.
 >
 > ```go
 > route, err := origin.Route("live/cam", moq.RouteOptions{Hidden: true})
@@ -453,7 +453,7 @@ Replace with:
 >
 > - `BroadcastProducer.EncodeVideo(input, output, bandwidth)` is `video.NewProducer(ctx, catalog, video.ProducerOptions{Input, Output, Track, Bandwidth})`. `Write`, `Cut`, `SetBitrate`, and `Finish` take a ctx and return `ErrBusy` while another call is in flight; drop a frame that arrives then. `Name`, `Used`, and `Unused` are gone, and `Close()` releases it.
 > - `VideoEncoderInput.Framerate` is an exact `video.FrameRate{Numerator, Denominator}`.
-> - `VideoEncoderOutput` loses `Track` (now `ProducerOptions.Track`) and `Gop` (now `Join *time.Duration`, a zero refused), and `Kind` is `Backend`: `AutoEncoder()`, `HardwareEncoder()`, `SoftwareEncoder()`, and `NamedEncoder(name)` are `video.AutoEncoder()`, ... returning a `video.EncoderBackend`, and the `VideoEncoderKind*` aliases are gone.
+> - `VideoEncoderOutput` loses `Track` (now `ProducerOptions.Track`) and `Gop` (now `Join *time.Duration`, a zero refused), and `Kind` is `Backend`: `HardwareEncoder()`, `SoftwareEncoder()`, and `NamedEncoder(name)` are `video.HardwareEncoder()`, ... returning a `video.EncoderBackend`; `AutoEncoder()` and the `VideoEncoderKind*` aliases are gone, so leave `Backend` nil for automatic selection. `video.EncoderOutput` is now a wrapper struct rather than the raw FFI record.
 > - `VideoCodecH264` / `H265` are `video.H264Codec()` / `H265Codec()`, and `VideoPixelFormatRgba` / `I420` are `video.RgbaPixelFormat()` / `I420PixelFormat()`. `VideoFrame.TimestampUs` is `video.Frame.Timestamp`.
 > - `BroadcastConsumer.DecodeVideo(ctx, name, catalogVideo, output)` is `video.Subscribe(ctx, broadcast, id, rendition, output)`. `VideoDecoderOutput.MaxAgeUs` is `Delay moq.Delay`, and `Format` is gone: set `Surface: true` to keep the decoder's native surface.
 > - `video.Consumer.Next` returns a `video.Read`; a `ReadFrame` holds a `*video.DecodedFrame` with `Timestamp()`, `Width()`, `Height()`, `Pixels(format)`, `Surface()`, and `Close()` instead of `VideoDecodedFrame`'s fields. Call `Pixels(video.RgbaPixelFormat())` instead of reading `Data`, and `Close()` the frame when done.

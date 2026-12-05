@@ -1,6 +1,7 @@
 import type { Effect } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { icon, play } from "../icons.ts";
+import { primary } from "./primary.ts";
 
 /** A large centered play button shown while paused and playback can start. */
 export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {
@@ -13,7 +14,7 @@ export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const paused = effect.get(watch.controls.paused);
-		const sourceError = effect.get(watch.video.source.out.error);
+		const sourceError = effect.get(primary(effect, watch).error);
 		const refused = effect.get(watch.broadcast.out.error);
 		const unsupported = effect.get(watch.broadcast.out.status) === "unsupported";
 		button.style.display = paused && !sourceError && !refused && !unsupported ? "" : "none";

@@ -248,8 +248,8 @@ export namespace Text {
 }
 
 export namespace Video {
-	export { Backend } from "@moq/video";
-	export { Canvas } from "@moq/video";
+	export type Backend = "auto" | "webgpu" | "2d";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;

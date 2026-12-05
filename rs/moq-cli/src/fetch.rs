@@ -73,7 +73,7 @@ async fn fetch(
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let url = moq
-		.client
+		.target
 		.url
 		.clone()
 		.context("`fetch` dials a relay: pass --connect <url>")?;
@@ -88,10 +88,7 @@ async fn fetch(
 		.with_context(|| format!("failed to scope to `{broadcast}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net
-		.client(moq.client.clone())?
-		.with_subscriber(origin.clone())
-		.with_reconnect(false);
+	let client = net.client(moq)?.with_subscriber(origin.clone()).with_reconnect(false);
 
 	let connection = client.connect(url);
 	let result = fetch_from(
@@ -308,14 +305,14 @@ mod tests {
 				"--connect-tls-fingerprint".to_string(),
 				fixture.fingerprint.clone(),
 				"--connect-version".to_string(),
-				"moq-lite-07-wip".to_string(),
+				"moq-lite-07".to_string(),
 			];
 
 			let publisher = Fixture::new().await;
 
 			let (moq, _) = parse(&connect, "demo", &[]);
 			let connection = net()
-				.client(moq.client.clone())
+				.client(&moq)
 				.expect("client")
 				.with_publisher(publisher.origin.consume())
 				.with_reconnect(false)

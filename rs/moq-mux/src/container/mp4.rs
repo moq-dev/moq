@@ -39,7 +39,8 @@ use crate::container::fmp4::{self, Chunk, Error};
 const RESERVED: u64 = 16;
 
 /// The reserved box as a recording writes it, an empty `free` box.
-const FREE: [u8; RESERVED as usize] = [0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const FREE: [u8; RESERVED as usize] =
+	[0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// What a `chpl` box's one-byte counts allow: chapters in the list, and bytes in a title.
 const CHPL_LIMIT: usize = 255;
@@ -131,7 +132,7 @@ impl Finish {
 		self.write_to(file)
 	}
 
-	fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
+	pub(crate) fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
 		if self.reopen {
 			file.write_at(self.mdat_offset, &FREE[..8])?;
 			file.sync()?;
@@ -152,7 +153,7 @@ impl Finish {
 }
 
 /// What [`Finish::write`] needs from a file.
-trait Disk {
+pub(crate) trait Disk {
 	fn set_len(&mut self, len: u64) -> std::io::Result<()>;
 	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()>;
 	/// Return once everything written so far is on disk.
@@ -172,6 +173,28 @@ impl Disk for std::fs::File {
 
 	fn sync(&mut self) -> std::io::Result<()> {
 		self.sync_all()
+	}
+}
+
+/// A file in memory, which the tests and the `mp4_repair` fuzz target finish.
+#[cfg(any(test, feature = "fuzz"))]
+impl Disk for Vec<u8> {
+	fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+		self.resize(len as usize, 0);
+		Ok(())
+	}
+
+	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+		let offset = offset as usize;
+		if self.len() < offset + data.len() {
+			self.resize(offset + data.len(), 0);
+		}
+		self[offset..offset + data.len()].copy_from_slice(data);
+		Ok(())
+	}
+
+	fn sync(&mut self) -> std::io::Result<()> {
+		Ok(())
 	}
 }
 
@@ -213,6 +236,11 @@ impl<S: Stream> Export<S> {
 		};
 		self.written += data.len() as u64;
 		Poll::Ready(Ok(Some(data)))
+	}
+
+	/// The samples each track has written to the file so far; see [`fmp4::Export::stats`].
+	pub fn stats(&self) -> fmp4::stats::Export {
+		self.fmp4.stats()
 	}
 
 	/// Stop recording before the broadcast ends. [`poll_next`](Self::poll_next) still returns the media
@@ -311,6 +339,8 @@ pub fn repair<F: Read + Seek>(file: &mut F, chapters: &[Chapter]) -> Result<Opti
 	let Some(ftyp) = Atom::read(file, 0, eof)?.filter(|atom| atom.kind == *b"ftyp") else {
 		return Err(Error::Unrepairable("it does not start with an ftyp box").into());
 	};
+	// The finish keeps it, so one a player can't read would leave a file that never plays.
+	ftyp.decode::<_, mp4_atom::Ftyp>(file)?;
 	// Read as bytes, not a box: a finish cut short can leave it half `free` and half `mdat`.
 	let reserved = ftyp.end;
 	let Some(slot) = read_at(file, reserved, RESERVED, eof)? else {
@@ -1245,8 +1275,9 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Track, timeline: &Timeline) -> mp
 	}
 
 	let sizes: Vec<u32> = track.samples.iter().map(|sample| sample.size).collect();
+	// A shared size of zero means a table of sizes follows, so empty samples are listed one by one.
 	let stsz = match sizes.first() {
-		Some(&size) if sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
+		Some(&size) if size != 0 && sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
 			count: sizes.len() as u32,
 			size,
 		},
@@ -1333,12 +1364,7 @@ mod tests {
 					.encode()
 					.unwrap(),
 			);
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		})
 	}
 
@@ -1384,26 +1410,6 @@ mod tests {
 	/// Make the writes of `finish` to `file`.
 	fn apply(finish: super::Finish, file: &mut Vec<u8>) {
 		finish.write_to(file).unwrap();
-	}
-
-	impl super::Disk for Vec<u8> {
-		fn set_len(&mut self, len: u64) -> std::io::Result<()> {
-			self.resize(len as usize, 0);
-			Ok(())
-		}
-
-		fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-			let offset = offset as usize;
-			if self.len() < offset + data.len() {
-				self.resize(offset + data.len(), 0);
-			}
-			self[offset..offset + data.len()].copy_from_slice(data);
-			Ok(())
-		}
-
-		fn sync(&mut self) -> std::io::Result<()> {
-			Ok(())
-		}
 	}
 
 	/// One call a finish made to its file.
@@ -1630,6 +1636,7 @@ mod tests {
 		assert!(moov(unfinished).mvex.is_some());
 
 		let media = file.len();
+		let stats = export.stats();
 		finish(export, &mut file);
 		let finished = atoms(&file);
 		assert_eq!(kinds(&finished), ["ftyp", "mdat", "moov"]);
@@ -1653,6 +1660,8 @@ mod tests {
 
 		let audio_trak = trak(&moov, b"soun");
 		assert_eq!(samples(&file, audio_trak), vec![OPUS; 12]);
+		let counted = |trak: &mp4_atom::Trak| stats.tracks[&trak.tkhd.track_id].samples;
+		assert_eq!((counted(video_trak), counted(audio_trak)), (9, 12), "{stats:?}");
 		assert!(
 			audio_trak.mdia.minf.stbl.stss.is_none(),
 			"every audio sample is a sync sample"
@@ -1710,12 +1719,7 @@ mod tests {
 			let audio = add_opus(&mut live, 0);
 			record(&mut export, &mut file).await;
 			let name = audio.name().to_string();
-			live.catalog
-				.modify(live.catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.remove(&name);
+			live.catalog.modify(None).unwrap().audio.renditions.remove(&name);
 			record(&mut export, &mut file).await;
 		}
 		assert_eq!(export.fmp4.declarations().count(), 1, "only the video is held");
@@ -1728,12 +1732,7 @@ mod tests {
 		let audio = audio.finish().unwrap();
 		record(&mut export, &mut file).await;
 		let name = audio.name().to_string();
-		live.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.remove(&name);
+		live.catalog.modify(None).unwrap().audio.renditions.remove(&name);
 		live.track.write(video_frame(200_000, true)).unwrap();
 		live.track.end_with(None).unwrap();
 		record(&mut export, &mut file).await;
@@ -1913,14 +1912,8 @@ mod tests {
 
 		let mut live = Live::avc3();
 		let mut audio = add_opus(&mut live, 0);
-		if let Some(config) = live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-			.next() && let hang::catalog::VideoCodec::H264(h264) = &mut config.codec
+		if let Some(config) = live.catalog.modify(None).unwrap().video.renditions.values_mut().next()
+			&& let hang::catalog::VideoCodec::H264(h264) = &mut config.codec
 		{
 			h264.profile = 110;
 		}

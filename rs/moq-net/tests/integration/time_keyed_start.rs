@@ -44,7 +44,7 @@ fn write(track: &mut track::Producer, key: u64) {
 /// What a key-order reader from the oldest group reads first across `links` sessions, with
 /// the only group written before (`early`) or after it subscribes.
 async fn first_item(links: u64, early: bool) -> String {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let mut hops = vec![publisher.clone()];
 	let mut pairs = Vec::new();
@@ -144,7 +144,7 @@ async fn client(version: Version, relay: &origin::Producer) -> (origin::Producer
 /// the holder joining 30 s behind the live edge, as a viewer joining a stream another already
 /// follows does. `early`: the group is written before the holder subscribes.
 async fn warmed_first_item(readers: Readers, early: bool) -> String {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let upstream = origin(2);
 	let downstream = origin(3);
@@ -272,7 +272,7 @@ fn expiring_origin(hop: u64) -> origin::Producer {
 /// there.
 #[kio::test]
 async fn a_late_oldest_reader_moves_past_history_both_hops_reclaimed() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = expiring_origin(1);
 	let relay = expiring_origin(2);
 	let link = peer(version, &publisher, &relay).await;

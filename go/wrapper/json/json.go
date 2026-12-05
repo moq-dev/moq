@@ -316,7 +316,8 @@ func (p *WindowProducer) Finish() error {
 	return p.inner.Finish()
 }
 
-// WindowEvent is one change to a window: a WindowEventPush, WindowEventPop, or WindowEventSkip.
+// WindowEvent is one change to a window: a WindowEventPush, WindowEventPop, WindowEventSkip,
+// or WindowEventUnknown.
 type WindowEvent interface {
 	windowEvent()
 }
@@ -347,9 +348,13 @@ type WindowEventSkip struct {
 	End uint64
 }
 
-func (WindowEventPush) windowEvent() {}
-func (WindowEventPop) windowEvent()  {}
-func (WindowEventSkip) windowEvent() {}
+// WindowEventUnknown is a change this version of the package cannot name yet; skip it.
+type WindowEventUnknown struct{}
+
+func (WindowEventPush) windowEvent()    {}
+func (WindowEventPop) windowEvent()     {}
+func (WindowEventSkip) windowEvent()    {}
+func (WindowEventUnknown) windowEvent() {}
 
 // WindowTimed is a window change and the timestamp of the frame that carried it.
 type WindowTimed struct {
@@ -373,6 +378,8 @@ func windowTimed(value *ffi.MoqJsonWindowTimed) (*WindowTimed, error) {
 		out.Event = WindowEventPop{Start: event.Start, End: event.End}
 	case ffi.MoqJsonWindowEventSkip:
 		out.Event = WindowEventSkip{Start: event.Start, End: event.End}
+	case ffi.MoqJsonWindowEventUnknown:
+		out.Event = WindowEventUnknown{}
 	default:
 		return nil, fmt.Errorf("unknown window event: %T", event)
 	}

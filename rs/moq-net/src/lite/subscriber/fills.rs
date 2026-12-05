@@ -1,5 +1,5 @@
-//! Fills a copy asks of its upstream through a subscription rather than FETCH: lite-07's
-//! own, or before it, one of its own per run.
+//! Fills a copy asks of its upstream through a subscription: lite-07's own, or before it,
+//! one of its own per run.
 
 use std::{
 	collections::BTreeMap,
@@ -76,7 +76,7 @@ impl FillAsk {
 	}
 }
 
-/// Fills a lite-07 upstream serves through the subscription rather than FETCH: each held
+/// Fills a lite-07 upstream serves through the subscription: each held
 /// fill's next owed run joins the upstream ranges until its groups arrive or the publisher
 /// names them given up, and the fill answers itself from the cache.
 ///
@@ -95,7 +95,7 @@ impl FillAsk {
 ///
 /// Before lite-07 a subscription carries one range, so each run goes out on a [`Recovery`]
 /// of its own instead. Its publisher names no keys between two group starts (no GROUP_END
-/// or SUBSCRIBE_SKIP), and the keys of a timed track are its media time, so FETCHing a run
+/// or SUBSCRIBE_SKIP), and the keys of a timed track are its media time, so asking a run
 /// key by key would cost a round trip per microsecond. A SUBSCRIBE from the run's first key
 /// answers in one round trip instead: its start is the first group at or past that key, and
 /// nothing below it is delivered.
@@ -407,7 +407,7 @@ impl RangeFills {
 			}
 		}
 		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams, including a fill handed to FETCH below.
+		// rather than waiting on its other streams.
 		let mut recoveries = std::mem::take(&mut self.recoveries);
 		for recovery in &mut recoveries {
 			self.take_refused(&mut recovery.fresh, &mut recovery.released);
@@ -602,7 +602,7 @@ impl Refusal {
 		matches!(self, Self::Stale | Self::Scoped)
 	}
 
-	/// Answer `groups` of `fill`: a lost group is named dropped, as a FETCH's miss is, a skipped
+	/// Answer `groups` of `fill`: a lost group is named dropped, a skipped
 	/// one is passed over, and anything else is refused for now, recorded nowhere.
 	fn answer(&self, fill: &track::FillGroups, groups: Range<u64>) {
 		match self {
@@ -673,6 +673,13 @@ impl Recovery {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
 		// knows which group it still holds past the run.
+		//
+		// That includes a run whose end is a group already arriving live: a reader whose cache
+		// holds nothing asks for the gap below it, and the publisher answers with that group's
+		// start, which is enough to account for the gap, so the fill delivers nothing itself
+		// (the group arrives live). The extra SUBSCRIBE is kept: ending the range at the gap
+		// would still cost the round trip, and could leave the fill waiting on a start the
+		// publisher has no group to give.
 		let one_start = !serve.subscriber.version.has_group_end();
 		let end = (!one_start).then_some(groups.end);
 		let subscription = Subscription::default()
@@ -856,7 +863,7 @@ impl Recovery {
 					}
 					// TEMPORARY MIGRATION, see [`Stall`]: what is still owed once the grace passed
 					// with no progress is refused for now, as this route cannot account for it.
-					// Asked a key at a time instead, a sparse span would cost a FETCH per key.
+					// Asked a key at a time instead, a sparse span would cost a request per key.
 					if let Some(stall) = &mut self.stall {
 						let stalled = {
 							let tail = active.tail.read();
@@ -972,9 +979,15 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
 							given_up(old.groups, Refusal::Stale);
 						}
-						// Nothing at or past the track's end will be produced.
+						// Nothing at or past the track's end will be produced. Lite-05 specified an
+						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
+						// still be in flight: the tail settles it instead.
 						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
-							given_up(finish.group.max(groups.start)..groups.end, Refusal::Lost);
+							let end = match version {
+								lite::Version::Lite05 => finish.group.saturating_add(1),
+								_ => finish.group,
+							};
+							given_up(end.max(groups.start)..groups.end, Refusal::Lost);
 							active.end = Some(finish);
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}

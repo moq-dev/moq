@@ -35,12 +35,15 @@ pub struct Capture {
 	pub capture: capture::Consumer,
 	/// The track's stable codec and encode settings.
 	pub encode: Options,
-	/// Retain raw audio up to the track's `max_age` and encode only while subscribed.
+	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
+	/// meanwhile.
 	///
-	/// On by default. Capture stays open, and a subscriber encodes the retained past before
-	/// continuing live. Tracks with an unlimited `max_age` keep 30 seconds, the default media max age.
-	/// Set false to encode continuously instead.
-	pub retain: bool,
+	/// Off by default: the track encodes for the whole publish. On, capture stays open (unlike
+	/// `moq_video`'s `on_demand`, which closes the camera between viewers), and a
+	/// subscriber encodes the retained past before continuing live, so it reaches the same history
+	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
+	/// default media max age.
+	pub on_demand: bool,
 }
 
 impl Capture {
@@ -49,7 +52,7 @@ impl Capture {
 		Self {
 			capture,
 			encode: Options::default(),
-			retain: true,
+			on_demand: false,
 		}
 	}
 }
@@ -65,10 +68,7 @@ pub enum Status {
 	/// Post-processing samples are being encoded and published.
 	Live,
 	/// The source failed, or the driver ended with a conversion, encoding, or
-	/// publishing error.
-	///
-	/// After a source failure the driver keeps serving retained history on demand
-	/// until it is served or expires, then returns the failure.
+	/// publishing error. Either aborts the track, discarding any retained history.
 	Failed(Error),
 	/// The MoQ track ended, so the driver has stopped.
 	Ended,
@@ -119,13 +119,13 @@ struct Published {
 /// Registers the rendition before any samples are read, and returns a handle
 /// that observes the publication plus the [`Driver`] that encodes it.
 pub fn publish_capture<E: CatalogExt>(
-	mut broadcast: moq_net::broadcast::Producer,
+	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
 	options: Capture,
 ) -> Result<(Publication, Driver), Error> {
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
-	let producer = Producer::capture(&mut broadcast, catalog, input, &options.encode)?;
+	let producer = Producer::capture(&broadcast, catalog, input, &options.encode)?;
 	let track_name: Arc<str> = producer.track_name().into();
 	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
 	let state = kio::Producer::new(Published {
@@ -148,7 +148,7 @@ pub fn publish_capture<E: CatalogExt>(
 		_reservation: reservation,
 		producer: Some(producer),
 		capture: options.capture,
-		retain: options.retain,
+		on_demand: options.on_demand,
 		clock,
 		state,
 		level,
@@ -248,7 +248,7 @@ pub struct Driver {
 	_reservation: moq_net::bandwidth::Reservation,
 	producer: Option<Producer>,
 	capture: capture::Consumer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
@@ -276,16 +276,15 @@ impl Drop for Driver {
 enum End {
 	/// The track closed.
 	Closed,
-	/// The source failed, and every retained frame since was served or expired.
+	/// The source failed.
 	Failed(Error),
 }
 
 impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
-	/// A source failure is terminal, yet retained history stays reachable: subscribers
-	/// still encode it on demand until it is served or expires. The driver then ends the
-	/// track with the failure, keeping what it published, and returns it.
+	/// A source failure aborts the track with the failure, discarding any retained history,
+	/// and returns it.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -294,13 +293,10 @@ impl Driver {
 		let mut finished = None;
 		let result = match end {
 			Ok(End::Failed(failure)) => {
-				// Retention already reports the failure. It stays the cause even when the track
-				// can no longer end cleanly, such as one aborted while it still retained audio.
-				let cause = moq_net::Error::Transport(failure.to_string());
-				match producer.set_active(false, now) {
-					Ok(()) => finished = producer.fail(cause).ok(),
-					Err(_) => producer.abort(cause),
-				}
+				producer.abort(moq_net::Error::Transport(failure.to_string()));
+				// The meter goes quiet before observers learn of the failure.
+				self.publish_level(Level::default());
+				self.update(Status::Failed(failure.clone()));
 				Err(failure)
 			}
 			// The track closed, or encoding or publishing failed.
@@ -336,23 +332,22 @@ impl Driver {
 		let track = producer.track().clone();
 		let mut retention = Retention {
 			track: track.clone(),
-			retain: self.retain,
+			on_demand: self.on_demand,
 			clock: self.clock.clone(),
 			state: &self.state,
 			level: &self.level,
-			failed: false,
 		};
 		let reader = &mut self.capture;
 		let mut lost_remainder = 0;
 		retention.refresh(producer)?;
-		let failure = loop {
+		loop {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
-						Err(error) => break error,
+						Err(error) => return Ok(End::Failed(error)),
 					};
 					if samples.gap {
 						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
@@ -366,20 +361,7 @@ impl Driver {
 				}
 				changed = retention.changed(producer) => changed?,
 			}
-		};
-
-		// The source failed, yet retained history stays reachable: subscribers still encode
-		// it on demand until none is left or nothing can want it any more.
-		retention.failed(&failure);
-		retention.refresh(producer)?;
-		while producer.retains() {
-			tokio::select! {
-				biased;
-				_ = track.closed() => break,
-				changed = retention.changed(producer) => changed?,
-			}
 		}
-		Ok(End::Failed(failure))
 	}
 
 	fn update(&self, status: Status) {
@@ -436,31 +418,24 @@ fn stamp(clock: &moq_mux::Clock, captured: Instant) -> Result<u64, Error> {
 }
 
 /// Encodes retained history while a subscriber wants it, and expires it otherwise.
-///
-/// Runs whether or not the source is still capturing, so history stays reachable
-/// after a source failure. Publishes whether the track is live or waiting, until
-/// the source fails.
+/// Publishes whether the track is live or waiting.
 struct Retention<'a> {
 	/// Watched for a live subscription: only one states how far back it reaches, which sizes
 	/// the replay. Other demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch,
 	/// keeps the audio retained for the subscription that follows rather than replaying all of it.
 	track: moq_net::track::Producer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: &'a kio::Producer<Published>,
 	level: &'a kio::Producer<Level>,
-	/// The source failed, so the status stays failed.
-	failed: bool,
 }
 
 impl Retention<'_> {
 	/// Expire retained history, then encode one retained frame if wanted.
 	fn refresh(&self, producer: &mut Producer) -> Result<(), Error> {
-		let active = !self.retain || self.track.subscription().is_some();
+		let active = !self.on_demand || self.track.subscription().is_some();
 		producer.set_active(active, self.clock.now())?;
-		if !self.failed {
-			publish_state(self.state, if active { Status::Live } else { Status::Waiting });
-		}
+		publish_state(self.state, if active { Status::Live } else { Status::Waiting });
 		Ok(())
 	}
 
@@ -487,13 +462,6 @@ impl Retention<'_> {
 
 	fn level(&self, level: Level) {
 		publish_level(self.level, level);
-	}
-
-	/// The source failed: the level goes quiet and the status stays failed.
-	fn failed(&mut self, failure: &Error) {
-		publish_level(self.level, Level::default());
-		publish_state(self.state, Status::Failed(failure.clone()));
-		self.failed = true;
 	}
 }
 
@@ -526,11 +494,11 @@ mod tests {
 		epoch: Instant,
 	}
 
-	fn fixture(retain: bool) -> Fixture {
-		fixture_codec(retain, Codec::Pcm)
+	fn fixture(on_demand: bool) -> Fixture {
+		fixture_codec(on_demand, Codec::Pcm)
 	}
 
-	fn fixture_codec(retain: bool, codec: Codec) -> Fixture {
+	fn fixture_codec(on_demand: bool, codec: Codec) -> Fixture {
 		let (capture, samples) = capture::test_source();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -546,7 +514,7 @@ mod tests {
 		let mut options = Capture::new(capture.consume());
 		options.encode.track = Some("audio".into());
 		options.encode.config.codec = codec;
-		options.retain = retain;
+		options.on_demand = on_demand;
 		let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
 		Fixture {
 			capture,
@@ -627,10 +595,11 @@ mod tests {
 					.unwrap();
 				let wanted = video.demand();
 
-				// Audio retains its PCM until wanted, the capture default.
+				// On demand, audio retains its PCM until wanted.
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
-				assert!(options.retain, "retained by default");
+				assert!(!options.on_demand, "continuous by default");
+				options.on_demand = true;
 				let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
@@ -667,13 +636,13 @@ mod tests {
 							false => &[0x31, 0x00, 0x00],
 						};
 						video
-							.write(moq_mux::container::Frame {
-								timestamp: catalog.timestamp(None).unwrap(),
-								decode: None,
-								payload: bytes::Bytes::copy_from_slice(payload),
-								keyframe,
-								duration: None,
-							})
+							.write(
+								moq_mux::container::Frame::new(
+									catalog.timestamp(None).unwrap(),
+									bytes::Bytes::copy_from_slice(payload),
+								)
+								.with_keyframe(keyframe),
+							)
 							.unwrap();
 					}
 					kio::clock::sleep(Duration::from_millis(20)).await;
@@ -908,60 +877,39 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_source_serves_retained_history_then_ends_with_the_failure() {
+	async fn a_failed_source_aborts_the_track_discarding_retained_history() {
 		tokio::task::LocalSet::new()
 			.run_until(async {
-				for subscribe_late in [true, false] {
-					let Fixture {
-						capture,
-						samples,
-						mut publication,
-						driver,
-						broadcast,
-						catalog: _catalog,
-						epoch,
-					} = fixture(true);
-					let mut observer = capture.consume();
-					let capture_task = tokio::task::spawn_local(capture.run());
-					let encode_task = tokio::spawn(driver.run());
-					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
-					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
-					samples.try_push(Ok(block)).unwrap();
-					observer.read().await.unwrap();
-					retained(&publication).await;
-					samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
-					status(&mut publication, |status| matches!(status, Status::Failed(_))).await;
-					assert!(
-						matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
-					);
-					// Failure is terminal, but the publication still serves what it retained.
-					assert!(!publication.is_finished());
-					let track = if subscribe_late {
-						let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
-						assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), 100_000);
-						Some(track)
-					} else {
-						None
-					};
-					// Once served, or expired unwanted, the history is gone and the driver reports the failure.
-					let result = encode_task.await.unwrap();
-					assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
-					assert!(publication.is_finished());
-					assert!(matches!(publication.state().status(), Status::Failed(_)));
-					if let Some(mut track) = track {
-						// The track keeps what it published, then ends with the failure rather than cleanly.
-						let error = loop {
-							match track.read().await {
-								Ok(Some(_)) => {}
-								Ok(None) => panic!("the failed track ended cleanly"),
-								Err(error) => break error,
-							}
-						};
-						assert!(error.to_string().contains("device lost"), "{error}");
-					}
-					assert!(capture_task.await.unwrap().is_err());
-				}
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(true);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+				let mut block = Samples::plain(vec![0.25; 1920], false);
+				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				retained(&publication).await;
+				samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
+				// The driver stops at once rather than waiting for a subscriber to want the history.
+				let result = encode_task.await.unwrap();
+				assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
+				assert!(publication.is_finished());
+				assert!(
+					matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
+				);
+				// The aborted track leaves the broadcast, so a subscriber arriving after the failure
+				// finds no retained history to subscribe to.
+				assert!(broadcast.track("audio").is_err());
+				assert!(capture_task.await.unwrap().is_err());
 			})
 			.await;
 	}

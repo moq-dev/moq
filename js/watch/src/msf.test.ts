@@ -71,6 +71,36 @@ test.each(["loc", "legacy", "raw", "cts"])("derives missing %s audio params from
 	expect(audio?.explicit).toMatchObject({ sampleRate: u53(48000), numberOfChannels: u53(1) });
 });
 
+test("rejects a zero dimension, sample rate, or channel count, or a negative frame rate", () => {
+	const video = { name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08" };
+	const audio = { name: "audio", packaging: "loc", role: "audio", codec: "opus" };
+	for (const bad of [
+		{ ...video, width: 0 },
+		{ ...video, height: 0 },
+		{ ...video, framerate: -1 },
+		{ ...video, framerate: Number.POSITIVE_INFINITY },
+		{ ...audio, samplerate: 0 },
+		{ ...audio, channelConfig: "0" },
+	]) {
+		expect(() => toHang({ tracks: [bad] })).toThrow("must be positive");
+	}
+
+	// A fractional frame rate is fine, a zero one is no hint, a signed count is a count, and a
+	// channelConfig that is not a count reads the default.
+	const hang = toHang({
+		tracks: [
+			{ ...video, framerate: 29.97 },
+			{ ...video, name: "still", framerate: 0 },
+			{ ...audio, channelConfig: "2.1" },
+			{ ...audio, name: "mono", channelConfig: "+1" },
+		],
+	});
+	expect(hang.video?.renditions.video?.framerate).toBe(29.97);
+	expect(hang.video?.renditions.still?.framerate).toBeUndefined();
+	expect(hang.audio?.renditions.audio?.numberOfChannels).toBe(u53(2));
+	expect(hang.audio?.renditions.mono?.numberOfChannels).toBe(u53(1));
+});
+
 test("rounds a fractional MSF delay up, drops zero, and rejects a negative one", () => {
 	const catalog: Msf.Catalog = {
 		tracks: [

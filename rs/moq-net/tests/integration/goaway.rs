@@ -74,7 +74,7 @@ async fn closes_stalled_goaway(version: Version, writes: bool) {
 
 #[kio::test]
 async fn a_stalled_lite_goaway_is_still_closed_at_the_deadline() {
-	for name in ["moq-lite-04", "moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for name in ["moq-lite-04", "moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let version = name.parse().unwrap();
 		for writes in [false, true] {
 			closes_stalled_goaway(version, writes).await;

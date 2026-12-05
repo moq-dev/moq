@@ -283,7 +283,7 @@ impl Track {
 			hang::catalog::VideoCodec::VP8 => TrackConvert::Passthrough,
 			hang::catalog::VideoCodec::VP9(_) => TrackConvert::Passthrough,
 			hang::catalog::VideoCodec::AV1(_) => TrackConvert::Passthrough,
-			hang::catalog::VideoCodec::H264(h264) => h264_convert(config, h264.inline)?,
+			hang::catalog::VideoCodec::H264(h264) => h264_convert(config, h264.in_band)?,
 			hang::catalog::VideoCodec::H265(h265) => h265_convert(config, h265.in_band)?,
 			other => return Err(crate::Error::UnsupportedCodec(format!("{other:?}"))),
 		};
@@ -398,7 +398,7 @@ mod tests {
 
 	fn h264(inline: bool) -> H264 {
 		H264 {
-			inline,
+			in_band: inline,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -411,7 +411,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0; 4],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x5d,
 			constraint_flags: [0; 6],
 		}

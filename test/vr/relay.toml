@@ -5,8 +5,8 @@ level = "info"
 [listen]
 bind = "127.0.0.1:4443"
 tls.generate = ["localhost", "127.0.0.1"]
-# The CLI publisher negotiates lite-07; Chromium offers lite-06.
-version = ["moq-lite-07-wip", "moq-lite-06"]
+# The CLI publisher and Chromium negotiate lite-07.
+version = ["moq-lite-07", "moq-lite-06"]
 
 [web.http]
 listen = "127.0.0.1:4443"

@@ -111,7 +111,7 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_backend` discriminant.
+	/// `moq_video_encoder_backend` discriminant. Zero selects automatically.
 	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
 	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -391,7 +391,7 @@ const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn surface(frame: &moq_video::Frame) -> *const c_void {
 	match &frame.surface {
-		moq_video::Surface::PixelBuffer(pixels) => std::ptr::from_ref(pixels.buffer()).cast(),
+		moq_video::Surface::PixelBuffer(pixels) => pixels.buffer().as_ptr().cast_const(),
 		_ => std::ptr::null(),
 	}
 }
@@ -714,14 +714,15 @@ pub(crate) unsafe fn encoder_config(
 /// Open a video track on a broadcast, encoding the raw frames you publish to it.
 ///
 /// The encoder is opened here, so an unsupported codec, resolution, or backend
-/// fails now rather than on the first frame. The track is named after the codec
-/// (`.avc3` / `.hev1`) and its catalog rendition is published immediately, read
-/// out of the encoder rather than guessed, so a subscriber can find the track
+/// fails now rather than on the first frame. A NULL or empty `name` names the track
+/// after the codec (`.avc3` / `.hev1`). Its catalog rendition is published immediately,
+/// read out of the encoder rather than guessed, so a subscriber can find the track
 /// before a frame is written to it.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
 ///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -729,13 +730,17 @@ pub(crate) unsafe fn encoder_config(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
 	broadcast: u32,
+	name: *const c_char,
+	name_len: usize,
 	input: *const moq_video_encoder_input,
 	output: *const moq_video_encoder_output,
 	options: *const moq_video_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let encode = unsafe { Encode::parse(input, output, options)? };
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let mut encode = unsafe { Encode::parse(input, output, options)? };
+		encode.options.track = name;
 
 		// Everything the producer needs from the global state, taken out of it: bringing up a
 		// hardware encoder is slow enough that every other call would wait behind it.

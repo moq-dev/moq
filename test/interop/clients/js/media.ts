@@ -133,7 +133,7 @@ const native = values.publisher === "native";
 const isEngine = (name: string): name is Engine => ENGINES.some((engine) => engine === name);
 const requestedPublisher = values["publisher-engine"] ?? "chromium";
 const requestedPlayer = values["player-engine"] ?? "chromium";
-const replacementVersions = ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22"];
+const replacementVersions = ["moq-lite-07", "moq-lite-06", "moq-transport-22"];
 const selected = new Set<string>(
 	values.cases === undefined
 		? native
@@ -1380,7 +1380,7 @@ try {
 				pageUrl(server.origin, "fixture", {
 					url: relayFor(publisherEngine),
 					broadcast: name,
-					versions: "moq-lite-07-wip",
+					versions: "moq-lite-07",
 					generation: "0",
 				}),
 				`old-${version}`,
@@ -1419,7 +1419,7 @@ try {
 					pageUrl(server.origin, "fixture", {
 						url: relayFor(publisherEngine),
 						broadcast: name,
-						versions: "moq-lite-07-wip",
+						versions: "moq-lite-07",
 						generation: "1",
 					}),
 					`new-${version}`,
@@ -1466,7 +1466,7 @@ try {
 				const fallbackMs = Date.now() - withdrawn;
 				// Only lite-07 carries the incumbent's identity back; an older wire's session mints a
 				// fresh one for the incumbent's new announcement.
-				if (version === "moq-lite-07-wip")
+				if (version === "moq-lite-07")
 					check(back.broadcastIdentity === first.broadcastIdentity, "fallback keeps incumbent identity", () =>
 						JSON.stringify(back),
 					);

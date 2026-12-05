@@ -28,7 +28,7 @@ const GRANT = { publish: Path.Prefixes.all(), subscribe: new Path.Prefixes() };
  */
 function relay(decide: (token: string, request: Request) => void) {
 	const stub = function StubWebTransport(target: string | URL) {
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+		const pair = createMockTransportPair(Lite.ALPN_07);
 		void acceptSession({ transport: pair.server, url: new URL(target) }).then(async (session) => {
 			const requests = session.auth.requests();
 			for (;;) {
@@ -98,7 +98,7 @@ test("a set granted in band answers, and a later set the peer refuses answers wi
 		else request.accept(GRANT);
 	});
 	const tokens = new Signal<readonly string[]>(["connection", "a"]);
-	const reload = loop(["moq-lite-07-wip"], tokens);
+	const reload = loop(["moq-lite-07"], tokens);
 	try {
 		await clock.drive(reload.answered());
 
@@ -154,7 +154,7 @@ test("a credential in the URL is judged for each dial like a token", async () =>
 	globalThis.WebTransport = function StubWebTransport(target: string | URL) {
 		const url = new URL(target);
 		dialed.push(url);
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+		const pair = createMockTransportPair(Lite.ALPN_07);
 		served.push(pair.server);
 		void acceptSession({ transport: pair.server, url }).then(async (session) => {
 			const requests = session.auth.requests();
@@ -173,7 +173,7 @@ test("a credential in the URL is judged for each dial like a token", async () =>
 	const tokens = new Signal<readonly string[]>(["first"]);
 	const reload = new Reload({
 		url: URL_,
-		versions: ["moq-lite-07-wip"],
+		versions: ["moq-lite-07"],
 		websocket: { enabled: false },
 		tokens,
 		urlAuth: true,
@@ -222,7 +222,7 @@ test("a lite-07 session up past the healthy bar without an AUTH_OK never reads a
 	const original = globalThis.WebTransport;
 	const held = new Signal<readonly Request[]>([]);
 	globalThis.WebTransport = relay((_token, request) => held.update((requests) => [...requests, request]));
-	const reload = loop(["moq-lite-07-wip"], new Signal<readonly string[]>([]));
+	const reload = loop(["moq-lite-07"], new Signal<readonly string[]>([]));
 	const statuses: string[] = [];
 	const unsubscribe = reload.status.subscribe((status) => statuses.push(status));
 	try {
@@ -251,7 +251,7 @@ test("a kept credential counts only once the peer refuses it", async () => {
 		if (token === "connection") issued.push(grant);
 	});
 	const tokens = new Signal<readonly string[]>(["connection", "a", "b"]);
-	const reload = loop(["moq-lite-07-wip"], tokens);
+	const reload = loop(["moq-lite-07"], tokens);
 	try {
 		await clock.drive(reload.answered());
 
@@ -281,7 +281,7 @@ test("a kept credential the peer ends cleanly after granting it refuses the next
 		if (token === "connection") issued.push(grant);
 	});
 	const tokens = new Signal<readonly string[]>(["connection", "a"]);
-	const reload = loop(["moq-lite-07-wip"], tokens);
+	const reload = loop(["moq-lite-07"], tokens);
 	try {
 		await clock.drive(reload.answered());
 
@@ -307,7 +307,7 @@ test("a set replaced before its answer moves the wait to the replacement", async
 		if (token !== "slow") request.accept(GRANT);
 	});
 	const tokens = new Signal<readonly string[]>(["connection"]);
-	const reload = loop(["moq-lite-07-wip"], tokens);
+	const reload = loop(["moq-lite-07"], tokens);
 	try {
 		await clock.drive(reload.answered());
 
@@ -337,7 +337,7 @@ test("a connection answers once its loop ends with the abort's error", async () 
 	const tokens = new Signal<readonly string[]>(["connection", "slow"]);
 	const connection = new Connection({
 		url: URL_,
-		versions: ["moq-lite-07-wip"],
+		versions: ["moq-lite-07"],
 		websocket: { enabled: false },
 		tokens,
 		backoff: DELAY,

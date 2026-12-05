@@ -1,17 +1,14 @@
 //! Publisher and viewer snapshot tracks.
 
-use crate::container::ts;
 pub use crate::stats::Received;
 use std::sync::{Arc, Mutex, Weak};
-
-/// The publisher snapshot track an import names in its catalog's `stats` section.
-pub const STATS_TRACK: &str = "stats.json";
 
 /// Below every media track, so a report never delays the media it describes.
 const PRIORITY: i8 = i8::MIN;
 
-/// A compressed snapshot track, `None` once a write failed and closed it.
-pub struct Track<T> {
+/// A compressed snapshot track, written only while someone subscribes.
+pub struct Writer<T> {
+	/// `None` once a write failed and closed it, or it finished.
 	track: Option<moq_json::snapshot::Producer<T>>,
 
 	/// The track the snapshot producer writes, for its newest group. The track is scale-less, so a
@@ -19,7 +16,7 @@ pub struct Track<T> {
 	inner: moq_net::track::Producer,
 }
 
-impl<T: serde::Serialize> Track<T> {
+impl<T: serde::Serialize> Writer<T> {
 	/// Create `name` on `broadcast`.
 	pub fn create(broadcast: &mut moq_net::broadcast::Producer, name: &str) -> crate::Result<Self> {
 		// Deltas compress against the snapshot in their group, and a joiner asks for a fresh group
@@ -53,7 +50,7 @@ impl<T: serde::Serialize> Track<T> {
 	///
 	/// Also restates the value in a fresh group when a joiner wants one. Reports are written every
 	/// interval, so checking here answers a joiner within one without a task of its own.
-	pub fn write(&mut self, value: &T) {
+	fn write(&mut self, value: &T) {
 		let Some(track) = &mut self.track else {
 			return;
 		};
@@ -85,7 +82,7 @@ impl<T: serde::Serialize> Track<T> {
 	}
 
 	/// Close the track with `err`, so subscribers read why the report ended.
-	pub fn abort(&mut self, err: moq_net::Error) {
+	fn abort(&mut self, err: moq_net::Error) {
 		if let Some(track) = self.track.take() {
 			let _ = track.abort(err);
 		}
@@ -93,14 +90,14 @@ impl<T: serde::Serialize> Track<T> {
 }
 
 /// An import's stats track: what each of its tracks has written, from its catalog's counters,
-/// the connection's transport, and any MPEG-TS sections.
-pub struct Stats {
-	tracks: Track<hang::stats::Snapshot<ts::stats::Report>>,
+/// the connection's transport, and the application's sections `X` beside them.
+pub struct Stats<X = ()> {
+	tracks: Writer<hang::stats::Snapshot<X>>,
 	renditions: std::sync::Arc<crate::stats::Registry<crate::stats::Sent>>,
 	started: kio::clock::Instant,
 }
 
-impl Stats {
+impl<X: serde::Serialize + Default> Stats<X> {
 	/// Create the stats track on `broadcast` and name it in `catalog`'s `stats` section.
 	///
 	/// Call it while an importer still holds its reservation, so the section rides the first
@@ -111,8 +108,8 @@ impl Stats {
 	) -> crate::Result<Self> {
 		let stats = Self::create(broadcast, catalog.sent.clone())?;
 		let mut catalog = catalog.clone();
-		let mut guard = catalog.modify(catalog.next_timestamp())?;
-		guard.stats = Some(hang::catalog::Stats::new(STATS_TRACK));
+		let mut guard = catalog.modify(None)?;
+		guard.stats = Some(hang::catalog::Stats::new(hang::stats::TRACK));
 		guard.commit()?;
 		Ok(stats)
 	}
@@ -122,35 +119,31 @@ impl Stats {
 		renditions: Arc<crate::stats::Registry<crate::stats::Sent>>,
 	) -> crate::Result<Self> {
 		Ok(Self {
-			tracks: Track::create(broadcast, STATS_TRACK)?,
+			tracks: Writer::create(broadcast, hang::stats::TRACK)?,
 			renditions,
 			started: kio::clock::now(),
 		})
 	}
 
-	fn snapshot(
-		&self,
-		mut transport: hang::stats::Transport,
-		sections: ts::stats::Report,
-	) -> hang::stats::Snapshot<ts::stats::Report> {
+	fn snapshot(&self, mut transport: hang::stats::Transport, ext: X) -> hang::stats::Snapshot<X> {
 		let mut snapshot = hang::stats::Snapshot::default();
 		transport.uptime = Some(self.started.elapsed());
 		snapshot.transport = transport;
 		snapshot.renditions = self.renditions.sent();
-		snapshot.ext = sections;
+		snapshot.ext = ext;
 		snapshot
 	}
 
-	/// Publish the current counters and transport sample when subscribed.
-	pub fn update(&mut self, transport: hang::stats::Transport, sections: ts::stats::Report) {
+	/// Publish the current counters, transport sample, and sections when subscribed.
+	pub fn update(&mut self, transport: hang::stats::Transport, ext: X) {
 		if self.tracks.wanted() {
-			self.tracks.write(&self.snapshot(transport, sections));
+			self.tracks.write(&self.snapshot(transport, ext));
 		}
 	}
 
 	/// Publish the final sample and finish the track for late subscribers.
-	pub fn finish(&mut self, transport: hang::stats::Transport, sections: ts::stats::Report) {
-		self.tracks.write(&self.snapshot(transport, sections));
+	pub fn finish(&mut self, transport: hang::stats::Transport, ext: X) {
+		self.tracks.write(&self.snapshot(transport, ext));
 		self.tracks.finish();
 	}
 	/// End the track with the import's failure, as its media tracks end.
@@ -188,7 +181,7 @@ impl Reports {
 			if stats.tracks.track.is_none() {
 				return false;
 			}
-			stats.update(transport.clone(), Default::default());
+			stats.update(transport.clone(), ());
 			true
 		});
 	}
@@ -217,7 +210,7 @@ pub(crate) struct Session {
 impl Session {
 	pub(crate) fn finish(&self) {
 		let transport = self.reports.0.lock().unwrap().transport.clone();
-		self.writer.lock().unwrap().finish(transport, Default::default());
+		self.writer.lock().unwrap().finish(transport, ());
 	}
 
 	pub(crate) fn abort(&self, err: moq_net::Error) {
@@ -271,7 +264,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_late_joiner_gets_a_fresh_report_group() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let mut report = Track::<serde_json::Value>::create(&mut broadcast, STATS_TRACK).unwrap();
+		let mut report = Writer::<serde_json::Value>::create(&mut broadcast, hang::stats::TRACK).unwrap();
 		let track = report.track.clone().unwrap();
 		let _early = track.consume();
 		for n in 0..100 {

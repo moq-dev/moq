@@ -5,9 +5,7 @@
 //! Each report is one compressed snapshot track, written about once a second while someone
 //! subscribes. See the hang draft's media statistics section for the wire.
 
-#[cfg(test)]
-use moq_mux::report::STATS_TRACK;
-use moq_mux::report::Track as ReportTrack;
+use moq_mux::report::Writer;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +18,7 @@ use moq_tokio::connection::Monitor;
 use tokio::io::AsyncWriteExt;
 
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
-const INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 
 /// Lines `export echo` queues for stdout before its readers wait for it to catch up.
 const LINES: usize = 64;
@@ -57,7 +55,8 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 		transport.rate = rate.map(moq_net::bandwidth::Rate::as_bps);
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
-		transport.age = stats.age;
+		// The session is driven on this runtime's clock, which stamped the sample.
+		transport.age = Some(kio::clock::Instant::now().saturating_duration_since(stats.at));
 		if matches!(direction, Direction::Send) {
 			transport.sent_bytes = stats.bytes_sent;
 		}
@@ -92,7 +91,7 @@ impl Sections {
 /// An import's stats track: what each of its tracks has written, from its catalog's counters,
 /// the connection's transport, and any MPEG-TS sections.
 pub struct Stats {
-	writer: moq_mux::report::Stats,
+	writer: moq_mux::report::Stats<ts::stats::Report>,
 	connection: Option<Monitor>,
 	sections: Sections,
 }
@@ -174,7 +173,7 @@ struct Feedback {
 	path: moq_net::Path,
 	// Held for the route: dropping it retracts the announcement.
 	_broadcast: moq_net::origin::Route,
-	tracks: ReportTrack<hang::echo::Snapshot<ts::stats::Report>>,
+	tracks: Writer<hang::echo::Snapshot<ts::stats::Report>>,
 }
 
 /// An export's solicited feedback: once its catalog carries an `echo` section, a
@@ -188,6 +187,8 @@ pub struct Echo {
 	format: CatalogFormat,
 	sections: Sections,
 	feedback: Option<Feedback>,
+	/// When the export started, which each snapshot's uptime counts from.
+	started: kio::clock::Instant,
 }
 
 impl Echo {
@@ -199,6 +200,7 @@ impl Echo {
 			format,
 			sections: Sections::default(),
 			feedback: None,
+			started: kio::clock::now(),
 		}
 	}
 
@@ -271,7 +273,7 @@ impl Echo {
 			.target
 			.origin
 			.route(path, moq_net::origin::RouteOptions::hidden())?;
-		let tracks = ReportTrack::create(&mut broadcast.broadcast().clone(), hang::echo::TRACK)?;
+		let tracks = Writer::create(&mut broadcast.broadcast().clone(), hang::echo::TRACK)?;
 		// A fresh identity, so a reader sees a replaced feedback broadcast as a restart.
 		broadcast.announce()?;
 		Ok(Feedback {
@@ -287,6 +289,7 @@ impl Echo {
 		};
 		let mut snapshot = hang::echo::Snapshot::default();
 		snapshot.transport = transport(self.target.connection.as_ref(), Direction::Receive);
+		snapshot.transport.uptime = Some(self.started.elapsed());
 		snapshot.renditions = self.source.stats();
 		snapshot.ext = self.sections.get();
 		feedback.tracks.update(&snapshot);
@@ -595,12 +598,13 @@ mod tests {
 	use super::*;
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
-	/// Patches that grow a report past `MAX_REPORT` end the read instead of growing the sink.
+	/// A report past `MAX_REPORT` is skipped instead of growing the sink, and the read resyncs at
+	/// the next in-cap snapshot.
 	#[tokio::test]
-	async fn a_report_past_the_cap_ends_the_read() {
+	async fn a_report_past_the_cap_is_skipped() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
-			.create_track(STATS_TRACK, None)
+			.create_track(hang::stats::TRACK, None)
 			.unwrap();
 		let mut read = reader(track.consume());
 		let mut report = moq_json::snapshot::Producer::<serde_json::Value>::new(track, Default::default());
@@ -610,7 +614,14 @@ mod tests {
 				moq_net::Timestamp::unscaled(0),
 			)
 			.unwrap();
-		assert!(matches!(read.next().await, Err(moq_json::Error::TooLarge(MAX_REPORT))));
+		assert!(futures::FutureExt::now_or_never(read.next()).is_none());
+
+		report.cut().unwrap();
+		report
+			.update(&serde_json::json!({ "ok": true }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+		let next = read.next().await.unwrap().unwrap();
+		assert_eq!(next.value, serde_json::json!({ "ok": true }));
 	}
 
 	/// A grade spans the time the reporter says its counters cover, over the connection's sent

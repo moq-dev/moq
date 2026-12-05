@@ -242,11 +242,6 @@ func (g *MetaGroup) Start() uint64 {
 	return g.inner.Start()
 }
 
-// Index is the index of the next frame this reader returns.
-func (g *MetaGroup) Index() uint64 {
-	return g.inner.Index()
-}
-
 // NextHeader returns the next frame's header, or (nil, nil) when the group ends.
 func (g *MetaGroup) NextHeader(ctx context.Context) (*FrameHeader, error) {
 	return bridge.Call(ctx, nil, g.inner.NextHeader)

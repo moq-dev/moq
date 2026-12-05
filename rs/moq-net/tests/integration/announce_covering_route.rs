@@ -97,7 +97,7 @@ async fn remote_lite_peer_hears_the_covering_route() {
 		"moq-lite-04",
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 	] {
 		assert_eq!(covering(Some(version)).await, expected, "{version}");
 	}
@@ -126,13 +126,13 @@ async fn relays_route_a_covering_claim_that_listings_omit() {
 	for version in [
 		"moq-lite-03",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
 		// lite-07 tells the claim at the scope's region, which the listing matches.
 		let (expect_listed, expect_covering): (&[&str], &[&str]) = match version {
-			"moq-lite-07-wip" => (
+			"moq-lite-07" => (
 				&["Start lobby.chat", "Start room/lobby.chat"],
 				&["Start lobby.chat", "Start room/lobby.chat"],
 			),
