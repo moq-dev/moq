@@ -165,9 +165,8 @@ mod tests {
 
 	/// Kill an identity the way a dropped publisher session does.
 	fn kill((route, bridge, catalog): Opus) {
-		let err = moq_net::Error::Transport("connection lost".into());
-		bridge.abort(err.clone());
-		catalog.abort(err);
+		drop(bridge);
+		drop(catalog);
 		drop(route);
 	}
 
@@ -225,8 +224,8 @@ mod tests {
 
 	/// A bare str0m WHEP viewer of `url`, an audio line alone: the task driving it, which ends
 	/// with the server's close, and each payload it receives, until the channel closes with that
-	/// task. Unlike [`Client::pull`], which aborts its output when the session ends, it keeps
-	/// everything that arrived.
+	/// task. Unlike [`Client::pull`], which drops its output tracks when the session ends, it
+	/// keeps everything that arrived.
 	async fn raw_view(
 		url: url::Url,
 	) -> (

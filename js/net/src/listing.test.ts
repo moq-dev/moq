@@ -93,7 +93,7 @@ test("a datagram track is listed until it ends", async () => {
 	const late = defined(broadcast.createDatagrams("late"));
 	expect(await tracks.drain()).toEqual(["+d:late"]);
 	early.finish();
-	late.abort(new Error("aborted"));
+	late.close();
 	expect(await tracks.drain()).toEqual(["~d:early", "-d:late"]);
 
 	// A name ended is free for a new track, listed afresh.
@@ -144,7 +144,7 @@ test("a track leaving the table is removed", async () => {
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+a", "+b", "synced"]);
 	broadcast.removeTrack("a");
-	b.abort(new Error("aborted"));
+	b.close();
 	expect(await tracks.drain()).toEqual(["-a", "-b"]);
 });
 

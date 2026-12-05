@@ -40,21 +40,15 @@ impl Client {
 	/// on `catalog`, until the session ends.
 	///
 	/// The catalog gets its first update once the session negotiates a track. The caller owns
-	/// the broadcast, so its announcement and any linger after the end are the caller's too.
-	/// Any end, clean or not, aborts the catalog and every track with its cause.
+	/// the broadcast and catalog, so its announcement, any linger after the end, and ending the
+	/// catalog are the caller's too. Any end, clean or not, drops every media track unfinished.
 	pub async fn pull(
 		&self,
 		url: Url,
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
 	) -> crate::Result<()> {
-		let result = whep::dial(self, url, broadcast.clone(), catalog.clone()).await;
-		// A dial that fails before its session runs leaves the catalog open; a session already
-		// aborted it with its cause, which this keeps.
-		if let Err(err) = &result {
-			catalog.clone().abort(moq_net::Error::Transport(err.to_string()));
-		}
-		result
+		whep::dial(self, url, broadcast.clone(), catalog.clone()).await
 	}
 
 	/// `client publish`: push the broadcast `source` resolved to a remote WHIP endpoint,
@@ -73,7 +67,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use moq_mux::catalog::Stream as _;
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {
@@ -94,10 +87,6 @@ mod tests {
 			.expect_err("dial a closed port");
 
 		assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
-		assert!(
-			catalog.consume().unwrap().next().await.is_err(),
-			"the failed dial aborts the catalog"
-		);
 		let printed = format!("{err} {err:?}");
 		for secret in ["jwt", "secret", "user:pass"] {
 			assert!(!printed.contains(secret), "error leaked {secret}: {printed}");

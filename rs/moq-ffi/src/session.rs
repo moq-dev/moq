@@ -1171,7 +1171,7 @@ impl MoqSession {
 
 	/// Request a draining close now; wait for its result with [`closed`](Self::closed).
 	///
-	/// Finish or abort live tracks first. The request survives disposal of this
+	/// Finish or close live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
 	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
 	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases

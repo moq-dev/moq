@@ -130,10 +130,6 @@ impl Stats {
 			self.sections.get(),
 		);
 	}
-
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.writer.abort(err);
-	}
 }
 
 /// An `export --echo` name: the one path segment a feedback broadcast is published at, before

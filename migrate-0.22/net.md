@@ -534,7 +534,7 @@ A moq-lite publisher sends held groups in the subscriber's order; lite-06 cannot
 #### Finishing a track or group returns a `Finished` handle ([#8276](https://github.com/moq-dev/moq/pull/8276))
 
 `group::Producer::finish` and `track::Producer::finish` take the producer by value and return `Result<group::Finished>` and `Result<track::Finished>`, where they took `&self` and returned `Result<()>`.
-A finished handle can still be read (`consume`) or aborted; a `track::Finished` can also create an older group below the end (`create_group`, `create_frame`), `subscribe`, and serve `requests()`. Call these on the returned handle where you called them on the producer after finishing.
+A finished handle can still be read (`consume`), and a `group::Finished` given up (`abort`); a `track::Finished` can also create an older group below the end (`create_group`, `create_frame`), `subscribe`, and serve `requests()`. Call these on the returned handle where you called them on the producer after finishing.
 `track::Finished` is `#[must_use]`: dropping the last handle releases the track, so new readers no longer find it. Hold it for as long as late readers should.
 A `track::Producer` is `Clone`: to finish while keeping a handle, finish a clone; the kept one refuses groups at or past the end with `Error::Closed`.
 
@@ -550,7 +550,7 @@ group.finish()?;
 #### `track::Producer::abort_unused` is gone ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
 `track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
-Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants it, the broadcast's live `requests()` handler is asked for the track again and its open groups end with `Error::Old`; with no handler, the reader still reads `Error::Dropped`.
+Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Unroutable` once its broadcast closed).
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
 #### A track's request handler serves runs of missed groups ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8017](https://github.com/moq-dev/moq/pull/8017), [#9228](https://github.com/moq-dev/moq/pull/9228))

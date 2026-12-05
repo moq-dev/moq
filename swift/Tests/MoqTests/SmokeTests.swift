@@ -875,8 +875,20 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// Released once unwanted, a track ends; a reader that joined since is served by the next
-    /// request for it.
+    /// Subscribe to `name`, returning the request it makes and the subscribe its answer completes.
+    private func requested(
+        _ broadcast: BroadcastProducer, _ requests: BroadcastRequests, _ name: String
+    ) async throws -> (TrackRequest, Task<TrackConsumer, Error>) {
+        let consumer = try broadcast.consume()
+        let subscribe = Task { try await consumer.subscribeTrack(name: name) }
+        let asked = try await requests.requestedTrack()
+        let request = try XCTUnwrap(asked)
+        XCTAssertEqual(try request.name, name)
+        return (request, subscribe)
+    }
+
+    /// Released once unwanted, a track ends; a reader of one a request served is served by the
+    /// next request for it.
     func testReleaseEndsAnOnDemandTrack() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
@@ -890,10 +902,18 @@ final class SmokeTests: XCTestCase {
             XCTFail("the watcher outlived its released track")
         } catch MoqError.Closed {}
 
-        var track: TrackProducer? = try broadcast.publishTrack(name: "status")
-        let demand = try track!.demand()
-        while try await demand.wantedChanged() {}
-        let late = try await broadcast.consume().subscribeTrack(name: "status")
+        // Published upfront, a track is never asked for again: its reader fails.
+        var upfront: TrackProducer? = try broadcast.publishTrack(name: "upfront")
+        let reader = try await broadcast.consume().subscribeTrack(name: "upfront")
+        upfront = nil
+        do {
+            _ = try await reader.readFrame()
+            XCTFail("a reader of a released upfront track read on")
+        } catch MoqError.Dropped {}
+
+        let (served, subscribe) = try await requested(broadcast, requests, "status")
+        var track: TrackProducer? = try served.accept()
+        let late = try await subscribe.value
         track = nil
 
         let nextRequest = try await requests.requestedTrack()
@@ -908,8 +928,8 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// A native encoder serves a track asked for again after its producer was released while
-    /// read, published with the same settings.
+    /// A native encoder serves a track asked for again after the producer serving its request
+    /// was released while read, given the same settings.
     func testNativeEncodersServeARenewal() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
@@ -917,9 +937,10 @@ final class SmokeTests: XCTestCase {
 
         let mic = Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1)
         let opus = Audio.EncoderOutput(codec: Audio.Codec.opus())
-        var audio: Audio.Producer? = try Audio.Producer(
-            catalog: catalog, input: mic, output: opus, track: "mic")
-        var late = try await broadcast.consume().subscribeTrack(name: "mic")
+        let (micRequest, micSubscribe) = try await requested(broadcast, requests, "mic")
+        var audio: Audio.Producer? = try Audio.Producer.requested(
+            catalog: catalog, request: micRequest, input: mic, output: opus)
+        var late = try await micSubscribe.value
         audio = nil
         let nextRequest = try await requests.requestedTrack()
 
@@ -939,9 +960,10 @@ final class SmokeTests: XCTestCase {
             format: .rgba(), width: 320, height: 240,
             framerate: Video.FrameRate(numerator: 30, denominator: 1))
         let h264 = Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software)
-        var video: Video.Producer? = try await Video.Producer(
-            catalog: catalog, input: camera, output: h264, track: "camera")
-        late = try await broadcast.consume().subscribeTrack(name: "camera")
+        let (cameraRequest, cameraSubscribe) = try await requested(broadcast, requests, "camera")
+        var video: Video.Producer? = try await Video.Producer.requested(
+            catalog: catalog, request: cameraRequest, input: camera, output: h264)
+        late = try await cameraSubscribe.value
         video = nil
         let renewal = try await requests.requestedTrack()
         request = try XCTUnwrap(renewal)
@@ -957,19 +979,16 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// A released typed producer hands a reader that joined since to the next request, like a
+    /// A released typed producer serving a request hands its reader to the next request, like a
     /// raw one.
     func testJsonReleaseServesALateReader() async throws {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
         let info = TrackInfo(maxAge: nil, timescale: 1_000_000)
+        let (served, subscribe) = try await requested(broadcast, requests, "events")
         var producer: Json.StreamProducer<String>? = try Json.StreamProducer<String>(
-            broadcast: broadcast, track: try broadcast.publishTrack(name: "events", info: info))
-        let demand = try producer!.demand()
-        while try await demand.wantedChanged() {}
-
-        let late = try Json.StreamConsumer<String>(
-            track: try await broadcast.consume().subscribeTrack(name: "events"))
+            broadcast: broadcast, track: try served.accept(info: info))
+        let late = try Json.StreamConsumer<String>(track: try await subscribe.value)
         producer = nil
 
         let nextRequest = try await requests.requestedTrack()

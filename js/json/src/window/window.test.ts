@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -313,6 +313,35 @@ test("a window refresh after an older edit waits for a later one", async () => {
 		[3, 30],
 		[1, 40],
 	]);
+});
+
+// Mirrors the snapshot producer: nobody awaits a refresh, so its failure stops publishing, releasing
+// the track so a reader waiting for the next group ends, and later edits and the finish report it.
+test("a failed window refresh releases the track and reports its cause", async () => {
+	const track = new Track.Producer("test").accept({
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(10));
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(20));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.push({ n: 2 }, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.pop(1, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	joiner.close();
 });
 
 test("a window refresh needs a ratio", async () => {
@@ -646,22 +675,6 @@ test("a finished window still reads but takes no edit", () => {
 	expect(() => producer.push({ n: 2 }, key())).toThrow("track is closed");
 });
 
-// Mirrors the Rust `aborting_a_finished_window_still_drains`: an abort after finish changes nothing a
-// reader sees, since every group finished, so one still draining gets the rest and the clean end.
-test("aborting a finished window still drains", async () => {
-	const track = new Track.Producer("test");
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
-	const producer = new Producer<Rec>({ track });
-	producer.push({ n: 0 }, key());
-	producer.push({ n: 1 }, key());
-	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
-
-	producer.finish();
-	producer.abort(new NetError.Stream(StreamCode.Cancel));
-	expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
-	expect(await consumer.next()).toBeUndefined();
-});
-
 test("range spans the oldest record to the next, on every layer", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
@@ -713,7 +726,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });

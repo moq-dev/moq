@@ -259,18 +259,16 @@ mod test {
 	}
 
 	#[tokio::test]
-	async fn a_lost_track_is_a_transport_error() {
+	async fn a_dropped_track_fails_the_consumer() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
 		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		drop(track);
 		assert!(matches!(
 			consumer.next().await,
-			Err(crate::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+			Err(crate::Error::Moq(moq_net::Error::Dropped))
 		));
 	}
 

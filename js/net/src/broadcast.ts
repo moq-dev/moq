@@ -129,7 +129,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
-		producer.abort(new NotFound(`datagram track ${name}`));
+		hooks.abortDatagrams(producer, new NotFound(`datagram track ${name}`));
 		return consumer;
 	}
 	const request = hooks.datagramRequest(producer, state.datagramPending);
@@ -254,7 +254,7 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 	if (!state.served) {
 		// Answer through the track rather than throwing, so a peer's subscribe is refused with
 		// the code instead of an unhandled error.
-		producer.abort(new NotFound(`track ${name}`));
+		hooks.abortTrack(producer, new NotFound(`track ${name}`));
 		return { producer, requested: false };
 	}
 

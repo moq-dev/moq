@@ -442,11 +442,6 @@ impl Derived {
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		Ok(self.producer.finish()?)
 	}
-
-	/// End the derivative catalog with `err`, keeping an earlier clean finish or error.
-	pub(crate) fn abort(&self, err: moq_net::Error) {
-		self.producer.clone().abort(err);
-	}
 }
 
 /// The source `sync.clock` the derivative first published under, which a later snapshot cannot move.

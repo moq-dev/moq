@@ -4032,11 +4032,9 @@ mod tests {
 			)
 		}
 
-		/// The publisher loses its session: the track fails.
+		/// The publisher drops the track unfinished, as when it loses its session.
 		fn cut(self) {
-			self.track
-				.abort(moq_net::Error::Transport("connection lost".into()))
-				.unwrap();
+			drop(self);
 		}
 
 		/// The track ends cleanly, staying retained while the handle lives.
@@ -4581,7 +4579,11 @@ mod tests {
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
 		let mut fill = async || loop {
-			let fill = requests.requested_fill().await.expect("the group is fetched again");
+			let fill = requests
+				.requested_fill()
+				.await
+				.expect("the group is fetched again")
+				.expect("a live track");
 			match fill.start().group {
 				0 => break fill.accept(0, timed()).unwrap().expect("a fresh copy"),
 				_ => others.push(fill),
@@ -4697,8 +4699,8 @@ mod tests {
 		test.listed("video0", 21).await;
 	}
 
-	// A publisher giving its track up mid-playlist with NotFound, as a retired transcode rung
-	// does, leaves each listed segment served or missing (a 404), never failed (a 500).
+	// A publisher dropping its track mid-playlist, as a retired transcode rung does, leaves each
+	// listed segment served or missing (a 404), never failed (a 500).
 	#[tokio::test(start_paused = true)]
 	async fn a_track_given_up_mid_playlist_answers_its_listed_segments_as_missing() {
 		let test = Groups::with(&["video0"], &[]);
@@ -4730,11 +4732,7 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		moq_net::fuzz::evict(lost);
-		video0
-			.track
-			.clone()
-			.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-			.unwrap();
+		drop(video0);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
 			match segment {

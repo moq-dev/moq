@@ -5,7 +5,7 @@ import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Origin, Path, Time, Track } from "@moq/net";
+import { Origin, Path, StreamCode, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
@@ -510,7 +510,7 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 
 	// The encoder wrote, then failed.
 	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
-	track.abort(new Error("encoder failed"));
+	track.close();
 	video.close();
 	await settle();
 
@@ -636,7 +636,7 @@ test("registering a sibling after an encoder failure keeps the network broadcast
 		await settle();
 		const track = video.track.peek();
 		if (!track) throw new Error("expected demanded video track");
-		track.abort(new Error("encoder failed"));
+		track.close();
 		await settle();
 		broadcast.audio("audio/new").config.set(audioConfig);
 		await settle();
@@ -806,7 +806,7 @@ test("a replacement track name is never reused, even one never served", async ()
 	const fail = async (name: string) => {
 		const sub = net.track(name).subscribe();
 		await settle();
-		video.track.peek()?.abort(new Error("encoder failed"));
+		video.track.peek()?.close();
 		video.close();
 		await settle();
 		sub.close();
@@ -1224,7 +1224,7 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
-	expect(track.closed.peek()).toBe(failure);
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
@@ -1238,16 +1238,15 @@ test("a failed rendition stays down until its failure clears", async () => {
 	broadcast.close();
 });
 
-// A producer may abort its track itself, which fails the rendition's slot the same way.
-test("aborting a rendition's track fails its slot", async () => {
-	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("aborted.hang") });
+// A producer may close its track unfinished itself, which fails the rendition's slot the same way.
+test("closing a rendition's track unfinished fails its slot", async () => {
+	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("closed.hang") });
 	const video = broadcast.video("video");
 	video.config.set(videoConfig);
 	await settle();
-	const failure = new Error("encoder failed");
-	video.track.peek()?.abort(failure);
+	video.track.peek()?.close();
 	await settle();
-	expect(video.slot.peek()?.error.peek()).toBe(failure);
+	expect(video.slot.peek()?.error.peek()).toMatchObject({ code: StreamCode.Cancel });
 
 	broadcast.close();
 });

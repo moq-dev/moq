@@ -280,7 +280,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		};
 	}
 
-	/// Close the open group and finish the track, or abort both with the cause when that fails.
+	/// Close the open group and finish the track, or give up the open group when that fails.
 	fn finish(&mut self) -> crate::Result<()> {
 		self.abort_writing();
 		let result: crate::Result<()> = (|| {
@@ -297,7 +297,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Ok(())
 		})();
 		if let Err(err) = result {
-			self.abort_track(err.reason());
+			self.give_up();
 			return Err(err);
 		}
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -310,18 +310,17 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		Ok(())
 	}
 
-	fn abort_track(&mut self, err: moq_net::Error) {
-		// A group closed by a cut is whole even if its successor never opens.
-		let held = match std::mem::take(&mut self.group) {
+	/// Give up the track's open group after a failure; the track drops unfinished with the importer.
+	fn give_up(&mut self) {
+		match std::mem::take(&mut self.group) {
+			// A group closed by a cut is whole even if its successor never opens.
 			Group::Closed { group, end } => {
 				let _ = finish_group(group, end, None);
-				Group::Empty
 			}
-			group => group,
-		};
-		// Hold an open group or frame until its track has propagated the abort.
-		let _ = self.track.clone().abort(err);
-		drop(held);
+			Group::Open { group, .. } => group.abort(),
+			Group::Writing { frame, .. } => frame.abort(),
+			Group::Empty => {}
+		}
 	}
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an importer about to drop it.
@@ -2051,7 +2050,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// [`Finished::failed`] lists.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		let failed = self.finish_in_place()?;
-		Ok(Finished { import: self, failed })
+		Ok(Finished { _import: self, failed })
 	}
 
 	/// Returns the text tracks that failed rather than ended.
@@ -2076,17 +2075,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			true => Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof)),
 			false => Ok(()),
 		};
-		// End every track even on refusal, keeping the first error. A track whose finish fails
-		// aborts with the cause, so none is left open. A text cue nothing ended fails only its own
-		// track, which is reported rather than failing the input.
+		// End every track even on refusal, keeping the first error. A text cue nothing ended fails
+		// only its own track, which is reported rather than failing the input, and dropped now so
+		// its readers see it end unfinished rather than wait on it.
 		let mut failed = Vec::new();
-		for track in self.text.values_mut() {
-			match track.finish() {
-				Ok(true) => failed.push(track.producer.name().to_string()),
-				Ok(false) => {}
-				Err(err) => result = result.and(Err(err)),
+		self.text.retain(|_, track| match track.finish() {
+			Ok(true) => {
+				failed.push(track.producer.name().to_string());
+				false
 			}
-		}
+			Ok(false) => true,
+			Err(err) => {
+				result = std::mem::replace(&mut result, Ok(())).and(Err(err));
+				true
+			}
+		});
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
@@ -2100,25 +2103,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
 		}
 		result.map(|()| failed)
-	}
-
-	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
-	/// cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		// The frames still being written are held through their tracks' aborts, which end their
-		// groups with `err` too.
-		let body = self.body.take();
-		for track in std::mem::take(&mut self.text).into_values() {
-			track.producer.abort(err.clone());
-		}
-		// Dropping each track's rendition retires its catalog entry.
-		for track in std::mem::take(&mut self.tracks).into_values() {
-			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => passthrough.abort_track(err.clone()));
-		}
-		drop(body);
 	}
 
 	/// Close the current group on every track, keying the groups after it at their own times: for
@@ -2234,7 +2218,7 @@ struct Deferred {
 }
 
 /// An fMP4 import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -2245,47 +2229,30 @@ struct Deferred {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
+	/// Held so the tracks stay published until this drops.
+	_import: Import<E>,
 	failed: Vec<String>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 	/// The tracks that failed instead of ending cleanly, by name: a text cue no later fragment
-	/// ended fails only its own track with [`Error::UnendedTextSample`](super::Error::UnendedTextSample).
+	/// ended ([`Error::UnendedTextSample`](super::Error::UnendedTextSample)) drops only its own
+	/// track unfinished.
 	pub fn failed(&self) -> &[String] {
 		&self.failed
-	}
-
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
 	}
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again, as when an HLS import replaces this init segment's importer.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort(&mut self.tracks);
 		}
-		for track in self.text.values_mut() {
-			match track.finish() {
-				Ok(true) => tracing::warn!(
-					track = track.producer.name(),
-					"a dropped fMP4 text track held an unended cue"
-				),
-				Ok(false) => {}
-				Err(err) => tracing::warn!(%err, "failed to end a dropped fMP4 text track"),
-			}
-		}
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
-			let ended = media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end());
+			media!(&mut track.output, _producer => {}, passthrough => passthrough.give_up());
 			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped fMP4 track");
-			}
 		}
 	}
 }
@@ -2821,7 +2788,7 @@ mod tests {
 	}
 
 	#[test]
-	fn an_abort_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
+	fn a_drop_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
 		use futures::FutureExt;
 
 		for successor in [None, Some(2_000)] {
@@ -2836,7 +2803,7 @@ mod tests {
 				// Its header was accepted, but no bytes opened the successor.
 				import.decode(&media_header(id, next, &[0], 64, Some(64))).unwrap();
 			}
-			import.abort(moq_net::Error::Transport("source failed".into()));
+			drop(import);
 			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
 			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_none());
 			assert_eq!(group.end(), Some(start(&consumer, 4_410)));
@@ -2844,7 +2811,7 @@ mod tests {
 	}
 
 	#[test]
-	fn abort_fails_an_open_or_writing_passthrough_group() {
+	fn a_drop_fails_an_open_or_writing_passthrough_group() {
 		use futures::FutureExt;
 
 		for bytes in [32, 64] {
@@ -2858,11 +2825,8 @@ mod tests {
 			} else {
 				assert!(group.read_frame().now_or_never().is_none());
 			}
-			import.abort(moq_net::Error::Transport("source failed".into()));
-			assert!(matches!(
-				group.read_frame().now_or_never(),
-				Some(Err(moq_net::Error::Transport(_)))
-			));
+			drop(import);
+			assert!(matches!(group.read_frame().now_or_never(), Some(Err(_))));
 			assert_eq!(group.end(), None);
 		}
 	}
