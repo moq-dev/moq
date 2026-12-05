@@ -222,3 +222,44 @@ fn handles_outliving_the_worker_fail() {
 	assert_eq!(tail, b"llo");
 	assert!(matches!(once(recv.read(&mut tail)), Poll::Ready(Err(_))));
 }
+
+/// A dial's driver is spawned while the dial is polled, so a worker that is not
+/// turning again holds it in its newly spawned queue, never polled. Dropping the
+/// worker drops that driver, which has to fail the connection rather than leave
+/// the handshake waiting on a loop that is gone.
+#[test]
+fn a_driver_that_never_ran_fails_its_handshake() {
+	use std::task::{Context, Poll, Waker};
+
+	let Some(worker) = worker() else { return };
+	let handle = worker.handle();
+	let client = quic::Endpoint::new(
+		quic::endpoint::Config::default(),
+		handle
+			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+			.expect("socket"),
+	)
+	.expect("client endpoint");
+	// Nobody answers, and the worker never turns to look.
+	let silent = UdpSocket::bind("127.0.0.1:0").expect("bind silent peer");
+
+	let config = dial_config();
+	let remote = silent.local_addr().expect("silent addr");
+	let mut dial = std::pin::pin!(client.connect(&config, remote, "localhost"));
+	let wakes = std::sync::Arc::new(Wakes::default());
+	let parked = Waker::from(wakes.clone());
+	assert!(
+		dial.as_mut().poll(&mut Context::from_waker(&parked)).is_pending(),
+		"the handshake cannot finish without a worker turn"
+	);
+
+	drop(worker);
+	assert!(
+		wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+		"the parked dial was never woken"
+	);
+	assert!(matches!(
+		dial.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+		Poll::Ready(Err(quic::Error::Io(_)))
+	));
+}

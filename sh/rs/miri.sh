@@ -71,10 +71,9 @@ pass() {
     esac
 }
 
-# Each moq-net test process recompiles moq-net under Miri first, about 45 seconds on the
-# Nightly runner before the test itself runs, so select only the modules holding the
-# unsafe: `path::tests` for `Path`'s inline buffer, not the safe `path::parts` and
-# `path::prefix` built on it.
+# Each moq-net test process recompiles moq-net under Miri first, so select the modules
+# holding the unsafe. `path::tests` exercises `Path`'s inline buffer, and
+# `model::group::prefetch` exercises the group reader's frame batch.
 # kuic-sock and moq-uring: the receive control-message walks, which the fuzz seeds drive
 # through every message kind and malformed end.
 pass '(package(kio) & not test(/^log::/)) | (package(moq-net) & (test(/^model::frame::/) | test(/^path::tests::/)))
@@ -82,7 +81,7 @@ pass '(package(kio) & not test(/^log::/)) | (package(moq-net) & (test(/^model::f
     | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))'
 
 MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-tree-borrows -Zmiri-ignore-leaks" \
-    pass '(package(kio) & test(/^log::/)) | (package(moq-net) & test(/^model::group::/))'
+    pass '(package(kio) & test(/^log::/)) | (package(moq-net) & test(/^model::group::prefetch::/))'
 
 if ((! ran)); then
     echo "rs: no test matched in either Miri pass" >&2

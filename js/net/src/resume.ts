@@ -1428,6 +1428,18 @@ class Reader implements ResumeSource {
 		return undefined;
 	}
 
+	// A frame's moq-timestamp Object ID follows from the group's content alone, so any copy that
+	// proves it gives the same answer: read from each copy's cached group, newest copy first,
+	// never mirrored, since a mirror replays every frame the group holds.
+	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined {
+		for (let at = this.#copies.length - 1; at >= 0; at--) {
+			const copy = this.#copies[at];
+			const id = copy && hooks.cachedTimedId(copy.sub, key, index, timescale);
+			if (id !== undefined) return id;
+		}
+		return undefined;
+	}
+
 	// A group a replaced copy delivered landed all the same, so every copy counts.
 	landed(start: bigint, end: bigint): Instant | undefined {
 		let landed: Instant | undefined;

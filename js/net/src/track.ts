@@ -172,8 +172,8 @@ export interface Info {
 	 *
 	 * A timed track declares its scale, such as {@link Timescale | Timescale.MILLI}, or
 	 * {@link Timescale | Timescale.MICRO} for media that needs sub-millisecond timing. Reported in
-	 * TRACK_INFO on Lite05+ and as the TIMESCALE property on moq-transport. A track received
-	 * without one (moq-lite before Lite05, or moq-transport without TIMESCALE) is untimed,
+	 * TRACK_INFO on Lite05+ and as the ID_TIMESCALE (0x40B70) property on moq-transport. A track
+	 * received without one (moq-lite before Lite05, or moq-transport without ID_TIMESCALE) is untimed,
 	 * and stays untimed when served onward.
 	 */
 	timescale: Timescale | null;
@@ -1008,6 +1008,7 @@ function removeKey(keys: bigint[], key: bigint): void {
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
+let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
 let cachedHolds: (producer: Producer, key: bigint, whole?: boolean) => boolean;
@@ -2082,6 +2083,10 @@ export class Producer {
 				if (arrived && (!landed || arrived.gt(landed))) landed = arrived;
 			}
 			return landed;
+		};
+		cachedSource = (producer, key) => {
+			const entry = producer.#cached.get(key);
+			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
 		};
 		cachedMirror = (producer, key, from) => {
 			const entry = producer.#cached.get(key);
@@ -6494,6 +6499,13 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.cachedGroup(key, from);
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
+		};
+		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
+			if (subscriber.#resume) return subscriber.#resume.cachedTimedId(key, index, timescale);
+			// The group itself, not a mirror of it: mirroring replays every frame it holds.
+			const producer = subscriber.#state.producer;
+			const group = producer && cachedSource(producer, key);
+			return group && hooks.groupSourceTimedId(group, index, timescale);
 		};
 		hooks.judgedGroup = (subscriber, key) => {
 			if (subscriber.#resume) return subscriber.#resume.judgedGroup(key);

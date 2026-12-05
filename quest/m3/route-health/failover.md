@@ -69,7 +69,7 @@ Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev
   when the standby is all it serves the track to.
 - Model the ordering between the two subscriptions before building the
   move. Use the `verify-failover` skill while it exists, then its
-  [code-level replacement](/quest/m4/formal-invariants/moq-net-resume-failover.md).
+  [code-level replacement](/quest/m3/formal-invariants/moq-net-resume-failover.md).
 - Measure the interruption for a clean close, a silent death, and a payload
   stall, against today's: about 0, the 10 s idle timeout, and never. During the
   silent-death measurement, evaluate whether wiring a session's

@@ -217,10 +217,12 @@ carry their data (`Phase::Connected { transport, version }`, `Phase::Disconnecte
 `Restart::Handoff` or `Redial`. `connection::Goaway` is `connection::Handover`, the type of
 `connect::Config::goaway`.
 
-#### Clients and servers name peers by node, and drop the origin shortcuts ([#8959](https://github.com/moq-dev/moq/pull/8959), [#8266](https://github.com/moq-dev/moq/pull/8266), [#8461](https://github.com/moq-dev/moq/pull/8461))
+#### Clients and servers name peers by node, and drop the origin shortcuts ([#8959](https://github.com/moq-dev/moq/pull/8959), [#8266](https://github.com/moq-dev/moq/pull/8266), [#8461](https://github.com/moq-dev/moq/pull/8461), [#9477](https://github.com/moq-dev/moq/pull/9477))
 
 - `Client::with_peer_hop(hop)` and `server::Request::with_peer_hop(hop)` are
-  `with_peer_node(node)`, taking a `NonZeroU64`; `Request::peer_hop()` is `peer_node()`.
+  `with_peer_node(node)`, taking a `moq_net::NodeId`; `Request::peer_hop()` is
+  `declared_node()`, returning `Option<moq_net::NodeId>`. The id the connection assigns
+  the peer is `Connection::peer_node()`.
 - `Client::with_origin(origin)` is removed: call
   `client.with_publisher(&origin).with_subscriber(origin)`.
 - `Server::serve_consume(origin)` and `Server::serve_both(publish, subscribe)` are removed.
@@ -417,8 +419,10 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
 
 `quic::Connection::send_datagram` returns `quic::datagram::Error { TooLarge, Unsupported,
 Connection }`, and `quic::send::Error` has no datagram variants. A lost connection is
-`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports it
-as `web::Error::Datagram`.
+`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports a
+session or application close as the close itself, `web::Error::Closed` (or `web::Error::Http3`
+for an HTTP/3 code naming no WebTransport code), and any other connection loss as
+`web::Error::Datagram`.
 
 #### Smaller removals ([#8247](https://github.com/moq-dev/moq/pull/8247), [#5843](https://github.com/moq-dev/moq/pull/5843))
 

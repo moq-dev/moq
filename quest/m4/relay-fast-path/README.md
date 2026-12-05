@@ -36,5 +36,5 @@ Execution order:
 
 - [Perf questline](/quest/m4/perf/README.md) - incremental relay perf quests, some of which fold into or retire after this epic's spike
 - [kio channel contention](/quest/m5/kio-channel-contention/README.md) - lock-wait baselines this epic builds on and supersedes `relay-per-thread` for
-- [Audit and simplify niche features in moq-net's model](/quest/m4/simplify-net-model.md) - complementary model simplification
+- [Audit and simplify niche features in moq-net's model](/quest/m3/simplify-net-model.md) - complementary model simplification
 - [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace drops below ~10k instr/frame
