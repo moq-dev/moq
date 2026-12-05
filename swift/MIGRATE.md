@@ -58,7 +58,7 @@ let client = try Client(tls: ClientTls(insecure: true), once: true)
 - `Transport` loses `.iroh` and gains `.webTransport` (`.quic` now means raw QUIC only), `.tls`, and `.unknown`.
 - A panic in a background task throws `.Task(reason:)` with the panic message, and other objects keep running.
 - `Request.reject(code:)` takes an application code only: 401 and 403 no longer mean unauthorized. Call `try await request.rejectUnauthorized()`.
-- `.Cancelled` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), reads as `.Protocol` with kind `.cancel`, and a cleanly closed session, `cancel(code: 0)` included, as `.Closed`. A NOT_FOUND or UNAUTHORIZED code from the peer reads as `.NotFound` or `.Unauthorized` instead of `.Protocol`.
+- `.Cancelled` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), reads as `.Protocol` with kind `.cancel`, and a cleanly closed session, `cancel(code: 0)` included, as `.Closed`. A NOT\_FOUND or UNAUTHORIZED code from the peer reads as `.NotFound` or `.Unauthorized` instead of `.Protocol`.
 
 ### Publishing goes through a `Route` or a `Claim`
 
@@ -111,11 +111,17 @@ Timestamps are required on every write. A track whose `TrackInfo.timescale` is `
 A group's key is its first frame's timestamp, in the track's timescale (the key itself on an untimed track), not a sequence counter.
 
 - `TrackProducer.appendGroup()` is `appendGroup(_ payload:timestamp:)`, which writes the first frame; a start at or before a group the track holds throws.
+
 - `TrackProducer.createGroup(sequence:)` is `createGroup(_ payload:timestamp:)` on the track's `requests()` handle, a `TrackRequests`; use `appendGroup` for groups that arrive in order. Groups below a created one that the track never produced stay owed while a `TrackRequests` handle lives, and are skipped once the last one is released.
+
 - `writeFrame(_:timestampUs:)` on a track or group is `writeFrame(_:timestamp:)`, with no default.
+
 - `GroupConsumer.sequence` and `GroupProducer.sequence` are `start`; `MediaGroupConsumer.sequence` is `Media.GroupConsumer.start`.
+
 - `fetchGroup(name:sequence:options:)` is `fetchGroup(name:start:options:)`.
+
 - `finish(at finalSequence:)` is `finish(at finalStart:)`.
+
 - `MediaProducer.seek(_:)` and `ContainerProducer.seek(_:)` are gone: write the next frame at its timestamp, and a group starts there.
 
 - `GroupProducer.abort(errorCode:)` is `abort()`, with no code: its readers end with a cancel (`.Protocol`, kind `.cancel`), and a reader still owed the group asks the track's requests for it again. Call `skip()` instead for a group that will never exist.

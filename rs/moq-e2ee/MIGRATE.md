@@ -75,7 +75,9 @@ Each group, and each run of `2^16` datagram timestamps, has its own key, so `Err
 Renames:
 
 - `track::Consumer` is now `track::Subscriber`; `track::Consumer` is the lazy handle `broadcast::Consumer::track` returns.
+
 - `group::Frame.plaintext` is `payload`, and a group's `sequence()` is `start()`.
+
 - `name()` is the semantic name on every handle; `physical()` is the name on the wire.
 
 - `track::Producer::abort` is gone: drop the producer to end its track unfinished, which readers see as a drop. To refuse with an error, reject a reserved or requested track before accepting it (`track::Request::reject`).

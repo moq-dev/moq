@@ -360,8 +360,11 @@ let track = broadcast.create_track(name, info).context("a live track holds the n
 
 `json::Snapshot::update` and `json::Stream::append` take `(&value, timestamp)`, a required `moq_net::Timestamp` on the broadcast clock, instead of `impl Into<moq_net::Timed<&T, Instant>>`. Every track in a broadcast shares that clock's epoch, so nothing stamps a write for you.
 Replace `update(&value)` and `update(Timed::from(&value).at(instant))` with `update(&value, at)`, taking `at` from `catalog.clock().now()` or `catalog.clock().capture(instant)?`.
+
 <!-- pending #10682 -->
+
 `catalog::Producer::json_snapshot` and `json_stream` refuse a track without a timescale with `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))`: create it with `moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)`.
+
 <!-- /pending -->
 
 ### JSON consumers return `Timed<T>` ([#5677](https://github.com/moq-dev/moq/pull/5677), [#7736](https://github.com/moq-dev/moq/pull/7736))

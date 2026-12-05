@@ -14,7 +14,7 @@ The generated async methods return `UniffiRustFuture<T>`, a `Future<T>` with `ca
 
 The Android build requires API 26 (Android 8.0): raise `minSdk` to 26.
 
-Apple builds are arm64 only: `moq_ffi` ships no Intel macOS or x86_64 iOS simulator library, and its build hook fails a build that includes `x86_64`, the default universal `flutter build macos --release` included. Set `EXCLUDED_ARCHS = x86_64` on the macOS Runner target (`macos/Runner/Configs/Release.xcconfig` and `Debug.xcconfig`), and build iOS simulator targets for the active arch only or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`, using an arm64 simulator.
+Apple builds are arm64 only: `moq_ffi` ships no Intel macOS or x86\_64 iOS simulator library, and its build hook fails a build that includes `x86_64`, the default universal `flutter build macos --release` included. Set `EXCLUDED_ARCHS = x86_64` on the macOS Runner target (`macos/Runner/Configs/Release.xcconfig` and `Debug.xcconfig`), and build iOS simulator targets for the active arch only or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`, using an arm64 simulator.
 
 ### `Moq.connect` takes nested options
 
@@ -57,7 +57,7 @@ A value the native side cannot use throws `ConfigMoqException`, a bad bind addre
 - `Transport` loses `iroh` and gains `webTransport` (`quic` now means raw QUIC only), `tls`, and `unknown`.
 - A panic in a background task throws `TaskMoqException`, and other objects keep running. A call on a request after `accept` or `reject` throws `AlreadyRespondedMoqException`.
 - New: `e.isAuth`, `e.isShutdown`, and `e.retry`.
-- `CancelledMoqException` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), throws a `ProtocolMoqException` whose `details.kind` is `ProtocolKind.cancel`, and a cleanly closed session, `cancel(code: 0)` included, throws `ClosedMoqException`. A NOT_FOUND or UNAUTHORIZED code from the peer throws `NotFoundMoqException` or `UnauthorizedMoqException` instead of `ProtocolMoqException`.
+- `CancelledMoqException` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), throws a `ProtocolMoqException` whose `details.kind` is `ProtocolKind.cancel`, and a cleanly closed session, `cancel(code: 0)` included, throws `ClosedMoqException`. A NOT\_FOUND or UNAUTHORIZED code from the peer throws `NotFoundMoqException` or `UnauthorizedMoqException` instead of `ProtocolMoqException`.
 
 ### Publishing goes through a route
 

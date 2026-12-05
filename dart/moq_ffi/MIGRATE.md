@@ -4,7 +4,7 @@
 
 ### Apple builds are arm64 only ([#10302](https://github.com/moq-dev/moq/pull/10302))
 
-The package ships no native library for Intel Macs (`x86_64-apple-darwin`) or the x86_64 iOS simulator (`x86_64-apple-ios`), and its build hook fails a build that includes `x86_64` with an unsupported-architecture error. That includes the default `flutter build macos --release`, which is universal, and simulator builds with `ONLY_ACTIVE_ARCH=NO`. Set `EXCLUDED_ARCHS = x86_64` on the macOS Runner target (`macos/Runner/Configs/Release.xcconfig` and `Debug.xcconfig`); for iOS simulator builds, build only the active arch or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`, and use an arm64 simulator. Intel Macs are no longer a supported build or run target.
+The package ships no native library for Intel Macs (`x86_64-apple-darwin`) or the x86\_64 iOS simulator (`x86_64-apple-ios`), and its build hook fails a build that includes `x86_64` with an unsupported-architecture error. That includes the default `flutter build macos --release`, which is universal, and simulator builds with `ONLY_ACTIVE_ARCH=NO`. Set `EXCLUDED_ARCHS = x86_64` on the macOS Runner target (`macos/Runner/Configs/Release.xcconfig` and `Debug.xcconfig`); for iOS simulator builds, build only the active arch or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`, and use an arm64 simulator. Intel Macs are no longer a supported build or run target.
 
 ### Android requires API 26 ([#9908](https://github.com/moq-dev/moq/pull/9908))
 

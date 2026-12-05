@@ -70,7 +70,7 @@ server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "[::]:4443", TLS: moq.Serv
 - `TransportIroh` is gone; new: `TransportWebTransport` (`TransportQUIC` now means raw QUIC only), `TransportTLS` (a TLS stream link reports it instead of `TransportTCP`), and `TransportUnknown`.
 - A panic in a background task returns `ErrTask` with the panic message, and other objects keep running.
 - A call on a track, broadcast, or datagram request after `Accept` or `Reject` returns `ErrAlreadyResponded`.
-- `ErrCancelled` now means only that you cancelled that handle or its ctx yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `Abort()` included), is an `ErrProtocol` whose `ProtocolErrorOf` kind is `ProtocolKindCancel`, and a cleanly closed session, `Cancel(0)` included, returns `ErrClosed` from `Closed` and `Client.Close`. A NOT_FOUND or UNAUTHORIZED code from the peer returns `ErrNotFound` or `ErrUnauthorized` instead of `ErrProtocol`.
+- `ErrCancelled` now means only that you cancelled that handle or its ctx yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `Abort()` included), is an `ErrProtocol` whose `ProtocolErrorOf` kind is `ProtocolKindCancel`, and a cleanly closed session, `Cancel(0)` included, returns `ErrClosed` from `Closed` and `Client.Close`. A NOT\_FOUND or UNAUTHORIZED code from the peer returns `ErrNotFound` or `ErrUnauthorized` instead of `ErrProtocol`.
 
 ### Publishing goes through a `Route`
 
