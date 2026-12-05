@@ -4357,6 +4357,11 @@ export class Subscriber {
 		if (this.#resume) return this.#resume.joinStart(placed, budget, vouch);
 		const producer = this.#state.producer;
 		if (producer === undefined || timeAnchors(producer).answersJoins) return placed;
+		return this.#skipStale(producer, placed, budget, vouch, undefined);
+	}
+
+	// The walk `#joinStart` and `#ownJoinStart` share, below `cap` when given.
+	#skipStale(producer: Producer, placed: bigint, budget: number, vouch: boolean, cap: bigint | undefined): bigint {
 		const whole = this.#drift(WHOLE);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		const received = receivedCopy(producer);
@@ -4365,6 +4370,7 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		for (let i = timelineIndex(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
+			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
 			if (received && !this.#state.drops.givenUp(from, group.start, budget)) break;
@@ -4399,25 +4405,17 @@ export class Subscriber {
 		return from;
 	}
 
-	// One past the newest group held in `[placed, cap)` that `budget` milliseconds leave stale, or
-	// `placed` when none is: a live join under `budget` owes nothing at or below it, while a group
-	// still in flight above it, which a newer group's stream beat here, may arrive fresh. Unlike
-	// `#freshStart` it reads this copy whether or not its upstream answers joins, since it only
-	// raises a start the caller already holds. Mirrors the Rust `TrackState::stale_end`.
-	#staleEnd(placed: bigint, budget: number, cap: bigint): bigint {
-		if (this.#resume) return this.#resume.staleEnd(placed, budget, cap);
-		if (this.#state.producer === undefined) return placed;
-		const whole = this.#drift(WHOLE, cap);
-		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
-		const timeline = this.#state.timeline;
-		for (let i = timelineIndex(timeline, cap) - 1; i >= 0; i--) {
-			const group = timeline[i];
-			if (group.start < placed) break;
-			// An aborted group cannot start a join.
-			if (hooks.groupFailed(group)) continue;
-			if (this.#staleAt(group.start, drift)) return group.start + 1n;
-		}
-		return placed;
+	// Where a live join under `budget` milliseconds placed at `placed` may start below `cap`, the
+	// first group out: past each group held from there that `budget` leaves stale, once every key
+	// below it is given up for the reader, since a group still on its way there may be fresh. The
+	// walk of `#joinStart`, on a copy whose upstream answers joins too: a reader whose wire cannot
+	// carry that answer (before lite-07) places its own start, which this only raises. Mirrors the
+	// Rust `TrackState::own_join_start`.
+	#ownJoinStart(placed: bigint, budget: number, cap: bigint): bigint {
+		if (this.#resume) return this.#resume.ownJoinStart(placed, budget, cap);
+		const producer = this.#state.producer;
+		if (producer === undefined) return placed;
+		return this.#skipStale(producer, placed, budget, false, cap);
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
@@ -6302,7 +6300,7 @@ export class Subscriber {
 		};
 		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
-		hooks.staleEnd = (subscriber, placed, budget, cap) => subscriber.#staleEnd(placed, budget, cap);
+		hooks.ownJoinStart = (subscriber, placed, budget, cap) => subscriber.#ownJoinStart(placed, budget, cap);
 		hooks.nextSettledDrop = (subscriber, start, end) => subscriber.#nextSettledDrop(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);

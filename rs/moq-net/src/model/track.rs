@@ -3439,23 +3439,7 @@ impl TrackState {
 		if self.joins_answered() {
 			return placed;
 		}
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL);
-		let received = self.anchors.received();
-		let mut from = match self.start {
-			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
-			_ => placed,
-		};
-		for (&key, _) in self.walked(from..) {
-			if received && !self.given_up_for(from..key, budget) {
-				break;
-			}
-			if !self.is_stale(key, &edge, budget) {
-				return key;
-			}
-			from = key.saturating_add(1);
-		}
-		from
+		self.skip_stale(placed, budget, None)
 	}
 
 	/// The first group held from `placed` up that `budget` leaves fresh, past every one stale:
@@ -3482,17 +3466,35 @@ impl TrackState {
 		from
 	}
 
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, or `placed`
-	/// when none is: a live join under `budget` owes nothing at or below it, while a group still
-	/// in flight above it, which a newer group's stream beat here, may arrive fresh. Unlike
-	/// [`Self::fresh_start`] it reads this copy whether or not its upstream answers joins, since
-	/// it only raises a start the caller already holds.
-	fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
+	/// Where a live join under `budget` placed at `placed` may start below `cap`, the first group
+	/// out: past each group held from there that `budget` leaves stale, once every key below it
+	/// is given up for the reader, since a group still on its way there may be fresh. The walk
+	/// of [`Self::join_start`], on a copy whose upstream answers joins too: a reader whose wire
+	/// cannot carry that answer (before lite-07) places its own start, which this only raises.
+	fn own_join_start(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
+		self.skip_stale(placed, budget, Some(cap))
+	}
+
+	/// The walk [`Self::join_start`] and [`Self::own_join_start`] share, below `cap` when given.
+	fn skip_stale(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL.below(Some(cap)));
-		(self.walked(placed..cap.max(placed)).rev())
-			.find(|(key, _)| self.is_stale(**key, &edge, budget))
-			.map_or(placed, |(key, _)| key.saturating_add(1))
+		let edge = self.drift_edge(&Servable::ALL);
+		let received = self.anchors.received();
+		let mut from = match self.start {
+			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
+			_ => placed,
+		};
+		let end = cap.unwrap_or(u64::MAX);
+		for (&key, _) in self.walked(from..end.max(from)) {
+			if received && !self.given_up_for(from..key, budget) {
+				break;
+			}
+			if !self.is_stale(key, &edge, budget) {
+				return key;
+			}
+			from = key.saturating_add(1);
+		}
+		from
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
@@ -9942,14 +9944,14 @@ impl Consumer {
 		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
 	}
 
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, on the copy
-	/// this handle reads; see [`TrackState::stale_end`].
+	/// Where a live join placed at `placed` may start below `cap` under `budget`, on the copy
+	/// this handle reads; see [`TrackState::own_join_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
+	fn own_join_start(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
 		if let Some(serving) = self.serving() {
-			return serving.stale_end(placed, budget, cap);
+			return serving.own_join_start(placed, budget, cap);
 		}
-		self.with_state(|state| state.map_or(placed, |state| state.read().stale_end(placed, budget, cap)))
+		self.with_state(|state| state.map_or(placed, |state| state.read().own_join_start(placed, budget, cap)))
 	}
 
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
@@ -15847,16 +15849,16 @@ impl Subscriber {
 		}
 	}
 
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, read on the
-	/// copy this subscriber reads; see [`TrackState::stale_end`].
+	/// Where a live join placed at `placed` may start below `cap` under `budget`, read on the
+	/// copy this subscriber reads; see [`TrackState::own_join_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
+	pub(crate) fn own_join_start(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().stale_end(placed, budget, cap),
+			Inner::Plain(cursor) => cursor.state.read().own_join_start(placed, budget, cap),
 			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
 				Some(routes) => routes
 					.serving()
-					.map_or(placed, |copy| copy.stale_end(placed, budget, cap)),
+					.map_or(placed, |copy| copy.own_join_start(placed, budget, cap)),
 				None => placed,
 			},
 		}

@@ -2617,13 +2617,14 @@ export class Publisher {
 					// Before lite-07 a live join with a bounded budget owes nothing that budget leaves
 					// stale: where a relay's copy started its feed may be long ago, and would owe every
 					// drop above, two per group on a key-sparse track (a lite-07 publisher's timestamp
-					// keys). So the feed start rises past the newest group held that the budget leaves
-					// stale, keeping a group still in flight above it. An unbounded join reads all the
-					// copy vouches for, so the feed start stands. Mirrors the Rust `TrackRun::start`.
+					// keys). So the feed start rises past each group held that the budget leaves stale,
+					// while every key below is given up, as a join the copy places would: a group still in
+					// flight below stays owed. An unbounded join reads all the copy vouches for, so the
+					// feed start stands. Mirrors the Rust `TrackRun::start`.
 					const liveJoin = resolvesStart(this.version) && bounds.startGroup === undefined;
 					const feed =
 						liveJoin && maxDelay !== null && source !== undefined
-							? hooks.staleEnd(track, source, maxDelay, group.start)
+							? hooks.ownJoinStart(track, source, maxDelay, group.start)
 							: source;
 					// A group given up, or held and not servable, cannot be where the feed starts.
 					const from = hooks.deliveryStart(track, {
