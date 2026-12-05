@@ -132,7 +132,7 @@ function source() {
 
 // A lite-07 session pulling from `origin`: the client's transport and its copy of the broadcast.
 async function copyOf(origin: OriginProducer) {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
 		acceptSession({ transport: pair.server, url, publish: origin.consume() }),

@@ -74,7 +74,7 @@ RERUN="$(harness_env TSC_DURATION TSC_BITRATE TSC_PORT TSC_PROFILE TSC_SEED MOQ_
 
 # Seamless session replacement needs the publisher's identity on the wire. Keep this
 # opt-in local to the validation rig; replacement without one is tested as refusal.
-VERSION=moq-lite-07-wip
+VERSION=moq-lite-07
 
 SOURCE=""       # real capture to publish instead of a generated clip
 ANALYZE_ONLY="" # existing TS to analyze without a round-trip

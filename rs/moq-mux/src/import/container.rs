@@ -158,6 +158,15 @@ pub struct Finished<E: crate::container::ts::Catalog = ()> {
 }
 
 impl<E: crate::container::ts::Catalog> Finished<E> {
+	/// The tracks that failed on their own instead of ending cleanly, by name; see
+	/// [`fmp4::Finished::failed`](crate::container::fmp4::Finished::failed).
+	pub fn failed(&self) -> &[String] {
+		match &self.inner {
+			FinishedImpl::Fmp4(finished) => finished.failed(),
+			FinishedImpl::Mp4(_) | FinishedImpl::Mkv(_) | FinishedImpl::Ts(_) | FinishedImpl::Flv(_) => &[],
+		}
+	}
+
 	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
 	/// every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {

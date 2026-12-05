@@ -117,6 +117,9 @@ pub struct Export<S: Stream> {
 	/// fragment. Each track's own numbers still ascend within the shared sequence, which
 	/// is what CMAF asks for.
 	sequence_number: u32,
+
+	/// The samples each track has handed to the caller.
+	stats: super::stats::Export,
 }
 
 /// Where the catalog subscription stands.
@@ -139,15 +142,12 @@ enum Init {
 	/// Fragments cut before the init segment, written right after it in the order they were cut,
 	/// and the [`INIT_WAIT`] deadline, armed at the first frame any source reads.
 	Waiting {
-		queued: VecDeque<(String, Fragment)>,
+		queued: VecDeque<Cut>,
 		deadline: Option<Box<kio::clock::Sleep>>,
 	},
 	/// `first_late` is the first track id the init does not declare, and `queued` the
 	/// fragments cut while it waited, still to go out.
-	Written {
-		first_late: u32,
-		queued: VecDeque<Fragment>,
-	},
+	Written { first_late: u32, queued: VecDeque<Cut> },
 }
 
 impl Init {
@@ -171,13 +171,20 @@ impl Init {
 	/// The init segment went out, declaring every track id below `first_late`.
 	fn write(&mut self, first_late: u32) {
 		if let Init::Waiting { queued, .. } = self {
-			let queued = std::mem::take(queued)
-				.into_iter()
-				.map(|(_, fragment)| fragment)
-				.collect();
+			let queued = std::mem::take(queued);
 			*self = Init::Written { first_late, queued };
 		}
 	}
+}
+
+/// A fragment cut from one track's run of samples, on its way to the caller.
+struct Cut {
+	/// The rendition the samples were read from.
+	name: String,
+	track_id: u32,
+	/// The samples the fragment carries.
+	samples: u64,
+	fragment: Fragment,
 }
 
 /// One emitted CMAF chunk: the init segment, then media fragments.
@@ -737,6 +744,7 @@ impl<S: Stream> Export<S> {
 			late: false,
 			next_track_id: 1,
 			sequence_number: 1,
+			stats: Default::default(),
 		}
 	}
 
@@ -744,7 +752,9 @@ impl<S: Stream> Export<S> {
 	/// starts, and [`Delay::max`] how late a group may fall before it is skipped.
 	///
 	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
-	/// Defaults to zero for both (start at the live edge, skip aggressively).
+	/// Defaults to a zero max with min unset, which starts at the live edge and skips
+	/// aggressively. An unset min starts as far back as the max reaches, so a nonzero max
+	/// alone starts up to that far behind the live edge; set the min too to start nearer.
 	pub fn with_delay(mut self, delay: Delay) -> Self {
 		self.delay = delay;
 		self
@@ -790,6 +800,12 @@ impl<S: Stream> Export<S> {
 		for track in self.tracks.values_mut() {
 			track.phase = Phase::Stopped;
 		}
+	}
+
+	/// The samples each track has written so far, counting only fragments already returned.
+	/// Cheap enough to poll per chunk.
+	pub fn stats(&self) -> super::stats::Export {
+		self.stats.clone()
 	}
 
 	/// The `trak` and `trex` declaring `track_id`, once the track could be described.
@@ -951,9 +967,9 @@ impl<S: Stream> Export<S> {
 					return Poll::Ready(Err(Error::TrackUndescribed(self.undescribed()).into()));
 				}
 			} else if let Init::Written { queued, .. } = &mut self.init
-				&& let Some(fragment) = queued.pop_front()
+				&& let Some(cut) = queued.pop_front()
 			{
-				return Poll::Ready(Ok(Some(Chunk::Fragment(fragment))));
+				return Poll::Ready(Ok(Some(self.write(cut))));
 			}
 
 			// 4. A closed group is complete even when the track remains live. Emit it
@@ -961,8 +977,8 @@ impl<S: Stream> Export<S> {
 			if let Some(name) = self.completed_fragment() {
 				let track = self.tracks.get_mut(&name).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
-				if let Some(chunk) = self.deliver(name, fragment) {
+				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -987,13 +1003,13 @@ impl<S: Stream> Export<S> {
 				let frame = track.pending.take().unwrap();
 				// A zero cap emits one sample at a time. Unknown video duration still
 				// needs a successor timestamp or endpoint before it can be encoded.
-				let fragment = if frag == Some(Duration::ZERO) {
+				let cut = if frag == Some(Duration::ZERO) {
 					if let Some(batch) = track.buffer.take() {
 						// A catalog change can leave buffered frames behind. Drain them
 						// first and retry this frame on the next poll.
-						let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+						let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
 						track.pending = Some(frame);
-						fragment
+						cut
 					} else if track.is_video && frame.duration.is_none() {
 						track.buffer.push(frame);
 						continue;
@@ -1006,16 +1022,16 @@ impl<S: Stream> Export<S> {
 					}
 				} else if should_flush(&track.buffer, &frame, frag) {
 					let batch = track.buffer.take().unwrap();
-					let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+					let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
 					// The flushed run is done; the incoming frame opens the next buffer.
 					track.buffer.push(frame);
-					fragment
+					cut
 				} else {
 					track.buffer.push(frame);
 					// Frame appended to buffer; go round again to look for more work or a flush.
 					continue;
 				};
-				if let Some(chunk) = self.deliver(name, fragment) {
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -1038,8 +1054,8 @@ impl<S: Stream> Export<S> {
 			if let Some(name) = flushable {
 				let track = self.tracks.get_mut(&name).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let fragment = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
-				if let Some(chunk) = self.deliver(name, fragment) {
+				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
 				continue;
@@ -1059,14 +1075,22 @@ impl<S: Stream> Export<S> {
 
 	/// Hand a fragment to the caller, or queue it behind the init segment that has yet
 	/// to go out.
-	fn deliver(&mut self, name: String, fragment: Fragment) -> Option<Chunk> {
+	fn deliver(&mut self, cut: Cut) -> Option<Chunk> {
 		match &mut self.init {
-			Init::Written { .. } => Some(Chunk::Fragment(fragment)),
+			Init::Written { .. } => Some(self.write(cut)),
 			Init::Waiting { queued, .. } => {
-				queued.push_back((name, fragment));
+				queued.push_back(cut);
 				None
 			}
 		}
+	}
+
+	/// Hand a fragment to the caller, counting its samples as written.
+	fn write(&mut self, cut: Cut) -> Chunk {
+		let row = self.stats.tracks.entry(cut.track_id).or_default();
+		row.rendition = cut.name;
+		row.samples += cut.samples;
+		Chunk::Fragment(cut.fragment)
 	}
 
 	/// The renditions holding up the init segment, by name.
@@ -1157,7 +1181,7 @@ impl<S: Stream> Export<S> {
 			// Before the init nothing of a moved rendition went out, so it starts over as a new one.
 			if moved && let Init::Waiting { queued, .. } = &mut self.init {
 				self.tracks.remove(&name);
-				queued.retain(|(queued, _)| *queued != name);
+				queued.retain(|cut| cut.name != name);
 			}
 			match self.tracks.get_mut(&name) {
 				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(&name, config)?,
@@ -1215,7 +1239,7 @@ impl<S: Stream> Export<S> {
 			}
 			Init::Waiting { queued, .. } => {
 				self.tracks.retain(|name, _| active.contains(name));
-				queued.retain(|(name, _)| active.contains(name));
+				queued.retain(|cut| active.contains(&cut.name));
 			}
 		}
 		self.retired.retain(|name| listed.contains(name));
@@ -1327,12 +1351,9 @@ impl<S: Stream> Export<S> {
 			let buffered = track.buffer.batch().into_iter().flat_map(|batch| &batch.frames);
 			buffered.chain(&track.pending)
 		});
-		let queued = match &self.init {
-			Init::Waiting { queued, .. } => queued.iter().map(|(_, fragment)| fragment).collect::<Vec<_>>(),
-			Init::Written { queued, .. } => queued.iter().collect(),
-		};
+		let (Init::Waiting { queued, .. } | Init::Written { queued, .. }) = &self.init;
 		frames.map(|frame| frame.payload.len()).sum::<usize>()
-			+ queued.iter().map(|fragment| fragment.data.len()).sum::<usize>()
+			+ queued.iter().map(|cut| cut.fragment.data.len()).sum::<usize>()
 	}
 
 	/// True once every track can be described, so the merged init segment can be built.
@@ -1490,7 +1511,7 @@ fn emit_fragment(
 	sequence_number: &mut u32,
 	batch: Batch,
 	successor: Option<&Frame>,
-) -> Result<Fragment> {
+) -> Result<Cut> {
 	let Batch {
 		mut frames,
 		independent,
@@ -1523,11 +1544,17 @@ fn emit_fragment(
 	};
 	infer_missing_durations(&mut frames, successor, track.default_frame, timescale, run)?;
 	let duration = fragment_duration(&frames, track.default_frame, timescale)?;
+	let samples = frames.len() as u64;
 	let data = encode_fragment(track, sequence_number, frames, independent)?;
-	Ok(Fragment {
-		data,
-		independent,
-		duration,
+	Ok(Cut {
+		name: name.to_string(),
+		track_id: track.track_id,
+		samples,
+		fragment: Fragment {
+			data,
+			independent,
+			duration,
+		},
 	})
 }
 

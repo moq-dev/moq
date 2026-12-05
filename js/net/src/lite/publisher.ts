@@ -63,9 +63,8 @@ import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
-import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
-import { Probe } from "./probe.ts";
+import { Probe, probeBitrate } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
@@ -102,7 +101,6 @@ import {
 	hasCompression,
 	hasDatagrams,
 	hasDatagramTracks,
-	hasEndError,
 	hasGroupEnd,
 	hasLargest,
 	hasLengthFirst,
@@ -259,10 +257,8 @@ function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage 
 /** A track's cached TRACK_INFO, and the request behind it while requesters hold it. */
 interface TrackInfoEntry {
 	info: Promise<TrackInfoMessage>;
-	/** The requesters holding the request: open TRACK streams, and FETCHes awaiting the answer. */
+	/** The requesters holding the request: open TRACK streams. */
 	holders: number;
-	/** Whether the application answered, so a FETCH can reuse it after the request is let go. */
-	answered: boolean;
 	/** Lets the request go once its last holder leaves, abandoning it if still unanswered. */
 	release: AbortController;
 }
@@ -381,26 +377,6 @@ function frameRange(bounds: FrameBounds, key: bigint): { start: number; end?: nu
 		end: bounds.endGroup === key ? bounds.endFrame : undefined,
 	};
 }
-
-/** What serving one group needs beyond the group itself. */
-type ServeGroup = {
-	/** The Subscribe ID the GROUP message references. */
-	sub: bigint;
-	/** How every frame is stamped, or undefined to send no timestamps. */
-	stamp: Stamp | undefined;
-	/** Whether to serve stored slices with their declared plain sizes. */
-	compress: boolean;
-	/** First frame to send; anything below it was excluded by the subscription. */
-	start: number;
-	/** Last frame to send (inclusive), or undefined for the rest of the group. */
-	end?: number;
-};
-
-/** What serving fetched frames needs beyond the group and destination stream. */
-type ServeFetch = Omit<ServeGroup, "sub"> & {
-	/** Why to stop writing the group, which a write parked on flow control races. */
-	givenUp: GivenUp;
-};
 
 /** What the serving loop takes from the subscribe stream instead of serving a group. */
 type Control =
@@ -937,7 +913,7 @@ function cursorFloor(version: Version, startGroup: bigint | undefined, latest: b
 export class Publisher {
 	#withdrawal = new Withdrawal();
 
-	// Served SUBSCRIBE, FETCH, and TRACK requests, from dispatch until they end, which a
+	// Served SUBSCRIBE, DATAGRAMS, and TRACK requests, from dispatch until they end, which a
 	// draining close waits for.
 	#owed = new Set<Promise<void>>();
 
@@ -1651,137 +1627,6 @@ export class Publisher {
 	}
 
 	/**
-	 * Handles a FETCH stream by serving one group as bare frame records (lite-05+).
-	 *
-	 * @internal
-	 */
-	async runFetch(msg: Fetch, stream: Stream) {
-		if (!hasTrackStream(this.version)) {
-			stream.writer.reset(new Error("fetch requires moq-lite-05 or newer"));
-			return;
-		}
-		// Like a subscription, the fetch holds its watch until the last frame: a group can stay
-		// open as long as its track, so a check at accept alone would keep serving after a shrink.
-		const revoked = unauthorized(msg.broadcast);
-		let fetched: group.Consumer | undefined;
-		const watch = this.#gate.watch(msg.broadcast, () => {
-			console.debug(`fetch revoked: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
-			if (fetched) hooks.releaseGroupReader(fetched, revoked);
-			stream.abort(revoked);
-		});
-		try {
-			await this.#serveFetch(msg, stream, watch, (group) => {
-				fetched = group;
-			});
-		} finally {
-			watch.dispose();
-		}
-	}
-
-	async #serveFetch(
-		msg: Fetch,
-		stream: Stream,
-		watch: { revoked: () => boolean },
-		serving: (group: group.Consumer) => void,
-	) {
-		if (watch.revoked()) {
-			stream.writer.reset(unauthorized(msg.broadcast));
-			return;
-		}
-
-		// A normal request FIN is not a cancellation: FETCH has no more request bytes.
-		const left = new AbortController();
-		void stream.reader.closed.catch(() => left.abort());
-		void stream.writer.closed.catch(() => left.abort());
-		// The lookups hold the broadcast and track only until the track info answers.
-		const hold = new AbortController();
-		const holding = AbortSignal.any([left.signal, hold.signal]);
-		try {
-			let front: broadcast.Consumer | undefined;
-			try {
-				front = await this.#resolve(msg, holding);
-			} catch (err: unknown) {
-				stream.writer.reset(servedError(error(err)));
-				return;
-			}
-			if (!front) {
-				console.debug(`fetch unknown: broadcast=${msg.broadcast}`);
-				stream.writer.reset(new NotFound(`broadcast ${msg.broadcast}`));
-				return;
-			}
-			// Revoked while the broadcast resolved: the watch already reset the stream.
-			if (watch.revoked()) return;
-
-			// The subscriber opened this stream, so its send order only ranked the request. Rank the
-			// response here, on the same scale as the group streams it competes with.
-			stream.writer.setPriority(sendOrder({ priority: msg.priority }));
-
-			// A FETCH requester leaves early by resetting its stream or losing its session, which
-			// lets go of a lookup still waiting on the answer.
-			let group: group.Consumer | undefined;
-			let givenUp: GivenUp | undefined;
-			try {
-				// The timescale is immutable, so serve exactly what TRACK_INFO advertised. Both
-				// come off the same front, so the metadata and the frames are one generation.
-				let info: TrackInfoMessage;
-				try {
-					info = await this.#resolveTrackInfo(front, msg.track, holding, true);
-				} finally {
-					hold.abort();
-				}
-				// A group the track does not cache goes to its request handler at once, written yet
-				// or not, as in Rust; with none open it is NotFound. A pending answer holds this
-				// FETCH's slot until the requester leaves.
-				const options: track.FetchGroupOptions & broadcast.FetchFrom = {
-					priority: msg.priority,
-					signal: left.signal,
-					// A copy holding the frames asked on serves them; one missing them is filled whole.
-					frameStart: msg.startFrame,
-					// The budget judges the group until the response is acknowledged.
-					held: true,
-				};
-				group = await front.track(msg.track).fetchGroup(msg.group, options);
-				serving(group);
-				// Revoked while the group resolved: the watch already reset the stream.
-				if (watch.revoked()) {
-					hooks.releaseGroupReader(group, unauthorized(msg.broadcast));
-					return;
-				}
-				// The FETCH's own budget gives the group up, while a write waits on flow control and
-				// while its FIN waits for the acknowledgement, as the Rust `FetchServe` does: stale
-				// bytes must not hold the send window ahead of the streams behind them.
-				givenUp = new GivenUp(group);
-				try {
-					await this.#runFetchGroup(group, stream.writer, {
-						stamp: stamping(this.version, info),
-						compress: info.compress,
-						start: msg.startFrame,
-						end: msg.endFrame,
-						givenUp,
-					});
-					console.debug(`fetch done: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group}`);
-					stream.close();
-					// Held until the acknowledgement, so its budget still judges it meanwhile.
-					const stop = await givenUp.write(() => acknowledged(stream.writer));
-					if (stop) throw stop;
-					group.close();
-				} finally {
-					givenUp.close();
-				}
-			} catch (err: unknown) {
-				const e = error(err);
-				// Giving up a group past its budget is routine, as in Rust's `RequestServe`.
-				const log = e === givenUp?.peek() ? console.debug : console.warn;
-				log(`fetch error: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group} error=${reason(e)}`);
-				if (group) hooks.releaseGroupReader(group, e);
-				stream.abort(servedError(e));
-			}
-		} finally {
-			hold.abort();
-		}
-	}
-
-	/**
 	 * Runs a track and sends its data to the stream.
 	 * @param sub - The subscription ID
 	 * @param broadcast - The broadcast name
@@ -2295,8 +2140,7 @@ export class Publisher {
 			return end ? finalKey(end) : (hooks.latestKey(track) ?? -1n) + 1n;
 		};
 
-		// Declare the boundary immediately; groups below it can still be in flight. Lite-07 carries
-		// an errored end's error with it, which older versions reset with once the end is reached.
+		// Declare the boundary immediately; groups below it can still be in flight.
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
@@ -2315,11 +2159,7 @@ export class Publisher {
 					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
-			const endError = hooks.subscriberEndError(track);
-			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
-			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
-			);
+			return controls.response(encodeSubscribeResponse(stream, { end: new SubscribeEnd(end) }, this.version));
 		};
 
 		// The FIN tells the subscriber every group is accounted for, so it waits until each group
@@ -2349,14 +2189,6 @@ export class Publisher {
 				for (const close of dispose) close();
 			}
 		};
-		// Before lite-07 an errored end is only the reset at that end: a clean SUBSCRIBE_END sent
-		// early could let the subscriber settle before the reset arrives. A subscription capped
-		// short of the end is owed no error, so its boundary goes out.
-		const declareEarly = () =>
-			hasEndError(this.version) ||
-			!hooks.subscriberEndError(track) ||
-			(bounds.endGroup !== undefined && bounds.endGroup + 1n < boundary());
-
 		// One ranking for the whole subscription, shared by every group it serves.
 		const priority = new Priority(track, publisher);
 		// Lite-07: the policy and budget of the live range with Range ID `id`, as the latest update
@@ -2626,7 +2458,7 @@ export class Publisher {
 							}
 						}
 						// A declared end goes out while lower groups are still being produced.
-						if (!endSent && hooks.subscriberEnd(track) !== undefined && declareEarly()) {
+						if (!endSent && hooks.subscriberEnd(track) !== undefined) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2680,7 +2512,7 @@ export class Publisher {
 					case "boundary":
 						// The producer finished but is still holding groups above the cap.
 						// Declare the boundary, then wait for an update to release them.
-						if (!endSent && declareEarly()) {
+						if (!endSent) {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
@@ -2709,13 +2541,6 @@ export class Publisher {
 						await park();
 						continue;
 					case "done": {
-						const endError = hooks.subscriberEndError(track);
-						if (
-							endError &&
-							!hasEndError(this.version) &&
-							(bounds.endGroup === undefined || bounds.endGroup + 1n >= boundary())
-						)
-							throw endError;
 						// A relay's copy places a range only as its upstream would, so one its upstream has yet
 						// to answer may start below every group held: nothing it owes is final until then.
 						if (awaitsUpstream()) {
@@ -3056,15 +2881,8 @@ export class Publisher {
 	// only the immutable properties are needed (not the groups). Cached because they're
 	// fixed for the track's lifetime. Rejects if the track is unavailable, or once `hold`
 	// aborts. Each requester holds the lookup until `hold` aborts, and the lookup ends with
-	// its last holder, answered or not; an unanswered one is dropped, so the next requester
-	// asks again. A TRACK stream is interest, so it always holds a live lookup, while a
-	// FETCH (`reuse`) only needs the answer and takes one a released lookup left behind.
-	#resolveTrackInfo(
-		front: broadcast.Consumer,
-		track: string,
-		hold: AbortSignal,
-		reuse = false,
-	): Promise<TrackInfoMessage> {
+	// its last holder, answered or not, so the next requester asks again.
+	#resolveTrackInfo(front: broadcast.Consumer, track: string, hold: AbortSignal): Promise<TrackInfoMessage> {
 		hold.throwIfAborted();
 		let tracks = this.#trackInfo.get(front);
 		if (!tracks) {
@@ -3073,22 +2891,16 @@ export class Publisher {
 		}
 
 		let entry = tracks.get(track);
-		if (reuse && entry?.answered) return entry.info;
-		if (!entry || entry.release.signal.aborted) {
+		if (!entry) {
 			const release = new AbortController();
 			const info = (async () =>
 				trackInfoMessage(await wireOf(front).resolveTrackInfo(track, release.signal), this.version))();
 
-			const created: TrackInfoEntry = { info, holders: 0, answered: false, release };
-			info.then(
-				() => {
-					created.answered = true;
-				},
-				// Don't poison the cache on failure: a later request may succeed.
-				() => {
-					if (tracks.get(track) === created) tracks.delete(track);
-				},
-			);
+			const created: TrackInfoEntry = { info, holders: 0, release };
+			// Don't poison the cache on failure: a later request may succeed.
+			info.catch(() => {
+				if (tracks.get(track) === created) tracks.delete(track);
+			});
 			tracks.set(track, created);
 			entry = created;
 		}
@@ -3099,8 +2911,8 @@ export class Publisher {
 			"abort",
 			() => {
 				if (--held.holders > 0) return;
+				if (tracks.get(track) === held) tracks.delete(track);
 				held.release.abort();
-				if (!held.answered && tracks.get(track) === held) tracks.delete(track);
 			},
 			{ once: true },
 		);
@@ -3269,67 +3081,6 @@ export class Publisher {
 			dispose();
 			await sender.close();
 		}
-	}
-
-	// Serialize a fetched group's frames onto the FETCH stream as bare records: each a
-	// zigzag-delta timestamp (at the track's wire timescale, if any) followed by size + bytes.
-	async #runFetchGroup(
-		group: group.Consumer,
-		stream: Writer,
-		{ stamp, compress, start: startFrame, end: endFrame, givenUp }: ServeFetch,
-	) {
-		const write = async (op: () => Promise<unknown>) => {
-			const stop = await givenUp.write(op);
-			if (stop) throw stop;
-		};
-		// The response carries no header, so the receiver numbers the first frame it gets
-		// as `startFrame`. Skipping the head here is the only thing keeping those numbers
-		// honest; a group that ends before we reach it can't be served at all.
-		if (hooks.groupIndex(group) > startFrame) throw new Error(`group lacks frame ${startFrame}`);
-		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
-		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-		while (hooks.groupIndex(group) < startFrame) {
-			const skipped = await race([hooks.readGroupFrame(group, compress), stream.closed]);
-			if (!skipped) {
-				throw new Error(`fetch group ended before the requested start ${startFrame}`);
-			}
-		}
-
-		// Lite-07 omits frame 0's delta: the group starts at it.
-		let implicit = startFrame === 0;
-		for (let index = startFrame; endFrame === undefined || index <= endFrame; index++) {
-			const read = await race([hooks.readGroupFrame(group, compress), stream.closed]);
-			if (!read) break;
-			const frame = read.frame;
-
-			let delta: bigint | undefined;
-			if (stamp !== undefined) {
-				const ts = wireTime(frame.timestamp, stamp);
-				delta = ts - prevTs;
-				prevTs = ts;
-			}
-
-			const header = frameHeader(
-				stream.version,
-				delta,
-				read.inflated,
-				readSize(read),
-				hasLengthFirst(this.version),
-				implicit,
-			);
-			implicit = false;
-			const chunks = read.chunks;
-			// One budget race covers the frame's header and payload.
-			await write(async () => {
-				await stream.write(header);
-				if (chunks) await sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed);
-				else if (frame.payload.length > 0) await stream.write(frame.payload);
-			});
-		}
-		// Lite-07: a response that reached a finished group's end says so before the FIN.
-		const end = group.end;
-		if (hasGroupEnd(this.version) && end !== undefined && hooks.groupIndex(group) >= group.frameCount)
-			await write(() => stream.write(groupEnd(stream.version, end, prevTs)));
 	}
 
 	/**
@@ -3631,7 +3382,7 @@ export class Publisher {
 				// fractional value. Round before it ever reaches `Probe`.
 				const rtt = stats.smoothedRtt != null ? Math.round(stats.smoothedRtt) : undefined;
 				const report = new Probe({
-					bitrate: stats.estimatedSendRate ?? undefined,
+					bitrate: probeBitrate(stats.estimatedSendRate),
 					rtt: hasProbeRtt(this.version) ? rtt : undefined,
 				});
 
@@ -3687,7 +3438,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Owes the peer `task`, a served SUBSCRIBE, FETCH, or TRACK request, until it ends.
+	 * Owes the peer `task`, a served SUBSCRIBE, DATAGRAMS, or TRACK request, until it ends.
 	 *
 	 * @internal
 	 */

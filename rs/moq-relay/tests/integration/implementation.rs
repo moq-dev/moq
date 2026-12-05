@@ -16,7 +16,7 @@ fn relay_default() -> String {
 async fn spawn_relay(set: impl FnOnce(&mut Config)) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
-	config.listen.version = vec!["moq-lite-07-wip".parse().expect("lite-07")];
+	config.listen.version = vec!["moq-lite-07".parse().expect("lite-07")];
 	config.connect.version = config.listen.version.clone();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
 	set(&mut config);
@@ -57,14 +57,14 @@ async fn the_relay_and_client_exchange_implementations() {
 
 		let (transport, driver) = qmux::tcp::connect(("127.0.0.1", port), {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
-			config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-07-wip".into()]);
+			config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-07".into()]);
 			config
 		})
 		.await
 		.expect("connect TCP");
 		tokio::spawn(driver);
 		let (session, driver) = moq_net::Client::new()
-			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().expect("lite-07").into())
+			.with_versions("moq-lite-07".parse::<moq_net::Version>().expect("lite-07").into())
 			.with_implementation("app/1 moq-net-rs/9")
 			.connect(moq_net::clock::Instant::now(), transport)
 			.await

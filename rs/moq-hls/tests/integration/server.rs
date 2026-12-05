@@ -195,7 +195,7 @@ async fn a_sibling_resolves_through_a_client_session() {
 		"moq-lite-04",
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 	] {
 		let pair = Pair::new(version.parse().unwrap(), Default::default()).await;
 		let _catalog = pair

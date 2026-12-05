@@ -9,11 +9,16 @@ with no hand-written stand-ins for moq's own logic.
 
 ## Plan
 
+Decided 2026-12-04 (maintainer, `/quest-run`): ✅ moved from `m5` to `m3` and started
+now, because rust2's model epic is blocked until this lands (rejected: splitting out only
+the explicit ids; leaving it blocked in `m5`). This supersedes the 2026-10-27 wait for
+rust2's epic to reach the model.
+
 Decided with the rust2 maintainer on 2026-10-27, from a census of the model in
 [rust2's model epic](https://github.com/kixel-ai/rust2/blob/main/quest/m2/ts-model/README.md):
 rust2-ts stays general, translating safe dependencies from source and refusing `unsafe`
-and trait objects, so the moq-specific changes are made here. Waits until rust2's epic
-reaches the model; none of these changes behavior.
+and trait objects, so the moq-specific changes are made here. None of these changes
+behavior.
 
 - `Track` and `FrameContent` take a unique id at construction, a `u64` from a counter, and
   key `cache.rs`'s deadlines and `frame.rs`'s per-group frames by it in place of their

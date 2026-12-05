@@ -202,7 +202,7 @@ pub struct Setup {
 	/// This endpoint's Node ID (lite-07+): it forwards, and trusts the peer with the
 	/// whole tree. Two endpoints that both declare one exchange routes; any other pair
 	/// exchanges claims alone.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	/// The connection credential (lite-07+), which the empty-token Auth Stream names.
 	/// Sent only by the client. The parameter carries no Token Type, so it is always
 	/// [`Token::OUT_OF_BAND`](crate::setup::Token::OUT_OF_BAND).
@@ -357,7 +357,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 					if relay == 0 || marked || !body.is_empty() {
 						return Err(DecodeError::InvalidValue);
 					}
-					(None, Some(crate::route::NodeId::new(relay)))
+					(None, Some(crate::route::NodeName::new(relay)))
 				}
 			},
 			false => {
@@ -484,7 +484,7 @@ impl PeerSetup {
 	}
 
 	/// Poll for the Node ID the peer's SETUP declared (lite-07), waiting until it arrives.
-	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeId>> {
+	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeName>> {
 		self.poll_get(waiter, |setup| setup.node)
 	}
 
@@ -928,7 +928,7 @@ mod tests {
 		let version = Version::Lite07;
 		let msg = Setup {
 			hop: Some(crate::Hop::new(42).unwrap()),
-			node: Some(crate::route::NodeId::new(7)),
+			node: Some(crate::route::NodeName::new(7)),
 			..Default::default()
 		};
 		let got = Setup::decode_slice(&msg.encode_bytes(version).unwrap(), version)

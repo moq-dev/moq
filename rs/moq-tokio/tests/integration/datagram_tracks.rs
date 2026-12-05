@@ -13,7 +13,7 @@ use moq_net::{Timescale, Timestamp, datagram};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 /// The subscriber's priority on `audio`, which the publisher waits to see before writing.
 const PRIORITY: i8 = 17;

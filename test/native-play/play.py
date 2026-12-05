@@ -21,7 +21,7 @@ from tone import MIN_RMS, MIN_SHARE, WINDOW_MS, goertzel_share
 RATE = 48000
 CHANNELS = 2
 WINDOW_BYTES = RATE * CHANNELS * 4 * WINDOW_MS // 1000
-VERSIONS = ("moq-lite-07-wip", "moq-lite-06", "moq-transport-22")
+VERSIONS = ("moq-lite-07", "moq-lite-06", "moq-transport-22")
 DELAY_MS = 50
 MONITOR_LATENCY_MS = 20
 # How long the player may take to sound a replacement once it is connected, or a fallback once

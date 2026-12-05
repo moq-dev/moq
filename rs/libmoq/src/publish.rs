@@ -710,8 +710,14 @@ impl Publish {
 		match inner.finish() {
 			Ok(finished) => {
 				driver.check()?;
+				// A track that failed on its own (only a text cue the input never ended) fails the
+				// finish too, while the rest stay finished.
+				let failed = !finished.failed().is_empty();
 				children.keep(Child::Container(id), finished);
-				Ok(())
+				match failed {
+					true => Err(moq_mux::Error::from(moq_mux::container::isobmff::Error::UnendedTextSample).into()),
+					false => Ok(()),
+				}
 			}
 			// A failed finish already ended every track, with an error where it could not finish.
 			Err(err) => {
@@ -1302,7 +1308,7 @@ impl Publish {
 	/// Declare through track request handler `dynamic` that its track will not produce groups
 	/// `start..end`, below the newest group or not: each drops as not found.
 	pub fn requests_drop(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
-		self.writer(dynamic)?.drop_groups(start..end);
+		self.writer(dynamic)?.drop_groups(start..end)?;
 		Ok(())
 	}
 

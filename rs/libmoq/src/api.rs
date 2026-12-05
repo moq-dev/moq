@@ -1133,6 +1133,16 @@ pub struct moq_stable_identity {
 	pub epoch: u64,
 }
 
+/// How [moq_origin_create_with] builds an origin. Zeroed (or NULL) is the default.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct moq_origin_config {
+	/// Forward broadcasts between sessions, as a relay does: a moq-lite-07 peer also sees
+	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
+	/// sees only broadcasts published on this origin. Older versions forward both either way.
+	pub proxy: bool,
+}
+
 /// How a route advertises itself: its visibility at creation, a static cost and, optionally,
 /// a stable identity.
 ///
@@ -2364,7 +2374,22 @@ pub extern "C" fn moq_session_request_free(request: u32) -> i32 {
 /// Returns a non-zero handle to the origin on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_origin_create() -> i32 {
-	ffi::enter(move || State::lock().origin.create())
+	unsafe { moq_origin_create_with(std::ptr::null()) }
+}
+
+/// [moq_origin_create] with a config, such as `proxy` for an origin that relays between sessions.
+///
+/// Returns a non-zero handle to the origin on success.
+///
+/// # Safety
+/// `config` may be NULL for the default, or must point at a readable [moq_origin_config].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_origin_create_with(config: *const moq_origin_config) -> i32 {
+	let mut origin = moq_net::origin::Config::default();
+	if let Some(config) = unsafe { config.as_ref() } {
+		origin.proxy = config.proxy;
+	}
+	ffi::enter(move || State::lock().origin.create(origin))
 }
 
 /// Create a route at exactly `path` on an origin, owning a new broadcast to fill.
@@ -3416,6 +3441,8 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 ///
 /// The broadcast keeps the finished tracks, catalog renditions included, until it closes, so a
 /// late subscriber can still drain them. A failed finish ends the tracks with its error instead.
+/// A text track whose last cue the input never ended fails on its own, returning a mux error
+/// while the other tracks stay finished.
 ///
 /// Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3855,7 +3882,8 @@ pub unsafe extern "C" fn moq_publish_datagrams_write(
 /// Finish a raw track and release its handle. No more groups or frames can be written.
 ///
 /// The broadcast keeps the finished track until it closes, so a late subscriber can still
-/// drain it.
+/// drain it. The end lands past any group [moq_publish_requests_drop] gave up above the newest
+/// one.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3869,7 +3897,8 @@ pub extern "C" fn moq_publish_track_finish(track: u32) -> i32 {
 /// Declare a raw track's exclusive final group start.
 ///
 /// Groups below `final_start` may still be created. Groups at or above it
-/// are rejected. The track remains open for groups below the boundary. Call
+/// are rejected, and a boundary at or below a group [moq_publish_requests_drop] gave up fails.
+/// The track remains open for groups below the boundary. Call
 /// [moq_publish_track_finish] after producing the remaining groups.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_finish_at(track: u32, final_start: u64) -> i32 {
@@ -4077,7 +4106,9 @@ pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) 
 ///
 /// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
 /// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
-/// one again. A group already written stays.
+/// one again, though a reader the drop already moved past never sees it. A group already written
+/// stays. Once the track's end is declared, naming a group at or past it fails and records
+/// nothing.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

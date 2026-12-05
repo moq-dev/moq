@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { race, Signal } from "@moq/signals";
-import { Consumer as BroadcastConsumer, Producer as BroadcastProducer, type FetchFrom } from "./broadcast.ts";
+import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
@@ -4599,35 +4599,6 @@ test.each([
 	}
 });
 
-test("a held fetch lets go of the route it resumed onto once its reader releases the group", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	const ta = copy(a);
-	const tb = copy(b);
-	const stalled = ta.write(5n, 1, false);
-	front.serve(a.consume());
-	// Held, as the lite publisher asks while a FETCH reply waits for its acknowledgement.
-	const held: track.FetchGroupOptions & FetchFrom = { held: true };
-	const group = await front.consumer.track("seq").fetchGroup(5n, held);
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
-
-	tb.write(5n, 2);
-	front.serve(b.consume());
-	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.1");
-	expect(await group.readFrame()).toBeUndefined();
-	await settle();
-	expect(tb.producer.demand().wanted.peek()).toBe(true);
-
-	group.close();
-	await unwanted(tb.producer.demand());
-
-	front.consumer.close();
-	a.close();
-	b.close();
-});
-
 test("a replacement spliced before the first copy answers is still checked against it", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7280,27 +7251,6 @@ test("a group-only reader of a finite track settles closed and lets go of its co
 	a.close();
 });
 
-test("a routed track's errored end outlives the copy that declared it", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const ta = copy(a);
-	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe();
-	ta.write(0n);
-	const failed = new StreamError(StreamCode.app(7));
-	ta.producer.fail(failed);
-	const group = await sub.recvGroup();
-	expect(group?.start).toBe(0n);
-	group?.close();
-	// Concluding releases the copy that declared the end.
-	await settle();
-	await expect(sub.recvGroup()).rejects.toBe(failed);
-
-	sub.close();
-	front.consumer.close();
-	a.close();
-});
-
 test("a group-only fork of a finite track settles closed and lets go of its copy", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7340,13 +7290,11 @@ test("an end a replaced copy declared holds across a swap", async () => {
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
 	expect(await sub.finished()).toEqual({ group: 2n, frame: 0 });
 
-	// A copy declaring another end leaves the first one, and its error with it.
-	// Past its live edge, which only a received copy declares with an error.
-	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
+	// A copy declaring another end leaves the first one.
+	hooks.endTrack(tb.producer, { group: 3n, frame: 0 });
 	await settle();
 	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
-	expect(hooks.subscriberEndError(sub)).toBeUndefined();
 
 	sub.close();
 	front.consumer.close();

@@ -87,10 +87,13 @@ class DecoderOutput:
     cold join starts; with ``estimate`` (the default) it floors the delay measured
     from arrival timing instead. ``delay.max`` only bounds how stale a group may
     get before it is skipped, and adds no buffering. ``min`` defaults to unstated, which the
-    decoder starts as zero, and ``max`` to zero.
+    decoder starts as zero, or with ``estimate`` at the estimator's cold start, and ``max``
+    to zero.
     ``start`` picks where to begin on a track that already holds groups, ``None``
-    for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
-    decoder skips the cached backlog.
+    for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    cached backlog but reaches back by the playout delay plus the warmup, as far as the
+    max delay and the track's max age keep groups, so a player switching renditions trims
+    at the last media it played.
     """
 
     format: SampleFormat

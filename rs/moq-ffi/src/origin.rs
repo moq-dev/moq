@@ -15,6 +15,11 @@ pub struct MoqOriginConfig {
 	/// Maximum cached group bytes across broadcasts under this origin. Null is unbounded.
 	#[uniffi(default = None)]
 	pub cache_capacity_bytes: Option<u64>,
+	/// Forward broadcasts between sessions, as a relay does: a moq-lite-07 peer also sees
+	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
+	/// sees only broadcasts published on this origin. Older versions forward both either way.
+	#[uniffi(default = false)]
+	pub proxy: bool,
 }
 
 /// Scope for an announcement stream.
@@ -254,6 +259,7 @@ impl MoqOriginProducer {
 
 	fn from_config(config: MoqOriginConfig) -> Self {
 		let mut origin = moq_net::origin::Config::default();
+		origin.proxy = config.proxy;
 		if let Some(capacity) = config.cache_capacity_bytes {
 			let cache = moq_net::cache::Config::default()
 				.with_capacity(capacity)

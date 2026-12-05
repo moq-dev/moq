@@ -1049,7 +1049,7 @@ pub(super) struct Publisher {
 	// pinned with `with_peer_node`), used when the peer declares
 	// none itself. A peer that negotiates the MoQ Cluster extension declares its own,
 	// which wins unless it withheld it as the reserved 0.
-	peer_node: Option<crate::Hop>,
+	peer_node: crate::NodeId,
 	// What the peer declared in its SETUP, filled when that stream is read.
 	peer_setup: peer::PeerSetup,
 	// Shared across request handlers; None marks a dispatched subscription still resolving.
@@ -2905,7 +2905,7 @@ impl Publisher {
 		session: Transport,
 		origin: origin::Consumer,
 		control: Control,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		peer_setup: peer::PeerSetup,
 		version: Version,
 	) -> Self {
@@ -3009,7 +3009,7 @@ impl Publisher {
 	/// of its own. A peer that declared the reserved 0 declared no identity, so it takes
 	/// the fallback like any other anonymous peer.
 	fn exclude(&self, peer: &cluster::Peer) -> crate::Hop {
-		peer.identity().or(self.peer_node).unwrap_or(crate::Hop::UNKNOWN)
+		peer.identity().unwrap_or(self.peer_node.into())
 	}
 
 	/// Pick what to advertise to this peer for one route.
@@ -10276,7 +10276,7 @@ mod serve_tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		);
@@ -12610,7 +12610,7 @@ mod serve_tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			)
@@ -12914,7 +12914,7 @@ mod serve_tests {
 				crate::driver::Transport::new(h.session.clone()),
 				scoped,
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			);
@@ -13699,7 +13699,7 @@ mod serve_tests {
 						crate::driver::Transport::new(session.clone()),
 						relay.consume(),
 						Control::new(false),
-						None,
+						crate::NodeId::TEST_PEER,
 						peer_setup,
 						version,
 					),
@@ -14701,7 +14701,7 @@ mod serve_tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			)
@@ -16908,7 +16908,7 @@ mod serve_tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			)
@@ -17011,7 +17011,7 @@ mod serve_tests {
 					crate::driver::Transport::new(session.clone()),
 					origin.consume(),
 					Control::new(false),
-					None,
+					crate::NodeId::TEST_PEER,
 					peer_setup,
 					version,
 				)
@@ -17155,7 +17155,7 @@ mod serve_tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			)
@@ -17508,7 +17508,7 @@ mod serve_tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		)
@@ -17643,7 +17643,7 @@ mod serve_tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		);
@@ -17817,7 +17817,7 @@ mod serve_tests {
 			crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		);
@@ -17968,7 +17968,7 @@ mod serve_tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			);
@@ -18516,7 +18516,7 @@ mod serve_tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		)
@@ -20144,7 +20144,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			Some(assigned),
+			crate::NodeId::new(assigned.id()).unwrap(),
 			peer::PeerSetup::default(),
 			Version::Draft18,
 		);
@@ -20202,7 +20202,7 @@ mod tests {
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
-			Some(assigned),
+			crate::NodeId::new(assigned.id()).unwrap(),
 			peer::PeerSetup::default(),
 			Version::Draft18,
 		);
@@ -20273,7 +20273,7 @@ mod tests {
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
-			Some(assigned),
+			crate::NodeId::new(assigned.id()).unwrap(),
 			peer::PeerSetup::default(),
 			Version::Draft18,
 		);
@@ -20321,7 +20321,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			setup,
 			Version::Draft18,
 		);
@@ -20392,7 +20392,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			Some(assigned),
+			crate::NodeId::new(assigned.id()).unwrap(),
 			requires_solicitation(),
 			Version::Draft18,
 		);
@@ -20582,7 +20582,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			Version::Draft18,
 		);
@@ -20636,7 +20636,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		);
@@ -20709,7 +20709,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			VERSION,
 		);
@@ -20750,7 +20750,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			);
@@ -20831,7 +20831,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			VERSION,
 		);
@@ -20922,7 +20922,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			consume,
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			setup,
 			version,
 		);
@@ -21053,7 +21053,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				peer_setup,
 				version,
 			);
@@ -21144,7 +21144,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		);
@@ -21223,7 +21223,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			Some(assigned),
+			crate::NodeId::new(assigned.id()).unwrap(),
 			declared(Some(false)),
 			Version::Draft18,
 		);
@@ -21274,7 +21274,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		);
@@ -21378,7 +21378,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(false)),
 			VERSION,
 		);
@@ -21469,7 +21469,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(false)),
 			VERSION,
 		);
@@ -21536,7 +21536,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(false)),
 			VERSION,
 		);
@@ -21609,7 +21609,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(true)),
 			VERSION,
 		);
@@ -21680,7 +21680,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			version,
 		)
@@ -21902,7 +21902,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				declared(Some(false)),
 				VERSION,
 			);
@@ -21971,7 +21971,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			version,
 		);
@@ -22056,7 +22056,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				declared(Some(false)),
 				version,
 			)
@@ -22106,7 +22106,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		)
@@ -22199,7 +22199,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(false)),
 			VERSION,
 		);
@@ -22263,7 +22263,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			clustered(Some(false)),
 			VERSION,
 		);
@@ -22329,7 +22329,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		);
@@ -22412,7 +22412,7 @@ mod tests {
 							crate::driver::Transport::new(session),
 							origin.consume(),
 							Control::new(false),
-							None,
+							crate::NodeId::TEST_PEER,
 							declared(Some(false)),
 							version,
 						)
@@ -22484,7 +22484,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
-				None,
+				crate::NodeId::TEST_PEER,
 				declared(Some(false)),
 				version,
 			);
@@ -22524,7 +22524,7 @@ mod tests {
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				control.clone(),
-				None,
+				crate::NodeId::TEST_PEER,
 				declared(Some(false)),
 				version,
 			);
@@ -22577,7 +22577,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			declared(Some(false)),
 			VERSION,
 		);
@@ -22640,7 +22640,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup,
 			version,
 		);
