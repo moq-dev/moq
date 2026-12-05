@@ -248,7 +248,7 @@ export type Format = typeof FORMATS[number];
 
 export const Hex: {
 	fromBytes: (bytes: Uint8Array) => Hex;
-	toBytes: (hex: string) => Uint8Array;
+	toBytes: (hex: string) => Uint8Array<ArrayBuffer>;
 };
 
 export type Hex = string;
