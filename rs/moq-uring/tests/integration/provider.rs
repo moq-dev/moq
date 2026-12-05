@@ -9,7 +9,7 @@ use crate::support::{self, worker};
 use std::net::UdpSocket;
 use std::sync::Arc;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 const ALPN: &str = "moq-uring-test";

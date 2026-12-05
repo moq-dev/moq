@@ -16,7 +16,7 @@ use moq_net::frame::Frame;
 use std::net::UdpSocket;
 
 use moq_net::origin;
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-lite-05";
 const PAYLOAD: &[u8] = b"hello over io_uring";

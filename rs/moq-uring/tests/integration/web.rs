@@ -15,7 +15,7 @@ use std::task::Poll;
 
 use moq_net::origin;
 use moq_net::transport::poll::SendStream as _;
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 /// The moq version negotiated as a WebTransport subprotocol.
 const PROTO: &str = "moq-lite-05";

@@ -9,7 +9,7 @@
 use std::net::UdpSocket;
 
 use crate::support::worker;
-use moq_uring::{Config, Error, Worker, udp};
+use moq_uring::udp;
 
 /// Send `datagrams` datagrams of `segment` bytes marked `ecn` from one
 /// worker socket to another and return what the receiver read back.

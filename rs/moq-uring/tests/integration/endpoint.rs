@@ -14,7 +14,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use moq_net::transport::poll::SendStream as _;
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-test";
 const CLOSE_CODE: u32 = 42;

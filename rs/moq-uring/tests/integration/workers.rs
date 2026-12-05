@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-workers";
 const WORKERS: u16 = 2;

@@ -13,7 +13,7 @@ use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-test";
 

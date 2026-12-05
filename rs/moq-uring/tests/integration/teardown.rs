@@ -17,7 +17,7 @@ use crate::support::{self, worker};
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-teardown";
 const CLOSE_CODE: u32 = 42;

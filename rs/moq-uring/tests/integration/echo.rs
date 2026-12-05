@@ -7,7 +7,7 @@ use crate::support::{self, worker};
 use std::net::UdpSocket;
 
 use moq_net::transport::poll::SendStream as _;
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const PAYLOAD: usize = 512 * 1024;
 

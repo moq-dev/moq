@@ -11,11 +11,10 @@ use crate::support::{self, within, worker};
 
 use std::net::UdpSocket;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-credit";
 /// The server's connection window.

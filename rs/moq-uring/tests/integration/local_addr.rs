@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use crate::support::worker;
-use moq_uring::{Config, Error, Worker, udp};
+use moq_uring::udp;
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrIn6, bind, setsockopt, socket, sockopt};
 
 const SECOND_V4: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);

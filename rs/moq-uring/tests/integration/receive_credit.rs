@@ -16,15 +16,13 @@ use crate::support::{self, within, worker};
 use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
-use std::task::Poll;
-use std::time::Duration;
 
 use bytes::Bytes;
 use moq_net::{
 	Timestamp, frame, origin,
 	track::{Range, Subscription},
 };
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-lite-06";
 /// The subscriber's connection receive window.
