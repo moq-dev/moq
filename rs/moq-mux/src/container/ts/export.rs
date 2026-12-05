@@ -5953,9 +5953,11 @@ mod tests {
 	fn dts_is_monotonic_across_reorder() {
 		// 25 fps, 10 s offset. Even with nothing declared, the decode timeline is strictly
 		// increasing (the `+igndts` fix), and past the first reordered frames it stays at or
-		// before the PTS.
-		for b in [1, 3, 5] {
-			let pts = decode_order(40, b, 3_600, 10_000_000);
+		// before the PTS. The clock runs in continuous ticks, so it keeps climbing as the source
+		// crosses the 33-bit wire boundary (~26.5 h): the wrap is applied only at emission.
+		let wrap = (1u64 << 33) - 20 * 3_600;
+		for (b, start) in [(1, 10_000_000), (3, 10_000_000), (5, 10_000_000), (3, wrap)] {
+			let pts = decode_order(40, b, 3_600, start);
 			assert!(pts.windows(2).any(|w| w[1] < w[0]), "b={b}: stream must reorder PTS");
 			let dts = run_clock(&pts, 0, 0);
 			for (i, win) in dts.windows(2).enumerate() {
@@ -5965,24 +5967,6 @@ mod tests {
 			for (i, (&d, &p)) in dts.iter().zip(pts.iter()).enumerate().skip(settled) {
 				assert!(d <= p, "b={b}: DTS {d} after PTS {p} at {i}");
 			}
-		}
-	}
-
-	#[test]
-	fn dts_clock_survives_33bit_wrap() {
-		// The decode clock runs in continuous ticks, so it stays strictly increasing even as
-		// the source timeline crosses the 33-bit wire boundary (~26.5 h). The wrap is applied
-		// only at emission, so here the authored DTS keeps climbing past 1 << 33.
-		let wrap = 1u64 << 33;
-		let pts = decode_order(40, 3, 3_600, wrap - 20 * 3_600);
-		let dts = run_clock(&pts, 0, 0);
-
-		assert!(pts.iter().any(|&p| p >= wrap), "test must cross the wrap boundary");
-		for (i, win) in dts.windows(2).enumerate() {
-			assert!(
-				win[1] > win[0],
-				"DTS not strictly increasing across wrap at {i}: {win:?}"
-			);
 		}
 	}
 
@@ -6081,6 +6065,23 @@ mod tests {
 		let coarse = Duration::from_millis(2_000);
 		assert!(!due(ms(1_500), Some(ms(1_000)), coarse));
 		assert!(due(ms(3_000), Some(ms(1_000)), coarse));
+
+		// Two exporters that emitted at different points within one slot agree on every later
+		// frame, so the emission points belong to the broadcast rather than to whoever started when.
+		for last in [1_000, 1_100, 1_499] {
+			assert!(!due(ms(1_499), Some(ms(last)), PSI_INTERVAL), "last={last}");
+			assert!(due(ms(1_500), Some(ms(last)), PSI_INTERVAL), "last={last}");
+		}
+
+		// A zero interval is a table on every frame, even two sharing a timestamp; slot arithmetic
+		// would divide by zero there.
+		let stamps: Vec<Timestamp> = [0, 0, 40, 40, 80].iter().map(|&t| ms(t)).collect();
+		assert_eq!(run_cadence(&stamps, Duration::ZERO), stamps.len());
+
+		// Any other interval keeps a non-zero slot divisor, even below a microsecond.
+		let tiny = Duration::from_nanos(500);
+		assert!(due(ms(1), Some(ms(0)), tiny));
+		assert!(!due(ms(0), Some(ms(0)), tiny));
 	}
 
 	#[test]
@@ -6137,40 +6138,6 @@ mod tests {
 			PSI_INTERVAL,
 		);
 		assert_eq!(run_cadence(&stamps, PSI_INTERVAL), (last - first + 1) as usize);
-	}
-
-	#[test]
-	fn due_zero_interval_emits_every_frame() {
-		// A catalog is free to ask for a table on every frame. Slot arithmetic can't express
-		// that (and would divide by zero), so it is handled before the division. Repeated
-		// timestamps are the case a slot count gets wrong: two tracks can share one.
-		let stamps: Vec<Timestamp> = [0, 0, 40, 40, 80].iter().map(|&t| ms(t)).collect();
-		assert_eq!(run_cadence(&stamps, Duration::ZERO), stamps.len());
-	}
-
-	#[test]
-	fn due_survives_a_sub_microsecond_interval() {
-		// Only an exactly-zero interval short-circuits, so the slot divisor has to stay
-		// non-zero for every other duration. Nanoseconds do; anything coarser floors a
-		// sub-unit interval to zero and panics on the division.
-		let interval = Duration::from_nanos(500);
-		assert!(
-			!interval.is_zero() && interval.as_micros() == 0,
-			"fixture must be sub-microsecond"
-		);
-		assert!(due(ms(1), Some(ms(0)), interval));
-		assert!(!due(ms(0), Some(ms(0)), interval));
-	}
-
-	#[test]
-	fn due_ignores_when_the_last_emission_landed_in_its_slot() {
-		// The whole point of the absolute grid: two exporters that emitted at different
-		// points *within* the same slot agree on every later frame, so the emission points
-		// belong to the broadcast rather than to whoever started when.
-		for last in [1_000, 1_100, 1_499] {
-			assert!(!due(ms(1_499), Some(ms(last)), PSI_INTERVAL), "last={last}");
-			assert!(due(ms(1_500), Some(ms(last)), PSI_INTERVAL), "last={last}");
-		}
 	}
 
 	#[test]

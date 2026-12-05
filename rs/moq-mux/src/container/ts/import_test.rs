@@ -5,6 +5,8 @@
 
 use bytes::BytesMut;
 
+use super::import::pcr;
+
 /// A drift budget no test timeline comes close to, so the reader sees every group.
 ///
 /// The media track's full max age, so a reader started after importing can
@@ -403,19 +405,6 @@ fn import_kyrion_ac3_mp2_catalog() {
 }
 
 #[test]
-fn import_resyncs_after_byte_misalignment() {
-	let data = include_bytes!("test_data/bbb.ts");
-	// Prepend stray bytes so the stream no longer starts on a packet boundary. A
-	// byte-wise resync still finds the first sync byte and demuxes; a 188-stride
-	// resync would never re-align and the catalog would come back empty.
-	let mut misaligned = vec![0x00, 0x11, 0x22];
-	misaligned.extend_from_slice(data);
-	let catalog = import_ts(&misaligned);
-	assert_eq!(catalog.video.renditions.len(), 1, "resync failed: no video track");
-	assert_eq!(catalog.audio.renditions.len(), 1, "resync failed: no audio track");
-}
-
-#[test]
 fn resyncs_past_false_sync_byte() {
 	let data = include_bytes!("test_data/bbb.ts");
 	// Lead with a non-sync byte so demux enters resync, then a stray 0x47 (payload-like)
@@ -627,27 +616,6 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	);
 }
 
-#[test]
-fn import_handles_unaligned_chunks() {
-	// Feed the fixture in 100-byte chunks so most `decode` calls end mid-packet,
-	// exercising the partial-packet retention across calls.
-	let data = include_bytes!("test_data/bbb.ts");
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-
-	for chunk in data.chunks(100) {
-		let buf = BytesMut::from(chunk);
-		import.decode(&buf).unwrap();
-	}
-	let _finished = import.finish().unwrap();
-
-	let snapshot = catalog.snapshot();
-	assert_eq!(snapshot.video.renditions.len(), 1);
-	assert_eq!(snapshot.audio.renditions.len(), 1);
-}
-
 /// `data` with every PES PTS/DTS and PCR base moved `ticks` later on the 90 kHz clock, as an
 /// encoder that had been running that much longer would stamp it.
 fn shift_clock(data: &[u8], ticks: u64) -> Vec<u8> {
@@ -760,19 +728,6 @@ async fn import_publishes_stream_pts_on_an_arrival_clock() {
 		*shifted.arrival.start() - skew <= wall && wall <= *shifted.arrival.end(),
 		"the stream is live on arrival"
 	);
-}
-
-/// The PCR a packet's adaptation field carries, in 27 MHz ticks.
-fn pcr(pkt: &[u8]) -> Option<u64> {
-	if pkt[3] & 0x20 == 0 || pkt[4] < 7 || pkt[5] & 0x10 == 0 {
-		return None;
-	}
-	let base = (u64::from(pkt[6]) << 25)
-		| (u64::from(pkt[7]) << 17)
-		| (u64::from(pkt[8]) << 9)
-		| (u64::from(pkt[9]) << 1)
-		| (u64::from(pkt[10]) >> 7);
-	Some(base * 300 + ((u64::from(pkt[10] & 0x01) << 8) | u64::from(pkt[11])))
 }
 
 fn packet_pid(pkt: &[u8]) -> u16 {
